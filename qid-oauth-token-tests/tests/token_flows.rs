@@ -1729,6 +1729,51 @@ async fn token_malformed_refresh_token_uses_invalid_grant() {
 }
 
 #[tokio::test]
+async fn token_invalid_jwt_bearer_assertion_uses_invalid_grant() {
+    let (app, token_path, state, db) = setup().await;
+    let key = generate_es256("jwt-bearer-error").unwrap();
+    state
+        .repo
+        .create_client(&jwt_identity_client(
+            "jwt-bearer-error-client",
+            &key.public_jwk,
+        ))
+        .await
+        .unwrap();
+    let wrong_audience = build_jwt_subject_assertion(
+        "jwt-bearer-error-client",
+        "user-1",
+        "https://wrong.example/token",
+        "jwt-bearer-error-jti",
+        &key.private_pem,
+        &key.public_jwk,
+    );
+    for assertion in ["not-a-jwt".to_string(), wrong_audience] {
+        let assertion = urlencoding::encode(&assertion);
+        let response = post_form(
+            app.clone(),
+            &token_path,
+            format!(
+                "grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer&client_id=jwt-bearer-error-client&client_secret=secret&assertion={assertion}"
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_no_store_headers(&response);
+        let body = json_body(response).await;
+        assert_eq!(body["error"], "invalid_grant", "assertion: {assertion}");
+        assert!(
+            body["error_description"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+        );
+        assert!(body.get("access_token").is_none());
+    }
+
+    db.close().await;
+}
+
+#[tokio::test]
 async fn token_unsupported_grant_type_uses_rfc_error_code() {
     let (app, token_path, _, db) = setup().await;
     let response = post_form(

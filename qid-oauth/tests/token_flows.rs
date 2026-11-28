@@ -2178,7 +2178,10 @@ async fn jwt_bearer_grant_rejects_wrong_audience() {
         urlencoding::encode(&assertion)
     );
     let response = post_form(app, &token_path, body).await;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let status = response.status();
+    let body = json_body(response).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "invalid_grant");
 }
 
 #[tokio::test]

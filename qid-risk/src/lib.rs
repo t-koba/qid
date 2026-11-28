@@ -287,7 +287,7 @@ fn authenticate_risk_adapter<R: Repository>(
     headers: &HeaderMap,
     state: &SharedState<R>,
 ) -> QidResult<RiskAdapterAuthentication> {
-    let token = bearer_token(headers).ok_or_else(|| QidError::Unauthorized {
+    let token = bearer_token(headers)?.ok_or_else(|| QidError::Unauthorized {
         message: "risk evaluation adapter token is required".to_string(),
     })?;
     let mut last_error = None;
@@ -322,14 +322,27 @@ fn authenticate_risk_adapter<R: Repository>(
     })
 }
 
-fn bearer_token(headers: &HeaderMap) -> Option<&str> {
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
-    let (scheme, token) = value.split_once(' ')?;
+fn bearer_token(headers: &HeaderMap) -> QidResult<Option<&str>> {
+    let mut fields = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(field) = fields.next() else {
+        return Ok(None);
+    };
+    if fields.next().is_some() {
+        return Err(QidError::BadRequest {
+            message: "multiple authorization headers are not allowed".to_string(),
+        });
+    }
+    let value = field.to_str().map_err(|_| QidError::BadRequest {
+        message: "authorization header is not valid UTF-8".to_string(),
+    })?;
+    let Some((scheme, token)) = value.trim().split_once(' ') else {
+        return Ok(None);
+    };
     if !scheme.eq_ignore_ascii_case("Bearer") {
-        return None;
+        return Ok(None);
     }
     let token = token.trim();
-    (!token.is_empty() && !token.contains(' ')).then_some(token)
+    Ok((!token.is_empty() && !token.contains(' ')).then_some(token))
 }
 
 fn unauthorized_response(error: QidError) -> axum::response::Response {
@@ -1033,6 +1046,45 @@ mod tests {
                 extra,
             })
             .expect("adapter token")
+    }
+
+    #[tokio::test]
+    async fn duplicate_authorization_fields_fail_closed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = qid_storage::FileRepository::new(
+            dir.path().join("store.json").to_str().expect("temp path"),
+        )
+        .await
+        .expect("file repository");
+        repo.migrate().await.expect("file repository migration");
+        let signer = std::sync::Arc::new(qid_crypto::LocalSigner::from_secret(
+            "test",
+            b"test-secret-for-duplicate-authorization",
+        ));
+        let state = qid_core::state::SharedState::new(
+            risk_adapter_config(),
+            std::sync::Arc::new(repo),
+            signer,
+            serde_json::json!({}),
+        )
+        .expect("shared state");
+
+        let token = sign_risk_adapter_token(&state, std::collections::HashMap::new());
+        let mut headers = bearer_headers(&token);
+        headers.append(
+            header::AUTHORIZATION,
+            format!("Bearer {token}")
+                .parse()
+                .expect("duplicate authorization header"),
+        );
+        let err = authenticate_risk_adapter(&headers, &state)
+            .err()
+            .expect("duplicate authorization fields must be rejected");
+        assert!(
+            err.message()
+                .contains("multiple authorization headers are not allowed"),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]

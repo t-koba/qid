@@ -1,5 +1,10 @@
 use axum::http::{HeaderMap, header};
-use qid_core::{error::QidError, models::WorkloadIdentity, state::SharedState, tenant::RealmId};
+use qid_core::{
+    error::{QidError, QidResult},
+    models::WorkloadIdentity,
+    state::SharedState,
+    tenant::RealmId,
+};
 use qid_storage::prelude::*;
 
 const WORKLOAD_API_AUDIENCE: &str = "qid-workload-api";
@@ -39,11 +44,13 @@ pub(crate) async fn require_workload_provisioning_for_spiffe<R: Repository>(
     realm: &str,
     target_spiffe_id: &str,
 ) -> Result<(), axum::response::Response> {
-    let token = bearer_token(headers).ok_or_else(|| {
-        qid_http::error_response(QidError::Unauthorized {
-            message: "workload provisioning token is required".to_string(),
-        })
-    })?;
+    let token = bearer_token(headers)
+        .map_err(qid_http::error_response)?
+        .ok_or_else(|| {
+            qid_http::error_response(QidError::Unauthorized {
+                message: "workload provisioning token is required".to_string(),
+            })
+        })?;
     let decoded = state
         .signer
         .decode_with_aud(token, WORKLOAD_PROVISIONING_AUDIENCE)
@@ -112,7 +119,7 @@ async fn authenticate_jwt_svid<R: Repository>(
     state: &SharedState<R>,
     realm: &str,
 ) -> Result<Option<WorkloadIdentity>, axum::response::Response> {
-    let Some(token) = bearer_token(headers) else {
+    let Some(token) = bearer_token(headers).map_err(qid_http::error_response)? else {
         return Ok(None);
     };
     let decoded = state
@@ -175,12 +182,17 @@ async fn load_workload_identity<R: Repository>(
         })
 }
 
-fn bearer_token(headers: &HeaderMap) -> Option<&str> {
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
-    let (scheme, token) = value.split_once(' ')?;
+fn bearer_token(headers: &HeaderMap) -> QidResult<Option<&str>> {
+    let Some(value) = qid_http::sole_header_value(headers, &header::AUTHORIZATION)? else {
+        return Ok(None);
+    };
+    let value = value.trim();
+    let Some((scheme, token)) = value.split_once(' ') else {
+        return Ok(None);
+    };
     if !scheme.eq_ignore_ascii_case("Bearer") {
-        return None;
+        return Ok(None);
     }
     let token = token.trim();
-    (!token.is_empty() && !token.contains(' ')).then_some(token)
+    Ok((!token.is_empty() && !token.contains(' ')).then_some(token))
 }

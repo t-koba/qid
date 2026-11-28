@@ -277,6 +277,38 @@ async fn workload_identity_provisioning_token_requires_realm_and_tenant_binding(
 }
 
 #[tokio::test]
+async fn duplicate_authorization_headers_cannot_provision_a_workload_identity() {
+    let (app, state, _) = setup().await;
+    let spiffe_id = "spiffe://prod.example/ns/default/sa/worker";
+    let token = provisioning_token(&state, spiffe_id, "test", "tenant-1");
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/test/workload-identities")
+        .header("Content-Type", "application/json")
+        .header(axum::http::header::AUTHORIZATION, &token)
+        .header(axum::http::header::AUTHORIZATION, &token)
+        .body(Body::from(format!(
+            r#"{{"spiffe_id":"{spiffe_id}","trust_domain":"prod.example"}}"#
+        )))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let listed = state
+        .repo
+        .list_workload_identities(&"test".into())
+        .await
+        .unwrap();
+    assert!(
+        listed
+            .iter()
+            .all(|identity| identity.spiffe_id != spiffe_id),
+        "a request with duplicate Authorization headers must not create an identity"
+    );
+}
+
+#[tokio::test]
 async fn registering_a_spiffe_id_again_updates_its_identity() {
     let (app, state, _) = setup().await;
     let spiffe_id = "spiffe://prod.example/ns/default/sa/worker";

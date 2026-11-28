@@ -38,6 +38,44 @@ pub fn has_valid_percent_escapes(value: &str) -> bool {
     true
 }
 
+/// Decode one `application/x-www-form-urlencoded` component.
+///
+/// `url::form_urlencoded::parse` decodes UTF-8 lossily, so the bytes are
+/// decoded here and converted with `String::from_utf8` to reject invalid
+/// UTF-8. Raw `&`/`=` would introduce further components and are rejected.
+pub fn decode_form_component(component: &str) -> Option<String> {
+    if !has_valid_percent_escapes(component)
+        || component
+            .as_bytes()
+            .iter()
+            .any(|byte| matches!(byte, b'&' | b'='))
+    {
+        return None;
+    }
+    let bytes = component.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                decoded.push(b' ');
+                index += 1;
+            }
+            b'%' => {
+                let high = (bytes[index + 1] as char).to_digit(16)? as u8;
+                let low = (bytes[index + 2] as char).to_digit(16)? as u8;
+                decoded.push(high << 4 | low);
+                index += 3;
+            }
+            byte => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
 /// Whether a string is an RFC 6265 cookie-name token. Names outside this
 /// alphabet are never issued by qid; accepting them in a Cookie header would
 /// let a non-prefixed name normalize to a protected `__Host-` name.
@@ -221,5 +259,30 @@ mod pairwise_subject_tests {
                 SECRET_A
             )
         );
+    }
+}
+
+#[cfg(test)]
+mod form_component_tests {
+    use super::decode_form_component;
+
+    #[test]
+    fn form_component_decodes_plus_and_percent_escapes_once() {
+        assert_eq!(
+            decode_form_component("encoded%2Bclient%26id").as_deref(),
+            Some("encoded+client&id")
+        );
+        assert_eq!(
+            decode_form_component("p%40ss%3A+w%2Brd%25").as_deref(),
+            Some("p@ss: w+rd%")
+        );
+    }
+
+    #[test]
+    fn form_component_rejects_malformed_escapes_separators_and_non_utf8() {
+        assert_eq!(decode_form_component("bad%2"), None);
+        assert_eq!(decode_form_component("a&b"), None);
+        assert_eq!(decode_form_component("a=b"), None);
+        assert_eq!(decode_form_component("%FF"), None);
     }
 }

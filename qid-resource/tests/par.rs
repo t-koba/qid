@@ -270,3 +270,42 @@ async fn par_rejects_duplicate_json_members() {
         );
     }
 }
+
+#[tokio::test]
+async fn par_form_decodes_basic_client_credentials() {
+    const FORM_ENCODED_BASIC_CREDENTIALS: &str =
+        "ZW5jb2RlZCUyQmNsaWVudCUyNmlkOnAlNDBzcyUzQSt3JTJCcmQlMjU=";
+    let (app, state) = setup().await;
+    let mut client = state
+        .repo
+        .get_client_by_client_id(&"test".into(), "par-client")
+        .await
+        .unwrap()
+        .unwrap();
+    client.id = "id-encoded-client".to_string();
+    client.client_id = "encoded+client&id".to_string();
+    client.client_secret_hash = Some(qid_core::util::client_secret_hash("p@ss: w+rd%"));
+    state.repo.create_client(&client).await.unwrap();
+
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/oauth2/par")
+        .header("Content-Type", "application/json")
+        .header(
+            "Authorization",
+            format!("Basic {FORM_ENCODED_BASIC_CREDENTIALS}"),
+        )
+        .body(Body::from(
+            r#"{"client_id":"encoded+client&id","response_type":"code","redirect_uri":"https://app.example.com/callback"}"#,
+        ))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        json["request_uri"]
+            .as_str()
+            .is_some_and(|request_uri| !request_uri.is_empty())
+    );
+}

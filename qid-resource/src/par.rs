@@ -8,7 +8,7 @@ use axum::{
 };
 use base64::Engine;
 use qid_core::web::JsonObject;
-use qid_core::{QidError, state::SharedState, tenant::RealmId};
+use qid_core::{QidError, state::SharedState, tenant::RealmId, util::decode_form_component};
 use qid_crypto::{Jwk, jwk::matching_jwk_candidates, jwt::verify_jwt_signature_with_jwk};
 use qid_storage::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -498,5 +498,8 @@ fn extract_basic_client_auth(headers: &HeaderMap) -> Option<(String, String)> {
         .ok()?;
     let decoded = String::from_utf8(decoded).ok()?;
     let (client_id, secret) = decoded.split_once(':')?;
-    Some((client_id.to_string(), secret.to_string()))
+    Some((
+        decode_form_component(client_id)?,
+        decode_form_component(secret)?,
+    ))
 }

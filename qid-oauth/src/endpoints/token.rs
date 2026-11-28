@@ -13,6 +13,7 @@ use qid_core::{
     models::{Client, ClientType, User},
     oauth::is_supported_grant_type,
     state::SharedState,
+    util::decode_form_component,
 };
 use qid_crypto::{Jwk, jwk::matching_jwk_candidates, jwt::verify_jwt_signature_with_jwk};
 use qid_storage::prelude::*;
@@ -1215,42 +1216,6 @@ pub(crate) struct BasicClientAuth {
     pub(crate) client_secret: String,
 }
 
-/// Decode one RFC 6749 §2.3.1 Basic component as application/x-www-form-urlencoded.
-/// `url::form_urlencoded::parse` decodes UTF-8 lossily, so the bytes are decoded
-/// here and converted with `String::from_utf8` to reject invalid UTF-8.
-fn decode_basic_form_component(component: &str) -> Option<String> {
-    if !qid_core::util::has_valid_percent_escapes(component)
-        || component
-            .as_bytes()
-            .iter()
-            .any(|byte| matches!(byte, b'&' | b'='))
-    {
-        return None;
-    }
-    let bytes = component.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'+' => {
-                decoded.push(b' ');
-                index += 1;
-            }
-            b'%' => {
-                let high = (bytes[index + 1] as char).to_digit(16)? as u8;
-                let low = (bytes[index + 2] as char).to_digit(16)? as u8;
-                decoded.push(high << 4 | low);
-                index += 3;
-            }
-            byte => {
-                decoded.push(byte);
-                index += 1;
-            }
-        }
-    }
-    String::from_utf8(decoded).ok()
-}
-
 pub(crate) fn extract_basic_client_auth(headers: &HeaderMap) -> QidResult<Option<BasicClientAuth>> {
     let Some(value) = qid_http::sole_header_value(headers, &AUTHORIZATION)? else {
         return Ok(None);
@@ -1269,8 +1234,8 @@ pub(crate) fn extract_basic_client_auth(headers: &HeaderMap) -> QidResult<Option
         return Ok(None);
     };
     let (Some(client_id), Some(client_secret)) = (
-        decode_basic_form_component(client_id),
-        decode_basic_form_component(client_secret),
+        decode_form_component(client_id),
+        decode_form_component(client_secret),
     ) else {
         return Ok(None);
     };

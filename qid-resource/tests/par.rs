@@ -309,3 +309,31 @@ async fn par_form_decodes_basic_client_credentials() {
             .is_some_and(|request_uri| !request_uri.is_empty())
     );
 }
+
+#[tokio::test]
+async fn par_rejects_duplicate_authorization_headers() {
+    let (app, _state) = setup().await;
+    let valid = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("par-client:secret")
+    );
+    let other = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("par-client:wrong")
+    );
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/oauth2/par")
+        .header("Content-Type", "application/json")
+        .header("Authorization", valid)
+        .header("Authorization", other)
+        .body(Body::from(
+            r#"{"client_id":"par-client","response_type":"code","redirect_uri":"https://app.example.com/callback"}"#,
+        ))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(!body.contains("request_uri"), "issued PAR: {body}");
+}

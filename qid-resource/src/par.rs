@@ -117,7 +117,7 @@ async fn authenticate_par_client<R: Repository>(
     headers: &HeaderMap,
     req: &ParRequestParams,
 ) -> qid_core::error::QidResult<qid_core::models::Client> {
-    let basic_auth = extract_basic_client_auth(headers);
+    let basic_auth = extract_basic_client_auth(headers)?;
     let assertion_client_id = match req.client_assertion.as_deref() {
         Some(assertion) => Some(extract_assertion_client_id(assertion)?),
         None => None,
@@ -241,8 +241,8 @@ fn extract_par_mtls_x5t_s256<R: Repository>(
 ) -> qid_core::error::QidResult<Option<String>> {
     let token = bearer_header(
         headers,
-        header::HeaderName::from_static("x-qid-pep-adapter-authorization"),
-    )
+        &header::HeaderName::from_static("x-qid-pep-adapter-authorization"),
+    )?
     .ok_or_else(|| QidError::Unauthorized {
         message: "PAR mTLS requires authenticated PEP mTLS metadata".to_string(),
     })?;
@@ -274,9 +274,7 @@ fn extract_par_mtls_x5t_s256<R: Repository>(
             message: "invalid or unbound PEP mTLS metadata adapter authentication".to_string(),
         });
     };
-    let x5t_s256 = headers
-        .get(header::HeaderName::from_static("x-qid-mtls-x5t-s256"))
-        .and_then(|value| value.to_str().ok())
+    let x5t_s256 = qid_http::sole_header_value(headers, "x-qid-mtls-x5t-s256")?
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| QidError::Unauthorized {
@@ -290,14 +288,21 @@ fn extract_par_mtls_x5t_s256<R: Repository>(
     Ok(Some(x5t_s256.to_string()))
 }
 
-fn bearer_header(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
-    let value = headers.get(name)?.to_str().ok()?.trim();
-    let (scheme, token) = value.split_once(' ')?;
+fn bearer_header<'a>(
+    headers: &'a HeaderMap,
+    name: &header::HeaderName,
+) -> qid_core::error::QidResult<Option<&'a str>> {
+    let Some(value) = qid_http::sole_header_value(headers, name)? else {
+        return Ok(None);
+    };
+    let Some((scheme, token)) = value.trim().split_once(' ') else {
+        return Ok(None);
+    };
     if !scheme.eq_ignore_ascii_case("Bearer") {
-        return None;
+        return Ok(None);
     }
     let token = token.trim();
-    (!token.is_empty() && !token.contains(' ')).then_some(token)
+    Ok((!token.is_empty() && !token.contains(' ')).then_some(token))
 }
 
 fn verify_par_mtls_thumbprint(
@@ -490,16 +495,29 @@ fn audience_matches(aud: Option<&serde_json::Value>, expected: &str) -> bool {
     }
 }
 
-fn extract_basic_client_auth(headers: &HeaderMap) -> Option<(String, String)> {
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let encoded = value.strip_prefix("Basic ")?;
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .ok()?;
-    let decoded = String::from_utf8(decoded).ok()?;
-    let (client_id, secret) = decoded.split_once(':')?;
-    Some((
-        decode_form_component(client_id)?,
-        decode_form_component(secret)?,
-    ))
+fn extract_basic_client_auth(
+    headers: &HeaderMap,
+) -> qid_core::error::QidResult<Option<(String, String)>> {
+    let Some(value) = qid_http::sole_header_value(headers, &header::AUTHORIZATION)? else {
+        return Ok(None);
+    };
+    let Some(encoded) = value.strip_prefix("Basic ") else {
+        return Ok(None);
+    };
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
+        return Ok(None);
+    };
+    let Ok(decoded) = String::from_utf8(decoded) else {
+        return Ok(None);
+    };
+    let Some((client_id, secret)) = decoded.split_once(':') else {
+        return Ok(None);
+    };
+    let (Some(client_id), Some(secret)) = (
+        decode_form_component(client_id),
+        decode_form_component(secret),
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some((client_id, secret)))
 }

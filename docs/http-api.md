@@ -76,6 +76,11 @@ Every response from the token endpoint, successful or erroneous, carries
 their existing semantics; the client-authentication error values and
 `WWW-Authenticate` behavior are described below.
 
+With HTTP Basic client authentication, qid form-decodes the Base64-decoded
+username and password each exactly once per RFC 6749 §2.3.1 (`+` to space,
+`%XX` to byte, UTF-8 required); malformed escapes or raw `&`/`=` separators
+fail client authentication.
+
 For client-authentication failures at the token endpoint only, qid uses the
 stable error values of RFC 6749 §5.2: `invalid_client` (HTTP 401, with the fixed
 description `Client authentication failed.`), `invalid_request` (HTTP 400, when

@@ -65,6 +65,10 @@ const WRONG_BASIC_CREDENTIALS: &str = "YmFzaWMtY2xpZW50Ondyb25n";
 const VALID_BASIC_CREDENTIALS: &str = "YmFzaWMtY2xpZW50OnNlY3JldA==";
 /// Base64 of `unknown-client:wrong`.
 const UNKNOWN_BASIC_CREDENTIALS: &str = "dW5rbm93bi1jbGllbnQ6d3Jvbmc=";
+/// Base64 of the separately form-encoded `encoded+client&id:p@ss: w+rd%`
+/// components `encoded%2Bclient%26id:p%40ss%3A+w%2Brd%25` (RFC 6749 §2.3.1).
+const FORM_ENCODED_BASIC_CREDENTIALS: &str =
+    "ZW5jb2RlZCUyQmNsaWVudCUyNmlkOnAlNDBzcyUzQSt3JTJCcmQlMjU=";
 
 fn assert_no_store_headers(response: &axum::response::Response) {
     assert_eq!(response.headers()["cache-control"], "no-store");
@@ -1483,6 +1487,32 @@ async fn token_error_response_disables_caching() {
     assert!(
         !response.headers().contains_key("www-authenticate"),
         "with no Authorization header there is no client scheme to challenge"
+    );
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn token_basic_credentials_are_form_decoded_once() {
+    let (app, token_path, state, db) = setup().await;
+    let mut client = client_credentials_client("encoded+client&id", "client_secret_basic");
+    client.client_secret_hash = Some(util::client_secret_hash("p@ss: w+rd%"));
+    state.repo.create_client(&client).await.unwrap();
+
+    let response = post_form_with_authorization(
+        app,
+        &token_path,
+        "grant_type=client_credentials",
+        Some(&format!("Basic {FORM_ENCODED_BASIC_CREDENTIALS}")),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_no_store_headers(&response);
+    let body = json_body(response).await;
+    assert!(
+        body["access_token"]
+            .as_str()
+            .is_some_and(|token| !token.is_empty())
     );
 
     db.close().await;

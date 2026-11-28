@@ -1767,8 +1767,75 @@ async fn token_invalid_jwt_bearer_assertion_uses_invalid_grant() {
                 .as_str()
                 .is_some_and(|text| !text.is_empty())
         );
+        let description = body["error_description"].as_str().unwrap_or_default();
+        assert!(!description.contains("authorization code"), "{description}");
+        assert!(!description.contains("refresh token"), "{description}");
         assert!(body.get("access_token").is_none());
     }
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn token_replayed_jwt_bearer_assertion_uses_invalid_grant() {
+    let mut config = test_helpers::test_config();
+    config.realms[0].protocols.oauth.resource_servers = vec![test_server(
+        "api://jwt-bearer",
+        &["jwt-bearer"],
+        "introspection-client",
+    )];
+    let (app, token_path, state, db) = setup_with_config(config).await;
+    let key = generate_es256("jwt-bearer-replay").unwrap();
+    state
+        .repo
+        .create_client(&jwt_identity_client(
+            "jwt-bearer-replay-client",
+            &key.public_jwk,
+        ))
+        .await
+        .unwrap();
+    let jti = format!(
+        "jwt-bearer-replay-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let assertion_raw = build_jwt_subject_assertion(
+        "jwt-bearer-replay-client",
+        "replay-user",
+        &format!("https://id.example.com{token_path}"),
+        &jti,
+        &key.private_pem,
+        &key.public_jwk,
+    );
+    let assertion = urlencoding::encode(&assertion_raw);
+    let body = format!(
+        "grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer&client_id=jwt-bearer-replay-client&client_secret=secret&assertion={assertion}&audience=api://jwt-bearer&scope=jwt-bearer"
+    );
+
+    let first = post_form(app.clone(), &token_path, body.clone()).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_no_store_headers(&first);
+    let first_body = json_body(first).await;
+    assert!(
+        first_body["access_token"]
+            .as_str()
+            .is_some_and(|token| !token.is_empty())
+    );
+
+    let second = post_form(app, &token_path, body).await;
+    assert_eq!(second.status(), StatusCode::BAD_REQUEST);
+    assert_no_store_headers(&second);
+    let second_body = json_body(second).await;
+    assert_eq!(second_body["error"], "invalid_grant");
+    assert!(second_body.get("access_token").is_none());
+    let description = second_body["error_description"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(!description.is_empty());
+    assert!(!description.contains("authorization code"), "{description}");
+    assert!(!description.contains("refresh token"), "{description}");
 
     db.close().await;
 }

@@ -155,7 +155,7 @@ fn token_error_response<R: Repository>(
             nonce.as_deref(),
             StatusCode::BAD_REQUEST,
             "invalid_grant",
-            "The authorization code or refresh token is invalid, expired, revoked, or does not match the request.",
+            "The presented grant credential is invalid, expired, revoked, or does not match the request.",
             None,
             diagnostic,
         ),
@@ -430,7 +430,10 @@ fn categorize_grant_error(err: QidError) -> TokenEndpointError {
             message.starts_with("failed to decode refresh token: ")
                 || message == "refresh token missing jti"
         }
-        QidError::BadRequest { message } => message == "refresh token missing family_id",
+        QidError::BadRequest { message } => {
+            message == "refresh token missing family_id"
+                || message.starts_with("jwt bearer assertion ")
+        }
         _ => false,
     };
     if invalid_grant_credential {

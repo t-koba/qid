@@ -323,19 +323,11 @@ fn authenticate_risk_adapter<R: Repository>(
 }
 
 fn bearer_token(headers: &HeaderMap) -> QidResult<Option<&str>> {
-    let mut fields = headers.get_all(header::AUTHORIZATION).iter();
-    let Some(field) = fields.next() else {
+    let Some(value) = qid_http::sole_header_value(headers, &header::AUTHORIZATION)? else {
         return Ok(None);
     };
-    if fields.next().is_some() {
-        return Err(QidError::BadRequest {
-            message: "multiple authorization headers are not allowed".to_string(),
-        });
-    }
-    let value = field.to_str().map_err(|_| QidError::BadRequest {
-        message: "authorization header is not valid UTF-8".to_string(),
-    })?;
-    let Some((scheme, token)) = value.trim().split_once(' ') else {
+    let value = value.trim();
+    let Some((scheme, token)) = value.split_once(' ') else {
         return Ok(None);
     };
     if !scheme.eq_ignore_ascii_case("Bearer") {

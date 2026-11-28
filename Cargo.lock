@@ -3996,6 +3996,7 @@ dependencies = [
  "axum",
  "qid-core",
  "qid-crypto",
+ "qid-http",
  "qid-storage",
  "serde",
  "serde_json",

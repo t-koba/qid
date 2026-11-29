@@ -525,6 +525,24 @@ pub struct HttpMessageSignatureKey {
     pub shared_secret: Vec<u8>,
 }
 
+/// Read the single Signature-Input and Signature field lines of a request.
+///
+/// Both are single structured fields in RFC 9421. Selecting the first of
+/// repeated fields would let one component verify a different signature than
+/// another component reads, so ambiguity fails closed.
+fn read_signature_headers(req: &Request) -> Result<(String, String), String> {
+    let missing = || "missing Signature-Input and/or Signature header".to_string();
+    let input = sole_header_value(req.headers(), "signature-input")
+        .map_err(|error| error.message())?
+        .ok_or_else(missing)?
+        .to_owned();
+    let signature = sole_header_value(req.headers(), "signature")
+        .map_err(|error| error.message())?
+        .ok_or_else(missing)?
+        .to_owned();
+    Ok((input, signature))
+}
+
 /// Verify the `Signature-Input` and `Signature` headers on every
 /// request. The middleware is intentionally conservative: it only
 /// recognises HMAC-SHA256 signatures over a proprietary subset of
@@ -534,21 +552,9 @@ pub async fn http_message_signatures_layer(
     req: Request,
     next: Next,
 ) -> Response {
-    let signature_input = req
-        .headers()
-        .get("signature-input")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let signature = req
-        .headers()
-        .get("signature")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let (signature_input, signature) = match (signature_input, signature) {
-        (Some(si), Some(s)) => (si, s),
-        _ => {
-            return unauthorized("missing Signature-Input and/or Signature header");
-        }
+    let (signature_input, signature) = match read_signature_headers(&req) {
+        Ok(headers) => headers,
+        Err(message) => return unauthorized(&message),
     };
     let req = match verify_content_digest_and_rebuild(req, config.require_content_digest).await {
         Ok(req) => req,
@@ -769,9 +775,8 @@ async fn verify_content_digest_and_rebuild(
 
 fn verify_content_digest_header(headers: &HeaderMap, body: &[u8]) -> Result<(), String> {
     use sha2::{Digest, Sha256};
-    let header = headers
-        .get("content-digest")
-        .and_then(|v| v.to_str().ok())
+    let header = sole_header_value(headers, "content-digest")
+        .map_err(|error| error.message())?
         .ok_or_else(|| "content-digest header is required".to_string())?;
     let expected = parse_content_digest_header(header)?;
     let actual = Sha256::digest(body);
@@ -824,10 +829,8 @@ fn build_signature_base(req: &Request, parsed: &ParsedSignatureInput) -> Result<
                 out.push_str(&format!("\"@scheme\": {scheme}"));
             }
             "content-digest" => {
-                let digest = req
-                    .headers()
-                    .get("content-digest")
-                    .and_then(|v| v.to_str().ok())
+                let digest = sole_header_value(req.headers(), "content-digest")
+                    .map_err(|error| error.message())?
                     .unwrap_or("");
                 if digest.is_empty() {
                     return Err("content-digest header is required".to_string());
@@ -1764,6 +1767,45 @@ mod tests {
 
         verify_content_digest_header(&headers, body).unwrap();
         assert!(verify_content_digest_header(&headers, br#"{"ok":false}"#).is_err());
+    }
+
+    #[test]
+    fn duplicate_signature_and_digest_headers_fail_closed() {
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri("https://example.com/path")
+            .header("signature-input", "sig1=(\"@method\")")
+            .header("signature-input", "sig2=(\"@path\")")
+            .header("signature", "sig1=:aGk=:")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let error = read_signature_headers(&req).unwrap_err();
+        assert!(
+            error.contains("multiple signature-input headers"),
+            "unexpected error: {error}"
+        );
+
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri("https://example.com/path")
+            .header("signature-input", "sig1=(\"@method\")")
+            .header("signature", "sig1=:aGk=:")
+            .header("signature", "sig2=:aGk=:")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let error = read_signature_headers(&req).unwrap_err();
+        assert!(
+            error.contains("multiple signature headers"),
+            "unexpected error: {error}"
+        );
+
+        let mut headers = headers(&[("content-digest", "sha-256=:aGk=:")]);
+        headers.append("content-digest", HeaderValue::from_static("sha-256=:aGk=:"));
+        let error = verify_content_digest_header(&headers, b"hi").unwrap_err();
+        assert!(
+            error.contains("multiple content-digest headers"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

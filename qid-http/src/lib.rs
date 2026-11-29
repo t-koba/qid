@@ -164,6 +164,32 @@ pub fn parse_cookie(cookie_header: &str, name: &str) -> Option<String> {
     found.map(str::to_owned)
 }
 
+/// Combine every field line of a list-valued header into one value.
+///
+/// HTTP permits repeated fields of a list-valued header to be recombined with
+/// the delimiter defined by that field. Reading only the first field would
+/// silently discard candidates. A field that is not valid UTF-8 makes the
+/// whole header unusable, so callers can fail closed.
+pub fn combined_header_value(
+    headers: &HeaderMap,
+    name: impl AsHeaderName + Display + Copy,
+    separator: &str,
+) -> QidResult<Option<String>> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    let invalid = || QidError::BadRequest {
+        message: format!("{name} header is not valid UTF-8"),
+    };
+    let mut combined = first.to_str().map_err(|_| invalid())?.to_owned();
+    for value in values {
+        combined.push_str(separator);
+        combined.push_str(value.to_str().map_err(|_| invalid())?);
+    }
+    Ok(Some(combined))
+}
+
 /// Combine every `Cookie` header value into a single header string.
 ///
 /// RFC 6265bis section 4.2.1 permits a user agent to split cookies over
@@ -172,14 +198,9 @@ pub fn parse_cookie(cookie_header: &str, name: &str) -> Option<String> {
 /// hide cookies and let a duplicate name escape `parse_cookie`'s fail-closed
 /// check. Any non-UTF-8 value makes the whole header unusable.
 pub fn combined_cookie_header(headers: &axum::http::HeaderMap) -> Option<String> {
-    let mut values = headers.get_all(axum::http::header::COOKIE).iter();
-    let first = values.next()?.to_str().ok()?;
-    let mut combined = first.to_owned();
-    for value in values {
-        combined.push_str("; ");
-        combined.push_str(value.to_str().ok()?);
-    }
-    Some(combined)
+    combined_header_value(headers, &axum::http::header::COOKIE, "; ")
+        .ok()
+        .flatten()
 }
 
 /// Read a named cookie from the `Cookie` headers of an HTTP request.
@@ -274,6 +295,31 @@ mod tests {
         assert_eq!(basic_credentials("Bearer abc"), None);
         assert_eq!(basic_credentials("Basic"), None);
         assert_eq!(basic_credentials("Basic "), None);
+    }
+
+    #[test]
+    fn combined_header_value_recombines_list_fields_and_fails_closed() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(combined_header_value(&headers, &COOKIE, ", "), Ok(None));
+
+        headers.insert(COOKIE, HeaderValue::from_static("first"));
+        assert_eq!(
+            combined_header_value(&headers, &COOKIE, ", ")
+                .unwrap()
+                .as_deref(),
+            Some("first")
+        );
+
+        headers.append(COOKIE, HeaderValue::from_static("second"));
+        assert_eq!(
+            combined_header_value(&headers, &COOKIE, ", ")
+                .unwrap()
+                .as_deref(),
+            Some("first, second")
+        );
+
+        headers.append(COOKIE, HeaderValue::from_bytes(b"\xff").unwrap());
+        assert!(combined_header_value(&headers, &COOKIE, ", ").is_err());
     }
 
     #[test]

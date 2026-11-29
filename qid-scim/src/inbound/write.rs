@@ -61,13 +61,11 @@ impl Condition {
         realm_id: String,
         headers: &axum::http::HeaderMap,
     ) -> WriteResult<Option<Self>> {
-        headers
-            .get(axum::http::header::IF_MATCH)
-            .map(|value| {
-                let version = value.to_str().map_err(|_| WriteError::PreconditionFailed)?;
-                Ok(Self::new(realm_id, version))
-            })
-            .transpose()
+        match qid_http::combined_header_value(headers, &axum::http::header::IF_MATCH, ", ") {
+            Ok(Some(version)) => Ok(Some(Self::new(realm_id, &version))),
+            Ok(None) => Ok(None),
+            Err(_) => Err(WriteError::PreconditionFailed),
+        }
     }
 
     pub(super) fn matches_user(&self, user: &qid_core::models::ScimUser) -> bool {

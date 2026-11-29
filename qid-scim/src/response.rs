@@ -117,13 +117,11 @@ pub(crate) fn check_if_match(
     headers: &HeaderMap,
     current_version: &str,
 ) -> Result<(), &'static str> {
-    let Some(value) = headers.get(IF_MATCH) else {
-        return Ok(());
-    };
-    let Ok(value) = value.to_str() else {
-        return Err("invalid If-Match header");
-    };
-    check_resource_version(value, current_version)
+    match qid_http::combined_header_value(headers, &IF_MATCH, ", ") {
+        Ok(Some(value)) => check_resource_version(&value, current_version),
+        Ok(None) => Ok(()),
+        Err(_) => Err("invalid If-Match header"),
+    }
 }
 
 /// Shared matching rules for individual If-Match and Bulk version preconditions.

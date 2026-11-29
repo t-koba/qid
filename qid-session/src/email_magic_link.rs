@@ -8,10 +8,12 @@ use axum::{
     response::{Html, IntoResponse, Response},
 };
 use qid_core::{
+    error::QidError,
     models::CiamVerificationChallengeRecord,
     notification::{NotificationChannel, NotificationRequest},
     state::SharedState,
     util::now_seconds,
+    web::JsonObject,
 };
 use qid_storage::prelude::*;
 use serde::Deserialize;
@@ -47,7 +49,7 @@ pub(crate) async fn send<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     Path(realm): Path<String>,
     headers: HeaderMap,
-    Json(req): Json<SendRequest>,
+    JsonObject(req): JsonObject<SendRequest>,
 ) -> Response {
     let binding = binding(&headers).unwrap_or_else(random_secret);
     // The cookie and body have the same shape for all eligibility outcomes.
@@ -249,9 +251,9 @@ pub(crate) async fn verify<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     Path(realm): Path<String>,
     headers: HeaderMap,
-    request: Result<Json<VerifyRequest>, axum::extract::rejection::JsonRejection>,
+    request: Result<JsonObject<VerifyRequest>, QidError>,
 ) -> Response {
-    let Ok(Json(req)) = request else {
+    let Ok(JsonObject(req)) = request else {
         return invalid();
     };
     let Some(runtime) = state.realm(&realm).filter(|r| r.email_magic_link.enabled) else {

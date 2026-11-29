@@ -42,11 +42,8 @@ pub async fn request_id_layer(req: Request, next: Next) -> Response {
 }
 
 fn request_id_from_headers(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("x-request-id")
-        .and_then(header_to_str)
-        .filter(|value| valid_request_id(value))
-        .map(ToOwned::to_owned)
+    let value = sole_header_value(headers, "x-request-id").ok().flatten()?;
+    valid_request_id(value).then(|| value.to_owned())
 }
 
 fn new_request_id() -> String {
@@ -416,10 +413,6 @@ fn same_origin(
     };
     candidate.authority.port_u16().unwrap_or(default_port)
         == expected_authority.port_u16().unwrap_or(default_port)
-}
-
-fn header_to_str(value: &HeaderValue) -> Option<&str> {
-    value.to_str().ok().filter(|value| !value.is_empty())
 }
 
 /// Supply a strict default CSP, preserving a handler's explicit policy.
@@ -1667,6 +1660,16 @@ mod tests {
             let headers = headers(&[("x-request-id", value)]);
             assert_eq!(request_id_from_headers(&headers).as_deref(), Some(value));
         }
+    }
+
+    #[test]
+    fn request_id_ignores_duplicate_field_lines() {
+        let mut headers = headers(&[("x-request-id", "first")]);
+        headers.append("x-request-id", HeaderValue::from_static("second"));
+        assert!(
+            request_id_from_headers(&headers).is_none(),
+            "an ambiguous request ID must not be echoed or logged"
+        );
     }
 
     #[tokio::test]

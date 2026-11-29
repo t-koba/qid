@@ -14,6 +14,8 @@ pub mod middleware;
 pub mod ratelimit;
 pub mod security_headers;
 
+pub use qid_core::web::sole_header_value;
+
 pub use middleware::{
     CsrfConfig, cors_layer, csp_headers_layer, csrf_protection_layer, hsts_layer,
     is_csrf_exempt_path, security_headers_middleware, zero_rtt_rejection_layer,
@@ -220,32 +222,6 @@ pub fn basic_credentials(value: &str) -> Option<&str> {
     }
     let credentials = credentials.trim_start_matches(' ');
     (!credentials.is_empty()).then_some(credentials)
-}
-
-/// Return the sole value of a request header, failing closed when the field
-/// set is ambiguous.
-///
-/// Absence is `Ok(None)` so optional credentials keep their own missing-value
-/// handling; more than one field and any non-UTF-8 value are errors. RFC 6749
-/// section 2.3 forbids using more than one client authentication method per
-/// request, so selecting the first value would hide a second credential.
-/// Callers map the error to the `QidError` variant used by their surface.
-pub fn sole_header_value(
-    headers: &HeaderMap,
-    name: impl AsHeaderName + Display + Copy,
-) -> QidResult<Option<&str>> {
-    let mut values = headers.get_all(name).iter();
-    let Some(value) = values.next() else {
-        return Ok(None);
-    };
-    if values.next().is_some() {
-        return Err(QidError::BadRequest {
-            message: format!("multiple {name} headers are not allowed"),
-        });
-    }
-    value.to_str().map(Some).map_err(|_| QidError::BadRequest {
-        message: format!("{name} header is not valid UTF-8"),
-    })
 }
 
 #[cfg(test)]

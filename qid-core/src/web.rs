@@ -2,11 +2,12 @@
 
 use axum::body::Bytes;
 use axum::extract::FromRequest;
-use axum::http::Request;
+use axum::http::{HeaderMap, Request, header::AsHeaderName};
 use serde::de::{DeserializeOwned, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::fmt;
+use std::fmt::Display;
 
-use crate::error::QidError;
+use crate::error::{QidError, QidResult};
 
 /// Deserialize a JSON value, rejecting duplicate object member names at any depth.
 ///
@@ -101,6 +102,41 @@ impl<'de> Visitor<'de> for StrictValueVisitor {
     }
 }
 
+/// Return the sole value of a request header, failing closed when the field
+/// set is ambiguous.
+pub fn sole_header_value(
+    headers: &HeaderMap,
+    name: impl AsHeaderName + Display + Copy,
+) -> QidResult<Option<&str>> {
+    let mut values = headers.get_all(name).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(QidError::BadRequest {
+            message: format!("multiple {name} headers are not allowed"),
+        });
+    }
+    value.to_str().map(Some).map_err(|_| QidError::BadRequest {
+        message: format!("{name} header is not valid UTF-8"),
+    })
+}
+
+/// Match axum's JSON media-type rule: `application/json` or an
+/// `application/*+json` structured suffix, with case-insensitive names.
+pub fn is_json_media_type(value: &str) -> bool {
+    let essence = value
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    essence == "application/json"
+        || essence
+            .strip_prefix("application/")
+            .is_some_and(|suffix| suffix.ends_with("+json"))
+}
+
 /// Require a JSON object body.
 ///
 /// A JSON array is deserialized positionally onto the fields of a derived
@@ -144,6 +180,18 @@ where
         req: Request<axum::body::Body>,
         state: &S,
     ) -> Result<Self, Self::Rejection> {
+        let (parts, body) = req.into_parts();
+        let media_type = sole_header_value(&parts.headers, "content-type")?
+            .ok_or_else(|| QidError::BadRequest {
+                message: "application/json required".to_string(),
+            })?
+            .to_owned();
+        if !is_json_media_type(&media_type) {
+            return Err(QidError::BadRequest {
+                message: "application/json required".to_string(),
+            });
+        }
+        let req = Request::from_parts(parts, body);
         let bytes =
             Bytes::from_request(req, state)
                 .await
@@ -225,5 +273,64 @@ mod tests {
         assert_eq!(left["nested"]["x"], true);
         assert_eq!(left["nested"]["y"][1], "two");
         assert!(left["nested"]["y"][2].is_null());
+    }
+}
+
+#[cfg(test)]
+mod media_type_tests {
+    use super::{JsonObject, is_json_media_type};
+    use axum::body::Body;
+    use axum::extract::FromRequest;
+    use axum::http::{HeaderValue, Request, header::CONTENT_TYPE};
+
+    #[tokio::test]
+    async fn json_object_requires_a_json_media_type() {
+        for (media_type, accepted) in [
+            ("application/json", true),
+            ("Application/SCIM+JSON; charset=utf-8", true),
+            ("text/plain", false),
+        ] {
+            let mut request = Request::new(Body::from(r#"{"ok":true}"#));
+            request
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_str(media_type).unwrap());
+            let result = JsonObject::<serde_json::Value>::from_request(request, &()).await;
+            assert_eq!(result.is_ok(), accepted, "media type: {media_type}");
+        }
+    }
+
+    #[tokio::test]
+    async fn json_object_rejects_missing_and_ambiguous_media_types() {
+        let missing = JsonObject::<serde_json::Value>::from_request(
+            Request::new(Body::from(r#"{"ok":true}"#)),
+            &(),
+        )
+        .await
+        .expect_err("missing Content-Type must fail closed");
+        assert!(missing.to_string().contains("application/json required"));
+
+        let mut request = Request::new(Body::from(r#"{"ok":true}"#));
+        request
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        request
+            .headers_mut()
+            .append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let ambiguous = JsonObject::<serde_json::Value>::from_request(request, &())
+            .await
+            .expect_err("duplicate Content-Type must fail closed");
+        assert!(
+            ambiguous
+                .to_string()
+                .contains("multiple content-type headers")
+        );
+    }
+
+    #[test]
+    fn json_media_type_matches_axum_case_insensitively() {
+        assert!(is_json_media_type("APPLICATION/JSON"));
+        assert!(is_json_media_type("application/scim+json;charset=utf-8"));
+        assert!(!is_json_media_type("application/jsonx"));
+        assert!(!is_json_media_type("text/json"));
     }
 }

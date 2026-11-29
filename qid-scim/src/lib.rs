@@ -32,7 +32,10 @@ use axum::{
     routing::{get, post},
 };
 use qid_core::state::SharedState;
-use qid_core::{tenant::RealmId, web::JsonObject};
+use qid_core::{
+    tenant::RealmId,
+    web::{JsonObject, is_json_media_type},
+};
 use qid_http::sole_header_value;
 use qid_storage::{ScimDeviceRecord, ScimEventSubscriptionRecord, prelude::*};
 use std::sync::Arc;
@@ -131,17 +134,7 @@ async fn require_json_media_type(request: Request, next: Next) -> Response {
         let Some(value) = value else {
             return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
         };
-        let essence = value
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        let is_json = essence == "application/json"
-            || essence
-                .strip_prefix("application/")
-                .is_some_and(|suffix| suffix.ends_with("+json"));
-        if !is_json {
+        if !is_json_media_type(value) {
             return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
         }
     }

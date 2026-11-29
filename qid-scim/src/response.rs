@@ -129,14 +129,71 @@ pub(crate) fn check_resource_version(
     value: &str,
     current_version: &str,
 ) -> Result<(), &'static str> {
-    if value
-        .split(',')
-        .map(str::trim)
-        .any(|candidate| candidate == "*" || candidate == current_version)
-    {
+    let value = value.trim();
+    if value == "*" {
+        return Ok(());
+    }
+    if parse_entity_tag_list(value)?.contains(&current_version) {
         Ok(())
     } else {
         Err("SCIM resource version mismatch")
+    }
+}
+
+/// Parse a complete `#entity-tag` list. A comma inside an opaque tag is data,
+/// and the wildcard is only valid as the whole condition (RFC 9110 §13.1.1).
+fn parse_entity_tag_list(value: &str) -> Result<Vec<&str>, &'static str> {
+    const INVALID: &str = "invalid If-Match header";
+    let bytes = value.as_bytes();
+    let mut tags = Vec::new();
+    let mut index = 0;
+    loop {
+        while bytes
+            .get(index)
+            .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+        {
+            index += 1;
+        }
+        if index == bytes.len() {
+            return Ok(tags);
+        }
+        if bytes[index] == b',' {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        if bytes[index..].starts_with(b"W/") {
+            index += 2;
+        }
+        if bytes.get(index) != Some(&b'"') {
+            return Err(INVALID);
+        }
+        index += 1;
+        while let Some(&byte) = bytes.get(index) {
+            if byte == b'"' {
+                break;
+            }
+            if !(byte == 0x21 || (0x23..=0x7e).contains(&byte) || byte >= 0x80) {
+                return Err(INVALID);
+            }
+            index += 1;
+        }
+        if bytes.get(index) != Some(&b'"') {
+            return Err(INVALID);
+        }
+        index += 1;
+        tags.push(&value[start..index]);
+        while bytes
+            .get(index)
+            .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+        {
+            index += 1;
+        }
+        match bytes.get(index) {
+            None => return Ok(tags),
+            Some(b',') => index += 1,
+            Some(_) => return Err(INVALID),
+        }
     }
 }
 
@@ -297,6 +354,32 @@ mod tests {
             deprovisioned_at,
             active: true,
         }
+    }
+
+    #[test]
+    fn if_match_rejects_mixed_wildcards_and_quoted_commas() {
+        let version = "W/\"current\"";
+        assert_eq!(
+            check_resource_version("*, W/\"current\"", version),
+            Err("invalid If-Match header")
+        );
+        assert_eq!(
+            check_resource_version("W/\"current\", *", version),
+            Err("invalid If-Match header")
+        );
+        assert_eq!(
+            check_resource_version("W/\"a,b\", W/\"current\"", version),
+            Ok(())
+        );
+        assert_eq!(
+            check_resource_version("W/\"a,b\"", "W/\"a\""),
+            Err("SCIM resource version mismatch")
+        );
+        assert_eq!(check_resource_version("*", version), Ok(()));
+        assert_eq!(
+            check_resource_version(" , W/\"current\", ", version),
+            Ok(())
+        );
     }
 
     #[test]

@@ -62,7 +62,7 @@ Routes below are installed for OAuth. When `server.http_message_signatures.enabl
 | `POST` | configurable `introspect`, default `/oauth2/introspect` | Token introspection (RFC 7662). Requires confidential-client authentication before the token is examined; fails closed with 401 when no OAuth resource server authorizes the caller. |
 | `POST` | configurable `revoke`, default `/oauth2/revoke` | Token revocation. |
 | `POST` | configurable `dynamic_client_registration`, default `/oauth2/register` | Dynamic client registration. A client id the realm already holds is refused, and so is a client id another realm the deployment serves holds, because such an id names no single client. |
-| `GET, PUT, DELETE` | configurable `dynamic_client_registration_management`, default `/oauth2/register/:client_id` | DCR management. |
+| `GET, PUT, DELETE` | configurable `dynamic_client_registration_management`, default `/oauth2/register/:client_id` | DCR management. RATs expire one hour after issue; a successful GET/PUT can return a fresh RAT, which clients should retain. An expired public client cannot reuse or delete its registration until it is removed by other means, and re-registering creates a separate registration with a fresh client id rather than reclaiming the old one. |
 | `POST` | configurable `device_authorization`, default `/oauth2/device_authorization` | Device authorization. |
 | `POST` | `<device_authorization>/approve` | Device flow approval. |
 | `GET` | configurable `device_verification`, default `/oauth2/device` | Device verification interaction page. |

@@ -199,6 +199,9 @@ async fn body(response: Response) -> String {
     String::from_utf8(to_bytes(response.into_body(), 8192).await.unwrap().to_vec()).unwrap()
 }
 async fn post(app: &Router, path: &str, cookie: Option<&str>, data: Value) -> Response {
+    post_raw(app, path, cookie, &data.to_string()).await
+}
+async fn post_raw(app: &Router, path: &str, cookie: Option<&str>, data: &str) -> Response {
     let mut req = Request::builder()
         .method("POST")
         .uri(path)
@@ -207,7 +210,7 @@ async fn post(app: &Router, path: &str, cookie: Option<&str>, data: Value) -> Re
         req = req.header(header::COOKIE, cookie);
     }
     app.clone()
-        .oneshot(req.body(Body::from(data.to_string())).unwrap())
+        .oneshot(req.body(Body::from(data.to_owned())).unwrap())
         .await
         .unwrap()
 }
@@ -579,4 +582,54 @@ async fn session_failure_does_not_revive_recovery_code() {
     pool.close().await;
     drop(f);
     Arc::try_unwrap(repo).ok().unwrap().close().await;
+}
+
+#[tokio::test]
+async fn duplicate_json_members_never_issue_or_redeem_sms_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Arc::new(
+        FileRepository::new(dir.path().join("store.json").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    let f = Fixture::new(repo, config()).await;
+
+    let response = post_raw(
+        &f.app,
+        &path("test", "send"),
+        None,
+        r#"{"user_id":"alice","user_id":"bob"}"#,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(body(response).await, "{\"status\":\"recovery_failed\"}");
+    assert!(f.delivery.requests.lock().unwrap().is_empty());
+
+    let (browser, credential) = f.issue().await;
+    let original = f.record(&credential).await;
+    let code = credential["code"].as_str().unwrap();
+    let wrong_code = if code == "00000000" {
+        "11111111"
+    } else {
+        "00000000"
+    };
+    let duplicate = format!(
+        r#"{{"user_id":"alice","user_id":"bob","challenge_id":{},"code":"{}","code":"{}"}}"#,
+        serde_json::to_string(&original.id).unwrap(),
+        wrong_code,
+        code
+    );
+    let response = post_raw(&f.app, &path("test", "redeem"), Some(&browser), &duplicate).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body(response).await, "{\"status\":\"recovery_failed\"}");
+    assert_eq!(f.record(&credential).await, original);
+    assert!(
+        f.state
+            .repo
+            .list_sessions("test", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

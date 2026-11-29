@@ -12,11 +12,13 @@ use axum::{
 };
 use qid_core::{
     config::SMS_RECOVERY_BINDING_COOKIE_NAME as COOKIE,
+    error::QidError,
     models::CiamVerificationChallengeRecord,
     notification::{NotificationChannel, NotificationRequest},
     plan::RuntimeRealm,
     state::SharedState,
     util::now_seconds,
+    web::JsonObject,
 };
 use qid_storage::prelude::*;
 use rand::{Rng, rngs::OsRng};
@@ -74,9 +76,9 @@ pub(crate) async fn send<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     Path(realm): Path<String>,
     headers: HeaderMap,
-    request: Result<Json<SendRequest>, axum::extract::rejection::JsonRejection>,
+    request: Result<JsonObject<SendRequest>, QidError>,
 ) -> Response {
-    let Ok(Json(req)) = request else {
+    let Ok(JsonObject(req)) = request else {
         return invalid();
     };
     let binding = binding(&headers).unwrap_or_else(random_secret);
@@ -166,9 +168,9 @@ pub(crate) async fn redeem<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     Path(realm): Path<String>,
     headers: HeaderMap,
-    request: Result<Json<RedeemRequest>, axum::extract::rejection::JsonRejection>,
+    request: Result<JsonObject<RedeemRequest>, QidError>,
 ) -> Response {
-    let Ok(Json(req)) = request else {
+    let Ok(JsonObject(req)) = request else {
         return invalid();
     };
     let Some(runtime) = available(&state, &realm) else {

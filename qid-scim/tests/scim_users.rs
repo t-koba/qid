@@ -3185,3 +3185,21 @@ async fn group_external_id_round_trips_filters_and_rejects_malformed_values() {
     drop(repo);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
+
+#[tokio::test]
+async fn scim_rejects_duplicate_json_members_at_intake() {
+    let app = setup().await;
+    for body in [
+        r#"{"realm":"corp","userName":"first","userName":"second"}"#,
+        r#"{"realm":"corp","userName":"alice","name":{"givenName":"A","givenName":"B"}}"#,
+    ] {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/scim/v2/Users")
+            .header("Content-Type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+}

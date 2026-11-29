@@ -1,6 +1,5 @@
 use super::write::{Condition, WriteError, WriteResult};
 use axum::{
-    Json,
     extract::{Extension, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
@@ -11,6 +10,7 @@ use qid_core::{
     models::ScimUser,
     state::SharedState,
     tenant::RealmId,
+    web::JsonObject,
 };
 use qid_storage::{ScimMutation, prelude::*};
 use std::sync::Arc;
@@ -133,7 +133,7 @@ pub(crate) fn scim_cursor_secret<R: Repository>(
 pub(crate) async fn create_user<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
-    Json(raw): Json<serde_json::Value>,
+    JsonObject(raw): JsonObject<serde_json::Value>,
 ) -> impl IntoResponse {
     metrics::counter!("qid_scim_operations_total", "operation" => "create_user").increment(1);
     let mut req = parse_body!(raw, super::parse_create_user);
@@ -197,7 +197,7 @@ pub(crate) async fn replace_user<R: Repository>(
     context: Option<Extension<ScimRequestContext>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(raw): Json<serde_json::Value>,
+    JsonObject(raw): JsonObject<serde_json::Value>,
 ) -> impl IntoResponse {
     metrics::counter!("qid_scim_operations_total", "operation" => "replace_user").increment(1);
     let existing = match super::write::checked_resource(
@@ -280,7 +280,7 @@ pub(crate) async fn patch_user<R: Repository>(
     context: Option<Extension<ScimRequestContext>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(raw): Json<serde_json::Value>,
+    JsonObject(raw): JsonObject<serde_json::Value>,
 ) -> impl IntoResponse {
     metrics::counter!("qid_scim_operations_total", "operation" => "patch_user").increment(1);
     let req = parse_body!(raw, |body| super::parse_object::<PatchRequest>(

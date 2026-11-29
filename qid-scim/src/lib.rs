@@ -31,7 +31,7 @@ use axum::{
     routing::{get, post},
 };
 use qid_core::state::SharedState;
-use qid_core::tenant::RealmId;
+use qid_core::{tenant::RealmId, web::JsonObject};
 use qid_storage::{ScimDeviceRecord, ScimEventSubscriptionRecord, prelude::*};
 use std::sync::Arc;
 
@@ -179,7 +179,7 @@ async fn list_devices<R: Repository>(
 async fn create_device<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
-    Json(raw): Json<serde_json::Value>,
+    JsonObject(raw): JsonObject<serde_json::Value>,
 ) -> impl IntoResponse {
     let req = match inbound::parse_create_device(raw) {
         Ok(req) => req,
@@ -299,7 +299,7 @@ async fn list_event_subscriptions<R: Repository>(
 async fn create_event_subscription<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
-    Json(raw): Json<serde_json::Value>,
+    JsonObject(raw): JsonObject<serde_json::Value>,
 ) -> impl IntoResponse {
     let req = match inbound::parse_create_event_subscription(raw) {
         Ok(req) => req,

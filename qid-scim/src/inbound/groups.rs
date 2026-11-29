@@ -1,6 +1,5 @@
 use super::write::{Condition, WriteError, WriteResult};
 use axum::{
-    Json,
     extract::{Extension, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
@@ -10,6 +9,7 @@ use qid_core::{
     models::ScimGroup,
     state::SharedState,
     tenant::RealmId,
+    web::JsonObject,
 };
 use qid_storage::{ScimMutation, prelude::*};
 use std::sync::Arc;
@@ -73,7 +73,7 @@ pub(crate) async fn list_groups<R: Repository>(
 pub(crate) async fn create_group<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
-    Json(raw): Json<serde_json::Value>,
+    JsonObject(raw): JsonObject<serde_json::Value>,
 ) -> impl IntoResponse {
     metrics::counter!("qid_scim_operations_total", "operation" => "create_group").increment(1);
     let mut req = parse_body!(raw, super::parse_create_group);
@@ -124,7 +124,7 @@ pub(crate) async fn replace_group<R: Repository>(
     context: Option<Extension<ScimRequestContext>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(raw): Json<serde_json::Value>,
+    JsonObject(raw): JsonObject<serde_json::Value>,
 ) -> impl IntoResponse {
     metrics::counter!("qid_scim_operations_total", "operation" => "replace_group").increment(1);
     let mut req = parse_body!(raw, super::parse_create_group);
@@ -183,7 +183,7 @@ pub(crate) async fn patch_group<R: Repository>(
     context: Option<Extension<ScimRequestContext>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(raw): Json<serde_json::Value>,
+    JsonObject(raw): JsonObject<serde_json::Value>,
 ) -> impl IntoResponse {
     metrics::counter!("qid_scim_operations_total", "operation" => "patch_group").increment(1);
     let req = parse_body!(raw, |body| super::parse_object::<PatchRequest>(

@@ -3,7 +3,7 @@ use axum::{
     extract::{Extension, State},
     response::IntoResponse,
 };
-use qid_core::state::SharedState;
+use qid_core::{state::SharedState, web::JsonObject};
 use qid_storage::prelude::*;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -43,7 +43,7 @@ pub(crate) struct BulkOperation {
 pub(crate) async fn bulk<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
-    Json(raw): Json<serde_json::Value>,
+    JsonObject(raw): JsonObject<serde_json::Value>,
 ) -> impl IntoResponse {
     metrics::counter!("qid_scim_operations_total", "operation" => "bulk").increment(1);
     let req = parse_body!(raw, |body| super::parse_object::<BulkRequest>(

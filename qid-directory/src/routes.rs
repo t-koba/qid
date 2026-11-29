@@ -1,7 +1,7 @@
 use super::*;
 use axum::{
     extract::{Path, Query, Request, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::Response,
     routing::{get, post},
 };
@@ -446,10 +446,9 @@ async fn receive_hr<R: Repository>(
             .into_response();
     }
     let limits = provider.webhook.clone().unwrap_or_default();
-    let is_json = request
-        .headers()
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
+    let is_json = qid_http::sole_header_value(request.headers(), &header::CONTENT_TYPE)
+        .ok()
+        .flatten()
         .and_then(|value| value.split(';').next())
         .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"));
     if !is_json {

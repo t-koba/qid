@@ -3,7 +3,7 @@
 use axum::{
     Router,
     body::Body,
-    http::{Request, StatusCode},
+    http::{HeaderValue, Request, StatusCode, header},
 };
 use http_body_util::BodyExt;
 use qid_core::{
@@ -193,16 +193,29 @@ impl Fixture {
         )
         .await
     }
-    async fn post_as(&self, body: &str, content_type: &str) -> (StatusCode, Value) {
-        let request = Request::post("/directory/v1/providers/hr/hr?realm=test")
-            .header("content-type", content_type)
-            .header("x-qid-admin-session-id", &self.session)
-            .body(body.to_owned())
+    async fn post_with_content_types(
+        &self,
+        body: &str,
+        content_types: impl IntoIterator<Item = HeaderValue>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::post("/directory/v1/providers/hr/hr?realm=test")
+            .header("x-qid-admin-session-id", &self.session);
+        for value in content_types {
+            request = request.header(header::CONTENT_TYPE, value);
+        }
+        let response = self
+            .app
+            .clone()
+            .oneshot(request.body(body.to_owned()).unwrap())
+            .await
             .unwrap();
-        let response = self.app.clone().oneshot(request).await.unwrap();
         let status = response.status();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&body).unwrap())
+    }
+    async fn post_as(&self, body: &str, content_type: &str) -> (StatusCode, Value) {
+        self.post_with_content_types(body, [HeaderValue::from_str(content_type).unwrap()])
+            .await
     }
     async fn assert_empty(&self) {
         assert!(
@@ -501,6 +514,37 @@ async fn hr_route_rejects_unknown_authority_fields_and_bounds_before_preflight()
     let mut raw = body(1, vec![]);
     raw.push_str(&" ".repeat(2 * 1024 * 1024));
     assert_eq!(f.post(&raw).await.0, StatusCode::OK);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn hr_route_rejects_ambiguous_content_type_before_any_effects() {
+    let f = Fixture::new(false, |_| {}).await;
+    let payload = body(1, vec![record("employee", "joiner")]);
+    for content_types in [
+        vec![
+            HeaderValue::from_static("application/json"),
+            HeaderValue::from_static("text/plain"),
+        ],
+        vec![HeaderValue::from_bytes(b"application/json\xff").unwrap()],
+    ] {
+        let (status, error) = f.post_with_content_types(&payload, content_types).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(
+            error["error"],
+            "application/json required; no changes applied"
+        );
+        f.assert_empty().await;
+    }
+    // Media-type parameters and casing remain acceptable.
+    let (status, result) = f
+        .post_with_content_types(
+            &payload,
+            [HeaderValue::from_static("APPLICATION/JSON; charset=utf-8")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["created"], 1);
     f.close().await;
 }
 

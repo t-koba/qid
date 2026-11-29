@@ -2653,7 +2653,10 @@ async fn mtls_client_credentials_rejects_unregistered_thumbprint() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
-async fn assert_mtls_client_credentials_accepts_authenticated_pep_metadata(client_id: &str) {
+async fn assert_mtls_client_credentials_with_pep_metadata(
+    client_id: &str,
+    duplicate_thumbprint: bool,
+) {
     let mut config = test_helpers::test_config();
     config.realms[0].protocols.oauth.mtls.enabled = true;
     config.realms[0].pep_registrations.enabled = true;
@@ -2674,7 +2677,7 @@ async fn assert_mtls_client_credentials_accepts_authenticated_pep_metadata(clien
         registered_thumbprint,
     );
 
-    let request = Request::builder()
+    let mut builder = Request::builder()
         .method(Method::POST)
         .uri(&token_path)
         .header("Content-Type", "application/x-www-form-urlencoded")
@@ -2682,13 +2685,21 @@ async fn assert_mtls_client_credentials_accepts_authenticated_pep_metadata(clien
             "x-qid-pep-adapter-authorization",
             format!("Bearer {adapter_auth}"),
         )
-        .header("x-qid-mtls-x5t-s256", registered_thumbprint)
+        .header("x-qid-mtls-x5t-s256", registered_thumbprint);
+    if duplicate_thumbprint {
+        builder = builder.header("x-qid-mtls-x5t-s256", "forged-certificate");
+    }
+    let request = builder
         .body(Body::from(format!(
             "grant_type=client_credentials&client_id={client_id}&scope=api"
         )))
         .unwrap();
 
     let response = app.oneshot(request).await.unwrap();
+    if duplicate_thumbprint {
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        return;
+    }
     assert_eq!(response.status(), StatusCode::OK);
     let json = json_body(response).await;
     assert_eq!(json["token_type"], "Bearer");
@@ -2700,13 +2711,17 @@ async fn assert_mtls_client_credentials_accepts_authenticated_pep_metadata(clien
 
 #[tokio::test]
 async fn mtls_client_credentials_accepts_authenticated_pep_metadata() {
-    assert_mtls_client_credentials_accepts_authenticated_pep_metadata("mtls-client").await;
+    assert_mtls_client_credentials_with_pep_metadata("mtls-client", false).await;
 }
 
 #[tokio::test]
 async fn self_signed_mtls_client_credentials_accepts_authenticated_pep_metadata() {
-    assert_mtls_client_credentials_accepts_authenticated_pep_metadata("self-signed-mtls-client")
-        .await;
+    assert_mtls_client_credentials_with_pep_metadata("self-signed-mtls-client", false).await;
+}
+
+#[tokio::test]
+async fn mtls_client_credentials_rejects_duplicate_thumbprint_headers() {
+    assert_mtls_client_credentials_with_pep_metadata("mtls-client", true).await;
 }
 
 #[tokio::test]

@@ -93,9 +93,10 @@ pub fn extract_mtls_x5t_s256<R: Repository>(
             message: "invalid or unbound PEP mTLS metadata adapter authentication".to_string(),
         });
     };
-    let x5t_s256 = headers
-        .get(MTLS_THUMBPRINT_HEADER)
-        .and_then(|value| value.to_str().ok())
+    let x5t_s256 = qid_http::sole_header_value(headers, MTLS_THUMBPRINT_HEADER)
+        .map_err(|_| QidError::Unauthorized {
+            message: "authenticated PEP mTLS metadata has ambiguous x5t#S256".to_string(),
+        })?
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| QidError::Unauthorized {
@@ -113,14 +114,15 @@ fn authenticated_native_thumbprint<R: Repository>(
     headers: &HeaderMap,
     state: &SharedState<R>,
 ) -> QidResult<Option<String>> {
-    let thumbprint = headers
-        .get(NATIVE_MTLS_THUMBPRINT_HEADER)
-        .and_then(|value| value.to_str().ok())
+    let invalid = || QidError::Unauthorized {
+        message: "invalid native mTLS peer metadata".to_string(),
+    };
+    let thumbprint = qid_http::sole_header_value(headers, NATIVE_MTLS_THUMBPRINT_HEADER)
+        .map_err(|_| invalid())?
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let proof = headers
-        .get(NATIVE_MTLS_PROOF_HEADER)
-        .and_then(|value| value.to_str().ok())
+    let proof = qid_http::sole_header_value(headers, NATIVE_MTLS_PROOF_HEADER)
+        .map_err(|_| invalid())?
         .map(str::trim)
         .filter(|value| !value.is_empty());
 

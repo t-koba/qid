@@ -81,7 +81,10 @@ form-decodes the Base64-decoded username and password each exactly once per
 RFC 6749 §2.3.1 (`+` to space, `%XX` to byte, UTF-8 required); malformed
 escapes or raw `&`/`=` separators fail client authentication. Duplicate
 `Authorization` fields are rejected at both the token and PAR endpoints, as are
-duplicate PAR PEP mTLS metadata fields.
+duplicate PAR PEP mTLS metadata fields. Token and introspection mTLS headers
+(`x-qid-mtls-x5t-s256`, `x-qid-native-mtls-x5t-s256`,
+`x-qid-native-mtls-proof`) must each appear exactly once with a UTF-8 value;
+duplicate or non-UTF-8 field lines are rejected.
 
 For client-authentication failures at the token endpoint only, qid uses the
 stable error values of RFC 6749 §5.2: `invalid_client` (HTTP 401, with the fixed

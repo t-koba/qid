@@ -160,15 +160,17 @@ jobs:
             "https://repo1.maven.org/maven2/org/bouncycastle"
           )
           for artifact in bcprov-jdk18on bcutil-jdk18on bctls-jdk18on; do
-            rm -f "$dir/$artifact.jar"
+            downloaded=false
             for base in "${bases[@]}"; do
+              rm -f "$dir/$artifact.jar"
               if curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 \
                 "$base/$artifact/$BC_VERSION/$artifact-$BC_VERSION.jar" \
                 -o "$dir/$artifact.jar"; then
+                downloaded=true
                 break
               fi
             done
-            if ! test -s "$dir/$artifact.jar"; then
+            if [[ "$downloaded" != true || ! -s "$dir/$artifact.jar" ]]; then
               echo "unable to download $artifact-$BC_VERSION.jar from Maven Central" >&2
               exit 1
             fi

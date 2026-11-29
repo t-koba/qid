@@ -457,6 +457,10 @@ fn dcr_registration_client_uri<R: Repository>(state: &SharedState<R>, client_id:
 /// registration that currently holds the id.
 const DCR_CLIENT_RECORD_ID_CLAIM: &str = "client_record_id";
 
+/// A management request for a public id that no longer resolves is
+/// unauthenticated, whether the id was absent or ambiguous.
+const DCR_MANAGEMENT_CLIENT_UNAUTHORIZED: &str = "DCR management client authentication failed";
+
 fn sign_dcr_registration_access_token<R: Repository>(
     state: &SharedState<R>,
     issuer: &str,
@@ -800,8 +804,8 @@ async fn dynamic_client_registration_context<R: Repository>(
 ) -> QidResult<(String, String)> {
     let client = super::find_client_across_realms(state, client_id)
         .await
-        .map_err(|_| QidError::NotFound {
-            resource: format!("client {client_id}"),
+        .map_err(|_| QidError::Unauthorized {
+            message: DCR_MANAGEMENT_CLIENT_UNAUTHORIZED.to_string(),
         })?;
     let realm = state.require_realm(&client.realm_id)?;
     Ok((client.realm_id, realm.issuer.clone()))
@@ -1017,8 +1021,8 @@ pub async fn dynamic_client_registration_delete<R: Repository>(
     let realm_id = match super::find_client_across_realms(&state, &client_id).await {
         Ok(c) => c.realm_id,
         Err(_) => {
-            return qid_http::error_response(QidError::NotFound {
-                resource: format!("client {client_id}"),
+            return qid_http::error_response(QidError::Unauthorized {
+                message: DCR_MANAGEMENT_CLIENT_UNAUTHORIZED.to_string(),
             });
         }
     };
@@ -1042,8 +1046,15 @@ pub async fn dynamic_client_registration_delete<R: Repository>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::{HeaderMap, HeaderValue, header::AUTHORIZATION};
+    use axum::{
+        body::Body,
+        http::{
+            HeaderMap, HeaderValue, Method, Request, StatusCode, header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+        },
+    };
     use qid_storage::{FileRepository, SqlRepository};
+    use tower::ServiceExt;
 
     #[test]
     fn dcr_bearer_extractor_rejects_ambiguous_authorization_fields() {
@@ -1414,6 +1425,103 @@ mod tests {
             .expect("registration B must survive management of registration A");
         assert_eq!(b_after.client_name.as_deref(), Some("registration-b"));
         assert_eq!(b_after.redirect_uris, client_b.redirect_uris);
+    }
+
+    /// A management request authenticated by a RAT for a client that has since
+    /// been deleted must fail as unauthorized for GET, PUT and DELETE alike.
+    async fn assert_dcr_missing_client_management_is_unauthorized<R: Repository>(
+        state: &Arc<SharedState<R>>,
+        repo: &R,
+    ) {
+        const PUBLIC_ID: &str = "dcr-missing-client";
+        const ISSUER: &str = "https://id.example.com";
+        let realm = RealmId::from("test");
+        let client = dcr_binding_client("deleted-client", PUBLIC_ID, "deleted");
+        repo.create_client(&client).await.unwrap();
+
+        let rat = sign_dcr_registration_access_token(
+            state,
+            ISSUER,
+            PUBLIC_ID,
+            &client.id,
+            &dcr_registration_client_uri(state, PUBLIC_ID),
+        )
+        .unwrap();
+        repo.delete_client(&realm, &client.id).await.unwrap();
+
+        let app = crate::routes(&state.paths).with_state(state.clone());
+        let path = state
+            .paths
+            .dynamic_client_registration_management
+            .replace(":client_id", PUBLIC_ID);
+        let update_body = serde_json::json!({
+            "redirect_uris": ["https://app.example.com/cb"],
+            "grant_types": ["authorization_code"],
+            "token_endpoint_auth_method": "none",
+        })
+        .to_string();
+        for (method, body) in [
+            (Method::GET, ""),
+            (Method::PUT, update_body.as_str()),
+            (Method::DELETE, ""),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri(&path)
+                        .header(AUTHORIZATION, format!("Bearer {rat}"))
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dcr_missing_client_management_is_unauthorized_with_file_repository() {
+        let path =
+            std::env::temp_dir().join(format!("qid_dcr_missing_client_{}.json", ulid::Ulid::new()));
+        let repo = Arc::new(FileRepository::new(path.to_str().unwrap()).await.unwrap());
+        repo.migrate().await.unwrap();
+        RealmRepository::create_realm(
+            repo.as_ref(),
+            &"tenant-1".into(),
+            &"test".into(),
+            "https://id.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+        let state = dcr_binding_state(repo.clone());
+        assert_dcr_missing_client_management_is_unauthorized(&state, &repo).await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn dcr_missing_client_management_is_unauthorized_with_sql_repository() {
+        let path =
+            std::env::temp_dir().join(format!("qid_dcr_missing_client_{}.db", ulid::Ulid::new()));
+        let url = format!("sqlite:{}", path.display());
+        let repo = SqlRepository::connect(&url).await.unwrap();
+        repo.migrate().await.unwrap();
+        RealmRepository::create_realm(
+            &repo,
+            &"tenant-1".into(),
+            &"test".into(),
+            "https://id.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+        let state = dcr_binding_state(Arc::new(repo.clone()));
+        assert_dcr_missing_client_management_is_unauthorized(&state, &repo).await;
+        repo.close().await;
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

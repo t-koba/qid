@@ -834,10 +834,8 @@ fn build_signature_base(req: &Request, parsed: &ParsedSignatureInput) -> Result<
             "@method" => out.push_str(&format!("\"@method\": {}", req.method())),
             "@path" => out.push_str(&format!("\"@path\": {}", req.uri().path())),
             "@authority" => {
-                let authority = req
-                    .headers()
-                    .get(HOST)
-                    .and_then(|v| v.to_str().ok())
+                let authority = sole_header_value(req.headers(), &HOST)
+                    .map_err(|error| error.message())?
                     .unwrap_or("");
                 out.push_str(&format!("\"@authority\": {authority}"));
             }
@@ -1769,6 +1767,73 @@ mod tests {
         };
         assert!(
             error.contains("duplicate content-digest sha-256 member"),
+            "unexpected error: {error}"
+        );
+    }
+
+    fn hmac_only_config() -> HttpMessageSignatureConfig {
+        HttpMessageSignatureConfig {
+            shared_secret: b"test-secret-32-bytes-long-for-hmac".to_vec(),
+            require_content_digest: false,
+            ..HttpMessageSignatureConfig::default()
+        }
+    }
+
+    #[test]
+    fn http_signature_authority_keeps_single_host_in_base() {
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri("https://example.com/path")
+            .header("host", "example.com")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let parsed = parse_signature_input("sig1=(\"@authority\");alg=\"hmac-sha256\"").unwrap();
+        let base = build_signature_base(&req, &parsed).unwrap();
+        assert!(
+            base.contains("\"@authority\": example.com"),
+            "unexpected base: {base}"
+        );
+    }
+
+    #[test]
+    fn http_signature_rejects_duplicate_authority_host() {
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri("https://example.com/path")
+            .header("host", "example.com")
+            .header("host", "other.example.com")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let error = verify_http_message_signature(
+            &req,
+            "sig1=(\"@authority\");alg=\"hmac-sha256\"",
+            "sig1=:aGk=:",
+            &hmac_only_config(),
+        )
+        .expect_err("duplicate host must fail closed");
+        assert!(
+            error.contains("multiple host headers"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn http_signature_rejects_non_utf8_authority_host() {
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri("https://example.com/path")
+            .header(HOST, HeaderValue::from_bytes(&[0xff]).unwrap())
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let error = verify_http_message_signature(
+            &req,
+            "sig1=(\"@authority\");alg=\"hmac-sha256\"",
+            "sig1=:aGk=:",
+            &hmac_only_config(),
+        )
+        .expect_err("non-UTF-8 host must fail closed");
+        assert!(
+            error.contains("host header is not valid UTF-8"),
             "unexpected error: {error}"
         );
     }

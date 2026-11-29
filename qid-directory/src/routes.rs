@@ -6,7 +6,6 @@ use axum::{
     routing::{get, post},
 };
 use qid_core::config::{AdminSecurityConfig, DIRECTORY_PROVIDER_TYPES};
-use qid_core::error::QidError;
 use qid_core::models::Admin;
 
 const ADMIN_SESSION_ID_HEADER: &str = "x-qid-admin-session-id";
@@ -247,34 +246,18 @@ fn directory_http_unsupported(id: &str, detail: String) -> Response {
         .into_response()
 }
 
-fn sole_admin_session_header(headers: &HeaderMap) -> Result<Option<String>, QidError> {
-    let mut values = headers.get_all(ADMIN_SESSION_ID_HEADER).iter();
-    let Some(first) = values.next() else {
-        return Ok(None);
-    };
-    if values.next().is_some() {
-        return Err(QidError::BadRequest {
-            message: "ambiguous admin session header".to_string(),
-        });
-    }
-    Ok(first
-        .to_str()
-        .ok()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string))
-}
-
 async fn require_directory_admin<R: Repository>(
     headers: &HeaderMap,
     state: &SharedState<R>,
 ) -> Result<Admin, Response> {
-    let session_id = sole_admin_session_header(headers)
-        .map_err(|_| unauthorized_response("ambiguous admin session header"))?
+    let session_id = qid_http::sole_header_value(headers, ADMIN_SESSION_ID_HEADER)
+        .map_err(|_| unauthorized_response("invalid admin session header"))?
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| unauthorized_response("admin session required"))?;
     let elevation = state
         .repo
-        .get_admin_elevation(&session_id)
+        .get_admin_elevation(session_id)
         .await
         .map_err(|_| unauthorized_response("admin elevation lookup failed"))?
         .ok_or_else(|| unauthorized_response("admin elevation session not found"))?;
@@ -543,6 +526,16 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.append(ADMIN_SESSION_ID_HEADER, "elevation-1".parse().unwrap());
         headers.append(ADMIN_SESSION_ID_HEADER, "elevation-2".parse().unwrap());
-        assert!(sole_admin_session_header(&headers).is_err());
+        assert!(qid_http::sole_header_value(&headers, ADMIN_SESSION_ID_HEADER).is_err());
+    }
+
+    #[test]
+    fn admin_session_header_rejects_non_utf8_field_lines() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            ADMIN_SESSION_ID_HEADER,
+            axum::http::HeaderValue::from_bytes(&[0xff]).unwrap(),
+        );
+        assert!(qid_http::sole_header_value(&headers, ADMIN_SESSION_ID_HEADER).is_err());
     }
 }

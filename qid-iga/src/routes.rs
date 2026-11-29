@@ -7,7 +7,7 @@ use axum::{
 };
 use qid_core::{
     config::AdminSecurityConfig,
-    error::{QidError, QidResult},
+    error::QidResult,
     models::{
         Admin, AdminElevation, IgaAccessGrantRecord, IgaAccessPackageRecord,
         IgaAccessRequestRecord, IgaAccessReviewCampaignRecord, IgaAccessReviewDecisionRecord,
@@ -27,18 +27,7 @@ use crate::engine::*;
 const ADMIN_SESSION_ID_HEADER: &str = "x-qid-admin-session-id";
 
 fn header_string(headers: &HeaderMap, name: &str) -> QidResult<Option<String>> {
-    let mut values = headers.get_all(name).iter();
-    let Some(first) = values.next() else {
-        return Ok(None);
-    };
-    if values.next().is_some() {
-        return Err(QidError::BadRequest {
-            message: format!("multiple {name} headers are not allowed"),
-        });
-    }
-    Ok(first
-        .to_str()
-        .ok()
+    Ok(qid_http::sole_header_value(headers, name)?
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToString::to_string))
@@ -262,6 +251,16 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.append(ADMIN_SESSION_ID_HEADER, "elevation-1".parse().unwrap());
         headers.append(ADMIN_SESSION_ID_HEADER, "elevation-2".parse().unwrap());
+        assert!(header_string(&headers, ADMIN_SESSION_ID_HEADER).is_err());
+    }
+
+    #[test]
+    fn admin_session_header_rejects_non_utf8_field_lines() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            ADMIN_SESSION_ID_HEADER,
+            axum::http::HeaderValue::from_bytes(&[0xff]).unwrap(),
+        );
         assert!(header_string(&headers, ADMIN_SESSION_ID_HEADER).is_err());
     }
 }

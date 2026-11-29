@@ -6,7 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use qid_core::{error::QidResult, state::SharedState, util::sha256_hex};
+use qid_core::{error::QidResult, state::SharedState, util::sha256_hex, web::JsonObject};
 use qid_storage::prelude::*;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -76,7 +76,7 @@ pub(super) async fn start<R: Repository>(
 pub(super) async fn decision<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     Path(realm): Path<String>,
-    Json(req): Json<factor::DecisionRequest>,
+    JsonObject(req): JsonObject<factor::DecisionRequest>,
 ) -> Response {
     // The path is authoritative; never accept a different realm in the body.
     protected(
@@ -98,7 +98,7 @@ pub(super) async fn complete<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     Path(realm): Path<String>,
     headers: HeaderMap,
-    Json(req): Json<CompleteRequest>,
+    JsonObject(req): JsonObject<CompleteRequest>,
 ) -> Response {
     protected(match finish(&state, &realm, &headers, req).await {
         Ok(response) => response,
@@ -139,7 +139,7 @@ pub(super) async fn resend<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     Path(realm): Path<String>,
     headers: HeaderMap,
-    Json(req): Json<CompleteRequest>,
+    JsonObject(req): JsonObject<CompleteRequest>,
 ) -> Response {
     protected(match resend_bound(&state, &realm, &headers, req).await {
         Ok(c) => (

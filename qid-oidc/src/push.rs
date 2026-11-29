@@ -8,6 +8,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use qid_core::{
     models::{OidcAuthorizationContinuation, PushDecision},
     util::{now_seconds, sha256_hex},
+    web::JsonObject,
 };
 use qid_session::push::{self as factor, DecisionRequest};
 use rand::RngCore;
@@ -103,7 +104,7 @@ pub(super) async fn start<R: Repository>(
 
 pub(crate) async fn decision<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
-    Json(req): Json<DecisionRequest>,
+    JsonObject(req): JsonObject<DecisionRequest>,
 ) -> Response {
     protected(match factor::record_decision(&state, req).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -122,7 +123,7 @@ pub(crate) struct CompleteRequest {
 pub(crate) async fn complete<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     headers: HeaderMap,
-    Json(req): Json<CompleteRequest>,
+    JsonObject(req): JsonObject<CompleteRequest>,
 ) -> Response {
     protected(match resume(&state, &headers, req).await {
         Ok(response) => response,
@@ -210,7 +211,7 @@ fn verifier(binding: &str, client: &str) -> String {
 pub(crate) async fn resend<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     headers: HeaderMap,
-    Json(req): Json<CompleteRequest>,
+    JsonObject(req): JsonObject<CompleteRequest>,
 ) -> Response {
     protected(match resend_bound(&state, &headers, req).await {
         Ok(c) => (

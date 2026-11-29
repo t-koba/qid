@@ -261,6 +261,9 @@ async fn enroll(f: &Fixture) -> signature::EcdsaKeyPair {
     key
 }
 async fn post(f: &Fixture, path: &str, cookie: Option<&str>, body: JsonValue) -> Response {
+    post_raw(f, path, cookie, &body.to_string()).await
+}
+async fn post_raw(f: &Fixture, path: &str, cookie: Option<&str>, body: &str) -> Response {
     let mut req = Request::builder()
         .method("POST")
         .uri(path)
@@ -270,9 +273,24 @@ async fn post(f: &Fixture, path: &str, cookie: Option<&str>, body: JsonValue) ->
     }
     f.app
         .clone()
-        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .oneshot(req.body(Body::from(body.to_owned())).unwrap())
         .await
         .unwrap()
+}
+fn with_duplicate_member(body: &JsonValue, key: &str, value: JsonValue) -> String {
+    let mut raw = body.to_string();
+    raw.pop(); // closing brace; append a later member of the same name
+    format!("{raw},\"{key}\":{value}}}")
+}
+async fn refused_duplicate(response: Response) {
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let json = body(response).await;
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap()
+            .contains("duplicate JSON member name")
+    );
 }
 async fn body(response: Response) -> JsonValue {
     serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
@@ -1053,4 +1071,63 @@ async fn resend_cooldown_refuses_without_sending_or_mutating() {
     refused(&resend(&f, Some(&cookie), &d).await);
     assert_eq!(challenge(&f, &d).await, before);
     assert_eq!(f.delivery.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn duplicate_json_members_never_record_a_decision_or_establish_a_session() {
+    let f = fixture(true, true, false).await;
+    let key = enroll(&f).await;
+    let (cookie, d) = pending(&f).await;
+    let approve = decision_body(&f, &key, &d, PushDecision::Approve).await;
+    let decision_path = format!("{BASE}/push/decision");
+    // Both bodies carry a later member of the same name; the shared extractor
+    // must reject them before any device decision is recorded.
+    for raw in [
+        with_duplicate_member(&approve, "decision", json!("deny")),
+        with_duplicate_member(&approve, "user_id", json!("user-1")),
+    ] {
+        refused_duplicate(post_raw(&f, &decision_path, None, &raw).await).await;
+    }
+    assert_eq!(challenge(&f, &d).await.decision, None);
+
+    let complete = completion(&d);
+    refused_duplicate(
+        post_raw(
+            &f,
+            &format!("{BASE}/push/complete"),
+            Some(&cookie),
+            &with_duplicate_member(&complete, "user_id", json!("user-1")),
+        )
+        .await,
+    )
+    .await;
+    no_sessions(&f).await;
+    refused_duplicate(
+        post_raw(
+            &f,
+            &format!("{BASE}/push/resend"),
+            Some(&cookie),
+            &with_duplicate_member(&complete, "challenge_id", complete["challenge_id"].clone()),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(f.delivery.requests.lock().unwrap().len(), 1);
+
+    // No duplicate was allowed to spend the challenge or its original nonce.
+    assert_eq!(
+        decide(&f, &key, &d, PushDecision::Approve).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(finish(&f, Some(&cookie), &d).await.status(), StatusCode::OK);
+    assert_eq!(
+        f.state
+            .repo
+            .list_sessions("corp", Some("user-1"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    refused(&finish(&f, Some(&cookie), &d).await);
 }

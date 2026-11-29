@@ -750,14 +750,15 @@ fn parse_signature_header(input: &str, expected_label: &str) -> Result<Vec<u8>, 
     let mut selected = None;
     for member in input.split(',') {
         let member = member.trim();
-        let Some((label, value)) = member.split_once('=') else {
-            continue;
-        };
+        let (label, value) = member.split_once('=').unwrap_or((member, ""));
         if label.trim() != expected_label {
             continue;
         }
         if selected.is_some() {
             return Err(format!("duplicate Signature label '{expected_label}'"));
+        }
+        if value.is_empty() {
+            return Err(format!("invalid Signature label '{expected_label}' member"));
         }
         selected = Some(value.trim());
     }
@@ -813,14 +814,15 @@ fn parse_content_digest_header(input: &str) -> Result<Vec<u8>, String> {
     let mut selected = None;
     for member in input.split(',') {
         let member = member.trim();
-        let Some((algorithm, value)) = member.split_once('=') else {
-            continue;
-        };
+        let (algorithm, value) = member.split_once('=').unwrap_or((member, ""));
         if !algorithm.trim().eq_ignore_ascii_case("sha-256") {
             continue;
         }
         if selected.is_some() {
             return Err("duplicate content-digest sha-256 member".to_string());
+        }
+        if value.is_empty() {
+            return Err("invalid content-digest sha-256 member".to_string());
         }
         selected = Some(value.trim());
     }
@@ -1774,6 +1776,30 @@ mod tests {
         let signature = base64::engine::general_purpose::STANDARD.encode(b"signature-bytes");
         let parsed = parse_signature_header(&format!("sig1=:{signature}:"), "sig1").unwrap();
         assert_eq!(parsed, b"signature-bytes");
+    }
+
+    #[test]
+    fn dictionary_parsers_reject_bare_selected_members() {
+        for header in ["sig1,sig1=:aGk=:", "sig1=:aGk=:,sig1"] {
+            let Err(error) = parse_signature_header(header, "sig1") else {
+                panic!("bare selected Signature member must fail closed");
+            };
+            assert!(
+                error.contains("invalid Signature label 'sig1' member")
+                    || error.contains("duplicate Signature label 'sig1'"),
+                "unexpected error: {error}"
+            );
+        }
+        for header in ["sha-256,sha-256=:aGk=:", "sha-256=:aGk=:,sha-256"] {
+            let Err(error) = parse_content_digest_header(header) else {
+                panic!("bare selected content-digest member must fail closed");
+            };
+            assert!(
+                error.contains("invalid content-digest sha-256 member")
+                    || error.contains("duplicate content-digest sha-256 member"),
+                "unexpected error: {error}"
+            );
+        }
     }
 
     #[test]

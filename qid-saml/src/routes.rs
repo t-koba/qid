@@ -7,7 +7,7 @@ use axum::{
 };
 use qid_core::{
     config::{PairwiseSubjectSecret, SamlServiceProviderConfig},
-    models::Session,
+    models::{SamlPersistentNameIdBinding, Session},
     state::SharedState,
 };
 use qid_http::extract_cookie;
@@ -20,7 +20,8 @@ use crate::{
     SamlPostBindingForm, SamlRelayStatePolicy, bind_session_index_to_sp,
     build_assertion_request_from_authn, build_saml_logout_post_response,
     build_saml_logout_response, build_saml_post_response, build_saml_response,
-    parse_post_binding_authn_request, parse_post_binding_logout_request, persistent_name_id_value,
+    pairwise_secret_fingerprint, parse_post_binding_authn_request,
+    parse_post_binding_logout_request, persistent_lookup_key, persistent_name_id_value,
     resolve_session_index_for_sp, service_provider_from_config, subject_from_browser_session,
     validate_authn_request_for_sp, validate_logout_request_for_sp,
 };
@@ -192,6 +193,39 @@ pub(crate) fn is_active_session_for_realm(session: &Session, realm: &str) -> boo
         && session.absolute_expires_at >= now
 }
 
+/// Bind the value just issued at SSO to the SP, subject and session. The
+/// binding dies with the issuing session's absolute expiry; the writer also
+/// sweeps expired rows before adding one, so no session scan happens at query
+/// time. Failure fails SSO closed: an unresolvable NameID is never issued.
+async fn record_persistent_name_id<R: Repository>(
+    repo: &R,
+    realm: &str,
+    issuer: &str,
+    sp_entity_id: &str,
+    session: &Session,
+    secret: &PairwiseSubjectSecret,
+) -> qid_core::error::QidResult<()> {
+    let name_id = persistent_name_id_value(issuer, &session.user_id, sp_entity_id, Some(secret))?;
+    let now = qid_core::util::now_seconds();
+    repo.cleanup_expired_saml_persistent_name_ids(now, 100)
+        .await?;
+    repo.store_saml_persistent_name_id(
+        &SamlPersistentNameIdBinding {
+            lookup_key: persistent_lookup_key(realm, sp_entity_id, &name_id),
+            realm_id: realm.to_owned(),
+            sp_entity_id: sp_entity_id.to_owned(),
+            name_id,
+            user_id: session.user_id.clone(),
+            session_id: session.id.clone(),
+            pairwise_secret_fingerprint: pairwise_secret_fingerprint(secret),
+            created_at: now,
+            expires_at: session.absolute_expires_at,
+        },
+        now,
+    )
+    .await
+}
+
 async fn sso<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     Path(realm): Path<String>,
@@ -326,6 +360,7 @@ async fn sso<R: Repository>(
                 Ok(index) => index,
                 Err(err) => return saml_config_error(&err.to_string()),
             };
+        let issued_session = session.clone();
         let subject = subject_from_browser_session(&SamlBrowserSubject { session, user });
         let assertion_req = match build_assertion_request_from_authn(
             &req,
@@ -367,6 +402,39 @@ async fn sso<R: Repository>(
                     .into_response();
             }
         };
+        if assertion_req.name_id_format == PERSISTENT_NAME_ID_FORMAT {
+            let secret = realm_config
+                .pairwise_subject_secret
+                .as_ref()
+                .filter(|secret| {
+                    secret.as_bytes().len() >= qid_core::config::PAIRWISE_SUBJECT_SECRET_MIN_BYTES
+                });
+            let Some(secret) = secret else {
+                return saml_config_error(
+                    "SAML persistent NameID requires a usable pairwise secret",
+                );
+            };
+            if record_persistent_name_id(
+                state.repo.as_ref(),
+                &realm,
+                &realm_config.issuer,
+                &sp.entity_id,
+                &issued_session,
+                secret,
+            )
+            .await
+            .is_err()
+            {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": "saml_persistent_binding_failed",
+                        "message": "unable to record the issued persistent NameID",
+                    })),
+                )
+                    .into_response();
+            }
+        }
         let should_sign = realm_config.protocols.saml.sign_assertions || sp.want_assertions_signed;
         // Sign the plaintext Assertion before encryption removes its target.
         // Keep the Response unsigned until its final (possibly encrypted) form.
@@ -965,22 +1033,66 @@ async fn attribute_query<R: Repository>(
         )
             .into_response()
     };
+    let denied = || error(StatusCode::FORBIDDEN, "RequestDenied", "request denied");
     let authenticated = std::str::from_utf8(&body).ok().and_then(|xml| {
         authenticate_attribute_query(xml, &config.protocols.saml.service_providers).ok()
     });
     let Some((query, sp)) = authenticated else {
-        return error(StatusCode::FORBIDDEN, "RequestDenied", "request denied");
+        return denied();
     };
-    if query.name_id_format.as_deref() == Some(PERSISTENT_NAME_ID_FORMAT) {
-        // Persistent NameIDs are one-way pairwise values: this endpoint has no
-        // SP-bound session/index or reverse index to resolve them without
-        // enumerating realm users, so reject before any user lookup.
-        return error(StatusCode::FORBIDDEN, "RequestDenied", "request denied");
-    }
-    let realm_id = qid_core::tenant::RealmId(realm);
+    let realm_id = qid_core::tenant::RealmId(realm.clone());
     // Preserve lookup normalization while returning the exact verified NameID.
     let subject_lookup = query.name_id.trim();
-    let user = if query.name_id_format.as_deref() == Some(EMAIL_NAME_ID_FORMAT) {
+    let user = if query.name_id_format.as_deref() == Some(PERSISTENT_NAME_ID_FORMAT) {
+        // A persistent value cannot name a user by itself. Only the reverse
+        // binding written at SSO can, and every check below fails closed with
+        // the same constant denial: no value, realm, SP or subject is reflected.
+        let Some(secret) = config.pairwise_subject_secret.as_ref().filter(|secret| {
+            secret.as_bytes().len() >= qid_core::config::PAIRWISE_SUBJECT_SECRET_MIN_BYTES
+        }) else {
+            return denied();
+        };
+        let lookup_key = persistent_lookup_key(&realm, &sp.entity_id, subject_lookup);
+        let now = qid_core::util::now_seconds();
+        let binding = match state
+            .repo
+            .get_saml_persistent_name_id(&realm_id, &sp.entity_id, &lookup_key, now)
+            .await
+        {
+            Ok(Some(binding)) => binding,
+            _ => return denied(),
+        };
+        let fingerprint = pairwise_secret_fingerprint(secret);
+        if !qid_core::util::constant_time_eq(binding.name_id.as_bytes(), subject_lookup.as_bytes())
+            || !qid_core::util::constant_time_eq(
+                binding.pairwise_secret_fingerprint.as_bytes(),
+                fingerprint.as_bytes(),
+            )
+            || binding.realm_id != realm
+            || binding.sp_entity_id != sp.entity_id
+            || binding.expires_at <= now
+        {
+            return denied();
+        }
+        let session = match state.repo.get_session(&binding.session_id).await {
+            Ok(Some(session)) => session,
+            _ => return denied(),
+        };
+        if session.realm_id != realm
+            || session.user_id != binding.user_id
+            || !session.is_active(now)
+        {
+            return denied();
+        }
+        match state
+            .repo
+            .get_user_by_id_in_realm(&realm_id, &binding.user_id)
+            .await
+        {
+            Ok(Some(user)) if user.realm_id == realm => Ok(Some(user)),
+            _ => return denied(),
+        }
+    } else if query.name_id_format.as_deref() == Some(EMAIL_NAME_ID_FORMAT) {
         state
             .repo
             .get_user_by_email(&realm_id, subject_lookup)

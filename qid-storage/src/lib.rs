@@ -20,6 +20,7 @@ mod ownership;
 mod push;
 #[cfg(test)]
 mod push_tests;
+mod saml;
 mod sql;
 pub mod traits;
 
@@ -33,9 +34,10 @@ pub mod prelude {
         AdminRepository, AuditRepository, CiamRepository, ClientRepository, CredentialRepository,
         DeviceRepository, FedCmRepository, FileFlushMode, IgaRepository,
         OidcContinuationRepository, PolicyRepository, PushRepository, RealmRepository,
-        RebacRepository, Repository, SaasRepository, ScimRepository, ServiceAccountRepository,
-        SessionRepository, SiemDeliveryRecord, SiemDeliveryRepository, SiemDeliveryStatus,
-        SsfRepository, TokenRepository, UserRepository, VcRepository, WorkloadRepository,
+        RebacRepository, Repository, SaasRepository, SamlRepository, ScimRepository,
+        ServiceAccountRepository, SessionRepository, SiemDeliveryRecord, SiemDeliveryRepository,
+        SiemDeliveryStatus, SsfRepository, TokenRepository, UserRepository, VcRepository,
+        WorkloadRepository,
     };
 }
 
@@ -434,6 +436,12 @@ delegate!(PushRepository {
     try_issue_push_login(&self, challenge: &qid_core::models::PushLoginChallenge, max_issuances: u32, window_seconds: u64) -> QidResult<bool>;
     try_resend_push_login(&self, expected: &qid_core::models::PushLoginChallenge, binding_verifier: &str, nonce_verifier: &str, max_issuances: u32, window_seconds: u64, cooldown_seconds: u64) -> QidResult<Option<qid_core::models::PushLoginChallenge>>;
     cleanup_expired_push_records(&self, now: u64, limit: u32) -> QidResult<u64>;
+});
+
+delegate!(SamlRepository {
+    store_saml_persistent_name_id(&self, binding: &qid_core::models::SamlPersistentNameIdBinding, now: u64) -> QidResult<()>;
+    get_saml_persistent_name_id(&self, realm: &qid_core::tenant::RealmId, sp_entity_id: &str, lookup_key: &str, now: u64) -> QidResult<Option<qid_core::models::SamlPersistentNameIdBinding>>;
+    cleanup_expired_saml_persistent_name_ids(&self, now: u64, limit: u32) -> QidResult<u64>;
 });
 
 delegate!(OidcContinuationRepository {

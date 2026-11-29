@@ -10,6 +10,7 @@ mod oidc_continuation;
 mod push;
 mod rebac;
 mod saas;
+mod saml;
 mod scim;
 mod subject;
 mod validation;
@@ -54,6 +55,7 @@ pub use saas::{
     MarketplaceConnector, MarketplaceConnectorType, PolicyBundle, UsageBillingEvent,
     default_custom_domain_verification_status,
 };
+pub use saml::SamlPersistentNameIdBinding;
 pub use scim::{FedCmIdentity, ScimGroup, ScimUser};
 pub use subject::{Subject, SubjectKind, User};
 pub use workload::{WorkloadCertificate, WorkloadIdentity};

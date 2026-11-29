@@ -11,7 +11,7 @@ Scope: every write the repository traits declare. That is the writes that
 persist a record under an ID the caller supplies or that the record is keyed by
 (create / store / update / upsert), the one-shot consumption, revocation,
 approval, poll, mutation and deletion writes, and the owner-scoped deletes that
-carry the ownership contract. The traits declare 131 write methods, all listed in the tables below. The push lifecycle table also shows its owner-bound reads
+carry the ownership contract. The traits declare 133 write methods, all listed in the tables below. The push lifecycle table also shows its owner-bound reads
 for context.
 
 Terminology used in the tables:
@@ -590,6 +590,26 @@ WHERE e.marketplace_connector_id IS NOT NULL
 Resolve each row's intended connector externally; update the reference only
 after confirming the correct tenant binding, then retry migration. The migration
 never chooses a connector, changes a reference, or deletes a row.
+
+## saml
+
+`SamlPersistentNameIdBinding` is the one-way reverse index for a persistent
+NameID issued at SAML SSO. Its identity key is a SHA-256 digest of
+`(realm, SP entity ID, issued value)`; the owner key is that realm, SP, the
+bound user and issuing session, plus a fingerprint of the pairwise secret that
+issued the value. SSO is the only writer; `created_at` must equal the trusted
+now, and a different owner on the same key is `Conflict` without replacing the
+incumbent. The same owner may refresh its expiry. Reads require an exact key,
+realm and SP and a currently valid time window; the caller still compares the
+value and secret fingerprint in constant time and checks session state. Rows
+end with the issuing session's absolute expiry and are removed by the writer's
+bounded cleanup (at most 1000 per call).
+
+| Method - record type | Owner key | Identity key | Mutable fields | Transition rule | Sources |
+| --- | --- | --- | --- | --- | --- |
+| `store_saml_persistent_name_id` - `SamlPersistentNameIdBinding` | realm + SP + user + session + secret fingerprint | digest of realm + SP + issued value | expiry, timestamps | Requires `created_at == now`; same owner refreshes, any other owner is `Conflict`. | file `qid-storage/src/file/saml.rs:8`; sql `qid-storage/src/sql/saml.rs:37`; schema `qid-storage/migrations/20261116000001_saml_persistent_name_ids.sql:4` |
+| `get_saml_persistent_name_id` - issued binding | realm + SP | exact digest key | none | Missing, foreign, malformed, not-yet-valid or expired rows return none. | file `qid-storage/src/file/saml.rs:39`; sql `qid-storage/src/sql/saml.rs:65` |
+| `cleanup_expired_saml_persistent_name_ids` - expired binding | global maintenance | digest key + expiry | removal | Removes only expired rows, at most 1000 per call; the caller supplies the trusted time and bound. | file `qid-storage/src/file/saml.rs:63`; sql `qid-storage/src/sql/saml.rs:86` |
 
 ## scim
 

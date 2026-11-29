@@ -1096,6 +1096,7 @@ pub trait Repository:
     + CiamRepository
     + PushRepository
     + OidcContinuationRepository
+    + SamlRepository
     + WorkloadRepository
     + SaasRepository
     + IgaRepository
@@ -1126,6 +1127,7 @@ impl<T> Repository for T where
         + CiamRepository
         + PushRepository
         + OidcContinuationRepository
+        + SamlRepository
         + WorkloadRepository
         + SaasRepository
         + IgaRepository
@@ -1353,6 +1355,41 @@ pub trait PushRepository: Send + Sync + 'static {
 /// No read/update API: the only retrieval consumes atomically. IDs remain reserved
 /// after consumption until bounded expiry cleanup removes them. This contract neither
 /// approves factors nor issues codes.
+/// SAML-owned reverse index for persistent NameIDs issued at SSO.
+///
+/// Keys are server-derived digests of `(realm, SP, issued value)`, so neither
+/// reads nor writes enumerate users or sessions. The caller must authenticate
+/// the requesting SP and verify the returned value in constant time; this
+/// trait only enforces key ownership, time validity and bounded cleanup.
+#[async_trait]
+pub trait SamlRepository: Send + Sync + 'static {
+    /// Insert or refresh the exact same binding. A key already owned by a
+    /// different realm, SP, value, user or session is a Conflict; the incumbent
+    /// is never replaced. `created_at` must equal the trusted `now`.
+    async fn store_saml_persistent_name_id(
+        &self,
+        binding: &SamlPersistentNameIdBinding,
+        now: u64,
+    ) -> QidResult<()>;
+    /// Read one currently issued binding by its exact key, realm and SP.
+    /// Returns None for missing, foreign, expired or malformed rows; session
+    /// state and pairwise-secret agreement remain caller checks.
+    async fn get_saml_persistent_name_id(
+        &self,
+        realm: &RealmId,
+        sp_entity_id: &str,
+        lookup_key: &str,
+        now: u64,
+    ) -> QidResult<Option<SamlPersistentNameIdBinding>>;
+    /// Remove at most `limit` expired bindings; `limit` is 1..=1000. The
+    /// SSO writer calls this so bindings end with their session's expiry.
+    async fn cleanup_expired_saml_persistent_name_ids(
+        &self,
+        now: u64,
+        limit: u32,
+    ) -> QidResult<u64>;
+}
+
 #[async_trait]
 pub trait OidcContinuationRepository: Send + Sync + 'static {
     /// Unique insert; even identical duplicate IDs are Conflict, never replacement.

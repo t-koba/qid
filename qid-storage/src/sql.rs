@@ -36,6 +36,7 @@ mod realm_tests;
 mod rebac;
 mod row;
 mod saas;
+mod saml;
 mod scim;
 mod service_account;
 mod session;

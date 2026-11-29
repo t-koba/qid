@@ -43,6 +43,7 @@ mod realm;
 mod realm_tests;
 mod rebac;
 mod saas;
+mod saml;
 mod scim;
 mod service_account;
 mod session;
@@ -60,6 +61,8 @@ fn scoped_record_key(scope: &str, id: &str) -> String {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Store {
+    #[serde(default)]
+    saml_persistent_name_ids: HashMap<String, SamlPersistentNameIdBinding>,
     #[serde(default)]
     oidc_continuations: HashMap<String, oidc_continuation::StoredContinuation>,
     #[serde(default)]

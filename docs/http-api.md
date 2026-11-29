@@ -400,13 +400,22 @@ configured key. Duplicate/decoy queries, ID aliases and wrapped targets fail
 closed. No arbitrary XMLDSig or generic-SP interoperability is claimed.
 
 Email-format NameIDs use realm-local email lookup; unformatted and other
-non-persistent formats use realm-local user ID lookup. The persistent NameID
-format is rejected after request authentication, before any user lookup, with
-HTTP 403 `RequestDenied`: its opaque pairwise value is one-way and this endpoint
-has no SP-bound session/index or reverse index to resolve it, and realm users
-are never enumerated. Email and unformatted ID lookup remain supported.
-Foreign-realm and missing subjects both return `UnknownPrincipal` without
-attributes. The existing SP
+non-persistent formats use realm-local user ID lookup. Persistent-format
+NameIDs resolve only through the reverse binding written when SSO issued that
+value: the authenticated SP and the exact supplied value select one binding
+keyed by realm, SP and issued value. The subject comes from that binding's
+session and user, never from the NameID text. The stored value and the
+pairwise-secret fingerprint are compared in constant time; the binding must be
+unexpired and its issuing session still active, in the same realm and owned by
+the bound user. Raw user IDs, values issued to another SP or derived under a
+different secret, missing/unusable secrets, missing, expired or revoked
+bindings/sessions, and any storage error fail closed with HTTP 403
+`RequestDenied`; no value is reflected in the response. Query time never
+enumerates realm users or scans sessions. SSO is the only writer of these
+bindings; they end with the issuing session's absolute expiry and the writer
+sweeps expired rows under a bounded limit. Email and unformatted ID lookup are
+unchanged. Foreign-realm and missing subjects in those paths both return
+`UnknownPrincipal` without attributes. The existing SP
 `attribute_release_policy` applies to `email` and `displayName`: a nonempty list
 releases only listed names; an empty list releases both available attributes.
 This does not alter SSO attribute-release behavior. Successful SOAP Responses

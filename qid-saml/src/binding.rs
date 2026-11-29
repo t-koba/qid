@@ -557,6 +557,27 @@ pub fn persistent_name_id_value(
     Ok(name_id)
 }
 
+/// Key for the SP-scoped reverse index of an issued persistent NameID.
+/// Length prefixes keep distinct `(realm, SP, value)` tuples from aliasing.
+pub(crate) fn persistent_lookup_key(realm: &str, sp_entity_id: &str, name_id: &str) -> String {
+    let mut material = b"qid-saml-persistent-reverse-v1\0".to_vec();
+    for part in [realm, sp_entity_id, name_id] {
+        material.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        material.extend_from_slice(part.as_bytes());
+    }
+    qid_core::util::sha256_hex(material)
+}
+
+/// One-way fingerprint of the pairwise secret that issued a NameID. A rotated
+/// secret makes earlier bindings unusable even if their value is presented.
+pub(crate) fn pairwise_secret_fingerprint(
+    secret: &qid_core::config::PairwiseSubjectSecret,
+) -> String {
+    let mut material = b"qid-saml-pairwise-secret-fingerprint-v1\0".to_vec();
+    material.extend_from_slice(secret.as_bytes());
+    qid_core::util::sha256_hex(material)
+}
+
 /// Derive a pairwise-id from the realm's provider-held secret. The SAML
 /// domain label keeps this value distinct from the OIDC PPID derived from
 /// the same secret; the core primitive binds realm, user and SP.

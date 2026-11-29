@@ -533,7 +533,7 @@ Optional realm fields include:
 - `sessions`
 - `pep_registrations`
 - `policy`
-- `pairwise_subject_secret`: provider-held secret that keys pairwise subject identifiers for clients with `subject_type: pairwise`, SAML `pairwise-id` attributes released by the realm's SP attribute policy and SAML persistent NameIDs. It is absent by default; when present it must be at least 32 bytes. A pairwise client in a realm without the secret fails closed at token issuance; SAML responses releasing `pairwise-id` or requesting persistent NameID fail closed without a usable secret, and persistent NameID is omitted from metadata. Public-subject clients and SAML responses using only email NameID need no configuration. Persistent NameID is a 22-character pairwise value bound to the realm issuer, user and requesting SP; SP-initiated SLO resolves the signed SessionIndexes first and verifies that value against their subject, so the raw user id cannot be used. Changing this secret changes every pairwise subject, SAML pairwise-id and persistent NameID already issued in that realm.
+- `pairwise_subject_secret`: provider-held secret that keys pairwise subject identifiers for clients with `subject_type: pairwise`, SAML `pairwise-id` attributes released by the realm's SP attribute policy and SAML persistent NameIDs. It is absent by default; when present it must be at least 32 bytes. A pairwise client in a realm without the secret fails closed at token issuance; SAML responses releasing `pairwise-id` or requesting persistent NameID fail closed without a usable secret, and persistent NameID is omitted from metadata. Public-subject clients and SAML responses using only email NameID need no configuration. Persistent NameID is a 22-character pairwise value bound to the realm issuer, user and requesting SP; SP-initiated SLO resolves the signed SessionIndexes first and verifies that value against their subject, so the raw user id cannot be used. SSO also records an SP-bound reverse binding for each persistent NameID so a signed AttributeQuery from that SP can resolve the issued value; its subject is the bound session user, never the NameID text. Changing this secret changes every pairwise subject, SAML pairwise-id and persistent NameID already issued in that realm and invalidates the earlier persistent AttributeQuery bindings.
 
 ### Persistent NameID cutover
 
@@ -541,14 +541,17 @@ Enabling persistent NameID changes the identifier an SP receives at SSO: an SP
 keyed by a previously issued raw user ID sees a new principal. An old raw ID is
 rejected under the persistent format, and an old persistent NameID cannot be used
 for SP-initiated logout because qid derives the expected value from the session's
-subject and the requesting SP. Cut over in a maintenance window: add and pin a
+subject and the requesting SP. Persistent AttributeQuery resolves only the value
+SSO issued for that SP while its secret and issuing session remain valid; a value
+from another SP, another secret or an ended session is denied. Cut over in a
+maintenance window: add and pin a
 `pairwise_subject_secret`, switch the SP to the persistent format, drain or
 terminate sessions started with the old NameID, then relink each SP account from
 the old ID to the NameID in a fresh SSO assertion. After the switch, verify a new
 SSO enrollment, SP-initiated SLO with a bound SessionIndex and the new NameID,
-and the SP's configured AttributeQuery behavior; remove the old identifier only
-then. Keep the old format configured for SPs that have not cut over rather than
-accepting raw IDs under the persistent format.
+and the SP's configured AttributeQuery behavior with that fresh value; remove the
+old identifier only then. Keep the old format configured for SPs that have not
+cut over rather than accepting raw IDs under the persistent format.
 
 When multiple realms are configured, each issuer must match:
 

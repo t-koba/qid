@@ -18,6 +18,7 @@ use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 use tracing::{Instrument, info, warn};
 
 use crate::security_headers::apply_security_headers;
+use crate::sole_header_value;
 
 pub async fn request_id_layer(req: Request, next: Next) -> Response {
     let request_id = request_id_from_headers(req.headers()).unwrap_or_else(new_request_id);
@@ -217,29 +218,40 @@ fn is_state_changing_method(method: &Method) -> bool {
 fn is_cross_site_request(headers: &HeaderMap, uri: &Uri, public_scheme: &str) -> bool {
     // Presence is checked separately from parsing for every metadata header:
     // an unusable value must fail closed instead of falling through to a
-    // weaker signal.
-    if let Some(value) = headers.get(ORIGIN) {
-        return match header_to_str(value).and_then(parse_origin) {
-            Some(origin) => !same_origin(&origin, headers, uri, public_scheme),
-            None => true,
-        };
+    // weaker signal. A duplicated field is ambiguous, so it is unusable too:
+    // `HeaderMap::get` would silently pick the first value and could let a
+    // same-origin first field mask a cross-origin second field.
+    match sole_header_value(headers, &ORIGIN) {
+        Ok(Some(value)) => {
+            return match parse_origin(value) {
+                Some(origin) => !same_origin(&origin, headers, uri, public_scheme),
+                None => true,
+            };
+        }
+        Ok(None) => {}
+        Err(_) => return true,
     }
-    if let Some(value) = headers.get(REFERER) {
-        return match header_to_str(value).and_then(parse_referer) {
-            Some(referer) => !same_origin(&referer, headers, uri, public_scheme),
-            None => true,
-        };
+    match sole_header_value(headers, &REFERER) {
+        Ok(Some(value)) => {
+            return match parse_referer(value) {
+                Some(referer) => !same_origin(&referer, headers, uri, public_scheme),
+                None => true,
+            };
+        }
+        Ok(None) => {}
+        Err(_) => return true,
     }
     // Sec-Fetch-Site is a fallback only when Origin and Referer are absent.
     // `same-site` means the same registrable site but a different origin, so it
     // does not satisfy a same-origin CSRF check. Unknown, empty and unparseable
     // values fail closed too: presence of the header is checked separately from
     // parsing so an unusable value cannot fall through to the permissive branch.
-    match headers.get("sec-fetch-site") {
-        Some(value) => !value.to_str().ok().is_some_and(|site| {
-            site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none")
-        }),
-        None => false,
+    match sole_header_value(headers, "sec-fetch-site") {
+        Ok(Some(site)) => {
+            !(site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none"))
+        }
+        Ok(None) => false,
+        Err(_) => true,
     }
 }
 
@@ -346,11 +358,18 @@ fn scheme_default_port(scheme: &str) -> Option<u16> {
 /// Host header, or the request URI authority used by native HTTP/2. Forwarded
 /// host headers are never consulted, and a Host/URI conflict fails closed.
 fn target_authority(headers: &HeaderMap, uri: &Uri) -> Option<Authority> {
-    // A present but unusable authority fails closed; it must never fall back
-    // to the other source and silently widen the request's accepted origin.
-    let host_authority = match headers.get(HOST) {
-        Some(host) => Some(parse_target_authority(header_to_str(host)?)?),
-        None => None,
+    // A duplicated or present-but-unusable authority fails closed; it must
+    // never fall back to the other source and silently widen the accepted
+    // origin, nor may the first of several Host fields be selected.
+    let host_authority = match sole_header_value(headers, &HOST) {
+        Ok(Some(host)) => {
+            if host.is_empty() {
+                return None;
+            }
+            Some(parse_target_authority(host)?)
+        }
+        Ok(None) => None,
+        Err(_) => return None,
     };
     let uri_authority = match uri.authority() {
         Some(authority) => Some(parse_target_authority(authority.as_str())?),
@@ -1079,9 +1098,64 @@ mod tests {
         with_bad_host.insert(HOST, HeaderValue::from_static("user@id.example.com"));
         assert!(is_cross_site_request(&with_bad_host, &uri, "https"));
 
+        // An empty Host must fail closed and never fall back to the URI
+        // authority, even when that authority alone would match the Origin.
+        let mut with_empty_host = headers(&[("origin", "https://id.example.com")]);
+        with_empty_host.insert(HOST, HeaderValue::from_static(""));
+        assert!(target_authority(&with_empty_host, &uri).is_none());
+        assert!(is_cross_site_request(&with_empty_host, &uri, "https"));
+
         let without_host = headers(&[("origin", "https://id.example.com")]);
         let uri = Uri::from_static("https://user@id.example.com/admin");
         assert!(is_cross_site_request(&without_host, &uri, "https"));
+    }
+
+    #[test]
+    fn csrf_rejects_duplicate_origin_instead_of_using_the_first_value() {
+        let mut headers = headers(&[
+            ("host", "id.example.com"),
+            ("origin", "https://id.example.com"),
+            // A same-origin Referer must not rescue an ambiguous Origin.
+            ("referer", "https://id.example.com/settings"),
+        ]);
+        headers.append(ORIGIN, HeaderValue::from_static("https://evil.example.com"));
+        assert!(is_cross_site_request(&headers, &origin_form_uri(), "https"));
+    }
+
+    #[test]
+    fn csrf_rejects_duplicate_referer_instead_of_using_the_first_value() {
+        let mut headers = headers(&[
+            ("host", "id.example.com"),
+            ("referer", "https://id.example.com/settings"),
+            ("sec-fetch-site", "same-origin"),
+        ]);
+        headers.append(
+            REFERER,
+            HeaderValue::from_static("https://evil.example.com/settings"),
+        );
+        assert!(is_cross_site_request(&headers, &origin_form_uri(), "https"));
+    }
+
+    #[test]
+    fn csrf_rejects_duplicate_sec_fetch_site_instead_of_using_the_first_value() {
+        let mut headers = headers(&[
+            ("host", "id.example.com"),
+            ("sec-fetch-site", "same-origin"),
+        ]);
+        headers.append("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(is_cross_site_request(&headers, &origin_form_uri(), "https"));
+    }
+
+    #[test]
+    fn csrf_rejects_duplicate_host_instead_of_using_the_first_value() {
+        let mut headers = headers(&[
+            ("host", "id.example.com"),
+            ("origin", "https://id.example.com"),
+        ]);
+        headers.append(HOST, HeaderValue::from_static("evil.example.com"));
+        let uri = Uri::from_static("https://id.example.com/admin/api/v1/test/clients");
+        assert!(target_authority(&headers, &uri).is_none());
+        assert!(is_cross_site_request(&headers, &uri, "https"));
     }
 
     #[tokio::test]

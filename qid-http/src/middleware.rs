@@ -700,6 +700,7 @@ fn parse_signature_input(input: &str) -> Result<ParsedSignatureInput, String> {
     let mut created = None;
     let mut expires = None;
     let mut key_id = None;
+    let mut seen_parameters = std::collections::BTreeSet::new();
     for param in params.split(';') {
         let param = param.trim();
         if param.is_empty() {
@@ -710,10 +711,21 @@ fn parse_signature_input(input: &str) -> Result<ParsedSignatureInput, String> {
             .ok_or_else(|| format!("malformed Signature-Input parameter '{param}'"))?;
         let key = key.trim();
         let value = value.trim().trim_matches('"');
+        if matches!(key, "alg" | "created" | "expires" | "keyid") && !seen_parameters.insert(key) {
+            return Err(format!("duplicate Signature-Input parameter '{key}'"));
+        }
         match key {
             "alg" => algorithm = value.to_string(),
-            "created" => created = value.parse().ok(),
-            "expires" => expires = value.parse().ok(),
+            "created" => {
+                created = Some(value.parse().map_err(|_| {
+                    format!("malformed Signature-Input created parameter '{value}'")
+                })?);
+            }
+            "expires" => {
+                expires = Some(value.parse().map_err(|_| {
+                    format!("malformed Signature-Input expires parameter '{value}'")
+                })?);
+            }
             "keyid" => key_id = Some(value.to_string()),
             _ => {}
         }
@@ -1672,6 +1684,49 @@ mod tests {
         assert!(!valid_request_id("bad\nvalue"));
         assert!(!valid_request_id("bad\u{7f}value"));
         assert!(valid_request_id(&"x".repeat(1024)));
+    }
+
+    #[test]
+    fn signature_input_rejects_malformed_time_parameters() {
+        let error =
+            parse_signature_input("sig1=(\"@method\");alg=\"hmac-sha256\";created=not-a-time")
+                .err()
+                .expect("malformed created must fail closed");
+        assert!(
+            error.contains("malformed Signature-Input created parameter"),
+            "unexpected error: {error}"
+        );
+
+        let error = parse_signature_input("sig1=(\"@method\");alg=\"hmac-sha256\";expires=-1")
+            .err()
+            .expect("malformed expires must fail closed");
+        assert!(
+            error.contains("malformed Signature-Input expires parameter"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn signature_input_rejects_duplicate_parameters() {
+        let error = parse_signature_input(
+            "sig1=(\"@method\");alg=\"hmac-sha256\";created=1700000000;created=1700000001",
+        )
+        .err()
+        .expect("duplicate created must fail closed");
+        assert!(
+            error.contains("duplicate Signature-Input parameter 'created'"),
+            "unexpected error: {error}"
+        );
+
+        let error = parse_signature_input(
+            "sig1=(\"@method\");alg=\"hmac-sha256\";keyid=\"one\";keyid=\"two\"",
+        )
+        .err()
+        .expect("duplicate keyid must fail closed");
+        assert!(
+            error.contains("duplicate Signature-Input parameter 'keyid'"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

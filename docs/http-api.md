@@ -379,12 +379,13 @@ Cutover to persistent NameID changes the SP-visible subject: an SP keyed by a
 raw user ID sees a new principal, and a NameID issued before the cutover no
 longer works for SP-initiated logout. Add and pin a `pairwise_subject_secret`
 and configure the SP for the persistent format first; qid only issues the new
-value in an SSO assertion requested with that format. Obtain that fresh
-assertion, drain or terminate sessions started under the old identifier, and
-relink SP accounts from the fresh NameID. Then verify SSO, SP-initiated SLO with
-a bound SessionIndex and the new NameID, and persistent-format AttributeQuery
-with that value. Raw user IDs are not accepted under the persistent format.
-See the [persistent NameID cutover](configuration.md#persistent-nameid-cutover).
+value in an SSO assertion requested with that format. Follow the canonical
+[persistent NameID cutover](configuration.md#persistent-nameid-cutover) sequence:
+relink SP accounts from a fresh SSO assertion, drain old sessions while keeping
+that fresh session live, verify persistent-format AttributeQuery while its
+issuing session is live, and only then verify SP-initiated SLO with a bound
+SessionIndex and the new NameID. Raw user IDs are not accepted under the
+persistent format.
 
 ### AttributeQuery subset
 

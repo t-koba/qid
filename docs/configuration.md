@@ -543,15 +543,26 @@ rejected under the persistent format, and an old persistent NameID cannot be use
 for SP-initiated logout because qid derives the expected value from the session's
 subject and the requesting SP. Persistent AttributeQuery resolves only the value
 SSO issued for that SP while its secret and issuing session remain valid; a value
-from another SP, another secret or an ended session is denied. Cut over in a
-maintenance window: add and pin a
-`pairwise_subject_secret`, switch the SP to the persistent format, drain or
-terminate sessions started with the old NameID, then relink each SP account from
-the old ID to the NameID in a fresh SSO assertion. After the switch, verify a new
-SSO enrollment, SP-initiated SLO with a bound SessionIndex and the new NameID,
-and the SP's configured AttributeQuery behavior with that fresh value; remove the
-old identifier only then. Keep the old format configured for SPs that have not
-cut over rather than accepting raw IDs under the persistent format.
+from another SP, another secret or an ended session is denied. This section is the
+canonical cutover sequence; the [SAML HTTP notes](http-api.md#saml) link here.
+Cut over in a maintenance window, in this order:
+
+1. Add and pin a `pairwise_subject_secret`, and switch the SP to the persistent
+   format. Keep the old format configured for SPs that have not cut over rather
+   than accepting raw IDs under the persistent format.
+2. Start a fresh SSO session and obtain an assertion with the new persistent
+   NameID; qid issues it only when that SP requests the persistent format. Relink
+   each SP account from the old ID to that value.
+3. Drain or terminate sessions started under the old NameID, leaving the fresh
+   SSO session from step 2 live.
+4. While that session is live, verify a new SSO enrollment and the SP's configured
+   persistent-format AttributeQuery with the fresh value. AttributeQuery requires
+   the issuing session to remain live, so checking it after logout reports a
+   denial even on a healthy deployment.
+5. Finally verify SP-initiated SLO with a bound SessionIndex and the new NameID.
+   For any later AttributeQuery check, create another fresh SSO session first.
+
+Remove the old identifier only after all five steps pass.
 
 When multiple realms are configured, each issuer must match:
 

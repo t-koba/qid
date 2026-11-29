@@ -25,13 +25,15 @@ pub use outbound::{
 
 use axum::{
     Json, Router,
-    extract::{Extension, Path, State},
-    http::StatusCode,
-    response::IntoResponse,
+    extract::{Extension, Path, Request, State},
+    http::{Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use qid_core::state::SharedState;
 use qid_core::{tenant::RealmId, web::JsonObject};
+use qid_http::sole_header_value;
 use qid_storage::{ScimDeviceRecord, ScimEventSubscriptionRecord, prelude::*};
 use std::sync::Arc;
 
@@ -110,6 +112,40 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
             &scim_path(&base_path, "/EventSubscriptions/:id"),
             get(get_event_subscription::<R>).delete(delete_event_subscription::<R>),
         )
+        .layer(middleware::from_fn(require_json_media_type))
+}
+
+// JsonObject rejects duplicate members but intentionally reads the body bytes
+// itself, so the media-type check formerly supplied by axum's Json extractor
+// must be restored at the SCIM boundary. Only state-changing methods carry a
+// JSON body here.
+async fn require_json_media_type(request: Request, next: Next) -> Response {
+    if matches!(
+        *request.method(),
+        Method::POST | Method::PUT | Method::PATCH
+    ) {
+        let value = match sole_header_value(request.headers(), &header::CONTENT_TYPE) {
+            Ok(value) => value,
+            Err(error) => return error.into_response(),
+        };
+        let Some(value) = value else {
+            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+        };
+        let essence = value
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let is_json = essence == "application/json"
+            || essence
+                .strip_prefix("application/")
+                .is_some_and(|suffix| suffix.ends_with("+json"));
+        if !is_json {
+            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+        }
+    }
+    next.run(request).await
 }
 
 fn normalize_base_path(base_path: &str) -> String {

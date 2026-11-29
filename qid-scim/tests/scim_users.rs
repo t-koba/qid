@@ -3203,3 +3203,77 @@ async fn scim_rejects_duplicate_json_members_at_intake() {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 }
+
+#[tokio::test]
+async fn scim_writes_require_json_media_type_and_accept_scim_media_type() {
+    let app = setup().await;
+    let body = r#"{"realm":"corp","userName":"media-type-user"}"#;
+    for content_type in [None, Some("text/plain")] {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("/scim/v2/Users");
+        if let Some(content_type) = content_type {
+            builder = builder.header("Content-Type", content_type);
+        }
+        let response = app
+            .clone()
+            .oneshot(builder.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/scim/v2/Users")
+                .header("Content-Type", "application/json")
+                .header("Content-Type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    for (index, content_type) in [
+        "application/scim+json; charset=utf-8",
+        "Application/SCIM+JSON",
+        "APPLICATION/scim+json",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let scoped_body = format!(r#"{{"realm":"corp","userName":"media-type-user-{index}"}}"#);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/scim/v2/Users")
+                    .header("Content-Type", content_type)
+                    .body(Body::from(scoped_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/scim/v2/Users")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    r#"{"realm":"corp","userName":"first","userName":"second"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}

@@ -2,9 +2,10 @@
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Request, State},
     http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
-    response::IntoResponse,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::post,
 };
 use qid_core::web::JsonObject;
@@ -30,7 +31,10 @@ use std::sync::Arc;
 /// Add the canonical PEP pep_decision route.
 pub fn pep_decision_routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<SharedState<R>>> {
     Router::new()
-        .route(&paths.authzen_evaluation, post(authzen_evaluate))
+        .route(
+            &paths.authzen_evaluation,
+            post(authzen_evaluate).layer(middleware::from_fn(require_authzen_content_type)),
+        )
         .route(&paths.pep_decision, post(check))
 }
 
@@ -667,6 +671,13 @@ fn require_authzen_json_content_type(headers: &HeaderMap) -> QidResult<()> {
         .map(str::trim)
         .is_some_and(|value| value.eq_ignore_ascii_case("application/json"));
     if is_json { Ok(()) } else { Err(reject()) }
+}
+
+async fn require_authzen_content_type(request: Request, next: Next) -> Response {
+    if let Err(error) = require_authzen_json_content_type(request.headers()) {
+        return qid_http::error_response(error);
+    }
+    next.run(request).await
 }
 
 async fn authzen_evaluate<R: Repository>(

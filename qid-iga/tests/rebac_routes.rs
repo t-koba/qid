@@ -53,7 +53,6 @@ async fn userset_check_expands_group_membership() {
                 .uri("/iga/v1/rebac/tuples")
                 .header(ADMIN_SESSION_ID_HEADER, &session_id)
                 .header("Content-Type", "application/json")
-                .header(ADMIN_SESSION_ID_HEADER, &session_id)
                 .body(Body::from(
                     r#"{"tuples":[
                         {"namespace":"document","object_id":"doc-2","relation":"viewer","subject_namespace":"group","subject_id":"eng","subject_relation":"member"},
@@ -70,6 +69,34 @@ async fn userset_check_expands_group_membership() {
     assert_eq!(body["allowed"], true);
 
     let body = post_raw(app.clone(), "/iga/v1/rebac/check", r#"{"namespace":"document","object_id":"doc-2","relation":"viewer","subject":{"namespace":"user","subject_id":"bob"}}"#, &session_id).await;
+    assert_eq!(body["allowed"], false);
+}
+
+#[tokio::test]
+async fn duplicate_admin_session_header_rejects_tuple_write() {
+    let (_store_dir, app, session_id) = seeded_setup().await;
+
+    let write_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/iga/v1/rebac/tuples")
+                .header(ADMIN_SESSION_ID_HEADER, &session_id)
+                .header("Content-Type", "application/json")
+                .header(ADMIN_SESSION_ID_HEADER, &session_id)
+                .body(Body::from(
+                    r#"{"tuples":[{"namespace":"document","object_id":"doc-duplicate","relation":"viewer","subject_namespace":"user","subject_id":"alice","subject_relation":""}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(write_resp.status(), StatusCode::UNAUTHORIZED);
+    let error = common::json(write_resp).await;
+    assert_eq!(error["error"], "ambiguous admin session header");
+
+    let body = post_raw(app.clone(), "/iga/v1/rebac/check", r#"{"namespace":"document","object_id":"doc-duplicate","relation":"viewer","subject":{"namespace":"user","subject_id":"alice"}}"#, &session_id).await;
     assert_eq!(body["allowed"], false);
 }
 

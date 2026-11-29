@@ -3550,6 +3550,7 @@ dependencies = [
  "insta",
  "jsonwebtoken",
  "lru",
+ "mime",
  "p256",
  "proptest",
  "rand 0.8.8",

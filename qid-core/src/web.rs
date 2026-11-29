@@ -125,16 +125,11 @@ pub fn sole_header_value(
 /// Match axum's JSON media-type rule: `application/json` or an
 /// `application/*+json` structured suffix, with case-insensitive names.
 pub fn is_json_media_type(value: &str) -> bool {
-    let essence = value
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    essence == "application/json"
-        || essence
-            .strip_prefix("application/")
-            .is_some_and(|suffix| suffix.ends_with("+json"))
+    let Ok(mime) = value.parse::<mime::Mime>() else {
+        return false;
+    };
+    mime.type_() == mime::APPLICATION
+        && (mime.subtype() == mime::JSON || mime.suffix() == Some(mime::JSON))
 }
 
 /// Require a JSON object body.
@@ -289,6 +284,11 @@ mod media_type_tests {
             ("application/json", true),
             ("Application/SCIM+JSON; charset=utf-8", true),
             ("text/plain", false),
+            ("application/+json", false),
+            (" application/json", false),
+            ("application/json ", false),
+            ("application/json; charset=utf-8;=", false),
+            ("application/foo+json; charset", false),
         ] {
             let mut request = Request::new(Body::from(r#"{"ok":true}"#));
             request
@@ -329,8 +329,22 @@ mod media_type_tests {
     #[test]
     fn json_media_type_matches_axum_case_insensitively() {
         assert!(is_json_media_type("APPLICATION/JSON"));
+        assert!(is_json_media_type("application/scim+json"));
         assert!(is_json_media_type("application/scim+json;charset=utf-8"));
         assert!(!is_json_media_type("application/jsonx"));
         assert!(!is_json_media_type("text/json"));
+    }
+
+    #[test]
+    fn json_media_type_rejects_malformed_values() {
+        for value in [
+            "application/+json",
+            " application/json",
+            "application/json ",
+            "application/json; charset=utf-8;=",
+            "application/foo+json; charset",
+        ] {
+            assert!(!is_json_media_type(value), "media type: {value}");
+        }
     }
 }

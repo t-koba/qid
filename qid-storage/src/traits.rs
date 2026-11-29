@@ -1363,9 +1363,11 @@ pub trait PushRepository: Send + Sync + 'static {
 /// trait only enforces key ownership, time validity and bounded cleanup.
 #[async_trait]
 pub trait SamlRepository: Send + Sync + 'static {
-    /// Insert or refresh the exact same binding. A key already owned by a
-    /// different realm, SP, value, user or session is a Conflict; the incumbent
-    /// is never replaced. `created_at` must equal the trusted `now`.
+    /// Insert or refresh the same realm, SP, value, user and secret binding.
+    /// The session and expiry are mutable: re-issuance for another live session
+    /// of that user refreshes them. A different realm, SP, value, user or secret
+    /// fingerprint is a Conflict; the incumbent is never replaced. `created_at`
+    /// must equal the trusted `now`.
     async fn store_saml_persistent_name_id(
         &self,
         binding: &SamlPersistentNameIdBinding,

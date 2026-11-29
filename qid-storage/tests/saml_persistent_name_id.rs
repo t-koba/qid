@@ -74,8 +74,10 @@ async fn contract(repo: &impl SamlRepository) {
         );
     }
 
-    // A repeated issuance refreshes the same owner instead of being refused.
+    // A repeated issuance in a different live session refreshes the same
+    // owner's binding instead of being refused; session and expiry are mutable.
     let refreshed = SamlPersistentNameIdBinding {
+        session_id: "second-session".into(),
         expires_at: 300,
         ..row.clone()
     };
@@ -92,10 +94,6 @@ async fn contract(repo: &impl SamlRepository) {
     for changed in [
         SamlPersistentNameIdBinding {
             user_id: "other".into(),
-            ..row.clone()
-        },
-        SamlPersistentNameIdBinding {
-            session_id: "other".into(),
             ..row.clone()
         },
         SamlPersistentNameIdBinding {
@@ -125,6 +123,23 @@ async fn contract(repo: &impl SamlRepository) {
             .await
             .unwrap(),
         Some(refreshed.clone())
+    );
+
+    // A later trusted time refreshes created_at alongside session and expiry.
+    let later = SamlPersistentNameIdBinding {
+        session_id: "third-session".into(),
+        created_at: 120,
+        expires_at: 400,
+        ..refreshed.clone()
+    };
+    repo.store_saml_persistent_name_id(&later, 120)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get_saml_persistent_name_id(&realm, &row.sp_entity_id, &row.lookup_key, 250)
+            .await
+            .unwrap(),
+        Some(later.clone())
     );
 
     for invalid in [
@@ -196,7 +211,7 @@ async fn contract(repo: &impl SamlRepository) {
         repo.get_saml_persistent_name_id(&realm, &row.sp_entity_id, &row.lookup_key, 250)
             .await
             .unwrap(),
-        Some(refreshed)
+        Some(later)
     );
     assert_eq!(
         repo.cleanup_expired_saml_persistent_name_ids(400, 1000)

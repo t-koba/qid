@@ -16,12 +16,13 @@ impl SamlRepository for FileRepository {
         }
         let mut store = self.store.write().await;
         let existing = store.saml_persistent_name_ids.get(&binding.lookup_key);
+        // session_id and expires_at are mutable binding state: a later live
+        // session for the same user and SP refreshes the incumbent row.
         let same_owner = existing.is_some_and(|row| {
             row.realm_id == binding.realm_id
                 && row.sp_entity_id == binding.sp_entity_id
                 && row.name_id == binding.name_id
                 && row.user_id == binding.user_id
-                && row.session_id == binding.session_id
                 && row.pairwise_secret_fingerprint == binding.pairwise_secret_fingerprint
         });
         if existing.is_some() && !same_owner {

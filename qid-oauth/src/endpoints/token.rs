@@ -1220,7 +1220,7 @@ pub(crate) fn extract_basic_client_auth(headers: &HeaderMap) -> QidResult<Option
     let Some(value) = qid_http::sole_header_value(headers, &AUTHORIZATION)? else {
         return Ok(None);
     };
-    let Some(encoded) = value.strip_prefix("Basic ") else {
+    let Some(encoded) = qid_http::basic_credentials(value) else {
         return Ok(None);
     };
     let Ok(decoded) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)

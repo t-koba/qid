@@ -293,7 +293,7 @@ async fn par_form_decodes_basic_client_credentials() {
         .header("Content-Type", "application/json")
         .header(
             "Authorization",
-            format!("Basic {FORM_ENCODED_BASIC_CREDENTIALS}"),
+            format!("bAsIc {FORM_ENCODED_BASIC_CREDENTIALS}"),
         )
         .body(Body::from(
             r#"{"client_id":"encoded+client&id","response_type":"code","redirect_uri":"https://app.example.com/callback"}"#,

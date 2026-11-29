@@ -187,6 +187,20 @@ pub fn extract_cookie(headers: &axum::http::HeaderMap, name: &str) -> Option<Str
     parse_cookie(&combined_cookie_header(headers)?, name)
 }
 
+/// Return the credentials of an HTTP Basic `Authorization` value.
+///
+/// RFC 9110 section 11.1 defines the auth-scheme token as case-insensitive and
+/// separates it from the credentials with one or more spaces. Absence or a
+/// different scheme is `None`; credential decoding stays with the caller.
+pub fn basic_credentials(value: &str) -> Option<&str> {
+    let (scheme, credentials) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Basic") {
+        return None;
+    }
+    let credentials = credentials.trim_start_matches(' ');
+    (!credentials.is_empty()).then_some(credentials)
+}
+
 /// Return the sole value of a request header, failing closed when the field
 /// set is ambiguous.
 ///
@@ -250,6 +264,16 @@ mod tests {
             None,
             "an ambiguous Authorization field must not affect other headers"
         );
+    }
+
+    #[test]
+    fn basic_credentials_ignore_scheme_case_and_require_separation() {
+        assert_eq!(basic_credentials("Basic abc"), Some("abc"));
+        assert_eq!(basic_credentials("basic abc"), Some("abc"));
+        assert_eq!(basic_credentials("BASIC   abc"), Some("abc"));
+        assert_eq!(basic_credentials("Bearer abc"), None);
+        assert_eq!(basic_credentials("Basic"), None);
+        assert_eq!(basic_credentials("Basic "), None);
     }
 
     #[test]

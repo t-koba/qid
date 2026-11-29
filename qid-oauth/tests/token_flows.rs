@@ -658,7 +658,7 @@ async fn client_credentials_grant_accepts_client_secret_basic() {
         .method(Method::POST)
         .uri(&token_path)
         .header("Content-Type", "application/x-www-form-urlencoded")
-        .header("Authorization", format!("Basic {credentials}"))
+        .header("Authorization", format!("basic {credentials}"))
         .body(Body::from(
             "grant_type=client_credentials&client_id=basic-client&scope=api",
         ))

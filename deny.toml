@@ -19,6 +19,19 @@ ignore = [
     # once the dependency no longer pulls chrono. No vulnerability advisory
     # is waived here; all other advisories remain enforced.
     "RUSTSEC-2026-0543",
+    # RUSTSEC-2026-0620: curve25519-dalek 4.1.3 and 5.0.0 can produce incorrect
+    # Edwards/Ristretto scalar multiplication only on the AVX-512 backend.
+    # qid's stable 1.96 release and CI builds set neither
+    # target_feature=+avx512ifma,+avx512vl nor -C target-cpu=native, and no
+    # build sets curve25519_dalek_backend="avx512"; the nightly fuzz-smoke job
+    # pins the serial backend explicitly. The affected path is therefore not
+    # reachable in qid builds. A patched 5.1.0 exists, but the direct 4.1.3
+    # dependency comes from ed25519-dalek 2 and cannot be updated in place.
+    # Time-bounded exception: migrate to ed25519-dalek 3/curve25519-dalek
+    # >= 5.1.0 or remove this waiver once no flagged version remains. Review
+    # by 2027-02-18. This waives a vulnerability advisory, unlike the entries
+    # above, and is limited to this backend-specific condition.
+    "RUSTSEC-2026-0620",
 ]
 
 [licenses]

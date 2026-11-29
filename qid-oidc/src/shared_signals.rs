@@ -613,9 +613,8 @@ async fn require_ssf_stream_admin<R: Repository>(
         .get_admin_by_id(admin_id)
         .await?
         .ok_or_else(|| unauthorized("SSF stream management admin was not found"))?;
-    let elevation_id = headers
-        .get(ADMIN_SESSION_ID_HEADER)
-        .and_then(|value| value.to_str().ok())
+    let elevation_id = qid_http::sole_header_value(headers, ADMIN_SESSION_ID_HEADER)
+        .map_err(|_| unauthorized("SSF stream management requires one admin elevation session"))?
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| unauthorized("SSF stream management requires admin elevation session"))?;

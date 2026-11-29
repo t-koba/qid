@@ -104,3 +104,33 @@ fn audit_export_options_default_to_metadata() {
 pub(crate) mod session_scope;
 
 pub(crate) mod token_family_scope;
+
+#[test]
+fn admin_reason_rejects_duplicate_field_lines() {
+    let mut headers = HeaderMap::new();
+    headers.append(ADMIN_REASON_HEADER, "ticket-1".parse().unwrap());
+    headers.append(ADMIN_REASON_HEADER, "ticket-2".parse().unwrap());
+    let Err(error) = admin_reason(&headers) else {
+        panic!("duplicate admin reason header was accepted");
+    };
+    assert!(
+        error
+            .message()
+            .contains("multiple x-qid-admin-reason headers")
+    );
+}
+
+#[test]
+fn admin_session_header_rejects_duplicate_field_lines() {
+    let mut headers = HeaderMap::new();
+    headers.append(ADMIN_SESSION_ID_HEADER, "elevation-1".parse().unwrap());
+    headers.append(ADMIN_SESSION_ID_HEADER, "elevation-2".parse().unwrap());
+    let Err(error) = header_string(&headers, ADMIN_SESSION_ID_HEADER) else {
+        panic!("duplicate admin session header was accepted");
+    };
+    assert!(
+        error
+            .message()
+            .contains("multiple x-qid-admin-session-id headers")
+    );
+}

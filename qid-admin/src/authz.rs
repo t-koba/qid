@@ -216,9 +216,7 @@ where
 }
 
 pub(crate) fn admin_reason(headers: &HeaderMap) -> QidResult<String> {
-    let reason = headers
-        .get(ADMIN_REASON_HEADER)
-        .and_then(|value| value.to_str().ok())
+    let reason = qid_http::sole_header_value(headers, ADMIN_REASON_HEADER)?
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| QidError::BadRequest {
@@ -340,20 +338,18 @@ pub(crate) fn admin_elevation_expires_at(headers: &HeaderMap) -> QidResult<u64> 
     })
 }
 
-pub(crate) fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
+pub(crate) fn header_string(headers: &HeaderMap, name: &str) -> QidResult<Option<String>> {
+    Ok(qid_http::sole_header_value(headers, name)?
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
+        .map(ToString::to_string))
 }
 
 async fn resolve_admin_approval<R: Repository>(
     state: &Arc<SharedState<R>>,
     headers: &HeaderMap,
 ) -> QidResult<Option<AdminApproval>> {
-    let approval_id = header_string(headers, ADMIN_APPROVAL_ID_HEADER);
+    let approval_id = header_string(headers, ADMIN_APPROVAL_ID_HEADER)?;
     match approval_id {
         Some(id) => state.repo.get_admin_approval(&id).await,
         None => Ok(None),
@@ -406,7 +402,7 @@ pub(crate) async fn resolve_authenticated_admin<R: Repository>(
     headers: &HeaderMap,
 ) -> QidResult<(Admin, AdminElevation)> {
     let session_id =
-        header_string(headers, ADMIN_SESSION_ID_HEADER).ok_or_else(|| QidError::Unauthorized {
+        header_string(headers, ADMIN_SESSION_ID_HEADER)?.ok_or_else(|| QidError::Unauthorized {
             message: format!("{ADMIN_SESSION_ID_HEADER} header is required"),
         })?;
     let elevation = state

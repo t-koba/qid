@@ -215,8 +215,10 @@ A successful response is `200 OK` with `Cache-Control: no-store`:
 expiry, or its absolute expiry. An elevation with no usable lifetime is refused.
 Send the returned `admin_session_id` as `x-qid-admin-session-id` on protected admin
 requests; the browser cookie itself is not that header's value. Treat both values
-as bearer credentials: do not log them or persist them in caches. Exchange responses,
-including denials, are marked `no-store`.
+as bearer credentials: do not log them or persist them in caches. Each admin header
+(`x-qid-admin-reason`, `x-qid-admin-session-id` and `x-qid-admin-approval-id`) must
+appear exactly once; repeated or non-UTF-8 field lines are rejected rather than
+reading the first. Exchange responses, including denials, are marked `no-store`.
 
 The exchange records an `admin.elevation.issue.intent` audit event before
 storing the elevation; neither bearer value is included. When `admin.audit_fail_closed` is enabled, audit failure

@@ -7,6 +7,7 @@ use axum::{
 };
 use qid_core::{
     config::AdminSecurityConfig,
+    error::{QidError, QidResult},
     models::{
         Admin, AdminElevation, IgaAccessGrantRecord, IgaAccessPackageRecord,
         IgaAccessRequestRecord, IgaAccessReviewCampaignRecord, IgaAccessReviewDecisionRecord,
@@ -25,13 +26,22 @@ use crate::engine::*;
 
 const ADMIN_SESSION_ID_HEADER: &str = "x-qid-admin-session-id";
 
-fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
+fn header_string(headers: &HeaderMap, name: &str) -> QidResult<Option<String>> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(QidError::BadRequest {
+            message: format!("multiple {name} headers are not allowed"),
+        });
+    }
+    Ok(first
+        .to_str()
+        .ok()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
+        .map(ToString::to_string))
 }
 
 pub(crate) async fn require_admin_session<
@@ -41,6 +51,7 @@ pub(crate) async fn require_admin_session<
     state: &Arc<SharedState<R>>,
 ) -> Result<Admin, axum::response::Response> {
     let session_id = header_string(headers, ADMIN_SESSION_ID_HEADER)
+        .map_err(|_| unauthorized_response("ambiguous admin session header"))?
         .ok_or_else(|| unauthorized_response("admin session required"))?;
     let elevation = state
         .repo
@@ -240,4 +251,17 @@ pub fn iga_routes<R: Repository>() -> Router<Arc<SharedState<R>>> {
         .route("/iga/v1/findings/:id/resolve", post(resolve_finding::<R>))
         .route("/iga/v1/evidence", get(export_iga_evidence::<R>))
         .merge(rebac_routes::<R>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_session_header_rejects_duplicate_field_lines() {
+        let mut headers = HeaderMap::new();
+        headers.append(ADMIN_SESSION_ID_HEADER, "elevation-1".parse().unwrap());
+        headers.append(ADMIN_SESSION_ID_HEADER, "elevation-2".parse().unwrap());
+        assert!(header_string(&headers, ADMIN_SESSION_ID_HEADER).is_err());
+    }
 }

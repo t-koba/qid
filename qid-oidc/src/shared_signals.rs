@@ -843,22 +843,21 @@ async fn receive_event_response<R: Repository>(
         Ok(realm) => realm,
         Err(error) => return qid_http::error_response(error),
     };
-    let Some(content_type) = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return qid_http::error_response(bad_request(
+    let reject = || {
+        qid_http::error_response(bad_request(
             "SSF events require Content-Type application/secevent+jwt",
-        ));
+        ))
+    };
+    let content_type = match qid_http::sole_header_value(headers, &header::CONTENT_TYPE) {
+        Ok(Some(value)) => value,
+        _ => return reject(),
     };
     if !content_type.split(';').next().is_some_and(|value| {
         value
             .trim()
             .eq_ignore_ascii_case("application/secevent+jwt")
     }) {
-        return qid_http::error_response(bad_request(
-            "SSF events require Content-Type application/secevent+jwt",
-        ));
+        return reject();
     }
     let token = body.trim();
     let header = match jsonwebtoken::decode_header(token) {

@@ -1352,6 +1352,34 @@ fn authzen_content_type_requires_application_json() {
 }
 
 #[test]
+fn authzen_content_type_rejects_duplicate_and_non_utf8_fields() {
+    let mut headers = axum::http::HeaderMap::new();
+    for _ in 0..2 {
+        headers.append(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().expect("valid header value"),
+        );
+    }
+    let Err(QidError::BadRequest { message }) = require_authzen_json_content_type(&headers) else {
+        panic!("duplicate Content-Type fields must be rejected");
+    };
+    assert_eq!(
+        message,
+        "AuthZEN requests require Content-Type: application/json"
+    );
+
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_bytes(&[0xff]).expect("raw header value"),
+    );
+    assert!(matches!(
+        require_authzen_json_content_type(&headers),
+        Err(QidError::BadRequest { .. })
+    ));
+}
+
+#[test]
 fn authzen_request_rejects_missing_or_mistyped_required_fields() {
     let mut missing = serde_json::json!({
         "subject": { "type": "user", "id": "alice@example.com" },

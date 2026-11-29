@@ -658,19 +658,15 @@ fn deny_response(_err: &QidError) -> axum::response::Response {
 }
 
 fn require_authzen_json_content_type(headers: &HeaderMap) -> QidResult<()> {
-    let is_json = headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
+    let reject = || QidError::BadRequest {
+        message: "AuthZEN requests require Content-Type: application/json".to_string(),
+    };
+    let content_type = qid_http::sole_header_value(headers, &CONTENT_TYPE).map_err(|_| reject())?;
+    let is_json = content_type
         .and_then(|value| value.split(';').next())
         .map(str::trim)
         .is_some_and(|value| value.eq_ignore_ascii_case("application/json"));
-    if is_json {
-        Ok(())
-    } else {
-        Err(QidError::BadRequest {
-            message: "AuthZEN requests require Content-Type: application/json".to_string(),
-        })
-    }
+    if is_json { Ok(()) } else { Err(reject()) }
 }
 
 async fn authzen_evaluate<R: Repository>(

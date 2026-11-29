@@ -2071,6 +2071,34 @@ async fn ssf_requires_scoped_metadata_and_signed_set_events() {
     )
     .unwrap();
 
+    // Ambiguous Content-Type is rejected before the SET is decoded: the very
+    // same token is still accepted below, and only the next use is a replay.
+    let duplicate_content_type = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/realms/test/ssf/events")
+                .header("content-type", "application/secevent+jwt")
+                .header("content-type", "application/secevent+jwt")
+                .body(Body::from(token.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate_content_type.status(), StatusCode::BAD_REQUEST);
+    let bytes = duplicate_content_type
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let body = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(
+        body.contains("SSF events require Content-Type application/secevent+jwt"),
+        "unexpected response body: {body}"
+    );
+
     let accepted = app
         .clone()
         .oneshot(

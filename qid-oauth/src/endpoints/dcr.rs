@@ -906,7 +906,16 @@ async fn apply_management_update<R: Repository>(
             .clone(),
         require_pushed_authorization_requests: req.require_pushed_authorization_requests,
     };
-    state.repo.update_client(&updated).await?;
+    state
+        .repo
+        .update_client(&updated)
+        .await
+        .map_err(|error| match error {
+            QidError::NotFound { .. } => QidError::Unauthorized {
+                message: DCR_MANAGEMENT_CLIENT_UNAUTHORIZED.to_string(),
+            },
+            other => other,
+        })?;
     build_dynamic_client_registration_response(
         state,
         issuer,
@@ -1384,7 +1393,7 @@ mod tests {
             }))
             .unwrap();
         let metadata = validate_dynamic_client_metadata(&update_req).unwrap();
-        match apply_management_update(
+        let race_error = apply_management_update(
             state,
             ISSUER,
             PUBLIC_ID.to_string(),
@@ -1393,32 +1402,65 @@ mod tests {
             metadata,
         )
         .await
-        {
-            Ok(updated) => {
-                assert_eq!(updated.client_name.as_deref(), Some("updated-by-a"));
-                let claims = state
-                    .signer
-                    .decode_signature_only(updated.registration_access_token.as_deref().unwrap())
-                    .unwrap();
-                assert_eq!(
-                    claims
-                        .claims
-                        .extra
-                        .get(DCR_CLIENT_RECORD_ID_CLAIM)
-                        .and_then(|id| id.as_str()),
-                    Some(client_a.id.as_str())
-                );
-            }
-            // FileRepository refuses to reinsert the deleted A under the public
-            // id B now holds; SQL treats a missing record id as a no-op.
-            Err(error) => assert!(error.to_string().contains(PUBLIC_ID)),
-        }
+        .expect_err("an update of a deleted registration must not report success");
+        assert!(
+            matches!(race_error, QidError::Unauthorized { .. }),
+            "{race_error}"
+        );
+
+        // A delete after authentication must also fail when the public id is
+        // free; FileRepository could otherwise reinsert the deleted record.
+        const FREE_PUBLIC_ID: &str = "dcr-race-free-client";
+        let client_c = dcr_binding_client("client-c", FREE_PUBLIC_ID, "registration-c");
+        repo.create_client(&client_c).await.unwrap();
+        let rat_c = sign_dcr_registration_access_token(
+            state,
+            ISSUER,
+            FREE_PUBLIC_ID,
+            &client_c.id,
+            &dcr_registration_client_uri(state, FREE_PUBLIC_ID),
+        )
+        .unwrap();
+        let mut headers_c = HeaderMap::new();
+        headers_c.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {rat_c}")).unwrap(),
+        );
+        let authenticated_c =
+            authenticate_dcr_management_client(state, &headers_c, "test", FREE_PUBLIC_ID)
+                .await
+                .unwrap();
+        repo.delete_client(&realm, &client_c.id).await.unwrap();
+        let free_update_req: DynamicClientRegistrationRequest =
+            serde_json::from_value(serde_json::json!({
+                "client_id": FREE_PUBLIC_ID,
+                "redirect_uris": ["https://app.example.com/updated"],
+                "grant_types": ["authorization_code"],
+                "token_endpoint_auth_method": "none",
+            }))
+            .unwrap();
+        let free_metadata = validate_dynamic_client_metadata(&free_update_req).unwrap();
+        let free_error = apply_management_update(
+            state,
+            ISSUER,
+            FREE_PUBLIC_ID.to_string(),
+            authenticated_c,
+            free_update_req,
+            free_metadata,
+        )
+        .await
+        .expect_err("an update of a deleted registration must not restore it");
+        assert!(
+            matches!(free_error, QidError::Unauthorized { .. }),
+            "{free_error}"
+        );
 
         delete_management_client(state, &realm, &authenticated)
             .await
             .unwrap();
         let clients = repo.list_clients(&realm).await.unwrap();
         assert!(clients.iter().all(|client| client.id != client_a.id));
+        assert!(clients.iter().all(|client| client.id != client_c.id));
         let b_after = clients
             .iter()
             .find(|client| client.id == client_b.id)

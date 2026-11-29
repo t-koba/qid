@@ -138,9 +138,9 @@ pub trait ClientRepository: Send + Sync + 'static {
     /// is taken, or whose client id the realm already holds, is refused and
     /// the incumbent stays as it is.
     async fn create_client(&self, client: &Client) -> QidResult<()>;
-    /// Update mutable metadata only when record ID, realm and client ID match;
-    /// mismatches conflict without mutation. Identical retries succeed. For
-    /// legacy compatibility, missing IDs insert in File and are SQL no-ops.
+    /// Update mutable metadata only when an existing record ID, realm and
+    /// client ID match; mismatches conflict without mutation and a missing
+    /// record is refused. Identical retries succeed.
     async fn update_client(&self, client: &Client) -> QidResult<()>;
     async fn get_client_by_client_id(
         &self,

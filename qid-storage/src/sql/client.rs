@@ -99,17 +99,20 @@ impl ClientRepository for SqlRepository {
         .map_err(storage_to_qid_error)?;
         if result.rows_affected() == 0 {
             // Classify only after the guarded write failed, never to decide it:
-            // a missing ID stays a silent no-op, a present mismatched binding
-            // is a conflict, and a present matching binding is the identical
+            // a missing ID cannot be updated, a present mismatched binding is
+            // a conflict, and a present matching binding is the identical
             // update SQLite reports as zero changed rows.
-            let incumbent: Option<(String, String)> =
+            let incumbent: (String, String) =
                 sqlx::query_as("SELECT realm_id, client_id FROM clients WHERE id = $1")
                     .bind(&client.id)
                     .fetch_optional(&self.pool)
                     .await
-                    .map_err(storage_to_qid_error)?;
+                    .map_err(storage_to_qid_error)?
+                    .ok_or_else(|| QidError::NotFound {
+                        resource: format!("client {}", client.id),
+                    })?;
             crate::ownership::ensure_same_binding(
-                incumbent,
+                Some(incumbent),
                 (client.realm_id.clone(), client.client_id.clone()),
                 || "client ID belongs to another identity".to_string(),
             )?;

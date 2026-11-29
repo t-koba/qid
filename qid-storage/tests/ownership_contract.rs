@@ -472,19 +472,19 @@ async fn client_delete_realm_scope_holds_in_both_backends() {
 }
 
 #[tokio::test]
-async fn client_update_missing_id_preserves_backend_specific_semantics() {
+async fn client_update_missing_id_fails_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_client_missing_update_semantics(&sql, false).await;
+    support::assert_client_missing_update_fails(&sql).await;
     let file = support::file_repo("ownership-contract-client-update-missing").await;
-    support::assert_client_missing_update_semantics(&file, true).await;
+    support::assert_client_missing_update_fails(&file).await;
 }
 
 #[tokio::test]
-async fn client_update_missing_id_preserves_unique_identity() {
+async fn client_update_missing_id_preserves_unique_identity_in_both_backends() {
     let sql = support::sql_repo().await;
-    support::assert_client_missing_update_rejects_duplicate_identity(&sql, false).await;
+    support::assert_client_missing_update_preserves_unique_identity(&sql).await;
     let file = support::file_repo("ownership-contract-client-update-duplicate").await;
-    support::assert_client_missing_update_rejects_duplicate_identity(&file, true).await;
+    support::assert_client_missing_update_preserves_unique_identity(&file).await;
 }
 
 #[tokio::test]
@@ -508,6 +508,9 @@ async fn concurrent_file_client_updates_preserve_identical_retry_semantics() {
         &realm.0,
         "concurrent-update-app",
     );
+    repo.create_client(&client)
+        .await
+        .expect("create concurrent-update client failed");
     let barrier = Arc::new(tokio::sync::Barrier::new(16));
     let updates = (0..16)
         .map(|_| {
@@ -524,7 +527,7 @@ async fn concurrent_file_client_updates_preserve_identical_retry_semantics() {
         update
             .await
             .expect("join concurrent client update")
-            .expect("identical missing-ID updates must all succeed");
+            .expect("identical updates of an existing client must all succeed");
     }
     let stored = repo
         .find_clients_by_client_id(std::slice::from_ref(&realm), &client.client_id)
@@ -533,7 +536,7 @@ async fn concurrent_file_client_updates_preserve_identical_retry_semantics() {
     assert_eq!(
         stored.len(),
         1,
-        "identical updates must insert exactly one client"
+        "identical updates must leave exactly one client"
     );
     assert_eq!(stored[0].id, client.id);
 }

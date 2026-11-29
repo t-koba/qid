@@ -3779,8 +3779,8 @@ where
     );
 }
 
-/// Preserve the backend-specific legacy outcome when updating a missing ID.
-pub async fn assert_client_missing_update_semantics<R>(repo: &R, inserts_missing: bool)
+/// A missing client record cannot be updated on either backend; no record is created.
+pub async fn assert_client_missing_update_fails<R>(repo: &R)
 where
     R: RealmRepository + ClientRepository,
 {
@@ -3795,32 +3795,25 @@ where
     .expect("create client missing-update realm failed");
     let client = sample_cross_realm_client("client-missing-update", &realm.0, "missing-update-app");
 
-    repo.update_client(&client)
+    let error = repo
+        .update_client(&client)
         .await
-        .expect("updating a missing client ID must retain the backend's existing result");
+        .expect_err("updating a missing client must fail on both backends");
+    assert!(
+        matches!(error, QidError::NotFound { .. }),
+        "a missing record must not be inserted or silently accepted: {}",
+        error.message()
+    );
     let stored = repo
         .get_client_by_client_id(&realm, &client.client_id)
         .await
         .expect("get missing-update client failed");
-    assert_eq!(
-        stored.is_some(),
-        inserts_missing,
-        "the missing-ID behavior is backend-specific and must not be normalized"
-    );
-    if let Some(stored) = stored {
-        assert_eq!(
-            serde_json::to_value(stored).expect("serialize inserted client failed"),
-            serde_json::to_value(&client).expect("serialize supplied client failed"),
-            "the File update inserted the supplied client"
-        );
-    }
+    assert!(stored.is_none(), "a failed update must not create a client");
 }
 
-/// A missing-ID File update keeps the create-only client identity unique.
-pub async fn assert_client_missing_update_rejects_duplicate_identity<R>(
-    repo: &R,
-    inserts_missing: bool,
-) where
+/// A missing-ID update cannot replace the incumbent holding the client id.
+pub async fn assert_client_missing_update_preserves_unique_identity<R>(repo: &R)
+where
     R: RealmRepository + ClientRepository,
 {
     let realm = RealmId("realm-client-update-duplicate".to_string());
@@ -3845,17 +3838,15 @@ pub async fn assert_client_missing_update_rejects_duplicate_identity<R>(
         &realm.0,
         &incumbent.client_id,
     );
-    let result = repo.update_client(&duplicate).await;
-    if inserts_missing {
-        let error = result.expect_err("File update must not duplicate a realm client ID");
-        assert!(
-            matches!(error, QidError::Conflict { .. }),
-            "duplicate client identity must be a conflict, got: {}",
-            error.message()
-        );
-    } else {
-        result.expect("SQL's missing-ID update remains a no-op");
-    }
+    let error = repo
+        .update_client(&duplicate)
+        .await
+        .expect_err("a missing record must not be inserted by an update");
+    assert!(
+        matches!(error, QidError::NotFound { .. }),
+        "a missing record must be refused: {}",
+        error.message()
+    );
     let clients = repo
         .find_clients_by_client_id(std::slice::from_ref(&realm), &incumbent.client_id)
         .await

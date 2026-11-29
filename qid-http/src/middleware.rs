@@ -699,11 +699,23 @@ fn parse_signature_input(input: &str) -> Result<ParsedSignatureInput, String> {
         if param.is_empty() {
             continue;
         }
-        let (key, value) = param
+        let (key, raw_value) = param
             .split_once('=')
             .ok_or_else(|| format!("malformed Signature-Input parameter '{param}'"))?;
         let key = key.trim();
-        let value = value.trim().trim_matches('"');
+        let raw_value = raw_value.trim();
+        if matches!(key, "created" | "expires") {
+            let digits = raw_value.strip_prefix('-').unwrap_or(raw_value);
+            if digits.is_empty()
+                || digits.len() > 15
+                || !digits.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return Err(format!(
+                    "malformed Signature-Input {key} parameter '{raw_value}'"
+                ));
+            }
+        }
+        let value = raw_value.trim_matches('"');
         if matches!(key, "alg" | "created" | "expires" | "keyid") && !seen_parameters.insert(key) {
             return Err(format!("duplicate Signature-Input parameter '{key}'"));
         }
@@ -1717,6 +1729,21 @@ mod tests {
             error.contains("malformed Signature-Input expires parameter"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn signature_input_rejects_quoted_time_parameters() {
+        for (key, value) in [("created", "1700000000"), ("expires", "1700003600")] {
+            let error = parse_signature_input(&format!(
+                "sig1=(\"@method\");alg=\"hmac-sha256\";{key}=\"{value}\""
+            ))
+            .err()
+            .expect("quoted time must fail closed");
+            assert!(
+                error.contains(&format!("malformed Signature-Input {key} parameter")),
+                "unexpected error: {error}"
+            );
+        }
     }
 
     #[test]

@@ -742,6 +742,7 @@ fn parse_signature_input(input: &str) -> Result<ParsedSignatureInput, String> {
 }
 
 fn parse_signature_header(input: &str, expected_label: &str) -> Result<Vec<u8>, String> {
+    let mut selected = None;
     for member in input.split(',') {
         let member = member.trim();
         let Some((label, value)) = member.split_once('=') else {
@@ -750,7 +751,12 @@ fn parse_signature_header(input: &str, expected_label: &str) -> Result<Vec<u8>, 
         if label.trim() != expected_label {
             continue;
         }
-        let value = value.trim();
+        if selected.is_some() {
+            return Err(format!("duplicate Signature label '{expected_label}'"));
+        }
+        selected = Some(value.trim());
+    }
+    if let Some(value) = selected {
         if let Some(encoded) = value.strip_prefix(':').and_then(|v| v.strip_suffix(':')) {
             return base64::engine::general_purpose::STANDARD
                 .decode(encoded)
@@ -799,6 +805,7 @@ fn verify_content_digest_header(headers: &HeaderMap, body: &[u8]) -> Result<(), 
 }
 
 fn parse_content_digest_header(input: &str) -> Result<Vec<u8>, String> {
+    let mut selected = None;
     for member in input.split(',') {
         let member = member.trim();
         let Some((algorithm, value)) = member.split_once('=') else {
@@ -807,7 +814,12 @@ fn parse_content_digest_header(input: &str) -> Result<Vec<u8>, String> {
         if !algorithm.trim().eq_ignore_ascii_case("sha-256") {
             continue;
         }
-        let value = value.trim();
+        if selected.is_some() {
+            return Err("duplicate content-digest sha-256 member".to_string());
+        }
+        selected = Some(value.trim());
+    }
+    if let Some(value) = selected {
         let encoded = value
             .strip_prefix(':')
             .and_then(|v| v.strip_suffix(':'))
@@ -1734,6 +1746,28 @@ mod tests {
         let signature = base64::engine::general_purpose::STANDARD.encode(b"signature-bytes");
         let parsed = parse_signature_header(&format!("sig1=:{signature}:"), "sig1").unwrap();
         assert_eq!(parsed, b"signature-bytes");
+    }
+
+    #[test]
+    fn signature_header_rejects_duplicate_dictionary_label() {
+        let Err(error) = parse_signature_header("sig1=:aGk=:,sig1=:aGk=:", "sig1") else {
+            panic!("duplicate label must fail closed");
+        };
+        assert!(
+            error.contains("duplicate Signature label 'sig1'"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn content_digest_rejects_duplicate_sha256_member() {
+        let Err(error) = parse_content_digest_header("sha-256=:aGk=:,sha-256=:aGk=:") else {
+            panic!("duplicate digest member must fail closed");
+        };
+        assert!(
+            error.contains("duplicate content-digest sha-256 member"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

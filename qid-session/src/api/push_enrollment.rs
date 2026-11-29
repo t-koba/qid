@@ -2,7 +2,7 @@
 //! neither browser-supplied AMR nor delivery acceptance is authentication proof.
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -10,7 +10,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use qid_core::{
     config::ServerPaths,
-    error::QidResult,
+    error::{QidError, QidResult},
     models::{
         PushAuthenticator, PushPublicJwk, PushRegistrationChallenge, Session,
         valid_push_device_metadata,
@@ -18,6 +18,7 @@ use qid_core::{
     notification::{NotificationChannel, NotificationRequest},
     state::SharedState,
     util::{constant_time_eq, now_seconds, sha256_hex},
+    web::JsonObject,
 };
 use qid_storage::prelude::*;
 use serde::Deserialize;
@@ -189,9 +190,9 @@ async fn start<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     Path(realm): Path<String>,
     headers: HeaderMap,
-    request: Result<Json<StartRequest>, JsonRejection>,
+    request: Result<JsonObject<StartRequest>, QidError>,
 ) -> Response {
-    let Ok(Json(req)) = request else {
+    let Ok(JsonObject(req)) = request else {
         return respond(Err(invalid()));
     };
     respond(start_inner(&state, &realm, &headers, req).await)
@@ -298,9 +299,9 @@ async fn finish<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     Path(realm): Path<String>,
     headers: HeaderMap,
-    request: Result<Json<FinishRequest>, JsonRejection>,
+    request: Result<JsonObject<FinishRequest>, QidError>,
 ) -> Response {
-    let Ok(Json(req)) = request else {
+    let Ok(JsonObject(req)) = request else {
         return respond(Err(invalid()));
     };
     respond(finish_inner(&state, &realm, &headers, req).await)
@@ -349,9 +350,9 @@ async fn revoke<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     Path(realm): Path<String>,
     headers: HeaderMap,
-    request: Result<Json<RevokeRequest>, JsonRejection>,
+    request: Result<JsonObject<RevokeRequest>, QidError>,
 ) -> Response {
-    let Ok(Json(req)) = request else {
+    let Ok(JsonObject(req)) = request else {
         return respond(Err(invalid()));
     };
     respond(

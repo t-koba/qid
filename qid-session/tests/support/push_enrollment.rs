@@ -861,3 +861,68 @@ async fn email_enrollment_requires_enabled_recent_verified_identity_without_stro
     .await;
     assert!(f.delivery.requests.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn duplicate_json_members_never_enroll_activate_or_revoke_a_device() {
+    let f = fixture(true, true, false).await;
+    let cookie = password_cookie(&f).await;
+    let key = device_key();
+    let start = start_body(&key);
+    for raw in [
+        with_duplicate_member(&start, "destination", json!("other-device")),
+        with_duplicate_member(&start, "device_name", json!("Other Phone")),
+    ] {
+        rejected(post_raw(&f, START, Some(&cookie), &raw).await, None).await;
+    }
+    assert!(f.delivery.requests.lock().unwrap().is_empty());
+
+    let (c, nonce) = begin(&f, &cookie, &key).await;
+    let finish = finish_body(&c, &nonce, &key);
+    for raw in [
+        with_duplicate_member(&finish, "nonce", json!("other-nonce")),
+        with_duplicate_member(&finish, "proof", finish["proof"].clone()),
+        with_duplicate_member(&finish, "registration_id", json!("other-registration")),
+    ] {
+        rejected(
+            post_raw(&f, FINISH, Some(&cookie), &raw).await,
+            Some(&nonce),
+        )
+        .await;
+    }
+    assert_eq!(attempts(&f, &c).await, 0);
+    assert!(
+        f.state
+            .repo
+            .get_push_authenticator(&"corp".into(), "user-1", &c.authenticator.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    assert_eq!(
+        post(&f, FINISH, Some(&cookie), finish).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let recent = session(&f, "user-1", "corp", &["pwd", "push"], 0).await;
+    let revoke = json!({"authenticator_id": c.authenticator.id});
+    for raw in [
+        with_duplicate_member(&revoke, "authenticator_id", json!("other-authenticator")),
+        with_duplicate_member(
+            &revoke,
+            "authenticator_id",
+            revoke["authenticator_id"].clone(),
+        ),
+    ] {
+        rejected(post_raw(&f, REVOKE, Some(&recent), &raw).await, None).await;
+    }
+    assert!(
+        f.state
+            .repo
+            .get_push_authenticator(&"corp".into(), "user-1", &c.authenticator.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_none()
+    );
+}

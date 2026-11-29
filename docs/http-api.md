@@ -375,6 +375,13 @@ by valid bound indexes are ignored, and repeating a valid logout is idempotent.
 For persistent NameID the selected sessions themselves identify the subject, so
 sessions belonging to different users are rejected before any revocation.
 
+Cutover to persistent NameID changes the SP-visible subject: an SP keyed by a
+raw user ID sees a new principal, and a NameID issued before the cutover no
+longer works for SP-initiated logout. Drain or terminate the old sessions and
+relink SP accounts from a fresh SSO assertion before switching; verify SSO and
+SP-initiated SLO afterward. Raw user IDs are not accepted under the persistent
+format. See the [persistent NameID cutover](configuration.md#persistent-nameid-cutover).
+
 ### AttributeQuery subset
 
 Requires `protocols.saml.enabled` (default `false`) and an SP's

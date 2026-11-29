@@ -2511,6 +2511,7 @@ dependencies = [
  "idna",
  "jsonwebtoken",
  "lru",
+ "mime",
  "p256",
  "rand 0.8.8",
  "rsa",

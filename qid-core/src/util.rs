@@ -9,16 +9,13 @@ use subtle::{Choice, ConditionallySelectable as _, ConstantTimeEq as _};
 
 const OAEP_REJECTION_KDF_LABEL: &[u8] = b"qid-oaep-sha256-rejection-kdf-v1";
 
-/// Derive the fixed-length pseudorandom key returned for a rejected ciphertext.
+/// Derive the fixed-length pseudorandom key used when OAEP unwrap does not
+/// produce a key of the requested length.
 ///
-/// The rsa 0.10.0 public API has no OAEP implicit-rejection primitive: its docs
-/// refer to `decrypt_session_key`, which is absent from the published crate,
-/// and its built-in implicit rejection covers PKCS#1 v1.5 only. The safe path
-/// here uses primitives already locked: HMAC-SHA256 from RustCrypto for an
-/// HKDF-Extract/Expand-style derivation and constant-time selection from
-/// `subtle`. The fallback is bound to the private exponent and to the
-/// ciphertext, so a rejected ciphertext always yields the same pseudorandom key
-/// for one key.
+/// An HKDF-Extract/Expand-style construction over the already-locked
+/// HMAC-SHA256 primitive: keyed by the private exponent and bound to the
+/// ciphertext, so one key gives a deterministic result for one ciphertext.
+/// This is a uniform-failure aid, not primitive-level implicit rejection.
 #[allow(clippy::expect_used)]
 fn oaep_rejection_key(private_key: &PrivateKey, ciphertext: &[u8], len: usize) -> Vec<u8> {
     // HMAC accepts any key length; failure would mean the library changed.
@@ -44,13 +41,21 @@ fn oaep_rejection_key(private_key: &PrivateKey, ciphertext: &[u8], len: usize) -
     out
 }
 
-/// Unwrap an OAEP-SHA256 session key with implicit rejection.
+/// Unwrap an OAEP-SHA256 session key with a uniform failure outcome.
 ///
-/// The pseudorandom fallback is derived before the RSA operation and does not
-/// depend on its result. Both outcomes produce exactly `len` bytes, selected in
-/// constant time, so downstream authenticated decryption rejects every bad
-/// ciphertext uniformly and no RSA error reaches a caller that can submit
-/// chosen ciphertexts.
+/// The fallback is derived before the RSA operation and does not depend on its
+/// result; both outcomes produce exactly `len` bytes selected in constant time.
+/// Downstream authenticated decryption therefore rejects every bad ciphertext
+/// the same way and no RSA error reaches callers that can submit chosen
+/// ciphertexts.
+///
+/// Limitation: rsa 0.10.0 offers no fixed-length OAEP decapsulation primitive.
+/// Its docs mention `decrypt_session_key`, which is absent from the published
+/// crate, and its implicit rejection covers PKCS#1 v1.5 only. The ordinary
+/// result-returning OAEP API still performs the private operation and padding
+/// decode here, so this wrapper does not establish implicit rejection at the
+/// cryptographic primitive. Adopting a provider with such a primitive remains
+/// open work; this helper is not an audited boundary solution.
 pub fn decrypt_oaep_sha256_session_key(
     private_key: &PrivateKey,
     ciphertext: &[u8],

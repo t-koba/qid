@@ -2,31 +2,73 @@
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
-use rand::RngCore as _;
-use rsa::{Oaep, PrivateKey, sha2::Sha256 as RsaSha256};
+use rsa::{Oaep, PrivateKey, sha2::Sha256 as RsaSha256, traits::PrivateKeyParts as _};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
-use subtle::ConstantTimeEq as _;
+use subtle::{Choice, ConditionallySelectable as _, ConstantTimeEq as _};
+
+const OAEP_REJECTION_KDF_LABEL: &[u8] = b"qid-oaep-sha256-rejection-kdf-v1";
+
+/// Derive the fixed-length pseudorandom key returned for a rejected ciphertext.
+///
+/// The rsa 0.10.0 public API has no OAEP implicit-rejection primitive: its docs
+/// refer to `decrypt_session_key`, which is absent from the published crate,
+/// and its built-in implicit rejection covers PKCS#1 v1.5 only. The safe path
+/// here uses primitives already locked: HMAC-SHA256 from RustCrypto for an
+/// HKDF-Extract/Expand-style derivation and constant-time selection from
+/// `subtle`. The fallback is bound to the private exponent and to the
+/// ciphertext, so a rejected ciphertext always yields the same pseudorandom key
+/// for one key.
+#[allow(clippy::expect_used)]
+fn oaep_rejection_key(private_key: &PrivateKey, ciphertext: &[u8], len: usize) -> Vec<u8> {
+    // HMAC accepts any key length; failure would mean the library changed.
+    let mut extract = Hmac::<Sha256>::new_from_slice(OAEP_REJECTION_KDF_LABEL)
+        .expect("HMAC accepts any key length");
+    extract.update(&private_key.d().to_be_bytes());
+    let kdk = extract.finalize().into_bytes();
+
+    let mut out = Vec::with_capacity(len);
+    let mut previous = Vec::new();
+    let mut counter = 0u32;
+    while out.len() < len {
+        // HMAC accepts any key length; failure would mean the library changed.
+        let mut expand = Hmac::<Sha256>::new_from_slice(&kdk).expect("HMAC accepts any key length");
+        expand.update(&previous);
+        expand.update(ciphertext);
+        expand.update(&counter.to_be_bytes());
+        previous = expand.finalize().into_bytes().to_vec();
+        out.extend_from_slice(&previous);
+        counter += 1;
+    }
+    out.truncate(len);
+    out
+}
 
 /// Unwrap an OAEP-SHA256 session key with implicit rejection.
 ///
-/// A padding failure returns a random key of the requested length instead of an
-/// error, so downstream authenticated decryption rejects every bad ciphertext
-/// the same way. The RSA error never reaches callers that can submit chosen
-/// ciphertexts.
+/// The pseudorandom fallback is derived before the RSA operation and does not
+/// depend on its result. Both outcomes produce exactly `len` bytes, selected in
+/// constant time, so downstream authenticated decryption rejects every bad
+/// ciphertext uniformly and no RSA error reaches a caller that can submit
+/// chosen ciphertexts.
 pub fn decrypt_oaep_sha256_session_key(
     private_key: &PrivateKey,
     ciphertext: &[u8],
     len: usize,
 ) -> Vec<u8> {
-    match private_key.decrypt(Oaep::<RsaSha256>::new(), ciphertext) {
-        Ok(key) if key.len() == len => key,
-        _ => {
-            let mut key = vec![0u8; len];
-            rand::rngs::OsRng.fill_bytes(&mut key);
-            key
-        }
-    }
+    let rejected = oaep_rejection_key(private_key, ciphertext, len);
+    let unwrapped = private_key
+        .decrypt(Oaep::<RsaSha256>::new(), ciphertext)
+        .unwrap_or_default();
+    let accepted = Choice::from(u8::from(unwrapped.len() == len));
+    let mut candidate = vec![0u8; len];
+    let copied = unwrapped.len().min(len);
+    candidate[..copied].copy_from_slice(&unwrapped[..copied]);
+    rejected
+        .iter()
+        .zip(candidate.iter())
+        .map(|(fallback, key)| u8::conditional_select(fallback, key, accepted))
+        .collect()
 }
 
 /// Current wall-clock time in seconds since the Unix epoch.
@@ -307,5 +349,107 @@ mod form_component_tests {
         assert_eq!(decode_form_component("a&b"), None);
         assert_eq!(decode_form_component("a=b"), None);
         assert_eq!(decode_form_component("%FF"), None);
+    }
+}
+
+#[cfg(test)]
+mod oaep_rejection_tests {
+    use super::decrypt_oaep_sha256_session_key;
+    use rsa::{
+        Oaep, PrivateKey, PublicKey,
+        rand_core::{TryCryptoRng, TryRng},
+        sha2::Sha256,
+    };
+    use std::convert::Infallible;
+
+    // Bridge the workspace's `rand` OsRng to the rand_core version used by rsa.
+    struct TestRng(rand::rngs::OsRng);
+
+    impl TryRng for TestRng {
+        type Error = Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            Ok(rand::RngCore::next_u32(&mut self.0))
+        }
+
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            Ok(rand::RngCore::next_u64(&mut self.0))
+        }
+
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            rand::RngCore::fill_bytes(&mut self.0, dst);
+            Ok(())
+        }
+    }
+
+    impl TryCryptoRng for TestRng {}
+
+    const CEK: [u8; 32] = [0x2a; 32];
+
+    fn key_pair(bits: usize) -> (PrivateKey, PublicKey) {
+        let private =
+            PrivateKey::new(&mut TestRng(rand::rngs::OsRng), bits).expect("key generation works");
+        let public = PublicKey::from(&private);
+        (private, public)
+    }
+
+    fn encrypt(public: &PublicKey, plaintext: &[u8]) -> Vec<u8> {
+        public
+            .encrypt(
+                &mut TestRng(rand::rngs::OsRng),
+                Oaep::<Sha256>::new(),
+                plaintext,
+            )
+            .expect("encryption works")
+    }
+
+    #[test]
+    fn valid_ciphertext_yields_the_session_key() {
+        let (private, public) = key_pair(1024);
+        let ciphertext = encrypt(&public, &CEK);
+        assert_eq!(
+            decrypt_oaep_sha256_session_key(&private, &ciphertext, CEK.len()),
+            CEK
+        );
+    }
+
+    #[test]
+    fn rejected_ciphertext_yields_a_deterministic_key_bound_to_key_and_ciphertext() {
+        let (private, public) = key_pair(1024);
+        let mut ciphertext = encrypt(&public, &CEK);
+        let last = ciphertext.len() - 1;
+        ciphertext[last] ^= 0x01;
+        let rejected = decrypt_oaep_sha256_session_key(&private, &ciphertext, CEK.len());
+        assert_eq!(rejected.len(), CEK.len());
+        assert_ne!(rejected, CEK);
+        assert_eq!(
+            rejected,
+            decrypt_oaep_sha256_session_key(&private, &ciphertext, CEK.len())
+        );
+
+        let second_last = ciphertext.len() - 2;
+        ciphertext[second_last] ^= 0x01;
+        assert_ne!(
+            rejected,
+            decrypt_oaep_sha256_session_key(&private, &ciphertext, CEK.len())
+        );
+
+        let (other_private, other_public) = key_pair(1024);
+        let other_ciphertext = encrypt(&other_public, &CEK);
+        assert_ne!(
+            decrypt_oaep_sha256_session_key(&private, &other_ciphertext, CEK.len()),
+            decrypt_oaep_sha256_session_key(&other_private, &other_ciphertext, CEK.len())
+        );
+    }
+
+    #[test]
+    fn wrong_length_ciphertext_yields_a_fixed_length_rejection_key() {
+        let (private, _) = key_pair(1024);
+        let rejected = decrypt_oaep_sha256_session_key(&private, b"short", 24);
+        assert_eq!(rejected.len(), 24);
+        assert_eq!(
+            rejected,
+            decrypt_oaep_sha256_session_key(&private, b"short", 24)
+        );
     }
 }

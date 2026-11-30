@@ -65,6 +65,13 @@ pub fn parse_jwe(jwe: &str) -> QidResult<JwePayload> {
         .map_err(|e| QidError::BadRequest {
             message: format!("invalid JWE IV encoding: {e}"),
         })?;
+    // AES-GCM requires a 96-bit nonce. IV length is public structure, so
+    // reject it here rather than letting Nonce::from_slice panic on attacker input.
+    if iv.len() != 12 {
+        return Err(QidError::BadRequest {
+            message: "JWE IV must be 12 bytes for AES-GCM".to_string(),
+        });
+    }
     let ciphertext = URL_SAFE_NO_PAD
         .decode(parts[3])
         .map_err(|e| QidError::BadRequest {

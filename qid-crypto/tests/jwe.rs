@@ -1,8 +1,14 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use aes_gcm::{
+    Aes256Gcm, Key, KeyInit, Nonce,
+    aead::{Aead, Payload},
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use getrandom::{SysRng, rand_core::TryRng};
 use qid_core::error::QidError;
 use qid_crypto::jwe::{decrypt_jwe, encrypt_jwe, parse_jwe};
+use rsa::{Oaep, PublicKey, pkcs8::DecodePublicKey, sha2::Sha256};
 
 // Static test-only 2048-bit keys avoid randomized RSA key generation in every run.
 // The second private key is intentionally unrelated to the public key below.
@@ -138,4 +144,68 @@ fn jwe_duplicate_nested_header_member_is_rejected() {
         ),
         "unexpected error: {error}"
     );
+}
+
+#[test]
+fn jwe_external_ciphertext_with_encoded_header_as_aad_is_accepted() {
+    let plaintext = b"externally sealed JWE payload";
+    let header = r#"{"alg":"RSA-OAEP-256","enc":"A256GCM","kid":"external-key"}"#;
+    let header_b64 = URL_SAFE_NO_PAD.encode(header.as_bytes());
+
+    let mut cek = [0u8; 32];
+    let mut iv = [0u8; 12];
+    SysRng.try_fill_bytes(&mut cek).unwrap();
+    SysRng.try_fill_bytes(&mut iv).unwrap();
+
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&cek));
+    let ct_with_tag = cipher
+        .encrypt(
+            Nonce::from_slice(&iv),
+            Payload {
+                msg: plaintext,
+                aad: header_b64.as_bytes(),
+            },
+        )
+        .expect("AES-GCM encryption must succeed");
+    let (ciphertext, auth_tag) = ct_with_tag.split_at(ct_with_tag.len() - 16);
+    let public_key =
+        PublicKey::from_public_key_pem(std::str::from_utf8(PUBLIC_KEY_PEM).unwrap()).unwrap();
+    let encrypted_key = public_key
+        .encrypt(&mut SysRng, Oaep::<Sha256>::new(), &cek)
+        .expect("RSA-OAEP-256 key wrapping must succeed");
+
+    let jwe = format!(
+        "{header_b64}.{}.{}.{}.{}",
+        URL_SAFE_NO_PAD.encode(encrypted_key),
+        URL_SAFE_NO_PAD.encode(iv),
+        URL_SAFE_NO_PAD.encode(ciphertext),
+        URL_SAFE_NO_PAD.encode(auth_tag),
+    );
+
+    assert_eq!(decrypt_jwe(&jwe, PRIVATE_KEY_PEM).unwrap(), plaintext);
+}
+
+#[test]
+fn jwe_swapped_protected_header_kid_is_rejected() {
+    let jwe = encrypt_jwe(
+        b"header-bound secret",
+        PUBLIC_KEY_PEM,
+        "RSA-OAEP-256",
+        "A256GCM",
+    )
+    .unwrap();
+    let original_header = jwe.split('.').next().unwrap();
+    let header_json = String::from_utf8(URL_SAFE_NO_PAD.decode(original_header).unwrap()).unwrap();
+    let swapped_header = header_json.replace("\"kid\":null", "\"kid\":\"swapped\"");
+    assert_ne!(swapped_header, header_json);
+
+    let tampered = with_header(&jwe, &swapped_header);
+    let original_parts = jwe.split('.').collect::<Vec<_>>();
+    let tampered_parts = tampered.split('.').collect::<Vec<_>>();
+    assert_eq!(&original_parts[1..], &tampered_parts[1..]);
+
+    assert!(matches!(
+        decrypt_jwe(&tampered, PRIVATE_KEY_PEM),
+        Err(QidError::Unauthorized { .. })
+    ));
 }

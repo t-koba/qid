@@ -2,7 +2,10 @@
 //!
 //! Supports RSA-OAEP-256 key wrapping + AES-256-GCM content encryption.
 
-use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce, aead::Aead};
+use aes_gcm::{
+    Aes256Gcm, Key, KeyInit, Nonce,
+    aead::{Aead, Payload},
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use qid_core::error::{QidError, QidResult};
 use rand::RngCore;
@@ -27,6 +30,8 @@ pub struct JweHeader {
 /// Parsed JWE payload in Compact Serialization form.
 #[derive(Debug, Clone)]
 pub struct JwePayload {
+    /// Exact encoded protected-header segment, authenticated as AES-GCM AAD.
+    pub protected_header: String,
     pub header: JweHeader,
     pub encrypted_key: Vec<u8>,
     pub iv: Vec<u8>,
@@ -88,6 +93,7 @@ pub fn parse_jwe(jwe: &str) -> QidResult<JwePayload> {
         })?;
 
     Ok(JwePayload {
+        protected_header: parts[0].to_owned(),
         header,
         encrypted_key,
         iv,
@@ -133,12 +139,17 @@ pub fn decrypt_jwe(jwe: &str, private_key_pem: &[u8]) -> QidResult<Vec<u8>> {
     let mut ct_with_tag = payload.ciphertext;
     ct_with_tag.extend_from_slice(&payload.auth_tag);
 
-    let plaintext =
-        cipher
-            .decrypt(nonce, ct_with_tag.as_ref())
-            .map_err(|_| QidError::Unauthorized {
-                message: "AES-GCM decryption failed (wrong key or tampered data)".to_string(),
-            })?;
+    let plaintext = cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ct_with_tag.as_ref(),
+                aad: payload.protected_header.as_bytes(),
+            },
+        )
+        .map_err(|_| QidError::Unauthorized {
+            message: "AES-GCM decryption failed (wrong key or tampered data)".to_string(),
+        })?;
 
     Ok(plaintext)
 }
@@ -175,12 +186,30 @@ pub fn encrypt_jwe(
     let mut iv = [0u8; 12];
     rand::rngs::OsRng.fill_bytes(&mut iv);
 
+    let header = JweHeader {
+        alg: Some(alg.to_string()),
+        enc: Some(enc.to_string()),
+        kid: None,
+        typ: None,
+        cty: None,
+    };
+    let header_json = serde_json::to_string(&header).map_err(|e| QidError::Internal {
+        message: format!("failed to serialize JWE header: {e}"),
+    })?;
+    let header_b64 = URL_SAFE_NO_PAD.encode(header_json.as_bytes());
+
     let key = Key::<Aes256Gcm>::from_slice(&cek);
     let cipher = Aes256Gcm::new(key);
     let nonce = Nonce::from_slice(&iv);
 
     let ct_with_tag = cipher
-        .encrypt(nonce, plaintext)
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad: header_b64.as_bytes(),
+            },
+        )
         .map_err(|e| QidError::Crypto {
             message: format!("AES-GCM encryption failed: {e}"),
         })?;
@@ -196,18 +225,6 @@ pub fn encrypt_jwe(
             message: format!("RSA-OAEP encryption failed: {e}"),
         })?;
 
-    let header = JweHeader {
-        alg: Some(alg.to_string()),
-        enc: Some(enc.to_string()),
-        kid: None,
-        typ: None,
-        cty: None,
-    };
-    let header_json = serde_json::to_string(&header).map_err(|e| QidError::Internal {
-        message: format!("failed to serialize JWE header: {e}"),
-    })?;
-
-    let header_b64 = URL_SAFE_NO_PAD.encode(header_json.as_bytes());
     let ek_b64 = URL_SAFE_NO_PAD.encode(&encrypted_key);
     let iv_b64 = URL_SAFE_NO_PAD.encode(iv);
     let ct_b64 = URL_SAFE_NO_PAD.encode(&ciphertext);

@@ -401,6 +401,25 @@ async fn handle_token<R: Repository>(
     result.map_err(categorize_grant_error)
 }
 
+const INVALID_SAML_ASSERTION: &str = "invalid SAML assertion credential";
+
+/// Collapse errors from caller-supplied SAML assertion processing before the
+/// token endpoint turns them into an OAuth response. Keep the diagnostic in
+/// server logs, but never let parser, decryption, or verifier details become a
+/// client-visible oracle. The configured decryption budget remains distinct.
+fn normalize_saml_assertion_error(err: QidError) -> QidError {
+    if matches!(
+        err,
+        QidError::TooManyRequests { .. } | QidError::AttemptBudgetSpent { .. }
+    ) {
+        return err;
+    }
+    tracing::debug!(error = %err, "SAML assertion credential rejected");
+    QidError::Unauthorized {
+        message: INVALID_SAML_ASSERTION.to_string(),
+    }
+}
+
 /// Translate only the grant errors whose message has an unambiguous RFC 6749
 /// §5.2 code. Grant validity, expiry, revocation and policy failures keep
 /// qid's existing response rather than being guessed from a message.
@@ -423,6 +442,7 @@ fn categorize_grant_error(err: QidError) -> TokenEndpointError {
         QidError::Unauthorized { message } => {
             INVALID_GRANT_MESSAGES.contains(&message.as_str())
                 || message == "refresh token missing aud claim"
+                || message == INVALID_SAML_ASSERTION
                 || message.starts_with("jwt bearer assertion ")
                 || message.starts_with("invalid JWT ")
         }
@@ -768,14 +788,16 @@ async fn advanced_subject_grant<R: Repository>(
             }
             "urn:ietf:params:oauth:token-type:saml2" => {
                 let decrypted =
-                    decrypt_encrypted_saml_assertion(state, &realm.id, subject_material)?;
+                    decrypt_encrypted_saml_assertion(state, &realm.id, subject_material)
+                        .map_err(normalize_saml_assertion_error)?;
                 let assertion = validate_oauth_saml_bearer_assertion(
                     state,
                     &realm.id,
                     &decrypted,
                     &token_endpoint_url_for_realm(state, &realm.id),
                     realm.saml_clock_skew_seconds,
-                )?;
+                )
+                .map_err(normalize_saml_assertion_error)?;
                 subject_user = User {
                     id: oauth_saml_subject_id(&realm.id, &assertion)?,
                     realm_id: realm.id.clone(),
@@ -853,14 +875,16 @@ async fn advanced_subject_grant<R: Repository>(
                 message: "only saml2 subject_token_type is supported for saml2 bearer".to_string(),
             });
         }
-        let decrypted = decrypt_encrypted_saml_assertion(state, &realm.id, subject_material)?;
+        let decrypted = decrypt_encrypted_saml_assertion(state, &realm.id, subject_material)
+            .map_err(normalize_saml_assertion_error)?;
         let assertion = validate_oauth_saml_bearer_assertion(
             state,
             &realm.id,
             &decrypted,
             &token_endpoint_url_for_realm(state, &realm.id),
             realm.saml_clock_skew_seconds,
-        )?;
+        )
+        .map_err(normalize_saml_assertion_error)?;
         subject_user = User {
             id: oauth_saml_subject_id(&realm.id, &assertion)?,
             realm_id: realm.id.clone(),
@@ -1005,7 +1029,8 @@ async fn validate_token_exchange_actor<R: Repository>(
             })
         }
         "urn:ietf:params:oauth:token-type:saml2" => {
-            let decrypted = decrypt_encrypted_saml_assertion(state, realm_id, actor_token)?;
+            let decrypted = decrypt_encrypted_saml_assertion(state, realm_id, actor_token)
+                .map_err(normalize_saml_assertion_error)?;
             let realm = state.realm(realm_id).ok_or_else(|| QidError::Config {
                 message: format!("realm {realm_id} not found for actor token"),
             })?;
@@ -1015,7 +1040,8 @@ async fn validate_token_exchange_actor<R: Repository>(
                 &decrypted,
                 &token_endpoint_url_for_realm(state, realm_id),
                 realm.saml_clock_skew_seconds,
-            )?;
+            )
+            .map_err(normalize_saml_assertion_error)?;
             let subject_id = oauth_saml_subject_id(realm_id, &assertion)?;
             Ok(Some(serde_json::json!({
                 "sub": subject_id,
@@ -1796,29 +1822,77 @@ mod saml_subject_id_tests {
 #[cfg(test)]
 mod saml_grant_error_tests {
     use super::*;
+    use axum::body::to_bytes;
+
+    async fn response_for_saml_rejection(error: QidError) -> Response {
+        let TokenEndpointError::InvalidGrant(diagnostic) =
+            categorize_grant_error(normalize_saml_assertion_error(error))
+        else {
+            panic!("SAML assertion rejection must become invalid_grant");
+        };
+        categorical_token_error(
+            None,
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "The presented grant credential is invalid, expired, revoked, or does not match the request.",
+            None,
+            diagnostic,
+        )
+    }
+
+    #[tokio::test]
+    async fn decryption_and_validation_rejections_have_identical_full_responses() {
+        let decryption = response_for_saml_rejection(QidError::Unauthorized {
+            message: "RSA-OAEP key decryption failed: invalid ciphertext".to_string(),
+        })
+        .await;
+        let validation = response_for_saml_rejection(QidError::BadRequest {
+            message: "SAML assertion audience does not match".to_string(),
+        })
+        .await;
+
+        assert_eq!(decryption.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(decryption.headers(), validation.headers());
+        assert!(
+            !decryption
+                .headers()
+                .contains_key(axum::http::header::WWW_AUTHENTICATE)
+        );
+        let decryption_body = to_bytes(decryption.into_body(), usize::MAX)
+            .await
+            .expect("decryption response body");
+        let validation_body = to_bytes(validation.into_body(), usize::MAX)
+            .await
+            .expect("validation response body");
+        assert_eq!(decryption_body, validation_body);
+        let body: serde_json::Value = serde_json::from_slice(&decryption_body).unwrap();
+        assert_eq!(body["error"], "invalid_grant");
+        assert_eq!(
+            body["error_description"],
+            "The presented grant credential is invalid, expired, revoked, or does not match the request."
+        );
+        assert!(body.to_string().find("RSA-OAEP").is_none());
+        assert!(body.to_string().find("audience").is_none());
+    }
 
     #[test]
-    fn decryption_failure_and_validation_failure_share_the_token_category() {
-        let decryption = categorize_grant_error(QidError::Unauthorized {
-            message: "SAML assertion decryption failed".to_string(),
-        });
-        let validation = categorize_grant_error(QidError::Unauthorized {
-            message: "SAML XMLDSig signature/digest or verified target mismatch".to_string(),
-        });
-        for error in [decryption, validation] {
-            let TokenEndpointError::Other(QidError::Unauthorized { message }) = error else {
-                panic!("SAML grant failures must keep qid's unauthorized category");
-            };
-            let response = qid_http::error_response(QidError::Unauthorized { message });
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-            let challenge = response
-                .headers()
-                .get(axum::http::header::WWW_AUTHENTICATE)
-                .expect("unauthorized responses carry a challenge")
-                .to_str()
-                .expect("challenge is ASCII");
-            assert!(challenge.contains("invalid_token"));
-        }
+    fn successful_saml_validation_result_is_not_rewritten() {
+        let accepted = Ok::<_, QidError>("verified assertion");
+        assert_eq!(
+            accepted.map_err(normalize_saml_assertion_error),
+            Ok("verified assertion")
+        );
+    }
+
+    #[test]
+    fn configured_decryption_budget_errors_keep_their_rate_limit_category() {
+        let limited = QidError::AttemptBudgetSpent {
+            message: "SAML decrypt budget exhausted".to_string(),
+        };
+        assert!(matches!(
+            normalize_saml_assertion_error(limited),
+            QidError::AttemptBudgetSpent { .. }
+        ));
     }
 }
 

@@ -16,6 +16,12 @@ fn with_iv(jwe: &str, iv: &[u8]) -> String {
     parts.join(".")
 }
 
+fn with_header(jwe: &str, header: &str) -> String {
+    let mut parts = jwe.split('.').map(str::to_owned).collect::<Vec<_>>();
+    parts[0] = URL_SAFE_NO_PAD.encode(header.as_bytes());
+    parts.join(".")
+}
+
 #[test]
 fn jwe_valid_12_byte_iv_roundtrip() {
     let plaintext = b"hello jwe world";
@@ -73,4 +79,63 @@ fn jwe_malformed_encrypted_key_is_indistinguishable_from_wrong_key() {
     assert!(!message.contains("rsa"));
     assert!(!message.contains("oaep"));
     assert!(!message.contains("padding"));
+}
+
+#[test]
+fn jwe_valid_protected_header_is_accepted() {
+    let jwe = encrypt_jwe(b"header test", PUBLIC_KEY_PEM, "RSA-OAEP-256", "A256GCM").unwrap();
+    let header =
+        r#"{"alg":"RSA-OAEP-256","enc":"A256GCM","kid":"key-1","typ":"JWE","cty":"text/plain"}"#;
+    let payload = parse_jwe(&with_header(&jwe, header)).unwrap();
+    assert_eq!(payload.header.alg.as_deref(), Some("RSA-OAEP-256"));
+    assert_eq!(payload.header.enc.as_deref(), Some("A256GCM"));
+    assert_eq!(payload.header.kid.as_deref(), Some("key-1"));
+    assert_eq!(payload.header.typ.as_deref(), Some("JWE"));
+    assert_eq!(payload.header.cty.as_deref(), Some("text/plain"));
+}
+
+#[test]
+fn jwe_duplicate_protected_header_members_are_rejected() {
+    let jwe = encrypt_jwe(b"duplicate test", PUBLIC_KEY_PEM, "RSA-OAEP-256", "A256GCM").unwrap();
+    for (member, header) in [
+        (
+            "alg",
+            r#"{"alg":"RSA-OAEP-256","alg":"dir","enc":"A256GCM"}"#,
+        ),
+        (
+            "enc",
+            r#"{"alg":"RSA-OAEP-256","enc":"A256GCM","enc":"A128GCM"}"#,
+        ),
+        (
+            "kid",
+            r#"{"alg":"RSA-OAEP-256","enc":"A256GCM","kid":"one","kid":"two"}"#,
+        ),
+    ] {
+        let error = parse_jwe(&with_header(&jwe, header)).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                QidError::BadRequest { message }
+                    if message.starts_with(&format!(
+                        "invalid JWE header JSON: duplicate JSON member name: {member}"
+                    ))
+            ),
+            "unexpected error: {error}"
+        );
+    }
+}
+
+#[test]
+fn jwe_duplicate_nested_header_member_is_rejected() {
+    let jwe = encrypt_jwe(b"nested test", PUBLIC_KEY_PEM, "RSA-OAEP-256", "A256GCM").unwrap();
+    let header = r#"{"alg":"RSA-OAEP-256","enc":"A256GCM","extra":{"x":1,"x":2}}"#;
+    let error = parse_jwe(&with_header(&jwe, header)).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            QidError::BadRequest { message }
+                if message.starts_with("invalid JWE header JSON: duplicate JSON member name: x")
+        ),
+        "unexpected error: {error}"
+    );
 }

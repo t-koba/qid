@@ -37,6 +37,9 @@ pub struct JwePayload {
 /// Parse a JWE Compact Serialization string into its components.
 ///
 /// Format: `BASE64URL(header).BASE64URL(encrypted_key).BASE64URL(iv).BASE64URL(ciphertext).BASE64URL(auth_tag)`
+///
+/// Duplicate protected-header members are rejected at any depth: plain JSON
+/// deserialization would silently keep one of the competing values.
 pub fn parse_jwe(jwe: &str) -> QidResult<JwePayload> {
     let parts: Vec<&str> = jwe.split('.').collect();
     if parts.len() != 5 {
@@ -50,8 +53,9 @@ pub fn parse_jwe(jwe: &str) -> QidResult<JwePayload> {
         .map_err(|e| QidError::BadRequest {
             message: format!("invalid JWE header encoding: {e}"),
         })?;
-    let header: JweHeader =
-        serde_json::from_slice(&header_json).map_err(|e| QidError::BadRequest {
+    let header: JweHeader = qid_core::web::parse_strict_json_value(&header_json)
+        .and_then(serde_json::from_value)
+        .map_err(|e| QidError::BadRequest {
             message: format!("invalid JWE header JSON: {e}"),
         })?;
 

@@ -81,10 +81,17 @@ form-decodes the Base64-decoded username and password each exactly once per
 RFC 6749 §2.3.1 (`+` to space, `%XX` to byte, UTF-8 required); malformed
 escapes or raw `&`/`=` separators fail client authentication. Duplicate
 `Authorization` fields are rejected at both the token and PAR endpoints, as are
-duplicate PAR PEP mTLS metadata fields. Token and introspection mTLS headers
-(`x-qid-mtls-x5t-s256`, `x-qid-native-mtls-x5t-s256`,
-`x-qid-native-mtls-proof`) must each appear exactly once with a UTF-8 value;
-duplicate or non-UTF-8 field lines are rejected.
+duplicate PAR PEP mTLS metadata fields. Token and introspection mTLS binding has
+two alternative sources, not a
+cumulative set of client requirements. `qidd` strips caller-supplied native
+fields and synthesizes `x-qid-native-mtls-x5t-s256` and
+`x-qid-native-mtls-proof` from a verified TLS peer; clients do not send those
+native fields themselves. A caller behind an authenticated PEP may instead
+send `x-qid-mtls-x5t-s256`. qid uses a valid native binding first and consults
+PEP metadata only when no native binding is present, and returns no binding
+when neither source is supplied. Whichever source supplies a header, that
+field must appear once with a UTF-8 value; duplicate or non-UTF-8 field lines
+are rejected rather than selecting one.
 
 For client-authentication failures at the token endpoint only, qid uses the
 stable error values of RFC 6749 §5.2: `invalid_client` (HTTP 401, with the fixed
@@ -218,10 +225,14 @@ A successful response is `200 OK` with `Cache-Control: no-store`:
 expiry, or its absolute expiry. An elevation with no usable lifetime is refused.
 Send the returned `admin_session_id` as `x-qid-admin-session-id` on protected admin
 requests; the browser cookie itself is not that header's value. Treat both values
-as bearer credentials: do not log them or persist them in caches. Each admin header
-(`x-qid-admin-reason`, `x-qid-admin-session-id` and `x-qid-admin-approval-id`) must
-appear exactly once; repeated or non-UTF-8 field lines are rejected rather than
-reading the first. Exchange responses, including denials, are marked `no-store`.
+as bearer credentials: do not log them or persist them in caches. Each admin control
+header that is supplied (`x-qid-admin-reason`, `x-qid-admin-session-id` and
+`x-qid-admin-approval-id`) must appear as a single UTF-8 field line; repeated or
+non-UTF-8 field lines are rejected rather than reading the first. Whether a header
+is required is a separate decision of the endpoint and configured policy: the
+exchange requires reason when `admin.security.require_reason` is enabled, while
+protected mutations may require a reason and, when enabled, an approval. Exchange
+responses, including denials, are marked `no-store`.
 
 The exchange records an `admin.elevation.issue.intent` audit event before
 storing the elevation; neither bearer value is included. When `admin.audit_fail_closed` is enabled, audit failure

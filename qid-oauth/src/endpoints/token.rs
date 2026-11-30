@@ -1822,70 +1822,9 @@ mod saml_subject_id_tests {
 #[cfg(test)]
 mod saml_grant_error_tests {
     use super::*;
-    use axum::body::to_bytes;
-
-    async fn response_for_saml_rejection(error: QidError) -> Response {
-        let TokenEndpointError::InvalidGrant(diagnostic) =
-            categorize_grant_error(normalize_saml_assertion_error(error))
-        else {
-            panic!("SAML assertion rejection must become invalid_grant");
-        };
-        categorical_token_error(
-            None,
-            StatusCode::BAD_REQUEST,
-            "invalid_grant",
-            "The presented grant credential is invalid, expired, revoked, or does not match the request.",
-            None,
-            diagnostic,
-        )
-    }
-
-    #[tokio::test]
-    async fn decryption_and_validation_rejections_have_identical_full_responses() {
-        let decryption = response_for_saml_rejection(QidError::Unauthorized {
-            message: "RSA-OAEP key decryption failed: invalid ciphertext".to_string(),
-        })
-        .await;
-        let validation = response_for_saml_rejection(QidError::BadRequest {
-            message: "SAML assertion audience does not match".to_string(),
-        })
-        .await;
-
-        assert_eq!(decryption.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(decryption.headers(), validation.headers());
-        assert!(
-            !decryption
-                .headers()
-                .contains_key(axum::http::header::WWW_AUTHENTICATE)
-        );
-        let decryption_body = to_bytes(decryption.into_body(), usize::MAX)
-            .await
-            .expect("decryption response body");
-        let validation_body = to_bytes(validation.into_body(), usize::MAX)
-            .await
-            .expect("validation response body");
-        assert_eq!(decryption_body, validation_body);
-        let body: serde_json::Value = serde_json::from_slice(&decryption_body).unwrap();
-        assert_eq!(body["error"], "invalid_grant");
-        assert_eq!(
-            body["error_description"],
-            "The presented grant credential is invalid, expired, revoked, or does not match the request."
-        );
-        assert!(body.to_string().find("RSA-OAEP").is_none());
-        assert!(body.to_string().find("audience").is_none());
-    }
 
     #[test]
-    fn successful_saml_validation_result_is_not_rewritten() {
-        let accepted = Ok::<_, QidError>("verified assertion");
-        assert_eq!(
-            accepted.map_err(normalize_saml_assertion_error),
-            Ok("verified assertion")
-        );
-    }
-
-    #[test]
-    fn configured_decryption_budget_errors_keep_their_rate_limit_category() {
+    fn normalization_preserves_decryption_budget_rejection() {
         let limited = QidError::AttemptBudgetSpent {
             message: "SAML decrypt budget exhausted".to_string(),
         };

@@ -103,6 +103,10 @@ pub fn encode_oid4vp_request_uri(request: &Oid4VpRequest) -> QidResult<String> {
 }
 
 /// Decode an OID4VP request URL into the typed request.
+///
+/// Duplicate JSON object members are rejected at any depth before typed
+/// deserialization: plain `serde_json` would silently keep one of the
+/// competing values, so different readers could see different requests.
 pub fn decode_oid4vp_request_uri(uri: &str) -> QidResult<Oid4VpRequest> {
     let url = Url::parse(uri).map_err(|e| QidError::BadRequest {
         message: format!("invalid OID4VP request URI: {e}"),
@@ -122,9 +126,12 @@ pub fn decode_oid4vp_request_uri(uri: &str) -> QidResult<Oid4VpRequest> {
         .map_err(|e| QidError::BadRequest {
             message: format!("OID4VP request base64 decode failed: {e}"),
         })?;
-    serde_json::from_slice(&json).map_err(|e| QidError::BadRequest {
-        message: format!("OID4VP request JSON parse failed: {e}"),
-    })
+    let request: Oid4VpRequest = qid_core::web::parse_strict_json_value(&json)
+        .and_then(serde_json::from_value)
+        .map_err(|e| QidError::BadRequest {
+            message: format!("OID4VP request JSON parse failed: {e}"),
+        })?;
+    Ok(request)
 }
 
 /// Build the in-memory `presentation_submission` object that a wallet
@@ -155,6 +162,57 @@ pub fn build_oid4vp_presentation_submission(
 mod tests {
     use super::*;
 
+    fn uri_from_json(json: &str) -> String {
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json.as_bytes());
+        format!("openid4vp://?request={encoded}")
+    }
+
+    fn assert_duplicate_rejected(json: &str, member: &str) {
+        let error = decode_oid4vp_request_uri(&uri_from_json(json))
+            .expect_err("a duplicate object member must be rejected");
+        match error {
+            QidError::BadRequest { message } => {
+                assert!(
+                    message.starts_with("OID4VP request JSON parse failed:"),
+                    "unexpected error: {message}"
+                );
+                assert!(
+                    message.contains(&format!("duplicate JSON member name: {member}")),
+                    "unexpected error: {message}"
+                );
+            }
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_top_level_members() {
+        assert_duplicate_rejected(
+            r#"{"client_id":"verifier","response_uri":"https://verifier.example/cb","nonce":"one","nonce":"two","state":"s"}"#,
+            "nonce",
+        );
+        assert_duplicate_rejected(
+            r#"{"client_id":"verifier","response_uri":"https://verifier.example/cb","nonce":"n","state":"one","state":"two"}"#,
+            "state",
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_nested_members() {
+        assert_duplicate_rejected(
+            r#"{"client_id":"verifier","response_uri":"https://verifier.example/cb","nonce":"n","state":"s","presentation_definition":{"id":"one","id":"two","input_descriptors":[{"id":"d"}]}}"#,
+            "id",
+        );
+        assert_duplicate_rejected(
+            r#"{"client_id":"verifier","response_uri":"https://verifier.example/cb","nonce":"n","state":"s","presentation_definition":{"id":"pd","input_descriptors":[{"id":"one","id":"two"}]}}"#,
+            "id",
+        );
+        assert_duplicate_rejected(
+            r#"{"client_id":"verifier","response_uri":"https://verifier.example/cb","nonce":"n","state":"s","presentation_definition":{"id":"pd","input_descriptors":[{"id":"d","constraints":{"fields":[{"path":["$.age"],"path":["$.dob"]}]}}]}}"#,
+            "path",
+        );
+    }
+
     #[test]
     fn encodes_and_decodes_uri() {
         let request = Oid4VpRequest {
@@ -162,14 +220,34 @@ mod tests {
             response_uri: "https://verifier.example.com/cb".to_string(),
             nonce: "abc123".to_string(),
             state: "xyz".to_string(),
-            presentation_definition: None,
+            presentation_definition: Some(Oid4VpPresentationDefinition {
+                id: "age-check".to_string(),
+                name: None,
+                purpose: Some("prove age".to_string()),
+                input_descriptors: vec![Oid4VpInputDescriptor {
+                    id: "age".to_string(),
+                    name: None,
+                    purpose: None,
+                    constraints: Oid4VpConstraints {
+                        fields: vec![Oid4VpField {
+                            path: vec!["$.vc.credentialSubject.age".to_string()],
+                            filter: None,
+                        }],
+                        limit_disclosure: Some("required".to_string()),
+                    },
+                }],
+                format: HashMap::from([(
+                    "ldp_vc".to_string(),
+                    Oid4VpFormat {
+                        alg: vec!["EdDSA".to_string()],
+                    },
+                )]),
+            }),
             request_uri: None,
             response_type: Some("vp_token".to_string()),
             response_mode: Some("direct_post".to_string()),
         };
         let uri = encode_oid4vp_request_uri(&request).unwrap();
-        let parsed = decode_oid4vp_request_uri(&uri).unwrap();
-        assert_eq!(parsed.client_id, request.client_id);
-        assert_eq!(parsed.nonce, request.nonce);
+        assert_eq!(decode_oid4vp_request_uri(&uri).unwrap(), request);
     }
 }

@@ -1,6 +1,7 @@
 use super::{OutboundScimHttpRequest, OutboundScimHttpResponse, remote::invalid};
 use async_trait::async_trait;
 use qid_core::error::QidResult;
+use serde_json::Value;
 
 #[async_trait]
 pub trait OutboundScimTransport {
@@ -66,8 +67,28 @@ impl OutboundScimTransport for ReqwestOutboundScimTransport {
         let body = if bytes.is_empty() {
             None
         } else {
-            Some(serde_json::from_slice(&bytes).map_err(|_| invalid("invalid response JSON"))?)
+            Some(parse_response_body(&bytes)?)
         };
         Ok(OutboundScimHttpResponse { status, body })
+    }
+}
+
+/// Parse a remote response once, rejecting duplicate object members at any
+/// depth. Plain `serde_json` would keep one of the competing values, which
+/// could make reconciliation decisions disagree with the remote server.
+fn parse_response_body(bytes: &[u8]) -> QidResult<Value> {
+    qid_core::web::parse_strict_json_value(bytes).map_err(|_| invalid("invalid response JSON"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_response_body_rejects_duplicate_members() {
+        let error = parse_response_body(br#"{"id":"one","id":"two"}"#)
+            .expect_err("duplicate member must be rejected");
+        assert!(error.message().contains("invalid response JSON"));
+        assert!(parse_response_body(br#"{"id":"one","meta":{"version":"v1"}}"#).is_ok());
     }
 }

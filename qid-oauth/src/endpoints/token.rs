@@ -1905,14 +1905,5 @@ mod saml_decryption_rate_limit_tests {
         assert!(decrypt_encrypted_saml_assertion(&state, &realm_id, &xml).is_err());
     }
 
-    #[tokio::test]
-    async fn expired_decryption_window_allows_another_attempt() {
-        let realm_id = format!("saml-decrypt-{}", ulid::Ulid::new());
-        let state = state_for_realm(&realm_id, 1, 1).await;
-        let xml = encrypted_assertion();
-        assert!(decrypt_encrypted_saml_assertion(&state, &realm_id, &xml).is_ok());
-        assert!(decrypt_encrypted_saml_assertion(&state, &realm_id, &xml).is_err());
-        std::thread::sleep(std::time::Duration::from_millis(1_100));
-        assert!(decrypt_encrypted_saml_assertion(&state, &realm_id, &xml).is_ok());
-    }
+    // Window expiry is covered deterministically in saml_decrypt_limit.
 }

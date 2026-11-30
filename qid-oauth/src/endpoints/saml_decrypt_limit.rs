@@ -40,6 +40,11 @@ fn denied() -> QidError {
 /// key path. Callers use the same rejection as a failed decryption, without
 /// revealing why the key transport failed.
 pub(super) fn enforce(realm_id: &str, saml: &SamlProtocolConfig) -> QidResult<()> {
+    enforce_at(realm_id, saml, qid_http::ratelimit::now_seconds())
+}
+
+/// Spend one decryption attempt at an explicit time (Unix seconds).
+fn enforce_at(realm_id: &str, saml: &SamlProtocolConfig, now: u64) -> QidResult<()> {
     let Some(key_path) = saml.idp_encryption_key_pem_path.as_deref() else {
         return Err(denied());
     };
@@ -76,7 +81,7 @@ pub(super) fn enforce(realm_id: &str, saml: &SamlProtocolConfig) -> QidResult<()
     // The counter name is the same configuration pair that selected the
     // limiter; no attacker-controlled value is ever passed to the limiter.
     let key = format!("{realm_id}:{key_path}");
-    if !limiter.check(Some(&key), None, None, None, None) {
+    if !limiter.check_at(now, Some(&key), None, None, None, None) {
         return Err(denied());
     }
     Ok(())
@@ -86,7 +91,6 @@ pub(super) fn enforce(realm_id: &str, saml: &SamlProtocolConfig) -> QidResult<()
 mod tests {
     use super::*;
     use qid_core::error::ErrorCode;
-    use std::time::Duration;
 
     fn saml_config(max: u32, window: u64, key_path: &str) -> SamlProtocolConfig {
         SamlProtocolConfig {
@@ -125,12 +129,14 @@ mod tests {
     }
 
     #[test]
-    fn expired_window_allows_attempts_again() {
-        let config = saml_config(1, 1, "keys/limit-expiry.pem");
-        assert!(enforce("realm-limit-expiry", &config).is_ok());
-        assert!(enforce("realm-limit-expiry", &config).is_err());
-        std::thread::sleep(Duration::from_millis(1_100));
-        assert!(enforce("realm-limit-expiry", &config).is_ok());
+    fn expired_window_allows_attempts_again_at_explicit_times() {
+        let realm_id = format!("realm-limit-expiry-{}", ulid::Ulid::new());
+        let config = saml_config(1, 60, "keys/limit-expiry.pem");
+        let now = 1_700_000_000;
+        assert!(enforce_at(&realm_id, &config, now).is_ok());
+        let error = enforce_at(&realm_id, &config, now).unwrap_err();
+        assert_eq!(error.message(), format!("unauthorized: {DENIED_MESSAGE}"));
+        assert!(enforce_at(&realm_id, &config, now + 61).is_ok());
     }
 
     #[test]

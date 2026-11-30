@@ -150,18 +150,18 @@ impl RateLimiter {
         }
     }
 
-    /// Check if a request should be rate limited.
+    /// Check if a request should be rate limited at `now` (Unix seconds).
     /// Returns true if the request is allowed, false if rate limited.
     #[allow(clippy::too_many_arguments)]
-    pub fn check(
+    pub fn check_at(
         &self,
+        now: u64,
         user_id: Option<&str>,
         ip: Option<&str>,
         device_id: Option<&str>,
         asn: Option<&str>,
         tenant: Option<&str>,
     ) -> bool {
-        let now = now_seconds();
         let Ok(mut state) = self.inner.lock() else {
             tracing::error!("rate limiter lock poisoned; denying request");
             metrics::counter!("qid_rate_limit_lock_failures_total").increment(1);
@@ -229,6 +229,19 @@ impl RateLimiter {
         }
 
         true
+    }
+
+    /// Check if a request should be rate limited using the current time.
+    /// Returns true if the request is allowed, false if rate limited.
+    pub fn check(
+        &self,
+        user_id: Option<&str>,
+        ip: Option<&str>,
+        device_id: Option<&str>,
+        asn: Option<&str>,
+        tenant: Option<&str>,
+    ) -> bool {
+        self.check_at(now_seconds(), user_id, ip, device_id, asn, tenant)
     }
 
     /// Admit a request against an account axis and a tenant axis, each
@@ -442,7 +455,8 @@ impl RateLimiter {
     }
 }
 
-fn now_seconds() -> u64 {
+/// Current wall-clock time in seconds since the Unix epoch.
+pub fn now_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

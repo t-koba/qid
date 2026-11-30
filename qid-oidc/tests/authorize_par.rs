@@ -5,7 +5,12 @@ use axum::{
     body::Body,
     http::{Method, Request, StatusCode},
 };
+use base64::Engine;
 use http_body_util::BodyExt;
+use p256::{
+    ecdsa::{Signature, SigningKey, signature::Signer},
+    pkcs8::DecodePrivateKey,
+};
 use qid_core::{
     config::{OAuthResourceServerConfig, QidConfig},
     jwt::{Audience, JwtClaims},
@@ -2070,6 +2075,50 @@ async fn ssf_requires_scoped_metadata_and_signed_set_events() {
         },
     )
     .unwrap();
+
+    // Duplicate members in the SET header and payload are rejected at the
+    // intake boundary. The payload case would select a different stream in a
+    // permissive decoder before signature verification; the original signed
+    // token remains valid and is accepted below.
+    let parts: Vec<&str> = token.split('.').collect();
+    let payload =
+        serde_json::to_string(&qid_core::jwt::decode_jwt_json_part(parts[1]).unwrap()).unwrap();
+    let needle = format!("\"stream_id\":\"{}\"", stream_id);
+    let duplicate_payload = payload.replacen(
+        &needle,
+        &format!("{needle},\"stream_id\":\"attacker-stream\""),
+        1,
+    );
+    assert_ne!(payload, duplicate_payload, "stream_id must be present once");
+    let signing_key = SigningKey::from_pkcs8_pem(transmitter_key.private_pem.as_str()).unwrap();
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let mut duplicate_tokens = Vec::new();
+    for (header, body) in [
+        (parts[0].to_string(), encode(duplicate_payload.as_bytes())),
+        (
+            encode(br#"{"alg":"ES256","typ":"secevent+jwt","alg":"none"}"#),
+            parts[1].to_string(),
+        ),
+    ] {
+        let input = format!("{header}.{body}");
+        let signature: Signature = signing_key.sign(input.as_bytes());
+        duplicate_tokens.push(format!("{input}.{}", encode(&signature.to_bytes())));
+    }
+    for duplicate_token in duplicate_tokens {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/realms/test/ssf/events")
+                    .header("content-type", "application/secevent+jwt")
+                    .body(Body::from(duplicate_token))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
 
     // Ambiguous Content-Type is rejected before the SET is decoded: the very
     // same token is still accepted below, and only the next use is a replay.

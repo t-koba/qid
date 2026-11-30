@@ -243,6 +243,73 @@ async fn par_private_key_jwt_requires_only_the_client_realm_issuer() {
 }
 
 #[tokio::test]
+async fn par_rejects_duplicate_members_in_the_client_assertion_jwt() {
+    use base64::Engine;
+    use p256::{
+        ecdsa::{Signature, SigningKey, signature::Signer},
+        pkcs8::DecodePrivateKey,
+    };
+    let (app, state) = setup().await;
+    let key = qid_crypto::jwk::generate_es256("par-assertion-key").unwrap();
+    let mut client = state
+        .repo
+        .get_client_by_client_id(&"test".into(), "par-client")
+        .await
+        .unwrap()
+        .unwrap();
+    client.token_endpoint_auth_method = "private_key_jwt".into();
+    client.jwks = serde_json::json!({"keys": [key.public_jwk.clone()]});
+    state.repo.update_client(&client).await.unwrap();
+
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256"}"#);
+    let exp = qid_core::util::now_seconds() + 300;
+    let valid_payload = format!(
+        r#"{{"iss":"par-client","sub":"par-client","aud":"https://id.example.com","exp":{exp},"jti":"par-duplicate-jwt-valid"}}"#
+    );
+    // The competing `iss` selects a different client only when a permissive
+    // decoder keeps the last member; the strict decoder must refuse both.
+    let duplicate_payload = format!(
+        r#"{{"iss":"other-client","iss":"par-client","sub":"par-client","aud":"https://id.example.com","exp":{exp},"jti":"par-duplicate-jwt"}}"#
+    );
+    let signing_key = SigningKey::from_pkcs8_pem(&key.private_pem).unwrap();
+    let mut statuses = Vec::new();
+    for (i, payload) in [duplicate_payload.as_str(), valid_payload.as_str()]
+        .into_iter()
+        .enumerate()
+    {
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.as_bytes());
+        let input = format!("{header}.{encoded}");
+        let signature: Signature = signing_key.sign(input.as_bytes());
+        let assertion = format!(
+            "{input}.{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signature.to_bytes())
+        );
+        let body = serde_json::json!({
+            "client_id": "par-client",
+            "client_assertion": assertion,
+            "response_type": "code",
+            "redirect_uri": "https://app.example.com/callback",
+        });
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/oauth2/par")
+            .header("Content-Type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        statuses.push(app.clone().oneshot(request).await.unwrap().status());
+        assert_eq!(
+            statuses[i],
+            if i == 0 {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::CREATED
+            },
+            "case {i}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn par_rejects_duplicate_json_members() {
     let (app, _) = setup().await;
     let authorization = format!(

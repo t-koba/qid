@@ -2077,9 +2077,10 @@ async fn ssf_requires_scoped_metadata_and_signed_set_events() {
     .unwrap();
 
     // Duplicate members in the SET header and payload are rejected at the
-    // intake boundary. The payload case would select a different stream in a
-    // permissive decoder before signature verification; the original signed
-    // token remains valid and is accepted below.
+    // intake boundary. A permissive last-wins payload decoder would select the
+    // unregistered stream ID, so compare its lookup error with the intake error
+    // and the explicit unregistered-stream control. The signed token remains
+    // valid and is accepted below.
     let parts: Vec<&str> = token.split('.').collect();
     let payload =
         serde_json::to_string(&qid_core::jwt::decode_jwt_json_part(parts[1]).unwrap()).unwrap();
@@ -2104,7 +2105,46 @@ async fn ssf_requires_scoped_metadata_and_signed_set_events() {
         let signature: Signature = signing_key.sign(input.as_bytes());
         duplicate_tokens.push(format!("{input}.{}", encode(&signature.to_bytes())));
     }
-    for duplicate_token in duplicate_tokens {
+
+    // A signed, structurally valid token with one unknown stream ID must reach
+    // stream lookup. This control distinguishes the lookup response from the
+    // boundary rejection returned for a duplicate stream_id below.
+    let mut unregistered_payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    unregistered_payload["stream_id"] =
+        serde_json::Value::String("unregistered-stream".to_string());
+    let unregistered_body = encode(&serde_json::to_vec(&unregistered_payload).unwrap());
+    let unregistered_input = format!("{}.{}", parts[0], unregistered_body);
+    let unregistered_signature: Signature = signing_key.sign(unregistered_input.as_bytes());
+    let unregistered_token = format!(
+        "{unregistered_input}.{}",
+        encode(&unregistered_signature.to_bytes())
+    );
+    let unregistered_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/realms/test/ssf/events")
+                .header("content-type", "application/secevent+jwt")
+                .body(Body::from(unregistered_token))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unregistered_response.status(), StatusCode::UNAUTHORIZED);
+    let unregistered_body = unregistered_response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let unregistered_error: serde_json::Value = serde_json::from_slice(&unregistered_body).unwrap();
+    assert_eq!(
+        unregistered_error["error"],
+        "unauthorized: SET stream is not registered for realm"
+    );
+
+    for (index, duplicate_token) in duplicate_tokens.into_iter().enumerate() {
         let response = app
             .clone()
             .oneshot(
@@ -2118,6 +2158,12 @@ async fn ssf_requires_scoped_metadata_and_signed_set_events() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        if index == 0 {
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error["error"], "unauthorized: SET stream_id is required");
+            assert_ne!(error["error"], unregistered_error["error"]);
+        }
     }
 
     // Ambiguous Content-Type is rejected before the SET is decoded: the very

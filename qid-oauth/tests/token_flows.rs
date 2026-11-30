@@ -2103,6 +2103,47 @@ async fn jwt_bearer_grant_validates_assertion_and_uses_subject() {
 }
 
 #[tokio::test]
+async fn jwt_bearer_grant_rejects_assertion_with_duplicate_header_member() {
+    let (app, token_path, _) = setup_with_oauth(|oauth| {
+        oauth.resource_servers = vec![unrestricted_server("api://workload", &[])]
+    })
+    .await;
+    let now = util::now_seconds();
+    let (private_pem, jwk) = dpop_private_pem_and_jwk();
+    let payload = serde_json::json!({
+        "iss": "jwt-bearer-client",
+        "sub": "workload-123",
+        "aud": format!("https://id.example.com{token_path}"),
+        "exp": now + 300,
+        "jti": "jwt-bearer-duplicate-header",
+    });
+    let signed =
+        sign_es256_jwt_with_jwk_header(private_pem.as_bytes(), &jwk, "JWT", &payload).unwrap();
+    let (header, rest) = signed.split_once('.').unwrap();
+    let header_json = String::from_utf8(
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(header)
+            .unwrap(),
+    )
+    .unwrap();
+    // The last `alg` would still verify: without the strict pre-check, the
+    // competing first value would be silently discarded.
+    let duplicate =
+        header_json.replacen("\"alg\":\"ES256\"", "\"alg\":\"none\",\"alg\":\"ES256\"", 1);
+    assert_ne!(duplicate, header_json, "signed header must carry an alg");
+    let duplicate_header =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(duplicate.as_bytes());
+    let assertion = format!("{duplicate_header}.{rest}");
+    let body = format!(
+        "grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer&client_id=jwt-bearer-client&client_secret=secret&assertion={}&audience=api://workload&scope=workload",
+        urlencoding::encode(&assertion)
+    );
+    let response = post_form(app, &token_path, body).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(response).await["error"], "invalid_grant");
+}
+
+#[tokio::test]
 async fn jwt_bearer_grant_rejects_empty_cnf_for_sender_constrained_audience() {
     let (app, token_path, _) = setup_with_oauth(|oauth| {
         let mut target = test_server("api://workload", &["workload"], "unused");

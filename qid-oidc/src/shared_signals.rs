@@ -12,7 +12,6 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use qid_core::web::JsonObject;
 
 use crate::{bad_request, internal_error, not_found, unauthorized};
@@ -860,6 +859,9 @@ async fn receive_event_response<R: Repository>(
         return reject();
     }
     let token = body.trim();
+    if let Err(error) = qid_core::jwt::check_jwt_header(token) {
+        return qid_http::error_response(unauthorized(format!("invalid SET header: {error}")));
+    }
     let header = match jsonwebtoken::decode_header(token) {
         Ok(header) => header,
         Err(error) => {
@@ -960,6 +962,8 @@ fn verify_security_event_token_for_stream(
     token: &str,
     stream: &SsfStream,
 ) -> QidResult<SecurityEventToken> {
+    qid_core::jwt::check_jwt_header(token)
+        .map_err(|error| unauthorized(format!("invalid SET header: {error}")))?;
     let header = jsonwebtoken::decode_header(token)
         .map_err(|error| unauthorized(format!("invalid SET header: {error}")))?;
     let jwk = set_verification_jwk(&stream.transmitter_jwks, header.kid.as_deref())?;
@@ -1030,8 +1034,7 @@ fn set_verification_jwk<'a>(jwks: &'a JwkSet, kid: Option<&str>) -> QidResult<&'
 
 fn unverified_set_stream_id(token: &str) -> Option<String> {
     let payload = token.split('.').nth(1)?;
-    let payload = URL_SAFE_NO_PAD.decode(payload).ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+    let value = qid_core::jwt::decode_jwt_json_part(payload).ok()?;
     value
         .get("stream_id")
         .and_then(|value| value.as_str())

@@ -1110,6 +1110,102 @@ fn inbound_idp_token_enforces_explicit_audience_trust() {
 }
 
 #[test]
+fn inbound_idp_token_rejects_duplicate_payload_members() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use qid_crypto::jwk::generate_es256;
+
+    let pair = generate_es256("payload-dup").expect("generate ES256");
+    let mut public = serde_json::to_value(&pair.public_jwk).expect("jwk json");
+    public["alg"] = serde_json::json!("ES256");
+    let provider = InboundIdentityProvider {
+        id: "corp-oidc".to_string(),
+        kind: InboundProviderKind::Oidc,
+        issuer: "https://login.corp.example".to_string(),
+        enabled: true,
+        domains: vec!["corp.example".to_string()],
+        social_provider: None,
+        jit_provisioning: true,
+        account_linking: true,
+        client_id: Some("corp-client".to_string()),
+        client_secret: None,
+        token_url: None,
+        userinfo_url: None,
+        jwks_uri: None,
+        jwks: Some(serde_json::json!({ "keys": [public] })),
+        saml_signing_certificates: Vec::new(),
+        trusted_audiences: Vec::new(),
+        kerberos_spnego: None,
+        claim_mappings: Vec::new(),
+    };
+    let encoding =
+        jsonwebtoken::EncodingKey::from_ec_pem(pair.private_pem.as_bytes()).expect("ec pem");
+    let now = qid_core::util::now_seconds() as usize;
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+    header.kid = Some("payload-dup".to_string());
+    let valid_claims = serde_json::json!({
+        "iss": "https://login.corp.example",
+        "aud": "corp-client",
+        "exp": now + 600,
+        "sub": "user-1",
+    });
+    let valid_token =
+        jsonwebtoken::encode(&header, &valid_claims, &encoding).expect("sign valid token");
+    let verified = verify_inbound_idp_token(
+        &valid_token,
+        &provider,
+        "https://login.corp.example",
+        "corp-client",
+    )
+    .expect("valid token verifies");
+    assert_eq!(verified.get("sub").and_then(|v| v.as_str()), Some("user-1"));
+
+    // Sign raw payload bytes so the configured key produces a genuinely valid
+    // signature over a claims object with duplicate member names.
+    let header_segment = valid_token.split('.').next().expect("JWT has a header");
+    let sign_payload = |payload: &str| {
+        let message = format!(
+            "{header_segment}.{}",
+            URL_SAFE_NO_PAD.encode(payload.as_bytes())
+        );
+        let signature = jsonwebtoken::crypto::sign(
+            message.as_bytes(),
+            &encoding,
+            jsonwebtoken::Algorithm::ES256,
+        )
+        .expect("sign crafted token");
+        format!("{message}.{signature}")
+    };
+
+    // jsonwebtoken would keep the last `sub` while another reader of the same
+    // bytes could see the first; neither value may authorize the token.
+    let duplicate_sub = sign_payload(&format!(
+        r#"{{"iss":"https://login.corp.example","aud":"corp-client","exp":{},"sub":"user-1","sub":"attacker"}}"#,
+        now + 600
+    ));
+    let err = verify_inbound_idp_token(
+        &duplicate_sub,
+        &provider,
+        "https://login.corp.example",
+        "corp-client",
+    )
+    .unwrap_err();
+    assert_eq!(federation_error_code(&err), "token_payload_decode_failed");
+
+    let nested_duplicate = sign_payload(&format!(
+        r#"{{"iss":"https://login.corp.example","aud":"corp-client","exp":{},"sub":"user-1","claims":{{"acr":"loa-1","acr":"loa-3"}}}}"#,
+        now + 600
+    ));
+    let err = verify_inbound_idp_token(
+        &nested_duplicate,
+        &provider,
+        "https://login.corp.example",
+        "corp-client",
+    )
+    .unwrap_err();
+    assert_eq!(federation_error_code(&err), "token_payload_decode_failed");
+}
+
+#[test]
 fn inbound_oidc_provider_conversion_carries_trusted_audiences() {
     let config: qid_core::config::InboundProviderConfig =
         serde_json::from_value(serde_json::json!({

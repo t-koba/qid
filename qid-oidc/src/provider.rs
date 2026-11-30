@@ -661,6 +661,8 @@ async fn merge_request_object<R: Repository>(
     request_object: &str,
     known_client: Option<&Client>,
 ) -> QidResult<Client> {
+    qid_core::jwt::check_jwt_header(request_object)
+        .map_err(|e| unauthorized(format!("invalid request object header: {e}")))?;
     let header = jsonwebtoken::decode_header(request_object)
         .map_err(|e| unauthorized(format!("invalid request object header: {e}")))?;
     let alg_name = match header.alg {
@@ -781,11 +783,12 @@ fn parse_request_object_payload(request_object: &str) -> QidResult<serde_json::V
     if parts.len() != 3 {
         return Err(unauthorized("invalid request object format"));
     }
-    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(parts[1])
-        .map_err(|e| unauthorized(format!("invalid request object payload encoding: {e}")))?;
-    qid_core::web::parse_strict_json_value(&payload)
-        .map_err(|e| unauthorized(format!("invalid request object payload: {e}")))
+    qid_core::jwt::decode_jwt_json_part(parts[1]).map_err(|e| {
+        unauthorized(e.into_message(
+            "invalid request object payload encoding",
+            "invalid request object payload",
+        ))
+    })
 }
 
 async fn find_request_object_client<R: Repository>(

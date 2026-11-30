@@ -354,6 +354,24 @@ pub fn decoding_key_from_jwk(public_jwk: &Jwk, algorithm: Algorithm) -> QidResul
 pub fn verify_jwt_signature_with_jwk(token: &str, public_jwk: &Jwk, alg: &str) -> QidResult<()> {
     let algorithm = algorithm_from_name(alg)?;
     let key = decoding_key_from_jwk(public_jwk, algorithm)?;
+    // Strict duplicate-member pre-check before `jsonwebtoken` interprets the
+    // token: its decoders accept duplicate members and would silently keep one
+    // of the competing values. A token with duplicates must fail here even
+    // when the signature is otherwise valid.
+    qid_core::jwt::check_jwt_header(token).map_err(|error| QidError::Crypto {
+        message: error.into_message(
+            "JWT header base64 decode failed",
+            "JWT header JSON parse failed",
+        ),
+    })?;
+    if let Some(payload_segment) = token.split('.').nth(1) {
+        qid_core::jwt::decode_jwt_json_part(payload_segment).map_err(|error| QidError::Crypto {
+            message: error.into_message(
+                "JWT payload base64 decode failed",
+                "JWT payload JSON parse failed",
+            ),
+        })?;
+    }
     let mut validation = Validation::new(algorithm);
     validation.validate_aud = false;
     validation.validate_exp = false;
@@ -387,14 +405,12 @@ pub fn verify_jwt_signature_with_claims(
         });
     }
 
-    let payload_bytes = URL_SAFE_NO_PAD
-        .decode(parts[1])
-        .map_err(|e| QidError::Crypto {
-            message: format!("JWT payload base64 decode failed: {e}"),
-        })?;
     let payload: serde_json::Value =
-        serde_json::from_slice(&payload_bytes).map_err(|e| QidError::Crypto {
-            message: format!("JWT payload JSON parse failed: {e}"),
+        qid_core::jwt::decode_jwt_json_part(parts[1]).map_err(|error| QidError::Crypto {
+            message: error.into_message(
+                "JWT payload base64 decode failed",
+                "JWT payload JSON parse failed",
+            ),
         })?;
 
     let aud_matches = match payload.get("aud") {
@@ -438,13 +454,15 @@ pub fn verify_jwt_signature_with_claims(
         message: format!("JWT claims deserialization failed: {e}"),
     })?;
 
-    let header_bytes = URL_SAFE_NO_PAD
-        .decode(parts[0])
-        .map_err(|e| QidError::Crypto {
-            message: format!("JWT header base64 decode failed: {e}"),
+    let header_value: serde_json::Value =
+        qid_core::jwt::decode_jwt_json_part(parts[0]).map_err(|error| QidError::Crypto {
+            message: error.into_message(
+                "JWT header base64 decode failed",
+                "JWT header JSON parse failed",
+            ),
         })?;
     let header: jsonwebtoken::Header =
-        serde_json::from_slice(&header_bytes).map_err(|e| QidError::Crypto {
+        serde_json::from_value(header_value).map_err(|e| QidError::Crypto {
             message: format!("JWT header JSON parse failed: {e}"),
         })?;
 
@@ -1236,5 +1254,62 @@ y5ikf4X4Fzgi7litiqbK6BLJMdHl8WSvi5OVAasiPBrb9kccT/Iy6HHG2WXD/VQ6
             .expect("RS256 decoding failed");
         assert_eq!(decoded.claims.sub, Some("subject".to_string()));
         assert_eq!(signer.algorithm(), "RS256");
+    }
+
+    #[test]
+    fn verify_rejects_duplicate_payload_members_before_signature_use() {
+        use p256::ecdsa::signature::Signer as _;
+        let generated = generate_es256("dup-payload").expect("key generation failed");
+        let signing_key = Es256SigningKey::from_pkcs8_pem(&generated.private_pem)
+            .expect("private key should parse");
+        fn sign_raw(
+            header_json: &str,
+            payload_json: &str,
+            signing_key: &Es256SigningKey,
+        ) -> String {
+            let header = URL_SAFE_NO_PAD.encode(header_json.as_bytes());
+            let payload = URL_SAFE_NO_PAD.encode(payload_json.as_bytes());
+            let signing_input = format!("{header}.{payload}");
+            let signature: Es256Signature = signing_key.sign(signing_input.as_bytes());
+            format!(
+                "{signing_input}.{}",
+                URL_SAFE_NO_PAD.encode(signature.to_bytes())
+            )
+        }
+        let header = r#"{"alg":"ES256","typ":"JWT"}"#;
+        // Duplicate `sub` alongside otherwise-valid claims: the signature is
+        // valid for these exact bytes, so only the strict pre-check rejects it.
+        let duplicate_payload = r#"{"iss":"https://issuer.example.com","aud":"audience","exp":2000000000,"sub":"a","sub":"b"}"#;
+        let token = sign_raw(header, duplicate_payload, &signing_key);
+        let err = verify_jwt_signature_with_jwk(&token, &generated.public_jwk, "ES256")
+            .expect_err("duplicate payload must be rejected");
+        assert!(
+            err.message().contains("JWT payload JSON parse failed"),
+            "duplicate payload must fail strict decoding, got: {err:?}"
+        );
+        let err = verify_jwt_signature_with_claims(
+            &token,
+            &generated.public_jwk,
+            "ES256",
+            "audience",
+            "https://issuer.example.com",
+        )
+        .expect_err("duplicate payload must be rejected through the claims path");
+        assert!(
+            err.message().contains("JWT payload JSON parse failed"),
+            "duplicate payload must fail strict decoding in claims path, got: {err:?}"
+        );
+        // A duplicate header member is rejected on the same strict path even
+        // though its signature is valid for the duplicated bytes.
+        let duplicate_header = r#"{"alg":"ES256","alg":"none","typ":"JWT"}"#;
+        let payload =
+            r#"{"iss":"https://issuer.example.com","aud":"audience","exp":2000000000,"sub":"a"}"#;
+        let token = sign_raw(duplicate_header, payload, &signing_key);
+        let err = verify_jwt_signature_with_jwk(&token, &generated.public_jwk, "ES256")
+            .expect_err("duplicate header must be rejected");
+        assert!(
+            err.message().contains("JWT header JSON parse failed"),
+            "duplicate header must fail strict decoding, got: {err:?}"
+        );
     }
 }

@@ -535,6 +535,14 @@ pub fn verify_inbound_idp_token(
 ) -> Result<serde_json::Value, QidError> {
     use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 
+    qid_core::jwt::check_jwt_header(token)
+        .map_err(|e| broker_error("token_header_decode_failed", &format!("{e}")))?;
+    // jsonwebtoken decodes claims with plain serde_json::from_slice, which
+    // keeps the last duplicate member. Check the payload before any decoder
+    // can select one of two competing values for the same claim.
+    let payload = token.split('.').nth(1).unwrap_or_default();
+    qid_core::jwt::decode_jwt_json_part(payload)
+        .map_err(|e| broker_error("token_payload_decode_failed", &format!("{e}")))?;
     let header = decode_header(token)
         .map_err(|e| broker_error("token_header_decode_failed", &format!("{e}")))?;
 

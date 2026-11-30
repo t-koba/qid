@@ -407,20 +407,17 @@ fn parse_jwt_unverified(
             message: "invalid JWT format".to_string(),
         });
     }
-    let header = decode_jwt_part(parts[0], "header")?;
-    let payload = decode_jwt_part(parts[1], "payload")?;
+    let decode = |part: &str, name: &str| {
+        qid_core::jwt::decode_jwt_json_part(part).map_err(|error| QidError::Unauthorized {
+            message: error.into_message(
+                format!("invalid JWT {name} encoding"),
+                format!("invalid JWT {name}"),
+            ),
+        })
+    };
+    let header = decode(parts[0], "header")?;
+    let payload = decode(parts[1], "payload")?;
     Ok((header, payload))
-}
-
-fn decode_jwt_part(part: &str, name: &str) -> qid_core::error::QidResult<serde_json::Value> {
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(part)
-        .map_err(|e| QidError::Unauthorized {
-            message: format!("invalid JWT {name} encoding: {e}"),
-        })?;
-    serde_json::from_slice(&bytes).map_err(|e| QidError::Unauthorized {
-        message: format!("invalid JWT {name}: {e}"),
-    })
 }
 
 fn verify_registered_jwk_signature(

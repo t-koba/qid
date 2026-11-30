@@ -1,8 +1,55 @@
 //! JWT claims and signer abstraction.
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 pub use jsonwebtoken::TokenData;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use thiserror::Error;
+
+/// A compact JWT's base64url JSON part could not be decoded.
+#[derive(Debug, Error)]
+pub enum JwtJsonError {
+    /// The part is not unpadded base64url.
+    #[error("invalid base64url encoding: {0}")]
+    Base64(#[from] base64::DecodeError),
+    /// The decoded part is not JSON, or has duplicate object member names.
+    #[error("invalid JSON: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+impl JwtJsonError {
+    /// Render the failure with the caller's existing wording for each stage.
+    pub fn into_message(
+        self,
+        encoding_label: impl std::fmt::Display,
+        json_label: impl std::fmt::Display,
+    ) -> String {
+        match self {
+            Self::Base64(error) => format!("{encoding_label}: {error}"),
+            Self::Json(error) => format!("{json_label}: {error}"),
+        }
+    }
+}
+
+/// Decode one base64url JSON part of a compact JWT.
+///
+/// Duplicate object member names are rejected at any depth: plain
+/// `serde_json::Value` keeps only the last one, so two readers of the same
+/// token could otherwise see different values for the same name.
+pub fn decode_jwt_json_part(part: &str) -> Result<serde_json::Value, JwtJsonError> {
+    let bytes = URL_SAFE_NO_PAD.decode(part.as_bytes())?;
+    Ok(crate::web::parse_strict_json_value(&bytes)?)
+}
+
+/// Pre-check a compact JWT's header before a decoder such as
+/// `jsonwebtoken::decode_header` interprets it.
+///
+/// Those decoders accept duplicate members; a token that has them must fail
+/// before any decoder can select one of the competing values.
+pub fn check_jwt_header(token: &str) -> Result<(), JwtJsonError> {
+    let header = token.split('.').next().unwrap_or_default();
+    decode_jwt_json_part(header).map(|_| ())
+}
 
 /// JWT audience in either compact form: a single string for one audience
 /// (RFC 7519 §4.1.3 `StringOrURI`), or an array for several. Array form is
@@ -167,6 +214,57 @@ pub trait Signer: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn encoded(json: &str) -> String {
+        URL_SAFE_NO_PAD.encode(json.as_bytes())
+    }
+
+    #[test]
+    fn strict_jwt_part_decoder_rejects_duplicate_members_at_any_depth() {
+        for json in [
+            r#"{"alg":"ES256","alg":"none"}"#,
+            r#"{"hdr":{"kid":"one","kid":"two"}}"#,
+            r#"{"nested":[{"sub":"a","sub":"b"}]}"#,
+            r#"{"sub":"a","\u0073ub":"b"}"#,
+        ] {
+            assert!(
+                matches!(
+                    decode_jwt_json_part(&encoded(json)),
+                    Err(JwtJsonError::Json(_))
+                ),
+                "duplicate member must be rejected: {json}"
+            );
+        }
+        let value =
+            decode_jwt_json_part(&encoded(r#"{"alg":"ES256","nested":{"a":[1,true,null]}}"#))
+                .expect("a part without duplicates must decode");
+        assert_eq!(value["alg"], "ES256");
+        assert_eq!(value["nested"]["a"][0], 1);
+        assert!(
+            matches!(
+                decode_jwt_json_part("not*base64"),
+                Err(JwtJsonError::Base64(_))
+            ),
+            "bad base64url must keep its own error category"
+        );
+    }
+
+    #[test]
+    fn compact_jwt_header_pre_check_sees_only_the_header_segment() {
+        let token = |header: &str| format!("{}.payload.signature", encoded(header));
+        assert!(
+            check_jwt_header(&token(r#"{"alg":"ES256","alg":"none"}"#)).is_err(),
+            "a duplicate header member must be rejected"
+        );
+        assert!(
+            check_jwt_header(&token(r#"{"nested":{"x":1,"x":2}}"#)).is_err(),
+            "a duplicate nested header member must be rejected"
+        );
+        assert!(
+            check_jwt_header(&token(r#"{"alg":"ES256","typ":"JWT"}"#)).is_ok(),
+            "a valid header must pass"
+        );
+    }
 
     #[test]
     fn the_keyless_signer_refuses_every_operation() {

@@ -6,7 +6,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use qid_core::{
     error::{QidError, QidResult},
     state::SharedState,
@@ -235,12 +234,14 @@ pub(crate) fn decode_base64url_json<T: for<'de> Deserialize<'de>>(
     value: &str,
     context: &str,
 ) -> QidResult<T> {
-    let bytes = URL_SAFE_NO_PAD
-        .decode(value.as_bytes())
-        .map_err(|err| QidError::BadRequest {
-            message: format!("Failed to decode {context}: {err}"),
+    let value =
+        qid_core::jwt::decode_jwt_json_part(value).map_err(|error| QidError::BadRequest {
+            message: error.into_message(
+                format!("Failed to decode {context}"),
+                format!("Failed to parse {context}"),
+            ),
         })?;
-    serde_json::from_slice(&bytes).map_err(|err| QidError::BadRequest {
+    serde_json::from_value(value).map_err(|err| QidError::BadRequest {
         message: format!("Failed to parse {context}: {err}"),
     })
 }
@@ -252,6 +253,24 @@ mod tests {
     use qid_crypto::{jwk::generate_es256, jwt::sign_es256_jwt_with_jwk_header};
     use serde_json::json;
     use std::collections::{BTreeMap, HashMap};
+
+    #[test]
+    fn base64url_json_decode_rejects_duplicate_members() {
+        use base64::Engine;
+        let encode =
+            |json: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json.as_bytes());
+        let duplicate = encode(r#"{"sub":"a","proof":{"nonce":"1","nonce":"2"}}"#);
+        let result: QidResult<serde_json::Value> =
+            decode_base64url_json(&duplicate, "credential proof");
+        assert!(
+            result.is_err(),
+            "a duplicate member must not be silently kept"
+        );
+        let valid = encode(r#"{"sub":"a","proof":{"nonce":"1"}}"#);
+        let claims: serde_json::Value = decode_base64url_json(&valid, "credential proof")
+            .expect("a part without duplicates must decode");
+        assert_eq!(claims["proof"]["nonce"], "1");
+    }
 
     #[test]
     fn credential_offer_requires_configuration_and_grant() {

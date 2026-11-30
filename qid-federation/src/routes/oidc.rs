@@ -102,11 +102,12 @@ pub async fn extract_claims_from_oidc_response(
 ) -> Result<ExternalIdentityClaims, QidError> {
     // Try to decode ID token first (JWT without signature verification for
     // claim extraction — the provider is already trusted by configuration).
+    // The payload is decoded strictly so duplicate members fall through to
+    // userinfo instead of silently resolving to one of the competing values.
     if let Some(id_token) = token_response.get("id_token").and_then(|v| v.as_str()) {
         let parts: Vec<&str> = id_token.split('.').collect();
         if parts.len() == 3
-            && let Ok(payload) = util::decode_base64url(parts[1])
-            && let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&payload)
+            && let Ok(claims) = qid_core::jwt::decode_jwt_json_part(parts[1])
         {
             let sub = extract_oidc_subject(&claims, "ID token")?;
             let mut map = std::collections::BTreeMap::new();
@@ -159,21 +160,6 @@ fn extract_oidc_subject(source: &serde_json::Value, context: &str) -> Result<Str
         _ => Err(QidError::BadRequest {
             message: format!("OIDC {context} subject (sub) must be a non-empty string"),
         }),
-    }
-}
-
-mod util {
-    /// Decode a URL-safe base64 string without padding validation.
-    pub fn decode_base64url(input: &str) -> Result<Vec<u8>, ()> {
-        use base64::Engine;
-        let padded = match input.len() % 4 {
-            2 => format!("{input}=="),
-            3 => format!("{input}="),
-            _ => input.to_string(),
-        };
-        base64::engine::general_purpose::URL_SAFE
-            .decode(padded.as_bytes())
-            .map_err(|_| ())
     }
 }
 

@@ -96,14 +96,11 @@ fn jwt_payload(token: &str) -> QidResult<serde_json::Value> {
             message: "EAT JWT is malformed".to_string(),
         });
     }
-    use base64::Engine;
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload)
-        .map_err(|error| QidError::BadRequest {
-            message: format!("EAT JWT payload is not base64url: {error}"),
-        })?;
-    serde_json::from_slice(&bytes).map_err(|error| QidError::BadRequest {
-        message: format!("EAT JWT payload is not JSON: {error}"),
+    qid_core::jwt::decode_jwt_json_part(payload).map_err(|error| QidError::BadRequest {
+        message: error.into_message(
+            "EAT JWT payload is not base64url",
+            "EAT JWT payload is not JSON",
+        ),
     })
 }
 
@@ -233,6 +230,24 @@ mod tests {
         let first = coswid_fingerprint(&entry);
         let second = coswid_fingerprint(&entry);
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn jwt_payload_rejects_duplicate_members() {
+        use base64::Engine;
+        let encode = |json: &str| {
+            format!(
+                "header.{}.signature",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json.as_bytes())
+            )
+        };
+        assert!(
+            jwt_payload(&encode(r#"{"sub":"a","nested":{"x":1,"x":2}}"#)).is_err(),
+            "a duplicate member anywhere in the EAT payload must fail"
+        );
+        let claims = jwt_payload(&encode(r#"{"sub":"a","nested":{"x":1}}"#))
+            .expect("a payload without duplicates must decode");
+        assert_eq!(claims["sub"], "a");
     }
 
     #[test]

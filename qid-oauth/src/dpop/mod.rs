@@ -26,26 +26,24 @@ pub(crate) fn parse_jwt_unverified(
         });
     }
 
-    let header_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(parts[0])
-        .map_err(|_| QidError::BadRequest {
-            message: "invalid base64url encoding in JWT header".to_string(),
-        })?;
-
-    let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(parts[1])
-        .map_err(|_| QidError::BadRequest {
-            message: "invalid base64url encoding in JWT payload".to_string(),
-        })?;
-
     let header: serde_json::Value =
-        serde_json::from_slice(&header_bytes).map_err(|e| QidError::BadRequest {
-            message: format!("invalid JSON in JWT header: {e}"),
+        qid_core::jwt::decode_jwt_json_part(parts[0]).map_err(|error| match error {
+            qid_core::jwt::JwtJsonError::Base64(_) => QidError::BadRequest {
+                message: "invalid base64url encoding in JWT header".to_string(),
+            },
+            qid_core::jwt::JwtJsonError::Json(inner) => QidError::BadRequest {
+                message: format!("invalid JSON in JWT header: {inner}"),
+            },
         })?;
 
     let payload: serde_json::Value =
-        serde_json::from_slice(&payload_bytes).map_err(|e| QidError::BadRequest {
-            message: format!("invalid JSON in JWT payload: {e}"),
+        qid_core::jwt::decode_jwt_json_part(parts[1]).map_err(|error| match error {
+            qid_core::jwt::JwtJsonError::Base64(_) => QidError::BadRequest {
+                message: "invalid base64url encoding in JWT payload".to_string(),
+            },
+            qid_core::jwt::JwtJsonError::Json(inner) => QidError::BadRequest {
+                message: format!("invalid JSON in JWT payload: {inner}"),
+            },
         })?;
 
     Ok((header, payload))

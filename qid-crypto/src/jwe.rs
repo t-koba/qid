@@ -112,11 +112,8 @@ pub fn decrypt_jwe(jwe: &str, private_key_pem: &[u8]) -> QidResult<Vec<u8>> {
         message: format!("failed to parse RSA private key: {e}"),
     })?;
 
-    let cek = private_key
-        .decrypt(Oaep::<Sha256>::new(), &payload.encrypted_key)
-        .map_err(|e| QidError::Unauthorized {
-            message: format!("RSA-OAEP decryption failed: {e}"),
-        })?;
+    let cek =
+        qid_core::util::decrypt_oaep_sha256_session_key(&private_key, &payload.encrypted_key, 32);
 
     let key = Key::<Aes256Gcm>::from_slice(&cek);
     let cipher = Aes256Gcm::new(key);

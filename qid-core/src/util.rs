@@ -2,9 +2,32 @@
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
+use rand::RngCore as _;
+use rsa::{Oaep, PrivateKey, sha2::Sha256 as RsaSha256};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq as _;
+
+/// Unwrap an OAEP-SHA256 session key with implicit rejection.
+///
+/// A padding failure returns a random key of the requested length instead of an
+/// error, so downstream authenticated decryption rejects every bad ciphertext
+/// the same way. The RSA error never reaches callers that can submit chosen
+/// ciphertexts.
+pub fn decrypt_oaep_sha256_session_key(
+    private_key: &PrivateKey,
+    ciphertext: &[u8],
+    len: usize,
+) -> Vec<u8> {
+    match private_key.decrypt(Oaep::<RsaSha256>::new(), ciphertext) {
+        Ok(key) if key.len() == len => key,
+        _ => {
+            let mut key = vec![0u8; len];
+            rand::rngs::OsRng.fill_bytes(&mut key);
+            key
+        }
+    }
+}
 
 /// Current wall-clock time in seconds since the Unix epoch.
 ///

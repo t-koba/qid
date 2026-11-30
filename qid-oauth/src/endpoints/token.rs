@@ -1789,3 +1789,32 @@ mod saml_subject_id_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod saml_grant_error_tests {
+    use super::*;
+
+    #[test]
+    fn decryption_failure_and_validation_failure_share_the_token_category() {
+        let decryption = categorize_grant_error(QidError::Unauthorized {
+            message: "SAML assertion decryption failed".to_string(),
+        });
+        let validation = categorize_grant_error(QidError::Unauthorized {
+            message: "SAML XMLDSig signature/digest or verified target mismatch".to_string(),
+        });
+        for error in [decryption, validation] {
+            let TokenEndpointError::Other(QidError::Unauthorized { message }) = error else {
+                panic!("SAML grant failures must keep qid's unauthorized category");
+            };
+            let response = qid_http::error_response(QidError::Unauthorized { message });
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            let challenge = response
+                .headers()
+                .get(axum::http::header::WWW_AUTHENTICATE)
+                .expect("unauthorized responses carry a challenge")
+                .to_str()
+                .expect("challenge is ASCII");
+            assert!(challenge.contains("invalid_token"));
+        }
+    }
+}

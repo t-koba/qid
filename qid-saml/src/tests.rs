@@ -943,17 +943,51 @@ fn encrypt_decrypt_assertion_xml_roundtrip() {
     assert_eq!(decrypted, assertion_xml);
 }
 
+const UNRELATED_PRIVATE_KEY_PEM: &str =
+    include_str!("../../qid-crypto/tests/fixtures/jwe_rsa_wrong_private.pem");
+
+fn assert_no_padding_diagnostic(error: &QidError) {
+    let message = error.message().to_ascii_lowercase();
+    assert!(!message.contains("rsa"));
+    assert!(!message.contains("oaep"));
+    assert!(!message.contains("padding"));
+}
+
 #[test]
-fn decrypt_assertion_xml_rejects_bad_key() {
+fn decrypt_assertion_xml_rejects_bad_key_without_padding_diagnostic() {
     let assertion_xml = r#"<saml:Assertion ID="a1"/>"#;
     let cert_body = test_sp_cert_body();
     let encrypted = encrypt_assertion_xml(assertion_xml, &cert_body).unwrap();
 
-    let wrong_key = "-----BEGIN PRIVATE KEY-----\nMIIBvAIBADANBgkqhkiG9w0BAQEFAASCBaUwggGhAgEAAQH/AAAAAQIDBAUGBwgJ\nCgsMDQ4P\n-----END PRIVATE KEY-----\n";
-    assert!(matches!(
-        decrypt_assertion_xml(&encrypted, wrong_key.as_bytes()),
-        Err(QidError::Crypto { .. })
-    ));
+    let error =
+        decrypt_assertion_xml(&encrypted, UNRELATED_PRIVATE_KEY_PEM.as_bytes()).unwrap_err();
+    assert!(matches!(error, QidError::Unauthorized { .. }));
+    assert_no_padding_diagnostic(&error);
+}
+
+#[test]
+fn decrypt_assertion_xml_malformed_cek_is_indistinguishable_from_wrong_key() {
+    let assertion_xml = r#"<saml:Assertion ID="a1"/>"#;
+    let cert_body = test_sp_cert_body();
+    let encrypted = encrypt_assertion_xml(assertion_xml, &cert_body).unwrap();
+
+    let marker = "<xenc:CipherValue>";
+    let value_start = encrypted.find(marker).unwrap() + marker.len();
+    let value_end = value_start
+        + encrypted[value_start..]
+            .find("</xenc:CipherValue>")
+            .unwrap();
+    let malformed = format!(
+        "{}AAAA{}",
+        &encrypted[..value_start],
+        &encrypted[value_end..]
+    );
+
+    let error = decrypt_assertion_xml(&malformed, TEST_SP_KEY_PEM.as_bytes()).unwrap_err();
+    let wrong_key_error =
+        decrypt_assertion_xml(&encrypted, UNRELATED_PRIVATE_KEY_PEM.as_bytes()).unwrap_err();
+    assert_eq!(error.message(), wrong_key_error.message());
+    assert_no_padding_diagnostic(&error);
 }
 
 #[test]

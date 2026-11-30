@@ -272,23 +272,15 @@ pub fn decrypt_assertion_xml(
             message: format!("failed to parse private key: {e}"),
         })?;
 
-    let cek = private_key
-        .decrypt(Oaep::<Sha256>::new(), &encrypted_cek)
-        .map_err(|e| QidError::Crypto {
-            message: format!("RSA-OAEP key decryption failed: {e}",),
-        })?;
-    if cek.len() != 32 {
-        return Err(QidError::BadRequest {
-            message: "decrypted CEK must be 32 bytes for AES-256-GCM".to_string(),
-        });
-    }
+    let cek = qid_core::util::decrypt_oaep_sha256_session_key(&private_key, &encrypted_cek, 32);
     let key = Key::<Aes256Gcm>::from_slice(&cek);
     let cipher = Aes256Gcm::new(key);
-    let plaintext = cipher
-        .decrypt(nonce, ciphertext.as_ref())
-        .map_err(|e| QidError::Crypto {
-            message: format!("AES-256-GCM decryption failed: {e}"),
-        })?;
+    let plaintext =
+        cipher
+            .decrypt(nonce, ciphertext.as_ref())
+            .map_err(|_| QidError::Unauthorized {
+                message: "SAML assertion decryption failed".to_string(),
+            })?;
     String::from_utf8(plaintext).map_err(|e| QidError::BadRequest {
         message: format!("decrypted assertion is not valid UTF-8: {e}"),
     })

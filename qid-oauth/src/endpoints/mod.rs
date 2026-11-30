@@ -1,5 +1,7 @@
 //! OAuth 2.0 endpoints.
 
+mod saml_decrypt_limit;
+
 use axum::{
     Router,
     routing::{get, post},

@@ -497,9 +497,24 @@ pub struct SamlProtocolConfig {
     /// `urn:ietf:params:oauth:grant-type:saml2-bearer`.
     #[serde(default)]
     pub idp_encryption_key_pem_path: Option<String>,
+    /// Maximum number of incoming encrypted SAML assertion decryptions within
+    /// one window, counted per configured realm and decryption key path.
+    /// Absent means [`DEFAULT_SAML_DECRYPT_RATE_LIMIT_MAX_ATTEMPTS`].
+    #[serde(default)]
+    pub decrypt_rate_limit_max_attempts: Option<u32>,
+    /// Length in seconds of one encrypted assertion decryption window.
+    /// Absent means [`DEFAULT_SAML_DECRYPT_RATE_LIMIT_WINDOW_SECONDS`].
+    #[serde(default)]
+    pub decrypt_rate_limit_window_seconds: Option<u64>,
     #[serde(default)]
     pub service_providers: Vec<SamlServiceProviderConfig>,
 }
+
+/// Default cap on RSA-OAEP decryptions of attacker-submitted SAML assertions.
+pub const DEFAULT_SAML_DECRYPT_RATE_LIMIT_MAX_ATTEMPTS: u32 = 60;
+
+/// Default window for encrypted SAML assertion decryption attempts.
+pub const DEFAULT_SAML_DECRYPT_RATE_LIMIT_WINDOW_SECONDS: u64 = 60;
 
 fn default_saml_clock_skew() -> u64 {
     60

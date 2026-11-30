@@ -1617,6 +1617,8 @@ async fn saas_admin_routes_validate_saml_app_catalog_reference() {
         sign_metadata: false,
         idp_signing_key_pem_path: None,
         idp_encryption_key_pem_path: None,
+        decrypt_rate_limit_max_attempts: None,
+        decrypt_rate_limit_window_seconds: None,
         service_providers: vec![SamlServiceProviderConfig {
             entity_id: "https://sp.example.com/metadata".to_string(),
             acs_url: "https://sp.example.com/acs".to_string(),

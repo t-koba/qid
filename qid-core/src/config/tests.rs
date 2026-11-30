@@ -1234,6 +1234,25 @@ fn saml_enabled_requires_session_index_binding_key_without_signing() {
 }
 
 #[test]
+fn saml_decrypt_rate_limit_config_defaults_and_rejects_unknown_fields() {
+    let defaults: SamlProtocolConfig = serde_json::from_str("{}").unwrap();
+    assert_eq!(defaults.decrypt_rate_limit_max_attempts, None);
+    assert_eq!(defaults.decrypt_rate_limit_window_seconds, None);
+    assert_eq!(DEFAULT_SAML_DECRYPT_RATE_LIMIT_MAX_ATTEMPTS, 60);
+    assert_eq!(DEFAULT_SAML_DECRYPT_RATE_LIMIT_WINDOW_SECONDS, 60);
+
+    let configured: SamlProtocolConfig = serde_json::from_str(
+        r#"{"decrypt_rate_limit_max_attempts":2,"decrypt_rate_limit_window_seconds":1}"#,
+    )
+    .unwrap();
+    assert_eq!(configured.decrypt_rate_limit_max_attempts, Some(2));
+    assert_eq!(configured.decrypt_rate_limit_window_seconds, Some(1));
+    assert!(
+        serde_json::from_str::<SamlProtocolConfig>(r#"{"decrypt_rate_limit_unknown":1}"#).is_err()
+    );
+}
+
+#[test]
 fn saml_service_provider_config_validates_trust_material() {
     let mut config = QidConfig {
         include: Vec::new(),
@@ -1270,6 +1289,8 @@ fn saml_service_provider_config_validates_trust_material() {
                     sign_metadata: false,
                     idp_signing_key_pem_path: Some("/etc/qid/saml/idp-signing.key".to_string()),
                     idp_encryption_key_pem_path: None,
+                    decrypt_rate_limit_max_attempts: None,
+                    decrypt_rate_limit_window_seconds: None,
                     service_providers: vec![SamlServiceProviderConfig {
                         entity_id: "https://sp.example.com/metadata".to_string(),
                         acs_url: "https://sp.example.com/acs".to_string(),
@@ -1350,6 +1371,8 @@ fn saml_service_provider_config_rejects_duplicates_and_missing_encryption() {
                     sign_metadata: false,
                     idp_signing_key_pem_path: Some("/etc/qid/saml/idp-signing.key".to_string()),
                     idp_encryption_key_pem_path: None,
+                    decrypt_rate_limit_max_attempts: None,
+                    decrypt_rate_limit_window_seconds: None,
                     service_providers: vec![sp.clone(), sp],
                 },
                 ..ProtocolConfig::default()

@@ -4,7 +4,7 @@ use crate::cache::{DecisionCacheEntry, DpopState, MemoryCache, SessionCache, Sha
 use crate::config::{QidConfig, ServerPaths};
 use crate::error::{QidError, QidResult};
 use crate::plan::RuntimePlan;
-use crate::throttle::FailureBudget;
+use crate::throttle::{AttemptBudget, FailureBudget};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
@@ -65,6 +65,10 @@ pub struct SharedState<Repository> {
     /// password login paths of this process enforce the realm's budget
     /// of failed password logins here.
     pub failure_budget: Arc<FailureBudget>,
+    /// Decryption attempt budgets owned by this state. Keys name configured
+    /// realms and key paths; entries disappear with this state, so a new
+    /// configuration starts with fresh budgets instead of inheriting counters.
+    pub saml_decrypt_budgets: RwLock<HashMap<String, Arc<dyn AttemptBudget>>>,
     native_mtls_metadata_key: Vec<u8>,
     /// Dedicated workload CAs, keyed by realm; no deployment-wide fallback.
     pub workload_cas: BTreeMap<String, WorkloadCaMaterial>,
@@ -118,6 +122,7 @@ impl<Repository> SharedState<Repository> {
             session_cache: RwLock::new(SessionCache::new(10_000)),
             shared_cache,
             failure_budget: Arc::new(FailureBudget::new()),
+            saml_decrypt_budgets: RwLock::new(HashMap::new()),
             native_mtls_metadata_key: random_pepper(),
             workload_cas: BTreeMap::new(),
             notification_transport: None,

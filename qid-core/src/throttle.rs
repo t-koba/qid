@@ -8,6 +8,16 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// A budget whose mechanism is supplied by a protocol crate.
+///
+/// `SharedState` owns the registry of these budgets so their lifetime follows
+/// the active configuration instead of the process. The policy values stay in
+/// the protocol crate that constructs the concrete limiter.
+pub trait AttemptBudget: Send + Sync + std::fmt::Debug {
+    /// Spend one attempt at `now` (Unix seconds); false means the budget is spent.
+    fn spend(&self, now: u64) -> bool;
+}
+
 /// Maximum number of keys tracked at once.
 const MAX_BUDGET_ENTRIES: usize = 1024;
 

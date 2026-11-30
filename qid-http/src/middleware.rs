@@ -746,21 +746,31 @@ fn parse_signature_input(input: &str) -> Result<ParsedSignatureInput, String> {
     })
 }
 
+/// Split one Structured Fields dictionary member into its key and optional
+/// item token. Parameters follow the item (or a bare key) after `;` and never
+/// form part of the key; a bare key is Boolean true and has no item token.
+fn sf_dictionary_member(member: &str) -> (&str, Option<&str>) {
+    let head = member.split(';').next().unwrap_or(member);
+    match head.split_once('=') {
+        Some((key, item)) => (key.trim(), Some(item.trim())),
+        None => (head.trim(), None),
+    }
+}
+
 fn parse_signature_header(input: &str, expected_label: &str) -> Result<Vec<u8>, String> {
     let mut selected = None;
     for member in input.split(',') {
-        let member = member.trim();
-        let (label, value) = member.split_once('=').unwrap_or((member, ""));
-        if label.trim() != expected_label {
+        let (label, item) = sf_dictionary_member(member.trim());
+        if label != expected_label {
             continue;
         }
         if selected.is_some() {
             return Err(format!("duplicate Signature label '{expected_label}'"));
         }
-        if value.is_empty() {
+        let Some(value) = item.filter(|value| !value.is_empty()) else {
             return Err(format!("invalid Signature label '{expected_label}' member"));
-        }
-        selected = Some(value.trim());
+        };
+        selected = Some(value);
     }
     if let Some(value) = selected {
         if let Some(encoded) = value.strip_prefix(':').and_then(|v| v.strip_suffix(':')) {
@@ -813,18 +823,17 @@ fn verify_content_digest_header(headers: &HeaderMap, body: &[u8]) -> Result<(), 
 fn parse_content_digest_header(input: &str) -> Result<Vec<u8>, String> {
     let mut selected = None;
     for member in input.split(',') {
-        let member = member.trim();
-        let (algorithm, value) = member.split_once('=').unwrap_or((member, ""));
-        if !algorithm.trim().eq_ignore_ascii_case("sha-256") {
+        let (algorithm, item) = sf_dictionary_member(member.trim());
+        if !algorithm.eq_ignore_ascii_case("sha-256") {
             continue;
         }
         if selected.is_some() {
             return Err("duplicate content-digest sha-256 member".to_string());
         }
-        if value.is_empty() {
+        let Some(value) = item.filter(|value| !value.is_empty()) else {
             return Err("invalid content-digest sha-256 member".to_string());
-        }
-        selected = Some(value.trim());
+        };
+        selected = Some(value);
     }
     if let Some(value) = selected {
         let encoded = value
@@ -1780,26 +1789,52 @@ mod tests {
 
     #[test]
     fn dictionary_parsers_reject_bare_selected_members() {
-        for header in ["sig1,sig1=:aGk=:", "sig1=:aGk=:,sig1"] {
+        // A Structured Fields bare member is Boolean true. Parameters may
+        // follow it, but its key is still the selected key and must be counted.
+        for header in [
+            "sig1,sig1=:aGk=:",
+            "sig1=:aGk=:,sig1",
+            "sig1;a=1",
+            "sig1;a=1,sig1=:aGk=:",
+            "sig1=:aGk=:,sig1;a=1",
+        ] {
             let Err(error) = parse_signature_header(header, "sig1") else {
-                panic!("bare selected Signature member must fail closed");
+                panic!("bare selected Signature member must fail closed: {header}");
             };
             assert!(
                 error.contains("invalid Signature label 'sig1' member")
                     || error.contains("duplicate Signature label 'sig1'"),
-                "unexpected error: {error}"
+                "unexpected error for {header}: {error}"
             );
         }
-        for header in ["sha-256,sha-256=:aGk=:", "sha-256=:aGk=:,sha-256"] {
+        for header in [
+            "sha-256,sha-256=:aGk=:",
+            "sha-256=:aGk=:,sha-256",
+            "sha-256;a=1",
+            "sha-256;a=1,sha-256=:aGk=:",
+            "sha-256=:aGk=:,sha-256;a=1",
+        ] {
             let Err(error) = parse_content_digest_header(header) else {
-                panic!("bare selected content-digest member must fail closed");
+                panic!("bare selected content-digest member must fail closed: {header}");
             };
             assert!(
                 error.contains("invalid content-digest sha-256 member")
                     || error.contains("duplicate content-digest sha-256 member"),
-                "unexpected error: {error}"
+                "unexpected error for {header}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn dictionary_parsers_accept_parameters_on_selected_items() {
+        assert_eq!(
+            parse_signature_header("sig1=:aGk=:;a=1", "sig1").unwrap(),
+            b"hi"
+        );
+        assert_eq!(
+            parse_content_digest_header("sha-256=:aGk=:;a=1").unwrap(),
+            b"hi"
+        );
     }
 
     #[test]

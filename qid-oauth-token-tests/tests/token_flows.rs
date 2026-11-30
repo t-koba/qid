@@ -75,24 +75,32 @@ fn assert_no_store_headers(response: &axum::response::Response) {
     assert_eq!(response.headers()["pragma"], "no-cache");
 }
 
+async fn assert_saml_invalid_grant(
+    response: axum::response::Response,
+) -> (axum::http::HeaderMap, Vec<u8>) {
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_no_store_headers(&response);
+    assert!(!response.headers().contains_key("www-authenticate"));
+    let (_, headers, body) = response_parts(response).await;
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "error": "invalid_grant",
+            "error_description": "The presented grant credential is invalid, expired, revoked, or does not match the request."
+        })
+    );
+    (headers, body)
+}
+
 async fn assert_identical_saml_invalid_grant_responses(
     first: axum::response::Response,
     second: axum::response::Response,
 ) {
-    let (first_status, first_headers, first_body) = response_parts(first).await;
-    let (second_status, second_headers, second_body) = response_parts(second).await;
-    assert_eq!(first_status, StatusCode::BAD_REQUEST);
-    assert_eq!(first_status, second_status);
+    let (first_headers, first_body) = assert_saml_invalid_grant(first).await;
+    let (second_headers, second_body) = assert_saml_invalid_grant(second).await;
     assert_eq!(first_headers, second_headers);
-    assert!(!first_headers.contains_key("www-authenticate"));
     assert_eq!(first_body, second_body);
-    let body: serde_json::Value = serde_json::from_slice(&first_body).unwrap();
-    assert_eq!(body["error"], "invalid_grant");
-    assert_eq!(
-        body["error_description"],
-        "The presented grant credential is invalid, expired, revoked, or does not match the request."
-    );
-    assert!(body.get("access_token").is_none());
 }
 
 async fn response_parts(
@@ -386,18 +394,6 @@ fn token_exchange_client(client_id: &str) -> Client {
     client.client_secret_hash = Some(qid_core::util::client_secret_hash("secret"));
     client.jwks = private_key_jwt_jwks();
     client
-}
-
-async fn assert_error_without_access_token(
-    response: axum::response::Response,
-    expected_status: StatusCode,
-) {
-    assert_eq!(response.status(), expected_status);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    assert!(
-        !String::from_utf8_lossy(&bytes).contains("access_token"),
-        "error response must not contain an issued token"
-    );
 }
 
 fn saml_bearer_client(client_id: &str) -> Client {
@@ -751,7 +747,7 @@ async fn saml_oauth_subject_mapping_accounts_for_name_id_attributes() {
         urlencoding::encode(&tampered_assertion)
     );
     let response = post_form(app, &token_path, body).await;
-    assert_error_without_access_token(response, StatusCode::UNAUTHORIZED).await;
+    assert_saml_invalid_grant(response).await;
     db.close().await;
 }
 
@@ -1107,23 +1103,7 @@ async fn saml_bearer_grant_rejects_assertion_replay() {
     assert!(first_json["access_token"].as_str().is_some());
 
     let second = post_form(app.clone(), &token_path, body).await;
-    let second_status = second.status();
-    let second_json = json_body(second).await;
-    assert_eq!(
-        second_status,
-        StatusCode::BAD_REQUEST,
-        "replayed assertion must be rejected; status={second_status} body={second_json}"
-    );
-    assert!(
-        second_json.get("access_token").is_none(),
-        "replayed assertion must not issue another access token: {second_json}"
-    );
-    assert!(
-        second_json["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("replay detected")),
-        "replay rejection must be surfaced to the caller: {second_json}"
-    );
+    assert_saml_invalid_grant(second).await;
 
     // Replay state is scoped to the assertion ID: a different signed assertion
     // from the same issuer must still be accepted.
@@ -1165,7 +1145,7 @@ async fn saml_bearer_grant_rejects_default_config_without_inbound_trust() {
         urlencoding::encode(&assertion)
     );
     let response = post_form(app, &token_path, body).await;
-    assert_error_without_access_token(response, StatusCode::UNAUTHORIZED).await;
+    assert_saml_invalid_grant(response).await;
     db.close().await;
 }
 
@@ -1189,7 +1169,7 @@ async fn saml_bearer_grant_rejects_unconfigured_issuer_even_with_trusted_key() {
         urlencoding::encode(&assertion)
     );
     let response = post_form(app, &token_path, body).await;
-    assert_error_without_access_token(response, StatusCode::UNAUTHORIZED).await;
+    assert_saml_invalid_grant(response).await;
     db.close().await;
 }
 
@@ -1214,7 +1194,7 @@ async fn saml_bearer_grant_rejects_matching_issuer_signed_by_untrusted_keyinfo_k
         urlencoding::encode(&assertion)
     );
     let response = post_form(app, &token_path, body).await;
-    assert_error_without_access_token(response, StatusCode::UNAUTHORIZED).await;
+    assert_saml_invalid_grant(response).await;
     db.close().await;
 }
 
@@ -1246,7 +1226,7 @@ async fn saml_bearer_grant_rejects_a_key_trusted_for_a_different_issuer() {
         urlencoding::encode(&assertion)
     );
     let response = post_form(app, &token_path, body).await;
-    assert_error_without_access_token(response, StatusCode::UNAUTHORIZED).await;
+    assert_saml_invalid_grant(response).await;
     db.close().await;
 }
 
@@ -1268,7 +1248,7 @@ async fn saml_bearer_grant_rejects_provider_when_federation_is_disabled() {
         urlencoding::encode(&assertion)
     );
     let response = post_form(app, &token_path, body).await;
-    assert_error_without_access_token(response, StatusCode::UNAUTHORIZED).await;
+    assert_saml_invalid_grant(response).await;
     db.close().await;
 }
 
@@ -1285,7 +1265,7 @@ async fn token_exchange_saml_subject_rejects_without_inbound_trust() {
         urlencoding::encode(&assertion)
     );
     let response = post_form(app, &token_path, body).await;
-    assert_error_without_access_token(response, StatusCode::UNAUTHORIZED).await;
+    assert_saml_invalid_grant(response).await;
     db.close().await;
 }
 
@@ -1309,7 +1289,7 @@ async fn token_exchange_saml_actor_rejects_without_inbound_trust() {
         urlencoding::encode(&actor_assertion)
     );
     let response = post_form(app, &token_path, body).await;
-    assert_error_without_access_token(response, StatusCode::UNAUTHORIZED).await;
+    assert_saml_invalid_grant(response).await;
     db.close().await;
 }
 

@@ -464,22 +464,22 @@ async fn receive_hr<R: Repository>(
         Ok(bytes) => bytes,
         Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, Json(serde_json::json!({"error": "HR body exceeds byte limit or body could not be read; no changes applied"}))).into_response(),
     };
-    // Derived structs accept positional arrays. Check object shapes without
-    // discarding duplicate-field detection in the typed parse below.
-    let shape: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(shape) => shape,
+    // Parse once with duplicate-member rejection at every depth, then derive
+    // both the shape check and the typed envelope from that same value so no
+    // reader can see a different body than another.
+    let value: serde_json::Value = match qid_core::web::parse_strict_json_value(&bytes) {
+        Ok(value) => value,
         Err(_) => return invalid_hr_envelope(),
     };
-    if !shape.is_object()
-        || !shape
+    if !value.is_object()
+        || !value
             .get("records")
             .and_then(|v| v.as_array())
             .is_some_and(|records| records.iter().all(|r| r.is_object()))
     {
         return invalid_hr_envelope();
     }
-    drop(shape);
-    let envelope: HrEnvelope = match serde_json::from_slice(&bytes) {
+    let envelope: HrEnvelope = match serde_json::from_value(value) {
         Ok(envelope) => envelope,
         Err(_) => return invalid_hr_envelope(),
     };

@@ -518,6 +518,28 @@ async fn hr_route_rejects_unknown_authority_fields_and_bounds_before_preflight()
 }
 
 #[tokio::test]
+async fn hr_route_rejects_duplicate_json_members_before_preflight() {
+    let f = Fixture::new(false, |_| {}).await;
+    // A duplicate-collapsing reader would see the same envelope for two
+    // different wire bodies, so each must be rejected before any write.
+    for raw in [
+        r#"{"sequence":1,"sequence":2,"records":[]}"#.to_string(),
+        r#"{"sequence":1,"records":[{"external_id":"a","external_id":"b","user_name":"a","event":"joiner"}]}"#.to_string(),
+        r#"{"sequence":1,"records":[],"\u0073equence":1}"#.to_string(),
+    ] {
+        let (status, error) = f.post(&raw).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {raw}");
+        assert_eq!(error["error"], "invalid HR envelope; no changes applied");
+        f.assert_empty().await;
+    }
+    // A valid envelope still applies through the strict parses.
+    let (status, result) = f.post(&body(1, vec![record("employee", "joiner")])).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["created"], 1);
+    f.close().await;
+}
+
+#[tokio::test]
 async fn hr_route_rejects_ambiguous_content_type_before_any_effects() {
     let f = Fixture::new(false, |_| {}).await;
     let payload = body(1, vec![record("employee", "joiner")]);

@@ -69,10 +69,13 @@ fn enforce_in(
         return Err(denied());
     };
     let key = format!("{realm_id}:{key_path}");
-    let budget = if let Some(budget) = budgets.read().map_err(|_| denied())?.get(&key) {
-        Arc::clone(budget)
-    } else {
-        let budget = Arc::new(SamlBudget {
+    // One write guard covers lookup and insertion. Nothing here depends on
+    // `if let` temporary scope: a read guard in the scrutinee would remain
+    // alive through the else branch under some editions, so a cold key could
+    // try to take the write lock while still holding the read lock.
+    let mut guard = budgets.write().map_err(|_| denied())?;
+    let budget = Arc::clone(guard.entry(key.clone()).or_insert_with(|| {
+        Arc::new(SamlBudget {
             key: key.clone(),
             limiter: RateLimiter::new(RateLimitConfig {
                 max_per_user: saml
@@ -83,10 +86,8 @@ fn enforce_in(
                     .unwrap_or(DEFAULT_SAML_DECRYPT_RATE_LIMIT_WINDOW_SECONDS),
                 ..RateLimitConfig::default()
             }),
-        });
-        let mut guard = budgets.write().map_err(|_| denied())?;
-        Arc::clone(guard.entry(key).or_insert(budget))
-    };
+        })
+    }));
 
     if !budget.spend(now) {
         return Err(denied());

@@ -3,6 +3,7 @@
 use crate::jwk::{JwkSet, eddsa_jwk_from_pem, es256_jwk_from_pem, generate_eddsa, generate_es256};
 use crate::jwt::LocalSigner;
 use qid_core::error::{QidError, QidResult};
+use qid_core::web::parse_strict_json_value;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -460,6 +461,10 @@ impl HttpRemoteSignerTransport {
     }
 }
 
+fn parse_response_body(bytes: &[u8]) -> Result<serde_json::Value, String> {
+    parse_strict_json_value(bytes).map_err(|e| e.to_string())
+}
+
 impl RemoteSignerTransport for HttpRemoteSignerTransport {
     fn sign(&self, request: RemoteSigningRequest) -> Result<RemoteSigningResponse, String> {
         use base64::Engine;
@@ -477,9 +482,11 @@ impl RemoteSignerTransport for HttpRemoteSignerTransport {
             .send()
             .map_err(|e| format!("HTTP request failed: {e}"))?;
         let status = response.status();
-        let json: serde_json::Value = response
-            .json()
-            .map_err(|e| format!("response parse failed: {e}"))?;
+        let bytes = response
+            .bytes()
+            .map_err(|e| format!("response read failed: {e}"))?;
+        let json =
+            parse_response_body(&bytes).map_err(|e| format!("response parse failed: {e}"))?;
         if !status.is_success() {
             let msg = json
                 .get("error")
@@ -727,5 +734,23 @@ mod tests {
             .decode_signature_only(&old_token)
             .expect("old JWT must verify during overlap");
         assert_eq!(decoded.claims.sub.as_deref(), Some("subject"));
+    }
+    #[test]
+    fn remote_signer_response_rejects_duplicate_members() {
+        for body in [
+            br#"{"key_id":"k","key_id":"other","algorithm":"ES256","signature":"AA=="}"#.as_slice(),
+            br#"{"key_id":"k","algorithm":"ES256","signature":"AA==","extra":{"x":1,"x":2}}"#
+                .as_slice(),
+        ] {
+            let err = parse_response_body(body).expect_err("duplicate members must fail closed");
+            assert!(
+                err.contains("duplicate JSON member name"),
+                "unexpected error: {err}"
+            );
+        }
+        let value =
+            parse_response_body(br#"{"key_id":"k","algorithm":"ES256","signature":"AA=="}"#)
+                .expect("valid response must parse");
+        assert_eq!(value["key_id"], "k");
     }
 }

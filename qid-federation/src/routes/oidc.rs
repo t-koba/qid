@@ -4,7 +4,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use qid_core::{QidError, state::SharedState};
+use qid_core::{QidError, state::SharedState, web::parse_strict_json_value};
 use qid_storage::prelude::*;
 use std::sync::Arc;
 
@@ -46,7 +46,10 @@ pub async fn exchange_code_for_tokens(
             message: format!("token exchange request failed: {e}"),
         })?;
     let status = resp.status();
-    let body: serde_json::Value = resp.json().await.map_err(|e| QidError::BadRequest {
+    let bytes = resp.bytes().await.map_err(|e| QidError::BadRequest {
+        message: format!("token exchange response read failed: {e}"),
+    })?;
+    let body = parse_response_body(&bytes).map_err(|e| QidError::BadRequest {
         message: format!("token exchange response parse failed: {e}"),
     })?;
     if !status.is_success() {
@@ -82,7 +85,10 @@ pub async fn fetch_userinfo(
             message: format!("userinfo request failed: {e}"),
         })?;
     let status = resp.status();
-    let body: serde_json::Value = resp.json().await.map_err(|e| QidError::BadRequest {
+    let bytes = resp.bytes().await.map_err(|e| QidError::BadRequest {
+        message: format!("userinfo response read failed: {e}"),
+    })?;
+    let body = parse_response_body(&bytes).map_err(|e| QidError::BadRequest {
         message: format!("userinfo response parse failed: {e}"),
     })?;
     if !status.is_success() {
@@ -91,6 +97,10 @@ pub async fn fetch_userinfo(
         });
     }
     Ok(body)
+}
+
+fn parse_response_body(bytes: &[u8]) -> Result<serde_json::Value, String> {
+    parse_strict_json_value(bytes).map_err(|e| e.to_string())
 }
 
 /// Extract ExternalIdentityClaims from an OIDC token response.
@@ -1085,5 +1095,21 @@ mod tests {
                 .await
                 .expect("valid subject must extract");
         assert_eq!(claims.subject, "user-123");
+    }
+    #[test]
+    fn remote_oidc_response_rejects_duplicate_members() {
+        for body in [
+            br#"{"access_token":"first","access_token":"second"}"#.as_slice(),
+            br#"{"sub":"user","nested":{"role":"user","role":"admin"}}"#.as_slice(),
+        ] {
+            let err = parse_response_body(body).expect_err("duplicate members must fail closed");
+            assert!(
+                err.contains("duplicate JSON member name"),
+                "unexpected error: {err}"
+            );
+        }
+        let value =
+            parse_response_body(br#"{"access_token":"valid"}"#).expect("valid response must parse");
+        assert_eq!(value["access_token"], "valid");
     }
 }

@@ -49,13 +49,14 @@ fn oaep_rejection_key(private_key: &PrivateKey, ciphertext: &[u8], len: usize) -
 /// the same way and no RSA error reaches callers that can submit chosen
 /// ciphertexts.
 ///
-/// Limitation: rsa 0.10.0 offers no fixed-length OAEP decapsulation primitive.
-/// Its docs mention `decrypt_session_key`, which is absent from the published
-/// crate, and its implicit rejection covers PKCS#1 v1.5 only. The ordinary
-/// result-returning OAEP API still performs the private operation and padding
-/// decode here, so this wrapper does not establish implicit rejection at the
-/// cryptographic primitive. Adopting a provider with such a primitive remains
-/// open work; this helper is not an audited boundary solution.
+/// The locked rsa 0.10.0 OAEP depadding (`src/algorithms/oaep.rs::decrypt_inner`)
+/// discards the first encoded-message octet and compares pHash and the separator
+/// with constant-time `crypto-bigint` primitives (`ct_eq`/`ct_assign`). With the
+/// crate's default `getrandom` feature, `src/private_key.rs` applies base blinding
+/// to the private operation. The fixed-length deterministic fallback here only
+/// normalizes what callers observe on rejection: it is not PKCS#1 v1.5 implicit
+/// rejection at the primitive, and these source-level observations are not a full
+/// timing audit of the boundary.
 pub fn decrypt_oaep_sha256_session_key(
     private_key: &PrivateKey,
     ciphertext: &[u8],

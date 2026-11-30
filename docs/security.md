@@ -417,6 +417,14 @@ The `tls-rustls` listener uses the aws-lc-rs provider's default key-exchange gro
 
 Do not introduce a native TLS backend as an implicit fallback. Any future platform-native adapter must be an explicit feature with an independently reviewed use case and must not weaken the certificate-path, revocation, or fail-closed guarantees.
 
+## RSA-OAEP Session-Key Unwrap
+
+The informational CFRG draft `draft-irtf-cfrg-rsa-guidance-10` §7 says OAEP padding is self-verifying and depadding follows the standard algorithm; implicit rejection is for the deprecated RSAES-PKCS-v1_5 scheme only. qid does not claim implicit rejection for OAEP.
+
+qid uses rsa 0.10.0. In that crate, `src/algorithms/oaep.rs::decrypt_inner` discards the first encoded-message octet and compares pHash and the separator with constant-time `crypto-bigint` primitives, with a test covering all 256 first-octet values. `src/private_key.rs` applies base blinding by default when the crate's default `getrandom` feature is enabled. These are source-level observations, not a full timing audit or an exploitability claim.
+
+On rejection, qid derives a deterministic, key- and ciphertext-bound fallback of the requested fixed length, so JWE and SAML callers see one uniform outward failure and downstream authenticated decryption rejects both outcomes alike. This is error normalization at qid's boundary, not primitive-level implicit rejection.
+
 ## Dependency and Quality Gates
 
 The baseline gate includes `cargo-deny` and `cargo-audit`. `deny.toml` allows common permissive licenses and currently ignores a specific advisory entry. Review advisory ignores periodically.

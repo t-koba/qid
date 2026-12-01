@@ -509,7 +509,7 @@ instances. Restarts discard bindings; a lookup routed to another instance can
 report `not_bound`. Do not enable CAPPORT in a multi-instance deployment; use a
 single `qidd` instance. The RFC 8908 details endpoint is independent of this state.
 
-Required configuration includes bind addresses, TLS certificate/key/client CA paths, shared secret, and enabled directory authority. The RADIUS authorizer currently accepts subjects present in the repository user list. RADIUS EAP processing validates packet framing and Message-Authenticator, but qid does not implement EAP-TLS or another EAP method; the `eap_tls` configuration flag does not provide that method support.
+Required configuration includes bind addresses, TLS certificate/key/client CA paths, shared secret, and enabled directory authority. Every Access-Request must carry a valid Message-Authenticator before authorization, including non-EAP requests; this protects the NAS-supplied identity from unauthenticated packet modification. In non-EAP mode the built-in directory authorizer trusts that authenticated RADIUS client to assert a listed subject; it does not verify User-Password or another user credential. The `network-aaa` profile requires EAP-TLS, but EAP requests fail closed until qid implements an EAP method; the profile therefore does not currently provide RADIUS user authentication.
 
 ## Sister-Product Smoke
 

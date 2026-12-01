@@ -79,9 +79,8 @@ fn eap_messages(packet: &[u8]) -> Vec<Vec<u8>> {
 }
 
 #[test]
-fn access_uses_client_nonce_and_signs_eap_before_the_response_authenticator() {
+fn access_requires_message_authenticator_and_uses_client_nonce() {
     for (request, response) in [
-        (ACCESS, ACCESS_ACCEPT),
         (ACCESS_MA, ACCESS_ACCEPT),
         (EAP, EAP_ACCEPT),
         (EAP_SPLIT_HEADER, EAP_ACCEPT),
@@ -163,13 +162,17 @@ fn access_rejects_tampered_missing_duplicate_or_malformed_message_authenticator(
         })
         .unwrap_err()
     };
-    for (fixture, offsets) in [(EAP, &[1, 4, 22, 29, 55][..]), (ACCESS_MA, &[29][..])] {
+    for (fixture, offsets) in [(EAP, &[1, 4, 22, 29, 55][..]), (ACCESS_MA, &[22, 29][..])] {
         for &offset in offsets {
             let mut tampered = wire(fixture);
             tampered[offset] ^= 1;
             assert!(matches!(reject(&tampered), QidError::Unauthorized { .. }));
         }
     }
+    assert!(matches!(
+        reject(&wire(ACCESS)),
+        QidError::Unauthorized { .. }
+    ));
     let missing =
         wire("011700260f7a1c632d985be4a063db5979c2841f0107616c6963654f0b0209000901616c6963");
     assert!(matches!(reject(&missing), QidError::Unauthorized { .. }));

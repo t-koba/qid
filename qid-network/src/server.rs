@@ -42,8 +42,9 @@ pub type RadiusAccessAuthorizer =
     Arc<dyn Fn(&str, &RadiusPacket<'_>) -> RadiusAccessDecision + Send + Sync + 'static>;
 
 /// Handle a single RADIUS Access-Request using the supplied shared secret.
-/// Verify Message-Authenticator when present (required with EAP-Message),
-/// then return a signed Access-Accept or Access-Reject.
+/// Require a valid Message-Authenticator on every request so a username-based
+/// authorizer never sees attributes an unauthenticated sender can alter, then
+/// return a signed Access-Accept or Access-Reject.
 pub async fn handle_radius_access_request(
     socket: &tokio::net::UdpSocket,
     peer: std::net::SocketAddr,
@@ -110,10 +111,7 @@ pub fn handle_radius_access_request_bytes_with_authorizer(
         wire,
         &request,
         &request.authenticator,
-        request
-            .attributes
-            .iter()
-            .any(|attr| attr.kind == attrs::EAP_MESSAGE),
+        true,
     )?;
     let eap_identifier = eap_request_identifier(&request)?;
     let user_name = request
@@ -456,7 +454,7 @@ fn verify_request_message_authenticator(
         }
     } else if required {
         return Err(QidError::Unauthorized {
-            message: "RADIUS EAP-Message requires Message-Authenticator".to_string(),
+            message: "RADIUS Access-Request requires Message-Authenticator".to_string(),
         });
     }
     Ok(())

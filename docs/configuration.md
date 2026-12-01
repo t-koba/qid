@@ -205,7 +205,7 @@ Profiles are not marketing labels. They are validation bundles that make a deplo
 | `network-aaa` | RADIUS, RADIUS/TLS, EAP configuration, EAP-TLS configuration, CAPPORT, CoA, accounting, directory authority, mTLS, 16+ byte shared secret, bind addresses, TLS material paths, and an enabled directory provider. |
 | `high-assurance` | All `fapi` requirements plus a remote KMS/HSM/PKCS#11 keyring declaration, admin approval, admin step-up, a declared backup target, passkeys, mTLS, and passwordless-only realms. Runtime support currently covers AWS KMS ES256 when `aws-kms-signer` is enabled; official qidd release binaries include this feature. |
 
-The `network-aaa` profile validates configuration flags; those flags do not establish runtime protocol support. qid currently handles RADIUS EAP framing and authenticators but does not implement EAP-TLS or another EAP method.
+The `network-aaa` profile validates configuration flags; those flags do not establish runtime protocol support. Every Access-Request must carry a valid Message-Authenticator. The built-in directory authorizer's non-EAP branch trusts the authenticated RADIUS client to assert a listed identity and does not verify User-Password. The profile requires `eap_tls`, but the built-in authorizer rejects EAP requests until an EAP method such as EAP-TLS is implemented, so this profile currently does not provide RADIUS user authentication.
 
 ## Workload CA custody
 

@@ -757,16 +757,29 @@ async fn build_radius_authorizer(
         }
     }
     Ok(Arc::new(move |user_name, request| {
-        if require_eap_tls
-            && !request
-                .attributes
-                .iter()
-                .any(|attr| attr.kind == qid_network::server::attrs::EAP_MESSAGE)
-        {
+        let has_message_authenticator = request
+            .attributes
+            .iter()
+            .any(|attr| attr.kind == qid_network::server::attrs::MESSAGE_AUTHENTICATOR);
+        if !has_message_authenticator {
             return qid_network::server::RadiusAccessDecision::Reject {
-                reply_message: "EAP-TLS evidence is required".to_string(),
+                reply_message: "RADIUS Access-Request requires Message-Authenticator".to_string(),
             };
         }
+
+        let has_eap = request
+            .attributes
+            .iter()
+            .any(|attr| attr.kind == qid_network::server::attrs::EAP_MESSAGE);
+        if has_eap || require_eap_tls {
+            return qid_network::server::RadiusAccessDecision::Reject {
+                reply_message: "EAP method authentication is not implemented".to_string(),
+            };
+        }
+
+        // The wire handler has already verified Message-Authenticator with the
+        // shared secret. This non-EAP policy trusts that RADIUS client to assert
+        // the subject; it does not verify User-Password or another user secret.
         if allowed_subjects.contains(user_name) {
             qid_network::server::RadiusAccessDecision::Accept {
                 reply_message: "access accepted by directory authority".to_string(),
@@ -2688,7 +2701,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn network_aaa_authorizer_uses_stored_directory_users() {
+    async fn network_aaa_authorizer_requires_message_authenticator_for_nas_assertions() {
         let (_state_dir, repo) = test_repo("network-aaa-authorizer").await;
         repo.create_user(&User {
             id: "user-alice".to_string(),
@@ -2703,21 +2716,75 @@ mod tests {
         .await
         .expect("user should be stored");
 
-        let authorizer = build_radius_authorizer(repo, "corp", false)
+        let authorizer = build_radius_authorizer(repo.clone(), "corp", false)
             .await
             .expect("authorizer should build");
-        let request = qid_network::RadiusPacket {
+        let unauthenticated = qid_network::RadiusPacket {
             code: qid_network::RadiusCode::AccessRequest,
             identifier: 1,
             authenticator: [0u8; 16],
             attributes: Vec::new(),
         };
         assert!(matches!(
-            authorizer("alice@example.com", &request),
+            authorizer("alice@example.com", &unauthenticated),
+            qid_network::server::RadiusAccessDecision::Reject { .. }
+        ));
+
+        let message_authenticator = [0u8; 16];
+        let request_with_message_authenticator = qid_network::RadiusPacket {
+            attributes: vec![qid_network::RadiusAttribute {
+                kind: qid_network::server::attrs::MESSAGE_AUTHENTICATOR,
+                value: &message_authenticator,
+            }],
+            ..unauthenticated
+        };
+        assert!(matches!(
+            authorizer("alice@example.com", &request_with_message_authenticator),
             qid_network::server::RadiusAccessDecision::Accept { .. }
         ));
         assert!(matches!(
-            authorizer("mallory@example.com", &request),
+            authorizer("mallory@example.com", &request_with_message_authenticator),
+            qid_network::server::RadiusAccessDecision::Reject { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn network_aaa_authorizer_rejects_eap_until_a_method_is_implemented() {
+        let (_state_dir, repo) = test_repo("network-aaa-eap-not-implemented").await;
+        repo.create_user(&User {
+            id: "user-alice".to_string(),
+            realm_id: "corp".to_string(),
+            email: Some("alice@example.com".to_string()),
+            email_verified: true,
+            display_name: Some("Alice".to_string()),
+            failed_login_attempts: 0,
+            locked_until: None,
+            org: None,
+        })
+        .await
+        .expect("user should be stored");
+        let authorizer = build_radius_authorizer(repo, "corp", false)
+            .await
+            .expect("authorizer should build");
+        let message_authenticator = [0u8; 16];
+        let eap_identity = [2u8, 1, 0, 5, b'a'];
+        let request = qid_network::RadiusPacket {
+            code: qid_network::RadiusCode::AccessRequest,
+            identifier: 1,
+            authenticator: [0u8; 16],
+            attributes: vec![
+                qid_network::RadiusAttribute {
+                    kind: qid_network::server::attrs::MESSAGE_AUTHENTICATOR,
+                    value: &message_authenticator,
+                },
+                qid_network::RadiusAttribute {
+                    kind: qid_network::server::attrs::EAP_MESSAGE,
+                    value: &eap_identity,
+                },
+            ],
+        };
+        assert!(matches!(
+            authorizer("alice@example.com", &request),
             qid_network::server::RadiusAccessDecision::Reject { .. }
         ));
     }

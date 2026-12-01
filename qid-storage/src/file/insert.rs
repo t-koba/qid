@@ -76,6 +76,27 @@ macro_rules! insert_map {
 insert_map!(HashMap);
 insert_map!(BTreeMap);
 
+pub(super) fn validate_new_record<T: InsertIdentity>(
+    map: &impl InsertMap<T>,
+    record: &T,
+) -> QidResult<()> {
+    reject_duplicate_id(map.contains_id(record.id()), || {
+        format!("{} record ID {} already exists", T::RECORD, record.id())
+    })?;
+    if let Some(key) = record.identity()
+        && map.has_identity(key)
+    {
+        let (owner, identity) = key;
+        let message = if T::GLOBAL_IDENTITY {
+            format!("{} {identity} already exists globally", T::IDENTITY)
+        } else {
+            format!("{} {identity} already exists in realm {owner}", T::IDENTITY)
+        };
+        return Err(QidError::Conflict { message });
+    }
+    Ok(())
+}
+
 impl FileRepository {
     /// Check both keys and insert under the exclusive store lock, then persist.
     /// An absent identity is not unique, matching SQL's multiple-NULL behavior.
@@ -86,20 +107,7 @@ impl FileRepository {
     ) -> QidResult<()> {
         let mut store = self.store.write().await;
         let map = select(&mut store);
-        reject_duplicate_id(map.contains_id(record.id()), || {
-            format!("{} record ID {} already exists", T::RECORD, record.id())
-        })?;
-        if let Some(key) = record.identity()
-            && map.has_identity(key)
-        {
-            let (owner, identity) = key;
-            let message = if T::GLOBAL_IDENTITY {
-                format!("{} {identity} already exists globally", T::IDENTITY)
-            } else {
-                format!("{} {identity} already exists in realm {owner}", T::IDENTITY)
-            };
-            return Err(QidError::Conflict { message });
-        }
+        validate_new_record(map, record)?;
         map.insert_record(record.id().to_owned(), record.clone());
         drop(store);
         self.save().await

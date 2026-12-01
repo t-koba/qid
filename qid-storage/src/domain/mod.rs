@@ -1,6 +1,9 @@
 use qid_core::{
     QidError, QidResult,
-    models::{AuthorizationCode, CiamConsentGrant, CiamIdentityLink, Session, TokenFamily},
+    models::{
+        AuditEvent, AuthorizationCode, CiamConsentGrant, CiamIdentityLink, Session, TokenFamily,
+        User,
+    },
 };
 
 /// Validate that a session can be created (no duplicate id).
@@ -94,6 +97,50 @@ pub fn validate_ciam_identity_link_state(
                 "identity link {} cannot be reverted from verified to unverified",
                 link.id
             ),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_ciam_identity_link_owner(
+    link: &CiamIdentityLink,
+    user_realm: Option<&str>,
+) -> QidResult<()> {
+    let Some(user_realm) = user_realm else {
+        return Err(QidError::BadRequest {
+            message: "CIAM identity link user does not exist".into(),
+        });
+    };
+    if user_realm != link.realm_id {
+        return Err(QidError::BadRequest {
+            message: "CIAM identity link user belongs to another realm".into(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_federated_provisioning(
+    user: &User,
+    link: &CiamIdentityLink,
+    audits: [&AuditEvent; 2],
+) -> QidResult<()> {
+    if link.user_id != user.id || link.realm_id != user.realm_id || !link.verified {
+        return Err(QidError::BadRequest {
+            message:
+                "federated provisioning requires a verified link to the new user in the same realm"
+                    .into(),
+        });
+    }
+    if audits[0].action != "federation.jit_account_created"
+        || audits[1].action != "federation.ciam_identity_link_stored"
+        || audits.iter().any(|event| {
+            event.realm_id.as_deref() != Some(user.realm_id.as_str())
+                || event.target_type != "ciam_identity"
+                || event.target_id != user.id
+        })
+    {
+        return Err(QidError::BadRequest {
+            message: "federated provisioning requires ordered success audits for the new identity in its realm".into(),
         });
     }
     Ok(())

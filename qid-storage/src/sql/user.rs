@@ -5,36 +5,8 @@ use super::*;
 #[async_trait]
 impl UserRepository for SqlRepository {
     async fn create_user(&self, user: &User) -> QidResult<()> {
-        // The primary key and the UNIQUE(realm_id, email) index hold the
-        // identity of a user, so the insert itself refuses a second user
-        // that carries a taken record ID or a taken email in the realm.
-        // The read names the reason of the refusal.
-        let result = sqlx::query(
-            "INSERT INTO users (id, realm_id, email, email_verified, display_name, failed_login_attempts, locked_until, org) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
-        )
-        .bind(&user.id)
-        .bind(&user.realm_id)
-        .bind(&user.email)
-        .bind(user.email_verified as i64)
-        .bind(&user.display_name)
-        .bind(user.failed_login_attempts as i64)
-        .bind(user.locked_until.map(|v| v as i64))
-        .bind(&user.org)
-        .execute(&self.pool)
-        .await
-        .map_err(storage_to_qid_error)?;
-        if result.rows_affected() == 0 {
-            if self.get_user_by_id(&user.id).await?.is_some() {
-                return Err(QidError::Conflict {
-                    message: format!("user record ID {} already exists", user.id),
-                });
-            }
-            return Err(crate::ownership::user_email_conflict(
-                user.email.as_deref().unwrap_or_default(),
-                &user.realm_id,
-            ));
-        }
-        Ok(())
+        let mut connection = self.pool.acquire().await.map_err(storage_to_qid_error)?;
+        Self::insert_user(&mut connection, user).await
     }
 
     async fn get_user_by_id(&self, id: &str) -> QidResult<Option<User>> {
@@ -200,6 +172,50 @@ impl UserRepository for SqlRepository {
             crate::ownership::ensure_row_present(result.rows_affected(), || {
                 format!("user {}", user.id)
             })?;
+        }
+        Ok(())
+    }
+}
+
+impl SqlRepository {
+    pub(super) async fn insert_user(
+        connection: &mut sqlx::AnyConnection,
+        user: &User,
+    ) -> QidResult<()> {
+        // The primary key and the UNIQUE(realm_id, email) index hold the
+        // identity of a user, so the insert itself refuses a second user
+        // that carries a taken record ID or a taken email in the realm.
+        // The read names the reason of the refusal.
+        let result = sqlx::query(
+            "INSERT INTO users (id, realm_id, email, email_verified, display_name, failed_login_attempts, locked_until, org) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
+        )
+        .bind(&user.id)
+        .bind(&user.realm_id)
+        .bind(&user.email)
+        .bind(user.email_verified as i64)
+        .bind(&user.display_name)
+        .bind(user.failed_login_attempts as i64)
+        .bind(user.locked_until.map(|v| v as i64))
+        .bind(&user.org)
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_to_qid_error)?;
+        if result.rows_affected() == 0 {
+            if sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE id = $1")
+                .bind(&user.id)
+                .fetch_optional(connection)
+                .await
+                .map_err(storage_to_qid_error)?
+                .is_some()
+            {
+                return Err(QidError::Conflict {
+                    message: format!("user record ID {} already exists", user.id),
+                });
+            }
+            return Err(crate::ownership::user_email_conflict(
+                user.email.as_deref().unwrap_or_default(),
+                &user.realm_id,
+            ));
         }
         Ok(())
     }

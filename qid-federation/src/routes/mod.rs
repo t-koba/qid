@@ -157,60 +157,10 @@ async fn exec_broker_login_plan<R: Repository>(
         }
     }
 
-    // Determine local user ID
-    let local_user_id: String = if let Some(ref linked) = plan.linked_subject {
-        linked.clone()
-    } else if plan.create_subject {
-        if plan.route.account_linking && plan.route.jit_provisioning {
-            let email = plan
-                .normalized_claims
-                .get("email")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let display_name = plan
-                .normalized_claims
-                .get("display_name")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let user = User {
-                id: format!("usr_{}", ulid::Ulid::new()),
-                realm_id: realm_id.to_string(),
-                email,
-                email_verified: false,
-                display_name,
-                failed_login_attempts: 0,
-                locked_until: None,
-                org: None,
-            };
-            repo.create_user(&user).await?;
-
-            // §8.3: Audit JIT new account creation
-            let audit_event = jit_audit_event(
-                &user.id,
-                realm_id,
-                provider_id,
-                "jit_account_created",
-                plan,
-                now,
-            );
-            repo.append_audit_event(&audit_event).await?;
-
-            user.id
-        } else {
-            return Err(QidError::BadRequest {
-                message: "JIT provisioning is disabled and no account link exists".to_string(),
-            });
-        }
-    } else {
-        return Err(QidError::BadRequest {
-            message: "login plan did not resolve to a local subject".to_string(),
-        });
-    };
-
-    // §8.3: Audit JIT account linking (re-link to existing subject)
-    if plan.linked_subject.is_some() {
+    if let Some(linked) = &plan.linked_subject {
+        // §8.3: Audit JIT account linking (re-link to existing subject).
         let audit_event = jit_audit_event(
-            &local_user_id,
+            linked,
             realm_id,
             provider_id,
             "jit_account_linked",
@@ -218,39 +168,73 @@ async fn exec_broker_login_plan<R: Repository>(
             now,
         );
         repo.append_audit_event(&audit_event).await?;
+        return Ok(linked.clone());
+    }
+    if !plan.create_subject {
+        return Err(QidError::BadRequest {
+            message: "login plan did not resolve to a local subject".to_string(),
+        });
+    }
+    if !plan.route.account_linking || !plan.route.jit_provisioning {
+        return Err(QidError::BadRequest {
+            message: "JIT provisioning is disabled and no account link exists".to_string(),
+        });
     }
 
-    if plan.linked_subject.is_none() {
-        let link = CiamIdentityLink {
-            id: format!("cil_{}", ulid::Ulid::new()),
-            realm_id: realm_id.to_string(),
-            user_id: local_user_id.clone(),
-            provider: provider_id.to_string(),
-            external_subject: claims.subject.clone(),
-            external_email: claims
-                .claims
-                .get("email")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            profile_json: serde_json::Value::Object(claims.claims.clone().into_iter().collect()),
-            linked_at_epoch_seconds: now,
-            verified: true,
-        };
-        repo.store_ciam_identity_link(&link).await?;
-
-        // §8.3: Audit CIAM identity link storage on first login.
-        let link_audit = jit_audit_event(
-            &local_user_id,
-            realm_id,
-            provider_id,
-            "ciam_identity_link_stored",
-            plan,
-            now,
-        );
-        repo.append_audit_event(&link_audit).await?;
-    }
-
-    Ok(local_user_id)
+    let email = plan
+        .normalized_claims
+        .get("email")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let display_name = plan
+        .normalized_claims
+        .get("display_name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let user = User {
+        id: format!("usr_{}", ulid::Ulid::new()),
+        realm_id: realm_id.to_string(),
+        email,
+        email_verified: false,
+        display_name,
+        failed_login_attempts: 0,
+        locked_until: None,
+        org: None,
+    };
+    let link = CiamIdentityLink {
+        id: format!("cil_{}", ulid::Ulid::new()),
+        realm_id: realm_id.to_string(),
+        user_id: user.id.clone(),
+        provider: provider_id.to_string(),
+        external_subject: claims.subject.clone(),
+        external_email: claims
+            .claims
+            .get("email")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        profile_json: serde_json::Value::Object(claims.claims.clone().into_iter().collect()),
+        linked_at_epoch_seconds: now,
+        verified: true,
+    };
+    let account_audit = jit_audit_event(
+        &user.id,
+        realm_id,
+        provider_id,
+        "jit_account_created",
+        plan,
+        now,
+    );
+    let link_audit = jit_audit_event(
+        &user.id,
+        realm_id,
+        provider_id,
+        "ciam_identity_link_stored",
+        plan,
+        now,
+    );
+    repo.provision_federated_identity(&user, &link, &account_audit, &link_audit)
+        .await?;
+    Ok(user.id)
 }
 
 /// Build an audit event for a broker JIT provisioning operation.

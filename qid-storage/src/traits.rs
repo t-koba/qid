@@ -739,6 +739,16 @@ pub trait CiamRepository: Send + Sync + 'static {
         max_attempts: u32,
         purpose: &str,
     ) -> QidResult<Option<User>>;
+    /// Atomically create a user, its verified federation link and the two success audits,
+    /// appending the account-created audit before the link-stored audit in the user's realm.
+    /// The caller must validate provider proof; storage enforces user and link ownership.
+    async fn provision_federated_identity(
+        &self,
+        user: &User,
+        link: &CiamIdentityLink,
+        account_created_audit: &AuditEvent,
+        link_stored_audit: &AuditEvent,
+    ) -> QidResult<()>;
     /// Trusted federation callers must validate provider proof before storing verified links.
     /// Session-only API callers cannot create or update links, regardless of verified status.
     /// External subjects are unique per realm/provider among verified links only;

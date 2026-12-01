@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 
-use super::*;
+use super::{audit::push_audit_event, insert::validate_new_record, *};
 
 #[async_trait]
 impl CiamRepository for FileRepository {
@@ -74,7 +74,7 @@ impl CiamRepository for FileRepository {
             store
                 .ciam_verification_challenges
                 .insert(challenge.id.clone(), challenge.clone());
-            let result = repo.write_challenge_store_locked(&save_guard, &store).await;
+            let result = repo.write_locked_store(&save_guard, &store).await;
             if result.is_err() {
                 store.ciam_verification_challenges.remove(&challenge.id);
             }
@@ -145,7 +145,7 @@ impl CiamRepository for FileRepository {
                 challenge.consumed_at_epoch_seconds = Some(attempted_at);
             }
             if let Some(save_guard) = save_guard.as_ref() {
-                let result = repo.write_challenge_store_locked(save_guard, &store).await;
+                let result = repo.write_locked_store(save_guard, &store).await;
                 if result.is_err() {
                     store.ciam_verification_challenges.insert(id, previous);
                 }
@@ -236,7 +236,7 @@ impl CiamRepository for FileRepository {
                 };
                 current_user.email_verified = true;
             }
-            let result = repo.write_challenge_store_locked(&save_guard, &store).await;
+            let result = repo.write_locked_store(&save_guard, &store).await;
             if let Err(error) = result {
                 store.ciam_verification_challenges.insert(id, challenge);
                 store.users.insert(user_id, user);
@@ -315,7 +315,7 @@ impl CiamRepository for FileRepository {
             store
                 .ciam_verification_challenges
                 .insert(challenge.id.clone(), challenge.clone());
-            let result = repo.write_challenge_store_locked(&save_guard, &store).await;
+            let result = repo.write_locked_store(&save_guard, &store).await;
             if result.is_err() {
                 store.ciam_verification_challenges.remove(&challenge.id);
                 for c in retired {
@@ -403,7 +403,7 @@ impl CiamRepository for FileRepository {
             if verified {
                 current.consumed_at_epoch_seconds = Some(attempted_at);
             }
-            let result = repo.write_challenge_store_locked(&save_guard, &store).await;
+            let result = repo.write_locked_store(&save_guard, &store).await;
             if result.is_err() {
                 store.ciam_verification_challenges.insert(id, challenge);
             }
@@ -415,33 +415,64 @@ impl CiamRepository for FileRepository {
         })?
     }
 
+    async fn provision_federated_identity(
+        &self,
+        user: &User,
+        link: &CiamIdentityLink,
+        account_created_audit: &AuditEvent,
+        link_stored_audit: &AuditEvent,
+    ) -> QidResult<()> {
+        crate::domain::validate_federated_provisioning(
+            user,
+            link,
+            [account_created_audit, link_stored_audit],
+        )?;
+        let repo = self.clone();
+        let (user, link) = (user.clone(), link.clone());
+        let (account_audit, link_audit) =
+            (account_created_audit.clone(), link_stored_audit.clone());
+        // The write and any rollback must complete even if the login request is cancelled.
+        tokio::spawn(async move {
+            let save_guard = repo.save_lock.lock().await;
+            let mut store = repo.store.write().await;
+            validate_new_record(&store.users, &user)?;
+            validate_identity_link(&store, &link, Some(&user.realm_id))?;
+            let audit_len = store.audit_events.len();
+            push_audit_event(&mut store.audit_events, &account_audit)?;
+            if let Err(error) = push_audit_event(&mut store.audit_events, &link_audit) {
+                store.audit_events.truncate(audit_len);
+                return Err(error);
+            }
+            let user_id = user.id.clone();
+            let link_id = link.id.clone();
+            store.users.insert(user_id.clone(), user);
+            let previous_link = store.ciam_identity_links.insert(link_id.clone(), link);
+            let result = repo.write_locked_store(&save_guard, &store).await;
+            if result.is_err() {
+                store.users.remove(&user_id);
+                if let Some(previous_link) = previous_link {
+                    store.ciam_identity_links.insert(link_id, previous_link);
+                } else {
+                    store.ciam_identity_links.remove(&link_id);
+                }
+                store.audit_events.truncate(audit_len);
+                let _ = tokio::fs::remove_file(repo.path.with_extension("tmp")).await;
+            }
+            result
+        })
+        .await
+        .map_err(|_| QidError::Internal {
+            message: "federated provisioning persistence task failed".into(),
+        })?
+    }
+
     async fn store_ciam_identity_link(&self, link: &CiamIdentityLink) -> QidResult<()> {
-        link.validate()?;
         let mut store = self.store.write().await;
-        let existing = store.ciam_identity_links.get(&link.id);
-        crate::domain::validate_ciam_identity_link_state(link, existing)?;
-        let Some(user) = store.users.get(&link.user_id) else {
-            return Err(QidError::BadRequest {
-                message: "CIAM identity link user does not exist".to_string(),
-            });
-        };
-        if user.realm_id != link.realm_id {
-            return Err(QidError::BadRequest {
-                message: "CIAM identity link user belongs to another realm".to_string(),
-            });
-        }
-        if store.ciam_identity_links.values().any(|stored| {
-            link.verified
-                && stored.verified
-                && stored.id != link.id
-                && stored.realm_id == link.realm_id
-                && stored.provider == link.provider
-                && stored.external_subject == link.external_subject
-        }) {
-            return Err(QidError::BadRequest {
-                message: "CIAM identity link external subject is already linked".to_string(),
-            });
-        }
+        let user_realm = store
+            .users
+            .get(&link.user_id)
+            .map(|user| user.realm_id.as_str());
+        validate_identity_link(&store, link, user_realm)?;
         store
             .ciam_identity_links
             .insert(link.id.clone(), link.clone());
@@ -699,13 +730,13 @@ impl CiamRepository for FileRepository {
 }
 
 impl FileRepository {
-    async fn write_challenge_store_locked(
+    async fn write_locked_store(
         &self,
         save_guard: &tokio::sync::MutexGuard<'_, ()>,
         store: &Store,
     ) -> QidResult<()> {
         let content = serde_json::to_string(store).map_err(|_| QidError::Internal {
-            message: "challenge serialization failed".into(),
+            message: "failed to serialize store".into(),
         })?;
         self.write_store_content_locked(save_guard, &content).await
     }
@@ -832,4 +863,28 @@ impl FileRepository {
         }
         result
     }
+}
+
+fn validate_identity_link(
+    store: &Store,
+    link: &CiamIdentityLink,
+    user_realm: Option<&str>,
+) -> QidResult<()> {
+    link.validate()?;
+    let existing = store.ciam_identity_links.get(&link.id);
+    crate::domain::validate_ciam_identity_link_state(link, existing)?;
+    crate::domain::validate_ciam_identity_link_owner(link, user_realm)?;
+    if store.ciam_identity_links.values().any(|stored| {
+        link.verified
+            && stored.verified
+            && stored.id != link.id
+            && stored.realm_id == link.realm_id
+            && stored.provider == link.provider
+            && stored.external_subject == link.external_subject
+    }) {
+        return Err(QidError::BadRequest {
+            message: "CIAM identity link external subject is already linked".to_string(),
+        });
+    }
+    Ok(())
 }

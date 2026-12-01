@@ -11,6 +11,8 @@ use qid_core::error::{QidError, QidResult};
 use qid_core::models::TotpCredential;
 
 mod domain;
+#[cfg(test)]
+mod federated_provisioning_tests;
 mod file;
 mod hr;
 mod iga_grants;
@@ -278,6 +280,7 @@ delegate!(CiamRepository {
     try_issue_delivery_challenge(&self, challenge: &qid_core::models::CiamVerificationChallengeRecord, max_issuances: u32, window_seconds: u64) -> QidResult<bool>;
     redeem_email_magic_link_challenge(&self, realm_id: &qid_core::tenant::RealmId, id: &str, candidate_hash: &str, attempted_at: u64, max_attempts: u32) -> QidResult<Option<qid_core::models::User>>;
     redeem_delivery_challenge(&self, realm_id: &qid_core::tenant::RealmId, id: &str, candidate_hash: &str, attempted_at: u64, max_attempts: u32, purpose: &str) -> QidResult<Option<qid_core::models::User>>;
+    provision_federated_identity(&self, user: &qid_core::models::User, link: &qid_core::models::CiamIdentityLink, account_created_audit: &qid_core::models::AuditEvent, link_stored_audit: &qid_core::models::AuditEvent) -> QidResult<()>;
     store_ciam_identity_link(&self, link: &qid_core::models::CiamIdentityLink) -> QidResult<()>;
     list_ciam_identity_links(&self, realm_id: &qid_core::tenant::RealmId, user_id: &str) -> QidResult<Vec<qid_core::models::CiamIdentityLink>>;
     get_ciam_identity_link(&self, realm_id: &qid_core::tenant::RealmId, id: &str) -> QidResult<Option<qid_core::models::CiamIdentityLink>>;

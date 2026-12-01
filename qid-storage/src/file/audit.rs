@@ -12,21 +12,23 @@ fn scoped_audit_events<'a>(
     })
 }
 
+pub(super) fn push_audit_event(events: &mut Vec<AuditEvent>, event: &AuditEvent) -> QidResult<()> {
+    reject_duplicate_id(events.iter().any(|s| s.id == event.id), || {
+        format!("Audit event ID {} already exists", event.id)
+    })?;
+    let previous_hash = events
+        .iter()
+        .rfind(|s| s.realm_id == event.realm_id)
+        .and_then(|event| event.event_hash.clone());
+    events.push(event.clone().with_chain_hashes(previous_hash));
+    Ok(())
+}
+
 #[async_trait]
 impl AuditRepository for FileRepository {
     async fn append_audit_event(&self, event: &AuditEvent) -> QidResult<()> {
         let mut store = self.store.write().await;
-        reject_duplicate_id(store.audit_events.iter().any(|s| s.id == event.id), || {
-            format!("Audit event ID {} already exists", event.id)
-        })?;
-        let previous_hash = store
-            .audit_events
-            .iter()
-            .rfind(|s| s.realm_id == event.realm_id)
-            .and_then(|event| event.event_hash.clone());
-        store
-            .audit_events
-            .push(event.clone().with_chain_hashes(previous_hash));
+        push_audit_event(&mut store.audit_events, event)?;
         drop(store);
         self.save().await
     }

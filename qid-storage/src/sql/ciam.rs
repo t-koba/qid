@@ -351,62 +351,31 @@ impl CiamRepository for SqlRepository {
         Ok(verified.then_some(user))
     }
 
+    async fn provision_federated_identity(
+        &self,
+        user: &User,
+        link: &CiamIdentityLink,
+        account_created_audit: &AuditEvent,
+        link_stored_audit: &AuditEvent,
+    ) -> QidResult<()> {
+        crate::domain::validate_federated_provisioning(
+            user,
+            link,
+            [account_created_audit, link_stored_audit],
+        )?;
+        let mut tx = self
+            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        Self::insert_user(&mut tx, user).await?;
+        Self::append_audit_event_in(&mut tx, account_created_audit).await?;
+        Self::upsert_ciam_identity_link(&mut tx, link).await?;
+        Self::append_audit_event_in(&mut tx, link_stored_audit).await?;
+        tx.commit().await.map_err(storage_to_qid_error)
+    }
+
     async fn store_ciam_identity_link(&self, link: &CiamIdentityLink) -> QidResult<()> {
-        link.validate()?;
-        let existing: Option<CiamIdentityLinkRow> =
-            sqlx::query_as("SELECT * FROM ciam_identity_links WHERE id = ?")
-                .bind(&link.id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(storage_to_qid_error)?;
-        let existing = existing.map(Into::into);
-        crate::domain::validate_ciam_identity_link_state(link, existing.as_ref())?;
-        let user_realm: Option<String> =
-            sqlx::query_scalar("SELECT realm_id FROM users WHERE id = ?")
-                .bind(&link.user_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(storage_to_qid_error)?;
-        let Some(user_realm) = user_realm else {
-            return Err(QidError::BadRequest {
-                message: "CIAM identity link user does not exist".to_string(),
-            });
-        };
-        if user_realm != link.realm_id {
-            return Err(QidError::BadRequest {
-                message: "CIAM identity link user belongs to another realm".to_string(),
-            });
-        }
-        let result = sqlx::query(
-            "INSERT INTO ciam_identity_links (id, realm_id, user_id, provider, external_subject, external_email, profile_json, linked_at_epoch_seconds, verified) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(id) DO UPDATE SET external_email = excluded.external_email, profile_json = excluded.profile_json, linked_at_epoch_seconds = excluded.linked_at_epoch_seconds, verified = excluded.verified \
-             WHERE ciam_identity_links.realm_id = excluded.realm_id AND ciam_identity_links.user_id = excluded.user_id AND ciam_identity_links.provider = excluded.provider AND ciam_identity_links.external_subject = excluded.external_subject \
-             AND (ciam_identity_links.verified = 0 OR excluded.verified = 1)",
-        )
-        .bind(&link.id)
-        .bind(&link.realm_id)
-        .bind(&link.user_id)
-        .bind(&link.provider)
-        .bind(&link.external_subject)
-        .bind(&link.external_email)
-        .bind(link.profile_json.to_string())
-        .bind(link.linked_at_epoch_seconds as i64)
-        .bind(link.verified as i64)
-        .execute(&self.pool)
-        .await
-        .map_err(|error| match error {
-            sqlx::Error::Database(database_error)
-                if link.verified && database_error.is_unique_violation() =>
-            {
-                QidError::BadRequest {
-                    message: "CIAM identity link external subject is already linked".to_string(),
-                }
-            }
-            error => storage_to_qid_error(error),
-        })?;
-        crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            format!("CIAM identity link {} changed concurrently", link.id)
-        })
+        let mut connection = self.pool.acquire().await.map_err(storage_to_qid_error)?;
+        Self::upsert_ciam_identity_link(&mut connection, link).await
     }
 
     async fn list_ciam_identity_links(
@@ -701,5 +670,97 @@ impl CiamRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         Ok(rows.into_iter().map(Into::into).collect())
+    }
+}
+
+impl SqlRepository {
+    async fn upsert_ciam_identity_link(
+        connection: &mut sqlx::AnyConnection,
+        link: &CiamIdentityLink,
+    ) -> QidResult<()> {
+        link.validate()?;
+        let existing: Option<CiamIdentityLinkRow> =
+            sqlx::query_as("SELECT * FROM ciam_identity_links WHERE id = $1")
+                .bind(&link.id)
+                .fetch_optional(&mut *connection)
+                .await
+                .map_err(storage_to_qid_error)?;
+        let existing = existing.map(Into::into);
+        crate::domain::validate_ciam_identity_link_state(link, existing.as_ref())?;
+        let user_realm: Option<String> =
+            sqlx::query_scalar("SELECT realm_id FROM users WHERE id = $1")
+                .bind(&link.user_id)
+                .fetch_optional(&mut *connection)
+                .await
+                .map_err(storage_to_qid_error)?;
+        crate::domain::validate_ciam_identity_link_owner(link, user_realm.as_deref())?;
+        let result = sqlx::query(
+            "INSERT INTO ciam_identity_links (id, realm_id, user_id, provider, external_subject, external_email, profile_json, linked_at_epoch_seconds, verified) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             ON CONFLICT(id) DO UPDATE SET external_email = excluded.external_email, profile_json = excluded.profile_json, linked_at_epoch_seconds = excluded.linked_at_epoch_seconds, verified = excluded.verified \
+             WHERE ciam_identity_links.realm_id = excluded.realm_id AND ciam_identity_links.user_id = excluded.user_id AND ciam_identity_links.provider = excluded.provider AND ciam_identity_links.external_subject = excluded.external_subject \
+             AND (ciam_identity_links.verified = 0 OR excluded.verified = 1)",
+        )
+        .bind(&link.id)
+        .bind(&link.realm_id)
+        .bind(&link.user_id)
+        .bind(&link.provider)
+        .bind(&link.external_subject)
+        .bind(&link.external_email)
+        .bind(link.profile_json.to_string())
+        .bind(link.linked_at_epoch_seconds as i64)
+        .bind(link.verified as i64)
+        .execute(&mut *connection)
+        .await
+        .map_err(|error| match error {
+            sqlx::Error::Database(database_error)
+                if link.verified && database_error.is_unique_violation() =>
+            {
+                QidError::BadRequest {
+                    message: "CIAM identity link external subject is already linked".to_string(),
+                }
+            }
+            error => storage_to_qid_error(error),
+        })?;
+        crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
+            format!("CIAM identity link {} changed concurrently", link.id)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::federated_provisioning_tests::Provisioning;
+    use crate::sql::iga_tests::test_support::IsolatedDb;
+
+    #[tokio::test]
+    async fn federated_provisioning_rolls_back_final_sql_audit_then_retries() {
+        let db = IsolatedDb::setup().await;
+        let repo = db.repo();
+        let provisioning = Provisioning::setup(repo).await;
+        sqlx::query(
+            "CREATE TRIGGER fail_link_audit BEFORE INSERT ON audit_events
+             WHEN NEW.action = 'federation.ciam_identity_link_stored'
+             AND EXISTS (SELECT 1 FROM users WHERE id = NEW.target_id)
+             AND EXISTS (SELECT 1 FROM ciam_identity_links WHERE user_id = NEW.target_id AND verified = 1)
+             AND EXISTS (SELECT 1 FROM audit_events WHERE target_id = NEW.target_id AND action = 'federation.jit_account_created')
+             BEGIN SELECT RAISE(ABORT, 'injected link audit failure'); END",
+        )
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        let error = provisioning.run(repo).await.unwrap_err();
+        assert!(
+            error.to_string().contains("injected link audit failure"),
+            "{error}"
+        );
+        provisioning.assert_state(repo, false).await;
+
+        sqlx::query("DROP TRIGGER fail_link_audit")
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        provisioning.run(repo).await.unwrap();
+        provisioning.assert_state(repo, true).await;
+        db.cleanup().await;
     }
 }

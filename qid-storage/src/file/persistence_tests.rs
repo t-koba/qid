@@ -1378,3 +1378,36 @@ async fn admin_elevation_cleanup_visits_only_the_expired_batch() {
             .is_some()
     );
 }
+
+#[tokio::test]
+async fn federated_provisioning_rolls_back_file_write_then_retries() {
+    let (file, repo) = TestFile::new().await;
+    let provisioning = crate::federated_provisioning_tests::Provisioning::setup(&repo).await;
+    let before = tokio::fs::read(&file.0).await.unwrap();
+    let (reached, resume) = pause_next_write(&repo, true);
+    let mut attempt = Box::pin(provisioning.run(&repo));
+    assert_pending(attempt.as_mut()).await;
+    complete(reached).await.unwrap();
+    let tmp = file.0.with_extension("tmp");
+    let staged: Store = serde_json::from_slice(&tokio::fs::read(&tmp).await.unwrap()).unwrap();
+    assert!(staged.users.contains_key(&provisioning.user.id));
+    assert!(
+        staged
+            .ciam_identity_links
+            .contains_key(&provisioning.link.id)
+    );
+    assert_eq!(staged.audit_events.len(), 3);
+    assert!(repo.store.try_read().is_err());
+    resume.send(()).unwrap();
+    assert!(matches!(
+        complete(attempt).await,
+        Err(QidError::Internal { .. })
+    ));
+
+    provisioning.assert_state(&repo, false).await;
+    assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
+    assert!(!tmp.exists());
+    provisioning.run(&repo).await.unwrap();
+    drop(repo);
+    provisioning.assert_state(&file.reopen().await, true).await;
+}

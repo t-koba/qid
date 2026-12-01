@@ -21,9 +21,9 @@ use qid_core::error::{QidError, QidResult};
 use std::sync::Arc;
 
 use crate::{
-    EapCode, RADIUS_HEADER_LEN, RADIUS_MAX_PACKET_LEN, RadiusAttribute, RadiusCode, RadiusPacket,
-    encode_radius_packet, parse_eap_frame, parse_radius_packet_with_wire, radius_authenticator,
-    radius_message_authenticator,
+    EapCode, EapFrame, RADIUS_HEADER_LEN, RADIUS_MAX_PACKET_LEN, RadiusAttribute, RadiusCode,
+    RadiusPacket, encode_radius_packet, parse_eap_frame, parse_radius_packet_with_wire,
+    radius_authenticator, radius_message_authenticator,
 };
 use qid_core::util::constant_time_eq;
 
@@ -35,6 +35,10 @@ pub enum RadiusAccessDecision {
     },
     Reject {
         reply_message: String,
+    },
+    /// Attributes in wire order as (type, value) pairs, with EAP fragments consecutive.
+    Challenge {
+        attributes: Vec<(u8, Vec<u8>)>,
     },
 }
 
@@ -122,7 +126,7 @@ pub fn handle_radius_access_request_bytes_with_authorizer(
         .unwrap_or("")
         .to_string();
     let (code, attributes) =
-        decide_radius_response(&user_name, &request, eap_identifier, authorizer);
+        decide_radius_response(&user_name, &request, eap_identifier, authorizer)?;
     encode_radius_response(
         request.identifier,
         &request.authenticator,
@@ -227,86 +231,109 @@ fn eap_request_identifier(request: &RadiusPacket<'_>) -> QidResult<Option<u8>> {
     if eap.is_empty() {
         return Ok(None);
     }
-    let frame = parse_eap_frame(&eap)?;
+    Ok(Some(parse_complete_eap_frame(&eap)?.identifier))
+}
+
+fn parse_complete_eap_frame(eap: &[u8]) -> QidResult<EapFrame> {
+    let frame = parse_eap_frame(eap)?;
     if usize::from(frame.length) != eap.len() {
         return Err(QidError::BadRequest {
             message: "EAP-Message contains bytes beyond its declared frame".to_string(),
         });
     }
-    Ok(Some(frame.identifier))
+    Ok(frame)
 }
+
+type RadiusResponse = (RadiusCode, Vec<(u8, Vec<u8>)>);
 
 fn decide_radius_response(
     user_name: &str,
     request: &RadiusPacket,
     eap_identifier: Option<u8>,
     authorizer: &(dyn Fn(&str, &RadiusPacket<'_>) -> RadiusAccessDecision + Send + Sync),
-) -> (RadiusCode, Vec<(u8, Vec<u8>)>) {
-    // RFC 3579 §3.1: an Access response that carries EAP-Message carries the
-    // EAP outcome and MUST NOT carry Reply-Message. Map the accept/reject
-    // decision to exactly one EAP-Success/EAP-Failure frame using the request
-    // EAP identifier; the required Message-Authenticator is added at encode
-    // time. Non-EAP behavior and the accept/reject decision are unchanged.
-    if let Some(eap_identifier) = eap_identifier {
-        if user_name.is_empty() {
-            return (
-                RadiusCode::AccessReject,
-                vec![(
-                    attrs::EAP_MESSAGE,
-                    vec![EapCode::Failure.as_byte(), eap_identifier, 0, 4],
-                )],
-            );
-        }
-        match authorizer(user_name, request) {
-            RadiusAccessDecision::Accept {
-                session_timeout_seconds,
-                ..
-            } => {
-                let mut attributes: Vec<(u8, Vec<u8>)> = Vec::new();
-                if let Some(timeout) = session_timeout_seconds {
-                    // RFC 2865 §5.27: Session-Timeout is a 4-octet unsigned integer.
-                    attributes.push((attrs::SESSION_TIMEOUT, timeout.to_be_bytes().to_vec()));
-                }
-                attributes.push((
-                    attrs::EAP_MESSAGE,
-                    vec![EapCode::Success.as_byte(), eap_identifier, 0, 4],
-                ));
-                (RadiusCode::AccessAccept, attributes)
-            }
-            RadiusAccessDecision::Reject { .. } => (
-                RadiusCode::AccessReject,
-                vec![(
-                    attrs::EAP_MESSAGE,
-                    vec![EapCode::Failure.as_byte(), eap_identifier, 0, 4],
-                )],
-            ),
+) -> QidResult<RadiusResponse> {
+    let decision = if user_name.is_empty() {
+        RadiusAccessDecision::Reject {
+            reply_message: "missing user-name".to_string(),
         }
     } else {
-        if user_name.is_empty() {
-            return (
-                RadiusCode::AccessReject,
-                vec![(attrs::REPLY_MESSAGE, b"missing user-name".to_vec())],
-            );
-        }
-        match authorizer(user_name, request) {
-            RadiusAccessDecision::Accept {
-                reply_message,
-                session_timeout_seconds,
-            } => {
-                let mut attributes: Vec<(u8, Vec<u8>)> = Vec::new();
-                if let Some(timeout) = session_timeout_seconds {
-                    // RFC 2865 §5.27: Session-Timeout is a 4-octet unsigned integer.
-                    attributes.push((attrs::SESSION_TIMEOUT, timeout.to_be_bytes().to_vec()));
-                }
-                attributes.push((attrs::REPLY_MESSAGE, reply_message.into_bytes()));
-                (RadiusCode::AccessAccept, attributes)
+        authorizer(user_name, request)
+    };
+    let (code, mut attributes, eap_code, reply_message) = match decision {
+        RadiusAccessDecision::Accept {
+            reply_message,
+            session_timeout_seconds,
+        } => {
+            let mut attributes = Vec::new();
+            if let Some(timeout) = session_timeout_seconds {
+                // RFC 2865 §5.27: Session-Timeout is a 4-octet unsigned integer.
+                attributes.push((attrs::SESSION_TIMEOUT, timeout.to_be_bytes().to_vec()));
             }
-            RadiusAccessDecision::Reject { reply_message } => (
-                RadiusCode::AccessReject,
-                vec![(attrs::REPLY_MESSAGE, reply_message.into_bytes())],
-            ),
+            (
+                RadiusCode::AccessAccept,
+                attributes,
+                EapCode::Success,
+                reply_message,
+            )
         }
+        RadiusAccessDecision::Reject { reply_message } => (
+            RadiusCode::AccessReject,
+            Vec::new(),
+            EapCode::Failure,
+            reply_message,
+        ),
+        RadiusAccessDecision::Challenge { attributes } => {
+            if eap_identifier.is_some()
+                && !attributes
+                    .iter()
+                    .any(|(kind, _)| *kind == attrs::EAP_MESSAGE)
+            {
+                return Err(QidError::BadRequest {
+                    message: "Access-Challenge for an EAP request requires EAP-Message".to_string(),
+                });
+            }
+            return Ok((RadiusCode::AccessChallenge, attributes));
+        }
+    };
+    // RFC 3579 §3.1: send the EAP outcome instead of Reply-Message.
+    attributes.push(match eap_identifier {
+        Some(identifier) => (
+            attrs::EAP_MESSAGE,
+            vec![eap_code.as_byte(), identifier, 0, 4],
+        ),
+        None => (attrs::REPLY_MESSAGE, reply_message.into_bytes()),
+    });
+    Ok((code, attributes))
+}
+
+fn validate_eap_challenge(attributes: &[(u8, Vec<u8>)]) -> QidResult<()> {
+    let mut eap = Vec::new();
+    let mut fragments = attributes
+        .iter()
+        .skip_while(|(kind, _)| *kind != attrs::EAP_MESSAGE);
+    for (kind, fragment) in fragments.by_ref() {
+        if *kind != attrs::EAP_MESSAGE {
+            break;
+        }
+        if fragment.is_empty() {
+            return Err(QidError::BadRequest {
+                message: "empty EAP-Message fragment in Access-Challenge".to_string(),
+            });
+        }
+        eap.extend_from_slice(fragment);
     }
+    // RFC 3579 §3.1: EAP-Message fragments must be consecutive.
+    if fragments.any(|(kind, _)| *kind == attrs::EAP_MESSAGE) {
+        return Err(QidError::BadRequest {
+            message: "non-consecutive EAP-Message fragments in Access-Challenge".to_string(),
+        });
+    }
+    if parse_complete_eap_frame(&eap)?.code != EapCode::Request {
+        return Err(QidError::BadRequest {
+            message: "Access-Challenge EAP-Message must contain an EAP-Request".to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Encode and sign a RADIUS response.
@@ -326,6 +353,19 @@ pub fn encode_radius_response(
     mut attributes: Vec<(u8, Vec<u8>)>,
     shared_secret: &[u8],
 ) -> QidResult<Vec<u8>> {
+    let has_eap = attributes
+        .iter()
+        .any(|(kind, _)| *kind == attrs::EAP_MESSAGE);
+    if code == RadiusCode::AccessChallenge {
+        if attributes.is_empty() {
+            return Err(QidError::BadRequest {
+                message: "Access-Challenge requires at least one attribute".to_string(),
+            });
+        }
+        if has_eap {
+            attributes.retain(|(kind, _)| *kind != attrs::REPLY_MESSAGE);
+        }
+    }
     let mut message_authenticator_index: Option<usize> = None;
     for (index, (kind, value)) in attributes.iter().enumerate() {
         if *kind == attrs::MESSAGE_AUTHENTICATOR {
@@ -363,9 +403,6 @@ pub fn encode_radius_response(
             message: "Message-Authenticator is not permitted here".to_string(),
         });
     }
-    let has_eap = attributes
-        .iter()
-        .any(|(kind, _)| *kind == attrs::EAP_MESSAGE);
     if has_eap && !is_access {
         return Err(QidError::BadRequest {
             message: "EAP-Message is only permitted in Access responses".to_string(),
@@ -387,6 +424,9 @@ pub fn encode_radius_response(
         return Err(QidError::BadRequest {
             message: "RADIUS response packet or attribute is too long".to_string(),
         });
+    }
+    if code == RadiusCode::AccessChallenge && has_eap {
+        validate_eap_challenge(&attributes)?;
     }
     let mut buf = encode_radius_packet(&RadiusPacket {
         code,
@@ -612,25 +652,163 @@ pub async fn run_radius_coa_server_with_socket(
 mod tests {
     use super::*;
 
+    const TEST_SECRET: &[u8] = b"synthetic-radius-challenge-test";
+    const EAP_RESPONSE: &[u8] = &[2, 9, 0, 10, 1, b'a', b'l', b'i', b'c', b'e'];
+
+    fn signed_access_request(eap: Option<&[u8]>) -> QidResult<Vec<u8>> {
+        let authenticator = [0x42; 16];
+        let mut attributes = vec![RadiusAttribute {
+            kind: attrs::USER_NAME,
+            value: b"alice",
+        }];
+        if let Some(eap) = eap {
+            attributes.push(RadiusAttribute {
+                kind: attrs::EAP_MESSAGE,
+                value: eap,
+            });
+        }
+        attributes.push(RadiusAttribute {
+            kind: attrs::MESSAGE_AUTHENTICATOR,
+            value: &[0; 16],
+        });
+        let mut wire = encode_radius_packet(&RadiusPacket {
+            code: RadiusCode::AccessRequest,
+            identifier: 17,
+            authenticator,
+            attributes,
+        });
+        let offset = wire.len() - 16;
+        let mac = radius_message_authenticator(TEST_SECRET, &wire, &authenticator, offset)?;
+        wire[offset..].copy_from_slice(&mac);
+        Ok(wire)
+    }
+
     #[test]
-    fn empty_username_is_rejected() {
+    fn eap_access_challenge_round_trips_with_state_and_authenticators() -> QidResult<()> {
+        let request = signed_access_request(Some(EAP_RESPONSE))?;
+        let eap = [1, 10, 0, 6, 13, 0x20]; // EAP-Request with EAP-TLS Start flag.
+        let state = b"opaque state";
+        let answer = handle_radius_access_request_bytes_with_authorizer(
+            &request,
+            TEST_SECRET,
+            &|user, _| {
+                assert_eq!(user, "alice");
+                RadiusAccessDecision::Challenge {
+                    attributes: vec![
+                        (attrs::EAP_MESSAGE, eap[..2].to_vec()),
+                        (attrs::EAP_MESSAGE, eap[2..].to_vec()),
+                        (attrs::STATE, state.to_vec()),
+                        (attrs::REPLY_MESSAGE, b"not sent with EAP".to_vec()),
+                    ],
+                }
+            },
+        )?;
+        let (packet, wire) = parse_radius_packet_with_wire(&answer)?;
+        assert_eq!(packet.code, RadiusCode::AccessChallenge);
+        assert_eq!(packet.identifier, request[1]);
+        let kinds: Vec<_> = packet.attributes.iter().map(|attr| attr.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                attrs::EAP_MESSAGE,
+                attrs::EAP_MESSAGE,
+                attrs::STATE,
+                attrs::MESSAGE_AUTHENTICATOR
+            ]
+        );
+        let reassembled = [packet.attributes[0].value, packet.attributes[1].value].concat();
+        assert_eq!(reassembled, eap);
+        assert_eq!(packet.attributes[2].value, state);
+
+        let request_authenticator = [0x42; 16];
+        verify_request_message_authenticator(
+            TEST_SECRET,
+            wire,
+            &packet,
+            &request_authenticator,
+            true,
+        )?;
+        assert_eq!(
+            packet.authenticator,
+            radius_authenticator(TEST_SECRET, wire, &request_authenticator)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn non_eap_access_challenge_preserves_reply_message() -> QidResult<()> {
+        let request = signed_access_request(None)?;
+        let answer =
+            handle_radius_access_request_bytes_with_authorizer(&request, TEST_SECRET, &|_, _| {
+                RadiusAccessDecision::Challenge {
+                    attributes: vec![(attrs::REPLY_MESSAGE, b"Enter passcode".to_vec())],
+                }
+            })?;
+        let packet = crate::parse_radius_packet(&answer)?;
+        assert_eq!(packet.code, RadiusCode::AccessChallenge);
+        assert_eq!(packet.attributes.len(), 1);
+        assert_eq!(packet.attributes[0].kind, attrs::REPLY_MESSAGE);
+        assert_eq!(packet.attributes[0].value, b"Enter passcode");
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_access_challenges_fail_closed() -> QidResult<()> {
+        let request = signed_access_request(Some(EAP_RESPONSE))?;
+        let eap = |value: &[u8]| (attrs::EAP_MESSAGE, value.to_vec());
+        for (case, attributes) in [
+            ("missing EAP-Message", vec![(attrs::STATE, vec![1])]),
+            ("empty fragment", vec![eap(&[]), eap(&[1, 10, 0, 5, 1])]),
+            ("truncated frame", vec![eap(&[1, 10, 0]), eap(&[6, 1])]),
+            ("trailing bytes", vec![eap(&[1, 10, 0, 5, 1]), eap(&[0])]),
+            ("missing Type", vec![eap(&[1, 10, 0, 4])]),
+            ("not an EAP-Request", vec![eap(EAP_RESPONSE)]),
+            (
+                "non-consecutive fragments",
+                vec![eap(&[1, 10]), (attrs::STATE, vec![1]), eap(&[0, 5, 1])],
+            ),
+        ] {
+            let result = handle_radius_access_request_bytes_with_authorizer(
+                &request,
+                TEST_SECRET,
+                &|_, _| RadiusAccessDecision::Challenge {
+                    attributes: attributes.clone(),
+                },
+            );
+            assert!(matches!(result, Err(QidError::BadRequest { .. })), "{case}");
+        }
+        let request = signed_access_request(None)?;
+        let result =
+            handle_radius_access_request_bytes_with_authorizer(&request, TEST_SECRET, &|_, _| {
+                RadiusAccessDecision::Challenge {
+                    attributes: Vec::new(),
+                }
+            });
+        assert!(
+            matches!(result, Err(QidError::BadRequest { .. })),
+            "no challenge attributes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_username_is_rejected() -> QidResult<()> {
         let request = RadiusPacket {
             code: RadiusCode::AccessRequest,
             identifier: 1,
             authenticator: [0u8; 16],
             attributes: Vec::new(),
         };
-        let (code, attributes) =
-            decide_radius_response("", &request, None, &|_, _| RadiusAccessDecision::Accept {
-                reply_message: "accepted".to_string(),
-                session_timeout_seconds: Some(3600),
-            });
+        let (code, attributes) = decide_radius_response("", &request, None, &|_, _| {
+            panic!("missing user-name must not reach the authorizer")
+        })?;
         assert_eq!(code, RadiusCode::AccessReject);
         assert_eq!(attributes[0].0, attrs::REPLY_MESSAGE);
+        Ok(())
     }
 
     #[test]
-    fn named_user_is_rejected_without_authorizer_approval() {
+    fn named_user_is_rejected_without_authorizer_approval() -> QidResult<()> {
         let request = RadiusPacket {
             code: RadiusCode::AccessRequest,
             identifier: 1,
@@ -641,17 +819,18 @@ mod tests {
             RadiusAccessDecision::Reject {
                 reply_message: "not authorized".to_string(),
             }
-        });
+        })?;
         assert_eq!(code, RadiusCode::AccessReject);
         assert!(
             attributes
                 .iter()
                 .any(|(kind, _)| *kind == attrs::REPLY_MESSAGE)
         );
+        Ok(())
     }
 
     #[test]
-    fn named_user_is_accepted_with_authorizer_approval() {
+    fn named_user_is_accepted_with_authorizer_approval() -> QidResult<()> {
         let request = RadiusPacket {
             code: RadiusCode::AccessRequest,
             identifier: 1,
@@ -663,17 +842,18 @@ mod tests {
                 reply_message: "accepted".to_string(),
                 session_timeout_seconds: Some(3600),
             }
-        });
+        })?;
         assert_eq!(code, RadiusCode::AccessAccept);
         assert!(
             attributes
                 .iter()
                 .any(|(kind, _)| *kind == attrs::SESSION_TIMEOUT)
         );
+        Ok(())
     }
 
     #[test]
-    fn session_timeout_encodes_as_four_octet_big_endian() {
+    fn session_timeout_encodes_as_four_octet_big_endian() -> QidResult<()> {
         let request = RadiusPacket {
             code: RadiusCode::AccessRequest,
             identifier: 1,
@@ -685,7 +865,7 @@ mod tests {
                 reply_message: "accepted".to_string(),
                 session_timeout_seconds: Some(3600),
             }
-        });
+        })?;
         let value = attributes
             .iter()
             .find(|(kind, _)| *kind == attrs::SESSION_TIMEOUT)
@@ -693,5 +873,6 @@ mod tests {
             .expect("Session-Timeout present");
         // RFC 2865 §5.27: 3600 is 0x00000E10, not ASCII "3600".
         assert_eq!(value, 3600u32.to_be_bytes().to_vec());
+        Ok(())
     }
 }

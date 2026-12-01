@@ -107,7 +107,31 @@ Set `QID_KEY_PASSPHRASE` or `crypto.key_passphrase_file` to enable encrypted loc
 
 Before deleting a `.bak` plaintext key, verify daemon startup and JWKS publication with the encrypted key and make sure the encrypted file is included in backup/restore procedures. A lost passphrase makes the encrypted signing key unrecoverable.
 
-Current daemon startup supports local signer transport. Remote signer config is validated, but `qidd` fails startup for `kms`, `hsm`, or `pkcs11` signer types until a transport is wired in.
+Local signing is available in the default build. AWS KMS ES256 signing is
+available when `qidd` is built with
+`cargo build -p qidd --features aws-kms-signer`; `hsm`, `pkcs11`, and non-AWS
+KMS providers remain unsupported. For each KMS keyring:
+
+- Set `signer.uri` to an `aws-kms://` alias, key ID, or KMS key ARN, and set
+  `signer.public_jwk` to the real public ES256 JWK for that key. The placeholder
+  aliases and coordinates in `high-assurance-remote-signers.yaml` are not
+  production values. `qidc check` validates the document only; it does not
+  contact AWS.
+- Use an AWS KMS `ECC_NIST_P256` key with `SIGN_VERIFY` usage and
+  `ECDSA_SHA_256`, and grant the qidd identity `kms:GetPublicKey` and `kms:Sign`
+  for the selected key. qidd fetches the key at startup and fails closed if its
+  metadata or public coordinates differ from the configured JWK.
+- Set `AWS_REGION` or the active AWS profile's region to the region containing
+  the key (the ARN's region when using a key ARN). `ops.cluster.region` is not
+  an AWS SDK override. Credentials use the AWS SDK's standard environment,
+  shared-profile, and workload credential chain. Missing region or credentials,
+  a denied `GetPublicKey` call, and key/JWK mismatch prevent startup. A denied
+  `Sign` call fails signing at request time. Do not put AWS credentials in qid
+  configuration.
+- `signer.timeout_ms` bounds each AWS KMS request and defaults to 30000 ms. A
+  key alias is resolved to its immutable key ARN at startup and signing remains
+  pinned to that key; after alias rotation, restart qidd with the new public JWK
+  to adopt the replacement key.
 
 ## PEP Operations
 

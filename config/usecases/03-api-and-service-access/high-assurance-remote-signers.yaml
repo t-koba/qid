@@ -33,6 +33,8 @@ admin:
 
 crypto:
   default_alg: ES256
+  # Template only: replace aliases and placeholder JWK coordinates with real AWS KMS ES256 keys.
+  # Build qidd with --features aws-kms-signer; configure AWS region and credentials. See docs/operations.md.
   keyrings:
     - name: ha-oidc
       realm_id: bank
@@ -41,6 +43,7 @@ crypto:
       signer:
         type: kms
         uri: "aws-kms://alias/qid-ha-oidc"
+        timeout_ms: 30000
         public_jwk:
           kty: EC
           kid: ha-oidc
@@ -58,6 +61,7 @@ crypto:
       signer:
         type: kms
         uri: "aws-kms://alias/qid-ha-audit"
+        timeout_ms: 30000
         public_jwk:
           kty: EC
           kid: ha-audit

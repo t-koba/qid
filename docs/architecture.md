@@ -123,7 +123,13 @@ Typical files:
 - `signing-key-<keyring>-<alg>.pem` for configured local keyrings.
 - `signing-key-<keyring>-ES256.pem.enc` and `signing-key-<keyring>-ES256.pub.ca.pem` for each realm's workload CA. CA private keys require the configured protector; they never enter JWT JWKS. Legacy `workload-ca.pem` / `workload-ca-key.pem` stop startup non-destructively (see [CA custody](configuration.md#workload-ca-custody)).
 
-Remote signer configuration is validated, but current `qidd` startup only has a local signer transport. Configuring `kms`, `hsm`, or `pkcs11` keyrings stops daemon startup until the corresponding transport is implemented.
+`qidd` supports local signing by default and AWS KMS ES256 keyrings when built
+with the optional `aws-kms-signer` feature. The KMS transport accepts only
+`aws-kms://` key IDs, aliases, or KMS ARNs; it binds the configured public JWK
+to `GetPublicKey` and verifies each DER signature before returning JOSE bytes.
+SDK I/O runs on a dedicated runtime to preserve the synchronous signer API
+without nesting runtimes. Other KMS providers, HSMs, and PKCS#11 transports
+remain unsupported.
 
 ## Storage Architecture
 

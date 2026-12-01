@@ -45,6 +45,8 @@ use tokio::sync::oneshot;
 use tracing::{error, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(feature = "aws-kms-signer")]
+mod aws_kms;
 mod tls;
 mod workload_ca;
 #[cfg(test)]
@@ -1371,23 +1373,37 @@ fn initialize_signing_material(
         {
             continue;
         }
-        if configured.signer.r#type != "local" {
-            anyhow::bail!(
-                "remote signer {} for keyring {} is configured but no remote signer transport is available",
-                configured.signer.r#type,
+        let (signer, kr_jwks) = match configured.signer.r#type.as_str() {
+            "local" => {
+                let keyring = load_or_generate_local_keyring(
+                    state_dir,
+                    &configured.name,
+                    &config.crypto.default_alg,
+                    key_protector.as_ref(),
+                )
+                .context("failed to initialize local signing key")?;
+                let signer: Arc<dyn Signer> =
+                    Arc::new(keyring.active_signer().context("no active signer")?.clone());
+                (signer, keyring.jwks())
+            }
+            "kms" => {
+                #[cfg(feature = "aws-kms-signer")]
+                {
+                    initialize_aws_kms_signer(configured)?
+                }
+                #[cfg(not(feature = "aws-kms-signer"))]
+                {
+                    anyhow::bail!(
+                        "AWS KMS signer for keyring {} requires qidd built with the aws-kms-signer feature",
+                        configured.name
+                    );
+                }
+            }
+            other => anyhow::bail!(
+                "remote signer type {other} for keyring {} is not supported by qidd",
                 configured.name
-            );
-        }
-
-        let keyring = load_or_generate_local_keyring(
-            state_dir,
-            &configured.name,
-            &config.crypto.default_alg,
-            key_protector.as_ref(),
-        )
-        .context("failed to initialize local signing key")?;
-        let signer: Arc<dyn Signer> =
-            Arc::new(keyring.active_signer().context("no active signer")?.clone());
+            ),
+        };
         if idx == primary_index {
             primary_signer = Some(signer.clone());
         }
@@ -1402,7 +1418,6 @@ fn initialize_signing_material(
                 vc_issuer_signers.insert(realm.id.clone(), signer.clone());
             }
         }
-        let kr_jwks = keyring.jwks();
         for jwk in &kr_jwks.keys {
             if ca_thumbprints.contains(&qid_crypto::jwk::jwk_thumbprint(jwk)?) {
                 bail!(
@@ -1421,6 +1436,42 @@ fn initialize_signing_material(
         jwks: json!({ "keys": jwks }),
         workload_cas,
     })
+}
+
+#[cfg(feature = "aws-kms-signer")]
+fn initialize_aws_kms_signer(
+    configured: &qid_core::config::KeyringConfig,
+) -> anyhow::Result<(Arc<dyn Signer>, qid_crypto::jwk::JwkSet)> {
+    let uri = configured
+        .signer
+        .uri
+        .as_deref()
+        .context("AWS KMS keyring requires a signer URI")?;
+    let jwk_value = configured
+        .signer
+        .public_jwk
+        .as_ref()
+        .context("AWS KMS keyring requires a public JWK")?;
+    let jwk: qid_crypto::jwk::Jwk =
+        serde_json::from_value(jwk_value.clone()).context("AWS KMS public JWK is invalid")?;
+    let remote_config = qid_crypto::keyring::RemoteSignerConfig {
+        provider: qid_crypto::keyring::RemoteSignerProvider::Kms,
+        key_id: jwk.kid.clone(),
+        algorithm: jwk
+            .alg
+            .as_deref()
+            .context("AWS KMS public JWK requires alg")?
+            .to_owned(),
+        endpoint: uri.to_owned(),
+        health_check_required: false,
+        timeout_ms: configured.signer.effective_timeout_ms(),
+    };
+    let transport = aws_kms::AwsKmsTransport::connect(&remote_config, &jwk)
+        .map_err(anyhow::Error::msg)
+        .context("failed to initialize AWS KMS signer")?;
+    let signer = qid_crypto::RemoteJwtSigner::new(transport, remote_config, &jwk)
+        .context("failed to bind AWS KMS signer to its public JWK")?;
+    Ok((Arc::new(signer), qid_crypto::jwk::JwkSet::new(vec![jwk])))
 }
 
 fn is_pep_assertion_purpose(purpose: &str) -> bool {
@@ -2208,8 +2259,9 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "aws-kms-signer"))]
     #[test]
-    fn remote_signer_configuration_fails_closed_at_startup() {
+    fn remote_signer_configuration_requires_kms_feature_at_startup() {
         let mut config = minimal_config();
         config.crypto.keyrings = vec![KeyringConfig {
             name: "corp-main".to_string(),
@@ -2227,6 +2279,7 @@ mod tests {
                     "use": "sig",
                     "alg": "ES256"
                 })),
+                timeout_ms: None,
             },
             rotation: RotationConfig::default(),
         }];
@@ -2237,7 +2290,42 @@ mod tests {
             Err(err) => err,
         };
 
-        assert!(err.to_string().contains("no remote signer transport"));
+        assert!(err.to_string().contains("aws-kms-signer feature"));
+    }
+
+    #[cfg(feature = "aws-kms-signer")]
+    #[test]
+    fn aws_kms_signer_rejects_non_aws_uri_before_sdk_initialization() {
+        let mut config = minimal_config();
+        config.crypto.keyrings = vec![KeyringConfig {
+            name: "corp-main".to_string(),
+            realm_id: Some("corp".to_string()),
+            purposes: vec!["oidc_token".to_string()],
+            signer: SignerConfig {
+                r#type: "kms".to_string(),
+                uri: Some("kms://alias/qid-corp".to_string()),
+                public_jwk: Some(serde_json::json!({
+                    "kty": "EC",
+                    "crv": "P-256",
+                    "x": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "y": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "kid": "corp-main",
+                    "use": "sig",
+                    "alg": "ES256"
+                })),
+                timeout_ms: None,
+            },
+            rotation: RotationConfig::default(),
+        }];
+        let state_dir = test_state_dir("aws-kms-invalid-uri");
+
+        let err = match initialize_signing_material(&config, state_dir.path()) {
+            Ok(_) => panic!("non-AWS KMS URI must fail before SDK initialization"),
+            Err(err) => err,
+        };
+
+        assert!(format!("{err:#}").contains("aws-kms://"));
+        assert!(!format!("{err:#}").contains("AWS KMS region is not configured"));
     }
 
     #[test]

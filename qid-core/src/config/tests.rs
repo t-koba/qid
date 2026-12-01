@@ -313,6 +313,7 @@ fn crypto_config_rejects_unsafe_keyrings() {
             r#type: "kms".to_string(),
             uri: None,
             public_jwk: None,
+            timeout_ms: None,
         },
         rotation: RotationConfig::default(),
     }];
@@ -326,6 +327,52 @@ fn crypto_config_rejects_unsafe_keyrings() {
     config.crypto.keyrings[0].signer.uri = Some("kms://alias/qid-corp".to_string());
     let err = config.validate().unwrap_err();
     assert!(err.message().contains("requires public_jwk"));
+    assert_eq!(
+        config.crypto.keyrings[0].signer.effective_timeout_ms(),
+        30_000
+    );
+
+    config.crypto.keyrings[0].signer.timeout_ms = Some(0);
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message()
+            .contains("timeout_ms must be greater than zero")
+    );
+    config.crypto.keyrings[0].signer.timeout_ms = None;
+
+    let mut local_timeout = minimal_config();
+    local_timeout.crypto.keyrings = vec![KeyringConfig {
+        name: "local-main".to_string(),
+        realm_id: None,
+        purposes: vec!["oidc_token".to_string()],
+        signer: SignerConfig {
+            r#type: "local".to_string(),
+            uri: None,
+            public_jwk: None,
+            timeout_ms: Some(1000),
+        },
+        rotation: RotationConfig::default(),
+    }];
+    let err = local_timeout.validate().unwrap_err();
+    assert!(
+        err.message()
+            .contains("local signer must not set timeout_ms")
+    );
+
+    let mut private_jwk = es256_public_jwk("corp-main");
+    private_jwk["d"] = serde_json::json!("must-not-be-accepted");
+    config.crypto.keyrings[0].signer.public_jwk = Some(private_jwk);
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message()
+            .contains("public_jwk must not contain private member d")
+    );
+
+    let mut encryption_jwk = es256_public_jwk("corp-main");
+    encryption_jwk["use"] = serde_json::json!("enc");
+    config.crypto.keyrings[0].signer.public_jwk = Some(encryption_jwk);
+    let err = config.validate().unwrap_err();
+    assert!(err.message().contains("public_jwk.use must be sig"));
 
     config.crypto.keyrings[0].signer.public_jwk = Some(es256_public_jwk("corp-main"));
     config
@@ -1174,6 +1221,7 @@ fn deployment_profiles_enforce_required_capabilities() {
             r#type: "local".to_string(),
             uri: None,
             public_jwk: None,
+            timeout_ms: None,
         },
         rotation: RotationConfig::default(),
     }];
@@ -1192,6 +1240,7 @@ fn deployment_profiles_enforce_required_capabilities() {
             r#type: "kms".to_string(),
             uri: Some("aws-kms://alias/qid-ha".to_string()),
             public_jwk: Some(es256_public_jwk("ha-kms")),
+            timeout_ms: None,
         },
         rotation: RotationConfig::default(),
     };

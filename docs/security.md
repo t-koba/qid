@@ -178,7 +178,13 @@ Set `QID_KEY_PASSPHRASE` or `crypto.key_passphrase_file` before first startup to
 
 When a passphrase is configured and a plaintext local PEM already exists, `qidd` migrates it on startup by writing the encrypted `.pem.enc` file and moving the plaintext file to `.bak`. Treat the backup as exposed secret material and remove it only after the encrypted key has been tested and backed up.
 
-Remote signer keyrings are validated by config, but current daemon startup does not include remote signer transport. Do not set high-assurance remote signer profiles expecting runtime signing to work until the transport is implemented.
+AWS KMS ES256 keyrings work when `qidd` is built with the optional
+`aws-kms-signer` feature. Startup retrieves the public key, binds it to the
+configured JWK, and pins the resolved key ARN; each signature is checked before
+qid returns it. Other KMS providers, HSMs, and PKCS#11 transports remain
+unsupported. AWS credentials and region come from the AWS SDK configuration,
+not qid secrets. See [key material operations](operations.md#key-material) for
+permissions, configuration, and rotation behavior.
 
 The job binaries `qid-worker` and `qid-sync` issue no tokens, so they hold no signing key at all: they run with a signer that refuses every signing and decoding attempt. A key in the source tree would be a credential every reader of the source holds, so the only signing material in the product is the operator's own keyring.
 

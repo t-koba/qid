@@ -325,6 +325,9 @@ pub struct SignerConfig {
     pub uri: Option<String>,
     #[serde(default)]
     pub public_jwk: Option<serde_json::Value>,
+    /// Optional remote signing timeout in milliseconds; defaults to 30 seconds.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
 
 impl Default for SignerConfig {
@@ -333,14 +336,27 @@ impl Default for SignerConfig {
             r#type: default_signer_type(),
             uri: None,
             public_jwk: None,
+            timeout_ms: None,
         }
     }
 }
 
 impl SignerConfig {
+    /// Effective timeout for remote signer requests.
+    pub fn effective_timeout_ms(&self) -> u64 {
+        self.timeout_ms.unwrap_or(30_000)
+    }
+
     fn validate(&self, keyring_name: &str) -> QidResult<()> {
         match self.r#type.as_str() {
             "local" => {
+                if self.timeout_ms.is_some() {
+                    return Err(QidError::Config {
+                        message: format!(
+                            "crypto keyring {keyring_name} local signer must not set timeout_ms"
+                        ),
+                    });
+                }
                 if self.uri.is_some() {
                     return Err(QidError::Config {
                         message: format!(
@@ -358,6 +374,13 @@ impl SignerConfig {
                 Ok(())
             }
             "kms" | "hsm" | "pkcs11" => {
+                if self.timeout_ms == Some(0) {
+                    return Err(QidError::Config {
+                        message: format!(
+                            "crypto keyring {keyring_name} remote signer timeout_ms must be greater than zero"
+                        ),
+                    });
+                }
                 let uri = self.uri.as_deref().unwrap_or_default();
                 if uri.trim().is_empty() {
                     return Err(QidError::Config {
@@ -389,6 +412,16 @@ fn validate_remote_signer_public_jwk(
     let object = jwk.as_object().ok_or_else(|| QidError::Config {
         message: format!("crypto keyring {keyring_name} public_jwk must be an object"),
     })?;
+    if let Some(member) = ["d", "p", "q", "dp", "dq", "qi", "oth", "k"]
+        .into_iter()
+        .find(|member| object.contains_key(*member))
+    {
+        return Err(QidError::Config {
+            message: format!(
+                "crypto keyring {keyring_name} public_jwk must not contain private member {member}"
+            ),
+        });
+    }
     for required in ["kty", "kid", "alg"] {
         if object
             .get(required)
@@ -403,6 +436,16 @@ fn validate_remote_signer_public_jwk(
                 ),
             });
         }
+    }
+    if object
+        .get("use")
+        .is_some_and(|value| value.as_str() != Some("sig"))
+    {
+        return Err(QidError::Config {
+            message: format!(
+                "crypto keyring {keyring_name} public_jwk.use must be sig when present"
+            ),
+        });
     }
     if object
         .get("kid")

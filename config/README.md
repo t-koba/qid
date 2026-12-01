@@ -69,6 +69,9 @@ smallest interoperable OIDC authorization-code deployment, then move to
 - `fapi2-baseline.yaml`: complete FAPI-style profile baseline.
 - `fapi2-payments-high-risk.yaml`: high-risk payments API with sender constraint.
 - `high-assurance-remote-signers.yaml`: high-assurance profile with remote signer metadata.
+  The aliases and JWK coordinates are placeholders; `qidc check` validates
+  structure only. Running with AWS KMS requires real key IDs/JWKs, AWS SDK
+  region and credentials, and a `qidd` build with `aws-kms-signer`.
 
 ### 04-federation-and-sso
 

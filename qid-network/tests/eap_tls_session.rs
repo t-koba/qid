@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use qid_core::error::QidError;
 use qid_network::eap_tls::{EapTlsFatal, EapTlsHandshakeStep, EapTlsServerSession};
-use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair};
+use rcgen::{
+    BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+};
 use rustls::client::TicketRequest;
 use rustls::crypto::aws_lc_rs::{Ticketer, default_provider};
 use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
@@ -25,7 +27,7 @@ fn configs(
     version: &'static SupportedProtocolVersion,
     send_client_cert: bool,
     allow_anonymous: bool,
-) -> TestResult<(ClientConfig, ServerConfig)> {
+) -> TestResult<(ClientConfig, ServerConfig, Option<Certificate>)> {
     let provider = Arc::new(default_provider());
     let ca_key = KeyPair::generate()?;
     let mut ca_params = CertificateParams::default();
@@ -42,10 +44,7 @@ fn configs(
         params.extended_key_usages = vec![usage];
         let key = KeyPair::generate()?;
         let cert = params.signed_by(&key, &ca, &ca_key)?;
-        Ok((
-            vec![cert.der().clone()],
-            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-        ))
+        Ok((cert, PrivatePkcs8KeyDer::from(key.serialize_der()).into()))
     };
     let verifier =
         WebPkiClientVerifier::builder_with_provider(Arc::new(roots.clone()), Arc::clone(&provider));
@@ -58,17 +57,18 @@ fn configs(
     let server = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[version])?
         .with_client_cert_verifier(verifier.build()?)
-        .with_single_cert(cert, key)?;
+        .with_single_cert(vec![cert.der().clone()], key)?;
     let client = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[version])?
         .with_root_certificates(roots);
-    let client = if send_client_cert {
+    let (client, client_cert) = if send_client_cert {
         let (cert, key) = leaf("client", ExtendedKeyUsagePurpose::ClientAuth)?;
-        client.with_client_auth_cert(cert, key)?
+        let client = client.with_client_auth_cert(vec![cert.der().clone()], key)?;
+        (client, Some(cert))
     } else {
-        client.with_no_client_auth()
+        (client.with_no_client_auth(), None)
     };
-    Ok((client, server))
+    Ok((client, server, client_cert))
 }
 
 fn connect(config: &Arc<ClientConfig>) -> TestResult<ClientConnection> {
@@ -102,11 +102,13 @@ fn drive(
 }
 
 #[test]
-fn full_handshakes_export_matching_msk() -> TestResult {
+fn full_handshakes_expose_authenticated_client_cert_and_export_matching_msk() -> TestResult {
     for version in [&TLS12, &TLS13] {
-        let (client, server) = configs(version, true, false)?;
+        let (client, server, client_cert) = configs(version, true, false)?;
+        let client_cert = client_cert.ok_or("expected a configured client certificate")?;
         let mut client = connect(&Arc::new(client))?;
         let mut server = EapTlsServerSession::new(&server, 71, LIMIT)?;
+        assert!(server.peer_certificate_chain().is_err());
         let idle = server.process(&[])?;
         assert!(!idle.handshake_complete && idle.tls_output.is_empty());
         drive(&mut client, |input| {
@@ -116,6 +118,7 @@ fn full_handshakes_export_matching_msk() -> TestResult {
             for chunk in input.chunks(71) {
                 assert!(!handshake_complete);
                 assert!(server.export_msk().is_err());
+                assert!(server.peer_certificate_chain().is_err());
                 let result = server.process(chunk)?;
                 tls_output.extend(result.tls_output);
                 handshake_complete = result.handshake_complete;
@@ -127,6 +130,11 @@ fn full_handshakes_export_matching_msk() -> TestResult {
         })?;
         assert_eq!(client.protocol_version(), Some(version.version));
         assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+        let chain = server.peer_certificate_chain()?;
+        assert!(
+            chain.first() == Some(client_cert.der()),
+            "authenticated leaf must match the configured client certificate"
+        );
         let msk = server.export_msk()?;
         let (label, context, wrong_context): (&[u8], Option<&[u8]>, Option<&[u8]>) =
             if version.version == TLS12.version {
@@ -157,6 +165,7 @@ fn full_handshakes_export_matching_msk() -> TestResult {
             QidError::BadRequest { message } if message.contains("application data")
         ));
         assert!(server.export_msk().is_err());
+        assert!(server.peer_certificate_chain().is_err());
     }
     Ok(())
 }
@@ -164,7 +173,7 @@ fn full_handshakes_export_matching_msk() -> TestResult {
 #[test]
 fn rejects_client_without_certificate_even_if_config_allows_it() -> TestResult {
     for version in [&TLS12, &TLS13] {
-        let (client, server) = configs(version, false, true)?;
+        let (client, server, _) = configs(version, false, true)?;
         let mut client = connect(&Arc::new(client))?;
         let mut server = EapTlsServerSession::new(&server, LIMIT, LIMIT)?;
         let result = drive(&mut client, |input| Ok(server.process(input)?));
@@ -177,6 +186,7 @@ fn rejects_client_without_certificate_even_if_config_allows_it() -> TestResult {
             "{error}"
         );
         assert!(server.export_msk().is_err());
+        assert!(server.peer_certificate_chain().is_err());
         assert!(server.process(&[]).is_err());
     }
     Ok(())
@@ -204,7 +214,7 @@ fn raw_handshake(client: &mut ClientConnection, server: &Arc<ServerConfig>) -> T
 fn disables_stateful_and_stateless_resumption_tickets_and_early_data() -> TestResult {
     for version in [&TLS12, &TLS13] {
         for stateless in [false, true] {
-            let (mut client, mut server) = configs(version, true, false)?;
+            let (mut client, mut server, _) = configs(version, true, false)?;
             let early_data = version.version == TLS13.version && !stateless;
             client.enable_early_data = early_data;
             client.send_ticket_request = Some(TicketRequest {
@@ -251,7 +261,7 @@ fn disables_stateful_and_stateless_resumption_tickets_and_early_data() -> TestRe
 
 #[test]
 fn bounds_and_malformed_input_fail_closed() -> TestResult {
-    let (client, server) = configs(&TLS13, true, false)?;
+    let (client, server, _) = configs(&TLS13, true, false)?;
     let mut hello = Vec::new();
     connect(&Arc::new(client))?.write_tls(&mut hello)?;
     for (max_input, max_output, data, expected) in [

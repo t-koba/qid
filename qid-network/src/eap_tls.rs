@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::sync::Arc;
 
 use qid_core::error::{QidError, QidResult};
+use rustls::pki_types::CertificateDer;
 use rustls::server::{NoServerSessionStorage, ProducesTickets};
 use rustls::{HandshakeKind, NoKeyLog, ProtocolVersion, ServerConfig, ServerConnection};
 use zeroize::Zeroizing;
@@ -445,14 +446,17 @@ impl EapTlsServerSession {
         self.connection.is_none()
     }
 
+    /// Borrows the authenticated client's DER certificate chain, leaf first,
+    /// after `process` reports a completed handshake.
+    pub fn peer_certificate_chain(&self) -> QidResult<&[CertificateDer<'static>]> {
+        self.authenticated_connection()?
+            .peer_certificates()
+            .ok_or_else(|| bad_request("no authenticated EAP-TLS client certificate"))
+    }
+
     /// Exports only the MSK, after `process` reports a completed handshake.
     pub fn export_msk(&self) -> QidResult<Zeroizing<[u8; 64]>> {
-        // `process` retains completed connections only after all checks pass.
-        let connection = self
-            .connection
-            .as_ref()
-            .filter(|connection| !connection.is_handshaking())
-            .ok_or_else(|| bad_request("no authenticated EAP-TLS handshake"))?;
+        let connection = self.authenticated_connection()?;
         // RFC 5216 §2.3 / RFC 5705, and RFC 9190 §2.3 (context is EAP Type 13).
         let (label, context): (&[u8], Option<&[u8]>) = match connection.protocol_version() {
             Some(ProtocolVersion::TLSv1_2) => (b"client EAP encryption", None),
@@ -468,6 +472,14 @@ impl EapTlsServerSession {
         let mut msk = Zeroizing::new([0; 64]);
         msk.copy_from_slice(&key_material[..64]);
         Ok(msk)
+    }
+
+    fn authenticated_connection(&self) -> QidResult<&ServerConnection> {
+        // `process` retains completed connections only after all checks pass.
+        self.connection
+            .as_ref()
+            .filter(|connection| !connection.is_handshaking())
+            .ok_or_else(|| bad_request("no authenticated EAP-TLS handshake"))
     }
 }
 

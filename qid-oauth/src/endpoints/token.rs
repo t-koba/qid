@@ -55,6 +55,7 @@ enum TokenEndpointError {
     UnauthorizedClient(QidError),
     UnsupportedGrantType(QidError),
     InvalidScope(QidError),
+    ServerError(QidError),
     Other(QidError),
 }
 
@@ -188,6 +189,14 @@ fn token_error_response<R: Repository>(
             StatusCode::BAD_REQUEST,
             "invalid_scope",
             "The requested scope exceeds the scope allowed for this grant.",
+            None,
+            diagnostic,
+        ),
+        TokenEndpointError::ServerError(diagnostic) => categorical_token_error(
+            nonce.as_deref(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "The authorization server encountered an unexpected condition that prevented it from fulfilling the request.",
             None,
             diagnostic,
         ),
@@ -403,20 +412,25 @@ async fn handle_token<R: Repository>(
 
 const INVALID_SAML_ASSERTION: &str = "invalid SAML assertion credential";
 
-/// Collapse errors from caller-supplied SAML assertion processing before the
-/// token endpoint turns them into an OAuth response. Keep the diagnostic in
-/// server logs, but never let parser, decryption, or verifier details become a
-/// client-visible oracle. The configured decryption budget remains distinct.
+/// Normalize caller-controlled SAML failures while preserving internal faults
+/// as generic server errors. Log diagnostics without exposing parser, crypto, or
+/// backend details, and keep the configured decryption budget distinct.
 fn normalize_saml_assertion_error(err: QidError) -> QidError {
-    if matches!(
-        err,
-        QidError::TooManyRequests { .. } | QidError::AttemptBudgetSpent { .. }
-    ) {
-        return err;
-    }
-    tracing::debug!(error = %err, "SAML assertion credential rejected");
-    QidError::Unauthorized {
-        message: INVALID_SAML_ASSERTION.to_string(),
+    match err {
+        QidError::TooManyRequests { message } => QidError::TooManyRequests { message },
+        QidError::AttemptBudgetSpent { message } => QidError::AttemptBudgetSpent { message },
+        QidError::Internal { message } => {
+            tracing::error!(error = %message, "SAML assertion processing failed internally");
+            QidError::Internal {
+                message: "SAML assertion processing is unavailable".to_string(),
+            }
+        }
+        err => {
+            tracing::debug!(error = %err, "SAML assertion credential rejected");
+            QidError::Unauthorized {
+                message: INVALID_SAML_ASSERTION.to_string(),
+            }
+        }
     }
 }
 
@@ -458,6 +472,9 @@ fn categorize_grant_error(err: QidError) -> TokenEndpointError {
     };
     if invalid_grant_credential {
         return TokenEndpointError::InvalidGrant(err);
+    }
+    if let QidError::Internal { .. } = &err {
+        return TokenEndpointError::ServerError(err);
     }
     let QidError::BadRequest { message } = &err else {
         return TokenEndpointError::Other(err);

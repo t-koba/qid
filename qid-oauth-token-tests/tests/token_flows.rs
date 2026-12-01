@@ -7,7 +7,9 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use qid_core::{
+    cache::{MemoryCache, SharedCache},
     config::{InboundProviderConfig, QidConfig},
+    error::{QidError, QidResult},
     jwt::Audience,
     models::{Client, ClientType},
     state::SharedState,
@@ -28,6 +30,41 @@ use std::{
 use tower::ServiceExt;
 
 static DATABASES: SqliteTestFixture = SqliteTestFixture::new("oauth_saml");
+
+struct FailingSamlReplayCache {
+    inner: MemoryCache,
+}
+
+impl FailingSamlReplayCache {
+    fn new() -> Self {
+        Self {
+            inner: MemoryCache::new(),
+        }
+    }
+}
+
+impl SharedCache for FailingSamlReplayCache {
+    fn get(&self, key: &str) -> Option<Vec<u8>> {
+        self.inner.get(key)
+    }
+
+    fn set(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) {
+        self.inner.set(key, value, ttl_seconds);
+    }
+
+    fn set_if_absent(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) -> QidResult<bool> {
+        if key.starts_with("assertion:jti:oauth-saml:") {
+            return Err(QidError::Internal {
+                message: "private replay backend diagnostic".to_string(),
+            });
+        }
+        self.inner.set_if_absent(key, value, ttl_seconds)
+    }
+
+    fn delete(&self, key: &str) {
+        self.inner.delete(key);
+    }
+}
 
 async fn json_body(response: axum::response::Response) -> serde_json::Value {
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -223,6 +260,18 @@ async fn setup_with_config(
     Arc<SharedState<SqlRepository>>,
     TestDatabase,
 ) {
+    setup_with_config_and_shared_cache(config, None).await
+}
+
+async fn setup_with_config_and_shared_cache(
+    config: QidConfig,
+    shared_cache: Option<Arc<dyn SharedCache>>,
+) -> (
+    Router,
+    String,
+    Arc<SharedState<SqlRepository>>,
+    TestDatabase,
+) {
     let db = DATABASES.repository().await;
     let repo = Arc::new(db.repo().clone());
     repo.create_realm(
@@ -236,7 +285,11 @@ async fn setup_with_config(
 
     let signer = Arc::new(LocalSigner::from_secret("test", b"test-secret-for-tests"));
     let jwks = serde_json::json!({ "keys": [] });
-    let state = Arc::new(SharedState::new(config, repo, signer, jwks).unwrap());
+    let mut state = SharedState::new(config, repo, signer, jwks).unwrap();
+    if let Some(shared_cache) = shared_cache {
+        state = state.with_shared_cache(shared_cache);
+    }
+    let state = Arc::new(state);
     for client in [
         client_credentials_client("service-client", "client_secret_post"),
         client_credentials_client("basic-client", "client_secret_basic"),
@@ -1129,6 +1182,53 @@ async fn saml_bearer_grant_rejects_assertion_replay() {
         "a fresh assertion ID must still be accepted: {fresh_json}"
     );
     assert!(fresh_json["access_token"].as_str().is_some());
+    db.close().await;
+}
+
+#[tokio::test]
+async fn saml_replay_store_failure_returns_generic_server_error_without_token() {
+    let issuer = "https://saml-idp.example.com";
+    let cert = include_str!("../../qid-oauth/tests/data/test-sp.crt");
+    let key = include_str!("../../qid-oauth/tests/data/test-sp.key");
+    let mut config = config_with_saml_trust(issuer, cert);
+    config.realms[0].protocols.oauth.resource_servers =
+        vec![test_server("api://saml", &["saml"], "introspection-client")];
+    let (app, token_path, _, db) =
+        setup_with_config_and_shared_cache(config, Some(Arc::new(FailingSamlReplayCache::new())))
+            .await;
+    let assertion = build_saml_bearer_assertion_with_id(
+        "replay-store-outage",
+        &format!("https://id.example.com{token_path}"),
+        util::now_seconds() + 300,
+        issuer,
+        cert,
+        key,
+        "replay-store-outage-control",
+    );
+    let form = format!(
+        "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&client_id=saml-bearer-client&client_secret=secret&assertion={}&audience=api://saml&scope=saml",
+        urlencoding::encode(&assertion)
+    );
+
+    let response = post_form(app, &token_path, form).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_no_store_headers(&response);
+    assert!(!response.headers().contains_key("www-authenticate"));
+    let body = json_body(response).await;
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "error": "server_error",
+            "error_description": "The authorization server encountered an unexpected condition that prevented it from fulfilling the request."
+        })
+    );
+    assert!(
+        !body
+            .to_string()
+            .contains("private replay backend diagnostic")
+    );
+    assert!(body.get("access_token").is_none());
+
     db.close().await;
 }
 

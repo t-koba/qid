@@ -1685,8 +1685,8 @@ fn decrypt_encrypted_saml_assertion<R: Repository>(
                 .to_string(),
         });
     };
-    // Count only attempts that reach asymmetric decryption. The bucket is
-    // named by the realm and key path above, never by the submitted XML.
+    // Spend one attempt after detecting encrypted input and confirming the
+    // configured key path, before key I/O or encrypted XML parsing.
     super::saml_decrypt_limit::enforce(state, realm_id, &realm_config.protocols.saml)?;
     let key_pem = std::fs::read(key_path).map_err(|e| QidError::Config {
         message: format!("failed to read IdP encryption key at {key_path}: {e}"),
@@ -1922,7 +1922,7 @@ mod saml_decryption_rate_limit_tests {
     }
 
     #[tokio::test]
-    async fn unsigned_or_malformed_input_does_not_spend_the_decryption_budget() {
+    async fn unencrypted_or_malformed_plain_input_does_not_spend_the_decryption_budget() {
         let realm_id = format!("saml-decrypt-{}", ulid::Ulid::new());
         let state = state_for_realm(&realm_id, 1, 60).await;
         for xml in ["<saml:Assertion ID=\"plain\"/>", "<saml:Assertion"] {
@@ -1936,6 +1936,25 @@ mod saml_decryption_rate_limit_tests {
         let xml = encrypted_assertion();
         assert!(decrypt_encrypted_saml_assertion(&state, &realm_id, &xml).is_ok());
         assert!(decrypt_encrypted_saml_assertion(&state, &realm_id, &xml).is_err());
+    }
+
+    #[tokio::test]
+    async fn malformed_encrypted_input_spends_budget_before_xml_parsing() {
+        let realm_id = format!("saml-decrypt-{}", ulid::Ulid::new());
+        let state = state_for_realm(&realm_id, 1, 60).await;
+        let xml = "<saml:EncryptedAssertion>";
+
+        assert!(matches!(
+            decrypt_encrypted_saml_assertion(&state, &realm_id, xml),
+            Err(QidError::BadRequest { .. })
+        ));
+        let budget_rejection =
+            decrypt_encrypted_saml_assertion(&state, &realm_id, xml).unwrap_err();
+        assert!(matches!(budget_rejection, QidError::Unauthorized { .. }));
+        assert_eq!(
+            budget_rejection.message(),
+            "unauthorized: SAML assertion decryption failed"
+        );
     }
 
     // Window expiry is covered deterministically in saml_decrypt_limit.

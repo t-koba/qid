@@ -307,11 +307,13 @@ qid-worker audit-worm-verify --manifest archive.manifest.json \
 ```
 
 The command requires no AWS access, runtime config, or database. It checks the
-signature, body digest, event count, and chain bounds. The existing chain
-check requires a single contiguous chain starting at its first event, so use
-a realm archive that contains its chain from the beginning. The command
-authenticates any timestamp evidence recorded in the manifest, but does not
-verify the separate TSA response or its trust roots.
+signature, body digest, event count, and manifest bounds. An archive may contain
+a contiguous segment rather than the full chain, and an all-realm archive may
+contain one independent segment per realm stream. Each segment may start with a
+predecessor outside the archive; verification checks the links in the archive
+but does not prove the omitted history before the segment, including that
+predecessor. The command authenticates any timestamp evidence recorded in the
+manifest, but does not verify the separate TSA response or its trust roots.
 
 ### Trusted timestamps
 

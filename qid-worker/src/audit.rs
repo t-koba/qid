@@ -16,7 +16,7 @@ use sigstore_tsa::{
     AlgorithmIdentifier, Asn1MessageImprint, TimeStampReq, VerifyOpts,
     verify::{parse_timestamp_token, verify_timestamp_response},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use ulid::Ulid;
 
 use crate::{AuditManifestSigner, hex_sha256};
@@ -204,6 +204,13 @@ pub struct AuditEvidenceManifest {
 
 impl AuditEvidenceManifest {
     pub const SCHEMA_VERSION: &'static str = "qid.audit.evidence.v2";
+
+    fn matches_bounds(&self, first: &AuditExportRecord, last: &AuditExportRecord) -> bool {
+        self.first_event_id.as_deref() == Some(first.id.as_str())
+            && self.last_event_id.as_deref() == Some(last.id.as_str())
+            && self.first_event_hash == first.event_hash
+            && self.last_event_hash == last.event_hash
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -355,7 +362,7 @@ pub fn verify_audit_evidence_archive(
         );
     }
 
-    let Some((first, last)) = linked_export_bounds(&records) else {
+    let Some((first, last)) = linked_export_bounds(&records, manifest) else {
         let broken_event_id = records.first().map(|record| record.id.clone());
         return invalid_evidence_report(
             manifest,
@@ -366,40 +373,18 @@ pub fn verify_audit_evidence_archive(
         );
     };
 
-    let first_event_id = Some(first.id.clone());
-    let last_event_id = Some(last.id.clone());
-    let first_event_hash = first.event_hash.clone();
-    let last_event_hash = last.event_hash.clone();
-    if first_event_id != manifest.first_event_id
-        || last_event_id != manifest.last_event_id
-        || first_event_hash != manifest.first_event_hash
-        || last_event_hash != manifest.last_event_hash
-    {
-        return AuditEvidenceVerificationReport {
-            valid: false,
-            event_count: records.len(),
-            body_sha256,
-            expected_body_sha256: manifest.body_sha256.clone(),
-            first_event_id,
-            last_event_id,
-            first_event_hash,
-            last_event_hash,
-            broken_event_id: None,
-            error: Some("manifest chain boundary mismatch".to_string()),
-        };
-    }
-
+    let valid = manifest.matches_bounds(first, last);
     AuditEvidenceVerificationReport {
-        valid: true,
+        valid,
         event_count: records.len(),
-        body_sha256: body_sha256.clone(),
+        body_sha256,
         expected_body_sha256: manifest.body_sha256.clone(),
-        first_event_id,
-        last_event_id,
-        first_event_hash,
-        last_event_hash,
+        first_event_id: Some(first.id.clone()),
+        last_event_id: Some(last.id.clone()),
+        first_event_hash: first.event_hash.clone(),
+        last_event_hash: last.event_hash.clone(),
         broken_event_id: None,
-        error: None,
+        error: (!valid).then(|| "manifest chain boundary mismatch".to_string()),
     }
 }
 
@@ -1408,33 +1393,67 @@ fn parse_audit_export_jsonl(body: &[u8]) -> Result<Vec<AuditExportRecord>, Strin
         .collect()
 }
 
-fn linked_export_bounds(
-    records: &[AuditExportRecord],
-) -> Option<(&AuditExportRecord, &AuditExportRecord)> {
-    if records.is_empty() {
-        return None;
-    }
-    let mut by_previous_hash: BTreeMap<Option<String>, &AuditExportRecord> = BTreeMap::new();
+fn linked_export_bounds<'a>(
+    records: &'a [AuditExportRecord],
+    manifest: &AuditEvidenceManifest,
+) -> Option<(&'a AuditExportRecord, &'a AuditExportRecord)> {
+    let (head, tail) = records.first().zip(records.last())?;
+    let mut by_hash = HashMap::with_capacity(records.len());
+    let mut successors = HashMap::new();
     for record in records {
-        record.event_hash.as_ref()?;
-        if by_previous_hash
-            .insert(record.previous_hash.clone(), record)
-            .is_some()
+        let hash = record
+            .event_hash
+            .as_deref()
+            .filter(|hash| !hash.is_empty())?;
+        if by_hash.insert(hash, record).is_some() {
+            return None;
+        }
+        if let Some(previous) = record.previous_hash.as_deref()
+            && (previous.is_empty() || successors.insert(previous, record).is_some())
         {
             return None;
         }
     }
-    let first = by_previous_hash.get(&None).copied()?;
-    let mut current = first;
-    let mut checked = 1;
-    while let Some(current_hash) = current.event_hash.clone() {
-        let Some(next) = by_previous_hash.get(&Some(current_hash)).copied() else {
-            break;
-        };
-        current = next;
-        checked += 1;
+
+    let mut roots = HashMap::new();
+    for record in records {
+        let previous = record
+            .previous_hash
+            .as_deref()
+            .and_then(|hash| by_hash.get(hash));
+        if let Some(previous) = previous {
+            if previous.realm_id != record.realm_id {
+                return None;
+            }
+        } else if roots.insert(record.realm_id.as_deref(), record).is_some() {
+            return None;
+        }
     }
-    (checked == records.len()).then_some((first, current))
+
+    let multiple_streams = roots.len() > 1;
+    let mut bounds = (head, tail);
+    let mut checked = 0;
+    for root in roots.into_values() {
+        let mut tip = root;
+        checked += 1;
+        while let Some(next) = successors.remove(tip.event_hash.as_deref()?) {
+            tip = next;
+            checked += 1;
+        }
+        if !multiple_streams {
+            bounds = (root, tip);
+        }
+    }
+    // A cycle has no root, so its records are not reached by the walks above.
+    if checked != records.len() {
+        return None;
+    }
+    // A single segment has link-derived bounds. For multiple streams, the
+    // manifest's bounds describe the endpoints of the body in archive order.
+    if multiple_streams && manifest.matches_bounds(tail, head) {
+        bounds = (tail, head);
+    }
+    Some(bounds)
 }
 
 fn invalid_evidence_report(
@@ -1457,6 +1476,9 @@ fn invalid_evidence_report(
         error,
     }
 }
+
+#[cfg(test)]
+mod archive_verification_tests;
 
 #[cfg(test)]
 mod timestamp_tests {

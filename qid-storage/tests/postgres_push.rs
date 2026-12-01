@@ -760,3 +760,148 @@ async fn postgres_realm_creation_clears_legacy_non_fk_orphans() {
     repo.close().await;
     pool.close().await;
 }
+
+#[tokio::test]
+async fn postgres_scim_filtered_pages_preserve_exact_values() {
+    use qid_core::{
+        models::{ScimGroup, ScimUser},
+        tenant::{RealmId, TenantId},
+    };
+    use qid_storage::{ScimEnterpriseAttribute, ScimGroupFilter, ScimUserFilter};
+
+    let url = match std::env::var("QID_TEST_POSTGRES_URL") {
+        Ok(url) => url,
+        Err(std::env::VarError::NotPresent) => {
+            eprintln!("skipping PostgreSQL SCIM evidence: QID_TEST_POSTGRES_URL is unset");
+            return;
+        }
+        Err(_) => panic!("QID_TEST_POSTGRES_URL must be valid Unicode"),
+    };
+    assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
+    let repo = SqlRepository::connect(&url).await.unwrap();
+    repo.migrate().await.unwrap();
+
+    let suffix = ulid::Ulid::new().to_string();
+    let tenant = TenantId::from(format!("tenant-{suffix}"));
+    let realm = RealmId::from(format!("scim-filter-{suffix}"));
+    repo.create_realm(
+        &tenant,
+        &realm,
+        &format!("https://{suffix}.example.com"),
+        None,
+    )
+    .await
+    .unwrap();
+    let foreign_realm = RealmId::from(format!("scim-filter-foreign-{suffix}"));
+    let foreign_tenant = TenantId::from(format!("tenant-foreign-{suffix}"));
+    repo.create_realm(
+        &foreign_tenant,
+        &foreign_realm,
+        &format!("https://foreign-{suffix}.example.com"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let department = format!(
+        "R&D 'and' {}{}{} 東京",
+        char::from(92).to_string().repeat(2),
+        '\0',
+        '\u{1}'
+    );
+    for (id, owner, value) in [
+        (
+            format!("{suffix}-user-b"),
+            realm.clone(),
+            Some(department.clone()),
+        ),
+        (
+            format!("{suffix}-user-a"),
+            realm.clone(),
+            Some(department.clone()),
+        ),
+        (
+            format!("{suffix}-user-other"),
+            foreign_realm.clone(),
+            Some(department.clone()),
+        ),
+        (
+            format!("{suffix}-user-no-match"),
+            realm.clone(),
+            Some("other".to_owned()),
+        ),
+    ] {
+        let enterprise = value
+            .map(|value| serde_json::json!({"department": value}))
+            .unwrap_or_else(|| serde_json::json!({}));
+        repo.create_scim_user(&ScimUser {
+            id: id.clone(),
+            realm_id: owner.0.clone(),
+            external_id: None,
+            user_name: id,
+            name_json: serde_json::json!({}),
+            emails_json: serde_json::json!([]),
+            enterprise_json: enterprise,
+            directory_provider_id: None,
+            deprovisioned_at: None,
+            active: true,
+        })
+        .await
+        .unwrap();
+    }
+    let (total, page) = repo
+        .list_filtered_scim_users(
+            &realm,
+            &ScimUserFilter::Enterprise(ScimEnterpriseAttribute::Department, department),
+            1,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].id, format!("{suffix}-user-b"));
+
+    for (id, owner, name) in [
+        (format!("{suffix}-group-b"), realm.clone(), "Research"),
+        (format!("{suffix}-group-a"), realm.clone(), "Research"),
+        (
+            format!("{suffix}-group-other"),
+            foreign_realm.clone(),
+            "Research",
+        ),
+        (
+            format!("{suffix}-group-no-match"),
+            realm.clone(),
+            "research",
+        ),
+    ] {
+        repo.create_scim_group(&ScimGroup {
+            id,
+            realm_id: owner.0.clone(),
+            external_id: None,
+            display_name: name.to_owned(),
+            members_json: serde_json::json!([]),
+        })
+        .await
+        .unwrap();
+    }
+    let (total, page) = repo
+        .list_filtered_scim_groups(
+            &realm,
+            &ScimGroupFilter::DisplayName("Research".to_owned()),
+            1,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].id, format!("{suffix}-group-b"));
+
+    repo.delete_realm(&realm, &tenant).await.unwrap();
+    repo.delete_realm(&foreign_realm, &foreign_tenant)
+        .await
+        .unwrap();
+    repo.close().await;
+}

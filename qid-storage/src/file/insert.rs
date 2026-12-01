@@ -51,44 +51,59 @@ insert_identity!(Client, "client", "client id", id, |record| Some((
     &record.realm_id,
     &record.client_id
 )));
+pub(super) trait InsertMap<T> {
+    fn contains_id(&self, id: &str) -> bool;
+    fn has_identity(&self, identity: (&str, &str)) -> bool;
+    fn insert_record(&mut self, id: String, record: T);
+}
+
+macro_rules! insert_map {
+    ($map:ident) => {
+        impl<T: InsertIdentity> InsertMap<T> for $map<String, T> {
+            fn contains_id(&self, id: &str) -> bool {
+                self.contains_key(id)
+            }
+            fn has_identity(&self, identity: (&str, &str)) -> bool {
+                self.values()
+                    .any(|record| record.identity() == Some(identity))
+            }
+            fn insert_record(&mut self, id: String, record: T) {
+                self.insert(id, record);
+            }
+        }
+    };
+}
+insert_map!(HashMap);
+insert_map!(BTreeMap);
+
 impl FileRepository {
     /// Check both keys and insert under the exclusive store lock, then persist.
     /// An absent identity is not unique, matching SQL's multiple-NULL behavior.
-    pub(super) async fn insert_new<T: InsertIdentity>(
+    pub(super) async fn insert_new<T: InsertIdentity, M: InsertMap<T>>(
         &self,
         record: &T,
-        select: fn(&mut Store) -> &mut HashMap<String, T>,
+        select: fn(&mut Store) -> &mut M,
     ) -> QidResult<()> {
         let mut store = self.store.write().await;
-        insert_new_in_store(&mut store, record, select)?;
+        let map = select(&mut store);
+        reject_duplicate_id(map.contains_id(record.id()), || {
+            format!("{} record ID {} already exists", T::RECORD, record.id())
+        })?;
+        if let Some(key) = record.identity()
+            && map.has_identity(key)
+        {
+            let (owner, identity) = key;
+            let message = if T::GLOBAL_IDENTITY {
+                format!("{} {identity} already exists globally", T::IDENTITY)
+            } else {
+                format!("{} {identity} already exists in realm {owner}", T::IDENTITY)
+            };
+            return Err(QidError::Conflict { message });
+        }
+        map.insert_record(record.id().to_owned(), record.clone());
         drop(store);
         self.save().await
     }
-}
-
-pub(super) fn insert_new_in_store<T: InsertIdentity>(
-    store: &mut Store,
-    record: &T,
-    select: fn(&mut Store) -> &mut HashMap<String, T>,
-) -> QidResult<()> {
-    let map = select(store);
-    reject_duplicate_id(map.contains_key(record.id()), || {
-        format!("{} record ID {} already exists", T::RECORD, record.id())
-    })?;
-    if let Some((owner, identity)) = record.identity()
-        && map
-            .values()
-            .any(|stored| stored.identity() == Some((owner, identity)))
-    {
-        let message = if T::GLOBAL_IDENTITY {
-            format!("{} {identity} already exists globally", T::IDENTITY)
-        } else {
-            format!("{} {identity} already exists in realm {owner}", T::IDENTITY)
-        };
-        return Err(QidError::Conflict { message });
-    }
-    map.insert(record.id().to_owned(), record.clone());
-    Ok(())
 }
 
 insert_identity!(

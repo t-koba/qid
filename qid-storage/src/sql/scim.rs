@@ -1,7 +1,86 @@
 use async_trait::async_trait;
 
 use super::*;
-use crate::{ScimMutation, ScimMutator};
+use crate::{ScimGroupFilter, ScimMutation, ScimMutator, ScimUserFilter};
+
+impl SqlRepository {
+    async fn filtered_scim_page<'q, Row, T, V>(
+        &self,
+        source: &str,
+        predicate: &str,
+        realm: &'q RealmId,
+        value: V,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<T>)>
+    where
+        Row: for<'r> sqlx::FromRow<'r, sqlx::any::AnyRow> + Send + Unpin + Into<T>,
+        V: sqlx::Encode<'q, sqlx::Any> + sqlx::Type<sqlx::Any> + Copy + Send + 'q,
+    {
+        // Both queries must see the same snapshot, as when paging one list in memory.
+        let mut tx = self
+            .pool
+            .begin_with(match self.database_kind {
+                SqlDatabaseKind::Sqlite => "BEGIN",
+                SqlDatabaseKind::Postgres => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            })
+            .await
+            .map_err(storage_to_qid_error)?;
+        // The source and predicate come only from backend constants and typed fields.
+        let scope = format!("FROM {source} WHERE realm_id = $1 AND {predicate}");
+        let (total,): (i64,) = sqlx::query_as(AssertSqlSafe(format!("SELECT COUNT(*) {scope}")))
+            .bind(realm.as_str())
+            .bind(value)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(storage_to_qid_error)?;
+        let total = total.max(0) as usize;
+        let page = if limit == 0 || offset >= total {
+            Vec::new()
+        } else {
+            let rows: Vec<Row> = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT * {scope} ORDER BY id ASC LIMIT $3 OFFSET $4"
+            )))
+            .bind(realm.as_str())
+            .bind(value)
+            .bind(page_bound(limit))
+            .bind(page_bound(offset))
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(storage_to_qid_error)?;
+            rows.into_iter().map(Into::into).collect()
+        };
+        tx.commit().await.map_err(storage_to_qid_error)?;
+        Ok((total, page))
+    }
+
+    async fn scim_text_page<Row, T>(
+        &self,
+        source: &str,
+        column: &str,
+        realm: &RealmId,
+        value: &str,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<T>)>
+    where
+        Row: for<'r> sqlx::FromRow<'r, sqlx::any::AnyRow> + Send + Unpin + Into<T>,
+    {
+        let collation = match self.database_kind {
+            SqlDatabaseKind::Sqlite => "BINARY",
+            SqlDatabaseKind::Postgres => {
+                // PostgreSQL text cannot store or bind an actual zero byte.
+                if value.contains('\0') {
+                    return Ok((0, Vec::new()));
+                }
+                "\"C\""
+            }
+        };
+        let predicate = format!("{column} COLLATE {collation} = $2");
+        self.filtered_scim_page::<Row, T, _>(source, &predicate, realm, value, offset, limit)
+            .await
+    }
+}
 
 fn sqlite_deprovisioned_at(value: Option<u64>) -> QidResult<Option<i64>> {
     value
@@ -140,6 +219,77 @@ impl ScimRepository for SqlRepository {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
+    async fn list_filtered_scim_users(
+        &self,
+        realm_id: &RealmId,
+        filter: &ScimUserFilter,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimUser>)> {
+        const TABLE: &str = "scim_users";
+        match filter {
+            ScimUserFilter::UserName(value) | ScimUserFilter::ExternalId(value) => {
+                let column = if matches!(filter, ScimUserFilter::UserName(_)) {
+                    "user_name"
+                } else {
+                    "external_id"
+                };
+                self.scim_text_page::<ScimUserRow, _>(TABLE, column, realm_id, value, offset, limit)
+                    .await
+            }
+            ScimUserFilter::Active(value) => {
+                self.filtered_scim_page::<ScimUserRow, _, _>(
+                    TABLE,
+                    "(active <> 0) = $2",
+                    realm_id,
+                    *value,
+                    offset,
+                    limit,
+                )
+                .await
+            }
+            ScimUserFilter::Enterprise(attribute, value) => {
+                let key = attribute.key();
+                let (predicate, value) = match self.database_kind {
+                    SqlDatabaseKind::Sqlite => (
+                        format!(
+                            "CASE WHEN json_valid(enterprise_json) THEN \
+                         CASE WHEN json_type(enterprise_json, '$.{key}') = 'text' \
+                         THEN json_extract(enterprise_json, '$.{key}') END END = $2 COLLATE BINARY"
+                        ),
+                        std::borrow::Cow::Borrowed(value.as_str()),
+                    ),
+                    SqlDatabaseKind::Postgres => {
+                        // JSON strings can contain a NUL, even though PostgreSQL jsonb
+                        // cannot. Reversibly encode U+0000/U+0001 as U+0001 + '0'/'1'
+                        // before conversion. The regex skips escaped backslash pairs.
+                        let predicate = format!(
+                            r#"
+                            (regexp_replace(enterprise_json,
+                                $pattern$(?<!\\)((?:\\\\)*)\\u000([01])$pattern$,
+                                $replacement$\1\\u0001\2$replacement$, 'g')::jsonb -> '{key}')
+                            = CAST($2 AS jsonb)"#
+                        );
+                        let value = value.replace('\u{1}', "\u{1}1").replace('\0', "\u{1}0");
+                        (
+                            predicate,
+                            std::borrow::Cow::Owned(serde_json::Value::String(value).to_string()),
+                        )
+                    }
+                };
+                self.filtered_scim_page::<ScimUserRow, _, _>(
+                    TABLE,
+                    &predicate,
+                    realm_id,
+                    value.as_ref(),
+                    offset,
+                    limit,
+                )
+                .await
+            }
+        }
+    }
+
     async fn count_scim_users(&self, realm_id: &RealmId) -> QidResult<usize> {
         let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM scim_users WHERE realm_id = ?")
             .bind(realm_id.as_str())
@@ -252,6 +402,28 @@ impl ScimRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    async fn list_filtered_scim_groups(
+        &self,
+        realm_id: &RealmId,
+        filter: &ScimGroupFilter,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimGroup>)> {
+        let (column, value) = match filter {
+            ScimGroupFilter::DisplayName(value) => ("display_name", value),
+            ScimGroupFilter::ExternalId(value) => ("external_id", value),
+        };
+        self.scim_text_page::<ScimGroupRow, _>(
+            "scim_groups",
+            column,
+            realm_id,
+            value,
+            offset,
+            limit,
+        )
+        .await
     }
 
     async fn count_scim_groups(&self, realm_id: &RealmId) -> QidResult<usize> {

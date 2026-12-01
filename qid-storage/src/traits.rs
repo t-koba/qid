@@ -399,6 +399,43 @@ pub trait DeviceRepository: Send + Sync + 'static {
     async fn update_device_last_seen(&self, device: &Device) -> QidResult<()>;
 }
 
+/// Exact equality predicates on stored SCIM user fields.
+#[derive(Debug)]
+pub enum ScimUserFilter {
+    UserName(String),
+    ExternalId(String),
+    Active(bool),
+    Enterprise(ScimEnterpriseAttribute, String),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ScimEnterpriseAttribute {
+    Department,
+    EmployeeNumber,
+    CostCenter,
+    Organization,
+    Division,
+}
+
+impl ScimEnterpriseAttribute {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Department => "department",
+            Self::EmployeeNumber => "employeeNumber",
+            Self::CostCenter => "costCenter",
+            Self::Organization => "organization",
+            Self::Division => "division",
+        }
+    }
+}
+
+/// Exact equality predicates on stored SCIM group fields.
+#[derive(Debug)]
+pub enum ScimGroupFilter {
+    DisplayName(String),
+    ExternalId(String),
+}
+
 /// A synchronous caller decision evaluated at the storage serialization point.
 /// Storage deliberately knows nothing about ETags or SCIM match policy.
 pub enum ScimMutation<T> {
@@ -439,6 +476,14 @@ pub trait ScimRepository: Send + Sync + 'static {
         offset: usize,
         limit: usize,
     ) -> QidResult<Vec<ScimUser>>;
+    /// Return the realm's matching total and the requested slice in ID order.
+    async fn list_filtered_scim_users(
+        &self,
+        realm_id: &RealmId,
+        filter: &ScimUserFilter,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimUser>)>;
     async fn count_scim_users(&self, realm_id: &RealmId) -> QidResult<usize> {
         Ok(self.list_scim_users(realm_id).await?.len())
     }
@@ -483,6 +528,14 @@ pub trait ScimRepository: Send + Sync + 'static {
         offset: usize,
         limit: usize,
     ) -> QidResult<Vec<ScimGroup>>;
+    /// Return the realm's matching total and the requested slice in ID order.
+    async fn list_filtered_scim_groups(
+        &self,
+        realm_id: &RealmId,
+        filter: &ScimGroupFilter,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimGroup>)>;
     async fn count_scim_groups(&self, realm_id: &RealmId) -> QidResult<usize> {
         Ok(self.list_scim_groups(realm_id).await?.len())
     }

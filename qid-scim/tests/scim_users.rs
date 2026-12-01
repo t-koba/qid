@@ -2855,6 +2855,141 @@ async fn scim_start_index_wire_name_pages_users_and_groups() {
     }
 }
 
+async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
+    use qid_core::models::{ScimGroup, ScimUser};
+    use serde_json::json;
+
+    for realm in ["corp", "other"] {
+        repo.create_realm(
+            &"tenant".into(),
+            &realm.into(),
+            &format!("https://{realm}.example.com"),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let department = "R&D 'and' \\\0\u{1} 東京";
+    // Deliberately insert out of ID order, with a foreign match and a local NULL
+    // between the two local matches. The empty string must not match NULL.
+    for (id, realm, external_id, enterprise) in [
+        ("d", "corp", Some(""), json!({"department": department})),
+        ("a", "corp", Some(""), json!({"department": 42})),
+        ("c", "corp", None, json!({"department": {"name": "R&D"}})),
+        ("b", "other", Some(""), json!({"department": department})),
+        ("e", "corp", Some("Ref"), json!({})),
+    ] {
+        let external_id = external_id.map(str::to_owned);
+        repo.create_scim_user(&ScimUser {
+            id: id.into(),
+            realm_id: realm.into(),
+            external_id: external_id.clone(),
+            user_name: format!("User-{id}"),
+            name_json: json!({}),
+            emails_json: json!([]),
+            enterprise_json: enterprise,
+            directory_provider_id: None,
+            deprovisioned_at: None,
+            active: id != "c",
+        })
+        .await
+        .unwrap();
+        repo.create_scim_group(&ScimGroup {
+            id: id.into(),
+            realm_id: realm.into(),
+            external_id,
+            display_name: format!("Group-{id}"),
+            members_json: json!([]),
+        })
+        .await
+        .unwrap();
+    }
+    let app = test_app(Arc::new(repo));
+    for resource in ["Users", "Groups"] {
+        let uri = format!("/scim/v2/{resource}?realm=corp&filter=externalId%20eq%20%22%22");
+        let first = get_json(&app, &format!("{uri}&count=1"), None).await;
+        assert_eq!(first["totalResults"], 2);
+        assert_eq!(first["itemsPerPage"], 1);
+        assert_eq!(first["Resources"][0]["id"], "a");
+        let second = get_json(&app, &format!("{uri}&count=1&startIndex=2"), None).await;
+        assert_eq!(second["totalResults"], 2);
+        assert_eq!(second["startIndex"], 2);
+        assert_eq!(second["Resources"][0]["id"], "d");
+        assert!(second.get("nextCursor").is_none());
+        let cursor = first["nextCursor"].as_str().unwrap();
+        assert_eq!(
+            get_json(&app, &format!("{uri}&cursor={cursor}&count=0"), None).await,
+            second
+        );
+        let mismatched = realm_request(
+            &app,
+            Method::GET,
+            &format!("{resource}?filter=externalId%20eq%20%22Ref%22&cursor={cursor}"),
+            "corp",
+            json!(null),
+        )
+        .await;
+        assert_eq!(mismatched.status(), StatusCode::BAD_REQUEST);
+        for page_query in ["count=0", "startIndex=3&count=1"] {
+            let empty = get_json(&app, &format!("{uri}&{page_query}"), None).await;
+            assert_eq!(empty["totalResults"], 2);
+            assert_eq!(empty["Resources"], json!([]));
+            assert!(empty.get("nextCursor").is_none());
+        }
+        let foreign = get_json(&app, &uri, Some("other")).await;
+        assert_eq!(foreign["totalResults"], 1);
+        assert_eq!(foreign["Resources"][0]["id"], "b");
+    }
+    for (resource, filter, expected) in [
+        ("Users", r#"userName eq "User-a""#.into(), Some("a")),
+        ("Users", "active eq false".into(), Some("c")),
+        ("Users", r#"active eq "false""#.into(), None),
+        (
+            "Users",
+            format!(
+                "{ENTERPRISE_USER_SCHEMA}:department eq {}",
+                json!(department)
+            ),
+            Some("d"),
+        ),
+        ("Users", r#"enterprise.department eq "42""#.into(), None),
+        (
+            "Users",
+            format!("enterprise.department eq {}", json!(r#"{"name":"R&D"}"#)),
+            None,
+        ),
+        ("Groups", r#"displayName eq "Group-a""#.into(), Some("a")),
+        ("Groups", r#"externalId eq "ref""#.into(), None),
+        ("Groups", "externalId eq false".into(), None),
+    ] {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("realm", "corp")
+            .append_pair("filter", &filter)
+            .finish();
+        let list = get_json(&app, &format!("/scim/v2/{resource}?{query}"), None).await;
+        assert_eq!(
+            list["totalResults"],
+            usize::from(expected.is_some()),
+            "{filter}"
+        );
+        assert_eq!(list["Resources"][0]["id"].as_str(), expected, "{filter}");
+    }
+}
+
+#[tokio::test]
+async fn scim_filtered_pages_on_file() {
+    let (_, repo, path) = setup_with_store().await;
+    assert_filtered_pages(qid_storage::AnyRepository::File((*repo).clone())).await;
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn scim_filtered_pages_on_sqlite() {
+    let fixture = SqliteTestDb::setup().await;
+    assert_filtered_pages(qid_storage::AnyRepository::Sql((*fixture.repo).clone())).await;
+    fixture.cleanup().await;
+}
+
 #[tokio::test]
 async fn scim_patch_bodies_must_be_json_objects() {
     let app = setup().await;

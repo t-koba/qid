@@ -1,4 +1,4 @@
-use crate::filter::{parse_eq_filter, string_filter_matches};
+use crate::filter::{EqFilterValue, parse_eq_filter};
 
 #[test]
 fn a_quoted_value_may_contain_operator_words() {
@@ -8,17 +8,16 @@ fn a_quoted_value_may_contain_operator_words() {
     )
     .expect("a quoted value is accepted");
     assert_eq!(filter.attribute, "displayName");
-    assert!(string_filter_matches(
-        &filter.value,
-        "Research and Development"
-    ));
+    assert!(
+        matches!(filter.value, EqFilterValue::String(value) if value == "Research and Development")
+    );
 }
 
 #[test]
 fn a_quoted_value_may_contain_a_prefix_operator_word() {
     let filter = parse_eq_filter("displayName eq \"a pr b\"", &["displayName"])
         .expect("a quoted value is accepted");
-    assert!(string_filter_matches(&filter.value, "a pr b"));
+    assert!(matches!(filter.value, EqFilterValue::String(value) if value == "a pr b"));
 }
 
 #[test]
@@ -43,5 +42,5 @@ fn a_filter_over_the_length_cap_is_rejected() {
 fn a_quoted_value_decodes_its_escapes() {
     let filter = parse_eq_filter("displayName eq \"a \\\" b\"", &["displayName"])
         .expect("a quoted value is accepted");
-    assert!(string_filter_matches(&filter.value, "a \" b"));
+    assert!(matches!(filter.value, EqFilterValue::String(value) if value == "a \" b"));
 }

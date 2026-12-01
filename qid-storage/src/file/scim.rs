@@ -1,7 +1,24 @@
 use async_trait::async_trait;
 
 use super::*;
-use crate::{ScimMutation, ScimMutator};
+use crate::{ScimGroupFilter, ScimMutation, ScimMutator, ScimUserFilter};
+
+/// The input is already ordered by ID. Count every match, cloning only the page.
+fn filtered_page<'a, T: Clone + 'a>(
+    matches: impl Iterator<Item = &'a T>,
+    offset: usize,
+    limit: usize,
+) -> (usize, Vec<T>) {
+    let mut total = 0;
+    let mut page = Vec::new();
+    for resource in matches {
+        if total >= offset && page.len() < limit {
+            page.push(resource.clone());
+        }
+        total += 1;
+    }
+    (total, page)
+}
 
 #[async_trait]
 impl ScimRepository for FileRepository {
@@ -35,14 +52,39 @@ impl ScimRepository for FileRepository {
         limit: usize,
     ) -> QidResult<Vec<ScimUser>> {
         let store = self.store.read().await;
-        let mut users: Vec<_> = store
+        Ok(store
             .scim_users
             .values()
             .filter(|u| u.realm_id == realm_id.0)
+            .skip(offset)
+            .take(limit)
             .cloned()
-            .collect();
-        users.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(users.into_iter().skip(offset).take(limit).collect())
+            .collect())
+    }
+
+    async fn list_filtered_scim_users(
+        &self,
+        realm_id: &RealmId,
+        filter: &ScimUserFilter,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimUser>)> {
+        let store = self.store.read().await;
+        let matches = store.scim_users.values().filter(|u| {
+            u.realm_id == realm_id.0
+                && match filter {
+                    ScimUserFilter::UserName(value) => &u.user_name == value,
+                    ScimUserFilter::ExternalId(value) => u.external_id.as_ref() == Some(value),
+                    ScimUserFilter::Active(value) => u.active == *value,
+                    ScimUserFilter::Enterprise(attribute, value) => {
+                        u.enterprise_json
+                            .get(attribute.key())
+                            .and_then(serde_json::Value::as_str)
+                            == Some(value.as_str())
+                    }
+                }
+        });
+        Ok(filtered_page(matches, offset, limit))
     }
 
     async fn count_scim_users(&self, realm_id: &RealmId) -> QidResult<usize> {
@@ -87,14 +129,32 @@ impl ScimRepository for FileRepository {
         limit: usize,
     ) -> QidResult<Vec<ScimGroup>> {
         let store = self.store.read().await;
-        let mut groups: Vec<_> = store
+        Ok(store
             .scim_groups
             .values()
             .filter(|g| g.realm_id == realm_id.0)
+            .skip(offset)
+            .take(limit)
             .cloned()
-            .collect();
-        groups.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(groups.into_iter().skip(offset).take(limit).collect())
+            .collect())
+    }
+
+    async fn list_filtered_scim_groups(
+        &self,
+        realm_id: &RealmId,
+        filter: &ScimGroupFilter,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimGroup>)> {
+        let store = self.store.read().await;
+        let matches = store.scim_groups.values().filter(|g| {
+            g.realm_id == realm_id.0
+                && match filter {
+                    ScimGroupFilter::DisplayName(value) => &g.display_name == value,
+                    ScimGroupFilter::ExternalId(value) => g.external_id.as_ref() == Some(value),
+                }
+        });
+        Ok(filtered_page(matches, offset, limit))
     }
 
     async fn count_scim_groups(&self, realm_id: &RealmId) -> QidResult<usize> {
@@ -237,7 +297,7 @@ impl FileRepository {
         &self,
         id: &str,
         mutation: ScimMutator<'_, T>,
-        resources: fn(&mut Store) -> &mut HashMap<String, T>,
+        resources: fn(&mut Store) -> &mut BTreeMap<String, T>,
     ) -> QidResult<Option<T>> {
         let mut store = self.store.write().await;
         let resources = resources(&mut store);

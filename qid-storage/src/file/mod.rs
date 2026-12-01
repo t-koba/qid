@@ -4,7 +4,7 @@ use qid_core::{
     tenant::{RealmId, TenantId},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -87,10 +87,11 @@ struct Store {
     par_requests: HashMap<String, ParRequest>,
     device_authorization_grants: HashMap<String, DeviceAuthorizationGrant>,
     backchannel_authentication_grants: HashMap<String, BackchannelAuthenticationGrant>,
-    scim_users: HashMap<String, ScimUser>,
+    // Keep SCIM resources in ID order so paging needs no intermediate sort.
+    scim_users: BTreeMap<String, ScimUser>,
     #[serde(default)]
     hr_receipts: HashMap<String, HashMap<String, crate::HrReceipt>>,
-    scim_groups: HashMap<String, ScimGroup>,
+    scim_groups: BTreeMap<String, ScimGroup>,
     #[serde(default)]
     scim_devices: HashMap<String, ScimDeviceRecord>,
     #[serde(default)]

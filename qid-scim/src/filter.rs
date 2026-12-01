@@ -1,6 +1,7 @@
 //! SCIM 2.0 filter parsing and helpers.
 
 use qid_core::error::{QidError, QidResult};
+use qid_storage::{ScimEnterpriseAttribute, ScimGroupFilter, ScimUserFilter};
 
 #[derive(Debug)]
 pub struct EqFilter<'a> {
@@ -23,6 +24,16 @@ pub fn parse_eq_filter<'a>(
     filter: &'a str,
     allowed_attributes: &[&str],
 ) -> QidResult<EqFilter<'a>> {
+    let (attribute, value) = parse_eq_filter_with(filter, |attribute| {
+        allowed_attributes.contains(&attribute).then_some(attribute)
+    })?;
+    Ok(EqFilter { attribute, value })
+}
+
+fn parse_eq_filter_with<'a, A>(
+    filter: &'a str,
+    field: impl FnOnce(&'a str) -> Option<A>,
+) -> QidResult<(A, EqFilterValue)> {
     if filter.len() > MAX_FILTER_LENGTH {
         return Err(QidError::BadRequest {
             message: format!("SCIM filter exceeds maximum length of {MAX_FILTER_LENGTH}"),
@@ -45,13 +56,10 @@ pub fn parse_eq_filter<'a>(
             .ok_or_else(|| QidError::BadRequest {
                 message: "unsupported SCIM filter".to_string(),
             })?;
-    if !allowed_attributes.contains(&attribute) {
-        return Err(QidError::BadRequest {
-            message: format!("unsupported SCIM filter attribute {attribute}"),
-        });
-    }
-    let value = parse_eq_filter_value(value.trim())?;
-    Ok(EqFilter { attribute, value })
+    let field = field(attribute).ok_or_else(|| QidError::BadRequest {
+        message: format!("unsupported SCIM filter attribute {attribute}"),
+    })?;
+    Ok((field, parse_eq_filter_value(value.trim())?))
 }
 
 /// The filter with the quoted values blanked out, so an operator word inside a
@@ -103,16 +111,60 @@ fn unescape_filter_value(value: &str) -> QidResult<String> {
     })
 }
 
-pub(crate) fn string_filter_matches(filter: &EqFilterValue, value: &str) -> bool {
-    matches!(filter, EqFilterValue::String(expected) if *expected == value)
+enum UserField {
+    UserName,
+    ExternalId,
+    Active,
+    Enterprise(ScimEnterpriseAttribute),
 }
 
-pub(crate) fn bool_filter_matches(filter: &EqFilterValue, value: bool) -> bool {
-    matches!(filter, EqFilterValue::Bool(expected) if *expected == value)
+fn user_field(attribute: &str) -> Option<UserField> {
+    use ScimEnterpriseAttribute::*;
+    Some(match attribute {
+        "userName" => UserField::UserName,
+        "externalId" => UserField::ExternalId,
+        "active" => UserField::Active,
+        _ => {
+            let key = attribute
+                .strip_prefix("enterprise.")
+                .or_else(|| attribute.strip_prefix(ENTERPRISE_USER_SCHEMA_FILTER_PREFIX))?;
+            let field = [
+                Department,
+                EmployeeNumber,
+                CostCenter,
+                Organization,
+                Division,
+            ]
+            .into_iter()
+            .find(|field| field.key() == key)?;
+            UserField::Enterprise(field)
+        }
+    })
 }
 
-pub(crate) fn enterprise_filter_attribute(attribute: &str) -> Option<&str> {
-    attribute
-        .strip_prefix("enterprise.")
-        .or_else(|| attribute.strip_prefix(ENTERPRISE_USER_SCHEMA_FILTER_PREFIX))
+/// A valid value of the wrong type is a non-match, not a syntax error.
+pub(crate) fn parse_user_filter(filter: &str) -> QidResult<Option<ScimUserFilter>> {
+    use EqFilterValue::{Bool, String};
+    let (field, value) = parse_eq_filter_with(filter, user_field)?;
+    Ok(match (field, value) {
+        (UserField::UserName, String(value)) => Some(ScimUserFilter::UserName(value)),
+        (UserField::ExternalId, String(value)) => Some(ScimUserFilter::ExternalId(value)),
+        (UserField::Active, Bool(value)) => Some(ScimUserFilter::Active(value)),
+        (UserField::Enterprise(field), String(value)) => {
+            Some(ScimUserFilter::Enterprise(field, value))
+        }
+        _ => None,
+    })
+}
+
+pub(crate) fn parse_group_filter(filter: &str) -> QidResult<Option<ScimGroupFilter>> {
+    let (field, value) = parse_eq_filter_with(filter, |attribute| match attribute {
+        "displayName" => Some(ScimGroupFilter::DisplayName as fn(String) -> ScimGroupFilter),
+        "externalId" => Some(ScimGroupFilter::ExternalId),
+        _ => None,
+    })?;
+    Ok(match value {
+        EqFilterValue::String(value) => Some(field(value)),
+        EqFilterValue::Bool(_) => None,
+    })
 }

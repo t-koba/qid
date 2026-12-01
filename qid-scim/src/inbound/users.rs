@@ -36,59 +36,19 @@ pub(crate) async fn list_users<R: Repository>(
     let (start, count) = (pagination.start, pagination.count);
     let realm_id = RealmId(realm);
     let (total, page) = if let Some(filter) = query.filter.as_deref() {
-        let mut users = match state.repo.list_scim_users(&realm_id).await {
-            Ok(users) => users,
+        let filter = match filter::parse_user_filter(filter) {
+            Ok(Some(filter)) => filter,
+            Ok(None) => return pagination.response(0, Vec::new()),
             Err(e) => return qid_http::error_response(e),
         };
-        let parsed = match filter::parse_eq_filter(
-            filter,
-            &[
-                "userName",
-                "externalId",
-                "active",
-                "enterprise.department",
-                "enterprise.employeeNumber",
-                "enterprise.costCenter",
-                "enterprise.organization",
-                "enterprise.division",
-                "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:department",
-                "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:employeeNumber",
-                "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:costCenter",
-                "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:organization",
-                "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:division",
-            ],
-        ) {
-            Ok(parsed) => parsed,
+        match state
+            .repo
+            .list_filtered_scim_users(&realm_id, &filter, start, count)
+            .await
+        {
+            Ok(result) => result,
             Err(e) => return qid_http::error_response(e),
-        };
-        match parsed.attribute {
-            "userName" => {
-                users.retain(|u| filter::string_filter_matches(&parsed.value, &u.user_name))
-            }
-            "externalId" => users.retain(|u| {
-                u.external_id
-                    .as_deref()
-                    .is_some_and(|value| filter::string_filter_matches(&parsed.value, value))
-            }),
-            "active" => users.retain(|u| filter::bool_filter_matches(&parsed.value, u.active)),
-            attribute => {
-                let Some(enterprise_attribute) = filter::enterprise_filter_attribute(attribute)
-                else {
-                    return qid_http::error_response(QidError::Internal {
-                        message: "unexpected filter attribute".to_string(),
-                    });
-                };
-                users.retain(|u| {
-                    u.enterprise_json
-                        .get(enterprise_attribute)
-                        .and_then(|value| value.as_str())
-                        .is_some_and(|value| filter::string_filter_matches(&parsed.value, value))
-                });
-            }
         }
-        let total = users.len();
-        let page: Vec<ScimUser> = users.into_iter().skip(start).take(count).collect();
-        (total, page)
     } else {
         let total = match state.repo.count_scim_users(&realm_id).await {
             Ok(total) => total,

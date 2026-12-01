@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use qid_core::error::QidError;
 use qid_network::eap_tls::{
-    EapTlsConversation, EapTlsFatal, EapTlsHandshakeStep, EapTlsPacket, EapTlsReassembler,
-    EapTlsReassembly, EapTlsServerSession, fragment_message,
+    EapTlsConversation, EapTlsFatal, EapTlsHandshakeStep, EapTlsPacket, EapTlsProgress,
+    EapTlsReassembler, EapTlsReassembly, EapTlsServerSession, fragment_message,
 };
 use qid_network::{EapCode, EapFrame, EapMethod};
 use rcgen::{
@@ -322,8 +322,8 @@ fn bounds_and_malformed_input_fail_closed() -> TestResult {
     Ok(())
 }
 
-// Small enough to fragment both initial flights and the final TLS 1.2 flight.
-const FRAME_LIMIT: usize = 29;
+// Small enough to fragment handshake flights and the TLS 1.3 success record.
+const FRAME_LIMIT: usize = 22;
 
 fn assert_not_authenticated(server: &EapTlsConversation) {
     assert!(server.peer_certificate_chain().is_err());
@@ -331,32 +331,35 @@ fn assert_not_authenticated(server: &EapTlsConversation) {
     assert!(server.export_msk().is_err());
 }
 
+fn request(progress: EapTlsProgress, previous_id: u8) -> TestResult<EapFrame> {
+    let EapTlsProgress::Request(frame) = progress else {
+        return Err("expected another EAP-TLS Request".into());
+    };
+    assert_eq!(frame.identifier, previous_id.wrapping_add(1));
+    assert_eq!(frame.code, EapCode::Request);
+    assert_eq!(frame.method, Some(EapMethod::Tls));
+    assert!(usize::from(frame.length) <= FRAME_LIMIT);
+    Ok(frame)
+}
+
 fn respond(
     server: &mut EapTlsConversation,
-    request: &EapFrame,
+    outstanding: &EapFrame,
     packet: EapTlsPacket<'_>,
-) -> TestResult<Option<EapFrame>> {
-    assert_not_authenticated(server);
-    assert_eq!(request.code, EapCode::Request);
-    let response = packet.encode(EapCode::Response, request.identifier, FRAME_LIMIT)?;
-    let next = server.process(&response)?;
-    if let Some(next) = &next {
-        assert_eq!(next.identifier, request.identifier.wrapping_add(1));
-        assert_eq!(next.code, EapCode::Request);
-        assert_eq!(next.method, Some(EapMethod::Tls));
-        assert!(usize::from(next.length) <= FRAME_LIMIT);
-        assert_not_authenticated(server);
-    }
-    Ok(next)
+) -> TestResult<EapTlsProgress> {
+    assert_eq!(outstanding.code, EapCode::Request);
+    let response = packet.encode(EapCode::Response, outstanding.identifier, FRAME_LIMIT)?;
+    Ok(server.process(&response)?)
 }
 
 fn send_peer_flight(
     server: &mut EapTlsConversation,
-    mut request: EapFrame,
+    mut outstanding: EapFrame,
     tls: &[u8],
-) -> TestResult<Option<EapFrame>> {
+) -> TestResult<(EapTlsProgress, u8)> {
     for packet in fragment_message(tls, LIMIT, FRAME_LIMIT)? {
-        let next = respond(server, &request, packet)?;
+        assert_not_authenticated(server);
+        let next = respond(server, &outstanding, packet)?;
         if !matches!(
             packet,
             EapTlsPacket::Data {
@@ -364,11 +367,11 @@ fn send_peer_flight(
                 ..
             }
         ) {
-            return Ok(next);
+            return Ok((next, outstanding.identifier));
         }
-        request = next.ok_or("missing ACK for peer fragment")?;
+        outstanding = request(next, outstanding.identifier)?;
         assert_eq!(
-            EapTlsPacket::parse(&request, FRAME_LIMIT)?,
+            EapTlsPacket::parse(&outstanding, FRAME_LIMIT)?,
             EapTlsPacket::Ack
         );
     }
@@ -378,18 +381,19 @@ fn send_peer_flight(
 fn receive_server_flight(
     server: &mut EapTlsConversation,
     client: &mut ClientConnection,
-    mut request: EapFrame,
+    mut outstanding: EapFrame,
 ) -> TestResult<EapFrame> {
     let mut incoming = EapTlsReassembler::new(LIMIT, FRAME_LIMIT);
     // Each ACK must yield exactly the next fragment until the flight is complete.
-    assert_eq!(incoming.push(&request)?, EapTlsReassembly::NeedAck);
+    assert_eq!(incoming.push(&outstanding)?, EapTlsReassembly::NeedAck);
     for _ in 0..LIMIT {
-        request = respond(server, &request, EapTlsPacket::Ack)?.ok_or("missing server fragment")?;
-        match incoming.push(&request)? {
+        let next = respond(server, &outstanding, EapTlsPacket::Ack)?;
+        outstanding = request(next, outstanding.identifier)?;
+        match incoming.push(&outstanding)? {
             EapTlsReassembly::NeedAck => {}
             EapTlsReassembly::Message(output) => {
                 receive(client, &output)?;
-                return Ok(request);
+                return Ok(outstanding);
             }
             _ => return Err("expected a server data fragment".into()),
         }
@@ -405,53 +409,152 @@ fn client_flight(client: &mut ClientConnection) -> TestResult<Vec<u8>> {
     Ok(tls)
 }
 
-#[test]
-fn framed_handshakes_pace_both_directions_and_gate_credentials() -> TestResult {
-    for version in [&TLS12, &TLS13] {
-        let (client, server, cert) = configs(version, true, false)?;
-        let mut client = connect(&Arc::new(client))?;
-        let (mut server, start) =
-            EapTlsConversation::start(&server, u8::MAX, LIMIT, LIMIT, FRAME_LIMIT)?;
-        assert_eq!(start.identifier, u8::MAX);
-        assert_eq!(
-            EapTlsPacket::parse(&start, FRAME_LIMIT)?,
-            EapTlsPacket::Start
-        );
+fn framed_handshake(
+    client: &mut ClientConnection,
+    server: &ServerConfig,
+) -> TestResult<(EapTlsConversation, EapTlsProgress, u8)> {
+    let (mut server, start) =
+        EapTlsConversation::start(server, u8::MAX, LIMIT, LIMIT, FRAME_LIMIT)?;
+    assert_eq!(start.identifier, u8::MAX);
+    assert_eq!(
+        EapTlsPacket::parse(&start, FRAME_LIMIT)?,
+        EapTlsPacket::Start
+    );
+    let hello = client_flight(client)?;
+    assert!(matches!(
+        fragment_message(&hello, LIMIT, FRAME_LIMIT)?.next(),
+        Some(EapTlsPacket::Data {
+            more_fragments: true,
+            ..
+        })
+    ));
+    let (next, id) = send_peer_flight(&mut server, start, &hello)?;
+    let last = receive_server_flight(&mut server, client, request(next, id)?)?;
+    let (next, id) = send_peer_flight(&mut server, last, &client_flight(client)?)?;
+    Ok((server, next, id))
+}
 
-        let hello = client_flight(&mut client)?;
-        assert!(matches!(
-            fragment_message(&hello, LIMIT, FRAME_LIMIT)?.next(),
-            Some(EapTlsPacket::Data {
-                more_fragments: true,
-                ..
-            })
-        ));
-        let flight =
-            send_peer_flight(&mut server, start, &hello)?.ok_or("missing server flight")?;
-        let request = receive_server_flight(&mut server, &mut client, flight)?;
-        let next = send_peer_flight(&mut server, request, &client_flight(&mut client)?)?;
-        if version.version == TLS12.version {
-            let flight = next.ok_or("missing TLS 1.2 final flight")?;
-            let last = receive_server_flight(&mut server, &mut client, flight)?;
+#[test]
+fn framed_handshakes_gate_authorization_and_complete_version_specific_success() -> TestResult {
+    for version in [&TLS12, &TLS13] {
+        let (client, config, cert) = configs(version, true, false)?;
+        let mut client = connect(&Arc::new(client))?;
+        let (mut server, mut next, id) = framed_handshake(&mut client, &config)?;
+        let tls12 = version.version == TLS12.version;
+        if tls12 {
+            let last = receive_server_flight(&mut server, &mut client, request(next, id)?)?;
             assert!(!client.is_handshaking());
-            assert!(respond(&mut server, &last, EapTlsPacket::Ack)?.is_none());
-        } else {
-            assert!(
-                next.is_none(),
-                "the protected success indication is outside this exchange"
-            );
+            assert_not_authenticated(&server);
+            next = respond(&mut server, &last, EapTlsPacket::Ack)?;
         }
+        assert_eq!(next, EapTlsProgress::AuthorizationRequired);
         assert!(!client.is_handshaking() && !client.wants_write());
-        assert_eq!(server.protocol_version()?, version.version);
-        assert!(server.peer_certificate_chain()?.first() == cert.as_ref().map(Certificate::der));
-        let (label, context): (&[u8], Option<&[u8]>) = if version.version == TLS12.version {
+        let (label, context): (&[u8], Option<&[u8]>) = if tls12 {
             (b"client EAP encryption", None)
         } else {
             (b"EXPORTER_EAP_TLS_Key_Material", Some(&[13]))
         };
         let mut material = Zeroizing::new([0; 128]);
         client.export_keying_material(&mut material[..], label, context)?;
-        assert!(server.export_msk()?[..] == material[..64], "MSKs differ");
+        let check_credentials = |server: &EapTlsConversation| -> TestResult {
+            assert_eq!(server.protocol_version()?, version.version);
+            assert!(
+                server.peer_certificate_chain()?.first() == cert.as_ref().map(Certificate::der)
+            );
+            assert!(server.export_msk()?[..] == material[..64], "MSKs differ");
+            Ok(())
+        };
+        check_credentials(&server)?;
+        assert_eq!(client.process_new_packets()?.plaintext_bytes_to_read(), 0);
+        // The outer caller has authorized the certificate; only now start success.
+        let next = server.begin_success()?;
+        if tls12 {
+            assert_eq!(next, EapTlsProgress::SuccessReady);
+            check_credentials(&server)?;
+            assert!(server.begin_success().is_err());
+            assert_not_authenticated(&server);
+        } else {
+            check_credentials(&server)?;
+            let last = receive_server_flight(&mut server, &mut client, request(next, id)?)?;
+            assert_eq!(client.process_new_packets()?.plaintext_bytes_to_read(), 1);
+            let mut indication = [0xff];
+            client.reader().read_exact(&mut indication)?;
+            assert_eq!(indication, [0x00]);
+            check_credentials(&server)?;
+            assert_eq!(
+                respond(&mut server, &last, EapTlsPacket::Ack)?,
+                EapTlsProgress::SuccessReady
+            );
+            check_credentials(&server)?;
+            let repeated =
+                EapTlsPacket::Ack.encode(EapCode::Response, last.identifier, FRAME_LIMIT)?;
+            assert_rejected(server, &repeated, &repeated)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn framed_success_rejects_calls_out_of_sequence() -> TestResult {
+    let (client, config, _) = configs(&TLS12, true, false)?;
+    let mut client = connect(&Arc::new(client))?;
+    let (mut server, next, id) = framed_handshake(&mut client, &config)?;
+    let last = receive_server_flight(&mut server, &mut client, request(next, id)?)?;
+    let error = server
+        .begin_success()
+        .err()
+        .ok_or("started success before the TLS 1.2 Finished was acknowledged")?;
+    assert!(error.tls_output.is_empty());
+    assert_not_authenticated(&server);
+    assert!(respond(&mut server, &last, EapTlsPacket::Ack).is_err());
+
+    let (client, config, _) = configs(&TLS13, true, false)?;
+    let client = Arc::new(client);
+    let (mut server, start) = EapTlsConversation::start(&config, 10, LIMIT, LIMIT, FRAME_LIMIT)?;
+    let hello = client_flight(&mut connect(&client)?)?;
+    let first = fragment_message(&hello, LIMIT, FRAME_LIMIT)?
+        .next()
+        .ok_or("missing ClientHello")?;
+    assert!(server.begin_success().is_err());
+    assert!(respond(&mut server, &start, first).is_err());
+
+    let (server, next, id) = framed_handshake(&mut connect(&client)?, &config)?;
+    assert_eq!(next, EapTlsProgress::AuthorizationRequired);
+    let ack = EapTlsPacket::Ack.encode(EapCode::Response, id, FRAME_LIMIT)?;
+    assert_rejected(server, &ack, &ack)?;
+
+    let (mut server, next, id) = framed_handshake(&mut connect(&client)?, &config)?;
+    assert_eq!(next, EapTlsProgress::AuthorizationRequired);
+    let flight = request(server.begin_success()?, id)?;
+    assert!(server.begin_success().is_err());
+    assert_not_authenticated(&server);
+    assert!(respond(&mut server, &flight, EapTlsPacket::Ack).is_err());
+    Ok(())
+}
+
+#[test]
+fn framed_tls13_success_requires_a_matching_empty_final_response() -> TestResult {
+    let (client, config, _) = configs(&TLS13, true, false)?;
+    let client = Arc::new(client);
+    for stale in [true, false] {
+        let mut client = connect(&client)?;
+        let (mut server, next, id) = framed_handshake(&mut client, &config)?;
+        assert_eq!(next, EapTlsProgress::AuthorizationRequired);
+        let flight = request(server.begin_success()?, id)?;
+        let stale_id = flight.identifier;
+        let last = receive_server_flight(&mut server, &mut client, flight)?;
+        let valid = EapTlsPacket::Ack.encode(EapCode::Response, last.identifier, FRAME_LIMIT)?;
+        let invalid = if stale {
+            EapTlsPacket::Ack.encode(EapCode::Response, stale_id, FRAME_LIMIT)?
+        } else {
+            EapTlsPacket::Data {
+                total_len: None,
+                more_fragments: false,
+                data: &[0],
+            }
+            .encode(EapCode::Response, last.identifier, FRAME_LIMIT)?
+        };
+        assert_rejected(server, &invalid, &valid)?;
     }
     Ok(())
 }
@@ -500,8 +603,8 @@ fn framed_handshake_rejects_unexpected_responses_and_stays_failed() -> TestResul
         assert_rejected(exchange, &invalid, &valid)?;
     }
 
-    let (mut exchange, request) = start()?;
-    let ack = respond(&mut exchange, &request, first)?.ok_or("missing ACK")?;
+    let (mut exchange, initial) = start()?;
+    let ack = request(respond(&mut exchange, &initial, first)?, initial.identifier)?;
     assert_rejected(
         exchange,
         &encode(EapTlsPacket::Ack, ack.identifier)?,
@@ -509,9 +612,9 @@ fn framed_handshake_rejects_unexpected_responses_and_stays_failed() -> TestResul
     )?;
 
     for stale in [true, false] {
-        let (mut exchange, request) = start()?;
-        let flight =
-            send_peer_flight(&mut exchange, request, &hello)?.ok_or("missing server flight")?;
+        let (mut exchange, initial) = start()?;
+        let (next, id) = send_peer_flight(&mut exchange, initial, &hello)?;
+        let flight = request(next, id)?;
         // A duplicate ACK with the old identifier must not release another fragment.
         assert!(matches!(
             EapTlsPacket::parse(&flight, FRAME_LIMIT)?,
@@ -520,8 +623,10 @@ fn framed_handshake_rejects_unexpected_responses_and_stays_failed() -> TestResul
                 ..
             }
         ));
-        let next =
-            respond(&mut exchange, &flight, EapTlsPacket::Ack)?.ok_or("missing server fragment")?;
+        let next = request(
+            respond(&mut exchange, &flight, EapTlsPacket::Ack)?,
+            flight.identifier,
+        )?;
         assert!(matches!(
             EapTlsPacket::parse(&next, FRAME_LIMIT)?,
             EapTlsPacket::Data {

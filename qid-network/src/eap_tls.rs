@@ -1,4 +1,4 @@
-//! EAP-TLS (Type 13) framing, fragmentation, and authenticated handshake conversations.
+//! EAP-TLS (Type 13) framing, fragmentation, and authenticated conversations.
 
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -554,9 +554,21 @@ impl EapTlsServerSession {
     }
 }
 
-/// Drives one lock-step EAP-TLS conversation through the authenticated TLS
-/// handshake, not the final EAP exchange. The caller delivers Requests in
-/// order and handles timeouts, retransmissions, policy, and EAP termination.
+/// Progress of a lock-step EAP-TLS conversation.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EapTlsProgress {
+    /// Deliver this EAP-Request and pass its matching response to the conversation.
+    Request(EapFrame),
+    /// The peer is authenticated. Apply caller policy before starting success.
+    AuthorizationRequired,
+    /// The method exchange is complete. The caller owns EAP-Success (using the
+    /// final response's identifier) and any outer success, such as RADIUS Access-Accept.
+    SuccessReady,
+}
+
+/// Drives one lock-step EAP-TLS conversation through authentication and the
+/// version-specific success exchange. The caller delivers Requests in order
+/// and handles timeouts, retransmissions, authorization, and EAP termination.
 pub struct EapTlsConversation {
     exchange: Option<ConversationExchange>,
 }
@@ -573,10 +585,16 @@ enum ConversationState {
     Sending {
         output: Vec<u8>,
         cursor: FragmentCursor,
-        handshake_complete: bool,
+        final_ack: Option<Completion>,
     },
-    AwaitingFinalAck,
-    Authenticated,
+    AwaitingFinalAck(Completion),
+    Complete(Completion),
+}
+
+#[derive(Clone, Copy)]
+enum Completion {
+    AuthorizationRequired,
+    SuccessReady,
 }
 
 impl EapTlsConversation {
@@ -610,34 +628,50 @@ impl EapTlsConversation {
         ))
     }
 
-    /// Consumes the response to the outstanding Request. Returns at most one
-    /// next Request, or `None` once the authenticated handshake is ready for
-    /// caller policy. If the completed handshake produced a server flight,
-    /// even its last fragment must receive a matching empty response.
+    /// Consumes the response to the outstanding Request. A final TLS 1.2
+    /// handshake flight or TLS 1.3 protected success indication must be
+    /// acknowledged with a matching empty response after its last fragment.
     ///
     /// Any error terminates the conversation and discards its state, including
     /// pending fragments. The caller handles any raw TLS alert returned in
-    /// [`EapTlsFatal::tls_output`]. Stop calling this method after `None`.
-    pub fn process(&mut self, response: &EapFrame) -> Result<Option<EapFrame>, EapTlsFatal> {
+    /// [`EapTlsFatal::tls_output`]. Call only while a Request is outstanding.
+    pub fn process(&mut self, response: &EapFrame) -> Result<EapTlsProgress, EapTlsFatal> {
+        self.advance(|exchange| exchange.process(response))
+    }
+
+    /// Call once, after [`EapTlsProgress::AuthorizationRequired`] and only if
+    /// the caller has already authorized the authenticated peer. For TLS 1.2
+    /// this returns [`EapTlsProgress::SuccessReady`] immediately. For TLS 1.3
+    /// it returns the first Request carrying the encrypted success indication;
+    /// pass the peer's responses to [`Self::process`] until success is ready.
+    /// An error terminates the conversation, just as with [`Self::process`].
+    pub fn begin_success(&mut self) -> Result<EapTlsProgress, EapTlsFatal> {
+        self.advance(ConversationExchange::begin_success)
+    }
+
+    fn advance(
+        &mut self,
+        step: impl FnOnce(&mut ConversationExchange) -> Result<EapTlsProgress, EapTlsFatal>,
+    ) -> Result<EapTlsProgress, EapTlsFatal> {
         let mut exchange = self.exchange.take().ok_or_else(|| {
             EapTlsFatal::without_alert(bad_request("EAP-TLS conversation has failed"))
         })?;
-        let next = exchange.process(response)?;
+        let next = step(&mut exchange)?;
         self.exchange = Some(exchange);
         Ok(next)
     }
 
-    /// Borrows the authenticated peer chain once the conversation is ready.
+    /// Borrows the authenticated peer chain from `AuthorizationRequired` onward.
     pub fn peer_certificate_chain(&self) -> QidResult<&[CertificateDer<'static>]> {
         self.authenticated_session()?.peer_certificate_chain()
     }
 
-    /// Returns the negotiated version once the conversation is ready.
+    /// Returns the negotiated version from `AuthorizationRequired` onward.
     pub fn protocol_version(&self) -> QidResult<ProtocolVersion> {
         self.authenticated_session()?.protocol_version()
     }
 
-    /// Exports the MSK once the conversation is ready.
+    /// Exports the MSK from `AuthorizationRequired` onward.
     pub fn export_msk(&self) -> QidResult<Zeroizing<[u8; 64]>> {
         self.authenticated_session()?.export_msk()
     }
@@ -645,15 +679,25 @@ impl EapTlsConversation {
     fn authenticated_session(&self) -> QidResult<&EapTlsServerSession> {
         self.exchange
             .as_ref()
-            .filter(|exchange| matches!(exchange.state, ConversationState::Authenticated))
+            .filter(|exchange| {
+                matches!(
+                    exchange.state,
+                    ConversationState::Complete(_)
+                        | ConversationState::Sending {
+                            final_ack: Some(Completion::SuccessReady),
+                            ..
+                        }
+                        | ConversationState::AwaitingFinalAck(Completion::SuccessReady)
+                )
+            })
             .map(|exchange| &exchange.session)
-            .ok_or_else(|| bad_request("no completed EAP-TLS conversation"))
+            .ok_or_else(|| bad_request("no authenticated EAP-TLS conversation"))
     }
 }
 
 impl ConversationExchange {
-    fn process(&mut self, response: &EapFrame) -> Result<Option<EapFrame>, EapTlsFatal> {
-        use ConversationState::{Authenticated, AwaitingData, AwaitingFinalAck, Sending};
+    fn process(&mut self, response: &EapFrame) -> Result<EapTlsProgress, EapTlsFatal> {
+        use ConversationState::{AwaitingData, AwaitingFinalAck, Complete, Sending};
         let without_alert = EapTlsFatal::without_alert;
 
         if response.code != EapCode::Response || response.identifier != self.identifier {
@@ -663,48 +707,94 @@ impl ConversationExchange {
         }
         match std::mem::replace(&mut self.state, AwaitingData) {
             AwaitingData => match self.incoming.push(response).map_err(without_alert)? {
-                EapTlsReassembly::NeedAck => self.request(EapTlsPacket::Ack).map(Some),
+                EapTlsReassembly::NeedAck => self.request(EapTlsPacket::Ack),
                 EapTlsReassembly::Message(input) => {
                     let step = self.session.process(&input)?;
+                    let completion = Completion::AuthorizationRequired;
                     if step.tls_output.is_empty() {
-                        return if step.handshake_complete {
-                            self.state = Authenticated;
-                            Ok(None)
-                        } else {
-                            Err(without_alert(bad_request(
+                        if !step.handshake_complete {
+                            return Err(without_alert(bad_request(
                                 "EAP-TLS handshake made no progress",
-                            )))
-                        };
+                            )));
+                        }
+                        if self.session.protocol_version().map_err(without_alert)?
+                            == ProtocolVersion::TLSv1_2
+                        {
+                            return Err(without_alert(bad_request(
+                                "missing final TLS 1.2 handshake flight",
+                            )));
+                        }
+                        return Ok(self.complete(completion));
                     }
-                    let cursor = FragmentCursor::new(
-                        step.tls_output.len(),
-                        self.session.max_output_len,
-                        self.incoming.max_frame_size,
+                    self.send_flight(
+                        step.tls_output,
+                        step.handshake_complete.then_some(completion),
                     )
-                    .map_err(without_alert)?;
-                    self.send_fragment(step.tls_output, cursor, step.handshake_complete)
-                        .map(Some)
                 }
                 _ => Err(without_alert(bad_request("expected EAP-TLS peer data"))),
             },
             Sending {
                 output,
                 cursor,
-                handshake_complete,
+                final_ack,
             } => {
                 self.require_ack(response)?;
-                self.send_fragment(output, cursor, handshake_complete)
-                    .map(Some)
+                self.send_fragment(output, cursor, final_ack)
             }
-            AwaitingFinalAck => {
+            AwaitingFinalAck(completion) => {
                 self.require_ack(response)?;
-                self.state = Authenticated;
-                Ok(None)
+                Ok(self.complete(completion))
             }
-            Authenticated => Err(without_alert(bad_request(
-                "EAP-TLS handshake already finished",
+            Complete(_) => Err(without_alert(bad_request("no EAP-TLS Request outstanding"))),
+        }
+    }
+
+    fn begin_success(&mut self) -> Result<EapTlsProgress, EapTlsFatal> {
+        let without_alert = EapTlsFatal::without_alert;
+        if !matches!(
+            self.state,
+            ConversationState::Complete(Completion::AuthorizationRequired)
+        ) {
+            return Err(without_alert(bad_request(
+                "EAP-TLS success can only start once, after authentication",
+            )));
+        }
+        let completion = Completion::SuccessReady;
+        match self.session.protocol_version().map_err(without_alert)? {
+            ProtocolVersion::TLSv1_2 => Ok(self.complete(completion)),
+            ProtocolVersion::TLSv1_3 => {
+                let records = self
+                    .session
+                    .emit_protected_success_indication()
+                    .map_err(without_alert)?;
+                self.send_flight(records, Some(completion))
+            }
+            _ => Err(without_alert(bad_request(
+                "unsupported EAP-TLS protocol version",
             ))),
         }
+    }
+
+    fn complete(&mut self, completion: Completion) -> EapTlsProgress {
+        self.state = ConversationState::Complete(completion);
+        match completion {
+            Completion::AuthorizationRequired => EapTlsProgress::AuthorizationRequired,
+            Completion::SuccessReady => EapTlsProgress::SuccessReady,
+        }
+    }
+
+    fn send_flight(
+        &mut self,
+        output: Vec<u8>,
+        final_ack: Option<Completion>,
+    ) -> Result<EapTlsProgress, EapTlsFatal> {
+        let cursor = FragmentCursor::new(
+            output.len(),
+            self.session.max_output_len,
+            self.incoming.max_frame_size,
+        )
+        .map_err(EapTlsFatal::without_alert)?;
+        self.send_fragment(output, cursor, final_ack)
     }
 
     fn require_ack(&self, response: &EapFrame) -> Result<(), EapTlsFatal> {
@@ -722,33 +812,33 @@ impl ConversationExchange {
         &mut self,
         output: Vec<u8>,
         mut cursor: FragmentCursor,
-        handshake_complete: bool,
-    ) -> Result<EapFrame, EapTlsFatal> {
+        final_ack: Option<Completion>,
+    ) -> Result<EapTlsProgress, EapTlsFatal> {
         let packet = cursor.next(&output).ok_or_else(|| {
             EapTlsFatal::without_alert(bad_request("missing EAP-TLS server fragment"))
         })?;
-        let frame = self.request(packet)?;
+        let next = self.request(packet)?;
         self.state = if cursor.offset < output.len() {
             ConversationState::Sending {
                 output,
                 cursor,
-                handshake_complete,
+                final_ack,
             }
-        } else if handshake_complete {
-            ConversationState::AwaitingFinalAck
+        } else if let Some(completion) = final_ack {
+            ConversationState::AwaitingFinalAck(completion)
         } else {
             ConversationState::AwaitingData
         };
-        Ok(frame)
+        Ok(next)
     }
 
-    fn request(&mut self, packet: EapTlsPacket<'_>) -> Result<EapFrame, EapTlsFatal> {
+    fn request(&mut self, packet: EapTlsPacket<'_>) -> Result<EapTlsProgress, EapTlsFatal> {
         let identifier = self.identifier.wrapping_add(1);
         let frame = packet
             .encode(EapCode::Request, identifier, self.incoming.max_frame_size)
             .map_err(EapTlsFatal::without_alert)?;
         self.identifier = identifier;
-        Ok(frame)
+        Ok(EapTlsProgress::Request(frame))
     }
 }
 

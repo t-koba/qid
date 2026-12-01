@@ -51,7 +51,8 @@ async fn serve_fixture(socket: &UdpSocket) -> io::Result<()> {
                     peer,
                     request,
                     secret,
-                    &|name, _| {
+                    &|context, name, _| {
+                        assert_eq!(context.peer, peer);
                         assert_eq!(name, "radius-fixture");
                         RadiusAccessDecision::Accept {
                             reply_message: "fixture accepted".into(),

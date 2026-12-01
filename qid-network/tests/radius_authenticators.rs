@@ -1,11 +1,20 @@
 use qid_core::error::QidError;
-use qid_network::{RadiusCode, parse_radius_packet, server, server::RadiusAccessDecision};
-use std::time::Duration;
+use qid_network::{
+    RadiusCode, parse_radius_packet,
+    server::{self, RadiusAccessDecision, RadiusAccessRequestContext},
+};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    time::Duration,
+};
 use tokio::net::UdpSocket;
 
 // Fixed synthetic wire packets calculated with Python hashlib.md5 and hmac.digest
 // from RFC 2865 §3/§4.1, RFC 2866 §4.1-4.2, RFC 3579 §3.1-3.2, RFC 5176 §2.3/§3.4.
 const SECRET: &[u8] = b"testing123";
+const CONTEXT: RadiusAccessRequestContext = RadiusAccessRequestContext {
+    peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42)), 41812),
+};
 const ACCESS: &str = "0117001b0f7a1c632d985be4a063db5979c2841f0107616c696365";
 const ACCESS_MA: &str = concat!(
     "0117002d0f7a1c632d985be4a063db5979c2841f0107616c696365",
@@ -90,7 +99,9 @@ fn access_requires_message_authenticator_and_uses_client_nonce() {
         let answer = server::handle_radius_access_request_bytes_with_authorizer(
             &packet,
             SECRET,
-            &|name, _| {
+            CONTEXT,
+            &|context, name, _| {
+                assert_eq!(context.peer, CONTEXT.peer);
                 assert_eq!(name, "alice");
                 RadiusAccessDecision::Accept {
                     reply_message: "ok".into(),
@@ -108,7 +119,8 @@ fn eap_reject_maps_to_failure_without_reply_message() {
     let rejected = server::handle_radius_access_request_bytes_with_authorizer(
         &wire(EAP),
         SECRET,
-        &|name, _| {
+        CONTEXT,
+        &|_, name, _| {
             assert_eq!(name, "alice");
             RadiusAccessDecision::Reject {
                 reply_message: "not authorized".into(),
@@ -122,21 +134,24 @@ fn eap_reject_maps_to_failure_without_reply_message() {
         "RFC 3579 section 3.1 forbids Reply-Message with EAP-Message"
     );
     assert_eq!(eap_messages(&rejected), vec![vec![4, 9, 0, 4]]);
-    let accepted =
-        server::handle_radius_access_request_bytes_with_authorizer(&wire(EAP), SECRET, &|_, _| {
-            RadiusAccessDecision::Accept {
-                reply_message: "ok".into(),
-                session_timeout_seconds: Some(3600),
-            }
-        })
-        .unwrap();
+    let accepted = server::handle_radius_access_request_bytes_with_authorizer(
+        &wire(EAP),
+        SECRET,
+        CONTEXT,
+        &|_, _, _| RadiusAccessDecision::Accept {
+            reply_message: "ok".into(),
+            session_timeout_seconds: Some(3600),
+        },
+    )
+    .unwrap();
     assert_eq!(accepted, wire(EAP_ACCEPT));
     assert!(!reply_message_present(&accepted));
     assert_eq!(eap_messages(&accepted), vec![vec![3, 9, 0, 4]]);
     let empty = server::handle_radius_access_request_bytes_with_authorizer(
         &wire(EAP_NO_USER),
         SECRET,
-        &|_, _| {
+        CONTEXT,
+        &|_, _, _| {
             panic!("empty user must not reach policy");
         },
     )
@@ -148,7 +163,8 @@ fn eap_reject_maps_to_failure_without_reply_message() {
         server::handle_radius_access_request_bytes_with_authorizer(
             &wire(EAP_MALFORMED),
             SECRET,
-            &|_, _| panic!("malformed EAP must not reach policy"),
+            CONTEXT,
+            &|_, _, _| panic!("malformed EAP must not reach policy"),
         ),
         Err(QidError::BadRequest { .. })
     ));
@@ -157,9 +173,12 @@ fn eap_reject_maps_to_failure_without_reply_message() {
 #[test]
 fn access_rejects_tampered_missing_duplicate_or_malformed_message_authenticator() {
     let reject = |packet: &[u8]| {
-        server::handle_radius_access_request_bytes_with_authorizer(packet, SECRET, &|_, _| {
-            panic!("invalid packets must not reach policy")
-        })
+        server::handle_radius_access_request_bytes_with_authorizer(
+            packet,
+            SECRET,
+            CONTEXT,
+            &|_, _, _| panic!("invalid packets must not reach policy"),
+        )
         .unwrap_err()
     };
     for (fixture, offsets) in [(EAP, &[1, 4, 22, 29, 55][..]), (ACCESS_MA, &[22, 29][..])] {

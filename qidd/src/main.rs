@@ -756,7 +756,7 @@ async fn build_radius_authorizer(
             allowed_subjects.insert(email);
         }
     }
-    Ok(Arc::new(move |user_name, request| {
+    Ok(Arc::new(move |_, user_name, request| {
         let has_message_authenticator = request
             .attributes
             .iter()
@@ -1768,6 +1768,8 @@ mod tests {
         StorageConfig,
     };
     use qid_core::models::{ClientType, User};
+    use qid_network::server::RadiusAccessRequestContext;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use tempfile::TempDir;
 
     pub(super) fn minimal_config() -> QidConfig {
@@ -2700,6 +2702,10 @@ mod tests {
         assert!(err.to_string().contains("shared_secret"), "{err}");
     }
 
+    const RADIUS_TEST_CONTEXT: RadiusAccessRequestContext = RadiusAccessRequestContext {
+        peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41812),
+    };
+
     #[tokio::test]
     async fn network_aaa_authorizer_requires_message_authenticator_for_nas_assertions() {
         let (_state_dir, repo) = test_repo("network-aaa-authorizer").await;
@@ -2726,7 +2732,7 @@ mod tests {
             attributes: Vec::new(),
         };
         assert!(matches!(
-            authorizer("alice@example.com", &unauthenticated),
+            authorizer(RADIUS_TEST_CONTEXT, "alice@example.com", &unauthenticated),
             qid_network::server::RadiusAccessDecision::Reject { .. }
         ));
 
@@ -2739,11 +2745,19 @@ mod tests {
             ..unauthenticated
         };
         assert!(matches!(
-            authorizer("alice@example.com", &request_with_message_authenticator),
+            authorizer(
+                RADIUS_TEST_CONTEXT,
+                "alice@example.com",
+                &request_with_message_authenticator
+            ),
             qid_network::server::RadiusAccessDecision::Accept { .. }
         ));
         assert!(matches!(
-            authorizer("mallory@example.com", &request_with_message_authenticator),
+            authorizer(
+                RADIUS_TEST_CONTEXT,
+                "mallory@example.com",
+                &request_with_message_authenticator
+            ),
             qid_network::server::RadiusAccessDecision::Reject { .. }
         ));
     }
@@ -2784,7 +2798,7 @@ mod tests {
             ],
         };
         assert!(matches!(
-            authorizer("alice@example.com", &request),
+            authorizer(RADIUS_TEST_CONTEXT, "alice@example.com", &request),
             qid_network::server::RadiusAccessDecision::Reject { .. }
         ));
     }

@@ -13,6 +13,7 @@ fn postgres_migrations_adapt_sqlite_expressions_and_keep_source_checksums() {
             .replace("DATETIME", "BIGINT")
             .replace("CURRENT_TIMESTAMP", POSTGRES_EPOCH_DEFAULT)
             .replace("strftime('%s', 'now')", POSTGRES_EPOCH_DEFAULT)
+            .replace("substr(external_id, 1, 128) COLLATE BINARY", "substr(external_id, 1, 128) COLLATE \"C\"")
             .replace(
                 "LOWER(hostname) FROM custom_domains\n    GROUP BY LOWER(hostname) HAVING",
                 "LOWER(hostname COLLATE \"C\") FROM custom_domains\n    GROUP BY LOWER(hostname COLLATE \"C\") HAVING",
@@ -24,6 +25,15 @@ fn postgres_migrations_adapt_sqlite_expressions_and_keep_source_checksums() {
         assert_eq!(adapted.version, original.version);
         assert_eq!(adapted.sql.as_str(), expected_sql);
         assert_eq!(adapted.checksum, original.checksum);
+    }
+    let external_id_indexes = postgres
+        .iter()
+        .find(|migration| migration.version == 20261201000001)
+        .expect("SCIM external ID index migration exists");
+    for table in ["scim_users", "scim_groups"] {
+        assert!(external_id_indexes.sql.as_str().contains(&format!(
+            "ON {table} (realm_id, substr(external_id, 1, 128) COLLATE \"C\", id);"
+        )));
     }
     let original = MIGRATOR
         .iter()

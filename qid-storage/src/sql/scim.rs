@@ -66,6 +66,11 @@ impl SqlRepository {
     where
         Row: for<'r> sqlx::FromRow<'r, sqlx::any::AnyRow> + Send + Unpin + Into<T>,
     {
+        if column == "external_id" {
+            return self
+                .scim_external_id_page::<Row, T>(source, realm, value, offset, limit)
+                .await;
+        }
         let collation = match self.database_kind {
             SqlDatabaseKind::Sqlite => "BINARY",
             SqlDatabaseKind::Postgres => {
@@ -78,6 +83,40 @@ impl SqlRepository {
         };
         let predicate = format!("{column} COLLATE {collation} = $2");
         self.filtered_scim_page::<Row, T, _>(source, &predicate, realm, value, offset, limit)
+            .await
+    }
+
+    async fn scim_external_id_page<Row, T>(
+        &self,
+        source: &str,
+        realm: &RealmId,
+        value: &str,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<T>)>
+    where
+        Row: for<'r> sqlx::FromRow<'r, sqlx::any::AnyRow> + Send + Unpin + Into<T>,
+    {
+        // Bounded prefix index on (realm_id, substr(external_id, 1, 128), id).
+        // The prefix equality is an index selectivity aid only: the exact
+        // external_id equality preserves precise, realm-isolated semantics for
+        // arbitrary-length values (including shared 128-character prefixes and
+        // NULLs, which never match). The expression and collation mirror the
+        // index so both planners can seek the prefix; page ordering remains an
+        // explicit SQL requirement and may need a sort after filtering.
+        let predicate = match self.database_kind {
+            SqlDatabaseKind::Sqlite => {
+                "substr(external_id, 1, 128) COLLATE BINARY = substr($2, 1, 128) AND external_id COLLATE BINARY = $2"
+            }
+            SqlDatabaseKind::Postgres => {
+                // PostgreSQL text cannot store or bind an actual zero byte.
+                if value.contains('\0') {
+                    return Ok((0, Vec::new()));
+                }
+                "substr(external_id, 1, 128) COLLATE \"C\" = substr($2, 1, 128) AND external_id COLLATE \"C\" = $2"
+            }
+        };
+        self.filtered_scim_page::<Row, T, _>(source, predicate, realm, value, offset, limit)
             .await
     }
 }
@@ -654,3 +693,6 @@ async fn delete_scim_row<'e>(
 #[cfg(test)]
 #[path = "scim_tests.rs"]
 mod deprovisioned_timestamp_tests;
+
+#[cfg(test)]
+mod tests;

@@ -131,7 +131,7 @@ impl SqlDatabaseKind {
     }
 }
 
-// The historical migration set contains SQLite-only PRAGMAs, time types and defaults.
+// The shared migration set contains SQLite-specific PRAGMAs, time expressions and collations.
 // Adapt them for PostgreSQL while retaining the canonical source checksums and shared schema.
 fn postgres_migrator() -> sqlx::migrate::Migrator {
     let migrations = MIGRATOR
@@ -149,6 +149,7 @@ fn postgres_migrator() -> sqlx::migrate::Migrator {
                     .replace("DATETIME", "BIGINT")
                     .replace("CURRENT_TIMESTAMP", POSTGRES_EPOCH_DEFAULT)
                     .replace("strftime('%s', 'now')", POSTGRES_EPOCH_DEFAULT)
+                    .replace("substr(external_id, 1, 128) COLLATE BINARY", "substr(external_id, 1, 128) COLLATE \"C\"")
                     .replace(
                         "LOWER(hostname) FROM custom_domains\n    GROUP BY LOWER(hostname) HAVING",
                         "LOWER(hostname COLLATE \"C\") FROM custom_domains\n    GROUP BY LOWER(hostname COLLATE \"C\") HAVING",

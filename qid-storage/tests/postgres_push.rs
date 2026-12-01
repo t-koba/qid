@@ -768,6 +768,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         tenant::{RealmId, TenantId},
     };
     use qid_storage::{ScimEnterpriseAttribute, ScimGroupFilter, ScimUserFilter};
+    use sqlx::AssertSqlSafe;
 
     let url = match std::env::var("QID_TEST_POSTGRES_URL") {
         Ok(url) => url,
@@ -803,6 +804,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     .await
     .unwrap();
 
+    let external_id = format!("external-{suffix}");
     let department = format!(
         "R&D 'and' {}{}{} 東京",
         char::from(92).to_string().repeat(2),
@@ -831,13 +833,15 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
             Some("other".to_owned()),
         ),
     ] {
+        let user_external_id =
+            (value.as_deref() == Some(department.as_str())).then(|| external_id.clone());
         let enterprise = value
             .map(|value| serde_json::json!({"department": value}))
             .unwrap_or_else(|| serde_json::json!({}));
         repo.create_scim_user(&ScimUser {
             id: id.clone(),
             realm_id: owner.0.clone(),
-            external_id: None,
+            external_id: user_external_id,
             user_name: id,
             name_json: serde_json::json!({}),
             emails_json: serde_json::json!([]),
@@ -891,7 +895,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         repo.create_scim_group(&ScimGroup {
             id,
             realm_id: owner.0.clone(),
-            external_id: None,
+            external_id: (name == "Research").then(|| external_id.clone()),
             display_name: name.to_owned(),
             members_json: serde_json::json!([]),
         })
@@ -910,6 +914,171 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     assert_eq!(total, 2);
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].id, format!("{suffix}-group-b"));
+
+    // Typed externalId predicates keep realm isolation and exact semantics
+    // with duplicate values: two realm rows share external_id, the foreign
+    // realm row must not leak in.
+    let (total, page) = repo
+        .list_filtered_scim_users(
+            &realm,
+            &ScimUserFilter::ExternalId(external_id.clone()),
+            0,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(
+        page.iter().map(|user| user.id.as_str()).collect::<Vec<_>>(),
+        [format!("{suffix}-user-a"), format!("{suffix}-user-b")]
+    );
+    let (total, page) = repo
+        .list_filtered_scim_groups(
+            &realm,
+            &ScimGroupFilter::ExternalId(external_id.clone()),
+            0,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(
+        page.iter()
+            .map(|group| group.id.as_str())
+            .collect::<Vec<_>>(),
+        [format!("{suffix}-group-a"), format!("{suffix}-group-b")]
+    );
+
+    // Arbitrary-length externalIds have no length limit: the bounded prefix
+    // index must accept a value far beyond PostgreSQL's B-tree key limit, and
+    // a pair sharing the first 128 characters must still filter exactly.
+    let long_external = "L".repeat(5000);
+    let prefix = "p".repeat(128);
+    let collision_a = format!("{prefix}A-{suffix}");
+    let collision_b = format!("{prefix}B-{suffix}");
+    for (id, value) in [
+        (format!("{suffix}-user-long"), long_external.clone()),
+        (format!("{suffix}-user-collide-a"), collision_a.clone()),
+        (format!("{suffix}-user-collide-b"), collision_b.clone()),
+    ] {
+        repo.create_scim_user(&ScimUser {
+            id: id.clone(),
+            realm_id: realm.0.clone(),
+            external_id: Some(value),
+            user_name: id,
+            name_json: serde_json::json!({}),
+            emails_json: serde_json::json!([]),
+            enterprise_json: serde_json::json!({}),
+            directory_provider_id: None,
+            deprovisioned_at: None,
+            active: true,
+        })
+        .await
+        .unwrap();
+    }
+    for (id, value) in [
+        (format!("{suffix}-group-long"), long_external.clone()),
+        (format!("{suffix}-group-collide-a"), collision_a.clone()),
+        (format!("{suffix}-group-collide-b"), collision_b.clone()),
+    ] {
+        repo.create_scim_group(&ScimGroup {
+            id: id.clone(),
+            realm_id: realm.0.clone(),
+            external_id: Some(value),
+            display_name: id,
+            members_json: serde_json::json!([]),
+        })
+        .await
+        .unwrap();
+    }
+    for (value, expected) in [
+        (long_external.as_str(), format!("{suffix}-user-long")),
+        (collision_a.as_str(), format!("{suffix}-user-collide-a")),
+        (collision_b.as_str(), format!("{suffix}-user-collide-b")),
+    ] {
+        let (total, page) = repo
+            .list_filtered_scim_users(&realm, &ScimUserFilter::ExternalId(value.to_owned()), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(total, 1, "{value:?}");
+        assert_eq!(page.len(), 1, "{value:?}");
+        assert_eq!(page[0].id, expected, "{value:?}");
+        assert_eq!(page[0].external_id.as_deref(), Some(value), "{value:?}");
+    }
+    for (value, expected) in [
+        (long_external.as_str(), format!("{suffix}-group-long")),
+        (collision_a.as_str(), format!("{suffix}-group-collide-a")),
+        (collision_b.as_str(), format!("{suffix}-group-collide-b")),
+    ] {
+        let (total, page) = repo
+            .list_filtered_scim_groups(
+                &realm,
+                &ScimGroupFilter::ExternalId(value.to_owned()),
+                0,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(total, 1, "{value:?}");
+        assert_eq!(page.len(), 1, "{value:?}");
+        assert_eq!(page[0].id, expected, "{value:?}");
+        assert_eq!(page[0].external_id.as_deref(), Some(value), "{value:?}");
+    }
+
+    let pool = PgPool::connect(&url).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    // Check ordered index eligibility, not the cost crossover for a tiny fixture.
+    // Keep the planner settings local to these EXPLAINs.
+    sqlx::raw_sql("SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for table in ["scim_users", "scim_groups"] {
+        let index = format!("idx_{table}_realm_external_id");
+        let definition: String = sqlx::query_scalar("SELECT pg_get_indexdef(to_regclass($1))")
+            .bind(&index)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert!(
+            definition.contains("substr(external_id, 1, 128)"),
+            "{index}: {definition}"
+        );
+        assert!(
+            definition.contains("COLLATE \"C\""),
+            "{index}: {definition}"
+        );
+        assert!(definition.contains("realm_id"), "{index}: {definition}");
+
+        let scope = format!(
+            r#"FROM {table} WHERE realm_id = $1 AND substr(external_id, 1, 128) COLLATE "C" = substr($2, 1, 128) AND external_id COLLATE "C" = $2"#
+        );
+        for (select, tail) in [
+            ("COUNT(*)", ""),
+            ("*", " ORDER BY id ASC LIMIT $3 OFFSET $4"),
+        ] {
+            let mut query = sqlx::query_scalar(AssertSqlSafe(format!(
+                "EXPLAIN (COSTS OFF) SELECT {select} {scope}{tail}"
+            )))
+            .bind(realm.as_str())
+            .bind(&external_id);
+            if !tail.is_empty() {
+                query = query.bind(1_i64).bind(1_i64);
+            }
+            let plan: Vec<String> = query.fetch_all(&mut *tx).await.unwrap();
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains(&format!("using {index} on ")))
+                    && plan.iter().any(|line| line.contains("Index Cond:")
+                        && line.contains("realm_id =")
+                        && line.contains("substr"))
+                    && plan.iter().all(|line| !line.contains("Sort")),
+                "{plan:?}"
+            );
+        }
+    }
+    tx.rollback().await.unwrap();
+    pool.close().await;
 
     repo.delete_realm(&realm, &tenant).await.unwrap();
     repo.delete_realm(&foreign_realm, &foreign_tenant)

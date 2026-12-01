@@ -1,0 +1,176 @@
+use super::MIGRATOR;
+use sqlx::{AssertSqlSafe, sqlite::SqlitePoolOptions};
+use std::borrow::Cow;
+
+const INDEX_VERSION: i64 = 20261201000001;
+
+#[tokio::test]
+async fn scim_external_id_index_migration_preserves_rows_and_serves_filtered_pages() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let mut legacy = sqlx::migrate!("./migrations");
+    legacy.migrations = Cow::Owned(
+        MIGRATOR
+            .iter()
+            .filter(|migration| migration.version < INDEX_VERSION)
+            .cloned()
+            .collect(),
+    );
+    legacy.run(&pool).await.unwrap();
+
+    // Populated pre-index schema: duplicate and NULL externalIds plus a very
+    // long value and a pair sharing the first 128 characters. The prefix is
+    // an index selectivity aid only, not a value-length cap.
+    let very_long = "L".repeat(5000);
+    let prefix = "q".repeat(128);
+    let collision_a = format!("{prefix}A-tail");
+    let collision_b = format!("{prefix}B-tail");
+
+    sqlx::query("INSERT INTO realms (id, tenant_id, issuer) VALUES ('realm', 'tenant', 'https://example.com')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (id, external_id, user_name) in [
+        ("a", Some("match".to_owned()), "alice"),
+        ("b", Some("match".to_owned()), "bob"),
+        ("c", None, "charlie"),
+        ("d", None, "dana"),
+        ("e", Some(very_long.clone()), "long"),
+        ("f", Some(collision_a.clone()), "collide-a"),
+        ("g", Some(collision_b.clone()), "collide-b"),
+    ] {
+        sqlx::query(
+            "INSERT INTO scim_users (id, realm_id, external_id, user_name) VALUES (?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind("realm")
+        .bind(external_id)
+        .bind(user_name)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    for (id, external_id, display_name) in [
+        ("a", Some("match".to_owned()), "A"),
+        ("b", Some("match".to_owned()), "B"),
+        ("c", None, "C"),
+        ("d", None, "D"),
+        ("e", Some(very_long.clone()), "Long"),
+        ("f", Some(collision_a.clone()), "CollideA"),
+        ("g", Some(collision_b.clone()), "CollideB"),
+    ] {
+        sqlx::query(
+            "INSERT INTO scim_groups (id, realm_id, external_id, display_name) VALUES (?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind("realm")
+        .bind(external_id)
+        .bind(display_name)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    // Add enough distinct values that analyzed statistics exercise the real
+    // composite index choice instead of the tiny-table scan planner.
+    for (table, attribute, prefix) in [
+        ("scim_users", "user_name", "user"),
+        ("scim_groups", "display_name", "group"),
+    ] {
+        let mut tx = pool.begin().await.unwrap();
+        for i in 0..5_000 {
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {table} (id, realm_id, external_id, {attribute}) VALUES (?, ?, ?, ?)"
+            )))
+            .bind(format!("z-{prefix}-{i:05}"))
+            .bind("realm")
+            .bind(format!("filler-{i:05}"))
+            .bind(format!("{prefix}-filler-{i:05}"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+    MIGRATOR.run(&pool).await.unwrap();
+    sqlx::query("ANALYZE").execute(&pool).await.unwrap();
+
+    for table in ["scim_users", "scim_groups"] {
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT id, external_id FROM {table} WHERE id IN ('a', 'b', 'c', 'd', 'e', 'f', 'g') ORDER BY id"
+        )))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|(id, external_id)| (id.as_str(), external_id.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                ("a", Some("match")),
+                ("b", Some("match")),
+                ("c", None),
+                ("d", None),
+                ("e", Some(very_long.as_str())),
+                ("f", Some(collision_a.as_str())),
+                ("g", Some(collision_b.as_str())),
+            ],
+            "{table}"
+        );
+
+        // Typed externalId count/page predicate: prefix equality for the
+        // bounded expression index plus exact equality on the full value.
+        let scope = format!(
+            "FROM {table} WHERE realm_id = $1 AND substr(external_id, 1, 128) COLLATE BINARY = substr($2, 1, 128) AND external_id COLLATE BINARY = $2"
+        );
+        for (select, tail) in [
+            ("COUNT(*)", ""),
+            ("*", " ORDER BY id ASC LIMIT $3 OFFSET $4"),
+        ] {
+            let mut query = sqlx::query_as::<_, (i64, i64, i64, String)>(AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN SELECT {select} {scope}{tail}"
+            )))
+            .bind("realm")
+            .bind("match");
+            if !tail.is_empty() {
+                query = query.bind(1_i64).bind(1_i64);
+            }
+            let plan = query.fetch_all(&pool).await.unwrap();
+            // SQLite may retain a temporary ID sort after ANALYZE; assert the
+            // composite expression index narrows both count and page scans.
+            assert!(
+                plan.iter().any(|(_, _, _, detail)| {
+                    detail.starts_with("SEARCH ")
+                        && detail.contains(&format!("idx_{table}_realm_external_id"))
+                        && detail.contains("(realm_id=? AND <expr>=?)")
+                }),
+                "{plan:?}"
+            );
+        }
+
+        // Exact semantics survive the prefix aid: duplicates return both rows,
+        // the very long value returns its row, and a shared 128-character
+        // prefix still returns only the exact full value.
+        for (value, expected) in [
+            ("match", vec!["a", "b"]),
+            (very_long.as_str(), vec!["e"]),
+            (collision_a.as_str(), vec!["f"]),
+            (collision_b.as_str(), vec!["g"]),
+        ] {
+            let ids: Vec<(String,)> =
+                sqlx::query_as(AssertSqlSafe(format!("SELECT id {scope} ORDER BY id ASC")))
+                    .bind("realm")
+                    .bind(value)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                ids.iter().map(|(id,)| id.as_str()).collect::<Vec<_>>(),
+                expected,
+                "{table} {value:?}"
+            );
+        }
+    }
+}

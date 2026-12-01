@@ -2988,6 +2988,7 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
 async fn scim_filtered_pages_on_file() {
     let (_, repo, path) = setup_with_store().await;
     assert_filtered_pages(qid_storage::AnyRepository::File((*repo).clone())).await;
+    drop(repo);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 

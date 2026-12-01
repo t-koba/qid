@@ -304,19 +304,23 @@ impl std::error::Error for EapTlsFatal {
 }
 
 /// Drives a full, mutually authenticated TLS handshake without a transport.
-/// Does not implement EAP framing, pacing, timeouts, or the EAP result exchange
-/// (including the TLS 1.3 protected success indication).
+/// Can emit the TLS 1.3 protected success indication, but leaves EAP framing,
+/// pacing, timeouts, and the final EAP-Success exchange to the caller.
 pub struct EapTlsServerSession {
+    // A retained, completed connection has passed the full-handshake and
+    // client certificate checks in `process`.
     connection: Option<ServerConnection>,
     max_input_len: usize,
     max_output_len: usize,
+    protected_success_emitted: bool,
 }
 
 impl EapTlsServerSession {
     /// The supplied config is trusted to set the server identity, client trust,
     /// and protocol versions. A handshake without client authentication is
     /// rejected even if the configured verifier allows clients without a certificate.
-    /// Limits apply to the TLS input and aggregate output of each `process` call.
+    /// Limits apply to the TLS input and aggregate output of each `process` call,
+    /// and the output limit also applies to the protected success indication.
     pub fn new(
         config: &ServerConfig,
         max_input_len: usize,
@@ -343,12 +347,13 @@ impl EapTlsServerSession {
             connection: Some(connection),
             max_input_len,
             max_output_len,
+            protected_success_emitted: false,
         })
     }
 
     /// Consumes a TLS byte chunk, which may span or split records. An empty
-    /// chunk does not signal EOF. This handshake driver accepts no application
-    /// data. An error discards the session; fatal TLS alerts are returned in
+    /// chunk does not signal EOF. This driver rejects peer application data.
+    /// An error discards the session; fatal TLS alerts are returned in
     /// [`EapTlsFatal::tls_output`].
     pub fn process(&mut self, mut input: &[u8]) -> Result<EapTlsHandshakeStep, EapTlsFatal> {
         let fail = |message: String| EapTlsFatal {
@@ -441,7 +446,54 @@ impl EapTlsServerSession {
         })
     }
 
-    /// True once a failed process call discarded the TLS connection.
+    /// Returns the negotiated TLS version after a full authenticated handshake.
+    pub fn protocol_version(&self) -> QidResult<ProtocolVersion> {
+        self.authenticated_connection()?
+            .protocol_version()
+            .ok_or_else(|| bad_request("unsupported EAP-TLS protocol version"))
+    }
+
+    /// Emits RFC 9190's protected success indication (`0x00` as TLS application
+    /// data) once, after `process` reports an authenticated TLS 1.3 handshake
+    /// and only after the caller's authorization policy accepts the peer.
+    /// Returns bounded encrypted TLS records, not an EAP-Success packet. The
+    /// caller must complete the EAP exchange separately.
+    /// Invalid calls leave the session unchanged; a TLS write or output error
+    /// discards the session and returns no records.
+    pub fn emit_protected_success_indication(&mut self) -> QidResult<Vec<u8>> {
+        if self.is_failed() {
+            return Err(bad_request("EAP-TLS session has failed"));
+        }
+        if self.protected_success_emitted {
+            return Err(bad_request(
+                "EAP-TLS protected success indication was already emitted",
+            ));
+        }
+        if self.protocol_version()? != ProtocolVersion::TLSv1_3 {
+            return Err(bad_request(
+                "EAP-TLS protected success indication requires TLS 1.3",
+            ));
+        }
+        let mut connection = self
+            .connection
+            .take()
+            .ok_or_else(|| bad_request("no authenticated EAP-TLS handshake"))?;
+        let fail = |error| {
+            bad_request(&format!(
+                "could not emit EAP-TLS protected success indication: {error}"
+            ))
+        };
+        connection.writer().write_all(&[0x00]).map_err(fail)?;
+        let mut writer = BoundedWriter::new(self.max_output_len);
+        while connection.wants_write() {
+            connection.write_tls(&mut writer).map_err(fail)?;
+        }
+        self.connection = Some(connection);
+        self.protected_success_emitted = true;
+        Ok(writer.into_inner())
+    }
+
+    /// True once a failure discarded the TLS connection.
     pub fn is_failed(&self) -> bool {
         self.connection.is_none()
     }
@@ -475,7 +527,6 @@ impl EapTlsServerSession {
     }
 
     fn authenticated_connection(&self) -> QidResult<&ServerConnection> {
-        // `process` retains completed connections only after all checks pass.
         self.connection
             .as_ref()
             .filter(|connection| !connection.is_handshaking())
@@ -491,7 +542,7 @@ struct BoundedWriter {
 impl BoundedWriter {
     fn new(limit: usize) -> Self {
         Self {
-            bytes: Vec::with_capacity(limit.min(4096)),
+            bytes: Vec::new(),
             limit,
         }
     }

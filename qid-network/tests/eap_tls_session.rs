@@ -1,7 +1,7 @@
 #![cfg(feature = "radius-tls")]
 
 use std::error::Error;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 use qid_core::error::QidError;
@@ -78,6 +78,14 @@ fn connect(config: &Arc<ClientConfig>) -> TestResult<ClientConnection> {
     )?)
 }
 
+fn receive(client: &mut ClientConnection, mut output: &[u8]) -> TestResult {
+    while !output.is_empty() {
+        assert_ne!(client.read_tls(&mut output)?, 0);
+        client.process_new_packets()?;
+    }
+    Ok(())
+}
+
 fn drive(
     client: &mut ClientConnection,
     mut step: impl FnMut(&[u8]) -> TestResult<EapTlsHandshakeStep>,
@@ -89,11 +97,7 @@ fn drive(
         }
         assert!(!input.is_empty(), "handshake made no progress");
         let result = step(&input)?;
-        let mut output = result.tls_output.as_slice();
-        while !output.is_empty() {
-            assert_ne!(client.read_tls(&mut output)?, 0);
-            client.process_new_packets()?;
-        }
+        receive(client, &result.tls_output)?;
         if result.handshake_complete && !client.is_handshaking() && !client.wants_write() {
             return Ok(());
         }
@@ -102,13 +106,14 @@ fn drive(
 }
 
 #[test]
-fn full_handshakes_expose_authenticated_client_cert_and_export_matching_msk() -> TestResult {
+fn full_handshakes_expose_client_cert_msk_and_tls13_protected_success() -> TestResult {
     for version in [&TLS12, &TLS13] {
         let (client, server, client_cert) = configs(version, true, false)?;
         let client_cert = client_cert.ok_or("expected a configured client certificate")?;
         let mut client = connect(&Arc::new(client))?;
         let mut server = EapTlsServerSession::new(&server, 71, LIMIT)?;
         assert!(server.peer_certificate_chain().is_err());
+        assert!(server.protocol_version().is_err());
         let idle = server.process(&[])?;
         assert!(!idle.handshake_complete && idle.tls_output.is_empty());
         drive(&mut client, |input| {
@@ -119,6 +124,7 @@ fn full_handshakes_expose_authenticated_client_cert_and_export_matching_msk() ->
                 assert!(!handshake_complete);
                 assert!(server.export_msk().is_err());
                 assert!(server.peer_certificate_chain().is_err());
+                assert!(server.emit_protected_success_indication().is_err());
                 let result = server.process(chunk)?;
                 tls_output.extend(result.tls_output);
                 handshake_complete = result.handshake_complete;
@@ -130,6 +136,7 @@ fn full_handshakes_expose_authenticated_client_cert_and_export_matching_msk() ->
         })?;
         assert_eq!(client.protocol_version(), Some(version.version));
         assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+        assert_eq!(server.protocol_version()?, version.version);
         let chain = server.peer_certificate_chain()?;
         assert!(
             chain.first() == Some(client_cert.der()),
@@ -151,6 +158,16 @@ fn full_handshakes_expose_authenticated_client_cert_and_export_matching_msk() ->
             // The TLS 1.3 exporter is length-bound, unlike the TLS 1.2 PRF.
             client.export_keying_material(&mut material[..64], label, context)?;
             assert!(msk[..] != material[..64], "exporter length must matter");
+
+            let records = server.emit_protected_success_indication()?;
+            assert!(!records.is_empty() && records.len() <= LIMIT);
+            assert!(server.emit_protected_success_indication().is_err());
+            receive(&mut client, &records)?;
+            let mut indication = [0xff; 2];
+            assert_eq!(client.reader().read(&mut indication)?, 1);
+            assert_eq!(indication[0], 0x00);
+        } else {
+            assert!(server.emit_protected_success_indication().is_err());
         }
         client.writer().write_all(b"not handshake data")?;
         let mut output = Vec::new();
@@ -166,6 +183,9 @@ fn full_handshakes_expose_authenticated_client_cert_and_export_matching_msk() ->
         ));
         assert!(server.export_msk().is_err());
         assert!(server.peer_certificate_chain().is_err());
+        assert!(server.protocol_version().is_err());
+        assert!(server.is_failed());
+        assert!(server.emit_protected_success_indication().is_err());
     }
     Ok(())
 }
@@ -187,6 +207,8 @@ fn rejects_client_without_certificate_even_if_config_allows_it() -> TestResult {
         );
         assert!(server.export_msk().is_err());
         assert!(server.peer_certificate_chain().is_err());
+        assert!(server.protocol_version().is_err());
+        assert!(server.emit_protected_success_indication().is_err());
         assert!(server.process(&[]).is_err());
     }
     Ok(())

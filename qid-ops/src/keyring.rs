@@ -145,6 +145,21 @@ fn plan_required_key_rotation(
             reason: "revoked_key_must_not_remain_in_active_inventory".to_string(),
         })
         .collect::<Vec<_>>();
+    actions.extend(
+        matching
+            .iter()
+            .filter(|record| {
+                !record.revoked
+                    && record.retire_after_epoch != 0
+                    && record.retire_after_epoch <= now_epoch
+            })
+            .map(|record| KeyRotationAction {
+                action: KeyRotationActionKind::RetireExpired,
+                keyring_name: record.keyring_name.clone(),
+                kid: Some(record.kid.clone()),
+                reason: "retirement_epoch_elapsed".to_string(),
+            }),
+    );
 
     if requirement.require_dedicated_keyring {
         let active_shared_keyrings = matching
@@ -188,15 +203,6 @@ fn plan_required_key_rotation(
         .min_by_key(|record| (record.not_before_epoch, record.kid.as_str()));
 
     if let Some(active) = active {
-        if active.retire_after_epoch <= now_epoch {
-            actions.push(KeyRotationAction {
-                action: KeyRotationActionKind::RetireExpired,
-                keyring_name: active.keyring_name.clone(),
-                kid: Some(active.kid.clone()),
-                reason: "active_key_retired".to_string(),
-            });
-        }
-
         let max_age_seconds = days_to_seconds(requirement.max_age_days);
         let overlap_seconds = days_to_seconds(requirement.overlap_days);
         let rotate_after_epoch = active
@@ -379,6 +385,54 @@ mod tests {
         assert!(
             plan.reasons
                 .contains(&"remote_signer_required:corp-shared".to_string())
+        );
+    }
+
+    #[test]
+    fn key_rotation_does_not_retire_key_without_retirement_epoch() {
+        let active = key_record(
+            "corp-pep-assertion",
+            "pep-1",
+            KeyPurpose::PepAssertion,
+            "kms",
+            950,
+            950,
+            0,
+        );
+        let plans = plan_key_rotation(&[active], &[pep_rotation_requirement()], 1_000);
+        let plan = plans.first().expect("key rotation plan");
+
+        assert_eq!(plan.status, KeyRotationPlanStatus::Ready);
+        assert!(plan.actions.is_empty());
+    }
+
+    #[test]
+    fn key_rotation_retires_key_after_finite_retirement_epoch() {
+        let expired = key_record(
+            "corp-pep-assertion",
+            "pep-1",
+            KeyPurpose::PepAssertion,
+            "kms",
+            100,
+            100,
+            999,
+        );
+        let plans = plan_key_rotation(&[expired], &[pep_rotation_requirement()], 1_000);
+        let plan = plans.first().expect("key rotation plan");
+
+        assert_eq!(plan.status, KeyRotationPlanStatus::ActionRequired);
+        assert_eq!(
+            plan.actions[0],
+            KeyRotationAction {
+                action: KeyRotationActionKind::RetireExpired,
+                keyring_name: "corp-pep-assertion".to_string(),
+                kid: Some("pep-1".to_string()),
+                reason: "retirement_epoch_elapsed".to_string(),
+            }
+        );
+        assert_eq!(
+            plan.actions[1].action,
+            KeyRotationActionKind::GenerateSuccessor
         );
     }
 

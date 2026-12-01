@@ -262,14 +262,12 @@ pub fn decrypt_assertion_xml(
         })?;
 
     // Decrypt the CEK using the private key (RSA-OAEP with SHA-256)
+    let private_key_text = std::str::from_utf8(private_key_pem).map_err(|_| QidError::Config {
+        message: "configured private key is not valid UTF-8".to_string(),
+    })?;
     let private_key =
-        PrivateKey::from_pkcs8_pem(std::str::from_utf8(private_key_pem).map_err(|_| {
-            QidError::BadRequest {
-                message: "private key is not valid UTF-8".to_string(),
-            }
-        })?)
-        .map_err(|e| QidError::Crypto {
-            message: format!("failed to parse private key: {e}"),
+        PrivateKey::from_pkcs8_pem(private_key_text).map_err(|e| QidError::Config {
+            message: format!("failed to parse configured private key: {e}"),
         })?;
 
     let cek = qid_core::util::decrypt_oaep_sha256_session_key(&private_key, &encrypted_cek, 32);

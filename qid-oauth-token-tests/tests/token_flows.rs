@@ -1314,6 +1314,36 @@ async fn saml_malformed_decryption_key_returns_generic_server_error() {
 }
 
 #[tokio::test]
+async fn saml_non_utf8_configured_decryption_key_returns_generic_server_error() {
+    let issuer = "https://saml-idp.example.com";
+    let cert = include_str!("../../qid-oauth/tests/data/test-sp.crt");
+    let key_dir = tempfile::tempdir().unwrap();
+    let key_path = key_dir.path().join("invalid-encoding-idp-key.pem");
+    std::fs::write(&key_path, [0xff, 0xfe]).unwrap();
+    let mut config = config_with_saml_trust(issuer, cert);
+    config.realms[0].protocols.saml.idp_encryption_key_pem_path =
+        Some(key_path.to_string_lossy().into_owned());
+    config.realms[0].protocols.oauth.resource_servers =
+        vec![test_server("api://saml", &["saml"], "introspection-client")];
+    let (app, token_path, _, db) = setup_with_config(config).await;
+    let encrypted_assertion = r#"<samlp:Response><saml:EncryptedAssertion><xenc:EncryptedData><xenc:IV>AAAAAAAAAAAAAAAA</xenc:IV><xenc:EncryptedKey><xenc:CipherValue>AQ==</xenc:CipherValue></xenc:EncryptedKey><xenc:CipherValue>AQ==</xenc:CipherValue></xenc:EncryptedData></saml:EncryptedAssertion></samlp:Response>"#;
+    let form = format!(
+        "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&client_id=saml-bearer-client&client_secret=secret&assertion={}&audience=api://saml&scope=saml",
+        urlencoding::encode(encrypted_assertion)
+    );
+
+    let response = post_form(app, &token_path, form).await;
+    let body = assert_saml_server_error(response).await;
+    assert!(
+        !body
+            .to_string()
+            .contains(key_path.to_string_lossy().as_ref())
+    );
+
+    db.close().await;
+}
+
+#[tokio::test]
 async fn saml_bearer_grant_rejects_default_config_without_inbound_trust() {
     let (app, token_path, _, db) = setup().await;
     let assertion = build_saml_bearer_assertion(

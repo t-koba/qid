@@ -954,6 +954,19 @@ fn assert_no_padding_diagnostic(error: &QidError) {
 }
 
 #[test]
+fn decrypt_assertion_xml_classifies_malformed_private_key_as_config() {
+    let assertion_xml = r#"<saml:Assertion ID="a1"/>"#;
+    let encrypted = encrypt_assertion_xml(assertion_xml, &test_sp_cert_body()).unwrap();
+    let invalid_utf8 = [0xff_u8];
+    let invalid_pem = b"not a private key";
+
+    for private_key in [&invalid_utf8[..], &invalid_pem[..]] {
+        let error = decrypt_assertion_xml(&encrypted, private_key).unwrap_err();
+        assert!(matches!(error, QidError::Config { .. }), "{error}");
+    }
+}
+
+#[test]
 fn decrypt_assertion_xml_rejects_bad_key_without_padding_diagnostic() {
     let assertion_xml = r#"<saml:Assertion ID="a1"/>"#;
     let cert_body = test_sp_cert_body();

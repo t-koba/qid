@@ -1233,7 +1233,7 @@ async fn saml_replay_store_failure_returns_generic_server_error_without_token() 
 }
 
 #[tokio::test]
-async fn saml_missing_decryption_key_returns_generic_server_error() {
+async fn saml_missing_decryption_key_returns_invalid_grant() {
     let issuer = "https://saml-idp.example.com";
     let cert = include_str!("../../qid-oauth/tests/data/test-sp.crt");
     let mut config = config_with_saml_trust(issuer, cert);
@@ -1247,18 +1247,7 @@ async fn saml_missing_decryption_key_returns_generic_server_error() {
     );
 
     let response = post_form(app, &token_path, form).await;
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert_no_store_headers(&response);
-    assert!(!response.headers().contains_key("www-authenticate"));
-    let body = json_body(response).await;
-    assert_eq!(
-        body,
-        serde_json::json!({
-            "error": "server_error",
-            "error_description": "The authorization server encountered an unexpected condition that prevented it from fulfilling the request."
-        })
-    );
-    assert!(body.get("access_token").is_none());
+    assert_saml_invalid_grant(response).await;
 
     db.close().await;
 }

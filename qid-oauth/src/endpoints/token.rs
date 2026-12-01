@@ -1674,14 +1674,17 @@ fn decrypt_encrypted_saml_assertion<R: Repository>(
         .ok_or_else(|| QidError::Config {
             message: format!("realm {realm_id} not configured for SAML decryption"),
         })?;
-    let key_path = realm_config
+    let Some(key_path) = realm_config
         .protocols
         .saml
         .idp_encryption_key_pem_path
         .as_deref()
-        .ok_or_else(|| QidError::Config {
-            message: "SAML encrypted assertion requires idp_encryption_key_pem_path".to_string(),
-        })?;
+    else {
+        return Err(QidError::Unauthorized {
+            message: "encrypted SAML assertions are not supported without a configured key"
+                .to_string(),
+        });
+    };
     // Count only attempts that reach asymmetric decryption. The bucket is
     // named by the realm and key path above, never by the submitted XML.
     super::saml_decrypt_limit::enforce(state, realm_id, &realm_config.protocols.saml)?;

@@ -25,11 +25,14 @@ pub mod quic;
 pub mod capport;
 #[cfg(feature = "radius-tls")]
 pub mod eap_tls;
+#[cfg(feature = "radius-tls")]
+pub mod radius_eap_tls;
 pub mod radius_tls;
 pub mod server;
 
 const RADIUS_HEADER_LEN: usize = 20;
 const RADIUS_MAX_PACKET_LEN: usize = 4096;
+const RADIUS_MAX_ATTRIBUTE_VALUE_LEN: usize = 253;
 
 /// RADIUS (RFC 2865) packet codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

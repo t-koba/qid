@@ -17,6 +17,7 @@ const START: u8 = 0x20;
 const EAP_TYPE_HEADER_LEN: usize = 5;
 const FLAGS_FRAME_LEN: usize = EAP_TYPE_HEADER_LEN + 1;
 const TOTAL_LEN_SIZE: usize = 4;
+pub(crate) const MIN_FRAGMENT_FRAME_SIZE: usize = FLAGS_FRAME_LEN + TOTAL_LEN_SIZE + 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EapTlsPacket<'a> {
@@ -229,13 +230,20 @@ impl EapTlsReassembler {
 
     /// An error discards the pending message; the caller must abort the exchange.
     pub fn push(&mut self, frame: &EapFrame) -> QidResult<EapTlsReassembly> {
+        let result = self.push_fragment(frame);
+        if result.is_err() {
+            self.pending = None;
+        }
+        result
+    }
+
+    fn push_fragment(&mut self, frame: &EapFrame) -> QidResult<EapTlsReassembly> {
         use EapTlsReassembly::{Ack, Message, NeedAck, Start};
 
-        let pending = self.pending.take();
         let (total_len, more_fragments, data) =
             match EapTlsPacket::parse(frame, self.max_frame_size)? {
-                EapTlsPacket::Start if pending.is_none() => return Ok(Start),
-                EapTlsPacket::Ack if pending.is_none() => return Ok(Ack),
+                EapTlsPacket::Start if self.pending.is_none() => return Ok(Start),
+                EapTlsPacket::Ack if self.pending.is_none() => return Ok(Ack),
                 EapTlsPacket::Data {
                     total_len,
                     more_fragments,
@@ -243,35 +251,17 @@ impl EapTlsReassembler {
                 } => (total_len, more_fragments, data),
                 _ => return Err(bad_request("expected an EAP-TLS continuation fragment")),
             };
-        let mut pending = match pending {
-            Some(pending) if total_len.is_none() && frame.code == pending.code => pending,
-            Some(_) => return Err(bad_request("invalid EAP-TLS continuation fragment")),
-            None if !more_fragments => {
-                if data.len() > self.max_message_len {
-                    return Err(bad_request("EAP-TLS message exceeds size limit"));
-                }
-                return Ok(Message(data.to_vec()));
-            }
-            None => {
-                let total_len = total_len
-                    .ok_or_else(|| bad_request("first EAP-TLS fragment requires total length"))?
-                    as usize;
-                if total_len > self.max_message_len {
-                    return Err(bad_request("EAP-TLS message exceeds size limit"));
-                }
-                PartialMessage {
-                    code: frame.code,
-                    total_len,
-                    data: Vec::new(),
-                }
-            }
+        let (len, total_len) =
+            self.validate_data(frame.code, total_len, more_fragments, data.len())?;
+        let mut pending = match self.pending.take() {
+            Some(pending) => pending,
+            None if !more_fragments => return Ok(Message(data.to_vec())),
+            None => PartialMessage {
+                code: frame.code,
+                total_len,
+                data: Vec::new(),
+            },
         };
-        let len = pending
-            .data
-            .len()
-            .checked_add(data.len())
-            .ok_or_else(|| bad_request("EAP-TLS data exceeds declared length"))?;
-        validate_length(len, pending.total_len, more_fragments)?;
         if len > pending.data.capacity() {
             // Grow on received bytes, not on the peer's declaration alone.
             let capacity = (pending.data.capacity().saturating_mul(2))
@@ -291,6 +281,39 @@ impl EapTlsReassembler {
         } else {
             Ok(Message(pending.data))
         }
+    }
+
+    fn validate_data(
+        &self,
+        code: EapCode,
+        declared: Option<u32>,
+        more_fragments: bool,
+        data_len: usize,
+    ) -> QidResult<(usize, usize)> {
+        let (received, total_len) = match &self.pending {
+            Some(pending) if declared.is_none() && code == pending.code => {
+                (pending.data.len(), pending.total_len)
+            }
+            Some(_) => return Err(bad_request("invalid EAP-TLS continuation fragment")),
+            None => {
+                let total_len = match declared {
+                    Some(total_len) => total_len as usize,
+                    None if !more_fragments => data_len,
+                    None => {
+                        return Err(bad_request("first EAP-TLS fragment requires total length"));
+                    }
+                };
+                if total_len > self.max_message_len {
+                    return Err(bad_request("EAP-TLS message exceeds size limit"));
+                }
+                (0, total_len)
+            }
+        };
+        let len = received
+            .checked_add(data_len)
+            .ok_or_else(|| bad_request("EAP-TLS data exceeds declared length"))?;
+        validate_length(len, total_len, more_fragments)?;
+        Ok((len, total_len))
     }
 }
 
@@ -608,7 +631,7 @@ impl EapTlsConversation {
         max_output_len: usize,
         max_frame_size: usize,
     ) -> QidResult<(Self, EapFrame)> {
-        if max_frame_size <= FLAGS_FRAME_LEN + TOTAL_LEN_SIZE {
+        if max_frame_size < MIN_FRAGMENT_FRAME_SIZE {
             return Err(QidError::Config {
                 message: "EAP-TLS frame limit must fit a first fragment".into(),
             });
@@ -637,6 +660,39 @@ impl EapTlsConversation {
     /// [`EapTlsFatal::tls_output`]. Call only while a Request is outstanding.
     pub fn process(&mut self, response: &EapFrame) -> Result<EapTlsProgress, EapTlsFatal> {
         self.advance(|exchange| exchange.process(response))
+    }
+
+    /// Checks EAP framing and the current fragment/ACK expectations without
+    /// consuming the outstanding Request or feeding TLS.
+    pub(crate) fn validate_response(&self, response: &EapFrame) -> QidResult<()> {
+        let exchange = self
+            .exchange
+            .as_ref()
+            .ok_or_else(|| bad_request("EAP-TLS conversation has failed"))?;
+        exchange.check_response_identifier(response)?;
+        match exchange.state {
+            ConversationState::AwaitingData => {
+                let EapTlsPacket::Data {
+                    total_len,
+                    more_fragments,
+                    data,
+                } = EapTlsPacket::parse(response, exchange.incoming.max_frame_size)?
+                else {
+                    return Err(bad_request("expected EAP-TLS peer data"));
+                };
+                exchange.incoming.validate_data(
+                    response.code,
+                    total_len,
+                    more_fragments,
+                    data.len(),
+                )?;
+                Ok(())
+            }
+            ConversationState::Sending { .. } | ConversationState::AwaitingFinalAck(_) => {
+                exchange.require_ack(response)
+            }
+            ConversationState::Complete(_) => Err(bad_request("no EAP-TLS Request outstanding")),
+        }
     }
 
     /// Call once, after [`EapTlsProgress::AuthorizationRequired`] and only if
@@ -700,11 +756,8 @@ impl ConversationExchange {
         use ConversationState::{AwaitingData, AwaitingFinalAck, Complete, Sending};
         let without_alert = EapTlsFatal::without_alert;
 
-        if response.code != EapCode::Response || response.identifier != self.identifier {
-            return Err(without_alert(bad_request(
-                "expected EAP-Response with the outstanding identifier",
-            )));
-        }
+        self.check_response_identifier(response)
+            .map_err(without_alert)?;
         match std::mem::replace(&mut self.state, AwaitingData) {
             AwaitingData => match self.incoming.push(response).map_err(without_alert)? {
                 EapTlsReassembly::NeedAck => self.request(EapTlsPacket::Ack),
@@ -738,11 +791,11 @@ impl ConversationExchange {
                 cursor,
                 final_ack,
             } => {
-                self.require_ack(response)?;
+                self.require_ack(response).map_err(without_alert)?;
                 self.send_fragment(output, cursor, final_ack)
             }
             AwaitingFinalAck(completion) => {
-                self.require_ack(response)?;
+                self.require_ack(response).map_err(without_alert)?;
                 Ok(self.complete(completion))
             }
             Complete(_) => Err(without_alert(bad_request("no EAP-TLS Request outstanding"))),
@@ -797,14 +850,19 @@ impl ConversationExchange {
         self.send_fragment(output, cursor, final_ack)
     }
 
-    fn require_ack(&self, response: &EapFrame) -> Result<(), EapTlsFatal> {
-        match EapTlsPacket::parse(response, self.incoming.max_frame_size)
-            .map_err(EapTlsFatal::without_alert)?
-        {
+    fn check_response_identifier(&self, response: &EapFrame) -> QidResult<()> {
+        if response.code != EapCode::Response || response.identifier != self.identifier {
+            return Err(bad_request(
+                "expected EAP-Response with the outstanding identifier",
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_ack(&self, response: &EapFrame) -> QidResult<()> {
+        match EapTlsPacket::parse(response, self.incoming.max_frame_size)? {
             EapTlsPacket::Ack => Ok(()),
-            _ => Err(EapTlsFatal::without_alert(bad_request(
-                "expected an empty EAP-TLS ACK",
-            ))),
+            _ => Err(bad_request("expected an empty EAP-TLS ACK")),
         }
     }
 

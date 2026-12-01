@@ -21,9 +21,9 @@ use qid_core::error::{QidError, QidResult};
 use std::{net::SocketAddr, sync::Arc};
 
 use crate::{
-    EapCode, EapFrame, RADIUS_HEADER_LEN, RADIUS_MAX_PACKET_LEN, RadiusAttribute, RadiusCode,
-    RadiusPacket, encode_radius_packet, parse_eap_frame, parse_radius_packet_with_wire,
-    radius_authenticator, radius_message_authenticator,
+    EapCode, EapFrame, RADIUS_HEADER_LEN, RADIUS_MAX_ATTRIBUTE_VALUE_LEN, RADIUS_MAX_PACKET_LEN,
+    RadiusAttribute, RadiusCode, RadiusPacket, encode_radius_packet, parse_eap_frame,
+    parse_radius_packet_with_wire, radius_authenticator, radius_message_authenticator,
 };
 use qid_core::util::constant_time_eq;
 
@@ -136,20 +136,7 @@ fn process_radius_access_request(
     shared_secret: &[u8],
     authorizer: impl FnOnce(&str, &RadiusPacket<'_>) -> RadiusAccessDecision,
 ) -> QidResult<Vec<u8>> {
-    let (request, wire) = parse_radius_packet_with_wire(request_bytes)?;
-    if request.code != RadiusCode::AccessRequest {
-        return Err(QidError::BadRequest {
-            message: "not an Access-Request packet".to_string(),
-        });
-    }
-    // RFC 2865 §4.1: the Access-Request Authenticator is a client nonce, not a MAC.
-    verify_request_message_authenticator(
-        shared_secret,
-        wire,
-        &request,
-        &request.authenticator,
-        true,
-    )?;
+    let (request, _) = verify_radius_access_request(request_bytes, shared_secret)?;
     let eap_frame = eap_request_frame(&request)?;
     let eap_identifier = match eap_frame {
         Some(frame) if frame.code == EapCode::Request => {
@@ -195,6 +182,28 @@ fn process_radius_access_request(
         attributes,
         shared_secret,
     )
+}
+
+// Shared byte-entry gate: neither policy nor an EAP method sees an unverified request.
+pub(crate) fn verify_radius_access_request<'a>(
+    request_bytes: &'a [u8],
+    shared_secret: &[u8],
+) -> QidResult<(RadiusPacket<'a>, &'a [u8])> {
+    let (request, wire) = parse_radius_packet_with_wire(request_bytes)?;
+    if request.code != RadiusCode::AccessRequest {
+        return Err(QidError::BadRequest {
+            message: "not an Access-Request packet".to_string(),
+        });
+    }
+    // RFC 2865 §4.1: the Access-Request Authenticator is a client nonce, not a MAC.
+    verify_request_message_authenticator(
+        shared_secret,
+        wire,
+        &request,
+        &request.authenticator,
+        true,
+    )?;
+    Ok((request, wire))
 }
 
 /// Handle a single RADIUS Accounting-Request packet (code 4).
@@ -282,12 +291,17 @@ pub async fn handle_radius_coa_request(
     Ok(())
 }
 
-fn eap_request_frame(request: &RadiusPacket<'_>) -> QidResult<Option<EapFrame>> {
+pub(crate) fn eap_request_frame(request: &RadiusPacket<'_>) -> QidResult<Option<EapFrame>> {
     let mut eap = Vec::new();
     let mut found_eap = false;
     let mut ended_eap = false;
     for attribute in &request.attributes {
         if attribute.kind == attrs::EAP_MESSAGE {
+            if attribute.value.is_empty() {
+                return Err(QidError::BadRequest {
+                    message: "empty EAP-Message fragment in Access-Request".into(),
+                });
+            }
             if ended_eap {
                 return Err(QidError::BadRequest {
                     message: "EAP-Message attributes must be consecutive".to_string(),
@@ -513,7 +527,11 @@ pub fn encode_radius_response(
             .iter()
             .map(|(_, value)| value.len() + 2)
             .sum::<usize>();
-    if length > RADIUS_MAX_PACKET_LEN || attributes.iter().any(|(_, value)| value.len() > 253) {
+    if length > RADIUS_MAX_PACKET_LEN
+        || attributes
+            .iter()
+            .any(|(_, value)| value.len() > RADIUS_MAX_ATTRIBUTE_VALUE_LEN)
+    {
         return Err(QidError::BadRequest {
             message: "RADIUS response packet or attribute is too long".to_string(),
         });

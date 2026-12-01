@@ -1,5 +1,7 @@
 #![cfg(feature = "radius-tls")]
 
+#[path = "eap_tls_session/radius.rs"]
+mod radius;
 use std::error::Error;
 use std::io::{Read, Write};
 use std::sync::Arc;

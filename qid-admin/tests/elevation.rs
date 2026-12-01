@@ -19,6 +19,10 @@ use qid_core::{
 use qid_crypto::{ARGON2ID_ALGORITHM, Argon2idParams, LocalSigner, hash_password_with_params};
 use qid_storage::{AnyRepository, prelude::*};
 use serde_json::{Value, json};
+#[path = "support/sqlite_fixture.rs"]
+#[allow(dead_code)]
+mod sqlite_fixture;
+use sqlite_fixture::{SqliteTestFixture, TestDatabase};
 use sqlx::{Connection, SqliteConnection};
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -27,9 +31,16 @@ const SOURCE: &str = "opaque-browser-cookie-never-audit";
 const EXCHANGE: &str = "/admin/api/v1/test/elevation";
 const MUTATION: &str = "/admin/api/v1/test/sessions/target/revoke";
 
+static DATABASES: SqliteTestFixture = SqliteTestFixture::new("admin_elevation");
+
+enum FixtureDirectory {
+    Sqlite(TestDatabase),
+    File(tempfile::TempDir),
+}
+
 struct Fixture {
     state: Arc<SharedState<AnyRepository>>,
-    dir: tempfile::TempDir,
+    directory: FixtureDirectory,
     location: String,
     source: Session,
     admin: Admin,
@@ -37,16 +48,19 @@ struct Fixture {
 
 impl Fixture {
     async fn new(sqlite: bool, config: QidConfig, binding: Option<&str>) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir
-            .path()
-            .join(if sqlite { "repo.db" } else { "repo.json" });
-        let location = if sqlite {
-            format!("sqlite:{}", path.display())
+        let (directory, path, location, mut repo) = if sqlite {
+            let db = DATABASES.repository().await;
+            let path = db.dir().join("test.db");
+            let location = format!("sqlite:{}", path.display());
+            let repo = AnyRepository::Sql(db.repo().clone());
+            (FixtureDirectory::Sqlite(db), path, location, repo)
         } else {
-            path.to_str().unwrap().into()
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("repo.json");
+            let location = path.to_str().unwrap().to_owned();
+            let repo = AnyRepository::connect(&location).await.unwrap();
+            (FixtureDirectory::File(dir), path, location, repo)
         };
-        let mut repo = AnyRepository::connect(&location).await.unwrap();
         for realm in ["test", "other", "unconfigured"] {
             repo.create_realm(
                 &"tenant".into(),
@@ -143,7 +157,7 @@ impl Fixture {
         let state = Arc::new(SharedState::new(config, Arc::new(repo), signer, json!({})).unwrap());
         Self {
             state,
-            dir,
+            directory,
             location,
             source,
             admin,
@@ -232,11 +246,11 @@ impl Fixture {
         let Ok(repo) = Arc::try_unwrap(repo) else {
             panic!("repository still referenced")
         };
-        match repo {
-            AnyRepository::Sql(repo) => repo.close().await,
-            AnyRepository::File(repo) => drop(repo),
+        drop(repo);
+        match self.directory {
+            FixtureDirectory::Sqlite(db) => db.close().await,
+            FixtureDirectory::File(dir) => dir.close().unwrap(),
         }
-        self.dir.close().unwrap();
     }
 }
 

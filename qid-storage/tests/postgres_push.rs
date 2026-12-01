@@ -849,6 +849,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         .await
         .unwrap();
     }
+    let truncated_department = department.split('\0').next().unwrap().to_owned();
     let (total, page) = repo
         .list_filtered_scim_users(
             &realm,
@@ -861,6 +862,17 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     assert_eq!(total, 2);
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].id, format!("{suffix}-user-b"));
+    let (total, page) = repo
+        .list_filtered_scim_users(
+            &realm,
+            &ScimUserFilter::Enterprise(ScimEnterpriseAttribute::Department, truncated_department),
+            0,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(total, 0);
+    assert!(page.is_empty());
 
     for (id, owner, name) in [
         (format!("{suffix}-group-b"), realm.clone(), "Research"),

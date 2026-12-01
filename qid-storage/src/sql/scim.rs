@@ -251,14 +251,16 @@ impl ScimRepository for SqlRepository {
             ScimUserFilter::Enterprise(attribute, value) => {
                 let key = attribute.key();
                 let (predicate, value) = match self.database_kind {
-                    SqlDatabaseKind::Sqlite => (
-                        format!(
+                    SqlDatabaseKind::Sqlite => {
+                        // Keep the SCIM string JSON-encoded: json_extract may truncate
+                        // a string after an embedded NUL on supported SQLite versions.
+                        let predicate = format!(
                             "CASE WHEN json_valid(enterprise_json) THEN \
-                         CASE WHEN json_type(enterprise_json, '$.{key}') = 'text' \
-                         THEN json_extract(enterprise_json, '$.{key}') END END = $2 COLLATE BINARY"
-                        ),
-                        std::borrow::Cow::Borrowed(value.as_str()),
-                    ),
+                             enterprise_json -> '$.{key}' END COLLATE BINARY = $2"
+                        );
+                        let value = serde_json::Value::String(value.clone()).to_string();
+                        (predicate, value)
+                    }
                     SqlDatabaseKind::Postgres => {
                         // JSON strings can contain a NUL, even though PostgreSQL jsonb
                         // cannot. Reversibly encode U+0000/U+0001 as U+0001 + '0'/'1'
@@ -271,17 +273,14 @@ impl ScimRepository for SqlRepository {
                             = CAST($2 AS jsonb)"#
                         );
                         let value = value.replace('\u{1}', "\u{1}1").replace('\0', "\u{1}0");
-                        (
-                            predicate,
-                            std::borrow::Cow::Owned(serde_json::Value::String(value).to_string()),
-                        )
+                        (predicate, serde_json::Value::String(value).to_string())
                     }
                 };
                 self.filtered_scim_page::<ScimUserRow, _, _>(
                     TABLE,
                     &predicate,
                     realm_id,
-                    value.as_ref(),
+                    value.as_str(),
                     offset,
                     limit,
                 )

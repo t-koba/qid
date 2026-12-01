@@ -2952,6 +2952,14 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
             ),
             Some("d"),
         ),
+        (
+            "Users",
+            format!(
+                "enterprise.department eq {}",
+                json!(department.split('\0').next().unwrap())
+            ),
+            None,
+        ),
         ("Users", r#"enterprise.department eq "42""#.into(), None),
         (
             "Users",

@@ -1,0 +1,3 @@
+# Test-only independent RADIUS wire implementation and its dependency.
+pyrad==2.6.0
+netaddr==1.3.0

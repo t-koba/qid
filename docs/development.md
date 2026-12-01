@@ -287,6 +287,26 @@ When adding a new HTTP route:
 4. Update [http-api.md](http-api.md).
 5. Update config samples if the route requires new config.
 
+## Independent RADIUS UDP Client
+
+The Linux `all-features` CI job uses **pyrad 2.6.0** (BSD-3-Clause) as a
+Python test-only dependency. To run the same ignored test with Python 3.10+
+(CI uses 3.12), run these commands in an activated virtual environment:
+
+```bash
+python3 -m pip install -r qid-network/tests/radius/requirements.txt
+cargo test -p qid-network --locked --test radius_pyrad independent_pyrad_client -- --ignored --exact --nocapture
+```
+
+The fixture uses ephemeral loopback UDP sockets to exercise the `qid-network`
+handlers. It checks non-EAP username Access-Accept with a client-generated
+Message-Authenticator and no reply without it; Accounting-Response without
+Message-Authenticator and no reply to an Accounting-Request carrying it; and
+CoA-ACK and Disconnect-ACK with and without Message-Authenticator in the
+request. pyrad verifies the response identifiers and authenticators, and the
+fixture checks response codes. This tests packet handling, not generic NAS
+interoperability, EAP methods, or end-to-end dynamic authorization.
+
 ## Independent Bouncy Castle TLS Client
 
 `qid-tls/tests/bctls_v2_interop.rs` drives `ci/bctls/V2Client.java` through

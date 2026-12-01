@@ -1,0 +1,83 @@
+use qid_core::error::QidError;
+use qid_network::{RadiusCode, server, server::RadiusAccessDecision};
+use std::{io, time::Duration};
+use tokio::{net::UdpSocket, process::Command, time::timeout};
+
+const SECRET: &str = "synthetic-radius-fixture-secret";
+
+#[tokio::test]
+#[ignore = "Linux CI installs the pinned pyrad client before running this test"]
+async fn independent_pyrad_client() -> Result<(), Box<dyn std::error::Error>> {
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let port = socket.local_addr()?.port().to_string();
+    let client = async {
+        let status = Command::new("python3")
+            .args(["-E", "-c", include_str!("radius/client.py"), &port, SECRET])
+            .kill_on_drop(true)
+            .status()
+            .await?;
+        assert!(status.success(), "pyrad fixture exited with {status}");
+        Ok(())
+    };
+    timeout(Duration::from_secs(15), async {
+        tokio::try_join!(serve_fixture(&socket), client)
+    })
+    .await??;
+    Ok(())
+}
+
+async fn serve_fixture(socket: &UdpSocket) -> io::Result<()> {
+    use RadiusCode::*;
+    let mut buf = [0; 4096];
+    for (code, accepted) in [
+        (AccessRequest, true),
+        (AccessRequest, false),
+        (AccountingRequest, true),
+        (AccountingRequest, false),
+        (CoARequest, true),
+        (CoARequest, true),
+        (DisconnectRequest, true),
+        (DisconnectRequest, true),
+    ] {
+        let (len, peer) = socket.recv_from(&mut buf).await?;
+        let request = &buf[..len];
+        assert_eq!(request.first(), Some(&code.as_byte()));
+        let request = request.to_vec();
+        let secret = SECRET.as_bytes();
+        let result = match code {
+            AccessRequest => {
+                server::handle_radius_access_request_with_authorizer(
+                    socket,
+                    peer,
+                    request,
+                    secret,
+                    &|name, _| {
+                        assert_eq!(name, "radius-fixture");
+                        RadiusAccessDecision::Accept {
+                            reply_message: "fixture accepted".into(),
+                            session_timeout_seconds: None,
+                        }
+                    },
+                )
+                .await
+            }
+            AccountingRequest => {
+                server::handle_radius_accounting_request(socket, peer, request, secret).await
+            }
+            CoARequest | DisconnectRequest => {
+                server::handle_radius_coa_request(socket, peer, request, secret).await
+            }
+            _ => unreachable!(),
+        };
+        assert!(
+            matches!(
+                (code, accepted, &result),
+                (_, true, Ok(()))
+                    | (AccessRequest, false, Err(QidError::Unauthorized { .. }))
+                    | (AccountingRequest, false, Err(QidError::BadRequest { .. }))
+            ),
+            "unexpected handler result for {code:?} (expected acceptance: {accepted}): {result:?}"
+        );
+    }
+    Ok(())
+}

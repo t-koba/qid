@@ -150,7 +150,35 @@ fn process_radius_access_request(
         &request.authenticator,
         true,
     )?;
-    let eap_identifier = eap_request_identifier(&request)?;
+    let eap_frame = eap_request_frame(&request)?;
+    let eap_identifier = match eap_frame {
+        Some(frame) if frame.code == EapCode::Request => {
+            // RFC 3579 §2.6.2: role reversal is unsupported. Return the
+            // recommended EAP-Response/Nak with no preferred method.
+            let nak = vec![
+                EapCode::Response.as_byte(),
+                frame.identifier,
+                0,
+                6,
+                crate::EapMethod::Nak.as_byte(),
+                0,
+            ];
+            return encode_radius_response(
+                request.identifier,
+                &request.authenticator,
+                RadiusCode::AccessReject,
+                vec![(attrs::EAP_MESSAGE, nak)],
+                shared_secret,
+            );
+        }
+        Some(frame) if frame.code == EapCode::Response => Some(frame.identifier),
+        Some(_) => {
+            return Err(QidError::BadRequest {
+                message: "Access-Request EAP-Message must contain EAP-Response".to_string(),
+            });
+        }
+        None => None,
+    };
     let user_name = request
         .attributes
         .iter()
@@ -254,7 +282,7 @@ pub async fn handle_radius_coa_request(
     Ok(())
 }
 
-fn eap_request_identifier(request: &RadiusPacket<'_>) -> QidResult<Option<u8>> {
+fn eap_request_frame(request: &RadiusPacket<'_>) -> QidResult<Option<EapFrame>> {
     let mut eap = Vec::new();
     let mut found_eap = false;
     let mut ended_eap = false;
@@ -274,7 +302,7 @@ fn eap_request_identifier(request: &RadiusPacket<'_>) -> QidResult<Option<u8>> {
     if !found_eap {
         return Ok(None);
     }
-    Ok(Some(parse_complete_eap_frame(&eap)?.identifier))
+    Ok(Some(parse_complete_eap_frame(&eap)?))
 }
 
 fn parse_complete_eap_frame(eap: &[u8]) -> QidResult<EapFrame> {
@@ -992,6 +1020,49 @@ mod tests {
         })?;
         assert_eq!(code, RadiusCode::AccessReject);
         assert_eq!(attributes[0].0, attrs::REPLY_MESSAGE);
+        Ok(())
+    }
+
+    #[test]
+    fn eap_request_role_reversal_gets_authenticated_no_preference_nak() -> QidResult<()> {
+        let eap_request = [1, 31, 0, 5, 1];
+        let request = signed_access_request_with_attributes(vec![RadiusAttribute {
+            kind: attrs::EAP_MESSAGE,
+            value: &eap_request,
+        }])?;
+        let answer = handle_radius_access_request_bytes_with_authorizer(
+            &request,
+            TEST_SECRET,
+            TEST_CONTEXT,
+            &|_, _, _| panic!("role reversal must not reach the authorizer"),
+        )?;
+        let (response, wire) = parse_radius_packet_with_wire(&answer)?;
+        assert_eq!(response.code, RadiusCode::AccessReject);
+        assert_eq!(response.attributes[0].kind, attrs::EAP_MESSAGE);
+        assert_eq!(response.attributes[0].value, [2, 31, 0, 6, 3, 0]);
+        verify_request_message_authenticator(TEST_SECRET, wire, &response, &[0x42; 16], true)?;
+        assert_eq!(
+            response.authenticator,
+            radius_authenticator(TEST_SECRET, wire, &[0x42; 16])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn eap_outcomes_are_not_valid_access_request_input() -> QidResult<()> {
+        for frame in [[3, 31, 0, 4], [4, 31, 0, 4]] {
+            let request = signed_access_request_with_attributes(vec![RadiusAttribute {
+                kind: attrs::EAP_MESSAGE,
+                value: &frame,
+            }])?;
+            let result = handle_radius_access_request_bytes_with_authorizer(
+                &request,
+                TEST_SECRET,
+                TEST_CONTEXT,
+                &|_, _, _| panic!("EAP outcome must not reach the authorizer"),
+            );
+            assert!(matches!(result, Err(QidError::BadRequest { .. })));
+        }
         Ok(())
     }
 

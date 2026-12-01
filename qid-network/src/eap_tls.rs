@@ -1,6 +1,12 @@
-//! EAP-TLS (Type 13) method data and fragmentation.
+//! EAP-TLS (Type 13) method data, fragmentation, and TLS handshake support.
+
+use std::io::{self, Write};
+use std::sync::Arc;
 
 use qid_core::error::{QidError, QidResult};
+use rustls::server::{NoServerSessionStorage, ProducesTickets};
+use rustls::{HandshakeKind, NoKeyLog, ProtocolVersion, ServerConfig, ServerConnection};
+use zeroize::Zeroizing;
 
 use crate::{EapCode, EapFrame, EapMethod};
 
@@ -270,6 +276,268 @@ impl EapTlsReassembler {
     }
 }
 
+/// TLS bytes to send to the peer and the local TLS handshake status, not EAP success.
+pub struct EapTlsHandshakeStep {
+    pub tls_output: Vec<u8>,
+    pub handshake_complete: bool,
+}
+
+/// Fatal EAP-TLS failure. `tls_output` contains Rustls's queued TLS alert when
+/// one was generated; a caller must send it, then terminate the EAP exchange.
+#[derive(Debug)]
+pub struct EapTlsFatal {
+    pub error: QidError,
+    pub tls_output: Vec<u8>,
+}
+
+impl std::fmt::Display for EapTlsFatal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+
+impl std::error::Error for EapTlsFatal {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+/// Drives a full, mutually authenticated TLS handshake without a transport.
+/// Does not implement EAP framing, pacing, timeouts, or the EAP result exchange
+/// (including the TLS 1.3 protected success indication).
+pub struct EapTlsServerSession {
+    connection: Option<ServerConnection>,
+    max_input_len: usize,
+    max_output_len: usize,
+}
+
+impl EapTlsServerSession {
+    /// The supplied config is trusted to set the server identity, client trust,
+    /// and protocol versions. A handshake without client authentication is
+    /// rejected even if the configured verifier allows clients without a certificate.
+    /// Limits apply to the TLS input and aggregate output of each `process` call.
+    pub fn new(
+        config: &ServerConfig,
+        max_input_len: usize,
+        max_output_len: usize,
+    ) -> QidResult<Self> {
+        if max_input_len == 0 || max_output_len == 0 {
+            return Err(QidError::Config {
+                message: "EAP-TLS input and output limits must be nonzero".into(),
+            });
+        }
+        let mut config = config.clone();
+        config.session_storage = Arc::new(NoServerSessionStorage {});
+        config.ticketer = Arc::new(NoTickets);
+        config.send_tls13_tickets = 0;
+        config.max_tls13_tickets = 0;
+        config.max_early_data_size = 0;
+        config.key_log = Arc::new(NoKeyLog {});
+        config.enable_secret_extraction = false;
+        let connection =
+            ServerConnection::new(Arc::new(config)).map_err(|error| QidError::Config {
+                message: format!("invalid EAP-TLS server configuration: {error}"),
+            })?;
+        Ok(Self {
+            connection: Some(connection),
+            max_input_len,
+            max_output_len,
+        })
+    }
+
+    /// Consumes a TLS byte chunk, which may span or split records. An empty
+    /// chunk does not signal EOF. This handshake driver accepts no application
+    /// data. An error discards the session; fatal TLS alerts are returned in
+    /// [`EapTlsFatal::tls_output`].
+    pub fn process(&mut self, mut input: &[u8]) -> Result<EapTlsHandshakeStep, EapTlsFatal> {
+        let fail = |message: String| EapTlsFatal {
+            error: bad_request(&message),
+            tls_output: Vec::new(),
+        };
+        let mut connection = self
+            .connection
+            .take()
+            .ok_or_else(|| fail("EAP-TLS session has failed".to_string()))?;
+        if input.len() > self.max_input_len {
+            return Err(fail("EAP-TLS input exceeds size limit".to_string()));
+        }
+        let mut output_len = 0;
+        while !input.is_empty() {
+            let read = connection
+                .read_tls(&mut input)
+                .map_err(|error| fail(format!("could not read EAP-TLS input: {error}")))?;
+            if read == 0 {
+                return Err(fail("EAP-TLS input was not consumed".to_string()));
+            }
+            let state = match connection.process_new_packets() {
+                Ok(state) => state,
+                Err(error) => {
+                    let message = format!("EAP-TLS handshake failed: {error}");
+                    // Rustls queues a fatal alert for protocol errors. Drain it
+                    // with the same bound as normal handshake output; never
+                    // return a partial TLS record if the bound is too small.
+                    let mut writer = BoundedWriter::new(self.max_output_len);
+                    let output_error = connection
+                        .wants_write()
+                        .then(|| connection.write_tls(&mut writer).err())
+                        .flatten();
+                    let tls_output = if output_error.is_none() {
+                        writer.into_inner()
+                    } else {
+                        Vec::new()
+                    };
+                    let message = match output_error {
+                        Some(error) => {
+                            format!("{message}; could not send fatal TLS alert: {error}")
+                        }
+                        None => message,
+                    };
+                    return Err(EapTlsFatal {
+                        error: bad_request(&message),
+                        tls_output,
+                    });
+                }
+            };
+            if state.peer_has_closed() || state.plaintext_bytes_to_read() != 0 {
+                return Err(fail(
+                    "unexpected closure or application data in EAP-TLS handshake".to_string(),
+                ));
+            }
+            output_len = state.tls_bytes_to_write();
+            if output_len > self.max_output_len {
+                return Err(fail("EAP-TLS output exceeds size limit".to_string()));
+            }
+        }
+        let handshake_complete = !connection.is_handshaking();
+        if handshake_complete
+            && !(matches!(
+                connection.handshake_kind(),
+                Some(HandshakeKind::Full | HandshakeKind::FullWithHelloRetryRequest)
+            ) && connection
+                .peer_certificates()
+                .is_some_and(|chain| !chain.is_empty()))
+        {
+            return Err(EapTlsFatal {
+                error: QidError::Unauthorized {
+                    message: "EAP-TLS requires a full handshake with client authentication".into(),
+                },
+                tls_output: Vec::new(),
+            });
+        }
+        let mut tls_output = Vec::with_capacity(output_len);
+        while connection.wants_write() {
+            connection
+                .write_tls(&mut tls_output)
+                .map_err(|error| fail(format!("could not write EAP-TLS output: {error}")))?;
+        }
+        if tls_output.len() > self.max_output_len {
+            return Err(fail("EAP-TLS output exceeds size limit".to_string()));
+        }
+        self.connection = Some(connection);
+        Ok(EapTlsHandshakeStep {
+            tls_output,
+            handshake_complete,
+        })
+    }
+
+    /// True once a failed process call discarded the TLS connection.
+    pub fn is_failed(&self) -> bool {
+        self.connection.is_none()
+    }
+
+    /// Exports only the MSK, after `process` reports a completed handshake.
+    pub fn export_msk(&self) -> QidResult<Zeroizing<[u8; 64]>> {
+        // `process` retains completed connections only after all checks pass.
+        let connection = self
+            .connection
+            .as_ref()
+            .filter(|connection| !connection.is_handshaking())
+            .ok_or_else(|| bad_request("no authenticated EAP-TLS handshake"))?;
+        // RFC 5216 §2.3 / RFC 5705, and RFC 9190 §2.3 (context is EAP Type 13).
+        let (label, context): (&[u8], Option<&[u8]>) = match connection.protocol_version() {
+            Some(ProtocolVersion::TLSv1_2) => (b"client EAP encryption", None),
+            Some(ProtocolVersion::TLSv1_3) => (b"EXPORTER_EAP_TLS_Key_Material", Some(&[0x0d])),
+            _ => return Err(bad_request("unsupported EAP-TLS protocol version")),
+        };
+        let mut key_material = Zeroizing::new([0; 128]);
+        connection
+            .export_keying_material(&mut key_material[..], label, context)
+            .map_err(|error| QidError::Internal {
+                message: format!("could not export EAP-TLS key material: {error}"),
+            })?;
+        let mut msk = Zeroizing::new([0; 64]);
+        msk.copy_from_slice(&key_material[..64]);
+        Ok(msk)
+    }
+}
+
+struct BoundedWriter {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(limit.min(4096)),
+            limit,
+        }
+    }
+
+    fn into_inner(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+impl Write for BoundedWriter {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        if input.is_empty() {
+            return Ok(0);
+        }
+        let available = self.limit.saturating_sub(self.bytes.len());
+        if available == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "EAP-TLS output exceeds size limit",
+            ));
+        }
+        if input.len() > available {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "EAP-TLS output exceeds size limit",
+            ));
+        }
+        self.bytes.extend_from_slice(input);
+        Ok(input.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// Rustls's disabled stateless ticketer isn't public.
+#[derive(Debug)]
+struct NoTickets;
+
+impl ProducesTickets for NoTickets {
+    fn enabled(&self) -> bool {
+        false
+    }
+
+    fn lifetime(&self) -> u32 {
+        0
+    }
+
+    fn encrypt(&self, _: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn decrypt(&self, _: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+}
+
 fn validate_length(len: usize, total_len: usize, more_fragments: bool) -> QidResult<()> {
     if (more_fragments && len < total_len) || (!more_fragments && len == total_len) {
         Ok(())
@@ -476,6 +744,104 @@ mod tests {
             .collect::<QidResult<Vec<_>>>()?;
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].length, u16::MAX);
+        Ok(())
+    }
+
+    #[test]
+    fn tls_protocol_error_emits_fatal_alert_and_is_terminal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use rustls::crypto::aws_lc_rs::default_provider;
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use rustls::version::TLS13;
+
+        let provider = Arc::new(default_provider());
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()])?;
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        let key = rcgen::KeyPair::generate()?;
+        let cert = params.self_signed(&key)?;
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&TLS13])?
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )?;
+        const LIMIT: usize = 16 * 1024;
+        // Invalid content type: Rustls rejects it as a corrupt message and
+        // queues a fatal `decode_error` alert (RFC 9190 section 2.1.4).
+        let invalid: &[u8] = &[0, 3, 3, 0, 1, 0];
+
+        let mut session = EapTlsServerSession::new(&server_config, LIMIT, LIMIT)?;
+        let failure = match session.process(invalid) {
+            Ok(_) => return Err("invalid TLS handshake succeeded".into()),
+            Err(failure) => failure,
+        };
+        if failure.tls_output.is_empty() {
+            return Err(format!(
+                "limitation: rustls did not queue a fatal alert for {failure:?}; \
+                 cannot satisfy RFC 9190 section 2.1.4 for this input"
+            )
+            .into());
+        }
+        let alert = failure.tls_output.as_slice();
+        assert!(alert.len() >= 7, "alert record too short: {alert:02x?}");
+        assert_eq!(alert[0], 0x15, "expected TLS alert record: {alert:02x?}");
+        assert_eq!(alert[1], 0x03, "unexpected alert version: {alert:02x?}");
+        let record_len = u16::from_be_bytes([alert[3], alert[4]]) as usize;
+        assert_eq!(
+            record_len,
+            alert.len() - 5,
+            "alert length mismatch: {alert:02x?}"
+        );
+        assert_eq!(alert[5], 0x02, "alert must be fatal: {alert:02x?}");
+        assert_ne!(
+            alert[6], 0x00,
+            "alert description must be set: {alert:02x?}"
+        );
+        assert!(
+            session.is_failed(),
+            "session must be terminal after TLS error"
+        );
+        assert!(
+            session.export_msk().is_err(),
+            "MSK must not export after TLS error"
+        );
+        assert!(
+            session.process(invalid).is_err(),
+            "terminal session must reject further input"
+        );
+
+        // Bounds errors stay fail-closed without a TLS alert to send.
+        let mut bounds = EapTlsServerSession::new(&server_config, 4, LIMIT)?;
+        let oversized = [0u8; 5];
+        let failure = match bounds.process(&oversized) {
+            Ok(_) => return Err("oversized input succeeded".into()),
+            Err(failure) => failure,
+        };
+        assert!(
+            failure.tls_output.is_empty(),
+            "bounds error must not emit a TLS alert"
+        );
+        assert!(bounds.is_failed());
+        assert!(bounds.export_msk().is_err());
+
+        // The output cap applies to fatal alerts too; an undersized cap must
+        // not leak a truncated TLS record to the caller.
+        let mut output_bounds = EapTlsServerSession::new(&server_config, LIMIT, 4)?;
+        let failure = match output_bounds.process(invalid) {
+            Ok(_) => return Err("invalid TLS handshake succeeded".into()),
+            Err(failure) => failure,
+        };
+        assert!(failure.tls_output.is_empty());
+        assert!(
+            failure
+                .error
+                .to_string()
+                .contains("output exceeds size limit")
+        );
+        assert!(output_bounds.is_failed());
         Ok(())
     }
 }

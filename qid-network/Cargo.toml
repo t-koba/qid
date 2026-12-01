@@ -25,7 +25,6 @@ rustls = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = { workspace = true }
 spki = { workspace = true }
 thiserror = "1"
 tokio = { workspace = true, features = ["net", "rt", "sync"] }

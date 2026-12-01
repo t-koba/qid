@@ -4191,7 +4191,6 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "spki 0.7.3",
  "thiserror 1.0.69",
  "tokio",

@@ -5,7 +5,7 @@
 //! authentication for the three protocols called out in INTEROP §3's
 //! network-aaa profile:
 //!
-//!   * RADIUS (RFC 2865) — UDP transport, shared-secret MAC.
+//!   * RADIUS (RFC 2865) — UDP transport, shared-secret authenticators.
 //!   * EAP (RFC 3748) — generic frame used inside RADIUS (RFC 3579).
 //!   * TACACS+ (RFC 8907) — TCP transport, per-session MD5 hashing.
 //!
@@ -18,7 +18,6 @@
 use hmac::{Hmac, Mac};
 use md5::{Digest, Md5};
 use qid_core::error::{QidError, QidResult};
-use sha2::Sha256;
 
 #[cfg(feature = "quic")]
 pub mod quic;
@@ -27,7 +26,8 @@ pub mod capport;
 pub mod radius_tls;
 pub mod server;
 
-type HmacSha256 = Hmac<Sha256>;
+const RADIUS_HEADER_LEN: usize = 20;
+const RADIUS_MAX_PACKET_LEN: usize = 4096;
 
 /// RADIUS (RFC 2865) packet codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,9 +59,9 @@ impl RadiusCode {
             Self::CoARequest => 43,
             Self::CoAACK => 44,
             Self::CoANAK => 45,
-            Self::DisconnectRequest => 46,
-            Self::DisconnectACK => 47,
-            Self::DisconnectNAK => 48,
+            Self::DisconnectRequest => 40,
+            Self::DisconnectACK => 41,
+            Self::DisconnectNAK => 42,
             Self::Other(code) => code,
         }
     }
@@ -77,9 +77,9 @@ impl RadiusCode {
             43 => Self::CoARequest,
             44 => Self::CoAACK,
             45 => Self::CoANAK,
-            46 => Self::DisconnectRequest,
-            47 => Self::DisconnectACK,
-            48 => Self::DisconnectNAK,
+            40 => Self::DisconnectRequest,
+            41 => Self::DisconnectACK,
+            42 => Self::DisconnectNAK,
             other => Self::Other(other),
         }
     }
@@ -101,24 +101,28 @@ pub struct RadiusAttribute<'a> {
     pub value: &'a [u8],
 }
 
-/// Parse a RADIUS packet (without the response authenticator, which
-/// callers compute separately).
+/// Parse a RADIUS packet, ignoring padding beyond the declared Length.
 pub fn parse_radius_packet(bytes: &[u8]) -> QidResult<RadiusPacket<'_>> {
-    if bytes.len() < 20 {
+    parse_radius_packet_with_wire(bytes).map(|(packet, _)| packet)
+}
+
+fn parse_radius_packet_with_wire(bytes: &[u8]) -> QidResult<(RadiusPacket<'_>, &[u8])> {
+    if bytes.len() < RADIUS_HEADER_LEN {
         return Err(QidError::BadRequest {
             message: "RADIUS packet is shorter than 20 bytes".to_string(),
         });
     }
     let length = u16::from_be_bytes([bytes[2], bytes[3]]) as usize;
-    if bytes.len() < length {
+    if !(RADIUS_HEADER_LEN..=RADIUS_MAX_PACKET_LEN).contains(&length) || length > bytes.len() {
         return Err(QidError::BadRequest {
-            message: format!("RADIUS packet is shorter than declared length {length}"),
+            message: format!("invalid RADIUS packet length {length}"),
         });
     }
+    let bytes = &bytes[..length];
     let mut authenticator = [0u8; 16];
-    authenticator.copy_from_slice(&bytes[4..20]);
+    authenticator.copy_from_slice(&bytes[4..RADIUS_HEADER_LEN]);
     let mut attributes = Vec::new();
-    let mut cursor = 20;
+    let mut cursor = RADIUS_HEADER_LEN;
     while cursor < length {
         if cursor + 2 > length {
             return Err(QidError::BadRequest {
@@ -136,12 +140,15 @@ pub fn parse_radius_packet(bytes: &[u8]) -> QidResult<RadiusPacket<'_>> {
         attributes.push(RadiusAttribute { kind, value });
         cursor += attr_len;
     }
-    Ok(RadiusPacket {
-        code: RadiusCode::from_byte(bytes[0]),
-        identifier: bytes[1],
-        authenticator,
-        attributes,
-    })
+    Ok((
+        RadiusPacket {
+            code: RadiusCode::from_byte(bytes[0]),
+            identifier: bytes[1],
+            authenticator,
+            attributes,
+        },
+        bytes,
+    ))
 }
 
 /// Encode a RADIUS packet (header + authenticator + attributes).
@@ -151,7 +158,7 @@ pub fn encode_radius_packet(packet: &RadiusPacket<'_>) -> Vec<u8> {
         .iter()
         .map(|attr| attr.value.len() + 2)
         .sum();
-    let total_len = 20 + body_len;
+    let total_len = RADIUS_HEADER_LEN + body_len;
     let mut buf = Vec::with_capacity(total_len);
     buf.push(packet.code.as_byte());
     buf.push(packet.identifier);
@@ -165,41 +172,34 @@ pub fn encode_radius_packet(packet: &RadiusPacket<'_>) -> Vec<u8> {
     buf
 }
 
-fn hmac_init_error(_: hmac::digest::InvalidLength) -> QidError {
-    QidError::Internal {
-        message: "HMAC initialization failed".into(),
-    }
+/// RFC 2865 §3, RFC 2866 §4.1–4.2, and RFC 5176 §2.3.
+/// Substitute zeros for a signed request, or the original authenticator for a response.
+fn radius_authenticator(secret: &[u8], packet: &[u8], header_authenticator: &[u8; 16]) -> [u8; 16] {
+    let mut md5 = Md5::new();
+    md5.update(&packet[..4]);
+    md5.update(header_authenticator);
+    md5.update(&packet[RADIUS_HEADER_LEN..]);
+    md5.update(secret);
+    md5.finalize().into()
 }
 
-/// Compute the first 16 bytes of HMAC-SHA256(secret, request_authenticator || body) as a response authenticator.
-/// Initialization errors are returned; SHA-256 replaces the RFC 2865 MD5 construction.
-pub fn radius_response_authenticator(
+/// RFC 3579 §3.2: HMAC-MD5 with a zeroed Message-Authenticator value.
+/// A response substitutes the original Request Authenticator in the header.
+fn radius_message_authenticator(
     secret: &[u8],
-    request_authenticator: &[u8; 16],
-    body: &[u8],
+    packet: &[u8],
+    header_authenticator: &[u8; 16],
+    offset: usize,
 ) -> QidResult<[u8; 16]> {
-    let mut mac = HmacSha256::new_from_slice(secret).map_err(hmac_init_error)?;
-    mac.update(request_authenticator);
-    mac.update(body);
-    let result = mac.finalize().into_bytes();
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&result[..16]);
-    Ok(out)
-}
-
-/// Verify a RADIUS request authenticator with HMAC-SHA256; mismatches return false and initialization errors are returned.
-pub fn verify_radius_request_authenticator(
-    secret: &[u8],
-    packet: &RadiusPacket<'_>,
-    body: &[u8],
-) -> QidResult<bool> {
-    let mut mac = HmacSha256::new_from_slice(secret).map_err(hmac_init_error)?;
-    mac.update(body);
-    let result = mac.finalize().into_bytes();
-    let mut expected = [0u8; 16];
-    expected.copy_from_slice(&result[..16]);
-    let matches = qid_core::util::constant_time_eq(expected, packet.authenticator);
-    Ok(matches)
+    let mut mac = Hmac::<Md5>::new_from_slice(secret).map_err(|_| QidError::Internal {
+        message: "HMAC initialization failed".into(),
+    })?;
+    mac.update(&packet[..4]);
+    mac.update(header_authenticator);
+    mac.update(&packet[RADIUS_HEADER_LEN..offset]);
+    mac.update(&[0; 16]);
+    mac.update(&packet[offset + 16..]);
+    Ok(mac.finalize().into_bytes().into())
 }
 
 /// RADIUS attribute numbers used by qid-network.
@@ -571,39 +571,6 @@ pub fn tacacs_deobfuscate_body(
     sequence_number: u8,
 ) -> QidResult<Vec<u8>> {
     tacacs_obfuscate_body(body, key, session_id, version, sequence_number)
-}
-
-/// Compute the RADIUS Message-Authenticator (RFC 3579 §3.2, RADIUS/1.1)
-/// using HMAC-SHA256 keyed by the shared secret.
-pub fn radius_message_authenticator(secret: &[u8], packet: &[u8]) -> QidResult<[u8; 32]> {
-    let mut mac = HmacSha256::new_from_slice(secret).map_err(hmac_init_error)?;
-    mac.update(packet);
-    let result = mac.finalize().into_bytes();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&result);
-    Ok(out)
-}
-
-/// Verify the RADIUS Message-Authenticator by replacing the
-/// authenticator in `packet` with zeros, recomputing the HMAC-SHA256, and
-/// comparing it with the supplied value.
-pub fn verify_radius_message_authenticator(
-    secret: &[u8],
-    packet_with_authenticator: &[u8],
-    authenticator_offset: usize,
-    expected: &[u8; 32],
-) -> QidResult<bool> {
-    if packet_with_authenticator.len() < authenticator_offset + 32 {
-        return Err(QidError::BadRequest {
-            message: "RADIUS Message-Authenticator is outside the packet".to_string(),
-        });
-    }
-    let mut packet = packet_with_authenticator.to_vec();
-    for byte in &mut packet[authenticator_offset..authenticator_offset + 32] {
-        *byte = 0;
-    }
-    let computed = radius_message_authenticator(secret, &packet)?;
-    Ok(qid_core::util::constant_time_eq(computed, expected))
 }
 
 /// Compute the TACACS+ per-packet checksum per RFC 8907 §4.3.

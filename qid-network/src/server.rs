@@ -21,9 +21,11 @@ use qid_core::error::{QidError, QidResult};
 use std::sync::Arc;
 
 use crate::{
-    EapCode, RadiusCode, RadiusPacket, parse_radius_packet, radius_response_authenticator,
-    verify_radius_message_authenticator,
+    EapCode, RADIUS_HEADER_LEN, RADIUS_MAX_PACKET_LEN, RadiusAttribute, RadiusCode, RadiusPacket,
+    encode_radius_packet, parse_eap_frame, parse_radius_packet_with_wire, radius_authenticator,
+    radius_message_authenticator,
 };
+use qid_core::util::constant_time_eq;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RadiusAccessDecision {
@@ -39,10 +41,9 @@ pub enum RadiusAccessDecision {
 pub type RadiusAccessAuthorizer =
     Arc<dyn Fn(&str, &RadiusPacket<'_>) -> RadiusAccessDecision + Send + Sync + 'static>;
 
-/// Handle a single RADIUS access-request packet. The handler
-/// validates the request authenticator, looks up the shared secret
-/// for the source peer, computes a deterministic access-accept or
-/// access-reject response, and signs the response authenticator.
+/// Handle a single RADIUS Access-Request using the supplied shared secret.
+/// Verify Message-Authenticator when present (required with EAP-Message),
+/// then return a signed Access-Accept or Access-Reject.
 pub async fn handle_radius_access_request(
     socket: &tokio::net::UdpSocket,
     peer: std::net::SocketAddr,
@@ -97,23 +98,24 @@ pub fn handle_radius_access_request_bytes_with_authorizer(
     shared_secret: &[u8],
     authorizer: &(dyn Fn(&str, &RadiusPacket<'_>) -> RadiusAccessDecision + Send + Sync),
 ) -> QidResult<Vec<u8>> {
-    let request = parse_radius_packet(request_bytes)?;
-    if !crate::verify_radius_request_authenticator(shared_secret, &request, request_bytes)? {
-        return Err(QidError::Unauthorized {
-            message: "RADIUS request authenticator mismatch".to_string(),
+    let (request, wire) = parse_radius_packet_with_wire(request_bytes)?;
+    if request.code != RadiusCode::AccessRequest {
+        return Err(QidError::BadRequest {
+            message: "not an Access-Request packet".to_string(),
         });
     }
-    // Verify Message-Authenticator (RFC 3579 §3.2 / RFC 7361) if present
-    let message_authenticator_offset = find_message_authenticator_offset(request_bytes);
-    if let Some(offset) = message_authenticator_offset {
-        let mut expected = [0u8; 32];
-        expected.copy_from_slice(&request_bytes[offset..offset + 32]);
-        if !verify_radius_message_authenticator(shared_secret, request_bytes, offset, &expected)? {
-            return Err(QidError::Unauthorized {
-                message: "RADIUS Message-Authenticator mismatch".to_string(),
-            });
-        }
-    }
+    // RFC 2865 §4.1: the Access-Request Authenticator is a client nonce, not a MAC.
+    verify_request_message_authenticator(
+        shared_secret,
+        wire,
+        &request,
+        &request.authenticator,
+        request
+            .attributes
+            .iter()
+            .any(|attr| attr.kind == attrs::EAP_MESSAGE),
+    )?;
+    let eap_identifier = eap_request_identifier(&request)?;
     let user_name = request
         .attributes
         .iter()
@@ -121,7 +123,8 @@ pub fn handle_radius_access_request_bytes_with_authorizer(
         .and_then(|attr| std::str::from_utf8(attr.value).ok())
         .unwrap_or("")
         .to_string();
-    let (code, attributes) = decide_radius_response(&user_name, &request, authorizer);
+    let (code, attributes) =
+        decide_radius_response(&user_name, &request, eap_identifier, authorizer);
     encode_radius_response(
         request.identifier,
         &request.authenticator,
@@ -140,28 +143,24 @@ pub async fn handle_radius_accounting_request(
     request_bytes: Vec<u8>,
     shared_secret: &[u8],
 ) -> QidResult<()> {
-    let request = parse_radius_packet(&request_bytes)?;
+    let (request, wire) = parse_radius_packet_with_wire(&request_bytes)?;
     if request.code != RadiusCode::AccountingRequest {
         return Err(QidError::BadRequest {
             message: "not an Accounting-Request packet".to_string(),
         });
     }
-    if !crate::verify_radius_request_authenticator(shared_secret, &request, &request_bytes)? {
-        return Err(QidError::Unauthorized {
-            message: "RADIUS accounting request authenticator mismatch".to_string(),
+    // RFC 2869 §5.19 / RFC 3579 §3.3: Message-Authenticator MUST NOT appear
+    // in Accounting-Request. Reject its presence before the MD5 check.
+    if request
+        .attributes
+        .iter()
+        .any(|attr| attr.kind == attrs::MESSAGE_AUTHENTICATOR)
+    {
+        return Err(QidError::BadRequest {
+            message: "Message-Authenticator is not permitted in Accounting-Request".to_string(),
         });
     }
-    // Verify Message-Authenticator if present
-    let message_authenticator_offset = find_message_authenticator_offset(&request_bytes);
-    if let Some(offset) = message_authenticator_offset {
-        let mut expected = [0u8; 32];
-        expected.copy_from_slice(&request_bytes[offset..offset + 32]);
-        if !verify_radius_message_authenticator(shared_secret, &request_bytes, offset, &expected)? {
-            return Err(QidError::Unauthorized {
-                message: "RADIUS accounting Message-Authenticator mismatch".to_string(),
-            });
-        }
-    }
+    verify_signed_request(shared_secret, wire, &request)?;
     // Build Accounting-Response
     let encoded = encode_radius_response(
         request.identifier,
@@ -188,17 +187,18 @@ pub async fn handle_radius_coa_request(
     request_bytes: Vec<u8>,
     shared_secret: &[u8],
 ) -> QidResult<()> {
-    let request = parse_radius_packet(&request_bytes)?;
+    let (request, wire) = parse_radius_packet_with_wire(&request_bytes)?;
     if request.code != RadiusCode::CoARequest && request.code != RadiusCode::DisconnectRequest {
         return Err(QidError::BadRequest {
             message: "not a CoA/Disconnect-Request packet".to_string(),
         });
     }
-    if !crate::verify_radius_request_authenticator(shared_secret, &request, &request_bytes)? {
-        return Err(QidError::Unauthorized {
-            message: "RADIUS CoA request authenticator mismatch".to_string(),
-        });
-    }
+    // RFC 5176 §3.4: Message-Authenticator is optional in CoA/Disconnect-Request.
+    // When present it is HMAC-MD5 over the packet with both the Authenticator
+    // field and the attribute value zeroed; it is inserted before the MD5
+    // Request Authenticator is computed, so validate it before the MD5 check.
+    verify_request_message_authenticator(shared_secret, wire, &request, &[0; 16], false)?;
+    verify_signed_request(shared_secret, wire, &request)?;
     let response_code = match request.code {
         RadiusCode::CoARequest => RadiusCode::CoAACK,
         _ => RadiusCode::DisconnectACK,
@@ -219,114 +219,247 @@ pub async fn handle_radius_coa_request(
     Ok(())
 }
 
+fn eap_request_identifier(request: &RadiusPacket<'_>) -> QidResult<Option<u8>> {
+    let eap: Vec<u8> = request
+        .attributes
+        .iter()
+        .filter(|attr| attr.kind == attrs::EAP_MESSAGE)
+        .flat_map(|attr| attr.value.iter().copied())
+        .collect();
+    if eap.is_empty() {
+        return Ok(None);
+    }
+    let frame = parse_eap_frame(&eap)?;
+    if usize::from(frame.length) != eap.len() {
+        return Err(QidError::BadRequest {
+            message: "EAP-Message contains bytes beyond its declared frame".to_string(),
+        });
+    }
+    Ok(Some(frame.identifier))
+}
+
 fn decide_radius_response(
     user_name: &str,
     request: &RadiusPacket,
+    eap_identifier: Option<u8>,
     authorizer: &(dyn Fn(&str, &RadiusPacket<'_>) -> RadiusAccessDecision + Send + Sync),
 ) -> (RadiusCode, Vec<(u8, Vec<u8>)>) {
-    if user_name.is_empty() {
-        return (
-            RadiusCode::AccessReject,
-            vec![(attrs::REPLY_MESSAGE, b"missing user-name".to_vec())],
-        );
-    }
-    match authorizer(user_name, request) {
-        RadiusAccessDecision::Accept {
-            reply_message,
-            session_timeout_seconds,
-        } => {
-            let mut attributes: Vec<(u8, Vec<u8>)> = Vec::new();
-            if let Some(timeout) = session_timeout_seconds {
-                // RFC 2865 §5.27: Session-Timeout is a 4-octet unsigned integer.
-                attributes.push((attrs::SESSION_TIMEOUT, timeout.to_be_bytes().to_vec()));
-            }
-            attributes.push((attrs::REPLY_MESSAGE, reply_message.into_bytes()));
-            for attr in &request.attributes {
-                if attr.kind == attrs::EAP_MESSAGE {
-                    let identifier = attr.value.get(1).copied().unwrap_or(0);
-                    attributes.push((
-                        attrs::EAP_MESSAGE,
-                        vec![EapCode::Success.as_byte(), identifier, 0, 4],
-                    ));
-                }
-            }
-            (RadiusCode::AccessAccept, attributes)
+    // RFC 3579 §3.1: an Access response that carries EAP-Message carries the
+    // EAP outcome and MUST NOT carry Reply-Message. Map the accept/reject
+    // decision to exactly one EAP-Success/EAP-Failure frame using the request
+    // EAP identifier; the required Message-Authenticator is added at encode
+    // time. Non-EAP behavior and the accept/reject decision are unchanged.
+    if let Some(eap_identifier) = eap_identifier {
+        if user_name.is_empty() {
+            return (
+                RadiusCode::AccessReject,
+                vec![(
+                    attrs::EAP_MESSAGE,
+                    vec![EapCode::Failure.as_byte(), eap_identifier, 0, 4],
+                )],
+            );
         }
-        RadiusAccessDecision::Reject { reply_message } => (
-            RadiusCode::AccessReject,
-            vec![(attrs::REPLY_MESSAGE, reply_message.into_bytes())],
-        ),
+        match authorizer(user_name, request) {
+            RadiusAccessDecision::Accept {
+                session_timeout_seconds,
+                ..
+            } => {
+                let mut attributes: Vec<(u8, Vec<u8>)> = Vec::new();
+                if let Some(timeout) = session_timeout_seconds {
+                    // RFC 2865 §5.27: Session-Timeout is a 4-octet unsigned integer.
+                    attributes.push((attrs::SESSION_TIMEOUT, timeout.to_be_bytes().to_vec()));
+                }
+                attributes.push((
+                    attrs::EAP_MESSAGE,
+                    vec![EapCode::Success.as_byte(), eap_identifier, 0, 4],
+                ));
+                (RadiusCode::AccessAccept, attributes)
+            }
+            RadiusAccessDecision::Reject { .. } => (
+                RadiusCode::AccessReject,
+                vec![(
+                    attrs::EAP_MESSAGE,
+                    vec![EapCode::Failure.as_byte(), eap_identifier, 0, 4],
+                )],
+            ),
+        }
+    } else {
+        if user_name.is_empty() {
+            return (
+                RadiusCode::AccessReject,
+                vec![(attrs::REPLY_MESSAGE, b"missing user-name".to_vec())],
+            );
+        }
+        match authorizer(user_name, request) {
+            RadiusAccessDecision::Accept {
+                reply_message,
+                session_timeout_seconds,
+            } => {
+                let mut attributes: Vec<(u8, Vec<u8>)> = Vec::new();
+                if let Some(timeout) = session_timeout_seconds {
+                    // RFC 2865 §5.27: Session-Timeout is a 4-octet unsigned integer.
+                    attributes.push((attrs::SESSION_TIMEOUT, timeout.to_be_bytes().to_vec()));
+                }
+                attributes.push((attrs::REPLY_MESSAGE, reply_message.into_bytes()));
+                (RadiusCode::AccessAccept, attributes)
+            }
+            RadiusAccessDecision::Reject { reply_message } => (
+                RadiusCode::AccessReject,
+                vec![(attrs::REPLY_MESSAGE, reply_message.into_bytes())],
+            ),
+        }
     }
 }
 
-fn encode_radius_packet_with_code(
-    packet: &RadiusPacket<'_>,
-    code: RadiusCode,
-    attributes: Vec<(u8, Vec<u8>)>,
-) -> Vec<u8> {
-    let body_len: usize = attributes.iter().map(|(_, value)| value.len() + 2).sum();
-    let total_len = 20 + body_len;
-    let mut buf = Vec::with_capacity(total_len);
-    buf.push(code.as_byte());
-    buf.push(packet.identifier);
-    buf.extend_from_slice(&(total_len as u16).to_be_bytes());
-    buf.extend_from_slice(&packet.authenticator);
-    for (kind, value) in &attributes {
-        buf.push(*kind);
-        buf.push((value.len() + 2) as u8);
-        buf.extend_from_slice(value);
-    }
-    buf
-}
-
-/// Encode a RADIUS response with its authenticator; return an internal error if MAC initialization fails.
+/// Encode and sign a RADIUS response.
+///
+/// A caller-supplied Message-Authenticator (exactly one 16-byte attribute) is
+/// computed with HMAC-MD5 using the original Request Authenticator in the
+/// packet header and a zeroed attribute value, at its own attribute position,
+/// before the MD5 Response Authenticator. For Access-Accept/Reject/Challenge
+/// carrying EAP-Message, exactly one Message-Authenticator is emitted even
+/// when the caller supplied none. Duplicates or wrong lengths are rejected,
+/// and Message-Authenticator is forbidden on Accounting-Response
+/// (RFC 2869 table).
 pub fn encode_radius_response(
     identifier: u8,
     request_authenticator: &[u8; 16],
     code: RadiusCode,
-    attributes: Vec<(u8, Vec<u8>)>,
+    mut attributes: Vec<(u8, Vec<u8>)>,
     shared_secret: &[u8],
 ) -> QidResult<Vec<u8>> {
-    let mut buf = encode_radius_packet_with_code(
-        &RadiusPacket {
-            code,
-            identifier,
-            authenticator: [0u8; 16],
-            attributes: Vec::new(),
-        },
+    let mut message_authenticator_index: Option<usize> = None;
+    for (index, (kind, value)) in attributes.iter().enumerate() {
+        if *kind == attrs::MESSAGE_AUTHENTICATOR {
+            if value.len() != 16 {
+                return Err(QidError::BadRequest {
+                    message: "invalid RADIUS Message-Authenticator length".to_string(),
+                });
+            }
+            if message_authenticator_index.is_some() {
+                return Err(QidError::BadRequest {
+                    message: "duplicate RADIUS Message-Authenticator".to_string(),
+                });
+            }
+            message_authenticator_index = Some(index);
+        }
+    }
+    if code == RadiusCode::AccountingResponse && message_authenticator_index.is_some() {
+        return Err(QidError::BadRequest {
+            message: "Message-Authenticator is not permitted in Accounting-Response".to_string(),
+        });
+    }
+    let is_access = matches!(
         code,
-        attributes,
+        RadiusCode::AccessAccept | RadiusCode::AccessReject | RadiusCode::AccessChallenge
     );
-    let authenticator =
-        radius_response_authenticator(shared_secret, request_authenticator, &buf[4..])?;
-    buf[4..20].copy_from_slice(&authenticator);
+    let is_coa_response = matches!(
+        code,
+        RadiusCode::CoAACK
+            | RadiusCode::CoANAK
+            | RadiusCode::DisconnectACK
+            | RadiusCode::DisconnectNAK
+    );
+    if message_authenticator_index.is_some() && !(is_access || is_coa_response) {
+        return Err(QidError::BadRequest {
+            message: "Message-Authenticator is not permitted here".to_string(),
+        });
+    }
+    let has_eap = attributes
+        .iter()
+        .any(|(kind, _)| *kind == attrs::EAP_MESSAGE);
+    if has_eap && !is_access {
+        return Err(QidError::BadRequest {
+            message: "EAP-Message is only permitted in Access responses".to_string(),
+        });
+    }
+    if is_access && has_eap && message_authenticator_index.is_none() {
+        attributes.push((attrs::MESSAGE_AUTHENTICATOR, vec![0; 16]));
+        message_authenticator_index = Some(attributes.len() - 1);
+    }
+    if let Some(index) = message_authenticator_index {
+        attributes[index].1 = vec![0; 16];
+    }
+    let length = RADIUS_HEADER_LEN
+        + attributes
+            .iter()
+            .map(|(_, value)| value.len() + 2)
+            .sum::<usize>();
+    if length > RADIUS_MAX_PACKET_LEN || attributes.iter().any(|(_, value)| value.len() > 253) {
+        return Err(QidError::BadRequest {
+            message: "RADIUS response packet or attribute is too long".to_string(),
+        });
+    }
+    let mut buf = encode_radius_packet(&RadiusPacket {
+        code,
+        identifier,
+        authenticator: *request_authenticator,
+        attributes: attributes
+            .iter()
+            .map(|(kind, value)| RadiusAttribute { kind: *kind, value })
+            .collect(),
+    });
+    if let Some(index) = message_authenticator_index {
+        let mut offset = RADIUS_HEADER_LEN;
+        for (current, (_, value)) in attributes.iter().enumerate() {
+            if current == index {
+                offset += 2;
+                break;
+            }
+            offset += value.len() + 2;
+        }
+        let mac = radius_message_authenticator(shared_secret, &buf, request_authenticator, offset)?;
+        buf[offset..offset + 16].copy_from_slice(&mac);
+    }
+    let authenticator = radius_authenticator(shared_secret, &buf, request_authenticator);
+    buf[4..RADIUS_HEADER_LEN].copy_from_slice(&authenticator);
     Ok(buf)
 }
 
-/// Find the byte offset of the Message-Authenticator attribute value
-/// inside a raw RADIUS packet. Returns `None` if no Message-Authenticator
-/// is present.
-fn find_message_authenticator_offset(packet: &[u8]) -> Option<usize> {
-    if packet.len() < 20 {
-        return None;
+// Called only after checking for Accounting-Request, CoA-Request or Disconnect-Request.
+fn verify_signed_request(secret: &[u8], wire: &[u8], request: &RadiusPacket<'_>) -> QidResult<()> {
+    let expected = radius_authenticator(secret, wire, &[0; 16]);
+    if !constant_time_eq(expected, request.authenticator) {
+        return Err(QidError::Unauthorized {
+            message: "RADIUS request authenticator mismatch".to_string(),
+        });
     }
-    let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
-    if packet.len() < total_len {
-        return None;
-    }
-    let mut pos = 20;
-    while pos + 1 < total_len {
-        let attr_type = packet[pos];
-        let attr_len = packet[pos + 1] as usize;
-        if attr_len < 2 {
-            break;
+    Ok(())
+}
+
+fn verify_request_message_authenticator(
+    secret: &[u8],
+    wire: &[u8],
+    request: &RadiusPacket<'_>,
+    header_authenticator: &[u8; 16],
+    required: bool,
+) -> QidResult<()> {
+    let mut offset = RADIUS_HEADER_LEN + 2;
+    let mut message_authenticator = None;
+    for attr in &request.attributes {
+        if attr.kind == attrs::MESSAGE_AUTHENTICATOR {
+            if attr.value.len() != 16 || message_authenticator.is_some() {
+                return Err(QidError::BadRequest {
+                    message: "invalid or duplicate RADIUS Message-Authenticator".to_string(),
+                });
+            }
+            message_authenticator = Some((offset, attr.value));
         }
-        if attr_type == 80 && attr_len == 34 {
-            return Some(pos + 2);
-        }
-        pos += attr_len;
+        offset += attr.value.len() + 2;
     }
-    None
+    if let Some((offset, value)) = message_authenticator {
+        let expected = radius_message_authenticator(secret, wire, header_authenticator, offset)?;
+        if !constant_time_eq(expected, value) {
+            return Err(QidError::Unauthorized {
+                message: "RADIUS Message-Authenticator mismatch".to_string(),
+            });
+        }
+    } else if required {
+        return Err(QidError::Unauthorized {
+            message: "RADIUS EAP-Message requires Message-Authenticator".to_string(),
+        });
+    }
+    Ok(())
 }
 
 pub use crate::attrs;
@@ -361,7 +494,7 @@ pub async fn run_radius_server_with_socket(
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> QidResult<()> {
     let socket = Arc::new(socket);
-    let mut buffer = vec![0u8; 4096];
+    let mut buffer = vec![0u8; RADIUS_MAX_PACKET_LEN];
     loop {
         tokio::select! {
             biased;
@@ -412,7 +545,7 @@ pub async fn run_radius_accounting_server_with_socket(
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> QidResult<()> {
     let socket = Arc::new(socket);
-    let mut buffer = vec![0u8; 4096];
+    let mut buffer = vec![0u8; RADIUS_MAX_PACKET_LEN];
     loop {
         tokio::select! {
             biased;
@@ -456,7 +589,7 @@ pub async fn run_radius_coa_server_with_socket(
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> QidResult<()> {
     let socket = Arc::new(socket);
-    let mut buffer = vec![0u8; 4096];
+    let mut buffer = vec![0u8; RADIUS_MAX_PACKET_LEN];
     loop {
         tokio::select! {
             biased;
@@ -490,7 +623,7 @@ mod tests {
             attributes: Vec::new(),
         };
         let (code, attributes) =
-            decide_radius_response("", &request, &|_, _| RadiusAccessDecision::Accept {
+            decide_radius_response("", &request, None, &|_, _| RadiusAccessDecision::Accept {
                 reply_message: "accepted".to_string(),
                 session_timeout_seconds: Some(3600),
             });
@@ -506,10 +639,11 @@ mod tests {
             authenticator: [0u8; 16],
             attributes: Vec::new(),
         };
-        let (code, attributes) =
-            decide_radius_response("alice", &request, &|_, _| RadiusAccessDecision::Reject {
+        let (code, attributes) = decide_radius_response("alice", &request, None, &|_, _| {
+            RadiusAccessDecision::Reject {
                 reply_message: "not authorized".to_string(),
-            });
+            }
+        });
         assert_eq!(code, RadiusCode::AccessReject);
         assert!(
             attributes
@@ -526,11 +660,12 @@ mod tests {
             authenticator: [0u8; 16],
             attributes: Vec::new(),
         };
-        let (code, attributes) =
-            decide_radius_response("alice", &request, &|_, _| RadiusAccessDecision::Accept {
+        let (code, attributes) = decide_radius_response("alice", &request, None, &|_, _| {
+            RadiusAccessDecision::Accept {
                 reply_message: "accepted".to_string(),
                 session_timeout_seconds: Some(3600),
-            });
+            }
+        });
         assert_eq!(code, RadiusCode::AccessAccept);
         assert!(
             attributes
@@ -547,11 +682,12 @@ mod tests {
             authenticator: [0u8; 16],
             attributes: Vec::new(),
         };
-        let (_, attributes) =
-            decide_radius_response("alice", &request, &|_, _| RadiusAccessDecision::Accept {
+        let (_, attributes) = decide_radius_response("alice", &request, None, &|_, _| {
+            RadiusAccessDecision::Accept {
                 reply_message: "accepted".to_string(),
                 session_timeout_seconds: Some(3600),
-            });
+            }
+        });
         let value = attributes
             .iter()
             .find(|(kind, _)| *kind == attrs::SESSION_TIMEOUT)

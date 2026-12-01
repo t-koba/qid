@@ -509,7 +509,7 @@ instances. Restarts discard bindings; a lookup routed to another instance can
 report `not_bound`. Do not enable CAPPORT in a multi-instance deployment; use a
 single `qidd` instance. The RFC 8908 details endpoint is independent of this state.
 
-Required configuration includes bind addresses, TLS certificate/key/client CA paths, shared secret, and enabled directory authority. The RADIUS authorizer currently accepts subjects present in the repository user list; when EAP-TLS is required, the request must include EAP evidence.
+Required configuration includes bind addresses, TLS certificate/key/client CA paths, shared secret, and enabled directory authority. The RADIUS authorizer currently accepts subjects present in the repository user list. RADIUS EAP processing validates packet framing and Message-Authenticator, but qid does not implement EAP-TLS or another EAP method; the `eap_tls` configuration flag does not provide that method support.
 
 ## Sister-Product Smoke
 

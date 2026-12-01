@@ -58,6 +58,8 @@ realms:
         radius_tls_certificate_path: "/etc/qid/network/radius-tls.crt"
         radius_tls_private_key_path: "/etc/qid/network/radius-tls.key"
         radius_tls_client_ca_path: "/etc/qid/network/client-ca.crt"
+        # Profile flags validate configuration only; qid has no EAP-TLS method implementation.
+        # Fixed wire vectors do not establish generic NAS interoperability.
         eap: true
         eap_tls: true
         # CAPPORT bindings are process-local and not shared across qidd instances; use one qidd instance.

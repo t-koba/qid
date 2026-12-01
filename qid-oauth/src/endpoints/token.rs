@@ -1688,7 +1688,10 @@ fn decrypt_encrypted_saml_assertion<R: Repository>(
     let key_pem = std::fs::read(key_path).map_err(|e| QidError::Config {
         message: format!("failed to read IdP encryption key at {key_path}: {e}"),
     })?;
-    qid_saml::decrypt_saml_response(xml, &key_pem)
+    qid_saml::decrypt_saml_response(xml, &key_pem).map_err(|err| match err {
+        QidError::Crypto { message } => QidError::Config { message },
+        err => err,
+    })
 }
 
 async fn infer_authorization_code_client_id<R: Repository>(

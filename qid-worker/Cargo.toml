@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [features]
 default = []
+aws-kms-signer = ["qid-crypto/aws-kms-signer"]
 smtp-transport = ["dep:lettre"]
 
 [dependencies]

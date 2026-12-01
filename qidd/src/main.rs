@@ -45,8 +45,6 @@ use tokio::sync::oneshot;
 use tracing::{error, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
-#[cfg(feature = "aws-kms-signer")]
-mod aws_kms;
 mod tls;
 mod workload_ca;
 #[cfg(test)]
@@ -1466,7 +1464,7 @@ fn initialize_aws_kms_signer(
         health_check_required: false,
         timeout_ms: configured.signer.effective_timeout_ms(),
     };
-    let transport = aws_kms::AwsKmsTransport::connect(&remote_config, &jwk)
+    let transport = qid_crypto::aws_kms::connect(&remote_config, &jwk)
         .map_err(anyhow::Error::msg)
         .context("failed to initialize AWS KMS signer")?;
     let signer = qid_crypto::RemoteJwtSigner::new(transport, remote_config, &jwk)

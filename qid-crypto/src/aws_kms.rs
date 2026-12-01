@@ -7,6 +7,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::{
+    Jwk,
+    keyring::{
+        RemoteSignerConfig, RemoteSignerHealth, RemoteSignerProvider, RemoteSignerTransport,
+        RemoteSigningRequest, RemoteSigningResponse, validate_remote_signer_config,
+    },
+};
 use aws_sdk_kms::{
     Client,
     operation::{get_public_key::GetPublicKeyOutput, sign::SignOutput},
@@ -18,13 +25,6 @@ use p256::{
     pkcs8::DecodePublicKey,
 };
 use qid_core::util::base64_url_encode;
-use qid_crypto::{
-    Jwk,
-    keyring::{
-        RemoteSignerConfig, RemoteSignerHealth, RemoteSignerProvider, RemoteSignerTransport,
-        RemoteSigningRequest, RemoteSigningResponse, validate_remote_signer_config,
-    },
-};
 use sha2::{Digest, Sha256};
 use tokio::{
     runtime::{Builder, Handle, RuntimeFlavor},
@@ -34,7 +34,7 @@ use tokio::{
 const ES256: &str = "ES256";
 const KMS_ES256: SigningAlgorithmSpec = SigningAlgorithmSpec::EcdsaSha256;
 
-pub(crate) trait KmsApi: Send + Sync {
+trait KmsApi: Send + Sync {
     fn get_public_key(&self, key_id: &str) -> Result<GetPublicKeyOutput, String>;
     fn sign_digest(&self, key_id: &str, digest: [u8; 32]) -> Result<SignOutput, String>;
 }
@@ -96,7 +96,7 @@ impl KmsRuntime {
     }
 }
 
-pub(crate) struct AwsSdkKmsApi {
+struct AwsSdkKmsApi {
     client: Client,
     runtime: KmsRuntime,
 }
@@ -251,7 +251,7 @@ fn public_jwk(kid: &str, key: &VerifyingKey) -> Jwk {
     }
 }
 
-pub(crate) struct AwsKmsTransport<A = AwsSdkKmsApi> {
+struct AwsKmsTransport<A> {
     api: A,
     endpoint: String,
     kid: String,
@@ -259,14 +259,16 @@ pub(crate) struct AwsKmsTransport<A = AwsSdkKmsApi> {
     key: VerifyingKey,
 }
 
-impl AwsKmsTransport {
-    pub(crate) fn connect(config: &RemoteSignerConfig, jwk: &Jwk) -> Result<Self, String> {
-        Self::with_api(config, jwk, AwsSdkKmsApi::new)
-    }
+/// Resolve an AWS KMS key and verify that it matches the configured ES256 public JWK.
+pub fn connect(
+    config: &RemoteSignerConfig,
+    jwk: &Jwk,
+) -> Result<impl RemoteSignerTransport + Send + Sync + use<>, String> {
+    AwsKmsTransport::with_api(config, jwk, AwsSdkKmsApi::new)
 }
 
 impl<A: KmsApi> AwsKmsTransport<A> {
-    pub(crate) fn with_api(
+    fn with_api(
         config: &RemoteSignerConfig,
         jwk: &Jwk,
         make_api: impl FnOnce(Duration) -> Result<A, String>,
@@ -377,11 +379,11 @@ impl<A: KmsApi> RemoteSignerTransport for AwsKmsTransport<A> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::{JwtClaims, RemoteJwtSigner, Signer};
     use p256::{
         ecdsa::{SigningKey, signature::hazmat::PrehashSigner},
         pkcs8::EncodePublicKey,
     };
-    use qid_crypto::{JwtClaims, RemoteJwtSigner, Signer};
 
     const KID: &str = "test-kid";
     const ALIAS: &str = "alias/qid/test";
@@ -570,7 +572,7 @@ mod tests {
             let mut api = FakeKms::new();
             api.sign_override = Some(output);
             let transport = AwsKmsTransport::with_api(&config, &jwk(), |_| Ok(api)).unwrap();
-            assert!(qid_crypto::keyring::remote_sign(&transport, &config, input.to_vec()).is_err());
+            assert!(crate::keyring::remote_sign(&transport, &config, input.to_vec()).is_err());
         }
     }
 

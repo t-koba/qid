@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 pub mod aead;
+#[cfg(feature = "aws-kms-signer")]
+pub mod aws_kms;
 pub mod hotp;
 pub mod jwe;
 pub mod jwk;

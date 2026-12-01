@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashMap;
 
 /// A configuration that may be written as a bare boolean or as an object with
 /// `enabled` plus its own settings. One owned shape for that idiom: the object
@@ -792,6 +793,8 @@ pub struct NetworkAaaProtocolConfig {
     #[serde(default)]
     pub eap_tls: bool,
     #[serde(default)]
+    pub eap_tls_user_mappings: Vec<EapTlsUserMappingConfig>,
+    #[serde(default)]
     pub capport: bool,
     #[serde(default)]
     pub coa: bool,
@@ -805,6 +808,44 @@ pub struct NetworkAaaProtocolConfig {
     pub directory_authority: bool,
     #[serde(default)]
     pub shared_secret: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EapTlsUserMappingConfig {
+    /// SHA-256 of the complete leaf certificate in DER, as 64 hex digits.
+    pub sha256_fingerprint: String,
+    /// Exact ID of a user in this realm.
+    pub user_id: String,
+}
+
+impl NetworkAaaProtocolConfig {
+    /// Validate and index the realm's mappings by lowercase SHA-256 fingerprint.
+    pub fn eap_tls_users_by_fingerprint(&self, realm: &str) -> QidResult<HashMap<String, String>> {
+        let mut users = HashMap::with_capacity(self.eap_tls_user_mappings.len());
+        for (index, mapping) in self.eap_tls_user_mappings.iter().enumerate() {
+            let invalid = |reason| QidError::Config {
+                message: format!(
+                    "realm {realm} protocols.network_aaa.eap_tls_user_mappings[{index}]: {reason}"
+                ),
+            };
+            let fingerprint = &mapping.sha256_fingerprint;
+            if fingerprint.len() != 64 || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(invalid("sha256_fingerprint must be exactly 64 hex digits"));
+            }
+            if mapping.user_id.trim().is_empty() {
+                return Err(invalid("user_id must not be blank"));
+            }
+            if users
+                .insert(fingerprint.to_ascii_lowercase(), mapping.user_id.clone())
+                .is_some()
+            {
+                return Err(invalid("duplicate sha256_fingerprint"));
+            }
+        }
+        Ok(users)
+    }
 }
 
 /// Default lifetime of an inbound federation callback transaction proof.

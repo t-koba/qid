@@ -1513,6 +1513,9 @@ impl RealmConfig {
     fn validate(&self) -> QidResult<()> {
         self.client_callback_destinations.validate(&self.id)?;
         self.protocols.workload.validate(&self.id)?;
+        self.protocols
+            .network_aaa
+            .eap_tls_users_by_fingerprint(&self.id)?;
         if self.id.trim().is_empty() {
             return Err(QidError::Config {
                 message: "realm id must not be empty".to_string(),

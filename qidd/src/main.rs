@@ -45,6 +45,8 @@ use tokio::sync::oneshot;
 use tracing::{error, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
+#[allow(dead_code, reason = "EAP-TLS listener integration is separate")]
+mod radius_eap_tls_policy;
 mod tls;
 mod workload_ca;
 #[cfg(test)]

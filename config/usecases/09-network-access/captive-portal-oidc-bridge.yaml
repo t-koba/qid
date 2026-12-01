@@ -58,7 +58,7 @@ realms:
         radius_tls_certificate_path: "/etc/qid/network/radius-tls.crt"
         radius_tls_private_key_path: "/etc/qid/network/radius-tls.key"
         radius_tls_client_ca_path: "/etc/qid/network/client-ca.crt"
-        # Access-Requests require Message-Authenticator; qid rejects EAP until a method exists.
+        # Access-Requests require Message-Authenticator; the built-in listener rejects EAP.
         # Profile flags and fixed wire vectors do not establish EAP-TLS or generic NAS support.
         eap: true
         eap_tls: true

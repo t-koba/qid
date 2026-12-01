@@ -39,6 +39,62 @@ fn minimal_config() -> QidConfig {
     }
 }
 
+#[test]
+fn eap_tls_user_mappings_validate_per_realm() {
+    let mut config = minimal_config();
+    let fingerprint = "ab".repeat(32);
+    let mapping = EapTlsUserMappingConfig {
+        sha256_fingerprint: fingerprint.clone(),
+        user_id: "existing-user-id".into(),
+    };
+    config.realms[0].protocols.network_aaa = serde_json::from_value(serde_json::json!({
+        "eap_tls_user_mappings": [{"sha256_fingerprint": fingerprint, "user_id": mapping.user_id}]
+    }))
+    .expect("mapping configuration parses");
+
+    // Uniqueness is local to the realm, not deployment-wide.
+    let mut other = config.realms[0].clone();
+    other.id = "other".into();
+    other.issuer = "https://id.example.com/realms/other".into();
+    config.realms.push(other);
+    config.validate().expect("valid per-realm mappings");
+
+    for (candidate, user_id, reason) in [
+        ("a".repeat(63), "id", "exactly 64 hex digits"),
+        ("g".repeat(64), "id", "exactly 64 hex digits"),
+        (format!(" {fingerprint}"), "id", "exactly 64 hex digits"),
+        ("ab:".repeat(32), "id", "exactly 64 hex digits"),
+        ("cd".repeat(32), " ", "user_id must not be blank"),
+        (
+            fingerprint.clone(),
+            "different-id",
+            "duplicate sha256_fingerprint",
+        ),
+        (
+            fingerprint.to_ascii_uppercase(),
+            "different-id",
+            "duplicate sha256_fingerprint",
+        ),
+    ] {
+        config.realms[0].protocols.network_aaa.eap_tls_user_mappings = vec![
+            mapping.clone(),
+            EapTlsUserMappingConfig {
+                sha256_fingerprint: candidate,
+                user_id: user_id.into(),
+            },
+        ];
+        let error = config
+            .validate()
+            .expect_err("invalid mapping must be rejected");
+        assert!(
+            error
+                .message()
+                .contains("realm corp protocols.network_aaa.eap_tls_user_mappings[1]")
+        );
+        assert!(error.message().contains(reason), "{error}");
+    }
+}
+
 fn pep_capability(effect: &str) -> PepCapabilityConfig {
     PepCapabilityConfig {
         effect: effect.to_string(),

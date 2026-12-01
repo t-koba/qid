@@ -49,10 +49,14 @@ realms:
         radius_tls_certificate_path: "/etc/qid/network/radius-tls.crt"
         radius_tls_private_key_path: "/etc/qid/network/radius-tls.key"
         radius_tls_client_ca_path: "/etc/qid/network/client-ca.crt"
-        # Access-Requests require Message-Authenticator; qid rejects EAP until a method exists.
-        # Profile flags and fixed wire vectors do not establish EAP-TLS or generic NAS support.
+        # Access-Requests require Message-Authenticator. The listener does not yet use EAP-TLS mappings.
         eap: true
         eap_tls: true
+        # Example mapping: use the SHA-256 of the DER leaf (64 hex digits) and an existing user ID in access.
+        # Update the fingerprint when the certificate is renewed.
+        # eap_tls_user_mappings:
+        #   - sha256_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        #     user_id: "example-user-id"
         capport: true
         coa: true
         coa_bind: "0.0.0.0:3799"

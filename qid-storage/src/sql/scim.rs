@@ -202,7 +202,7 @@ impl ScimRepository for SqlRepository {
         // conflict, every other storage error is preserved.
         let deprovisioned_at = sqlite_deprovisioned_at(user.deprovisioned_at)?;
         sqlx::query(
-            "INSERT INTO scim_users (id, realm_id, external_id, user_name, name_json, emails_json, enterprise_json, directory_provider_id, deprovisioned_at, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO scim_users (id, realm_id, external_id, user_name, name_json, emails_json, enterprise_json, directory_provider_id, deprovisioned_at, active) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(&user.id)
         .bind(&user.realm_id)
@@ -228,7 +228,7 @@ impl ScimRepository for SqlRepository {
     }
 
     async fn get_scim_user(&self, id: &str) -> QidResult<Option<ScimUser>> {
-        let row: Option<ScimUserRow> = sqlx::query_as("SELECT * FROM scim_users WHERE id = ?")
+        let row: Option<ScimUserRow> = sqlx::query_as("SELECT * FROM scim_users WHERE id = $1")
             .bind(id)
             .fetch_optional(&self.pool)
             .await
@@ -247,7 +247,7 @@ impl ScimRepository for SqlRepository {
         limit: usize,
     ) -> QidResult<Vec<ScimUser>> {
         let rows: Vec<ScimUserRow> = sqlx::query_as(
-            "SELECT * FROM scim_users WHERE realm_id = ? ORDER BY id ASC LIMIT ? OFFSET ?",
+            "SELECT * FROM scim_users WHERE realm_id = $1 ORDER BY id ASC LIMIT $2 OFFSET $3",
         )
         .bind(realm_id.as_str())
         .bind(page_bound(limit))
@@ -329,11 +329,12 @@ impl ScimRepository for SqlRepository {
     }
 
     async fn count_scim_users(&self, realm_id: &RealmId) -> QidResult<usize> {
-        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM scim_users WHERE realm_id = ?")
-            .bind(realm_id.as_str())
-            .fetch_one(&self.pool)
-            .await
-            .map_err(storage_to_qid_error)?;
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM scim_users WHERE realm_id = $1")
+                .bind(realm_id.as_str())
+                .fetch_one(&self.pool)
+                .await
+                .map_err(storage_to_qid_error)?;
         Ok(count.max(0) as usize)
     }
 
@@ -400,7 +401,7 @@ impl ScimRepository for SqlRepository {
         // pre-read precedes the write; only a unique violation becomes a
         // conflict, every other storage error is preserved.
         sqlx::query(
-            "INSERT INTO scim_groups (id, realm_id, display_name, members_json, external_id) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO scim_groups (id, realm_id, display_name, members_json, external_id) VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(&group.id)
         .bind(&group.realm_id)
@@ -431,7 +432,7 @@ impl ScimRepository for SqlRepository {
         limit: usize,
     ) -> QidResult<Vec<ScimGroup>> {
         let rows: Vec<ScimGroupRow> = sqlx::query_as(
-            "SELECT * FROM scim_groups WHERE realm_id = ? ORDER BY id ASC LIMIT ? OFFSET ?",
+            "SELECT * FROM scim_groups WHERE realm_id = $1 ORDER BY id ASC LIMIT $2 OFFSET $3",
         )
         .bind(realm_id.as_str())
         .bind(page_bound(limit))
@@ -466,7 +467,7 @@ impl ScimRepository for SqlRepository {
 
     async fn count_scim_groups(&self, realm_id: &RealmId) -> QidResult<usize> {
         let (count,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM scim_groups WHERE realm_id = ?")
+            sqlx::query_as("SELECT COUNT(*) FROM scim_groups WHERE realm_id = $1")
                 .bind(realm_id.as_str())
                 .fetch_one(&self.pool)
                 .await
@@ -475,7 +476,7 @@ impl ScimRepository for SqlRepository {
     }
 
     async fn get_scim_group(&self, id: &str) -> QidResult<Option<ScimGroup>> {
-        let row: Option<ScimGroupRow> = sqlx::query_as("SELECT * FROM scim_groups WHERE id = ?")
+        let row: Option<ScimGroupRow> = sqlx::query_as("SELECT * FROM scim_groups WHERE id = $1")
             .bind(id)
             .fetch_optional(&self.pool)
             .await
@@ -536,7 +537,7 @@ impl ScimRepository for SqlRepository {
 
     async fn upsert_scim_device(&self, device: &ScimDeviceRecord) -> QidResult<()> {
         let result = sqlx::query(
-            "INSERT INTO scim_devices (id, realm_id, display_name, manufacturer, model, os, os_version, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+            "INSERT INTO scim_devices (id, realm_id, display_name, manufacturer, model, os, os_version, last_seen) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
              ON CONFLICT(id) DO UPDATE SET display_name = excluded.display_name, manufacturer = excluded.manufacturer, model = excluded.model, os = excluded.os, os_version = excluded.os_version, last_seen = excluded.last_seen WHERE scim_devices.realm_id = excluded.realm_id",
         )
         .bind(&device.id)
@@ -556,7 +557,7 @@ impl ScimRepository for SqlRepository {
     }
 
     async fn get_scim_device(&self, id: &str) -> QidResult<Option<ScimDeviceRecord>> {
-        let row: Option<ScimDeviceRow> = sqlx::query_as("SELECT * FROM scim_devices WHERE id = ?")
+        let row: Option<ScimDeviceRow> = sqlx::query_as("SELECT * FROM scim_devices WHERE id = $1")
             .bind(id)
             .fetch_optional(&self.pool)
             .await
@@ -566,7 +567,7 @@ impl ScimRepository for SqlRepository {
 
     async fn list_scim_devices(&self, realm_id: &RealmId) -> QidResult<Vec<ScimDeviceRecord>> {
         let rows: Vec<ScimDeviceRow> =
-            sqlx::query_as("SELECT * FROM scim_devices WHERE realm_id = ? ORDER BY id ASC")
+            sqlx::query_as("SELECT * FROM scim_devices WHERE realm_id = $1 ORDER BY id ASC")
                 .bind(realm_id.as_str())
                 .fetch_all(&self.pool)
                 .await
@@ -576,7 +577,7 @@ impl ScimRepository for SqlRepository {
 
     async fn delete_scim_device(&self, id: &str, realm: Option<&str>) -> QidResult<bool> {
         let result = sqlx::query(
-            "DELETE FROM scim_devices WHERE id = ? AND realm_id = COALESCE(?, realm_id)",
+            "DELETE FROM scim_devices WHERE id = $1 AND realm_id = COALESCE($2, realm_id)",
         )
         .bind(id)
         .bind(realm)
@@ -591,7 +592,7 @@ impl ScimRepository for SqlRepository {
         subscription: &ScimEventSubscriptionRecord,
     ) -> QidResult<()> {
         let result = sqlx::query(
-            "INSERT INTO scim_event_subscriptions (id, realm_id, callback_url, event_types_json, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?) \
+            "INSERT INTO scim_event_subscriptions (id, realm_id, callback_url, event_types_json, enabled, created_at) VALUES ($1, $2, $3, $4, $5, $6) \
              ON CONFLICT(id) DO UPDATE SET callback_url = excluded.callback_url, event_types_json = excluded.event_types_json, enabled = excluded.enabled WHERE scim_event_subscriptions.realm_id = excluded.realm_id",
         )
         .bind(&subscription.id)
@@ -613,7 +614,7 @@ impl ScimRepository for SqlRepository {
         id: &str,
     ) -> QidResult<Option<ScimEventSubscriptionRecord>> {
         let row: Option<ScimEventSubscriptionRow> =
-            sqlx::query_as("SELECT * FROM scim_event_subscriptions WHERE id = ?")
+            sqlx::query_as("SELECT * FROM scim_event_subscriptions WHERE id = $1")
                 .bind(id)
                 .fetch_optional(&self.pool)
                 .await
@@ -626,7 +627,7 @@ impl ScimRepository for SqlRepository {
         realm_id: &RealmId,
     ) -> QidResult<Vec<ScimEventSubscriptionRecord>> {
         let rows: Vec<ScimEventSubscriptionRow> = sqlx::query_as(
-            "SELECT * FROM scim_event_subscriptions WHERE realm_id = ? ORDER BY id ASC",
+            "SELECT * FROM scim_event_subscriptions WHERE realm_id = $1 ORDER BY id ASC",
         )
         .bind(realm_id.as_str())
         .fetch_all(&self.pool)
@@ -641,7 +642,7 @@ impl ScimRepository for SqlRepository {
         realm: Option<&str>,
     ) -> QidResult<bool> {
         let result = sqlx::query(
-            "DELETE FROM scim_event_subscriptions WHERE id = ? AND realm_id = COALESCE(?, realm_id)",
+            "DELETE FROM scim_event_subscriptions WHERE id = $1 AND realm_id = COALESCE($2, realm_id)",
         )
         .bind(id)
         .bind(realm)

@@ -767,7 +767,10 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         models::{ScimGroup, ScimUser},
         tenant::{RealmId, TenantId},
     };
-    use qid_storage::{ScimEnterpriseAttribute, ScimGroupFilter, ScimUserFilter};
+    use qid_storage::{
+        ScimDeviceRecord, ScimEnterpriseAttribute, ScimEventSubscriptionRecord, ScimGroupFilter,
+        ScimUserFilter,
+    };
     use sqlx::AssertSqlSafe;
 
     let url = match std::env::var("QID_TEST_POSTGRES_URL") {
@@ -853,6 +856,44 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         .await
         .unwrap();
     }
+    assert_eq!(repo.count_scim_users(&realm).await.unwrap(), 3);
+    let users = repo.list_scim_users_page(&realm, 0, 10).await.unwrap();
+    assert_eq!(
+        users
+            .iter()
+            .map(|user| user.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            format!("{suffix}-user-a"),
+            format!("{suffix}-user-b"),
+            format!("{suffix}-user-no-match"),
+        ]
+    );
+    assert_eq!(
+        repo.get_scim_user(&format!("{suffix}-user-a"))
+            .await
+            .unwrap()
+            .unwrap()
+            .user_name,
+        format!("{suffix}-user-a")
+    );
+
+    let mut updated_user = repo
+        .get_scim_user(&format!("{suffix}-user-a"))
+        .await
+        .unwrap()
+        .unwrap();
+    updated_user.active = false;
+    repo.update_scim_user(&updated_user).await.unwrap();
+    assert!(
+        !repo
+            .get_scim_user(&updated_user.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .active
+    );
+
     let truncated_department = department.split('\0').next().unwrap().to_owned();
     let (total, page) = repo
         .list_filtered_scim_users(
@@ -879,12 +920,12 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     assert!(page.is_empty());
 
     for (id, owner, name) in [
-        (format!("{suffix}-group-b"), realm.clone(), "Research"),
-        (format!("{suffix}-group-a"), realm.clone(), "Research"),
+        (format!("{suffix}-group-b"), realm.clone(), "Research-B"),
+        (format!("{suffix}-group-a"), realm.clone(), "Research-A"),
         (
             format!("{suffix}-group-other"),
             foreign_realm.clone(),
-            "Research",
+            "Research-A",
         ),
         (
             format!("{suffix}-group-no-match"),
@@ -895,17 +936,66 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         repo.create_scim_group(&ScimGroup {
             id,
             realm_id: owner.0.clone(),
-            external_id: (name == "Research").then(|| external_id.clone()),
+            external_id: name.starts_with("Research-").then(|| external_id.clone()),
             display_name: name.to_owned(),
             members_json: serde_json::json!([]),
         })
         .await
         .unwrap();
     }
+    assert_eq!(repo.count_scim_groups(&realm).await.unwrap(), 3);
+    let groups = repo.list_scim_groups_page(&realm, 0, 10).await.unwrap();
+    assert_eq!(
+        groups
+            .iter()
+            .map(|group| group.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            format!("{suffix}-group-a"),
+            format!("{suffix}-group-b"),
+            format!("{suffix}-group-no-match"),
+        ]
+    );
+    assert_eq!(
+        repo.get_scim_group(&format!("{suffix}-group-a"))
+            .await
+            .unwrap()
+            .unwrap()
+            .display_name,
+        "Research-A"
+    );
+
+    let mut updated_group = repo
+        .get_scim_group(&format!("{suffix}-group-a"))
+        .await
+        .unwrap()
+        .unwrap();
+    updated_group.members_json = serde_json::json!([{"value": "member"}]);
+    repo.update_scim_group(&updated_group).await.unwrap();
+    let stored_group = repo
+        .get_scim_group(&updated_group.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_group.display_name, updated_group.display_name);
+    assert_eq!(stored_group.members_json, updated_group.members_json);
+
     let (total, page) = repo
         .list_filtered_scim_groups(
             &realm,
-            &ScimGroupFilter::DisplayName("Research".to_owned()),
+            &ScimGroupFilter::DisplayName("Research-A".to_owned()),
+            0,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].id, format!("{suffix}-group-a"));
+    let (total, page) = repo
+        .list_filtered_scim_groups(
+            &realm,
+            &ScimGroupFilter::ExternalId(external_id.clone()),
             1,
             1,
         )
@@ -1024,6 +1114,61 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         assert_eq!(page[0].id, expected, "{value:?}");
         assert_eq!(page[0].external_id.as_deref(), Some(value), "{value:?}");
     }
+
+    let device = ScimDeviceRecord {
+        id: format!("{suffix}-device"),
+        realm_id: realm.0.clone(),
+        display_name: Some("SCIM test device".to_owned()),
+        manufacturer: Some("Example".to_owned()),
+        model: Some("Test".to_owned()),
+        os: Some("QidOS".to_owned()),
+        os_version: Some("1".to_owned()),
+        last_seen: Some(now_seconds()),
+    };
+    repo.upsert_scim_device(&device).await.unwrap();
+    assert_eq!(
+        repo.get_scim_device(&device.id).await.unwrap(),
+        Some(device.clone())
+    );
+    assert_eq!(
+        repo.list_scim_devices(&realm).await.unwrap().as_slice(),
+        std::slice::from_ref(&device)
+    );
+    assert!(
+        repo.delete_scim_device(&device.id, Some(realm.as_str()))
+            .await
+            .unwrap()
+    );
+
+    let subscription = ScimEventSubscriptionRecord {
+        id: format!("{suffix}-subscription"),
+        realm_id: realm.0.clone(),
+        callback_url: "https://events.example.com/scim".to_owned(),
+        event_types: vec!["user.created".to_owned()],
+        enabled: true,
+        created_at: now_seconds(),
+    };
+    repo.upsert_scim_event_subscription(&subscription)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get_scim_event_subscription(&subscription.id)
+            .await
+            .unwrap(),
+        Some(subscription.clone())
+    );
+    assert_eq!(
+        repo.list_scim_event_subscriptions(&realm)
+            .await
+            .unwrap()
+            .as_slice(),
+        std::slice::from_ref(&subscription)
+    );
+    assert!(
+        repo.delete_scim_event_subscription(&subscription.id, Some(realm.as_str()))
+            .await
+            .unwrap()
+    );
 
     let pool = PgPool::connect(&url).await.unwrap();
     let mut tx = pool.begin().await.unwrap();

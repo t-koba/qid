@@ -419,7 +419,7 @@ fn normalize_saml_assertion_error(err: QidError) -> QidError {
     match err {
         QidError::TooManyRequests { message } => QidError::TooManyRequests { message },
         QidError::AttemptBudgetSpent { message } => QidError::AttemptBudgetSpent { message },
-        QidError::Internal { message } => {
+        QidError::Config { message } | QidError::Internal { message } => {
             tracing::error!(error = %message, "SAML assertion processing failed internally");
             QidError::Internal {
                 message: "SAML assertion processing is unavailable".to_string(),

@@ -112,6 +112,22 @@ fn assert_no_store_headers(response: &axum::response::Response) {
     assert_eq!(response.headers()["pragma"], "no-cache");
 }
 
+async fn assert_saml_server_error(response: axum::response::Response) -> serde_json::Value {
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_no_store_headers(&response);
+    assert!(!response.headers().contains_key("www-authenticate"));
+    let body = json_body(response).await;
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "error": "server_error",
+            "error_description": "The authorization server encountered an unexpected condition that prevented it from fulfilling the request."
+        })
+    );
+    assert!(body.get("access_token").is_none());
+    body
+}
+
 async fn assert_saml_invalid_grant(
     response: axum::response::Response,
 ) -> (axum::http::HeaderMap, Vec<u8>) {
@@ -1211,23 +1227,12 @@ async fn saml_replay_store_failure_returns_generic_server_error_without_token() 
     );
 
     let response = post_form(app, &token_path, form).await;
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert_no_store_headers(&response);
-    assert!(!response.headers().contains_key("www-authenticate"));
-    let body = json_body(response).await;
-    assert_eq!(
-        body,
-        serde_json::json!({
-            "error": "server_error",
-            "error_description": "The authorization server encountered an unexpected condition that prevented it from fulfilling the request."
-        })
-    );
+    let body = assert_saml_server_error(response).await;
     assert!(
         !body
             .to_string()
             .contains("private replay backend diagnostic")
     );
-    assert!(body.get("access_token").is_none());
 
     db.close().await;
 }
@@ -1253,6 +1258,36 @@ async fn saml_missing_decryption_key_returns_invalid_grant() {
 }
 
 #[tokio::test]
+async fn saml_unreadable_configured_decryption_key_returns_generic_server_error() {
+    let issuer = "https://saml-idp.example.com";
+    let cert = include_str!("../../qid-oauth/tests/data/test-sp.crt");
+    let key_dir = tempfile::tempdir().unwrap();
+    let key_path = key_dir.path().join("missing-idp-key.pem");
+    assert!(!key_path.exists());
+    let mut config = config_with_saml_trust(issuer, cert);
+    config.realms[0].protocols.saml.idp_encryption_key_pem_path =
+        Some(key_path.to_string_lossy().into_owned());
+    config.realms[0].protocols.oauth.resource_servers =
+        vec![test_server("api://saml", &["saml"], "introspection-client")];
+    let (app, token_path, _, db) = setup_with_config(config).await;
+    let encrypted_assertion = "<samlp:Response><saml:EncryptedAssertion><xenc:EncryptedData/></saml:EncryptedAssertion></samlp:Response>";
+    let form = format!(
+        "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&client_id=saml-bearer-client&client_secret=secret&assertion={}&audience=api://saml&scope=saml",
+        urlencoding::encode(encrypted_assertion)
+    );
+
+    let response = post_form(app, &token_path, form).await;
+    let body = assert_saml_server_error(response).await;
+    assert!(
+        !body
+            .to_string()
+            .contains(key_path.to_string_lossy().as_ref())
+    );
+
+    db.close().await;
+}
+
+#[tokio::test]
 async fn saml_malformed_decryption_key_returns_generic_server_error() {
     let issuer = "https://saml-idp.example.com";
     let cert = include_str!("../../qid-oauth/tests/data/test-sp.crt");
@@ -1273,18 +1308,7 @@ async fn saml_malformed_decryption_key_returns_generic_server_error() {
     );
 
     let response = post_form(app, &token_path, form).await;
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert_no_store_headers(&response);
-    assert!(!response.headers().contains_key("www-authenticate"));
-    let body = json_body(response).await;
-    assert_eq!(
-        body,
-        serde_json::json!({
-            "error": "server_error",
-            "error_description": "The authorization server encountered an unexpected condition that prevented it from fulfilling the request."
-        })
-    );
-    assert!(body.get("access_token").is_none());
+    assert_saml_server_error(response).await;
 
     db.close().await;
 }

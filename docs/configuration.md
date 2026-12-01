@@ -203,7 +203,7 @@ Profiles are not marketing labels. They are validation bundles that make a deplo
 | `vc` | All `fapi` requirements plus a dedicated `issuer_key_ref` for every realm; the deployment serves the qid-private credential issuance, status and presentation-verification routes. |
 | `workload` | SPIFFE Workload API, X.509-SVID, JWT-SVID, short-lived credentials, RATS/EAT, OAuth token exchange, workload CA key reference, mTLS, and private_key_jwt. |
 | `network-aaa` | RADIUS, RADIUS/TLS, EAP, EAP-TLS, CAPPORT, CoA, accounting, directory authority, mTLS, 16+ byte shared secret, bind addresses, TLS material paths, and an enabled directory provider. |
-| `high-assurance` | All `fapi` requirements plus a remote KMS/HSM/PKCS#11 keyring declaration, admin approval, admin step-up, a declared backup target, passkeys, mTLS, and passwordless-only realms. Runtime support currently covers AWS KMS ES256 with the optional `aws-kms-signer` build feature only. |
+| `high-assurance` | All `fapi` requirements plus a remote KMS/HSM/PKCS#11 keyring declaration, admin approval, admin step-up, a declared backup target, passkeys, mTLS, and passwordless-only realms. Runtime support currently covers AWS KMS ES256 when `aws-kms-signer` is enabled; official qidd release binaries include this feature. |
 
 ## Workload CA custody
 
@@ -515,7 +515,14 @@ Set `QID_KEY_PASSPHRASE` or `crypto.key_passphrase_file` to store local signing 
 - `signer.timeout_ms`: positive remote-call timeout in milliseconds; defaults to 30000 and is not valid for local signers.
 - `rotation.max_age_days` and `rotation.overlap_days`.
 
-Remote signer JWKs must include `kty`, `kid`, and `alg`; `kid` must match the keyring name, `use` must be `sig` when present, and private JWK members are rejected. RSA keys must be at least 2048 bits. Runtime support currently includes AWS KMS ES256 when `qidd` is built with `aws-kms-signer`; the URI must use `aws-kms://`, and the configured public JWK must match the KMS key. See [key material operations](operations.md#key-material) for AWS region and credential requirements. Other KMS providers, HSMs, and PKCS#11 remain unsupported at runtime.
+Remote signer JWKs must include `kty`, `kid`, and `alg`; `kid` must match the
+keyring name, `use` must be `sig` when present, and private JWK members are
+rejected. RSA keys must be at least 2048 bits. Runtime support currently includes
+AWS KMS ES256 when `qidd` is built with `aws-kms-signer`; official release
+binaries enable this feature. The URI must use `aws-kms://`, and the configured
+public JWK must match the KMS key. See [key material operations](operations.md#key-material)
+for AWS region and credential requirements. Other KMS providers, HSMs, and
+PKCS#11 remain unsupported at runtime.
 
 ## Realms
 
@@ -797,8 +804,9 @@ The daemon loads each selected VC key into that realm's signing context and
 publishes its public key through the existing configurable JWKS endpoint.
 Configured local keyring names that map to the same key-file path (including
 case-insensitive aliases) are refused at startup rather than sharing a key
-accidentally. AWS KMS ES256 is available with the optional `aws-kms-signer`
-feature; other remote signer transports fail closed at startup.
+accidentally. AWS KMS ES256 is available in official qidd release binaries and
+in custom builds with the optional `aws-kms-signer` feature; other remote signer
+transports fail closed at startup.
 
 Credential JWTs and their payloads use the issuing realm's `issuer`, and
 issuance holder proofs must use that exact identifier as their audience.

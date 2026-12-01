@@ -107,9 +107,9 @@ Set `QID_KEY_PASSPHRASE` or `crypto.key_passphrase_file` to enable encrypted loc
 
 Before deleting a `.bak` plaintext key, verify daemon startup and JWKS publication with the encrypted key and make sure the encrypted file is included in backup/restore procedures. A lost passphrase makes the encrypted signing key unrecoverable.
 
-Local signing is available in the default build. AWS KMS ES256 signing is
-available when `qidd` is built with
-`cargo build -p qidd --features aws-kms-signer`; `hsm`, `pkcs11`, and non-AWS
+Local signing is available in the default build. Official qidd release binaries
+include AWS KMS ES256 support; custom qidd builds enable it with
+`cargo build -p qidd --features aws-kms-signer`. `hsm`, `pkcs11`, and non-AWS
 KMS providers remain unsupported. For each KMS keyring:
 
 - Set `signer.uri` to an `aws-kms://` alias, key ID, or KMS key ARN, and set

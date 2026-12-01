@@ -105,9 +105,9 @@ jobs:
         shell: bash
         run: |
           if [ "${{ matrix.use_cross }}" = "true" ]; then
-            cross build --workspace --release --locked --target ${{ matrix.target }}
+            cross build --workspace --release --locked --features qidd/aws-kms-signer --target ${{ matrix.target }}
           else
-            cargo build --workspace --release --locked --target ${{ matrix.target }}
+            cargo build --workspace --release --locked --features qidd/aws-kms-signer --target ${{ matrix.target }}
           fi
       - name: Package release binaries
         shell: bash
@@ -156,7 +156,7 @@ jobs:
       - name: Install cargo-cyclonedx
         run: cargo install cargo-cyclonedx
       - name: Generate CycloneDX SBOM
-        run: cargo cyclonedx --all --format json
+        run: cargo cyclonedx --all --format json --features qidd/aws-kms-signer
       - name: Upload SBOM artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

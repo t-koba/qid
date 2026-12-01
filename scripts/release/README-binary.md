@@ -48,5 +48,11 @@ deployment, change the issuer and base URL, use a durable storage backend and
 managed key material, and add a policy bundle; the default policy decision is
 deny.
 
+The released `qidd` binary includes optional AWS KMS ES256 signing support. AWS
+region and credentials must be configured through the AWS SDK defaults; see the
+[operations guide](https://github.com/t-koba/qid/blob/__QID_BUILD_SHA__/docs/operations.md#key-material)
+for key permissions, JWK binding, and alias-rotation behavior. Other KMS
+providers, HSMs, and PKCS#11 are not supported.
+
 The developer quick start, the full configuration sample tree, and the build
 and test workflow are in the source repository linked above.

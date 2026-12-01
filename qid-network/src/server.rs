@@ -306,6 +306,27 @@ fn decide_radius_response(
     Ok((code, attributes))
 }
 
+fn validate_access_challenge_state(attributes: &[(u8, Vec<u8>)]) -> QidResult<()> {
+    let mut seen = false;
+    for (kind, value) in attributes {
+        if *kind != attrs::STATE {
+            continue;
+        }
+        if seen {
+            return Err(QidError::BadRequest {
+                message: "duplicate State attribute in Access-Challenge".to_string(),
+            });
+        }
+        if value.is_empty() {
+            return Err(QidError::BadRequest {
+                message: "empty State attribute in Access-Challenge".to_string(),
+            });
+        }
+        seen = true;
+    }
+    Ok(())
+}
+
 fn validate_eap_challenge(attributes: &[(u8, Vec<u8>)]) -> QidResult<()> {
     let mut eap = Vec::new();
     let mut fragments = attributes
@@ -357,6 +378,7 @@ pub fn encode_radius_response(
         .iter()
         .any(|(kind, _)| *kind == attrs::EAP_MESSAGE);
     if code == RadiusCode::AccessChallenge {
+        validate_access_challenge_state(&attributes)?;
         if attributes.is_empty() {
             return Err(QidError::BadRequest {
                 message: "Access-Challenge requires at least one attribute".to_string(),
@@ -763,6 +785,18 @@ mod tests {
             ("trailing bytes", vec![eap(&[1, 10, 0, 5, 1]), eap(&[0])]),
             ("missing Type", vec![eap(&[1, 10, 0, 4])]),
             ("not an EAP-Request", vec![eap(EAP_RESPONSE)]),
+            (
+                "empty State",
+                vec![eap(&[1, 10, 0, 6, 13, 0x20]), (attrs::STATE, Vec::new())],
+            ),
+            (
+                "duplicate State",
+                vec![
+                    eap(&[1, 10, 0, 6, 13, 0x20]),
+                    (attrs::STATE, vec![1]),
+                    (attrs::STATE, vec![2]),
+                ],
+            ),
             (
                 "non-consecutive fragments",
                 vec![eap(&[1, 10]), (attrs::STATE, vec![1]), eap(&[0, 5, 1])],

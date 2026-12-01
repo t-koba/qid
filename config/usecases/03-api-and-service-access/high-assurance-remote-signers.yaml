@@ -34,7 +34,8 @@ admin:
 crypto:
   default_alg: ES256
   # Template only: replace aliases and placeholder JWK coordinates with real AWS KMS ES256 keys.
-  # Build qidd with --features aws-kms-signer; configure AWS region and credentials. See docs/operations.md.
+  # Enable aws-kms-signer in qidd for ha-oidc and in qid-worker for ha-audit.
+  # Configure the AWS region and credentials for each process. See docs/operations.md.
   keyrings:
     - name: ha-oidc
       realm_id: bank
@@ -54,6 +55,10 @@ crypto:
       rotation:
         overlap_days: 7
         max_age_days: 45
+    # Use --realm bank for archive jobs with this realm-only key. An all-realm
+    # archive needs a separate global audit_log ring (no realm_id). With no
+    # audit_log ring configured, archives are unsigned.
+    # Verify the detached .manifest.jws using an independently pinned audit JWK.
     - name: ha-audit
       realm_id: bank
       purposes:

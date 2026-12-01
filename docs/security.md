@@ -186,7 +186,11 @@ unsupported. AWS credentials and region come from the AWS SDK configuration,
 not qid secrets. See [key material operations](operations.md#key-material) for
 permissions, configuration, and rotation behavior.
 
-The job binaries `qid-worker` and `qid-sync` issue no tokens, so they hold no signing key at all: they run with a signer that refuses every signing and decoding attempt. A key in the source tree would be a credential every reader of the source holds, so the only signing material in the product is the operator's own keyring.
+The job binaries `qid-worker` and `qid-sync` do not issue tokens. With its own
+`aws-kms-signer` build feature enabled, `qid-worker` can sign audit evidence
+using a dedicated AWS KMS `audit_log` keyring. Its private key never leaves KMS
+and its public key does not enter qidd's token JWKS. See
+[signed audit archives](operations.md#signed-audit-archives) for offline verification.
 
 Keyring purposes are validated and should be scoped narrowly:
 

@@ -19,7 +19,7 @@ use sigstore_tsa::{
 use std::collections::BTreeMap;
 use ulid::Ulid;
 
-use crate::hex_sha256;
+use crate::{AuditManifestSigner, hex_sha256};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuditRetentionJobConfig {
@@ -202,6 +202,10 @@ pub struct AuditEvidenceManifest {
     pub timestamp: Option<AuditTimestampEvidence>,
 }
 
+impl AuditEvidenceManifest {
+    pub const SCHEMA_VERSION: &'static str = "qid.audit.evidence.v2";
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuditTimestampEvidence {
     pub tsa_url: String,
@@ -232,6 +236,7 @@ pub struct AuditWormArchiveReport {
     pub manifest: Option<AuditEvidenceManifest>,
     pub body_object: Option<AuditWormPutResult>,
     pub timestamp_object: Option<AuditWormPutResult>,
+    pub signature_object: Option<AuditWormPutResult>,
     pub manifest_object: Option<AuditWormPutResult>,
     pub audit_event_id: Option<String>,
 }
@@ -867,6 +872,7 @@ pub async fn run_audit_worm_archive_job<R, T>(
     repo: &R,
     transport: &T,
     config: AuditWormArchiveConfig,
+    signer: Option<&AuditManifestSigner>,
 ) -> QidResult<AuditWormArchiveReport>
 where
     R: Repository,
@@ -880,6 +886,7 @@ where
         config,
         &events,
         ArchiveEventOrder::NewestFirst,
+        signer,
     )
     .await
 }
@@ -890,6 +897,7 @@ async fn write_audit_worm_archive<R, T>(
     config: AuditWormArchiveConfig,
     events: &[AuditEvent],
     order: ArchiveEventOrder,
+    signer: Option<&AuditManifestSigner>,
 ) -> QidResult<AuditWormArchiveReport>
 where
     R: Repository,
@@ -903,6 +911,7 @@ where
             manifest: None,
             body_object: None,
             timestamp_object: None,
+            signature_object: None,
             manifest_object: None,
             audit_event_id: None,
         });
@@ -924,15 +933,9 @@ where
         .into_bytes();
     let archive_id = Ulid::new().to_string();
     let stream = config.realm_id.as_deref().unwrap_or("__global__");
-    let body_key = format!("audit/{stream}/{}/{}.jsonl", config.now_epoch, archive_id);
-    let manifest_key = format!(
-        "audit/{stream}/{}/{}.manifest.json",
-        config.now_epoch, archive_id
-    );
-    let timestamp_key = format!(
-        "audit/{stream}/{}/{}.timestamp.tsr",
-        config.now_epoch, archive_id
-    );
+    let base_key = format!("audit/{stream}/{}/{archive_id}", config.now_epoch);
+    let body_key = format!("{base_key}.jsonl");
+    let timestamp_key = format!("{base_key}.timestamp.tsr");
     let timestamp = match &config.timestamp {
         Some(timestamp_config) => {
             let (token, evidence) =
@@ -943,7 +946,7 @@ where
         None => None,
     };
     let manifest = AuditEvidenceManifest {
-        schema_version: "qid.audit.evidence.v2".to_string(),
+        schema_version: AuditEvidenceManifest::SCHEMA_VERSION.to_string(),
         realm_id: config.realm_id.clone(),
         generated_at: config.now_epoch,
         event_count: events.len(),
@@ -955,6 +958,14 @@ where
         body_key: body_key.clone(),
         timestamp: timestamp.as_ref().map(|(_, evidence)| evidence.clone()),
     };
+
+    // Sign the bytes that will be archived, before committing any WORM objects.
+    let manifest_body = serde_json::to_vec(&manifest).map_err(|e| QidError::Internal {
+        message: e.to_string(),
+    })?;
+    let signature = signer
+        .map(|signer| signer.sign(&manifest_body))
+        .transpose()?;
 
     let body_object = transport
         .put_once(AuditWormObject {
@@ -978,12 +989,21 @@ where
     } else {
         None
     };
-    let manifest_body = serde_json::to_vec(&manifest).map_err(|e| QidError::Internal {
-        message: e.to_string(),
-    })?;
+    let signature_object = signature
+        .map(|signature| {
+            transport.put_once(AuditWormObject {
+                key: format!("{base_key}.manifest.jws"),
+                content_type: "application/jose".to_string(),
+                body: signature.into_bytes(),
+                metadata: archive_metadata(&config, "manifest_signature"),
+            })
+        })
+        .transpose()
+        .map_err(|message| QidError::Storage { message })?;
+    // Publish the manifest only after all required proof sidecars are stored.
     let manifest_object = transport
         .put_once(AuditWormObject {
-            key: manifest_key,
+            key: format!("{base_key}.manifest.json"),
             content_type: "application/json".to_string(),
             body: manifest_body,
             metadata: archive_metadata(&config, "manifest"),
@@ -1007,6 +1027,7 @@ where
                 "timestamp_location": timestamp_object.as_ref().map(|object| object.location.clone()),
                 "tsa_url": manifest.timestamp.as_ref().map(|timestamp| timestamp.tsa_url.clone()),
                 "manifest_location": manifest_object.location,
+                "signature_location": signature_object.as_ref().map(|object| &object.location),
             }),
             created_at: config.now_epoch,
             previous_hash: None,
@@ -1025,6 +1046,7 @@ where
         manifest: Some(manifest),
         body_object: Some(body_object),
         timestamp_object,
+        signature_object,
         manifest_object: Some(manifest_object),
         audit_event_id,
     })
@@ -1034,6 +1056,7 @@ pub async fn run_audit_retention_execution_job<R, T>(
     repo: &R,
     archive_transport: &T,
     config: AuditRetentionExecutionConfig,
+    signer: Option<&AuditManifestSigner>,
 ) -> QidResult<AuditRetentionExecutionReport>
 where
     R: Repository,
@@ -1110,6 +1133,7 @@ where
             },
             &events,
             ArchiveEventOrder::OldestFirst,
+            signer,
         )
         .await?;
         if archive_report.status != AuditWormArchiveStatus::Archived {
@@ -1154,7 +1178,11 @@ where
                 "archive_manifest_location": archive_report
                     .as_ref()
                     .and_then(|report| report.manifest_object.as_ref())
-                    .map(|object| object.location.clone()),
+                    .map(|object| &object.location),
+                "archive_signature_location": archive_report
+                    .as_ref()
+                    .and_then(|report| report.signature_object.as_ref())
+                    .map(|object| &object.location),
             }),
             created_at: config.now_epoch,
             previous_hash: None,

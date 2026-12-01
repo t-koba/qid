@@ -359,7 +359,7 @@ pub fn validate_remote_signer_config(config: &RemoteSignerConfig) -> QidResult<(
     Ok(())
 }
 
-pub fn remote_sign<T: RemoteSignerTransport>(
+pub fn remote_sign<T: RemoteSignerTransport + ?Sized>(
     transport: &T,
     config: &RemoteSignerConfig,
     signing_input: Vec<u8>,

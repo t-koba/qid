@@ -4623,6 +4623,7 @@ dependencies = [
  "clap",
  "http-body-util",
  "lettre",
+ "p256",
  "qid-core",
  "qid-crypto",
  "qid-directory",

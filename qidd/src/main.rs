@@ -1301,9 +1301,17 @@ fn initialize_signing_material(
     config.validate_workload_ca_keys()?;
     let key_protector = key_protector_from_config(config, state_dir)
         .context("failed to initialize signing key protector")?;
+    // Dedicated audit rings belong to the worker and never supply server signing
+    // material. Mixed-purpose rings keep their pre-existing token use; the
+    // worker rejects them for audit signing because audit requires a dedicated key.
+    let server_keyrings = config
+        .crypto
+        .keyrings
+        .iter()
+        .filter(|keyring| !(keyring.purposes.len() == 1 && keyring.purposes[0] == "audit_log"));
     // Distinct configured references must not alias the same sanitized key file.
     let mut key_paths = std::collections::HashSet::new();
-    for keyring in &config.crypto.keyrings {
+    for keyring in server_keyrings.clone() {
         let (private, public) =
             signing_key_paths(state_dir, &keyring.name, &config.crypto.default_alg);
         // Windows and common macOS filesystems are case-insensitive.
@@ -1317,7 +1325,7 @@ fn initialize_signing_material(
     }
 
     let workload_cas = workload_ca::initialize(config, state_dir, key_protector.as_ref())?;
-    if config.crypto.keyrings.is_empty() {
+    if server_keyrings.clone().next().is_none() {
         let keyring = load_or_generate_local_keyring(
             state_dir,
             "default",
@@ -1344,10 +1352,8 @@ fn initialize_signing_material(
             Ok(qid_crypto::jwk::jwk_thumbprint(&jwk)?)
         })
         .collect::<anyhow::Result<HashSet<_>>>()?;
-    let primary_index = config
-        .crypto
-        .keyrings
-        .iter()
+    let primary_index = server_keyrings
+        .clone()
         .position(|keyring| {
             keyring
                 .purposes
@@ -1362,7 +1368,7 @@ fn initialize_signing_material(
     let mut pep_assertion_signers: BTreeMap<String, Arc<dyn Signer>> = BTreeMap::new();
     let mut jwks = Vec::new();
 
-    for (idx, configured) in config.crypto.keyrings.iter().enumerate() {
+    for (idx, configured) in server_keyrings.enumerate() {
         // CA keys must never become a JWT signer or enter the public JWKS.
         if configured
             .purposes
@@ -1946,6 +1952,107 @@ mod tests {
         assert!(state_dir.path().join("signing-key.pem").exists());
         assert_eq!(material.signer.algorithm(), "ES256");
         assert_eq!(material.jwks["keys"][0]["kid"], "default");
+    }
+
+    #[test]
+    fn audit_keyrings_never_supply_primary_tokens_or_jwks() {
+        let mut config = minimal_config();
+        let audit_jwk = generate_es256("ha-audit").unwrap().public_jwk;
+        config.crypto.keyrings.push(KeyringConfig {
+            name: "ha-audit".into(),
+            realm_id: Some("corp".into()),
+            purposes: vec!["audit_log".into()],
+            signer: SignerConfig {
+                r#type: "kms".into(),
+                // Cannot reach AWS even if a regression attempts to connect to this ring.
+                uri: Some("aws-kms://invalid-test-key-id".into()),
+                public_jwk: Some(serde_json::to_value(audit_jwk).unwrap()),
+                ..Default::default()
+            },
+            rotation: Default::default(),
+        });
+        let token_ring = KeyringConfig {
+            name: "ha-oidc".into(),
+            realm_id: Some("corp".into()),
+            purposes: Vec::new(), // Exercise the first eligible ring fallback.
+            signer: Default::default(),
+            rotation: Default::default(),
+        };
+        for token_ring in [None, Some(token_ring)] {
+            let kid = match token_ring {
+                Some(ring) => {
+                    config.crypto.keyrings.push(ring);
+                    "ha-oidc"
+                }
+                None => "default",
+            };
+            let state_dir = test_state_dir(kid);
+            let material = initialize_signing_material(&config, state_dir.path()).unwrap();
+            let keys = material.jwks["keys"].as_array().unwrap();
+            assert_eq!(keys.len(), 1);
+            assert_eq!(keys[0]["kid"], kid);
+            let claims =
+                serde_json::from_value(json!({"exp": qid_core::util::now_seconds() + 600}))
+                    .unwrap();
+            let token = material.signer.sign(&claims).unwrap();
+            let token_data = material.signer.decode_signature_only(&token).unwrap();
+            assert_eq!(token_data.header.kid.as_deref(), Some(kid));
+        }
+    }
+
+    #[test]
+    fn dedicated_audit_rings_stay_out_while_mixed_rings_remain_available() {
+        // A dedicated single-purpose audit ring never supplies tokens or JWKS,
+        // while a mixed-purpose ring keeps its pre-existing token use. The
+        // worker rejects the mixed ring for audit signing because audit
+        // requires a dedicated key.
+        let audit_jwk = generate_es256("ha-audit").unwrap().public_jwk;
+        let dedicated = KeyringConfig {
+            name: "ha-audit".into(),
+            realm_id: Some("corp".into()),
+            purposes: vec!["audit_log".into()],
+            signer: SignerConfig {
+                r#type: "kms".into(),
+                // Cannot reach AWS even if a regression attempts to connect to this ring.
+                uri: Some("aws-kms://invalid-test-key-id".into()),
+                public_jwk: Some(serde_json::to_value(audit_jwk).unwrap()),
+                ..Default::default()
+            },
+            rotation: Default::default(),
+        };
+        let mixed = KeyringConfig {
+            name: "ha-mixed".into(),
+            realm_id: Some("corp".into()),
+            purposes: vec!["audit_log".into(), "oidc_token".into()],
+            signer: Default::default(),
+            rotation: Default::default(),
+        };
+        for order in ["dedicated-first", "mixed-first"] {
+            let mut config = minimal_config();
+            // Exercise both orderings, including an audit ring preceding the token ring.
+            if order == "dedicated-first" {
+                config.crypto.keyrings.push(dedicated.clone());
+                config.crypto.keyrings.push(mixed.clone());
+            } else {
+                config.crypto.keyrings.push(mixed.clone());
+                config.crypto.keyrings.push(dedicated.clone());
+            }
+            let state_dir = test_state_dir(order);
+            let material = initialize_signing_material(&config, state_dir.path()).unwrap();
+            let kids: Vec<&str> = material.jwks["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|key| key["kid"].as_str().unwrap())
+                .collect();
+            assert_eq!(kids, vec!["ha-mixed"], "order {order}");
+            let claims =
+                serde_json::from_value(json!({"exp": qid_core::util::now_seconds() + 600}))
+                    .unwrap();
+            let token = material.signer.sign(&claims).unwrap();
+            let token_data = material.signer.decode_signature_only(&token).unwrap();
+            assert_eq!(token_data.header.kid.as_deref(), Some("ha-mixed"));
+        }
     }
 
     #[test]

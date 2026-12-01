@@ -518,11 +518,16 @@ Set `QID_KEY_PASSPHRASE` or `crypto.key_passphrase_file` to store local signing 
 Remote signer JWKs must include `kty`, `kid`, and `alg`; `kid` must match the
 keyring name, `use` must be `sig` when present, and private JWK members are
 rejected. RSA keys must be at least 2048 bits. Runtime support currently includes
-AWS KMS ES256 when `qidd` is built with `aws-kms-signer`; official release
-binaries enable this feature. The URI must use `aws-kms://`, and the configured
-public JWK must match the KMS key. See [key material operations](operations.md#key-material)
-for AWS region and credential requirements. Other KMS providers, HSMs, and
-PKCS#11 remain unsupported at runtime.
+AWS KMS ES256 for `qidd` and `qid-worker` when each is built with
+`aws-kms-signer`; official qidd release binaries enable it. The URI must use
+`aws-kms://`, and the configured public JWK must match the KMS key. Other KMS
+providers, HSMs, and PKCS#11 remain unsupported at runtime. See
+[key material operations](operations.md#key-material) for AWS region and credentials.
+
+The worker uses `audit_log` keyrings exclusively for audit signing; these rings
+must list no other purposes and do not enter qidd's token JWKS. See
+[signed audit archives](operations.md#signed-audit-archives) for realm scoping
+and offline verification.
 
 ## Realms
 

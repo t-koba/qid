@@ -109,8 +109,10 @@ Before deleting a `.bak` plaintext key, verify daemon startup and JWKS publicati
 
 Local signing is available in the default build. Official qidd release binaries
 include AWS KMS ES256 support; custom qidd builds enable it with
-`cargo build -p qidd --features aws-kms-signer`. `hsm`, `pkcs11`, and non-AWS
-KMS providers remain unsupported. For each KMS keyring:
+`cargo build -p qidd --features aws-kms-signer`. Build the worker separately
+with `cargo build -p qid-worker --features aws-kms-signer` to sign audit
+archives. Audit-only keyrings are not used or published by qidd. `hsm`,
+`pkcs11`, and non-AWS KMS providers remain unsupported. For each KMS keyring:
 
 - Set `signer.uri` to an `aws-kms://` alias, key ID, or KMS key ARN, and set
   `signer.public_jwk` to the real public ES256 JWK for that key. The placeholder
@@ -118,20 +120,22 @@ KMS providers remain unsupported. For each KMS keyring:
   production values. `qidc check` validates the document only; it does not
   contact AWS.
 - Use an AWS KMS `ECC_NIST_P256` key with `SIGN_VERIFY` usage and
-  `ECDSA_SHA_256`, and grant the qidd identity `kms:GetPublicKey` and `kms:Sign`
-  for the selected key. qidd fetches the key at startup and fails closed if its
-  metadata or public coordinates differ from the configured JWK.
+  `ECDSA_SHA_256`, and grant `kms:GetPublicKey` and `kms:Sign` to the process
+  that uses the selected key. qidd binds its keys at startup and qid-worker
+  binds its audit key for the job. A mismatch in KMS metadata or public
+  coordinates fails closed.
 - Set `AWS_REGION` or the active AWS profile's region to the region containing
   the key (the ARN's region when using a key ARN). `ops.cluster.region` is not
   an AWS SDK override. Credentials use the AWS SDK's standard environment,
   shared-profile, and workload credential chain. Missing region or credentials,
-  a denied `GetPublicKey` call, and key/JWK mismatch prevent startup. A denied
-  `Sign` call fails signing at request time. Do not put AWS credentials in qid
-  configuration.
+  a denied `GetPublicKey` call, and key/JWK mismatch prevent binding the key. A
+  denied `Sign` call fails signing at request time. Do not put AWS credentials
+  in qid configuration.
 - `signer.timeout_ms` bounds each AWS KMS request and defaults to 30000 ms. A
-  key alias is resolved to its immutable key ARN at startup and signing remains
-  pinned to that key; after alias rotation, restart qidd with the new public JWK
-  to adopt the replacement key.
+  key alias is resolved to its immutable key ARN when the signer is bound. To
+  adopt a replacement key, update the public JWK and restart qidd or run a new
+  worker job, as applicable. Retain trusted copies of old audit public JWKs
+  to verify archives signed before rotation.
 
 ## PEP Operations
 
@@ -272,6 +276,45 @@ cargo run --bin qid-worker -- --config /etc/qid/qid.yaml audit-worm-archive --re
 cargo run --bin qid-worker -- --config /etc/qid/qid.yaml audit-siem-deliver --realm corp --endpoint-url https://siem.example.com/audit
 ```
 
+### Signed audit archives
+
+Declare a keyring with only `purposes: [audit_log]`, `signer.type: kms`, an
+`aws-kms://` URI, and the key's ES256 public JWK. Use a different key from the
+OIDC signing key. A realm archive selects the exact realm key first, otherwise
+one unique global key (one without `realm_id`); an all-realm archive requires
+one unique global key. The job fails if no applicable key exists. Unrelated
+unselected keys do not downgrade or alter the selected key: an exact realm
+match wins even when an unused global or other-realm key is invalid or
+ambiguous, and global uniqueness is only checked when falling back or for an
+all-realm archive. Archives are unsigned only when no `audit_log` keyring is
+configured. An inapplicable, ambiguous, mixed-purpose, or unsupported audit
+configuration fails the job rather than falling back to an unsigned archive.
+
+With an audit key, `audit-worm-archive` and `audit-retention-execute` sign the
+exact version 2 manifest bytes before writing any objects. The `.manifest.jws` is a
+standard detached compact ES256 JWS with a protected `kid`, covering the body
+digest, chain bounds, and any timestamp evidence in the manifest. The sidecar
+location is reported with the other archive objects. A signing or required
+sidecar-write failure yields neither archive success nor purge readiness; a
+write failure can leave partial WORM objects without a completed manifest.
+
+Verify offline using the unchanged archive files and a trusted copy of the
+matching audit **public** JWK obtained independently of the archive:
+
+```sh
+qid-worker audit-worm-verify --manifest archive.manifest.json \
+  --signature archive.manifest.jws --body archive.jsonl --pinned-jwk audit-public.jwk.json
+```
+
+The command requires no AWS access, runtime config, or database. It checks the
+signature, body digest, event count, and chain bounds. The existing chain
+check requires a single contiguous chain starting at its first event, so use
+a realm archive that contains its chain from the beginning. The command
+authenticates any timestamp evidence recorded in the manifest, but does not
+verify the separate TSA response or its trust roots.
+
+### Trusted timestamps
+
 For audit evidence that requires an independently trusted time, configure an RFC 3161 TSA and one or more PEM trust-anchor bundles:
 
 ```sh
@@ -283,6 +326,8 @@ cargo run --bin qid-worker -- --config /etc/qid/qid.yaml audit-worm-archive \
 ```
 
 The worker hashes the JSONL audit body with SHA-256, sends a nonce-bearing RFC 3161 request, verifies the response imprint, nonce, CMS signature, time-stamping EKU, and certificate path, then archives the `.timestamp.tsr` response beside the body and version 2 manifest. TSA acquisition or verification failure aborts the archive job before any object is written. The current verifier accepts ECDSA TSA signing keys on P-256/P-384; configure a compatible TSA. The same TSA options are available on `audit-retention-execute`.
+
+### SIEM delivery
 
 SIEM delivery posts to the configured HTTPS endpoint by default, with a 10-second timeout and redirects disabled. Use `--dry-run` only to capture a request without sending; it reports `skipped_dry_run` and leaves the queue entry pending. Notification `--provider` is likewise an HTTPS JSON endpoint URL.
 

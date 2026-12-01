@@ -4,14 +4,16 @@ use qid_core::{config::QidConfig, util::now_seconds};
 use qid_ops::{KeyPurpose, KeyRotationPlan, KeyRotationRequirement, KeyringInventoryRecord};
 use qid_storage::AnyRepository;
 use qid_worker::{
-    AuditRetentionExecutionConfig, AuditRetentionJobConfig, AuditSiemDeliveryConfig,
-    AuditSiemRedriveConfig, AuditSiemRetryPolicy, AuditTimestampConfig, AuditWormArchiveConfig,
-    AuditWormObject, AuditWormPutResult, DeliveryTransport, DirectorySyncJobConfig,
-    KeyRotationExecutionJobConfig, KeyRotationPlanningJobConfig, NotificationChannel,
-    NotificationDeliveryConfig, NotificationRetryPolicy, WormArchiveTransport,
-    run_audit_retention_execution_job, run_audit_retention_job, run_audit_siem_delivery_job,
-    run_audit_siem_redrive_job, run_audit_worm_archive_job, run_directory_sync_job,
-    run_key_rotation_execution_job, run_key_rotation_planning_job, run_notification_delivery_job,
+    AuditEvidenceManifest, AuditRetentionExecutionConfig, AuditRetentionJobConfig,
+    AuditSiemDeliveryConfig, AuditSiemRedriveConfig, AuditSiemRetryPolicy, AuditTimestampConfig,
+    AuditWormArchiveConfig, AuditWormObject, AuditWormPutResult, DeliveryTransport,
+    DirectorySyncJobConfig, KeyRotationExecutionJobConfig, KeyRotationPlanningJobConfig,
+    NotificationChannel, NotificationDeliveryConfig, NotificationRetryPolicy, WormArchiveTransport,
+    connect_audit_manifest_signer, parse_pinned_audit_jwk, run_audit_retention_execution_job,
+    run_audit_retention_job, run_audit_siem_delivery_job, run_audit_siem_redrive_job,
+    run_audit_worm_archive_job, run_directory_sync_job, run_key_rotation_execution_job,
+    run_key_rotation_planning_job, run_notification_delivery_job, verify_audit_evidence_archive,
+    verify_audit_manifest_signature,
 };
 use rustls_pki_types::{CertificateDer, pem::PemObject};
 use std::{
@@ -106,6 +108,18 @@ pub(crate) enum Command {
         tsa_ca: Vec<PathBuf>,
         #[arg(long, default_value_t = 10)]
         tsa_timeout_seconds: u64,
+    },
+    /// Verify an archived manifest signature and audit body offline.
+    #[command(name = "audit-worm-verify")]
+    WormVerify {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        signature: PathBuf,
+        #[arg(long)]
+        body: PathBuf,
+        #[arg(long)]
+        pinned_jwk: PathBuf,
     },
     /// Send a SIEM webhook over HTTPS; --dry-run records without sending.
     #[command(name = "audit-siem-deliver")]
@@ -328,8 +342,21 @@ fn scim_token(endpoint: &str, path: &Path) -> anyhow::Result<String> {
 }
 
 pub(crate) async fn run(args: Args) -> anyhow::Result<serde_json::Value> {
-    let repo = open_repo(&args.config).await?;
-    match args.command {
+    let command = match args.command {
+        Command::WormVerify {
+            manifest,
+            signature,
+            body,
+            pinned_jwk,
+        } => {
+            return verify_worm_files(&manifest, &signature, &body, &pinned_jwk);
+        }
+        command => command,
+    };
+    let config = open_config(&args.config)?;
+    let repo = open_repo(&config).await?;
+    match command {
+        Command::WormVerify { .. } => unreachable!("offline command already handled"),
         Command::ScimOutboundSync {
             realm,
             endpoint,
@@ -425,6 +452,7 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<serde_json::Value> {
         } => {
             let archive = LocalWormArchive::new(archive_dir)?;
             let timestamp = load_timestamp_config(tsa_url, tsa_ca, tsa_timeout_seconds)?;
+            let signer = connect_audit_manifest_signer(&config.crypto.keyrings, realm.as_deref())?;
             let report = run_audit_retention_execution_job(
                 repo.as_ref(),
                 &archive,
@@ -438,6 +466,7 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<serde_json::Value> {
                     record_audit_event,
                     timestamp,
                 },
+                signer.as_ref(),
             )
             .await?;
             Ok(serde_json::json!({
@@ -461,6 +490,7 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<serde_json::Value> {
             ensure!(limit > 0, "limit must be greater than zero");
             let archive = LocalWormArchive::new(archive_dir)?;
             let timestamp = load_timestamp_config(tsa_url, tsa_ca, tsa_timeout_seconds)?;
+            let signer = connect_audit_manifest_signer(&config.crypto.keyrings, realm.as_deref())?;
             let report = run_audit_worm_archive_job(
                 repo.as_ref(),
                 &archive,
@@ -474,6 +504,7 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<serde_json::Value> {
                     record_audit_event,
                     timestamp,
                 },
+                signer.as_ref(),
             )
             .await?;
             Ok(serde_json::json!({
@@ -644,10 +675,9 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<serde_json::Value> {
             record_audit_event,
             dry_run,
         } => {
-            let qid_config = open_config(&args.config)?;
             let report = run_directory_sync_job(
                 repo.clone(),
-                &qid_config,
+                &config,
                 DirectorySyncJobConfig {
                     realm_id: realm,
                     provider_id,
@@ -733,6 +763,38 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<serde_json::Value> {
     }
 }
 
+fn verify_worm_files(
+    manifest_path: &Path,
+    signature_path: &Path,
+    body_path: &Path,
+    pinned_jwk_path: &Path,
+) -> anyhow::Result<serde_json::Value> {
+    let read =
+        |path: &Path| fs::read(path).with_context(|| format!("failed to read {}", path.display()));
+    let manifest_bytes = read(manifest_path)?;
+    let signature = read(signature_path)?;
+    let pinned_jwk = parse_pinned_audit_jwk(&read(pinned_jwk_path)?)?;
+    verify_audit_manifest_signature(
+        &manifest_bytes,
+        std::str::from_utf8(&signature)?,
+        &pinned_jwk,
+    )?;
+
+    let manifest: AuditEvidenceManifest =
+        serde_json::from_slice(&manifest_bytes).context("invalid audit manifest JSON")?;
+    ensure!(
+        manifest.schema_version == AuditEvidenceManifest::SCHEMA_VERSION,
+        "unsupported audit evidence manifest version"
+    );
+    let report = verify_audit_evidence_archive(&manifest, &read(body_path)?);
+    ensure!(
+        report.valid,
+        "audit evidence verification failed: {}",
+        report.error.as_deref().unwrap_or("invalid archive")
+    );
+    Ok(serde_json::json!({"command": "audit_worm_verify", "report": report}))
+}
+
 fn open_config(config_path: &Path) -> anyhow::Result<QidConfig> {
     QidConfig::from_file(config_path.to_str().context("invalid config path")?)
         .context("failed to load config")
@@ -789,8 +851,7 @@ fn load_timestamp_config(
     }))
 }
 
-async fn open_repo(config_path: &Path) -> anyhow::Result<Arc<AnyRepository>> {
-    let config = open_config(config_path)?;
+async fn open_repo(config: &QidConfig) -> anyhow::Result<Arc<AnyRepository>> {
     let storage_url = config
         .storage
         .primary

@@ -255,8 +255,9 @@ SIEM and notification delivery send HTTPS requests by default. Add `--dry-run` t
 | Command | Purpose |
 | --- | --- |
 | `audit-retention-evaluate` | Evaluate retention and optionally record an audit event. |
-| `audit-retention-execute` | Archive when required and report purge-ready IDs; optionally attach a verified RFC 3161 timestamp. |
-| `audit-worm-archive` | Export recent audit events to a local append-only archive directory; optionally attach a verified RFC 3161 timestamp. |
+| `audit-retention-execute` | Archive when required and report purge-ready IDs. |
+| `audit-worm-archive` | Export recent audit events to a local append-only archive directory. |
+| `audit-worm-verify` | Verify the detached manifest signature, audit body digest, and chain offline. Requires `--manifest`, `--signature`, `--body`, and `--pinned-jwk`. |
 | `audit-siem-deliver` | Send a SIEM webhook to an HTTPS endpoint; `--dry-run` records without sending. |
 | `audit-siem-redrive` | Redrive a persistent SIEM delivery queue entry. |
 | `notification-deliver` | Send email or push notification to an HTTPS endpoint, or send email via SMTP when `--provider` is `smtp(s)://`; `--dry-run` records without sending. |
@@ -265,6 +266,14 @@ SIEM and notification delivery send HTTPS requests by default. Add `--dry-run` t
 | `scim-outbound-sync` | Reconcile realm SCIM users and groups to HTTPS; dry-run by default, `--apply` enables writes. |
 | `key-rotation-plan` | Plan key rotation and optionally record an audit event. |
 | `key-rotation-execute` | Execute supported key rotation actions from a plan JSON file. `rejected` and `unsupported_actions` reports exit nonzero. |
+
+Both archive commands write a detached `.manifest.jws` when a dedicated AWS KMS
+ES256 `audit_log` keyring applies, and are unsigned only when no audit keyring is
+configured. Build `qid-worker` with `--features aws-kms-signer` to sign archives;
+`qidd` enables that feature separately for token signing. The offline verifier
+needs neither the feature nor a runtime config or database. The archive jobs
+can also attach a verified RFC 3161 timestamp independently of signing. See
+[signed audit archives](operations.md#signed-audit-archives) for key scope and a verification example.
 
 `notification-deliver` sends email through SMTP when `--provider` is an `smtp://host[:port]`
 (STARTTLS, default port 587) or `smtps://host[:port]` (implicit TLS, default port 465)

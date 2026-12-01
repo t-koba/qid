@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod audit;
+mod audit_signing;
 pub mod delivery;
 pub mod key_rotation;
 pub mod notification;
@@ -14,6 +15,10 @@ mod sync_audit_test;
 mod test_support;
 
 pub use audit::*;
+pub use audit_signing::{
+    AuditManifestSigner, connect_audit_manifest_signer, parse_pinned_audit_jwk,
+    verify_audit_manifest_signature,
+};
 pub use delivery::*;
 pub use key_rotation::*;
 pub use notification::*;
@@ -111,20 +116,17 @@ mod tests {
         }
     }
 
-    struct InMemoryWormArchive {
-        objects: RefCell<BTreeMap<String, AuditWormObject>>,
-    }
-
-    impl InMemoryWormArchive {
-        fn new() -> Self {
-            Self {
-                objects: RefCell::new(BTreeMap::new()),
-            }
-        }
+    #[derive(Default)]
+    pub(super) struct InMemoryWormArchive {
+        pub(super) objects: RefCell<BTreeMap<String, AuditWormObject>>,
+        pub(super) reject_signature: bool,
     }
 
     impl WormArchiveTransport for InMemoryWormArchive {
         fn put_once(&self, object: AuditWormObject) -> Result<AuditWormPutResult, String> {
+            if self.reject_signature && object.key.ends_with(".jws") {
+                return Err("signature sidecar write failed".to_string());
+            }
             let mut objects = self.objects.borrow_mut();
             if objects.contains_key(&object.key) {
                 return Err(format!("object already exists: {}", object.key));
@@ -717,7 +719,7 @@ mod tests {
         crate::test_support::with_repo(async |repo, _dir| {
             seed_audit_event(&repo, "event-1", 100).await;
             seed_audit_event(&repo, "event-2", 200).await;
-            let archive = InMemoryWormArchive::new();
+            let archive = InMemoryWormArchive::default();
 
             let report = run_audit_worm_archive_job(
                 &repo,
@@ -732,6 +734,7 @@ mod tests {
                     record_audit_event: true,
                     timestamp: None,
                 },
+                None,
             )
             .await
             .unwrap();
@@ -742,6 +745,7 @@ mod tests {
             let manifest = report.manifest.as_ref().unwrap();
             assert_eq!(manifest.schema_version, "qid.audit.evidence.v2");
             assert!(manifest.timestamp.is_none());
+            assert!(report.signature_object.is_none());
             assert_eq!(manifest.event_count, 2);
             assert_eq!(manifest.first_event_id.as_deref(), Some("event-1"));
             assert_eq!(manifest.last_event_id.as_deref(), Some("event-2"));
@@ -816,7 +820,7 @@ mod tests {
         crate::test_support::with_repo(async |repo, _dir| {
             seed_audit_event(&repo, "event-1", 100).await;
             seed_audit_event(&repo, "event-2", 200).await;
-            let archive = InMemoryWormArchive::new();
+            let archive = InMemoryWormArchive::default();
 
             let mut report = run_audit_worm_archive_job(
                 &repo,
@@ -831,6 +835,7 @@ mod tests {
                     record_audit_event: false,
                     timestamp: None,
                 },
+                None,
             )
             .await
             .unwrap();
@@ -865,6 +870,7 @@ mod tests {
                 manifest: None,
                 body_object: None,
                 timestamp_object: None,
+                signature_object: None,
                 manifest_object: None,
                 audit_event_id: None,
             };
@@ -897,7 +903,7 @@ mod tests {
 
     #[test]
     fn worm_archive_rejects_overwrite() {
-        let archive = InMemoryWormArchive::new();
+        let archive = InMemoryWormArchive::default();
         let object = AuditWormObject {
             key: "audit/corp/object.jsonl".to_string(),
             content_type: "application/x-ndjson".to_string(),
@@ -941,7 +947,7 @@ mod tests {
             })
             .await
             .unwrap();
-            let archive = InMemoryWormArchive::new();
+            let archive = InMemoryWormArchive::default();
 
             let report = run_audit_retention_execution_job(
                 &repo,
@@ -956,6 +962,7 @@ mod tests {
                     record_audit_event: true,
                     timestamp: None,
                 },
+                None,
             )
             .await
             .unwrap();
@@ -998,7 +1005,7 @@ mod tests {
             })
             .await
             .unwrap();
-            let archive = InMemoryWormArchive::new();
+            let archive = InMemoryWormArchive::default();
 
             let report = run_audit_retention_execution_job(
                 &repo,
@@ -1013,6 +1020,7 @@ mod tests {
                     record_audit_event: true,
                     timestamp: None,
                 },
+                None,
             )
             .await
             .unwrap();

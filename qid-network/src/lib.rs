@@ -23,6 +23,8 @@ use qid_core::error::{QidError, QidResult};
 pub mod quic;
 
 pub mod capport;
+#[cfg(feature = "radius-tls")]
+pub mod eap_tls;
 pub mod radius_tls;
 pub mod server;
 

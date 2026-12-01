@@ -56,6 +56,8 @@ type RadiusAccessCallback<'a> = dyn Fn(RadiusAccessRequestContext, &str, &Radius
     + 'a;
 
 /// Authorizes an Access-Request using its UDP context, user name, and parsed packet.
+/// For EAP requests, `user_name` may be empty or unauthenticated peer identity;
+/// authorization must rely on the authenticated method result instead.
 pub type RadiusAccessAuthorizer = Arc<RadiusAccessCallback<'static>>;
 
 fn unconfigured_access_decision() -> RadiusAccessDecision {
@@ -253,13 +255,23 @@ pub async fn handle_radius_coa_request(
 }
 
 fn eap_request_identifier(request: &RadiusPacket<'_>) -> QidResult<Option<u8>> {
-    let eap: Vec<u8> = request
-        .attributes
-        .iter()
-        .filter(|attr| attr.kind == attrs::EAP_MESSAGE)
-        .flat_map(|attr| attr.value.iter().copied())
-        .collect();
-    if eap.is_empty() {
+    let mut eap = Vec::new();
+    let mut found_eap = false;
+    let mut ended_eap = false;
+    for attribute in &request.attributes {
+        if attribute.kind == attrs::EAP_MESSAGE {
+            if ended_eap {
+                return Err(QidError::BadRequest {
+                    message: "EAP-Message attributes must be consecutive".to_string(),
+                });
+            }
+            found_eap = true;
+            eap.extend_from_slice(attribute.value);
+        } else if found_eap {
+            ended_eap = true;
+        }
+    }
+    if !found_eap {
         return Ok(None);
     }
     Ok(Some(parse_complete_eap_frame(&eap)?.identifier))
@@ -283,7 +295,7 @@ fn decide_radius_response(
     eap_identifier: Option<u8>,
     authorizer: impl FnOnce(&str, &RadiusPacket<'_>) -> RadiusAccessDecision,
 ) -> QidResult<RadiusResponse> {
-    let decision = if user_name.is_empty() {
+    let decision = if user_name.is_empty() && eap_identifier.is_none() {
         RadiusAccessDecision::Reject {
             reply_message: "missing user-name".to_string(),
         }
@@ -713,7 +725,6 @@ mod tests {
     const EAP_RESPONSE: &[u8] = &[2, 9, 0, 10, 1, b'a', b'l', b'i', b'c', b'e'];
 
     fn signed_access_request(eap: Option<&[u8]>) -> QidResult<Vec<u8>> {
-        let authenticator = [0x42; 16];
         let mut attributes = vec![RadiusAttribute {
             kind: attrs::USER_NAME,
             value: b"alice",
@@ -724,6 +735,13 @@ mod tests {
                 value: eap,
             });
         }
+        signed_access_request_with_attributes(attributes)
+    }
+
+    fn signed_access_request_with_attributes(
+        mut attributes: Vec<RadiusAttribute<'_>>,
+    ) -> QidResult<Vec<u8>> {
+        let authenticator = [0x42; 16];
         attributes.push(RadiusAttribute {
             kind: attrs::MESSAGE_AUTHENTICATOR,
             value: &[0; 16],
@@ -790,6 +808,101 @@ mod tests {
             packet.authenticator,
             radius_authenticator(TEST_SECRET, wire, &request_authenticator)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn eap_access_request_without_username_reaches_authorizer() -> QidResult<()> {
+        for attributes in [
+            vec![RadiusAttribute {
+                kind: attrs::EAP_MESSAGE,
+                value: EAP_RESPONSE,
+            }],
+            vec![
+                RadiusAttribute {
+                    kind: attrs::USER_NAME,
+                    value: &[0xff],
+                },
+                RadiusAttribute {
+                    kind: attrs::EAP_MESSAGE,
+                    value: EAP_RESPONSE,
+                },
+            ],
+        ] {
+            let request = signed_access_request_with_attributes(attributes)?;
+            let answer = handle_radius_access_request_bytes_with_authorizer(
+                &request,
+                TEST_SECRET,
+                TEST_CONTEXT,
+                &|_, user, _| {
+                    assert!(user.is_empty());
+                    RadiusAccessDecision::Challenge {
+                        attributes: vec![(attrs::EAP_MESSAGE, vec![1, 9, 0, 6, 13, 0x20])],
+                    }
+                },
+            )?;
+            let response = crate::parse_radius_packet(&answer)?;
+            assert_eq!(response.code, RadiusCode::AccessChallenge);
+            assert_eq!(response.attributes[0].kind, attrs::EAP_MESSAGE);
+            assert_eq!(response.attributes[0].value, [1, 9, 0, 6, 13, 0x20]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incoming_eap_message_attributes_must_be_consecutive() -> QidResult<()> {
+        let first = &EAP_RESPONSE[..4];
+        let second = &EAP_RESPONSE[4..];
+        let consecutive = signed_access_request_with_attributes(vec![
+            RadiusAttribute {
+                kind: attrs::USER_NAME,
+                value: b"alice",
+            },
+            RadiusAttribute {
+                kind: attrs::EAP_MESSAGE,
+                value: first,
+            },
+            RadiusAttribute {
+                kind: attrs::EAP_MESSAGE,
+                value: second,
+            },
+        ])?;
+        let answer = handle_radius_access_request_bytes_with_authorizer(
+            &consecutive,
+            TEST_SECRET,
+            TEST_CONTEXT,
+            &|_, user, _| {
+                assert_eq!(user, "alice");
+                RadiusAccessDecision::Reject {
+                    reply_message: "not authorized".to_string(),
+                }
+            },
+        )?;
+        let response = crate::parse_radius_packet(&answer)?;
+        assert_eq!(response.code, RadiusCode::AccessReject);
+        assert_eq!(response.attributes[0].value, [4, 9, 0, 4]);
+
+        let interleaved = signed_access_request_with_attributes(vec![
+            RadiusAttribute {
+                kind: attrs::EAP_MESSAGE,
+                value: first,
+            },
+            RadiusAttribute {
+                kind: attrs::USER_NAME,
+                value: b"alice",
+            },
+            RadiusAttribute {
+                kind: attrs::EAP_MESSAGE,
+                value: second,
+            },
+        ])?;
+        let result = handle_radius_access_request_bytes_with_authorizer(
+            &interleaved,
+            TEST_SECRET,
+            TEST_CONTEXT,
+            &|_, _, _| panic!("interleaved EAP attributes must not reach the authorizer"),
+        );
+        assert!(matches!(result, Err(QidError::BadRequest { .. })));
         Ok(())
     }
 

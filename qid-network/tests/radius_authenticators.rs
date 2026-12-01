@@ -151,8 +151,11 @@ fn eap_reject_maps_to_failure_without_reply_message() {
         &wire(EAP_NO_USER),
         SECRET,
         CONTEXT,
-        &|_, _, _| {
-            panic!("empty user must not reach policy");
+        &|_, name, _| {
+            assert!(name.is_empty());
+            RadiusAccessDecision::Reject {
+                reply_message: "not authorized".into(),
+            }
         },
     )
     .unwrap();

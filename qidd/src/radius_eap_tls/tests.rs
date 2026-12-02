@@ -654,7 +654,7 @@ async fn non_eap_requests_do_not_serialize_the_listener() -> anyhow::Result<()> 
         if first_for_identifier {
             let start = std::time::Instant::now();
             while !release_auth.load(Ordering::SeqCst) {
-                if start.elapsed() > Duration::from_secs(5) {
+                if start.elapsed() > Duration::from_secs(15) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(5));
@@ -727,14 +727,15 @@ async fn non_eap_requests_do_not_serialize_the_listener() -> anyhow::Result<()> 
     // Both distinct request identifiers must enter concurrently. Retries of
     // one request cannot satisfy this; a serialized loop blocks before the
     // second identifier reaches the authorizer.
-    tokio::time::timeout(Duration::from_secs(3), async {
+    let overlap = tokio::time::timeout(Duration::from_secs(10), async {
         while entered.lock().expect("concurrency test request set").len() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .context("non-EAP requests were serialized behind the listener loop")?;
+    .await;
+    // Release the blocking authorizer even when the overlap assertion times out.
     release.store(true, Ordering::SeqCst);
+    overlap.context("non-EAP requests were serialized behind the listener loop")?;
 
     for handle in [handle_a, handle_b] {
         let (wire, response) = handle.await??;

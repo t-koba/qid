@@ -579,30 +579,46 @@ async fn non_eap_requests_do_not_serialize_the_listener() -> anyhow::Result<()> 
 
     let wire_a = request(10, None, &[]);
     let wire_b = request(11, None, &[]);
-    let exchange_once = |wire: Vec<u8>| async move {
-        let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-        socket.connect(server_addr).await?;
-        // RADIUS over UDP is retransmitted by clients. Retry the exact packet
-        // within the existing deadline so a lost datagram is not a false
-        // concurrency failure.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let mut response = vec![0; RADIUS_MAX_PACKET_LEN];
-        loop {
-            if tokio::time::Instant::now() >= deadline {
-                anyhow::bail!(
-                    "request {} received no response before the deadline",
-                    wire[1]
-                );
-            }
-            socket.send(&wire).await?;
-            let retry = (tokio::time::Instant::now() + Duration::from_millis(250)).min(deadline);
-            match tokio::time::timeout_at(retry, socket.recv(&mut response)).await {
-                Ok(Ok(n)) => {
-                    response.truncate(n);
-                    return anyhow::Ok((wire, response));
+    let release_clients = Arc::clone(&release);
+    let exchange_once = |wire: Vec<u8>| {
+        let release = Arc::clone(&release_clients);
+        async move {
+            let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+            socket.connect(server_addr).await?;
+            let mut response = vec![0; RADIUS_MAX_PACKET_LEN];
+
+            // Keep retransmitting while the test deliberately holds the first
+            // authorizer calls. Start the reply deadline only once they are
+            // released; otherwise a slow runner can spend that deadline in
+            // the synchronization phase and create a false missing-reply
+            // failure after concurrency has already been established.
+            loop {
+                socket.send(&wire).await?;
+                if release.load(Ordering::SeqCst) {
+                    break;
                 }
-                Ok(Err(error)) => return Err(error.into()),
-                Err(_) => continue,
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if tokio::time::Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "request {} received no response before the deadline",
+                        wire[1]
+                    );
+                }
+                socket.send(&wire).await?;
+                let retry =
+                    (tokio::time::Instant::now() + Duration::from_millis(250)).min(deadline);
+                match tokio::time::timeout_at(retry, socket.recv(&mut response)).await {
+                    Ok(Ok(n)) => {
+                        response.truncate(n);
+                        return anyhow::Ok((wire, response));
+                    }
+                    Ok(Err(error)) => return Err(error.into()),
+                    Err(_) => continue,
+                }
             }
         }
     };

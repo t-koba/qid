@@ -28,6 +28,7 @@ pub mod eap_tls;
 #[cfg(feature = "radius-tls")]
 pub mod radius_eap_tls;
 pub mod radius_tls;
+pub mod radius_udp;
 pub mod radius_v11;
 pub mod server;
 #[cfg(feature = "radius-tls")]

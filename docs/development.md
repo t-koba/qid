@@ -328,27 +328,32 @@ bash ci/eap-tls-ocsp/test.sh
 bash ci/eap-tls-ocsp/test.sh /path/to/wpa_supplicant-2.12.tar.gz
 ```
 
-The ignored test runs hostap `eapol_test` with `ocsp=2` and
+The ignored test runs the pinned hostap 2.12 `eapol_test` with `ocsp=2` and
 `phase1="tls_disable_tlsv1_3=1"` (TLS 1.2 only) against qidd's production RADIUS
 UDP authentication-listener startup path on an ephemeral loopback port. Its
-positive case loads the configured, required server staple
-through qid's normal loader, uses an explicit client-leaf fingerprint mapping,
-and requires `eapol_test` to report `SUCCESS`. This is the bounded activation
-gate for the production EAP-TLS listener. The fixture-control and negative cases
-use the same peer configuration and PKI, but inject exact staple bytes into a
-test-only Rustls server configuration so qid's loader cannot preempt peer
-validation. The peer must accept the fresh fixture and emit a local fatal
-certificate-status TLS alert for each missing, malformed-DER, and expired
-staple; an Access-Reject or timeout alone does not qualify. The fresh and
-expired responses have matching issuer signatures and `Good` statuses, with the
-expired response's `nextUpdate` already in the past.
+positive case loads the configured, required server staple through qid's normal
+loader, uses an explicit client-leaf fingerprint mapping, and requires
+`eapol_test` to report `SUCCESS`. The response-loss case uses the same pinned
+peer and PKI with a test-only Rustls server and UDP relay: it drops one final
+Access-Accept, requires the peer to retransmit the exact Access-Request, checks
+that qidd replays the byte-identical Access-Accept, and requires both EAP
+success and `MPPE keys OK: 1 mismatch: 0`. This check is limited to the tested peer's
+response-loss recovery and key match, not generic NAS behavior. Fixture-control
+and negative cases use the same peer configuration and PKI but inject exact
+staple bytes into a test-only Rustls server configuration so qid's loader
+cannot preempt peer validation. The peer must accept the fresh fixture and emit
+a local fatal certificate-status TLS alert for each missing, malformed-DER, and
+expired staple; an Access-Reject or timeout alone does not qualify. The fresh
+and expired responses have matching issuer signatures and `Good` statuses,
+with the expired response's `nextUpdate` already in the past.
 
 A passing run covers hostap 2.12 `eapol_test`, `ocsp=2`, and the qidd UDP
-EAP-TLS authentication path for TLS 1.2 only. It does not cover full daemon
-startup, TLS 1.3 peer OCSP, generic NAS or Wi-Fi interoperability,
-client-certificate revocation (the fixture explicitly disables CRL checks), or
-network OCSP fetching. The script removes its downloaded source and helper
-binaries; none are shipped.
+EAP-TLS authentication path for TLS 1.2 only, including the single injected
+Access-Accept loss and the peer-observed exact replay/key comparison. It does
+not cover full daemon startup, TLS 1.3 peer OCSP, generic NAS or Wi-Fi
+interoperability, client-certificate revocation (the fixture explicitly
+disables CRL checks), or network OCSP fetching. The script removes its
+downloaded source and helper binaries; none are shipped.
 
 ## Independent RadSec EAP-TLS Peers
 

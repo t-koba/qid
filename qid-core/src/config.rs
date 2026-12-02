@@ -1525,6 +1525,17 @@ impl RealmConfig {
         self.client_callback_destinations.validate(&self.id)?;
         self.protocols.workload.validate(&self.id)?;
         let network_aaa = &self.protocols.network_aaa;
+        if network_aaa.radius {
+            network_aaa
+                .radius_udp_duplicate_cache
+                .validated_ttl()
+                .map_err(|reason| QidError::Config {
+                    message: format!(
+                        "realm {} protocols.network_aaa.radius_udp_duplicate_cache.{reason}",
+                        self.id
+                    ),
+                })?;
+        }
         network_aaa.radius_tls_client_pins(&self.id)?;
         network_aaa.validate_radius_tls_connection_limits(&self.id)?;
         network_aaa.eap_tls_material(&self.id)?;

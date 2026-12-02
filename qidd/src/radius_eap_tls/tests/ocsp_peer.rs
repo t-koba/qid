@@ -196,6 +196,7 @@ fn unchecked_server(
         )?,
         policy: RadiusEapTlsPolicy::new(realm)?,
         random: provider.secure_random,
+        udp_cache_config: realm.protocols.network_aaa.radius_udp_duplicate_cache,
     })
 }
 

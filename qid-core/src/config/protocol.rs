@@ -837,6 +837,38 @@ impl Default for EapTlsSessionLimitsConfig {
     }
 }
 
+/// Per-realm bounds for encoded UDP Access-Request responses.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct RadiusUdpDuplicateCacheConfig {
+    pub max_entries: usize,
+    /// Lifetime measured from response insertion; replays do not extend it.
+    pub ttl_seconds: u64,
+}
+
+impl Default for RadiusUdpDuplicateCacheConfig {
+    fn default() -> Self {
+        Self {
+            max_entries: 256,
+            ttl_seconds: 5,
+        }
+    }
+}
+
+impl RadiusUdpDuplicateCacheConfig {
+    /// Validate the bounds and return the response lifetime for a UDP listener.
+    pub fn validated_ttl(&self) -> Result<Duration, &'static str> {
+        if self.max_entries == 0 {
+            return Err("max_entries must be nonzero");
+        }
+        let ttl = Duration::from_secs(self.ttl_seconds);
+        if ttl.is_zero() || Instant::now().checked_add(ttl).is_none() {
+            return Err("ttl_seconds must be nonzero and fit a monotonic deadline");
+        }
+        Ok(ttl)
+    }
+}
+
 /// Per-realm limits for persistent RadSec streams.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -864,6 +896,8 @@ pub struct NetworkAaaProtocolConfig {
     pub radius: bool,
     #[serde(default)]
     pub radius_authentication_bind: Option<String>,
+    #[serde(default)]
+    pub radius_udp_duplicate_cache: RadiusUdpDuplicateCacheConfig,
     /// Enable RADIUS authentication over mutual TLS (RadSec).
     #[serde(default)]
     pub radius_tls: bool,

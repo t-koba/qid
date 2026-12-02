@@ -17,13 +17,17 @@
 //!   Request (RFC 5176), validates the authenticator, and returns the matching
 //!   ACK response code.
 
-use qid_core::error::{QidError, QidResult};
+use qid_core::{
+    config::RadiusUdpDuplicateCacheConfig,
+    error::{QidError, QidResult},
+};
 use std::{net::SocketAddr, sync::Arc};
 
 use crate::{
     EapCode, EapFrame, RADIUS_HEADER_LEN, RADIUS_MAX_ATTRIBUTE_VALUE_LEN, RADIUS_MAX_PACKET_LEN,
     RadiusAttribute, RadiusCode, RadiusPacket, encode_radius_packet, parse_eap_frame,
     parse_radius_packet_with_wire, radius_authenticator, radius_message_authenticator,
+    radius_udp::{DATAGRAM_BUFFER_LEN, DuplicateRequestKey, RadiusUdpDuplicateCache},
 };
 use qid_core::util::constant_time_eq;
 
@@ -642,32 +646,55 @@ pub async fn run_radius_server_with_socket(
     socket: tokio::net::UdpSocket,
     shared_secret: Vec<u8>,
     authorizer: RadiusAccessAuthorizer,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
+) -> QidResult<()> {
+    run_radius_server_with_socket_and_cache_config(
+        socket,
+        shared_secret,
+        authorizer,
+        RadiusUdpDuplicateCacheConfig::default(),
+        shutdown,
+    )
+    .await
+}
+
+/// Serve one realm's UDP RADIUS authentication with its configured response cache.
+pub async fn run_radius_server_with_socket_and_cache_config(
+    socket: tokio::net::UdpSocket,
+    shared_secret: Vec<u8>,
+    authorizer: RadiusAccessAuthorizer,
+    cache_config: RadiusUdpDuplicateCacheConfig,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> QidResult<()> {
     let socket = Arc::new(socket);
-    let mut buffer = vec![0u8; RADIUS_MAX_PACKET_LEN];
+    let cache = Arc::new(RadiusUdpDuplicateCache::new(cache_config)?);
+    let mut buffer = vec![0; DATAGRAM_BUFFER_LEN];
     loop {
         tokio::select! {
             biased;
             _ = &mut shutdown => return Ok(()),
             received = socket.recv_from(&mut buffer) => {
                 let (size, peer) = match received {
-                    Ok(received) => received,
-                    Err(_) => continue,
+                    Ok((size, peer)) if size < buffer.len() => (size, peer),
+                    _ => continue,
                 };
                 let packet = buffer[..size].to_vec();
                 let secret = shared_secret.clone();
                 let socket = socket.clone();
                 let authorizer = authorizer.clone();
+                let cache = cache.clone();
                 tokio::spawn(async move {
-                    let _ = handle_radius_access_request_with_authorizer(
-                        &socket,
-                        peer,
-                        packet,
-                        &secret,
-                        authorizer.as_ref(),
-                    )
-                    .await;
+                    let key = DuplicateRequestKey::new(peer, &packet);
+                    if let Ok(response) = cache.get_or_insert_with(key, || {
+                        handle_radius_access_request_bytes_with_authorizer(
+                            &packet,
+                            &secret,
+                            RadiusAccessRequestContext::Udp(peer),
+                            authorizer.as_ref(),
+                        )
+                    }) {
+                        let _ = socket.send_to(&response, peer).await;
+                    }
                 });
             }
         }

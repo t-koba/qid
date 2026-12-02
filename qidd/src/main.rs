@@ -635,6 +635,7 @@ async fn start_network_aaa_listeners(
             let auth_realm = realm.id.clone();
             let auth_repo = repo.clone();
             let auth_authorizer = authorizer.clone();
+            let auth_cache_config = network_aaa.radius_udp_duplicate_cache;
             tokio::spawn(async move {
                 if let Some(eap_tls) = eap_tls {
                     eap_tls
@@ -648,13 +649,15 @@ async fn start_network_aaa_listeners(
                         )
                         .await;
                 } else if let Some(auth_socket) = auth_socket
-                    && let Err(error) = qid_network::server::run_radius_server_with_socket(
-                        auth_socket,
-                        auth_secret,
-                        auth_authorizer,
-                        auth_rx,
-                    )
-                    .await
+                    && let Err(error) =
+                        qid_network::server::run_radius_server_with_socket_and_cache_config(
+                            auth_socket,
+                            auth_secret,
+                            auth_authorizer,
+                            auth_cache_config,
+                            auth_rx,
+                        )
+                        .await
                 {
                     tracing::error!(realm = %auth_realm, error = %error, "RADIUS authentication listener stopped");
                 }

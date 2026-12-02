@@ -10,8 +10,8 @@ use qid_core::{
     util::sha256_hex,
 };
 use qid_network::{
-    EapMethod, RADIUS_MAX_ATTRIBUTE_VALUE_LEN, RadiusAttribute, RadiusPacket,
-    eap_tls::EapTlsPacket, encode_radius_packet, parse_eap_frame,
+    EapMethod, RADIUS_MAX_ATTRIBUTE_VALUE_LEN, RADIUS_MAX_PACKET_LEN, RadiusAttribute,
+    RadiusPacket, eap_tls::EapTlsPacket, encode_radius_packet, parse_eap_frame,
 };
 use qid_storage::{RealmRepository, UserRepository};
 use rcgen::{
@@ -331,7 +331,14 @@ async fn drive_tls(
     *forged.last_mut().context("signed request")? ^= 1;
     socket.send(&forged).await?;
     let result = drive_eap_tls(tls, version, mapped && !storage_error, async |wire| {
-        exchange(&socket, wire).await
+        let response = exchange(&socket, wire).await?;
+        if parse_radius_packet(&response)?.code == RadiusCode::AccessAccept {
+            ensure!(
+                exchange(&socket, wire).await? == response,
+                "UDP terminal Access-Accept replay changed"
+            );
+        }
+        Ok(response)
     })
     .await;
     stop.send(()).ok();

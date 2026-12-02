@@ -1,8 +1,11 @@
 use std::{future::pending, net::SocketAddr, sync::Arc, time::Duration};
 
-use qid_core::{QidError, QidResult, config::RealmConfig};
+use qid_core::{
+    QidError, QidResult,
+    config::{RadiusUdpDuplicateCacheConfig, RealmConfig},
+};
 use qid_network::{
-    EapCode, RADIUS_MAX_PACKET_LEN, RadiusCode, attrs,
+    EapCode, RadiusCode, attrs,
     eap_tls::load_eap_tls_server_config,
     parse_radius_packet,
     radius_eap_tls::{
@@ -10,6 +13,7 @@ use qid_network::{
         RadiusEapTlsOutcome, RadiusEapTlsReply, encode_eap_tls_mppe_keys,
     },
     radius_tls::{RadiusTlsServerConfig, run_radius_over_tls_server_with_listener},
+    radius_udp::{DATAGRAM_BUFFER_LEN, DuplicateRequestKey, RadiusUdpDuplicateCache},
     server::{
         RadiusAccessAuthorizer, RadiusAccessRequestContext, encode_radius_response,
         handle_radius_access_request_bytes_with_authorizer,
@@ -88,7 +92,11 @@ fn carries_eap(bytes: &[u8]) -> QidResult<bool> {
 }
 
 enum Incoming<'a> {
-    Udp(&'a Arc<UdpSocket>, std::io::Result<(usize, SocketAddr)>),
+    Udp(
+        &'a Arc<UdpSocket>,
+        &'a Arc<RadiusUdpDuplicateCache>,
+        std::io::Result<(usize, SocketAddr)>,
+    ),
     RadSec(Option<RadSecEapRequest>),
 }
 
@@ -96,6 +104,7 @@ pub(super) struct RadiusEapTls {
     coordinator: RadiusEapTlsCoordinator,
     policy: RadiusEapTlsPolicy,
     random: &'static dyn SecureRandom,
+    udp_cache_config: RadiusUdpDuplicateCacheConfig,
 }
 
 impl RadiusEapTls {
@@ -119,6 +128,7 @@ impl RadiusEapTls {
             )?,
             policy: RadiusEapTlsPolicy::new(realm)?,
             random,
+            udp_cache_config: config.radius_udp_duplicate_cache,
         }))
     }
 
@@ -131,8 +141,25 @@ impl RadiusEapTls {
         mut radsec: Option<mpsc::Receiver<RadSecEapRequest>>,
         mut shutdown: oneshot::Receiver<()>,
     ) {
-        let socket = socket.map(Arc::new);
-        let mut buffer = [0; RADIUS_MAX_PACKET_LEN];
+        let socket = if let Some(socket) = socket {
+            match RadiusUdpDuplicateCache::new(self.udp_cache_config) {
+                Ok(cache) => Some((Arc::new(socket), Arc::new(cache))),
+                Err(error) => {
+                    tracing::error!(%error, "invalid RADIUS UDP duplicate response cache configuration");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let mut buffer = vec![
+            0;
+            if socket.is_some() {
+                DATAGRAM_BUFFER_LEN
+            } else {
+                0
+            }
+        ];
         loop {
             let expiry = self.coordinator.next_expiry();
             let incoming = tokio::select! {
@@ -148,7 +175,7 @@ impl RadiusEapTls {
                 incoming = async {
                     let recv_udp = async {
                         match &socket {
-                            Some(socket) => Incoming::Udp(socket, socket.recv_from(&mut buffer).await),
+                            Some((socket, cache)) => Incoming::Udp(socket, cache, socket.recv_from(&mut buffer).await),
                             None => pending().await,
                         }
                     };
@@ -162,7 +189,7 @@ impl RadiusEapTls {
                     }
                 } => incoming,
             };
-            let (socket, size, peer) = match incoming {
+            let (socket, cache, size, peer) = match incoming {
                 Incoming::RadSec(Some(request)) => {
                     if !request.reply.is_closed() {
                         let response = tokio::select! {
@@ -181,10 +208,20 @@ impl RadiusEapTls {
                     radsec = None;
                     continue;
                 }
-                Incoming::Udp(socket, Ok((size, peer))) => (socket, size, peer),
-                Incoming::Udp(_, Err(_)) => continue,
+                Incoming::Udp(socket, cache, Ok((size, peer))) if size < buffer.len() => {
+                    (socket, cache, size, peer)
+                }
+                Incoming::Udp(..) => continue,
             };
             let bytes = &buffer[..size];
+            let key = DuplicateRequestKey::new(peer, bytes);
+            if let Some(response) = cache.get(&key) {
+                let socket = Arc::clone(socket);
+                tokio::spawn(async move {
+                    let _ = socket.send_to(&response, peer).await;
+                });
+                continue;
+            }
             let context = RadiusAccessRequestContext::Udp(peer);
             let Ok(is_eap) = carries_eap(bytes) else {
                 continue;
@@ -198,6 +235,7 @@ impl RadiusEapTls {
                     response = self.handle_eap(bytes, &secret, context, &repo) => response,
                 };
                 if let Some(response) = response {
+                    let response = cache.insert(key, response);
                     let _ = socket.send_to(&response, peer).await;
                 }
             } else {
@@ -208,16 +246,18 @@ impl RadiusEapTls {
                 let secret = secret.clone();
                 let socket = Arc::clone(socket);
                 let non_eap = Arc::clone(&non_eap);
+                let cache = Arc::clone(cache);
                 tokio::spawn(async move {
-                    let Ok(response) = handle_radius_access_request_bytes_with_authorizer(
-                        &packet,
-                        &secret,
-                        context,
-                        non_eap.as_ref(),
-                    ) else {
-                        return;
-                    };
-                    let _ = socket.send_to(&response, peer).await;
+                    if let Ok(response) = cache.get_or_insert_with(key, || {
+                        handle_radius_access_request_bytes_with_authorizer(
+                            &packet,
+                            &secret,
+                            context,
+                            non_eap.as_ref(),
+                        )
+                    }) {
+                        let _ = socket.send_to(&response, peer).await;
+                    }
                 });
             }
         }

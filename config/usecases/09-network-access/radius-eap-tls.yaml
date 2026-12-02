@@ -44,6 +44,9 @@ realms:
       network_aaa:
         radius: true
         radius_authentication_bind: "0.0.0.0:1812"
+        radius_udp_duplicate_cache:
+          max_entries: 256
+          ttl_seconds: 5
         radius_tls: true
         radius_tls_bind: "0.0.0.0:2083"
         radius_tls_certificate_path: "/etc/qid/network/radius-tls.crt"

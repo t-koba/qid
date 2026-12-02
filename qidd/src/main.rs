@@ -45,9 +45,7 @@ use tokio::sync::oneshot;
 use tracing::{error, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
-#[cfg(test)]
 mod radius_eap_tls;
-#[cfg(test)]
 mod radius_eap_tls_policy;
 mod tls;
 mod workload_ca;
@@ -596,6 +594,9 @@ async fn start_network_aaa_listeners(
         let authorizer = build_radius_authorizer(repo.clone(), &realm.id, network_aaa.eap_tls)
             .await
             .with_context(|| format!("failed to build RADIUS authorizer for realm {}", realm.id))?;
+        let eap_tls = radius_eap_tls::RadiusEapTls::new(realm).with_context(|| {
+            format!("failed to configure RADIUS EAP-TLS for realm {}", realm.id)
+        })?;
 
         let auth_bind = parse_network_bind(
             network_aaa.radius_authentication_bind.as_deref(),
@@ -614,8 +615,15 @@ async fn start_network_aaa_listeners(
         shutdown_senders.push(auth_tx);
         let auth_secret = shared_secret.clone();
         let auth_realm = realm.id.clone();
+        let auth_repo = repo.clone();
         tokio::spawn(async move {
             info!(realm = %auth_realm, bind = %auth_bind, "starting RADIUS authentication listener");
+            if let Some(eap_tls) = eap_tls {
+                eap_tls
+                    .serve(auth_socket, auth_secret, authorizer, auth_repo, auth_rx)
+                    .await;
+                return;
+            }
             if let Err(error) = qid_network::server::run_radius_server_with_socket(
                 auth_socket,
                 auth_secret,
@@ -2706,6 +2714,20 @@ mod tests {
         assert!(err.to_string().contains("shared_secret"), "{err}");
     }
 
+    #[tokio::test]
+    async fn network_aaa_listener_requires_eap_tls_material_when_enabled() {
+        let mut config = network_aaa_config("127.0.0.1:0".into());
+        config.realms[0].protocols.network_aaa.eap_tls = true;
+        let (_state_dir, repo) = test_repo("network-aaa-eap-tls-material").await;
+        let err = start_network_aaa_listeners(&config, repo)
+            .await
+            .expect_err("missing EAP-TLS material must fail startup");
+        assert!(
+            format!("{err:#}").contains("eap_tls_certificate_path"),
+            "{err:#}"
+        );
+    }
+
     const RADIUS_TEST_CONTEXT: RadiusAccessRequestContext = RadiusAccessRequestContext {
         peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41812),
     };
@@ -2767,7 +2789,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn network_aaa_authorizer_rejects_eap_until_a_method_is_implemented() {
+    async fn network_aaa_legacy_authorizer_rejects_eap() {
         let (_state_dir, repo) = test_repo("network-aaa-eap-not-implemented").await;
         repo.create_user(&User {
             id: "user-alice".to_string(),

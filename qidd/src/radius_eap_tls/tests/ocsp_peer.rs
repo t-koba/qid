@@ -13,9 +13,8 @@ async fn independent_ocsp_peer() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
     let mut config = crate::tests::minimal_config();
-    let realm = &mut config.realms[0];
     let pki = issue_pki()?;
-    configure_realm(dir, realm, &pki, true)?;
+    configure_realm(dir, &mut config.realms[0], &pki, true)?;
     let [
         Identity(_, ca_key),
         Identity(server, _),
@@ -57,20 +56,35 @@ async fn independent_ocsp_peer() -> anyhow::Result<()> {
 }
 "#,
     )?;
-    let repo = provision_repo(dir, realm).await?;
-    let peer = Peer {
-        binary: Path::new(&binary),
-        dir,
-        authorizer: crate::build_radius_authorizer(repo.clone(), &realm.id, true).await?,
-        repo,
-    };
-    let aaa = &mut realm.protocols.network_aaa;
+    let bind_probe = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let bind = bind_probe.local_addr()?;
+    drop(bind_probe);
+    config.profile = crate::DeploymentProfile::NetworkAaa;
+    let aaa = &mut config.realms[0].protocols.network_aaa;
+    aaa.radius = true;
+    aaa.eap = true;
+    aaa.radius_authentication_bind = Some(bind.to_string());
+    aaa.shared_secret = Some(std::str::from_utf8(SECRET)?.to_owned());
     aaa.eap_tls_server_ocsp_mode = EapTlsServerOcspMode::Required;
     aaa.eap_tls_server_ocsp_response_path =
         Some(dir.join("fresh.der").to_str().context("test path")?.into());
-    let runtime = RadiusEapTls::new(realm)?.context("EAP-TLS not configured")?;
-    peer.run("valid qidd staple", runtime, true).await?;
+    let repo = provision_repo(dir, &config.realms[0]).await?;
+    let peer = Peer {
+        binary: Path::new(&binary),
+        dir,
+        authorizer: crate::build_radius_authorizer(repo.clone(), &config.realms[0].id, true)
+            .await?,
+        repo: repo.clone(),
+    };
+    let listeners = crate::start_network_aaa_listeners(&config, repo)
+        .await
+        .context("production RADIUS listener startup")?;
+    peer.run_at("valid qidd staple", bind, true).await?;
+    for listener in listeners {
+        let _ = listener.send(());
+    }
 
+    let realm = &config.realms[0];
     // Keep the peer configuration and fixture server fixed across this matrix.
     peer.run(
         "valid staple (fixture control)",
@@ -145,6 +159,13 @@ impl Peer<'_> {
             self.repo.clone(),
             shutdown,
         ));
+        let result = self.run_at(case, addr, accept).await;
+        let _ = stop.send(());
+        listener.await?;
+        result
+    }
+
+    async fn run_at(&self, case: &str, addr: SocketAddr, accept: bool) -> anyhow::Result<()> {
         let output = timeout(
             Duration::from_secs(12),
             Command::new(self.binary)
@@ -156,8 +177,6 @@ impl Peer<'_> {
                 .output(),
         )
         .await;
-        let _ = stop.send(());
-        listener.await?;
         let output = output
             .with_context(|| format!("{case}: eapol_test timed out"))?
             .with_context(|| format!("{case}: failed to run eapol_test"))?;

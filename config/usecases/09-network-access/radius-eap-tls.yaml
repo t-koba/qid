@@ -49,7 +49,7 @@ realms:
         radius_tls_certificate_path: "/etc/qid/network/radius-tls.crt"
         radius_tls_private_key_path: "/etc/qid/network/radius-tls.key"
         radius_tls_client_ca_path: "/etc/qid/network/client-ca.crt"
-        # Access-Requests require Message-Authenticator; the UDP listener still rejects EAP.
+        # Access-Requests require Message-Authenticator; only EAP-TLS is served.
         eap: true
         eap_tls: true
         # Provision these files separately from RadSec, relative to the working directory.
@@ -60,7 +60,7 @@ realms:
         eap_tls_client_crl_paths: ["eap-tls/client-ca.crl.pem"]
         # Provision a current signed Basic OCSP response for the leaf.
         eap_tls_server_ocsp_response_path: "eap-tls/server.ocsp.der"
-        # Example mapping: use the SHA-256 of the DER leaf (64 hex digits) and an existing user ID in access.
+        # The empty default denies all EAP-TLS users. Map the SHA-256 of the DER leaf (64 hex digits) to an existing user ID in access.
         # Update the fingerprint when the certificate is renewed.
         # eap_tls_user_mappings:
         #   - sha256_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

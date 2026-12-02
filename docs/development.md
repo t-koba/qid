@@ -317,7 +317,9 @@ The Linux `all-features` CI job builds the test-only `eapol_test` target from
 `08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6` before extracting.
 It uses an unmodified source tree with `CONFIG_DRIVER_NONE=y`, `CONFIG_EAP_TLS=y`,
 `CONFIG_EAPOL_TEST=y`, and `CONFIG_TLS=openssl` (with OpenSSL's OCSP support).
-No wireless driver, hostapd, or privileged port is needed. With a C toolchain,
+The build exempts only hostap 2.12's upstream `discarded-qualifiers` warnings from
+`-Werror`; other warnings remain fatal. No wireless driver, hostapd, or privileged
+port is needed. With a C toolchain,
 Make, curl, and OpenSSL development headers installed on Linux, run:
 
 ```bash
@@ -326,25 +328,27 @@ bash ci/eap-tls-ocsp/test.sh
 bash ci/eap-tls-ocsp/test.sh /path/to/wpa_supplicant-2.12.tar.gz
 ```
 
-This is a test-only fixture: it compiles the UDP handler into qidd's unit-test
-binary and does not enable EAP-TLS in the daemon. The listener integration stays
-gated until the pinned peer passes. The ignored test runs the peer with `ocsp=2`
-and TLS 1.2 against the qidd RADIUS authentication handler on an ephemeral
-loopback socket. It uses qidd's normal required-staple loader for the positive
-case and requires `eapol_test` to report `SUCCESS`. The negative-case fixture
-uses the same UDP handler but
-injects raw staple bytes into its test-only Rustls config, bypassing qidd's
-staple loader. With the same peer config and PKI it requires success with a
-fresh staple, then failure with a missing, malformed, or expired staple. A
-negative case must log an outgoing fatal certificate-status alert from the
-peer; an Access-Reject or timeout alone does not qualify. The fresh and expired
-fixtures have matching issuer signatures and `Good` statuses, with the expired
-response's `nextUpdate` already in the past.
+The ignored test runs hostap `eapol_test` with `ocsp=2` and
+`phase1="tls_disable_tlsv1_3=1"` (TLS 1.2 only) against qidd's production RADIUS
+UDP authentication-listener startup path on an ephemeral loopback port. Its
+positive case loads the configured, required server staple
+through qid's normal loader, uses an explicit client-leaf fingerprint mapping,
+and requires `eapol_test` to report `SUCCESS`. This is the bounded activation
+gate for the production EAP-TLS listener. The fixture-control and negative cases
+use the same peer configuration and PKI, but inject exact staple bytes into a
+test-only Rustls server configuration so qid's loader cannot preempt peer
+validation. The peer must accept the fresh fixture and emit a local fatal
+certificate-status TLS alert for each missing, malformed-DER, and expired
+staple; an Access-Reject or timeout alone does not qualify. The fresh and
+expired responses have matching issuer signatures and `Good` statuses, with the
+expired response's `nextUpdate` already in the past.
 
-A passing run covers this peer/backend and local TLS 1.2 EAP-TLS exchange only.
-It does not cover full daemon startup, TLS 1.3 peer OCSP, generic NAS or Wi-Fi
-interoperability, client-certificate revocation, or network OCSP fetching. The
-script removes its downloaded source and helper binaries; none are shipped.
+A passing run covers hostap 2.12 `eapol_test`, `ocsp=2`, and the qidd UDP
+EAP-TLS authentication path for TLS 1.2 only. It does not cover full daemon
+startup, TLS 1.3 peer OCSP, generic NAS or Wi-Fi interoperability,
+client-certificate revocation (the fixture explicitly disables CRL checks), or
+network OCSP fetching. The script removes its downloaded source and helper
+binaries; none are shipped.
 
 ## Independent Bouncy Castle TLS Client
 

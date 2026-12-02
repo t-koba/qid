@@ -102,10 +102,6 @@ const WRONG_BASIC_CREDENTIALS: &str = "YmFzaWMtY2xpZW50Ondyb25n";
 const VALID_BASIC_CREDENTIALS: &str = "YmFzaWMtY2xpZW50OnNlY3JldA==";
 /// Base64 of `unknown-client:wrong`.
 const UNKNOWN_BASIC_CREDENTIALS: &str = "dW5rbm93bi1jbGllbnQ6d3Jvbmc=";
-/// Base64 of the separately form-encoded `encoded+client&id:p@ss: w+rd%`
-/// components `encoded%2Bclient%26id:p%40ss%3A+w%2Brd%25` (RFC 6749 §2.3.1).
-const FORM_ENCODED_BASIC_CREDENTIALS: &str =
-    "ZW5jb2RlZCUyQmNsaWVudCUyNmlkOnAlNDBzcyUzQSt3JTJCcmQlMjU=";
 
 fn assert_no_store_headers(response: &axum::response::Response) {
     assert_eq!(response.headers()["cache-control"], "no-store");
@@ -1861,14 +1857,17 @@ async fn token_error_response_disables_caching() {
 }
 
 #[tokio::test]
-async fn token_basic_credentials_are_form_decoded_once() {
+async fn token_basic_credentials_require_encoded_form_separators() {
+    // Base64 of `encoded%2Bclient%26%3Did:p%40ss%3A+w%2Brd%25%26%3D`.
+    const FORM_ENCODED_BASIC_CREDENTIALS: &str =
+        "ZW5jb2RlZCUyQmNsaWVudCUyNiUzRGlkOnAlNDBzcyUzQSt3JTJCcmQlMjUlMjYlM0Q=";
     let (app, token_path, state, db) = setup().await;
-    let mut client = client_credentials_client("encoded+client&id", "client_secret_basic");
-    client.client_secret_hash = Some(util::client_secret_hash("p@ss: w+rd%"));
+    let mut client = client_credentials_client("encoded+client&=id", "client_secret_basic");
+    client.client_secret_hash = Some(util::client_secret_hash("p@ss: w+rd%&="));
     state.repo.create_client(&client).await.unwrap();
 
     let response = post_form_with_authorization(
-        app,
+        app.clone(),
         &token_path,
         "grant_type=client_credentials",
         Some(&format!("Basic {FORM_ENCODED_BASIC_CREDENTIALS}")),
@@ -1882,6 +1881,40 @@ async fn token_basic_credentials_are_form_decoded_once() {
             .as_str()
             .is_some_and(|token| !token.is_empty())
     );
+
+    // Each header leaves exactly one separator unescaped in the same credentials.
+    for (case, credentials) in [
+        (
+            "raw = in client ID",
+            "ZW5jb2RlZCUyQmNsaWVudCUyNj1pZDpwJTQwc3MlM0ErdyUyQnJkJTI1JTI2JTNE",
+        ),
+        (
+            "raw = in client secret",
+            "ZW5jb2RlZCUyQmNsaWVudCUyNiUzRGlkOnAlNDBzcyUzQSt3JTJCcmQlMjUlMjY9",
+        ),
+        (
+            "raw & in client ID",
+            "ZW5jb2RlZCUyQmNsaWVudCYlM0RpZDpwJTQwc3MlM0ErdyUyQnJkJTI1JTI2JTNE",
+        ),
+        (
+            "raw & in client secret",
+            "ZW5jb2RlZCUyQmNsaWVudCUyNiUzRGlkOnAlNDBzcyUzQSt3JTJCcmQlMjUmJTNE",
+        ),
+    ] {
+        let response = post_form_with_authorization(
+            app.clone(),
+            &token_path,
+            "grant_type=client_credentials&client_id=encoded%2Bclient%26%3Did",
+            Some(&format!("Basic {credentials}")),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{case}");
+        assert_eq!(
+            json_body(response).await["error"],
+            "invalid_client",
+            "{case}"
+        );
+    }
 
     db.close().await;
 }

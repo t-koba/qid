@@ -143,6 +143,16 @@ pub fn decode_form_component(component: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
+/// Decode one independently form-encoded OAuth HTTP Basic credential component
+/// (RFC 6749 §2.3.1). Unlike a form value, raw `=` is not data here. Both `=` and
+/// `&` must be percent-encoded; decoding runs once and requires valid UTF-8.
+pub fn decode_basic_credential_component(component: &str) -> Option<String> {
+    if component.contains('=') {
+        return None;
+    }
+    decode_form_component(component)
+}
+
 /// Whether a string is an RFC 6265 cookie-name token. Names outside this
 /// alphabet are never issued by qid; accepting them in a Cookie header would
 /// let a non-prefixed name normalize to a protected `__Host-` name.
@@ -336,7 +346,7 @@ mod pairwise_subject_tests {
 
 #[cfg(test)]
 mod form_component_tests {
-    use super::decode_form_component;
+    use super::{decode_basic_credential_component, decode_form_component};
 
     #[test]
     fn form_component_decodes_plus_and_percent_escapes_once() {
@@ -356,6 +366,17 @@ mod form_component_tests {
         assert_eq!(decode_form_component("bad%2"), None);
         assert_eq!(decode_form_component("a&b"), None);
         assert_eq!(decode_form_component("%FF"), None);
+    }
+
+    #[test]
+    fn basic_credential_component_requires_encoded_form_separators() {
+        assert_eq!(
+            decode_basic_credential_component("a%26b%3Dc+%2526").as_deref(),
+            Some("a&b=c %26")
+        );
+        for component in ["a&b", "a=b", "bad%2", "%FF"] {
+            assert_eq!(decode_basic_credential_component(component), None);
+        }
     }
 }
 

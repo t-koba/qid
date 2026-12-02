@@ -439,9 +439,7 @@ async fn par_rejects_unsupported_or_ambiguous_content_types() {
 }
 
 #[tokio::test]
-async fn par_form_decodes_basic_client_credentials() {
-    const FORM_ENCODED_BASIC_CREDENTIALS: &str =
-        "ZW5jb2RlZCUyQmNsaWVudCUyNmlkOnAlNDBzcyUzQSt3JTJCcmQlMjU=";
+async fn par_basic_credentials_require_encoded_form_separators() {
     let (app, state) = setup().await;
     let mut client = state
         .repo
@@ -450,31 +448,64 @@ async fn par_form_decodes_basic_client_credentials() {
         .unwrap()
         .unwrap();
     client.id = "id-encoded-client".to_string();
-    client.client_id = "encoded+client&id".to_string();
-    client.client_secret_hash = Some(qid_core::util::client_secret_hash("p@ss: w+rd%"));
+    client.client_id = "encoded+client&=id".to_string();
+    client.client_secret_hash = Some(qid_core::util::client_secret_hash("p@ss: w+rd%&="));
     state.repo.create_client(&client).await.unwrap();
 
-    let request = Request::builder()
-        .method(Method::POST)
-        .uri("/oauth2/par")
-        .header("Content-Type", "application/json")
-        .header(
-            "Authorization",
-            format!("bAsIc {FORM_ENCODED_BASIC_CREDENTIALS}"),
-        )
-        .body(Body::from(
-            r#"{"client_id":"encoded+client&id","response_type":"code","redirect_uri":"https://app.example.com/callback"}"#,
-        ))
-        .unwrap();
-    let response = app.oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert!(
-        json["request_uri"]
-            .as_str()
-            .is_some_and(|request_uri| !request_uri.is_empty())
-    );
+    const ENCODED_ID: &str = "encoded%2Bclient%26%3Did";
+    const ENCODED_SECRET: &str = "p%40ss%3A+w%2Brd%25%26%3D";
+    for (component_id, component_secret, expected) in [
+        (ENCODED_ID, ENCODED_SECRET, StatusCode::CREATED),
+        (
+            "encoded%2Bclient%26=id",
+            ENCODED_SECRET,
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            ENCODED_ID,
+            "p%40ss%3A+w%2Brd%25%26=",
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "encoded%2Bclient&%3Did",
+            ENCODED_SECRET,
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            ENCODED_ID,
+            "p%40ss%3A+w%2Brd%25&%3D",
+            StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        let credentials = base64::engine::general_purpose::STANDARD
+            .encode(format!("{component_id}:{component_secret}"));
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/oauth2/par")
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("bAsIc {credentials}"))
+            .body(Body::from(
+                r#"{"client_id":"encoded+client&=id","response_type":"code","redirect_uri":"https://app.example.com/callback"}"#,
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            expected,
+            "{component_id}:{component_secret}"
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        if expected == StatusCode::CREATED {
+            assert!(
+                json["request_uri"]
+                    .as_str()
+                    .is_some_and(|uri| !uri.is_empty())
+            );
+        } else {
+            assert!(json.get("request_uri").is_none());
+        }
+    }
 }
 
 #[tokio::test]

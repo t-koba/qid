@@ -12,7 +12,7 @@ use qid_core::{
     models::{Client, ClientType, User},
     oauth::is_supported_grant_type,
     state::SharedState,
-    util::decode_form_component,
+    util::decode_basic_credential_component,
 };
 use qid_crypto::{Jwk, jwk::matching_jwk_candidates, jwt::verify_jwt_signature_with_jwk};
 use qid_storage::prelude::*;
@@ -1273,8 +1273,8 @@ pub(crate) fn extract_basic_client_auth(headers: &HeaderMap) -> QidResult<Option
         return Ok(None);
     };
     let (Some(client_id), Some(client_secret)) = (
-        decode_form_component(client_id),
-        decode_form_component(client_secret),
+        decode_basic_credential_component(client_id),
+        decode_basic_credential_component(client_secret),
     ) else {
         return Ok(None);
     };

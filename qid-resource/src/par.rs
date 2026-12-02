@@ -11,7 +11,12 @@ use base64::Engine;
 use qid_core::web::{
     is_json_media_type, parse_strict_json_value, require_json_object, sole_header_value,
 };
-use qid_core::{QidError, state::SharedState, tenant::RealmId, util::decode_form_component};
+use qid_core::{
+    QidError,
+    state::SharedState,
+    tenant::RealmId,
+    util::{decode_basic_credential_component, decode_form_component},
+};
 use qid_crypto::{Jwk, jwk::matching_jwk_candidates, jwt::verify_jwt_signature_with_jwk};
 use qid_storage::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -612,8 +617,8 @@ fn extract_basic_client_auth(
         return Ok(None);
     };
     let (Some(client_id), Some(secret)) = (
-        decode_form_component(client_id),
-        decode_form_component(secret),
+        decode_basic_credential_component(client_id),
+        decode_basic_credential_component(secret),
     ) else {
         return Ok(None);
     };

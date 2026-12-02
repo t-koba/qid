@@ -160,11 +160,12 @@ fn process_radius_access_request(
     authorizer: impl FnOnce(&str, &RadiusPacket<'_>) -> RadiusAccessDecision,
 ) -> QidResult<Vec<u8>> {
     let (request, _) = verify_radius_access_request(request_bytes, shared_secret)?;
-    let (code, attributes) = access_response(
+    let (code, mut attributes) = access_response(
         &request.attributes,
         |user_name| authorizer(user_name, &request),
         std::convert::identity,
     )?;
+    preserve_radius_proxy_state(&request.attributes, &mut attributes);
     encode_radius_response(
         request.identifier,
         &request.authenticator,
@@ -185,11 +186,12 @@ pub fn handle_radius_v11_access_request_with_authorizer(
     let response_error = |error| QidError::Internal {
         message: format!("unable to build RADIUS/1.1 Access-Request reply: {error}"),
     };
-    let (code, attributes) = access_response(
+    let (code, mut attributes) = access_response(
         &request.attributes,
         |user_name| authorizer(context, user_name, RadiusAccessRequest::V11(&request)),
         response_error,
     )?;
+    preserve_radius_proxy_state(&request.attributes, &mut attributes);
     encode_radius_v11_response(request.token, code, attributes).map_err(response_error)
 }
 
@@ -205,6 +207,21 @@ pub(crate) fn require_radius_v11_access_request(
         });
     }
     Ok(())
+}
+
+/// Copy the request's hop-by-hop Proxy-State values into its Access response.
+/// RFC 2865 §2 requires them unchanged and in order; policy cannot choose these values.
+pub fn preserve_radius_proxy_state(
+    request_attributes: &[RadiusAttribute<'_>],
+    response_attributes: &mut Vec<(u8, Vec<u8>)>,
+) {
+    response_attributes.retain(|(kind, _)| *kind != attrs::PROXY_STATE);
+    response_attributes.extend(
+        request_attributes
+            .iter()
+            .filter(|attribute| attribute.kind == attrs::PROXY_STATE)
+            .map(|attribute| (attrs::PROXY_STATE, attribute.value.to_vec())),
+    );
 }
 
 fn access_response(
@@ -934,6 +951,109 @@ mod tests {
             assert_eq!(response.token, token);
             assert_eq!(response.attributes.len(), 1);
             assert_eq!(response.attributes[0].kind, attrs::REPLY_MESSAGE);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn access_responses_echo_proxy_state_in_order_for_every_outcome() -> QidResult<()> {
+        use crate::radius_v11::{RadiusV11Packet, parse_radius_v11_packet};
+
+        let challenge = [1, 10, 0, 6, 13, 0x20];
+        let cases = [
+            (
+                RadiusCode::AccessAccept,
+                RadiusAccessDecision::Accept {
+                    reply_message: "accepted".into(),
+                    session_timeout_seconds: None,
+                },
+            ),
+            (
+                RadiusCode::AccessReject,
+                RadiusAccessDecision::Reject {
+                    reply_message: "rejected".into(),
+                },
+            ),
+            (
+                RadiusCode::AccessChallenge,
+                RadiusAccessDecision::Challenge {
+                    attributes: vec![
+                        (attrs::EAP_MESSAGE, challenge[..2].to_vec()),
+                        (attrs::EAP_MESSAGE, challenge[2..].to_vec()),
+                        (attrs::STATE, b"opaque state".to_vec()),
+                        (attrs::PROXY_STATE, b"policy value".to_vec()),
+                    ],
+                },
+            ),
+        ];
+        let request_attributes = || {
+            vec![
+                RadiusAttribute {
+                    kind: attrs::PROXY_STATE,
+                    value: b"first proxy",
+                },
+                RadiusAttribute {
+                    kind: attrs::USER_NAME,
+                    value: b"alice",
+                },
+                RadiusAttribute {
+                    kind: attrs::EAP_MESSAGE,
+                    value: EAP_RESPONSE,
+                },
+                RadiusAttribute {
+                    kind: attrs::PROXY_STATE,
+                    value: b"second proxy",
+                },
+            ]
+        };
+        let tls_context = RadiusAccessRequestContext::Tls {
+            peer_fingerprint: [0x65; 32],
+        };
+        let token = [0x01, 0x23, 0x45, 0x67];
+
+        for (expected_code, decision) in cases {
+            let request = signed_access_request_with_attributes(request_attributes())?;
+            let answer = handle_radius_access_request_bytes_with_authorizer(
+                &request,
+                TEST_SECRET,
+                TEST_CONTEXT,
+                &|_, _, _| decision.clone(),
+            )?;
+            let (response, wire) = parse_radius_packet_with_wire(&answer)?;
+            assert_eq!(response.code, expected_code);
+            let proxy_state: Vec<_> = response
+                .attributes
+                .iter()
+                .filter(|attribute| attribute.kind == attrs::PROXY_STATE)
+                .map(|attribute| attribute.value)
+                .collect();
+            assert_eq!(proxy_state, [b"first proxy".as_slice(), b"second proxy"]);
+            verify_request_message_authenticator(TEST_SECRET, wire, &response, &[0x42; 16], true)?;
+            assert_eq!(
+                response.authenticator,
+                radius_authenticator(TEST_SECRET, wire, &[0x42; 16])
+            );
+
+            let request = RadiusV11Packet {
+                code: RadiusCode::AccessRequest,
+                token,
+                attributes: request_attributes(),
+            };
+            let answer = handle_radius_v11_access_request_with_authorizer(
+                request,
+                tls_context,
+                &|_, _, _| decision.clone(),
+            )?;
+            let response = parse_radius_v11_packet(&answer)?;
+            assert_eq!(response.code, expected_code);
+            assert_eq!(response.token, token);
+            let proxy_state: Vec<_> = response
+                .attributes
+                .iter()
+                .filter(|attribute| attribute.kind == attrs::PROXY_STATE)
+                .map(|attribute| attribute.value)
+                .collect();
+            assert_eq!(proxy_state, [b"first proxy".as_slice(), b"second proxy"]);
         }
         Ok(())
     }

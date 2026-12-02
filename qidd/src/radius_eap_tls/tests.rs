@@ -40,6 +40,7 @@ mod radsec_peer;
 const SECRET: &[u8] = b"local test RADIUS secret";
 const USER: &[u8] = b"alice";
 const IDENTITY: &[u8] = b"\x02\x1e\x00\x0a\x01alice";
+const PROXY_STATE_VALUE: &[u8] = b"upstream proxy state";
 
 fn request(id: u8, state: Option<&[u8]>, eap: &[u8]) -> Vec<u8> {
     request_for(USER, id, state, eap)
@@ -96,6 +97,10 @@ fn request_v11(
     bogus_mac: bool,
 ) -> QidResult<Vec<u8>> {
     let mut attributes = request_attributes(user, state, eap);
+    attributes.push(RadiusAttribute {
+        kind: attrs::PROXY_STATE,
+        value: PROXY_STATE_VALUE,
+    });
     if bogus_mac {
         attributes.push(RadiusAttribute {
             kind: attrs::MESSAGE_AUTHENTICATOR,
@@ -123,6 +128,23 @@ fn verify_v11<'a>(request: &[u8], response: &'a [u8]) -> anyhow::Result<RadiusV1
             .iter()
             .all(|a| a.kind != attrs::MESSAGE_AUTHENTICATOR)
     );
+    if matches!(
+        packet.code,
+        RadiusCode::AccessAccept | RadiusCode::AccessReject | RadiusCode::AccessChallenge
+    ) {
+        let proxy_state = |attributes: &[RadiusAttribute<'_>]| {
+            attributes
+                .iter()
+                .filter(|attribute| attribute.kind == attrs::PROXY_STATE)
+                .map(|attribute| attribute.value.to_vec())
+                .collect::<Vec<_>>()
+        };
+        let request = parse_radius_v11_packet(request)?;
+        assert_eq!(
+            proxy_state(&packet.attributes),
+            proxy_state(&request.attributes)
+        );
+    }
     Ok(packet)
 }
 

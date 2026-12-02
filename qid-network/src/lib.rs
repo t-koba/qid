@@ -236,6 +236,7 @@ pub mod attrs {
     pub const SERVICE_TYPE: u8 = 6;
     pub const REPLY_MESSAGE: u8 = 18;
     pub const STATE: u8 = 24;
+    pub const PROXY_STATE: u8 = 33;
     pub const VENDOR_SPECIFIC: u8 = 26;
     pub const SESSION_TIMEOUT: u8 = 27;
     pub const CALLED_STATION_ID: u8 = 30;

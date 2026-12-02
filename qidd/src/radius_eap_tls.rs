@@ -5,7 +5,7 @@ use qid_core::{
     config::{RadiusTlsProfile, RadiusUdpDuplicateCacheConfig, RealmConfig},
 };
 use qid_network::{
-    EapCode, RadiusCode, attrs,
+    EapCode, RadiusAttribute, RadiusCode, attrs,
     eap_tls::load_eap_tls_server_config,
     parse_radius_packet,
     radius_eap_tls::{
@@ -19,7 +19,7 @@ use qid_network::{
     server::{
         RadiusAccessAuthorizer, RadiusAccessRequestContext, encode_radius_response,
         encode_radius_v11_response, handle_radius_access_request_bytes_with_authorizer,
-        handle_radius_v11_access_request_with_authorizer,
+        handle_radius_v11_access_request_with_authorizer, preserve_radius_proxy_state,
     },
 };
 use qid_storage::AnyRepository;
@@ -399,6 +399,12 @@ impl RadiusEapTls {
         use RadiusEapTlsOutcome::{AuthorizationRequired, Challenge, SuccessReady};
         use RadiusV11ErrorCause::ResourcesUnavailable;
 
+        let request_attributes = if legacy_secret.is_some() {
+            parse_radius_packet(bytes).map(|packet| packet.attributes)
+        } else {
+            parse_radius_v11_packet(bytes).map(|packet| packet.attributes)
+        }
+        .unwrap_or_default();
         let protocol_error =
             |cause| radius_v11_protocol_error(radius_v11_token(bytes)?, cause).ok();
         let result = match legacy_secret {
@@ -418,7 +424,7 @@ impl RadiusEapTls {
                 tracing::debug!(%error, "unable to process RADIUS/1.1 EAP request");
                 return protocol_error(RadiusV11ErrorCause::for_request_error(error.error()));
             }
-            Err(error) => return reject(error.reply()?, legacy_secret),
+            Err(error) => return reject(error.reply()?, legacy_secret, &request_attributes),
         };
         if let AuthorizationRequired(authorization) = &*outcome {
             match self.policy.authorize(repo, authorization).await {
@@ -428,7 +434,7 @@ impl RadiusEapTls {
                     self.coordinator.discard_outcome(&outcome);
                     return protocol_error(ResourcesUnavailable);
                 }
-                _ => return self.reject_outcome(&outcome, legacy_secret),
+                _ => return self.reject_outcome(&outcome, legacy_secret, &request_attributes),
             }
             outcome = match self.coordinator.begin_success(authorization) {
                 Ok(outcome) => outcome,
@@ -437,7 +443,7 @@ impl RadiusEapTls {
                     self.coordinator.discard_outcome(&outcome);
                     return protocol_error(ResourcesUnavailable);
                 }
-                Err(_) => return self.reject_outcome(&outcome, legacy_secret),
+                Err(_) => return self.reject_outcome(&outcome, legacy_secret, &request_attributes),
             };
         }
         let encoded = match &*outcome {
@@ -446,6 +452,7 @@ impl RadiusEapTls {
                 legacy_secret,
                 RadiusCode::AccessChallenge,
                 challenge.attributes().to_vec(),
+                &request_attributes,
             )
             .ok(),
             SuccessReady(success) => {
@@ -481,7 +488,7 @@ impl RadiusEapTls {
                             }
                             _ => return Err(reply_profile_mismatch()),
                         };
-                        encode_terminal(reply, legacy_secret, Some(keys))
+                        encode_terminal(reply, legacy_secret, Some(keys), &request_attributes)
                     })
                     .and_then(|response| {
                         if cache {
@@ -497,7 +504,7 @@ impl RadiusEapTls {
         };
         encoded.or_else(|| {
             if legacy_secret.is_some() {
-                self.reject_outcome(&outcome, legacy_secret)
+                self.reject_outcome(&outcome, legacy_secret, &request_attributes)
             } else {
                 self.coordinator.discard_outcome(&outcome);
                 protocol_error(ResourcesUnavailable)
@@ -509,20 +516,26 @@ impl RadiusEapTls {
         &mut self,
         outcome: &Arc<RadiusEapTlsOutcome>,
         legacy_secret: Option<&[u8]>,
+        request_attributes: &[RadiusAttribute<'_>],
     ) -> Option<Vec<u8>> {
         self.coordinator.discard_outcome(outcome);
-        reject(outcome.reply(), legacy_secret)
+        reject(outcome.reply(), legacy_secret, request_attributes)
     }
 }
 
-fn reject(reply: &RadiusEapTlsReply, legacy_secret: Option<&[u8]>) -> Option<Vec<u8>> {
-    encode_terminal(reply, legacy_secret, None).ok()
+fn reject(
+    reply: &RadiusEapTlsReply,
+    legacy_secret: Option<&[u8]>,
+    request_attributes: &[RadiusAttribute<'_>],
+) -> Option<Vec<u8>> {
+    encode_terminal(reply, legacy_secret, None, request_attributes).ok()
 }
 
 fn encode_terminal(
     reply: &RadiusEapTlsReply,
     legacy_secret: Option<&[u8]>,
     keys: Option<[(u8, Vec<u8>); 2]>,
+    request_attributes: &[RadiusAttribute<'_>],
 ) -> QidResult<Vec<u8>> {
     let (radius, eap) = if keys.is_some() {
         (RadiusCode::AccessAccept, EapCode::Success)
@@ -536,15 +549,17 @@ fn encode_terminal(
     if let Some(keys) = keys {
         attributes.extend(keys);
     }
-    encode_eap_reply(reply, legacy_secret, radius, attributes)
+    encode_eap_reply(reply, legacy_secret, radius, attributes, request_attributes)
 }
 
 fn encode_eap_reply(
     reply: &RadiusEapTlsReply,
     legacy_secret: Option<&[u8]>,
     code: RadiusCode,
-    attributes: Vec<(u8, Vec<u8>)>,
+    mut attributes: Vec<(u8, Vec<u8>)>,
+    request_attributes: &[RadiusAttribute<'_>],
 ) -> QidResult<Vec<u8>> {
+    preserve_radius_proxy_state(request_attributes, &mut attributes);
     match (reply.header, legacy_secret) {
         (
             RadiusEapTlsReplyHeader::Legacy {

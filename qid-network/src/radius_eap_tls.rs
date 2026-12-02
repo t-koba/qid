@@ -1,9 +1,9 @@
-//! EAP-TLS coordination without policy, final EAP-Success/Access-Accept, or MPPE.
+//! EAP-TLS RADIUS session coordination and RFC 2548 MPPE key encoding.
 //!
-//! The coordinator never emits `Access-Accept`, `EAP-Success`, or MPPE
-//! attributes. It stops at `SuccessReady` and preserves the MSK in bounded
-//! zeroizing state so the outer RADIUS layer can export it once and then emit
-//! the final response itself.
+//! The coordinator remains separate from policy and final response handling: it
+//! stops at `SuccessReady` and preserves the MSK in bounded zeroizing state.
+//! The caller must authorize the certificate, export the MSK, use
+//! [`encode_eap_tls_mppe_keys`], and construct the final RADIUS/EAP response.
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -22,6 +22,9 @@ use crate::server::{
     RadiusAccessDecision, RadiusAccessRequestContext, eap_request_frame, encode_radius_response,
     verify_radius_access_request,
 };
+mod mppe;
+pub use mppe::encode_eap_tls_mppe_keys;
+
 use crate::{
     EapCode, EapFrame, EapMethod, RADIUS_HEADER_LEN, RADIUS_MAX_ATTRIBUTE_VALUE_LEN,
     RADIUS_MAX_PACKET_LEN, RadiusCode, attrs,

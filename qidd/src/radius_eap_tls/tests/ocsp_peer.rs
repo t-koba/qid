@@ -154,7 +154,7 @@ impl Peer<'_> {
         let addr = socket.local_addr()?;
         let (stop, shutdown) = oneshot::channel();
         let listener = tokio::spawn(runtime.serve(
-            socket,
+            Some(socket),
             SECRET.to_vec(),
             self.authorizer.clone(),
             self.repo.clone(),

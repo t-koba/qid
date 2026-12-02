@@ -87,8 +87,8 @@ fn carries_eap(bytes: &[u8]) -> QidResult<bool> {
         .any(|attr| attr.kind == attrs::EAP_MESSAGE))
 }
 
-enum Incoming {
-    Udp(std::io::Result<(usize, SocketAddr)>),
+enum Incoming<'a> {
+    Udp(&'a Arc<UdpSocket>, std::io::Result<(usize, SocketAddr)>),
     RadSec(Option<RadSecEapRequest>),
 }
 
@@ -124,14 +124,14 @@ impl RadiusEapTls {
 
     pub(super) async fn serve(
         mut self,
-        socket: UdpSocket,
+        socket: Option<UdpSocket>,
         secret: Vec<u8>,
         non_eap: RadiusAccessAuthorizer,
         repo: Arc<AnyRepository>,
         mut radsec: Option<mpsc::Receiver<RadSecEapRequest>>,
         mut shutdown: oneshot::Receiver<()>,
     ) {
-        let socket = Arc::new(socket);
+        let socket = socket.map(Arc::new);
         let mut buffer = [0; RADIUS_MAX_PACKET_LEN];
         loop {
             let expiry = self.coordinator.next_expiry();
@@ -146,17 +146,23 @@ impl RadiusEapTls {
                     continue;
                 }
                 incoming = async {
+                    let recv_udp = async {
+                        match &socket {
+                            Some(socket) => Incoming::Udp(socket, socket.recv_from(&mut buffer).await),
+                            None => pending().await,
+                        }
+                    };
                     if let Some(radsec) = &mut radsec {
                         tokio::select! {
                             request = radsec.recv() => Incoming::RadSec(request),
-                            received = socket.recv_from(&mut buffer) => Incoming::Udp(received),
+                            received = recv_udp => received,
                         }
                     } else {
-                        Incoming::Udp(socket.recv_from(&mut buffer).await)
+                        recv_udp.await
                     }
                 } => incoming,
             };
-            let (size, peer) = match incoming {
+            let (socket, size, peer) = match incoming {
                 Incoming::RadSec(Some(request)) => {
                     if !request.reply.is_closed() {
                         let response = tokio::select! {
@@ -169,11 +175,14 @@ impl RadiusEapTls {
                     continue;
                 }
                 Incoming::RadSec(None) => {
+                    if socket.is_none() {
+                        return;
+                    }
                     radsec = None;
                     continue;
                 }
-                Incoming::Udp(Ok(received)) => received,
-                Incoming::Udp(Err(_)) => continue,
+                Incoming::Udp(socket, Ok((size, peer))) => (socket, size, peer),
+                Incoming::Udp(_, Err(_)) => continue,
             };
             let bytes = &buffer[..size];
             let context = RadiusAccessRequestContext::Udp(peer);
@@ -197,7 +206,7 @@ impl RadiusEapTls {
                 // or send cannot serialize the shared loop, expiry timer, or EAP.
                 let packet = bytes.to_vec();
                 let secret = secret.clone();
-                let socket = Arc::clone(&socket);
+                let socket = Arc::clone(socket);
                 let non_eap = Arc::clone(&non_eap);
                 tokio::spawn(async move {
                     let Ok(response) = handle_radius_access_request_bytes_with_authorizer(

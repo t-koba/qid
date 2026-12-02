@@ -151,6 +151,38 @@ async fn assert_silent(stream: &mut TlsStream<TcpStream>, wire: &[u8]) -> anyhow
 }
 
 #[tokio::test]
+async fn radsec_only_listener_authorizes_eap_tls_without_udp_bind() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db_dir = test_db_dir()?;
+    let mut config = crate::tests::minimal_config();
+    config.profile = crate::DeploymentProfile::NetworkAaa;
+    let realm = &mut config.realms[0];
+    let tls = configure(dir.path(), realm, &TLS13, true)?;
+    let pki = issue_pki("localhost")?;
+    let [Identity(ca, _), _, peer] = &pki;
+    let probe = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = probe.local_addr()?;
+    configure_radsec_only(dir.path(), realm, addr, &pki, std::str::from_utf8(SECRET)?)?;
+    let repo = provision_repo(db_dir.path(), realm).await?;
+    drop(probe);
+    let listeners = crate::start_network_aaa_listeners(&config, repo).await?;
+    let mut stream = connect(addr, ca, peer).await?;
+    let non_eap = request(1, None, &[]);
+    assert_eq!(
+        verify(&non_eap, &exchange_tls(&mut stream, &non_eap).await?)?.code,
+        RadiusCode::AccessReject,
+    );
+    drive_eap_tls(tls, &TLS13, true, async |wire| {
+        exchange_tls(&mut stream, wire).await
+    })
+    .await?;
+    for listener in listeners {
+        let _ = listener.send(());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn radsec_eap_challenge_success_and_replay_are_bound_to_the_tls_leaf() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let db_dir = test_db_dir()?;
@@ -174,7 +206,7 @@ async fn radsec_eap_challenge_success_and_replay_are_bound_to_the_tls_leaf() -> 
     let (stop_udp, udp_shutdown) = oneshot::channel();
     let (stop_tls, tls_shutdown) = oneshot::channel();
     let coordinator = tokio::spawn(runtime.serve(
-        udp,
+        Some(udp),
         SECRET.to_vec(),
         authorizer.clone(),
         repo,

@@ -478,9 +478,16 @@ pub(crate) fn check_profile_obligations(config: &QidConfig) -> Vec<CheckItem> {
         qid_core::config::DeploymentProfile::NetworkAaa => {
             for realm in &config.realms {
                 let network_aaa = &realm.protocols.network_aaa;
+                let transport = format!(
+                    "profile.network-aaa.radius_authentication_transport.realm.{}",
+                    realm.id
+                );
+                checks.push(if network_aaa.radius || network_aaa.radius_tls {
+                    check_ok(&transport, "RADIUS authentication transport enabled")
+                } else {
+                    check_error(&transport, "requires at least one RADIUS authentication transport (radius or radius_tls)")
+                });
                 for (enabled, feature) in [
-                    (network_aaa.radius, "RADIUS"),
-                    (network_aaa.radius_tls, "RADIUS/TLS"),
                     (network_aaa.eap, "EAP"),
                     (network_aaa.eap_tls, "EAP-TLS"),
                     (network_aaa.capport, "CAPPORT"),
@@ -513,15 +520,27 @@ pub(crate) fn check_profile_obligations(config: &QidConfig) -> Vec<CheckItem> {
                         check_error(&secret, "requires shared_secret of at least 16 bytes")
                     },
                 );
-                for (value, field) in [
+                for (enabled, value, field) in [
                     (
+                        network_aaa.radius,
                         network_aaa.radius_authentication_bind.as_deref(),
                         "radius_authentication_bind",
                     ),
-                    (network_aaa.radius_tls_bind.as_deref(), "radius_tls_bind"),
-                    (network_aaa.accounting_bind.as_deref(), "accounting_bind"),
-                    (network_aaa.coa_bind.as_deref(), "coa_bind"),
+                    (
+                        network_aaa.radius_tls,
+                        network_aaa.radius_tls_bind.as_deref(),
+                        "radius_tls_bind",
+                    ),
+                    (
+                        true,
+                        network_aaa.accounting_bind.as_deref(),
+                        "accounting_bind",
+                    ),
+                    (true, network_aaa.coa_bind.as_deref(), "coa_bind"),
                 ] {
+                    if !enabled {
+                        continue;
+                    }
                     let name = format!("profile.network-aaa.{field}.realm.{}", realm.id);
                     checks.push(
                         if value.is_some_and(|bind| bind.parse::<std::net::SocketAddr>().is_ok()) {
@@ -531,38 +550,37 @@ pub(crate) fn check_profile_obligations(config: &QidConfig) -> Vec<CheckItem> {
                         },
                     );
                 }
-                for (value, field) in [
-                    (
-                        network_aaa.radius_tls_certificate_path.as_deref(),
-                        "radius_tls_certificate_path",
-                    ),
-                    (
-                        network_aaa.radius_tls_private_key_path.as_deref(),
-                        "radius_tls_private_key_path",
-                    ),
-                    (
-                        network_aaa.radius_tls_client_ca_path.as_deref(),
-                        "radius_tls_client_ca_path",
-                    ),
-                ] {
-                    let name = format!("profile.network-aaa.{field}.realm.{}", realm.id);
-                    checks.push(if value.is_some_and(|path| !path.trim().is_empty()) {
-                        check_ok(&name, "TLS material path configured")
-                    } else {
-                        check_error(&name, format!("requires {field}"))
+                if network_aaa.radius_tls {
+                    for (value, field) in [
+                        (
+                            network_aaa.radius_tls_certificate_path.as_deref(),
+                            "radius_tls_certificate_path",
+                        ),
+                        (
+                            network_aaa.radius_tls_private_key_path.as_deref(),
+                            "radius_tls_private_key_path",
+                        ),
+                        (
+                            network_aaa.radius_tls_client_ca_path.as_deref(),
+                            "radius_tls_client_ca_path",
+                        ),
+                    ] {
+                        let name = format!("profile.network-aaa.{field}.realm.{}", realm.id);
+                        checks.push(if value.is_some_and(|path| !path.trim().is_empty()) {
+                            check_ok(&name, "TLS material path configured")
+                        } else {
+                            check_error(&name, format!("requires {field}"))
+                        });
+                    }
+                    let pins = format!(
+                        "profile.network-aaa.radius_tls_client_fingerprints.realm.{}",
+                        realm.id
+                    );
+                    checks.push(match network_aaa.radius_tls_client_pins(&realm.id) {
+                        Ok(_) => check_ok(&pins, "RadSec client leaf pins configured"),
+                        Err(error) => check_error(&pins, error.message()),
                     });
                 }
-                let pins = format!(
-                    "profile.network-aaa.radius_tls_client_fingerprints.realm.{}",
-                    realm.id
-                );
-                checks.push(match network_aaa.radius_tls_client_pins(&realm.id) {
-                    Ok(configured) if !configured.is_empty() => {
-                        check_ok(&pins, "RadSec client leaf pins configured")
-                    }
-                    Ok(_) => check_error(&pins, "requires RadSec client leaf pins"),
-                    Err(error) => check_error(&pins, error.message()),
-                });
                 let directory = format!("profile.network-aaa.directory.realm.{}", realm.id);
                 let has_directory_authority = realm.protocols.directory.enabled
                     && realm

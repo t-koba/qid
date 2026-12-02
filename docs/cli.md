@@ -178,6 +178,12 @@ Common flags:
 - `--amr`
 - `--format`
 
+For `network-aaa`, JSON output under `deployment_profile.obligations` sets
+`requires_radius_authentication_transport` and lists fields for each transport
+choice under `radius_authentication_transports` (`radius` for UDP, `radius_tls`
+for RadSec). A realm may enable either or both and must provide the selected
+transport fields.
+
 ### qidc ops
 
 | Subcommand | Purpose |

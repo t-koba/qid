@@ -59,34 +59,19 @@ async fn independent_radsec_peer() -> anyhow::Result<()> {
     }
 
     // The outer CA, listener leaf, and both proxy leaves are independent of the inner PKI.
-    let [Identity(ca, ca_key), server, pinned] = issue_pki("127.0.0.1")?;
+    let outer = issue_pki("127.0.0.1")?;
+    let [Identity(ca, ca_key), _, pinned] = &outer;
     let unpinned = issue_leaf(
-        &ca,
-        &ca_key,
+        ca,
+        ca_key,
         "unpinned-proxy",
         ExtendedKeyUsagePurpose::ClientAuth,
     )?;
-    write_identity(dir, "radsec-server", &server)?;
-    write_identity(dir, "pinned", &pinned)?;
+    write_identity(dir, "pinned", pinned)?;
     write_identity(dir, "unpinned", &unpinned)?;
-    fs::write(dir.join("radsec-ca.pem"), ca.pem())?;
-    let material_path = |name: &str| -> anyhow::Result<Option<String>> {
-        Ok(Some(dir.join(name).to_str().context("test path")?.into()))
-    };
     let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let backend = probe.local_addr()?;
-    let aaa = &mut realm.protocols.network_aaa;
-    aaa.radius = true;
-    aaa.eap = true;
-    aaa.radius_tls = true;
-    // The coordinator needs a UDP socket but the external peers aren't routed to it.
-    aaa.radius_authentication_bind = Some("127.0.0.1:0".into());
-    aaa.radius_tls_bind = Some(backend.to_string());
-    aaa.shared_secret = Some(RADSEC_SECRET.into());
-    aaa.radius_tls_certificate_path = material_path("radsec-server.pem")?;
-    aaa.radius_tls_private_key_path = material_path("radsec-server-key.pem")?;
-    aaa.radius_tls_client_ca_path = material_path("radsec-ca.pem")?;
-    aaa.radius_tls_client_fingerprints = vec![sha256_hex(pinned.0.der())];
+    configure_radsec_only(dir, realm, backend, &outer, RADSEC_SECRET)?;
     let repo = provision_repo(db_dir.path(), realm).await?;
 
     // The current-thread runtime keeps the scoped subscriber active in the

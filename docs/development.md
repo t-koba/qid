@@ -367,6 +367,7 @@ bash ci/radsec-peer/test.sh /path/to/radsecproxy-1.9.3.tar.gz /path/to/wpa_suppl
 
 `eapol_test` sends RADIUS over loopback UDP to radsecproxy, which forwards it over
 mutual TLS to qidd's production RadSec listener using a configured shared secret.
+qidd's UDP authentication listener is disabled, with no UDP authentication bind.
 The inner EAP-TLS 1.2 exchange uses a separate CA and separate client leaves.
 The test explicitly disables client-CRL checking and makes server OCSP optional;
 server-staple validation is covered separately by the pinned hostap test above,

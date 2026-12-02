@@ -160,16 +160,11 @@ fn configure_realm(
     ]: &[Identity; 3],
     mapped: bool,
 ) -> anyhow::Result<()> {
-    let write = |file: &str, pem: String| -> anyhow::Result<Option<String>> {
-        let path = dir.join(file);
-        std::fs::write(&path, pem)?;
-        Ok(Some(path.to_str().context("test path")?.into()))
-    };
     let aaa = &mut realm.protocols.network_aaa;
     aaa.eap_tls = true;
-    aaa.eap_tls_certificate_path = write("server-chain.pem", server.pem() + &ca.pem())?;
-    aaa.eap_tls_private_key_path = write("server-key.pem", server_key.serialize_pem())?;
-    aaa.eap_tls_client_ca_path = write("ca.pem", ca.pem())?;
+    aaa.eap_tls_certificate_path = write_pem(dir, "server-chain.pem", server.pem() + &ca.pem())?;
+    aaa.eap_tls_private_key_path = write_pem(dir, "server-key.pem", server_key.serialize_pem())?;
+    aaa.eap_tls_client_ca_path = write_pem(dir, "ca.pem", ca.pem())?;
     aaa.eap_tls_client_revocation_mode = EapTlsClientRevocationMode::Disabled;
     aaa.eap_tls_server_ocsp_mode = EapTlsServerOcspMode::Optional;
     aaa.eap_tls_session_limits.max_sessions = 1;
@@ -179,6 +174,33 @@ fn configure_realm(
             user_id: "alice".into(),
         });
     }
+    Ok(())
+}
+
+fn write_pem(dir: &Path, file: &str, pem: String) -> anyhow::Result<Option<String>> {
+    let path = dir.join(file);
+    std::fs::write(&path, pem)?;
+    Ok(Some(path.to_str().context("test path")?.into()))
+}
+
+fn configure_radsec_only(
+    dir: &Path,
+    realm: &mut RealmConfig,
+    addr: SocketAddr,
+    [Identity(ca, _), Identity(server, key), Identity(peer, _)]: &[Identity; 3],
+    secret: &str,
+) -> anyhow::Result<()> {
+    let aaa = &mut realm.protocols.network_aaa;
+    aaa.radius = false;
+    aaa.radius_authentication_bind = None;
+    aaa.eap = true;
+    aaa.radius_tls = true;
+    aaa.radius_tls_bind = Some(addr.to_string());
+    aaa.shared_secret = Some(secret.into());
+    aaa.radius_tls_certificate_path = write_pem(dir, "radsec-server.pem", server.pem())?;
+    aaa.radius_tls_private_key_path = write_pem(dir, "radsec-server-key.pem", key.serialize_pem())?;
+    aaa.radius_tls_client_ca_path = write_pem(dir, "radsec-ca.pem", ca.pem())?;
+    aaa.radius_tls_client_fingerprints = vec![sha256_hex(peer.der())];
     Ok(())
 }
 
@@ -285,8 +307,14 @@ async fn drive_tls(
     let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     socket.connect(server.local_addr()?).await?;
     let (stop, shutdown) = oneshot::channel();
-    let listener =
-        tokio::spawn(runtime.serve(server, SECRET.to_vec(), authorizer, repo, None, shutdown));
+    let listener = tokio::spawn(runtime.serve(
+        Some(server),
+        SECRET.to_vec(),
+        authorizer,
+        repo,
+        None,
+        shutdown,
+    ));
     let non_eap = request(1, None, &[]);
     let bytes = exchange(&socket, &non_eap).await?;
     let reply = verify(&non_eap, &bytes)?;
@@ -527,8 +555,14 @@ async fn non_eap_requests_do_not_serialize_the_listener() -> anyhow::Result<()> 
     let server = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let server_addr = server.local_addr()?;
     let (stop, shutdown) = oneshot::channel();
-    let listener =
-        tokio::spawn(runtime.serve(server, SECRET.to_vec(), blocking, repo, None, shutdown));
+    let listener = tokio::spawn(runtime.serve(
+        Some(server),
+        SECRET.to_vec(),
+        blocking,
+        repo,
+        None,
+        shutdown,
+    ));
 
     let wire_a = request(10, None, &[]);
     let wire_b = request(11, None, &[]);

@@ -859,10 +859,12 @@ impl Default for RadiusTlsConnectionLimitsConfig {
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkAaaProtocolConfig {
+    /// Enable RADIUS authentication over UDP.
     #[serde(default)]
     pub radius: bool,
     #[serde(default)]
     pub radius_authentication_bind: Option<String>,
+    /// Enable RADIUS authentication over mutual TLS (RadSec).
     #[serde(default)]
     pub radius_tls: bool,
     #[serde(default)]

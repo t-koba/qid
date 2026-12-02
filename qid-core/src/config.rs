@@ -1143,8 +1143,10 @@ fn validate_network_aaa_profile(config: &QidConfig) -> QidResult<()> {
     for realm in &config.realms {
         let network_aaa = &realm.protocols.network_aaa;
         for (enabled, feature) in [
-            (network_aaa.radius, "RADIUS"),
-            (network_aaa.radius_tls, "RADIUS/TLS"),
+            (
+                network_aaa.radius || network_aaa.radius_tls,
+                "at least one RADIUS authentication transport (radius or radius_tls)",
+            ),
             (network_aaa.eap, "EAP"),
             (network_aaa.eap_tls, "EAP-TLS"),
             (network_aaa.capport, "CAPPORT"),
@@ -1178,18 +1180,25 @@ fn validate_network_aaa_profile(config: &QidConfig) -> QidResult<()> {
                 ),
             });
         }
-        for (value, field) in [
+        for (enabled, value, field) in [
             (
+                network_aaa.radius,
                 network_aaa.radius_authentication_bind.as_deref(),
                 "radius_authentication_bind",
             ),
-            (network_aaa.radius_tls_bind.as_deref(), "radius_tls_bind"),
-            (network_aaa.accounting_bind.as_deref(), "accounting_bind"),
-            (network_aaa.coa_bind.as_deref(), "coa_bind"),
+            (
+                network_aaa.radius_tls,
+                network_aaa.radius_tls_bind.as_deref(),
+                "radius_tls_bind",
+            ),
+            (
+                true,
+                network_aaa.accounting_bind.as_deref(),
+                "accounting_bind",
+            ),
+            (true, network_aaa.coa_bind.as_deref(), "coa_bind"),
         ] {
-            if value.is_none_or(|bind| {
-                bind.trim().is_empty() || bind.parse::<std::net::SocketAddr>().is_err()
-            }) {
+            if enabled && value.is_none_or(|bind| bind.parse::<std::net::SocketAddr>().is_err()) {
                 return Err(QidError::Config {
                     message: format!(
                         "profile network-aaa requires valid {field} for realm {}",
@@ -1198,27 +1207,29 @@ fn validate_network_aaa_profile(config: &QidConfig) -> QidResult<()> {
                 });
             }
         }
-        for (value, field) in [
-            (
-                network_aaa.radius_tls_certificate_path.as_deref(),
-                "radius_tls_certificate_path",
-            ),
-            (
-                network_aaa.radius_tls_private_key_path.as_deref(),
-                "radius_tls_private_key_path",
-            ),
-            (
-                network_aaa.radius_tls_client_ca_path.as_deref(),
-                "radius_tls_client_ca_path",
-            ),
-        ] {
-            if value.is_none_or(|path| path.trim().is_empty()) {
-                return Err(QidError::Config {
-                    message: format!(
-                        "profile network-aaa requires {field} for realm {}",
-                        realm.id
-                    ),
-                });
+        if network_aaa.radius_tls {
+            for (value, field) in [
+                (
+                    network_aaa.radius_tls_certificate_path.as_deref(),
+                    "radius_tls_certificate_path",
+                ),
+                (
+                    network_aaa.radius_tls_private_key_path.as_deref(),
+                    "radius_tls_private_key_path",
+                ),
+                (
+                    network_aaa.radius_tls_client_ca_path.as_deref(),
+                    "radius_tls_client_ca_path",
+                ),
+            ] {
+                if value.is_none_or(|path| path.trim().is_empty()) {
+                    return Err(QidError::Config {
+                        message: format!(
+                            "profile network-aaa requires {field} for realm {}",
+                            realm.id
+                        ),
+                    });
+                }
             }
         }
         let has_directory_authority = realm.protocols.directory.enabled

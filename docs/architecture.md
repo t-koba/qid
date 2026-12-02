@@ -56,7 +56,7 @@ flowchart LR
 6. Configured realms, static clients, and local policy bundles are seeded into storage without silently overwriting drift.
 7. Local signing keys and workload CA material are loaded or generated under `qid-state/` when needed.
 8. The Axum router is assembled from enabled protocol/config surfaces.
-9. In the `network-aaa` profile, configured RADIUS authentication/accounting/CoA/RADIUS-TLS listeners are started; when `eap_tls` is enabled, UDP and RADIUS/TLS access requests share the realm’s bounded EAP-TLS coordinator.
+9. In the `network-aaa` profile, configured RADIUS authentication/accounting/CoA/RADIUS-TLS listeners are started; when `eap_tls` is enabled, the enabled authentication transports (UDP, RADIUS/TLS, or both) use one bounded EAP-TLS coordinator per realm.
 
 ## Crate Map
 

@@ -590,8 +590,23 @@ fn explain_json_reports_network_aaa_obligations_from_core_validation() {
     .unwrap();
 
     let obligations = &explanation["deployment_profile"]["obligations"];
-    assert_eq!(obligations["requires_radius"], true);
-    assert_eq!(obligations["requires_radius_tls"], true);
+    assert_eq!(
+        obligations["requires_radius_authentication_transport"],
+        true
+    );
+    assert_eq!(
+        obligations["radius_authentication_transports"],
+        serde_json::json!({
+            "radius": ["radius_authentication_bind"],
+            "radius_tls": [
+                "radius_tls_bind",
+                "radius_tls_certificate_path",
+                "radius_tls_private_key_path",
+                "radius_tls_client_ca_path",
+                "radius_tls_client_fingerprints",
+            ],
+        }),
+    );
     assert_eq!(obligations["requires_eap"], true);
     assert_eq!(obligations["requires_eap_tls"], true);
     assert_eq!(obligations["requires_capport"], true);
@@ -600,14 +615,8 @@ fn explain_json_reports_network_aaa_obligations_from_core_validation() {
     assert_eq!(obligations["requires_directory_authority"], true);
     assert_eq!(obligations["requires_mtls"], true);
     assert_eq!(obligations["requires_shared_secret"], true);
-    assert_eq!(obligations["requires_radius_authentication_bind"], true);
-    assert_eq!(obligations["requires_radius_tls_bind"], true);
     assert_eq!(obligations["requires_accounting_bind"], true);
     assert_eq!(obligations["requires_coa_bind"], true);
-    assert_eq!(obligations["requires_radius_tls_certificate_path"], true);
-    assert_eq!(obligations["requires_radius_tls_private_key_path"], true);
-    assert_eq!(obligations["requires_radius_tls_client_ca_path"], true);
-    assert_eq!(obligations["requires_radius_tls_client_fingerprints"], true);
     assert_eq!(obligations["requires_eap_tls_certificate_path"], true);
     assert_eq!(obligations["requires_eap_tls_private_key_path"], true);
     assert_eq!(obligations["requires_eap_tls_client_ca_path"], true);

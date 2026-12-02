@@ -582,8 +582,11 @@ async fn start_network_aaa_listeners(
     let mut shutdown_senders = Vec::new();
     for realm in &config.realms {
         let network_aaa = &realm.protocols.network_aaa;
-        if !network_aaa.radius {
-            continue;
+        if !(network_aaa.radius || network_aaa.radius_tls) {
+            anyhow::bail!(
+                "profile network-aaa requires an authentication transport for realm {}",
+                realm.id
+            );
         }
         let shared_secret = network_aaa
             .shared_secret
@@ -598,7 +601,6 @@ async fn start_network_aaa_listeners(
             format!("failed to configure RADIUS EAP-TLS for realm {}", realm.id)
         })?;
 
-        let tls_client_pins = network_aaa.radius_tls_client_pins(&realm.id)?;
         let (radsec_eap_tx, radsec_eap_rx) = if network_aaa.radius_tls && eap_tls.is_some() {
             // One pending handoff; additional TLS requests wait in their connection task.
             let (tx, rx) = tokio::sync::mpsc::channel(1);
@@ -607,51 +609,57 @@ async fn start_network_aaa_listeners(
             (None, None)
         };
 
-        let auth_bind = parse_network_bind(
-            network_aaa.radius_authentication_bind.as_deref(),
-            "radius_authentication_bind",
-            &realm.id,
-        )?;
-        let auth_socket = tokio::net::UdpSocket::bind(auth_bind)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to bind RADIUS authentication listener for realm {}",
-                    realm.id
-                )
-            })?;
-        let (auth_tx, auth_rx) = oneshot::channel();
-        shutdown_senders.push(auth_tx);
-        let auth_secret = shared_secret.clone();
-        let auth_realm = realm.id.clone();
-        let auth_repo = repo.clone();
-        let auth_authorizer = authorizer.clone();
-        tokio::spawn(async move {
-            info!(realm = %auth_realm, bind = %auth_bind, "starting RADIUS authentication listener");
-            if let Some(eap_tls) = eap_tls {
-                eap_tls
-                    .serve(
+        let auth_socket = if network_aaa.radius {
+            let auth_bind = parse_network_bind(
+                network_aaa.radius_authentication_bind.as_deref(),
+                "radius_authentication_bind",
+                &realm.id,
+            )?;
+            let socket = tokio::net::UdpSocket::bind(auth_bind)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to bind RADIUS authentication listener for realm {}",
+                        realm.id
+                    )
+                })?;
+            info!(realm = %realm.id, bind = %auth_bind, "starting RADIUS authentication listener");
+            Some(socket)
+        } else {
+            None
+        };
+        if eap_tls.is_some() || auth_socket.is_some() {
+            let (auth_tx, auth_rx) = oneshot::channel();
+            shutdown_senders.push(auth_tx);
+            let auth_secret = shared_secret.clone();
+            let auth_realm = realm.id.clone();
+            let auth_repo = repo.clone();
+            let auth_authorizer = authorizer.clone();
+            tokio::spawn(async move {
+                if let Some(eap_tls) = eap_tls {
+                    eap_tls
+                        .serve(
+                            auth_socket,
+                            auth_secret,
+                            auth_authorizer,
+                            auth_repo,
+                            radsec_eap_rx,
+                            auth_rx,
+                        )
+                        .await;
+                } else if let Some(auth_socket) = auth_socket
+                    && let Err(error) = qid_network::server::run_radius_server_with_socket(
                         auth_socket,
                         auth_secret,
                         auth_authorizer,
-                        auth_repo,
-                        radsec_eap_rx,
                         auth_rx,
                     )
-                    .await;
-                return;
-            }
-            if let Err(error) = qid_network::server::run_radius_server_with_socket(
-                auth_socket,
-                auth_secret,
-                auth_authorizer,
-                auth_rx,
-            )
-            .await
-            {
-                tracing::error!(realm = %auth_realm, error = %error, "RADIUS authentication listener stopped");
-            }
-        });
+                    .await
+                {
+                    tracing::error!(realm = %auth_realm, error = %error, "RADIUS authentication listener stopped");
+                }
+            });
+        }
 
         if network_aaa.accounting {
             let accounting_bind = parse_network_bind(
@@ -710,6 +718,7 @@ async fn start_network_aaa_listeners(
         }
 
         if network_aaa.radius_tls {
+            let tls_client_pins = network_aaa.radius_tls_client_pins(&realm.id)?;
             let tls_bind = network_aaa
                 .radius_tls_bind
                 .clone()

@@ -495,12 +495,7 @@ local storage schema or durable sync cursor is added.
 
 ## Network AAA
 
-`network-aaa` profile starts UDP/TCP listeners in addition to HTTP:
-
-- RADIUS authentication
-- RADIUS accounting
-- RADIUS CoA
-- RADIUS/TLS (RadSec Access-Request only)
+In addition to HTTP, the `network-aaa` profile starts UDP accounting and CoA listeners and at least one authentication listener: UDP RADIUS, RADIUS/TLS (RadSec Access-Request only), or both. RadSec-only authentication does not open a UDP authentication socket.
 
 RADIUS/DTLS is not implemented. This includes RFC 7360 and DTLS 1.3 from RFC 9147; `qid-network` does not expose a UDP DTLS transport or configuration placeholder.
 
@@ -509,9 +504,9 @@ instances. Restarts discard bindings; a lookup routed to another instance can
 report `not_bound`. Do not enable CAPPORT in a multi-instance deployment; use a
 single `qidd` instance. The RFC 8908 details endpoint is independent of this state.
 
-Configure separate [RadSec and EAP-TLS material](configuration.md#profiles), including the per-realm RadSec leaf pins. The RadSec listener requires mutual TLS with a pinned client leaf, disables TLS session resumption, and accepts 20–4,096 byte RADIUS frames using the packet Length. Each realm defaults to at most 128 simultaneous RadSec streams and a 10-second TLS handshake deadline; authenticated idle connections remain open until the peer closes them and use one connection slot. It handles Access-Request only; accounting and CoA remain on UDP. The configured realm shared secret and a valid Message-Authenticator are still required over both transports.
+If RadSec is enabled, configure separate [RadSec and EAP-TLS material](configuration.md#profiles), including the per-realm RadSec leaf pins. The RadSec listener requires mutual TLS with a pinned client leaf, disables TLS session resumption, and accepts 20–4,096 byte RADIUS frames using the packet Length. Each realm defaults to at most 128 simultaneous RadSec streams and a 10-second TLS handshake deadline; authenticated idle connections remain open until the peer closes them and use one connection slot. It handles Access-Request only; accounting and CoA remain on UDP. The configured realm shared secret and a valid Message-Authenticator are still required over both transports.
 
-The full `network-aaa` profile requires EAP-TLS for access on both listeners. The RadSec certificate admits the NAS; only a mapped certificate from the separate EAP-TLS exchange authorizes the user and enables MPPE keys. The configured EAP-TLS client-CRL and server-OCSP policies still apply to that exchange, not to the outer RadSec certificates. An unmapped outer leaf is disconnected without a RADIUS reply. These are qid runtime capabilities, not a generic RadSec or NAS interoperability claim.
+The full `network-aaa` profile requires EAP-TLS on every enabled authentication listener. The RadSec certificate admits the NAS; only a mapped certificate from the separate EAP-TLS exchange authorizes the user and enables MPPE keys. The configured EAP-TLS client-CRL and server-OCSP policies still apply to that exchange, not to the outer RadSec certificates. An unmapped outer leaf is disconnected without a RADIUS reply. These are qid runtime capabilities, not a generic RadSec or NAS interoperability claim.
 
 qid's Access-Accept, Access-Reject and Access-Challenge responses include a first-position Message-Authenticator. Configure a capable NAS to require and validate both this attribute and the legacy Response Authenticator; NAS capabilities vary, and qid cannot enforce the NAS-side policy. This guidance applies to access responses, not Accounting or CoA responses.
 

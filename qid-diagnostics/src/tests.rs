@@ -391,6 +391,51 @@ fn ciam_profile_diagnostics_follow_shared_inbound_provider_requirement() {
 }
 
 #[test]
+fn network_aaa_diagnostics_check_only_enabled_authentication_transports() {
+    let mut config = minimal_config();
+    config.profile = DeploymentProfile::NetworkAaa;
+    let radsec_fields = [
+        "radius_tls_bind",
+        "radius_tls_certificate_path",
+        "radius_tls_private_key_path",
+        "radius_tls_client_ca_path",
+        "radius_tls_client_fingerprints",
+    ];
+    for (udp, radsec) in [(false, false), (true, false), (false, true), (true, true)] {
+        let aaa = &mut config.realms[0].protocols.network_aaa;
+        aaa.radius = udp;
+        aaa.radius_tls = radsec;
+        let checks = check_profile_obligations(&config);
+        let status = |field| {
+            let name = format!("profile.network-aaa.{field}.realm.corp");
+            checks
+                .iter()
+                .find(|check| check.name == name)
+                .map(|check| &check.status)
+        };
+        assert_eq!(
+            status("radius_authentication_transport"),
+            Some(if udp || radsec {
+                &CheckStatus::Ok
+            } else {
+                &CheckStatus::Error
+            })
+        );
+        assert_eq!(
+            status("radius_authentication_bind"),
+            udp.then_some(&CheckStatus::Error)
+        );
+        for field in radsec_fields {
+            assert_eq!(
+                status(field),
+                radsec.then_some(&CheckStatus::Error),
+                "{field}"
+            );
+        }
+    }
+}
+
+#[test]
 fn edge_pep_profile_diagnostics_match_core_required_surface() {
     let dir = temp_config_dir("edge-pep-profile");
     std::fs::create_dir_all(&dir).expect("temp dir");

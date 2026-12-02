@@ -340,7 +340,8 @@ impl Peer<'_> {
   timeout = 5
   response_window = 10
   tls {{
-{framing}    private_key_file = {dir}/pinned-key.pem
+{framing}    buffer_size = 4096
+    private_key_file = {dir}/pinned-key.pem
     certificate_file = {dir}/pinned.pem
     ca_file = {ca}
     tls_min_version = {tls_min}

@@ -204,6 +204,8 @@ async fn provision(repo: &AnyRepository) -> anyhow::Result<()> {
 }
 
 fn test_db_dir() -> anyhow::Result<tempfile::TempDir> {
+    // Keep SQLx's SQLite URL relative on Windows, even on a clean package checkout.
+    std::fs::create_dir_all("target")?;
     Ok(tempfile::Builder::new()
         .prefix("qid-eap-")
         .tempdir_in("target")?)

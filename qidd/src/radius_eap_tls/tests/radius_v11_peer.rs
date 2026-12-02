@@ -155,11 +155,17 @@ async fn independent_radius_v11_peer() -> anyhow::Result<()> {
     })
     .await?;
     let log = read_log_since(&qid_log, tls12_log_start)?;
-    let log_lower = log.to_ascii_lowercase();
+    // rustls 0.23.46 uses these errors for a TLS 1.2-only ClientHello against a
+    // TLS 1.3-only server, with or without the supported_versions extension.
+    let version_refusal = [
+        "peer is incompatible: SupportedVersionsExtensionRequired",
+        "peer is incompatible: Tls12NotOfferedOrEnabled",
+    ]
+    .iter()
+    .any(|reason| log.contains(reason));
     ensure!(
-        log.contains("RADIUS/TLS handshake failed")
-            && (log_lower.contains("protocol version") || log.contains("ProtocolVersion")),
-        "TLS 1.2 did not produce an isolated protocol-version refusal:\n{log}"
+        log.contains("RADIUS/TLS handshake failed") && version_refusal,
+        "TLS 1.2 did not produce an isolated rustls version-refusal error:\n{log}"
     );
     println!(
         "radius/1.1 peer: mapped Accept with matching keys, unmapped Reject, bounded no-ALPN and TLS 1.2 failures"

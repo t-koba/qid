@@ -853,7 +853,13 @@ Presentation verification trusts only configured realm issuer/key pairs and
 requires the stored status record to belong to that same realm. It never
 fetches keys from a presented issuer URL or accepts the primary/another realm's
 key as a fallback. This is local configured-issuer trust, not discovery of
-external issuers or an OID4VP/HAIP conformance claim.
+external issuers or an OID4VP/HAIP conformance claim. It does not establish a
+verifier transaction: `/vc/v1/presentation/verify` treats `expected_audience`
+and `nonce` as caller-supplied expectations and does not track their provenance
+or consumption. The application must bind them to authenticated verifier
+context, preserve the exact protocol-defined verifier identifier where
+required, and enforce transaction expiry, single use and replay prevention
+before acting on a result; see the [HTTP API contract](http-api.md#presentation-verification-contract).
 
 ### Inbound HR webhook bindings
 

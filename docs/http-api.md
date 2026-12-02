@@ -855,6 +855,25 @@ Both consumers still require `qid_identity` and enforce sender constraints;
 public status lookup is unaffected. See [configuration](configuration.md)
 for target registration and the two VC samples.
 
+### Presentation verification contract
+
+`POST /vc/v1/presentation/verify` checks the configured issuer signature,
+credential status, requested disclosures and, for holder-bound credentials,
+the signed `presentation_proof` against the caller-supplied `expected_audience`
+and `nonce`. These values are expectations only: qid does not create or look up
+an authenticated verifier transaction, derive the values from that transaction,
+or mark a nonce or transaction consumed. A successful verification therefore
+does not establish transaction provenance, freshness or single use by itself.
+
+The calling verifier must obtain the exact audience from its authenticated
+transaction context, preserving the complete protocol-defined verifier
+identifier (including path or URI components where required), and bind it and
+a fresh, unpredictable nonce to one pending transaction. It must enforce
+expiry, cancellation, single use and replay prevention before acting on the
+result; do not derive expected values from the presented proof or other
+caller-controlled input. This route is a qid-private verification API, not an
+OID4VP request endpoint or transaction lifecycle.
+
 ### Inbound HR lifecycle batches
 
 `POST /directory/v1/providers/:id/hr?realm=<realm>` requires

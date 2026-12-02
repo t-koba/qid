@@ -32,6 +32,8 @@ use super::*;
 #[cfg(target_os = "linux")]
 mod ocsp_peer;
 #[cfg(target_os = "linux")]
+mod pyrad2_peer;
+#[cfg(target_os = "linux")]
 mod radius_v11_peer;
 mod radsec;
 #[cfg(target_os = "linux")]

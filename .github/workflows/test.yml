@@ -120,6 +120,28 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: bash ci/radius-v11-peer/test.sh
 
+  radius-v11-pyrad2-peer:
+    name: RADIUS/1.1 pyrad2 Peer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Fetch Rust dependencies for the offline test step
+        run: cargo fetch --locked
+      # pyrad2 is a BSD-3-Clause, test-only client pinned to its exact source
+      # commit; it is never added to qidd's runtime dependencies.
+      - name: Install source-pinned pyrad2 peer
+        run: python3 -m pip install -r ci/radius-v11-pyrad2/requirements.txt
+      - name: Verify RADIUS/1.1 with pyrad2
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: bash ci/radius-v11-pyrad2/test.sh
+
   postgres-push:
     name: PostgreSQL Push Storage
     runs-on: ubuntu-latest

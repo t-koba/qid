@@ -428,6 +428,31 @@ setup. It does not establish cold-start or generic RADIUS/1.1, NAS, or Wi-Fi
 interoperability, or cover accounting, CoA, or revocation. Neither peer is
 shipped or required at runtime.
 
+## Independent pyrad2 RADIUS/1.1 Client
+
+The Linux `radius-v11-pyrad2-peer` CI job installs pyrad2 3.2 from the pinned
+upstream commit `074d1817c4f4a003600cfe6882b17a2861bfb708` (BSD-3-Clause;
+Python 3.12+) using
+`ci/radius-v11-pyrad2/requirements.txt`. Run it locally with Python 3.12 after
+installing that test-only requirement:
+
+```bash
+python3 -m pip install -r ci/radius-v11-pyrad2/requirements.txt
+bash ci/radius-v11-pyrad2/test.sh
+```
+
+The ignored peer uses pyrad2's strict `radius_versions=(V1_1,)` client against
+qidd's production RADIUS/TLS listener with TLS 1.3, ALPN `radius/1.1`, a pinned
+outer client leaf, and no server-side shared secret (pyrad2's required client
+`secret` argument is an unused placeholder in this profile). On a fresh stream it
+checks a mapped Access-Accept, an identical same-Token request sent twice on the
+open stream, an unmapped Access-Reject, Token matching/advancement, Proxy-State
+echo, and the RADIUS/1.1 header and no-Message-Authenticator wire rules. The
+resend does not simulate response loss or prove duplicate-cache behavior. This is
+evidence for this exact pinned client and Access-Request flow only; it does not
+establish EAP, replay-cache, RadSec, or generic NAS interoperability. pyrad2
+remains test tooling and is not a runtime dependency.
+
 ## Independent Bouncy Castle TLS Client
 
 `qid-tls/tests/bctls_v2_interop.rs` drives `ci/bctls/V2Client.java` through

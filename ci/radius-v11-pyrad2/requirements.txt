@@ -1,0 +1,3 @@
+# Test-only source pin: pyrad2 3.2 at 074d1817c4f4a003600cfe6882b17a2861bfb708 (BSD-3-Clause).
+pyrad2 @ git+https://github.com/pyradius/pyrad2.git@074d1817c4f4a003600cfe6882b17a2861bfb708
+loguru==0.7.3

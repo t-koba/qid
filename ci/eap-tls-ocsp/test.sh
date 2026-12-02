@@ -30,7 +30,10 @@ CONFIG_EAP_TLS=y
 CONFIG_EAPOL_TEST=y
 CONFIG_TLS=openssl
 CONFIG
-make -C "$peer_dir" -j2 eapol_test
+# GCC reports two const-qualifier warnings in hostap 2.12's unrelated
+# 802.11 helpers; keep warnings fatal except for this upstream compatibility case.
+CFLAGS="${CFLAGS:+$CFLAGS }-Wno-error=discarded-qualifiers" \
+  make -C "$peer_dir" -j2 eapol_test
 cc -std=c11 -O2 -Wall -Wextra -Werror "$repo_root/ci/eap-tls-ocsp/make-staples.c" \
   -o "$work/make-staples" -lcrypto
 

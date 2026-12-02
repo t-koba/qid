@@ -83,6 +83,40 @@ fn eap_tls_requires_its_own_material_in_any_profile() {
 }
 
 #[test]
+fn capport_can_be_enabled_without_radius_or_eap_tls_in_oidc_profile() {
+    let mut config = minimal_config();
+    let network_aaa = &mut config.realms[0].protocols.network_aaa;
+    network_aaa.capport = true;
+    assert!(!network_aaa.radius);
+    assert!(!network_aaa.radius_tls);
+    assert!(!network_aaa.eap);
+    assert!(!network_aaa.eap_tls);
+    config
+        .validate()
+        .expect("CAPPORT HTTP routes do not require RADIUS or EAP-TLS material");
+}
+
+#[test]
+fn network_aaa_profile_still_requires_eap_tls() {
+    let mut config = minimal_config();
+    config.profile = DeploymentProfile::NetworkAaa;
+    let network_aaa = &mut config.realms[0].protocols.network_aaa;
+    network_aaa.radius = true;
+    network_aaa.radius_tls = true;
+    network_aaa.eap = true;
+    network_aaa.capport = true;
+    let error = config
+        .validate()
+        .expect_err("network-aaa must still require its EAP-TLS capability");
+    assert!(
+        error
+            .message()
+            .contains("profile network-aaa requires EAP-TLS"),
+        "{error}"
+    );
+}
+
+#[test]
 fn eap_tls_allows_only_explicitly_relaxed_revocation_and_stapling_modes() {
     let mut config = minimal_config();
     config.realms[0].protocols.network_aaa = serde_json::from_value(serde_json::json!({

@@ -554,6 +554,29 @@ fn explain_json_reports_high_assurance_specific_obligations() {
 }
 
 #[test]
+fn captive_portal_oidc_example_validates_without_eap_tls_material() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../config/usecases/09-network-access/captive-portal-oidc-bridge.yaml");
+    let config = QidConfig::from_file(path.to_str().expect("UTF-8 config path"))
+        .expect("CAPPORT/OIDC example validates without EAP-TLS files");
+    assert_eq!(config.profile, DeploymentProfile::Oidc);
+    let network_aaa = &config.realms[0].protocols.network_aaa;
+    assert!(network_aaa.capport);
+    assert!(!network_aaa.radius);
+    assert!(!network_aaa.radius_tls);
+    assert!(!network_aaa.eap);
+    assert!(!network_aaa.eap_tls);
+    assert!(!network_aaa.coa);
+    assert!(!network_aaa.accounting);
+    assert!(!network_aaa.directory_authority);
+    assert!(network_aaa.eap_tls_certificate_path.is_none());
+    assert!(network_aaa.eap_tls_private_key_path.is_none());
+    assert!(network_aaa.eap_tls_client_ca_path.is_none());
+    assert!(network_aaa.eap_tls_client_crl_paths.is_empty());
+    assert!(network_aaa.eap_tls_server_ocsp_response_path.is_none());
+}
+
+#[test]
 fn explain_json_reports_network_aaa_obligations_from_core_validation() {
     let config = minimal_config();
     let explanation = build_explain_json(

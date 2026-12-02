@@ -1,4 +1,4 @@
-profile: network-aaa
+profile: oidc
 
 storage:
   primary:
@@ -51,30 +51,9 @@ realms:
           - client_credentials
     protocols:
       network_aaa:
-        radius: true
-        radius_authentication_bind: "0.0.0.0:1812"
-        radius_tls: true
-        radius_tls_bind: "0.0.0.0:2083"
-        radius_tls_certificate_path: "/etc/qid/network/radius-tls.crt"
-        radius_tls_private_key_path: "/etc/qid/network/radius-tls.key"
-        radius_tls_client_ca_path: "/etc/qid/network/client-ca.crt"
-        # Access-Requests require Message-Authenticator; the UDP listener still rejects EAP.
-        eap: true
-        eap_tls: true
-        # Provision these files separately from RadSec, relative to the working directory.
-        eap_tls_certificate_path: "eap-tls/server.pem"
-        eap_tls_private_key_path: "eap-tls/server-key.pem"
-        eap_tls_client_ca_path: "eap-tls/client-ca.pem"
-        eap_tls_client_crl_paths: ["eap-tls/client-ca.crl.pem"]
-        eap_tls_server_ocsp_response_path: "eap-tls/server.ocsp.der"
-        # CAPPORT bindings are process-local and not shared across qidd instances; use one qidd instance.
+        # CAPPORT bindings are process-local; use one qidd instance.
+        # This enables only the CAPPORT HTTP routes, not a RADIUS/EAP listener.
         capport: true
-        coa: true
-        coa_bind: "0.0.0.0:3799"
-        accounting: true
-        accounting_bind: "0.0.0.0:1813"
-        directory_authority: true
-        shared_secret: "change-me-radius-shared-secret"
       oauth:
         mtls:
           enabled: true

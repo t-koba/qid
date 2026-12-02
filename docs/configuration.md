@@ -205,6 +205,8 @@ Profiles are not marketing labels. They are validation bundles that make a deplo
 | `network-aaa` | RADIUS, RADIUS/TLS, EAP configuration, EAP-TLS configuration, CAPPORT, CoA, accounting, directory authority, mTLS, 16+ byte shared secret, bind addresses, TLS material paths, and an enabled directory provider. |
 | `high-assurance` | All `fapi` requirements plus a remote KMS/HSM/PKCS#11 keyring declaration, admin approval, admin step-up, a declared backup target, passkeys, mTLS, and passwordless-only realms. Runtime support currently covers AWS KMS ES256 when `aws-kms-signer` is enabled; official qidd release binaries include this feature. |
 
+CAPPORT HTTP routes are toggled independently of RADIUS. For an OIDC deployment that only needs CAPPORT routes under `network_aaa`, use profile `oidc` and set only `realms[].protocols.network_aaa.capport: true`, as in the captive-portal sample; the `network-aaa` profile remains a full AAA profile and continues to require EAP-TLS material.
+
 The built-in UDP RADIUS listener still rejects EAP, even when `eap` and `eap_tls` are enabled. Every Access-Request requires a valid Message-Authenticator, and every Access-Accept, Access-Reject, or Access-Challenge reply includes exactly one first-position Message-Authenticator. The built-in directory authorizer's non-EAP branch trusts the authenticated RADIUS client to assert a listed identity; it does not verify User-Password.
 
 Whenever `realms[].protocols.network_aaa.eap_tls` is `true`, the server certificate, matching private key and client CA bundle are required (relative paths use the process working directory). Client-certificate revocation and server OCSP stapling are separate explicit policies, with strict defaults:

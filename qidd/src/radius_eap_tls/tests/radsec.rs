@@ -242,6 +242,19 @@ async fn radsec_v11_access_uses_neither_a_secret_nor_message_authenticator() -> 
     };
     assert_eq!(cause.kind, 101);
     assert_eq!(cause.value, 506u32.to_be_bytes());
+
+    let mut malformed = request_v11(USER, 6, None, &[], false)?;
+    malformed[21] = 1; // Invalid TLV length in a framed Access-Request.
+    let response = exchange_tls(&mut stream, &malformed).await?;
+    let error = verify_v11(&malformed, &response)?;
+    assert_eq!(response[0], 52);
+    assert_eq!(error.code, RadiusCode::ProtocolError);
+    let [cause] = error.attributes.as_slice() else {
+        anyhow::bail!("expected only Error-Cause in the Protocol-Error response");
+    };
+    assert_eq!(cause.kind, 101);
+    assert_eq!(cause.value, 506u32.to_be_bytes());
+
     for (user, id, bogus_mac, code) in [
         (USER, 3, false, RadiusCode::AccessAccept),
         (USER, 4, true, RadiusCode::AccessAccept),

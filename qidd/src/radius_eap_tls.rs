@@ -69,64 +69,122 @@ pub(super) async fn serve_radsec(
             async move {
                 match legacy_secret.as_deref() {
                     Some(secret) if eap.is_none() || !carries_eap(&bytes)? => {
-                        return handle_radius_access_request_bytes_with_authorizer(
+                        handle_radius_access_request_bytes_with_authorizer(
                             &bytes,
                             secret,
                             context,
                             non_eap.as_ref(),
                         )
-                        .map(Some);
+                        .map(Some)
                     }
-                    Some(_) => {}
-                    None => {
-                        let packet = parse_radius_v11_packet(&bytes)?;
-                        match packet.code {
-                            RadiusCode::AccountingRequest => {
-                                // RFC 9765 §6.1 requires Protocol-Error if accounting is unavailable.
-                                return encode_radius_v11_response(
-                                    packet.token,
-                                    RadiusCode::ProtocolError,
-                                    vec![(
-                                        attrs::ERROR_CAUSE,
-                                        RESOURCES_UNAVAILABLE.to_be_bytes().to_vec(),
-                                    )],
-                                )
-                                .map(Some);
-                            }
-                            RadiusCode::AccessRequest => {}
-                            _ => return Ok(None),
-                        }
-                        if eap.is_none() || !has_eap(&packet.attributes) {
-                            return handle_radius_v11_access_request_with_authorizer(
-                                packet,
-                                context,
-                                non_eap.as_ref(),
-                            )
-                            .map(Some);
-                        }
+                    Some(_) => {
+                        let unavailable = || QidError::Internal {
+                            message: "RADIUS EAP-TLS coordinator stopped".into(),
+                        };
+                        let eap = eap.ok_or_else(unavailable)?;
+                        let (reply, response) = oneshot::channel();
+                        eap.send(RadSecEapRequest {
+                            bytes,
+                            legacy_secret,
+                            context,
+                            reply,
+                        })
+                        .await
+                        .map_err(|_| unavailable())?;
+                        // Hand off the allocation to the TLS writer's zeroizing guard.
+                        let response = response.await.map_err(|_| unavailable())?;
+                        Ok(response.map(|mut wire| std::mem::take(&mut *wire)))
                     }
+                    None => handle_radius_v11_request(bytes, context, non_eap, eap).await,
                 }
-                let unavailable = || QidError::Internal {
-                    message: "RADIUS EAP-TLS coordinator stopped".into(),
-                };
-                let eap = eap.ok_or_else(unavailable)?;
-                let (reply, response) = oneshot::channel();
-                eap.send(RadSecEapRequest {
-                    bytes,
-                    legacy_secret,
-                    context,
-                    reply,
-                })
-                .await
-                .map_err(|_| unavailable())?;
-                // Hand off the allocation to the TLS writer's zeroizing guard.
-                let response = response.await.map_err(|_| unavailable())?;
-                Ok(response.map(|mut wire| std::mem::take(&mut *wire)))
             }
         },
         shutdown,
     )
     .await
+}
+
+async fn handle_radius_v11_request(
+    bytes: Vec<u8>,
+    context: RadiusAccessRequestContext,
+    non_eap: RadiusAccessAuthorizer,
+    eap: Option<mpsc::Sender<RadSecEapRequest>>,
+) -> QidResult<Option<Vec<u8>>> {
+    let raw_token = bytes.get(4..8).and_then(|value| value.try_into().ok());
+    let packet = match parse_radius_v11_packet(&bytes) {
+        Ok(packet) => packet,
+        Err(error) => {
+            let code = bytes.first().copied().map(RadiusCode::from_byte);
+            if matches!(
+                code,
+                Some(RadiusCode::AccessRequest | RadiusCode::AccountingRequest)
+            ) && let Some(token) = raw_token
+            {
+                tracing::debug!(
+                    %error,
+                    "unable to parse RADIUS/1.1 request; returning Protocol-Error"
+                );
+                return radius_v11_protocol_error(token).map(Some);
+            }
+            return Err(error);
+        }
+    };
+    match packet.code {
+        RadiusCode::AccountingRequest => return radius_v11_protocol_error(packet.token).map(Some),
+        RadiusCode::AccessRequest => {}
+        _ => return Ok(None),
+    }
+
+    let token = packet.token;
+    if has_eap(&packet.attributes)
+        && let Some(eap) = eap
+    {
+        let (reply, response) = oneshot::channel();
+        if eap
+            .send(RadSecEapRequest {
+                bytes,
+                legacy_secret: None,
+                context,
+                reply,
+            })
+            .await
+            .is_err()
+        {
+            return radius_v11_protocol_error(token).map(Some);
+        }
+        return match response.await {
+            Ok(Some(mut wire)) => Ok(Some(std::mem::take(&mut *wire))),
+            Ok(None) => {
+                tracing::debug!(
+                    "RADIUS/1.1 EAP coordinator could not process Access-Request; returning Protocol-Error"
+                );
+                radius_v11_protocol_error(token).map(Some)
+            }
+            Err(_) => radius_v11_protocol_error(token).map(Some),
+        };
+    }
+
+    match handle_radius_v11_access_request_with_authorizer(packet, context, non_eap.as_ref()) {
+        Ok(response) => Ok(Some(response)),
+        Err(error) => {
+            tracing::debug!(
+                %error,
+                "unable to process RADIUS/1.1 Access-Request; returning Protocol-Error"
+            );
+            radius_v11_protocol_error(token).map(Some)
+        }
+    }
+}
+
+fn radius_v11_protocol_error(token: [u8; 4]) -> QidResult<Vec<u8>> {
+    encode_radius_v11_response(
+        token,
+        RadiusCode::ProtocolError,
+        vec![(
+            attrs::ERROR_CAUSE,
+            RESOURCES_UNAVAILABLE.to_be_bytes().to_vec(),
+        )],
+    )
 }
 
 // Routing only. The legacy access handlers verify Message-Authenticator before

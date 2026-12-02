@@ -510,6 +510,7 @@ report `not_bound`. Do not enable CAPPORT in a multi-instance deployment; use a
 single `qidd` instance. The RFC 8908 details endpoint is independent of this state.
 
 Required configuration includes bind addresses, separate RadSec and [EAP-TLS material](configuration.md#profiles), a shared secret, and an enabled directory authority. Every Access-Request must carry a valid Message-Authenticator before authorization, including non-EAP requests; this protects the NAS-supplied identity from unauthenticated packet modification. In non-EAP mode the built-in directory authorizer trusts that authenticated RADIUS client to assert a listed subject; it does not verify User-Password or another user credential. Daemon preflight validates EAP-TLS material, but neither the handshake nor the mapping policy is connected to the UDP RADIUS listener, which still rejects EAP requests. The profile therefore does not currently provide RADIUS user authentication.
+qid's Access-Accept, Access-Reject and Access-Challenge responses include a first-position Message-Authenticator. Configure a capable NAS to require and validate both this attribute and the legacy Response Authenticator; NAS capabilities vary, and qid cannot enforce the NAS-side policy. This guidance applies to access responses, not Accounting or CoA responses.
 
 ## Sister-Product Smoke
 

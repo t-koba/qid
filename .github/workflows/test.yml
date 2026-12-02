@@ -114,7 +114,7 @@ jobs:
       # pinned peers and this transport; it does not establish generic
       # RADIUS/1.1, NAS, or Wi-Fi interoperability.
       - name: Install RADIUS/1.1 peer build prerequisites
-        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y build-essential curl libpcre3-dev libssl-dev libtalloc-dev nettle-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y build-essential curl libpcre2-dev libssl-dev libtalloc-dev nettle-dev pkg-config
       - name: Verify RADIUS/1.1 with FreeRADIUS and eapol_test
         env:
           RUSTFLAGS: "-D warnings"

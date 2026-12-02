@@ -13,9 +13,10 @@ rust-version.workspace = true
 [features]
 default = []
 quic = ["dep:quinn", "dep:rustls"]
-radius-tls = ["dep:der", "dep:rustls", "dep:rustls-pki-types", "dep:tokio-rustls", "dep:x509-ocsp", "dep:x509-parser"]
+radius-tls = ["dep:aws-lc-rs", "dep:der", "dep:rustls", "dep:rustls-pki-types", "dep:tokio-rustls", "dep:x509-ocsp", "dep:x509-parser"]
 
 [dependencies]
+aws-lc-rs = { version = "1", default-features = false, optional = true }
 der = { workspace = true, optional = true }
 hkdf = { workspace = true }
 hmac = { workspace = true }
@@ -36,6 +37,7 @@ x509-parser = { workspace = true, optional = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+der = { workspace = true, features = ["std"] }
 base64 = { workspace = true }
 p256 = { workspace = true }
 rcgen = { workspace = true }

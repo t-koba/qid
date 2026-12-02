@@ -53,10 +53,12 @@ realms:
         eap: true
         eap_tls: true
         # Provision these files separately from RadSec, relative to the working directory.
+        # Include the leaf followed by its issuing CA for OCSP validation.
         eap_tls_certificate_path: "eap-tls/server.pem"
         eap_tls_private_key_path: "eap-tls/server-key.pem"
         eap_tls_client_ca_path: "eap-tls/client-ca.pem"
         eap_tls_client_crl_paths: ["eap-tls/client-ca.crl.pem"]
+        # Provision a current signed Basic OCSP response for the leaf.
         eap_tls_server_ocsp_response_path: "eap-tls/server.ocsp.der"
         # Example mapping: use the SHA-256 of the DER leaf (64 hex digits) and an existing user ID in access.
         # Update the fingerprint when the certificate is renewed.

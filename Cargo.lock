@@ -4180,6 +4180,7 @@ dependencies = [
 name = "qid-network"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "der 0.7.10",
  "hkdf 0.12.4",

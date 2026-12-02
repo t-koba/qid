@@ -787,13 +787,31 @@ pub enum EapTlsClientRevocationMode {
 #[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum EapTlsServerOcspMode {
-    /// Require a successful Basic OCSP response path and staple its bytes with the server leaf.
-    /// The loader does not prove the response matches the leaf or validate its signature/freshness.
+    /// Require a validated Basic OCSP response for the server leaf.
     #[default]
     Required,
     /// Staple a response when configured, but permit none when absent.
     /// Peers may reject handshakes without a staple.
     Optional,
+}
+
+/// Load-time freshness policy for a configured EAP-TLS server staple.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct EapTlsServerOcspFreshness {
+    /// Maximum interval from thisUpdate to nextUpdate (default: seven days).
+    pub max_validity_seconds: u32,
+    /// Allowed future skew for producedAt and thisUpdate (default: five minutes).
+    pub clock_skew_seconds: u32,
+}
+
+impl Default for EapTlsServerOcspFreshness {
+    fn default() -> Self {
+        Self {
+            max_validity_seconds: 7 * 24 * 60 * 60,
+            clock_skew_seconds: 5 * 60,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
@@ -823,6 +841,8 @@ pub struct NetworkAaaProtocolConfig {
     /// Default: require a server-leaf OCSP response.
     #[serde(default)]
     pub eap_tls_server_ocsp_mode: EapTlsServerOcspMode,
+    #[serde(default)]
+    pub eap_tls_server_ocsp_freshness: EapTlsServerOcspFreshness,
     #[serde(default)]
     pub eap_tls_certificate_path: Option<String>,
     #[serde(default)]

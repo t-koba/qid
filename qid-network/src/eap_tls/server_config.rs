@@ -1,21 +1,30 @@
-use std::{fmt::Display, fs, sync::Arc};
+use std::{
+    fmt::Display,
+    fs,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
-use der::{Decode, oid::AssociatedOid};
 use qid_core::{
     config::{EapTlsClientRevocationMode, NetworkAaaProtocolConfig},
     error::{QidError, QidResult},
 };
 use rustls::{
     RootCertStore, ServerConfig,
-    server::{ParsedCertificate, WebPkiClientVerifier},
+    server::{ClientHello, ParsedCertificate, ResolvesServerCert, WebPkiClientVerifier},
+    sign::CertifiedKey,
     version::{TLS12, TLS13},
 };
 use rustls_pki_types::{
     CertificateDer, CertificateRevocationListDer, PrivateKeyDer, pem::PemObject,
 };
-use x509_ocsp::{BasicOcspResponse, OcspResponse, OcspResponseStatus};
 
 use super::harden_eap_tls_config;
+
+mod ocsp;
 
 /// Build the realm's EAP-TLS configuration; do not consult RadSec or HTTPS trust.
 /// Returns `None` when EAP-TLS is disabled. This does not start a listener.
@@ -72,16 +81,43 @@ pub fn load_eap_tls_server_config(
             }
         }
         .map_err(|e| invalid("client CA/revocation policy", e))?;
+        let staple = paths
+            .server_ocsp_response
+            .map(|path| {
+                ocsp::read(
+                    path,
+                    &certificates,
+                    config.eap_tls_server_ocsp_freshness,
+                    &provider.signature_verification_algorithms,
+                )
+            })
+            .transpose()?;
         // Rustls 0.23.46 attaches one configured response to the leaf only.
-        let builder = ServerConfig::builder_with_provider(provider)
+        let builder = ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&TLS13, &TLS12])
             .map_err(|e| invalid("protocol versions", e))?
             .with_client_cert_verifier(verifier);
-        let server_result = match paths.server_ocsp_response {
-            Some(path) => builder.with_single_cert_with_ocsp(certificates, key, read_ocsp(path)?),
-            None => builder.with_single_cert(certificates, key),
+        let mut server = match staple {
+            Some(staple) => {
+                let mut certified_key = CertifiedKey::from_der(certificates, key, &provider)
+                    .map_err(|e| invalid("server certificate/private key", e))?;
+                tracing::info!(
+                    ocsp_next_update_unix_seconds = staple.next_update.as_secs(),
+                    "Loaded validated EAP-TLS server OCSP staple"
+                );
+                certified_key.ocsp = Some(staple.response);
+                builder.with_cert_resolver(Arc::new(ExpiringOcspResolver {
+                    certified_key: Arc::new(certified_key),
+                    next_update: staple.next_update,
+                    expires_at: staple.expires_at,
+                    expiry_logged: AtomicBool::new(false),
+                    clock_error_logged: AtomicBool::new(false),
+                }))
+            }
+            None => builder
+                .with_single_cert(certificates, key)
+                .map_err(|e| invalid("server certificate/private key", e))?,
         };
-        let mut server = server_result.map_err(|e| invalid("server certificate/private key", e))?;
         harden_eap_tls_config(&mut server);
         Ok(server)
     };
@@ -107,27 +143,52 @@ fn nonempty_pem<T>(
     Ok(items)
 }
 
-fn read_ocsp(path: &str) -> QidResult<Vec<u8>> {
-    let bytes = fs::read(path).map_err(|e| invalid(path, e))?;
-    let response = OcspResponse::from_der(&bytes).map_err(|e| invalid(path, e))?;
-    let response_bytes = response
-        .response_bytes
-        .filter(|payload| {
-            response.response_status == OcspResponseStatus::Successful
-                && payload.response_type == BasicOcspResponse::OID
-        })
-        .ok_or_else(|| invalid(path, "expected a successful basic OCSP response"))?;
-    // Validate syntax; rustls staples these bytes without checking authorization,
-    // signature, freshness, or correspondence to the configured leaf.
-    let basic = BasicOcspResponse::from_der(response_bytes.response.as_bytes())
-        .map_err(|e| invalid(path, e))?;
-    if basic.tbs_response_data.responses.is_empty() || basic.signature.is_empty() {
-        return Err(invalid(
-            path,
-            "OCSP response lacks certificate status or signature",
-        ));
+#[derive(Debug)]
+struct ExpiringOcspResolver {
+    certified_key: Arc<CertifiedKey>,
+    next_update: Duration,
+    expires_at: std::time::Instant,
+    expiry_logged: AtomicBool,
+    clock_error_logged: AtomicBool,
+}
+
+impl ExpiringOcspResolver {
+    fn resolve_at(
+        &self,
+        now: Option<Duration>,
+        monotonic_now: std::time::Instant,
+    ) -> Option<Arc<CertifiedKey>> {
+        match now {
+            Some(now) if now < self.next_update && monotonic_now < self.expires_at => {
+                Some(self.certified_key.clone())
+            }
+            Some(_) => {
+                if !self.expiry_logged.swap(true, Ordering::Relaxed) {
+                    tracing::error!(
+                        ocsp_next_update_unix_seconds = self.next_update.as_secs(),
+                        "EAP-TLS server OCSP staple expired; refusing new handshakes"
+                    );
+                }
+                None
+            }
+            None => {
+                if !self.clock_error_logged.swap(true, Ordering::Relaxed) {
+                    tracing::error!(
+                        ocsp_next_update_unix_seconds = self.next_update.as_secs(),
+                        "System time is unavailable; refusing new EAP-TLS handshakes"
+                    );
+                }
+                None
+            }
+        }
     }
-    Ok(bytes)
+}
+
+impl ResolvesServerCert for ExpiringOcspResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
+        self.resolve_at(now, std::time::Instant::now())
+    }
 }
 
 fn invalid(material: &str, reason: impl Display) -> QidError {

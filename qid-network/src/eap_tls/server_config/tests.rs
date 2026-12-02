@@ -286,6 +286,56 @@ fn eap_tls13_peer_observes_the_exact_server_leaf_staple() -> TestResult {
 }
 
 #[test]
+fn eap_tls_can_disable_client_revocation_explicitly() -> TestResult {
+    let mut f = Fixture::new()?;
+    f.config.eap_tls_client_revocation_mode =
+        qid_core::config::EapTlsClientRevocationMode::Disabled;
+    f.config.eap_tls_client_crl_paths.clear();
+    let (builder, roots) = f.peer(&TLS12)?;
+    let trusted = f
+        .leaf
+        .client(builder.with_root_certificates(roots), Some(&f.intermediate))?;
+    assert_eq!(handshake(&f.server()?, &trusted)?, Ok(HandshakeKind::Full));
+    Ok(())
+}
+
+#[test]
+fn eap_tls_optional_ocsp_mode_allows_no_staple() -> TestResult {
+    let mut f = Fixture::new()?;
+    f.config.eap_tls_server_ocsp_mode = qid_core::config::EapTlsServerOcspMode::Optional;
+    f.config.eap_tls_server_ocsp_response_path = None;
+    let (builder, roots) = f.peer(&TLS13)?;
+    let recording = Arc::new(RecordStaple(
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::new(default_provider()))
+            .build()?,
+        Mutex::new(Vec::new()),
+    ));
+    let client = f.leaf.client(
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(recording.clone()),
+        Some(&f.intermediate),
+    )?;
+    assert_eq!(handshake(&f.server()?, &client)?, Ok(HandshakeKind::Full));
+    assert!(recording.1.lock().expect("recorded status").is_empty());
+    Ok(())
+}
+
+#[test]
+fn eap_tls_optional_ocsp_mode_still_validates_a_configured_response() -> TestResult {
+    let mut f = Fixture::new()?;
+    f.config.eap_tls_server_ocsp_mode = qid_core::config::EapTlsServerOcspMode::Optional;
+    let path = f
+        .config
+        .eap_tls_server_ocsp_response_path
+        .as_deref()
+        .ok_or("missing configured OCSP path")?;
+    fs::write(path, b"not an OCSP response")?;
+    assert!(f.server().is_err());
+    Ok(())
+}
+
+#[test]
 fn eap_tls_rejects_malformed_material() -> TestResult {
     let f = Fixture::new()?;
     let paths = f.config.eap_tls_material("corp")?.ok_or("no paths")?;
@@ -294,7 +344,9 @@ fn eap_tls_rejects_malformed_material() -> TestResult {
         paths.private_key,
         paths.client_ca,
         &paths.client_crls[0],
-        paths.server_ocsp_response,
+        paths
+            .server_ocsp_response
+            .ok_or("missing required OCSP response")?,
     ] {
         let bytes = fs::read(path)?;
         fs::write(path, b"not a certificate, key, CRL, or OCSP response")?;

@@ -587,11 +587,29 @@ fn explain_json_reports_network_aaa_obligations_from_core_validation() {
     assert_eq!(obligations["requires_eap_tls_certificate_path"], true);
     assert_eq!(obligations["requires_eap_tls_private_key_path"], true);
     assert_eq!(obligations["requires_eap_tls_client_ca_path"], true);
-    assert_eq!(obligations["requires_eap_tls_client_crl_paths"], true);
     assert_eq!(
-        obligations["requires_eap_tls_server_ocsp_response_path"],
+        obligations["eap_tls_client_revocation_default"],
+        "require_crl"
+    );
+    assert_eq!(obligations["eap_tls_server_ocsp_default"], "required");
+    assert_eq!(
+        obligations["supports_eap_tls_client_revocation_disabled"],
         true
     );
+    assert_eq!(obligations["supports_eap_tls_server_ocsp_optional"], true);
+    assert_eq!(
+        obligations["requires_eap_tls_client_crl_paths_by_default"],
+        true
+    );
+    assert_eq!(
+        obligations["requires_eap_tls_server_ocsp_response_path_by_default"],
+        true
+    );
+    let eap_tls = &explanation["deployment_profile"]["realm_status"]["network_aaa_eap_tls"];
+    assert_eq!(eap_tls["enabled"], false);
+    assert_eq!(eap_tls["client_revocation_mode"], "require_crl");
+    assert_eq!(eap_tls["server_ocsp_mode"], "required");
+    assert_eq!(eap_tls["server_ocsp_response_configured"], false);
     assert_eq!(obligations["requires_enabled_directory_authority"], true);
     assert!(obligations.get("requires_radius_dtls").is_none());
     assert!(obligations.get("implemented").is_none());

@@ -771,6 +771,31 @@ impl WorkloadProtocolConfig {
     }
 }
 
+/// Client-certificate revocation policy for EAP-TLS.
+#[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EapTlsClientRevocationMode {
+    /// Require CRLs covering every non-anchor certificate and deny unknown status.
+    #[default]
+    RequireCrl,
+    /// Do not check client-certificate revocation. Use only with an accepted
+    /// alternate certificate lifecycle, such as very short certificate validity.
+    Disabled,
+}
+
+/// Server OCSP stapling policy for EAP-TLS.
+#[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EapTlsServerOcspMode {
+    /// Require a successful Basic OCSP response path and staple its bytes with the server leaf.
+    /// The loader does not prove the response matches the leaf or validate its signature/freshness.
+    #[default]
+    Required,
+    /// Staple a response when configured, but permit none when absent.
+    /// Peers may reject handshakes without a staple.
+    Optional,
+}
+
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkAaaProtocolConfig {
@@ -792,6 +817,12 @@ pub struct NetworkAaaProtocolConfig {
     pub eap: bool,
     #[serde(default)]
     pub eap_tls: bool,
+    /// Default: require client CRLs and deny unknown revocation status.
+    #[serde(default)]
+    pub eap_tls_client_revocation_mode: EapTlsClientRevocationMode,
+    /// Default: require a server-leaf OCSP response.
+    #[serde(default)]
+    pub eap_tls_server_ocsp_mode: EapTlsServerOcspMode,
     #[serde(default)]
     pub eap_tls_certificate_path: Option<String>,
     #[serde(default)]
@@ -829,13 +860,14 @@ pub struct EapTlsUserMappingConfig {
     pub user_id: String,
 }
 
-/// Required file paths for EAP-TLS, independent of the RADIUS/TLS transport.
+/// EAP-TLS paths selected by the configured revocation and stapling policies.
 pub struct EapTlsMaterialPaths<'a> {
     pub certificate: &'a str,
     pub private_key: &'a str,
     pub client_ca: &'a str,
+    pub client_revocation_mode: EapTlsClientRevocationMode,
     pub client_crls: &'a [String],
-    pub server_ocsp_response: &'a str,
+    pub server_ocsp_response: Option<&'a str>,
 }
 
 impl NetworkAaaProtocolConfig {
@@ -847,14 +879,12 @@ impl NetworkAaaProtocolConfig {
         if !self.eap_tls {
             return Ok(None);
         }
-        let invalid = |field: &str| QidError::Config {
-            message: format!(
-                "realm {realm} protocols.network_aaa.{field} requires nonblank paths when eap_tls is enabled"
-            ),
+        let invalid = |field: &str, reason: &str| QidError::Config {
+            message: format!("realm {realm} protocols.network_aaa.{field} {reason}"),
         };
         let required = |path: Option<&'a str>, field: &str| {
             path.filter(|path| !path.trim().is_empty())
-                .ok_or_else(|| invalid(field))
+                .ok_or_else(|| invalid(field, "requires a nonblank path when eap_tls is enabled"))
         };
         let certificate = required(
             self.eap_tls_certificate_path.as_deref(),
@@ -868,22 +898,51 @@ impl NetworkAaaProtocolConfig {
             self.eap_tls_client_ca_path.as_deref(),
             "eap_tls_client_ca_path",
         )?;
-        if self.eap_tls_client_crl_paths.is_empty()
-            || self
-                .eap_tls_client_crl_paths
-                .iter()
-                .any(|path| path.trim().is_empty())
+        if self
+            .eap_tls_client_crl_paths
+            .iter()
+            .any(|path| path.trim().is_empty())
         {
-            return Err(invalid("eap_tls_client_crl_paths"));
+            return Err(invalid(
+                "eap_tls_client_crl_paths",
+                "must not contain blank paths",
+            ));
         }
-        let server_ocsp_response = required(
+        match self.eap_tls_client_revocation_mode {
+            EapTlsClientRevocationMode::RequireCrl if self.eap_tls_client_crl_paths.is_empty() => {
+                return Err(invalid(
+                    "eap_tls_client_crl_paths",
+                    "requires at least one CRL when client revocation mode is require_crl",
+                ));
+            }
+            EapTlsClientRevocationMode::Disabled if !self.eap_tls_client_crl_paths.is_empty() => {
+                return Err(invalid(
+                    "eap_tls_client_crl_paths",
+                    "must be empty when client revocation mode is disabled",
+                ));
+            }
+            _ => {}
+        }
+        let server_ocsp_response = match (
+            self.eap_tls_server_ocsp_mode,
             self.eap_tls_server_ocsp_response_path.as_deref(),
-            "eap_tls_server_ocsp_response_path",
-        )?;
+        ) {
+            (EapTlsServerOcspMode::Required, path) => {
+                Some(required(path, "eap_tls_server_ocsp_response_path")?)
+            }
+            (EapTlsServerOcspMode::Optional, Some(path)) if path.trim().is_empty() => {
+                return Err(invalid(
+                    "eap_tls_server_ocsp_response_path",
+                    "must not be blank when configured",
+                ));
+            }
+            (EapTlsServerOcspMode::Optional, path) => path,
+        };
         Ok(Some(EapTlsMaterialPaths {
             certificate,
             private_key,
             client_ca,
+            client_revocation_mode: self.eap_tls_client_revocation_mode,
             client_crls: &self.eap_tls_client_crl_paths,
             server_ocsp_response,
         }))

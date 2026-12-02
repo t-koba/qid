@@ -207,19 +207,21 @@ Profiles are not marketing labels. They are validation bundles that make a deplo
 
 The built-in UDP RADIUS listener still rejects EAP, even when `eap` and `eap_tls` are enabled. Every Access-Request requires a valid Message-Authenticator. The built-in directory authorizer's non-EAP branch trusts the authenticated RADIUS client to assert a listed identity; it does not verify User-Password.
 
-Whenever `realms[].protocols.network_aaa.eap_tls` is `true`, that realm requires these paths (relative paths use the process working directory):
+Whenever `realms[].protocols.network_aaa.eap_tls` is `true`, the server certificate, matching private key and client CA bundle are required (relative paths use the process working directory). Client-certificate revocation and server OCSP stapling are separate explicit policies, with strict defaults:
 
-| Field | Contents |
+| Field | Default / contents |
 | --- | --- |
-| `eap_tls_certificate_path` | PEM server certificate chain, leaf first. |
-| `eap_tls_private_key_path` | Matching unencrypted PEM server private key. |
-| `eap_tls_client_ca_path` | PEM bundle of client trust anchors. |
-| `eap_tls_client_crl_paths` | Nonempty list of PEM CRL bundles or DER CRLs. Supply CRLs covering the client leaf and every intermediate on its path to a configured trust anchor. |
-| `eap_tls_server_ocsp_response_path` | Successful Basic OCSP response in DER for the server leaf. |
+| `eap_tls_certificate_path` | Required PEM server certificate chain, leaf first. |
+| `eap_tls_private_key_path` | Required matching unencrypted PEM server private key. |
+| `eap_tls_client_ca_path` | Required PEM bundle of client trust anchors. |
+| `eap_tls_client_revocation_mode` | `require_crl` (default) checks every non-anchor certificate and denies unknown status; `disabled` explicitly opts out of client-certificate revocation checks; alternate certificate lifetime controls remain operator-managed. |
+| `eap_tls_client_crl_paths` | Under `require_crl`, a nonempty list of PEM CRL bundles or DER CRLs covering the client leaf and every intermediate. Must be empty under `disabled`. |
+| `eap_tls_server_ocsp_mode` | `required` (default) requires a server-leaf staple; `optional` permits no response, which validating peers may reject. |
+| `eap_tls_server_ocsp_response_path` | Successful Basic OCSP response in DER when required. Under `optional`, it may be omitted; if supplied, it is still parsed and stapled. |
 
-`qidc check` and daemon preflight load this material and reject missing or malformed files. The EAP-TLS configuration is independent of `radius_tls_*` (RadSec) and HTTPS. It requires a client certificate, trusts only the configured anchors, and permits TLS 1.2 and 1.3 without resumption or tickets. Client handshakes fail if any non-anchor certificate is revoked, lacks an applicable CRL, or has a CRL past `nextUpdate`.
+`qidc check` and daemon preflight load configured material and reject missing or malformed files. An explicitly relaxed policy appears in diagnostics. EAP-TLS configuration is independent of `radius_tls_*` (RadSec) and HTTPS. Client certificate authentication and configured trust roots remain mandatory in every mode; the server permits TLS 1.2 and 1.3 and disables session resumption and tickets. With `require_crl`, handshakes fail if any non-anchor certificate is revoked, lacks an applicable CRL, or has a CRL past `nextUpdate`. `disabled` does not perform those revocation checks; configure it only when the deployment accepts its alternate certificate lifecycle.
 
-For TLS `status_request`, Rustls 0.23.46 staples one response to the server leaf; it does not staple responses for the rest of the chain. The loader checks the response format, not its signature, freshness, or match to the leaf. Provision and refresh the signed response separately from client CRLs.
+For TLS `status_request`, Rustls 0.23.46 staples one configured response to the server leaf; it does not staple responses for the rest of the chain. The loader checks response syntax, not its signature, freshness, responder authorization, or match to the leaf. Provision and refresh the signed response separately. With `optional` and no response, the server sends no staple and a validating peer may refuse the handshake.
 
 `realms[].protocols.network_aaa.eap_tls_user_mappings` defaults to an empty list (deny all). Each entry pairs `sha256_fingerprint` (64 hex digits, no separators; case-insensitive) with `user_id` (the exact ID of an existing user in that realm). Duplicate fingerprints are invalid within a realm. The policy matches only SHA-256 of the complete DER leaf certificate from the authenticated EAP-TLS handshake; it does not match on names, addresses, or other certificates in the chain. Certificate renewal requires updating the mapped SHA-256 fingerprint. This policy is not connected to the UDP listener.
 

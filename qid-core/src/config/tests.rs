@@ -83,6 +83,57 @@ fn eap_tls_requires_its_own_material_in_any_profile() {
 }
 
 #[test]
+fn eap_tls_allows_only_explicitly_relaxed_revocation_and_stapling_modes() {
+    let mut config = minimal_config();
+    config.realms[0].protocols.network_aaa = serde_json::from_value(serde_json::json!({
+        "eap_tls": true,
+        "eap_tls_certificate_path": "eap.pem",
+        "eap_tls_private_key_path": "eap-key.pem",
+        "eap_tls_client_ca_path": "eap-ca.pem",
+        "eap_tls_client_revocation_mode": "disabled",
+        "eap_tls_server_ocsp_mode": "optional"
+    }))
+    .expect("explicit relaxed policy parses");
+    config
+        .validate()
+        .expect("explicit policy permits omitting CRL and OCSP paths");
+    let material = config.realms[0]
+        .protocols
+        .network_aaa
+        .eap_tls_material("corp")
+        .expect("policy validates")
+        .expect("EAP-TLS material is enabled");
+    assert_eq!(
+        material.client_revocation_mode,
+        EapTlsClientRevocationMode::Disabled
+    );
+    assert!(material.client_crls.is_empty());
+    assert_eq!(material.server_ocsp_response, None);
+
+    let strict = NetworkAaaProtocolConfig::default();
+    assert_eq!(
+        strict.eap_tls_client_revocation_mode,
+        EapTlsClientRevocationMode::RequireCrl
+    );
+    assert_eq!(
+        strict.eap_tls_server_ocsp_mode,
+        EapTlsServerOcspMode::Required
+    );
+
+    config.realms[0]
+        .protocols
+        .network_aaa
+        .eap_tls_client_crl_paths = vec!["unused.crl".into()];
+    assert!(
+        config
+            .validate()
+            .expect_err("disabled revocation must not silently ignore CRLs")
+            .message()
+            .contains("must be empty when client revocation mode is disabled")
+    );
+}
+
+#[test]
 fn eap_tls_user_mappings_validate_per_realm() {
     let mut config = minimal_config();
     let fingerprint = "ab".repeat(32);

@@ -78,13 +78,65 @@ pub(crate) fn check_remote_signer_configuration(config: &QidConfig) -> Vec<Check
 
 /// Run the same EAP-TLS material check for `qidc check` and daemon preflight.
 pub(crate) fn check_eap_tls(config: &QidConfig) -> Vec<CheckItem> {
-    config.realms.iter().filter_map(|realm| {
-        let name = format!("network_aaa.eap_tls.realm.{}", realm.id);
-        match qid_network::eap_tls::load_eap_tls_server_config(&realm.protocols.network_aaa, &realm.id) {
-            Ok(None) => None,
-            Ok(Some(_)) => Some(check_warning(name,
-                "EAP-TLS material loaded; the built-in UDP RADIUS listener still rejects EAP requests")),
-            Err(error) => Some(check_error(name, error.to_string())),
+    config
+        .realms
+        .iter()
+        .filter_map(|realm| {
+            let name = format!("network_aaa.eap_tls.realm.{}", realm.id);
+            let network_aaa = &realm.protocols.network_aaa;
+            match qid_network::eap_tls::load_eap_tls_server_config(network_aaa, &realm.id) {
+                Ok(None) => None,
+                Ok(Some(_)) => {
+                    let mut message = String::from(
+                        "EAP-TLS material loaded; the built-in UDP RADIUS listener still rejects EAP requests",
+                    );
+                    for note in eap_tls_relaxed_policy_notes(network_aaa) {
+                        message.push_str("; ");
+                        message.push_str(note);
+                    }
+                    Some(check_warning(name, message))
+                }
+                Err(error) => Some(check_error(name, error.to_string())),
+            }
+        })
+        .collect()
+}
+
+fn eap_tls_relaxed_policy_notes(
+    config: &qid_core::config::NetworkAaaProtocolConfig,
+) -> Vec<&'static str> {
+    let mut notes = Vec::new();
+    if config.eap_tls_client_revocation_mode
+        == qid_core::config::EapTlsClientRevocationMode::Disabled
+    {
+        notes.push("client-certificate revocation checks are disabled");
+    }
+    if config.eap_tls_server_ocsp_mode == qid_core::config::EapTlsServerOcspMode::Optional {
+        notes.push(
+            "server OCSP stapling is optional; validating peers may reject an unstapled server",
+        );
+        if config.eap_tls_server_ocsp_response_path.is_none() {
+            notes.push("no server OCSP staple is configured");
         }
-    }).collect()
+    }
+    notes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifies_explicitly_relaxed_eap_tls_policy() {
+        let config = qid_core::config::NetworkAaaProtocolConfig {
+            eap_tls_client_revocation_mode: qid_core::config::EapTlsClientRevocationMode::Disabled,
+            eap_tls_server_ocsp_mode: qid_core::config::EapTlsServerOcspMode::Optional,
+            ..Default::default()
+        };
+        let notes = eap_tls_relaxed_policy_notes(&config);
+        assert_eq!(notes.len(), 3);
+        assert!(notes[0].contains("revocation checks are disabled"));
+        assert!(notes[1].contains("server OCSP stapling is optional"));
+        assert!(notes[2].contains("no server OCSP staple is configured"));
+    }
 }

@@ -2,7 +2,7 @@ use std::{fmt::Display, fs, sync::Arc};
 
 use der::{Decode, oid::AssociatedOid};
 use qid_core::{
-    config::NetworkAaaProtocolConfig,
+    config::{EapTlsClientRevocationMode, NetworkAaaProtocolConfig},
     error::{QidError, QidResult},
 };
 use rustls::{
@@ -43,36 +43,43 @@ pub fn load_eap_tls_server_config(
         for cert in read_pem::<CertificateDer<'static>>(paths.client_ca)? {
             roots.add(cert).map_err(|e| invalid(paths.client_ca, e))?;
         }
-        let mut crls = Vec::new();
-        for path in paths.client_crls {
-            let bytes = fs::read(path).map_err(|e| invalid(path, e))?;
-            if bytes.trim_ascii_start().starts_with(b"-----BEGIN ") {
-                crls.extend(nonempty_pem(
-                    CertificateRevocationListDer::pem_slice_iter(&bytes),
-                    path,
-                )?);
-            } else {
-                // The verifier parses the DER (and rejects empty or unsupported CRLs).
-                crls.push(CertificateRevocationListDer::from(bytes));
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier = match paths.client_revocation_mode {
+            EapTlsClientRevocationMode::RequireCrl => {
+                let mut crls = Vec::new();
+                for path in paths.client_crls {
+                    let bytes = fs::read(path).map_err(|e| invalid(path, e))?;
+                    if bytes.trim_ascii_start().starts_with(b"-----BEGIN ") {
+                        crls.extend(nonempty_pem(
+                            CertificateRevocationListDer::pem_slice_iter(&bytes),
+                            path,
+                        )?);
+                    } else {
+                        // The verifier parses the DER (and rejects empty or unsupported CRLs).
+                        crls.push(CertificateRevocationListDer::from(bytes));
+                    }
+                }
+                WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                    .with_crls(crls)
+                    .enforce_revocation_expiration()
+                    .build()
+            }
+            EapTlsClientRevocationMode::Disabled => {
+                WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                    .build()
             }
         }
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        // Rustls defaults to mandatory client auth, chain-wide CRL checks (excluding
-        // the trust anchor), and denial of unknown revocation status once CRLs are configured.
-        let verifier =
-            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-                .with_crls(crls)
-                .enforce_revocation_expiration()
-                .build()
-                .map_err(|e| invalid("client CA/CRLs", e))?;
-        let ocsp = read_ocsp(paths.server_ocsp_response)?;
-        let mut server = ServerConfig::builder_with_provider(provider)
+        .map_err(|e| invalid("client CA/revocation policy", e))?;
+        // Rustls 0.23.46 attaches one configured response to the leaf only.
+        let builder = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&TLS13, &TLS12])
             .map_err(|e| invalid("protocol versions", e))?
-            .with_client_cert_verifier(verifier)
-            // Rustls 0.23.46 attaches just one response, to the server leaf.
-            .with_single_cert_with_ocsp(certificates, key, ocsp)
-            .map_err(|e| invalid("server certificate/private key", e))?;
+            .with_client_cert_verifier(verifier);
+        let server_result = match paths.server_ocsp_response {
+            Some(path) => builder.with_single_cert_with_ocsp(certificates, key, read_ocsp(path)?),
+            None => builder.with_single_cert(certificates, key),
+        };
+        let mut server = server_result.map_err(|e| invalid("server certificate/private key", e))?;
         harden_eap_tls_config(&mut server);
         Ok(server)
     };

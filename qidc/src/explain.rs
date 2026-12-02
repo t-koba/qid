@@ -346,8 +346,12 @@ fn explain_deployment_profile(
             "requires_eap_tls_certificate_path": true,
             "requires_eap_tls_private_key_path": true,
             "requires_eap_tls_client_ca_path": true,
-            "requires_eap_tls_client_crl_paths": true,
-            "requires_eap_tls_server_ocsp_response_path": true,
+            "eap_tls_client_revocation_default": "require_crl",
+            "eap_tls_server_ocsp_default": "required",
+            "supports_eap_tls_client_revocation_disabled": true,
+            "supports_eap_tls_server_ocsp_optional": true,
+            "requires_eap_tls_client_crl_paths_by_default": true,
+            "requires_eap_tls_server_ocsp_response_path_by_default": true,
             "requires_enabled_directory_authority": true,
         }),
     };
@@ -365,6 +369,18 @@ fn explain_deployment_profile(
             "private_key_jwt_enabled": realm.protocols.oauth.private_key_jwt.enabled,
             "jwt_introspection_enabled": realm.protocols.oauth.introspection.jwt_response,
             "sender_constrained_resource_servers": realm.protocols.oauth.resource_servers.iter().all(|server| server.require_sender_constraint || server.high_risk),
+            "network_aaa_eap_tls": {
+                "enabled": realm.protocols.network_aaa.eap_tls,
+                "client_revocation_mode": match realm.protocols.network_aaa.eap_tls_client_revocation_mode {
+                    qid_core::config::EapTlsClientRevocationMode::RequireCrl => "require_crl",
+                    qid_core::config::EapTlsClientRevocationMode::Disabled => "disabled",
+                },
+                "server_ocsp_mode": match realm.protocols.network_aaa.eap_tls_server_ocsp_mode {
+                    qid_core::config::EapTlsServerOcspMode::Required => "required",
+                    qid_core::config::EapTlsServerOcspMode::Optional => "optional",
+                },
+                "server_ocsp_response_configured": realm.protocols.network_aaa.eap_tls_server_ocsp_response_path.is_some(),
+            },
         })
     });
     serde_json::json!({

@@ -59,6 +59,8 @@ pub fn load_eap_tls_server_config(
                         crls.push(CertificateRevocationListDer::from(bytes));
                     }
                 }
+                crate::tls_crl::validate_client_crl_set(&crls)
+                    .map_err(|error| invalid("client CRL set", error))?;
                 WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
                     .with_crls(crls)
                     .enforce_revocation_expiration()

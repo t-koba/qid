@@ -29,6 +29,8 @@ pub mod eap_tls;
 pub mod radius_eap_tls;
 pub mod radius_tls;
 pub mod server;
+#[cfg(feature = "radius-tls")]
+pub mod tls_crl;
 
 const RADIUS_HEADER_LEN: usize = 20;
 const RADIUS_MAX_PACKET_LEN: usize = 4096;

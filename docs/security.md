@@ -139,7 +139,7 @@ Static client validation enforces:
 
 FAPI and high-assurance profiles require sender-constrained resource servers and stronger client authentication surfaces.
 
-When `server.tls.client_ca` is configured, rustls/webpki performs native client certificate path validation before OAuth sees the leaf thumbprint. Optional configured CRLs are checked by the same verifier. qid never trusts a caller-supplied client certificate header; the TLS peer thumbprint is passed through a process-local authenticated metadata boundary. Deployments that terminate mTLS at a PEP must use a registered PEP assertion bound to the reported thumbprint.
+When `server.tls.client_ca` is configured, rustls/webpki performs native client certificate path validation before OAuth sees the leaf thumbprint. Optional configured CRLs are checked by the same verifier; ambiguous sets with multiple CRLs from one issuer are rejected because rustls-webpki selects the first applicable CRL. Replace an issuer's CRL atomically during rotation rather than overlapping revisions. qid never trusts a caller-supplied client certificate header; the TLS peer thumbprint is passed through a process-local authenticated metadata boundary. Deployments that terminate mTLS at a PEP must use a registered PEP assertion bound to the reported thumbprint.
 
 ## Shared Cache Security
 

@@ -13,7 +13,7 @@ rust-version.workspace = true
 [features]
 default = []
 quic = ["dep:quinn", "dep:rustls"]
-radius-tls = ["dep:der", "dep:rustls", "dep:rustls-pki-types", "dep:tokio-rustls", "dep:x509-ocsp"]
+radius-tls = ["dep:der", "dep:rustls", "dep:rustls-pki-types", "dep:tokio-rustls", "dep:x509-ocsp", "dep:x509-parser"]
 
 [dependencies]
 der = { workspace = true, optional = true }
@@ -32,6 +32,7 @@ tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 tokio-rustls = { workspace = true, optional = true }
 tracing = { workspace = true }
 x509-ocsp = { version = "0.2.1", optional = true }
+x509-parser = { workspace = true, optional = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]

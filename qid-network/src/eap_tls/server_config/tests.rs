@@ -57,10 +57,19 @@ impl Identity {
         revoked: Option<u64>,
         next_update: i32,
     ) -> TestResult<rcgen::CertificateRevocationList> {
+        self.crl_with_number(1, revoked, next_update)
+    }
+
+    fn crl_with_number(
+        &self,
+        crl_number: u64,
+        revoked: Option<u64>,
+        next_update: i32,
+    ) -> TestResult<rcgen::CertificateRevocationList> {
         Ok(CertificateRevocationListParams {
             this_update: date_time_ymd(2000, 1, 1),
             next_update: date_time_ymd(next_update, 1, 1),
-            crl_number: 1u64.into(),
+            crl_number: crl_number.into(),
             issuing_distribution_point: None,
             revoked_certs: revoked
                 .into_iter()
@@ -259,6 +268,37 @@ fn eap_tls_requires_trusted_clients_and_current_crls_for_leaf_and_intermediate()
         handshake(&f.server()?, &trusted)?,
         Err(Error::InvalidCertificate(Revoked))
     );
+    Ok(())
+}
+
+#[test]
+fn overlapping_client_crls_are_rejected_in_either_order() -> TestResult {
+    let mut fixture = Fixture::new()?;
+    // The initial bundle has distinct issuer CRLs for the leaf and intermediate path.
+    fixture.server()?;
+
+    let older = fixture.intermediate.crl_with_number(1, None, 2099)?;
+    let newer = fixture.intermediate.crl_with_number(2, Some(3), 2099)?;
+    fs::write(
+        &fixture.config.eap_tls_client_crl_paths[0],
+        older.der().as_ref(),
+    )?;
+    fs::write(
+        &fixture.config.eap_tls_client_crl_paths[1],
+        newer.der().as_ref(),
+    )?;
+
+    let first_error = load_eap_tls_server_config(&fixture.config, "corp")
+        .err()
+        .ok_or("same-issuer CRLs were accepted")?
+        .to_string();
+    fixture.config.eap_tls_client_crl_paths.reverse();
+    let reversed_error = load_eap_tls_server_config(&fixture.config, "corp")
+        .err()
+        .ok_or("reversed same-issuer CRLs were accepted")?
+        .to_string();
+    assert_eq!(first_error, reversed_error);
+    assert!(first_error.contains("same issuer"), "{first_error}");
     Ok(())
 }
 

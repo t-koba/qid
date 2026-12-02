@@ -151,6 +151,8 @@ pub fn load_rustls_config(
             for path in &config.client_crls {
                 crls.extend(read_crls(path)?);
             }
+            qid_network::tls_crl::validate_client_crl_set(&crls)
+                .context("ambiguous client CRL set")?;
             verifier = verifier.with_crls(crls).enforce_revocation_expiration();
         }
         builder.with_client_cert_verifier(
@@ -242,7 +244,7 @@ mod tests {
     use rcgen::{
         BasicConstraints, Certificate, CertificateParams, CertificateRevocationListParams,
         DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyIdMethod, KeyPair,
-        KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SerialNumber, date_time_ymd,
+        KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, RevokedCertParams, SerialNumber, date_time_ymd,
     };
     use rustls::{
         DigitallySignedStruct, Error, SignatureScheme,
@@ -403,6 +405,70 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_client_crls_are_rejected_in_either_order_and_distinct_issuers_work() {
+        let (ca, ca_key) = certificate_authority("CRL rotation CA");
+        let (other_ca, other_ca_key) = certificate_authority("second CRL issuer");
+        let (server, server_key) = signed_certificate(
+            "localhost",
+            ExtendedKeyUsagePurpose::ServerAuth,
+            &ca,
+            &ca_key,
+        );
+        let directory = tempfile::tempdir().expect("create CRL fixture directory");
+        let server_cert_path = directory.path().join("server.pem");
+        let server_key_path = directory.path().join("server-key.pem");
+        let client_ca_path = directory.path().join("client-ca.pem");
+        let first_crl_path = directory.path().join("first.crl.der");
+        let second_crl_path = directory.path().join("second.crl.der");
+        let other_crl_path = directory.path().join("other.crl.der");
+        std::fs::write(&server_cert_path, server.pem()).expect("write server certificate");
+        std::fs::write(&server_key_path, server_key.serialize_pem()).expect("write server key");
+        std::fs::write(&client_ca_path, format!("{}{}", ca.pem(), other_ca.pem()))
+            .expect("write client CA bundle");
+        std::fs::write(
+            &first_crl_path,
+            client_crl_with_revocation(&ca, &ca_key, 2040, 1, None),
+        )
+        .expect("write older signed CRL");
+        std::fs::write(
+            &second_crl_path,
+            client_crl_with_revocation(&ca, &ca_key, 2040, 2, Some(23)),
+        )
+        .expect("write newer signed CRL");
+        std::fs::write(
+            &other_crl_path,
+            client_crl_with_revocation(&other_ca, &other_ca_key, 2040, 1, None),
+        )
+        .expect("write distinct-issuer signed CRL");
+
+        let mut config = TlsConfig {
+            cert: server_cert_path.to_string_lossy().into_owned(),
+            key: server_key_path.to_string_lossy().into_owned(),
+            client_ca: Some(client_ca_path.to_string_lossy().into_owned()),
+            client_crls: vec![
+                first_crl_path.to_string_lossy().into_owned(),
+                second_crl_path.to_string_lossy().into_owned(),
+            ],
+            ocsp_responses: Vec::new(),
+        };
+        let first_error =
+            load_rustls_config(&config).expect_err("same-issuer CRLs must fail closed");
+        let first_error = format!("{first_error:#}");
+        config.client_crls.reverse();
+        let reversed_error =
+            load_rustls_config(&config).expect_err("reversed same-issuer CRLs must fail closed");
+        let reversed_error = format!("{reversed_error:#}");
+        assert_eq!(first_error, reversed_error);
+        assert!(first_error.contains("same issuer"), "{first_error}");
+
+        config.client_crls = vec![
+            first_crl_path.to_string_lossy().into_owned(),
+            other_crl_path.to_string_lossy().into_owned(),
+        ];
+        load_rustls_config(&config).expect("distinct issuer CRLs remain supported");
+    }
+
+    #[test]
     fn ocsp_response_list_cannot_exceed_server_certificate_chain() {
         let (_directory, mut config, _) = ocsp_config(false);
         config.ocsp_responses.push(None);
@@ -557,14 +623,32 @@ mod tests {
         (certificate, key)
     }
 
-    // The CRL does not list the client serial: only nextUpdate distinguishes the two cases.
+    // Existing expiry coverage uses a CRL without the client's serial.
     fn client_crl(issuer: &Certificate, issuer_key: &KeyPair, next_update_year: i32) -> Vec<u8> {
+        client_crl_with_revocation(issuer, issuer_key, next_update_year, 1, None)
+    }
+
+    fn client_crl_with_revocation(
+        issuer: &Certificate,
+        issuer_key: &KeyPair,
+        next_update_year: i32,
+        crl_number: u64,
+        revoked_serial: Option<u64>,
+    ) -> Vec<u8> {
         CertificateRevocationListParams {
             this_update: date_time_ymd(2019, 1, 1),
             next_update: date_time_ymd(next_update_year, 1, 1),
-            crl_number: SerialNumber::from(1u64),
+            crl_number: SerialNumber::from(crl_number),
             issuing_distribution_point: None,
-            revoked_certs: Vec::new(),
+            revoked_certs: revoked_serial
+                .into_iter()
+                .map(|serial_number| RevokedCertParams {
+                    serial_number: SerialNumber::from(serial_number),
+                    revocation_time: date_time_ymd(2019, 1, 1),
+                    reason_code: None,
+                    invalidity_date: None,
+                })
+                .collect(),
             key_identifier_method: KeyIdMethod::Sha256,
         }
         .signed_by(issuer, issuer_key)

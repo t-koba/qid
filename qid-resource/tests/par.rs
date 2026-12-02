@@ -390,6 +390,11 @@ async fn par_rejects_unsupported_or_ambiguous_content_types() {
         (&[][..], "client_id=par-client"),
         (&["text/plain"], "client_id=par-client"),
         (
+            &["application/x-www-form-urlencoded+foo"],
+            "client_id=par-client",
+        ),
+        (&["application/json+foo"], r#"{"client_id":"par-client"}"#),
+        (
             &["application/x-www-form-urlencoded; charset=iso-8859-1"],
             "client_id=par-client",
         ),

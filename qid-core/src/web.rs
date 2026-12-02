@@ -129,7 +129,8 @@ pub fn is_json_media_type(value: &str) -> bool {
         return false;
     };
     mime.type_() == mime::APPLICATION
-        && (mime.subtype() == mime::JSON || mime.suffix() == Some(mime::JSON))
+        && ((mime.subtype() == mime::JSON && mime.suffix().is_none())
+            || mime.suffix() == Some(mime::JSON))
 }
 
 /// Require a JSON object body.
@@ -332,6 +333,7 @@ mod media_type_tests {
         assert!(is_json_media_type("application/scim+json"));
         assert!(is_json_media_type("application/scim+json;charset=utf-8"));
         assert!(!is_json_media_type("application/jsonx"));
+        assert!(!is_json_media_type("application/json+foo"));
         assert!(!is_json_media_type("text/json"));
     }
 

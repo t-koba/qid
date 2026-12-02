@@ -8,7 +8,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::Engine;
-use qid_core::web::{parse_strict_json_value, require_json_object, sole_header_value};
+use qid_core::web::{
+    is_json_media_type, parse_strict_json_value, require_json_object, sole_header_value,
+};
 use qid_core::{QidError, state::SharedState, tenant::RealmId, util::decode_form_component};
 use qid_crypto::{Jwk, jwk::matching_jwk_candidates, jwt::verify_jwt_signature_with_jwk};
 use qid_storage::prelude::*;
@@ -76,12 +78,13 @@ fn par_media_type(headers: &HeaderMap) -> Result<ParMediaType, QidError> {
     if charset.is_some_and(|value| !value.eq_ignore_ascii_case("utf-8")) {
         return Err(invalid_par_body("PAR Content-Type charset must be UTF-8"));
     }
-    if mime.subtype() == mime::JSON || mime.suffix() == Some(mime::JSON) {
+    if is_json_media_type(raw) {
         Ok(ParMediaType::Json)
     } else if mime
         .subtype()
         .as_str()
         .eq_ignore_ascii_case("x-www-form-urlencoded")
+        && mime.suffix().is_none()
     {
         Ok(ParMediaType::Form)
     } else {

@@ -73,5 +73,8 @@ md-5 = "0.10"
 tempfile = { workspace = true }
 tokio = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tracing-subscriber = { workspace = true }
+
 [lints]
 workspace = true

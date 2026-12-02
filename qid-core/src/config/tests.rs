@@ -274,6 +274,78 @@ fn eap_tls_allows_only_explicitly_relaxed_revocation_and_stapling_modes() {
 }
 
 #[test]
+fn radsec_client_fingerprints_validate_per_realm() {
+    let mut config = minimal_config();
+    let field = "radius_tls_client_fingerprints";
+    let fingerprint = "ab".repeat(32);
+    for (pins, reason) in [
+        (serde_json::Value::Null, "must not be empty"),
+        (serde_json::json!([]), "must not be empty"),
+        (serde_json::json!(["ab"]), "exactly 64 hex digits"),
+        (
+            serde_json::json!(["G0".repeat(32)]),
+            "exactly 64 hex digits",
+        ),
+        (
+            serde_json::json!([fingerprint, fingerprint.to_ascii_uppercase()]),
+            "duplicate fingerprint",
+        ),
+    ] {
+        let mut aaa = serde_json::json!({"radius_tls": true});
+        if !pins.is_null() {
+            aaa[field] = pins;
+        }
+        config.realms[0].protocols.network_aaa = serde_json::from_value(aaa).unwrap();
+        let error = config.validate().unwrap_err().message();
+        assert!(error.contains(field) && error.contains(reason), "{error}");
+    }
+    config.realms[0]
+        .protocols
+        .network_aaa
+        .radius_tls_client_fingerprints = vec![fingerprint.to_ascii_uppercase()];
+    config.validate().unwrap();
+    assert_eq!(
+        config.realms[0]
+            .protocols
+            .network_aaa
+            .radius_tls_client_pins("corp")
+            .unwrap(),
+        [fingerprint].into(),
+    );
+}
+
+#[test]
+fn radsec_connection_limits_validate_when_enabled() {
+    let mut config = minimal_config();
+    let aaa = &mut config.realms[0].protocols.network_aaa;
+    aaa.radius_tls = true;
+    aaa.radius_tls_client_fingerprints = vec!["ab".repeat(32)];
+    aaa.radius_tls_connection_limits.max_connections = 0;
+    let error = config.validate().unwrap_err().message();
+    assert!(error.contains("radius_tls_connection_limits.max_connections"));
+
+    config.realms[0]
+        .protocols
+        .network_aaa
+        .radius_tls_connection_limits
+        .max_connections = 128;
+    config.realms[0]
+        .protocols
+        .network_aaa
+        .radius_tls_connection_limits
+        .handshake_timeout_seconds = 0;
+    let error = config.validate().unwrap_err().message();
+    assert!(error.contains("radius_tls_connection_limits.handshake_timeout_seconds"));
+
+    config.realms[0]
+        .protocols
+        .network_aaa
+        .radius_tls_connection_limits
+        .handshake_timeout_seconds = 10;
+    config.validate().unwrap();
+}
+
+#[test]
 fn eap_tls_user_mappings_validate_per_realm() {
     let mut config = minimal_config();
     let fingerprint = "ab".repeat(32);

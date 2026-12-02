@@ -607,6 +607,7 @@ fn explain_json_reports_network_aaa_obligations_from_core_validation() {
     assert_eq!(obligations["requires_radius_tls_certificate_path"], true);
     assert_eq!(obligations["requires_radius_tls_private_key_path"], true);
     assert_eq!(obligations["requires_radius_tls_client_ca_path"], true);
+    assert_eq!(obligations["requires_radius_tls_client_fingerprints"], true);
     assert_eq!(obligations["requires_eap_tls_certificate_path"], true);
     assert_eq!(obligations["requires_eap_tls_private_key_path"], true);
     assert_eq!(obligations["requires_eap_tls_client_ca_path"], true);

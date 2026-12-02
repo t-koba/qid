@@ -313,7 +313,7 @@ interoperability, EAP methods, or end-to-end dynamic authorization.
 
 The Linux `all-features` CI job builds the test-only `eapol_test` target from
 [the official wpa_supplicant 2.12 release](https://w1.fi/releases/wpa_supplicant-2.12.tar.gz).
-`ci/eap-tls-ocsp/test.sh` checks SHA-256
+The shared `ci/eapol-test.sh` builder checks SHA-256
 `08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6` before extracting.
 It uses an unmodified source tree with `CONFIG_DRIVER_NONE=y`, `CONFIG_EAP_TLS=y`,
 `CONFIG_EAPOL_TEST=y`, and `CONFIG_TLS=openssl` (with OpenSSL's OCSP support).
@@ -349,6 +349,38 @@ startup, TLS 1.3 peer OCSP, generic NAS or Wi-Fi interoperability,
 client-certificate revocation (the fixture explicitly disables CRL checks), or
 network OCSP fetching. The script removes its downloaded source and helper
 binaries; none are shipped.
+
+## Independent RadSec EAP-TLS Peers
+
+In the Linux `all-features` CI job, `ci/radsec-peer/test.sh` builds the
+[radsecproxy 1.9.3 release archive](https://github.com/radsecproxy/radsecproxy/releases/download/1.9.3/radsecproxy-1.9.3.tar.gz)
+(SHA-256 `5120ef132ffa84072b34670026ac22e2f2774382d21fe7d684be6f1e8b6ae022`)
+and the same pinned hostap 2.12 OpenSSL `eapol_test` described above. The
+script verifies both checksums before extraction. With the Linux build
+prerequisites above, plus `nettle-dev` and `pkg-config`, run:
+
+```bash
+bash ci/radsec-peer/test.sh
+# Optional offline source archives (the same checksums are required):
+bash ci/radsec-peer/test.sh /path/to/radsecproxy-1.9.3.tar.gz /path/to/wpa_supplicant-2.12.tar.gz
+```
+
+`eapol_test` sends RADIUS over loopback UDP to radsecproxy, which forwards it over
+mutual TLS to qidd's production RadSec listener using a configured shared secret.
+The inner EAP-TLS 1.2 exchange uses a separate CA and separate client leaves.
+The test explicitly disables client-CRL checking and makes server OCSP optional;
+server-staple validation is covered separately by the pinned hostap test above,
+while CRL checking is not exercised here.
+It requires multiple Access-Challenge replies and then Access-Accept with
+successful EAP for the mapped leaf, or Access-Reject for the CA-trusted unmapped
+leaf claiming the same EAP identity. With the mapped leaf restored but a
+CA-trusted unpinned **outer** proxy leaf, the test requires qidd's post-handshake
+pin-denial event and no RADIUS response. A timeout alone does not qualify.
+
+A passing run covers only these exact peer versions, this transport and secret
+configuration, and this EAP-TLS setup. It does not establish generic RadSec, NAS,
+or Wi-Fi interoperability, or cover accounting, CoA, or revocation. Neither peer
+is shipped or required at runtime.
 
 ## Independent Bouncy Castle TLS Client
 

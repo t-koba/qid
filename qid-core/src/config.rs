@@ -1514,6 +1514,8 @@ impl RealmConfig {
         self.client_callback_destinations.validate(&self.id)?;
         self.protocols.workload.validate(&self.id)?;
         let network_aaa = &self.protocols.network_aaa;
+        network_aaa.radius_tls_client_pins(&self.id)?;
+        network_aaa.validate_radius_tls_connection_limits(&self.id)?;
         network_aaa.eap_tls_material(&self.id)?;
         network_aaa.validate_eap_tls_session_limits(&self.id)?;
         network_aaa.eap_tls_users_by_fingerprint(&self.id)?;

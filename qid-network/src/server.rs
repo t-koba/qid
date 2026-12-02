@@ -42,12 +42,13 @@ pub enum RadiusAccessDecision {
     },
 }
 
-/// Transport context for a RADIUS Access-Request received over UDP.
-/// The remote endpoint is not by itself a cryptographically authenticated NAS identity.
-#[derive(Debug, Clone, Copy)]
-pub struct RadiusAccessRequestContext {
-    /// The observed remote UDP socket address, including the source port.
-    pub peer: SocketAddr,
+/// Transport context for a RADIUS Access-Request, separate from any user identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RadiusAccessRequestContext {
+    /// Observed UDP source address and port, not an authenticated NAS identity.
+    Udp(SocketAddr),
+    /// SHA-256 of the authenticated and permitted RadSec client's DER leaf.
+    Tls { peer_fingerprint: [u8; 32] },
 }
 
 type RadiusAccessCallback<'a> = dyn Fn(RadiusAccessRequestContext, &str, &RadiusPacket<'_>) -> RadiusAccessDecision
@@ -55,7 +56,7 @@ type RadiusAccessCallback<'a> = dyn Fn(RadiusAccessRequestContext, &str, &Radius
     + Sync
     + 'a;
 
-/// Authorizes an Access-Request using its UDP context, user name, and parsed packet.
+/// Authorizes an Access-Request using its transport context, user name, and parsed packet.
 /// For EAP requests, `user_name` may be empty or unauthenticated peer identity;
 /// authorization must rely on the authenticated method result instead.
 pub type RadiusAccessAuthorizer = Arc<RadiusAccessCallback<'static>>;
@@ -96,7 +97,7 @@ pub async fn handle_radius_access_request_with_authorizer(
     let encoded = handle_radius_access_request_bytes_with_authorizer(
         &request_bytes,
         shared_secret,
-        RadiusAccessRequestContext { peer },
+        RadiusAccessRequestContext::Udp(peer),
         authorizer,
     )?;
     socket
@@ -118,7 +119,7 @@ pub fn handle_radius_access_request_bytes(
     })
 }
 
-/// Validate and answer a RADIUS Access-Request with its supplied UDP context.
+/// Validate and answer a RADIUS Access-Request with its supplied transport context.
 /// The authorizer is called only after Message-Authenticator verification.
 pub fn handle_radius_access_request_bytes_with_authorizer(
     request_bytes: &[u8],
@@ -764,12 +765,11 @@ pub async fn run_radius_coa_server_with_socket(
 mod tests {
     use super::*;
 
-    const TEST_CONTEXT: RadiusAccessRequestContext = RadiusAccessRequestContext {
-        peer: SocketAddr::new(
+    const TEST_CONTEXT: RadiusAccessRequestContext =
+        RadiusAccessRequestContext::Udp(SocketAddr::new(
             std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
             18120,
-        ),
-    };
+        ));
     const TEST_SECRET: &[u8] = b"synthetic-radius-challenge-test";
     const EAP_RESPONSE: &[u8] = &[2, 9, 0, 10, 1, b'a', b'l', b'i', b'c', b'e'];
 

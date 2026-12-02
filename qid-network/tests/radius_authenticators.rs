@@ -12,9 +12,10 @@ use tokio::net::UdpSocket;
 // Fixed synthetic wire packets calculated with Python hashlib.md5 and hmac.digest
 // from RFC 2865 §3/§4.1, RFC 2866 §4.1-4.2, RFC 3579 §3.1-3.2, RFC 5176 §2.3/§3.4.
 const SECRET: &[u8] = b"testing123";
-const CONTEXT: RadiusAccessRequestContext = RadiusAccessRequestContext {
-    peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42)), 41812),
-};
+const CONTEXT: RadiusAccessRequestContext = RadiusAccessRequestContext::Udp(SocketAddr::new(
+    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42)),
+    41812,
+));
 const ACCESS: &str = "0117001b0f7a1c632d985be4a063db5979c2841f0107616c696365";
 const ACCESS_MA: &str = concat!(
     "0117002d0f7a1c632d985be4a063db5979c2841f0107616c696365",
@@ -99,7 +100,7 @@ fn access_requires_message_authenticator_and_uses_client_nonce() {
             SECRET,
             CONTEXT,
             &|context, name, _| {
-                assert_eq!(context.peer, CONTEXT.peer);
+                assert_eq!(context, CONTEXT);
                 assert_eq!(name, "alice");
                 RadiusAccessDecision::Accept {
                     reply_message: "ok".into(),

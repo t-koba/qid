@@ -13,7 +13,7 @@ async fn independent_ocsp_peer() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
     let mut config = crate::tests::minimal_config();
-    let pki = issue_pki()?;
+    let pki = issue_pki("localhost")?;
     configure_realm(dir, &mut config.realms[0], &pki, true)?;
     let [
         Identity(_, ca_key),
@@ -158,6 +158,7 @@ impl Peer<'_> {
             SECRET.to_vec(),
             self.authorizer.clone(),
             self.repo.clone(),
+            None,
             shutdown,
         ));
         let result = self.run_at(case, addr, accept).await;

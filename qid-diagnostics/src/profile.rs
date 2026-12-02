@@ -552,6 +552,17 @@ pub(crate) fn check_profile_obligations(config: &QidConfig) -> Vec<CheckItem> {
                         check_error(&name, format!("requires {field}"))
                     });
                 }
+                let pins = format!(
+                    "profile.network-aaa.radius_tls_client_fingerprints.realm.{}",
+                    realm.id
+                );
+                checks.push(match network_aaa.radius_tls_client_pins(&realm.id) {
+                    Ok(configured) if !configured.is_empty() => {
+                        check_ok(&pins, "RadSec client leaf pins configured")
+                    }
+                    Ok(_) => check_error(&pins, "requires RadSec client leaf pins"),
+                    Err(error) => check_error(&pins, error.message()),
+                });
                 let directory = format!("profile.network-aaa.directory.realm.{}", realm.id);
                 let has_directory_authority = realm.protocols.directory.enabled
                     && realm

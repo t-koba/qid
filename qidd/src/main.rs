@@ -598,6 +598,15 @@ async fn start_network_aaa_listeners(
             format!("failed to configure RADIUS EAP-TLS for realm {}", realm.id)
         })?;
 
+        let tls_client_pins = network_aaa.radius_tls_client_pins(&realm.id)?;
+        let (radsec_eap_tx, radsec_eap_rx) = if network_aaa.radius_tls && eap_tls.is_some() {
+            // One pending handoff; additional TLS requests wait in their connection task.
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+
         let auth_bind = parse_network_bind(
             network_aaa.radius_authentication_bind.as_deref(),
             "radius_authentication_bind",
@@ -616,18 +625,26 @@ async fn start_network_aaa_listeners(
         let auth_secret = shared_secret.clone();
         let auth_realm = realm.id.clone();
         let auth_repo = repo.clone();
+        let auth_authorizer = authorizer.clone();
         tokio::spawn(async move {
             info!(realm = %auth_realm, bind = %auth_bind, "starting RADIUS authentication listener");
             if let Some(eap_tls) = eap_tls {
                 eap_tls
-                    .serve(auth_socket, auth_secret, authorizer, auth_repo, auth_rx)
+                    .serve(
+                        auth_socket,
+                        auth_secret,
+                        auth_authorizer,
+                        auth_repo,
+                        radsec_eap_rx,
+                        auth_rx,
+                    )
                     .await;
                 return;
             }
             if let Err(error) = qid_network::server::run_radius_server_with_socket(
                 auth_socket,
                 auth_secret,
-                authorizer,
+                auth_authorizer,
                 auth_rx,
             )
             .await
@@ -714,14 +731,12 @@ async fn start_network_aaa_listeners(
                 &realm.id,
             )
             .await?;
-            let client_ca_certificate_der = Some(
-                read_network_aaa_material(
-                    network_aaa.radius_tls_client_ca_path.as_deref(),
-                    "radius_tls_client_ca_path",
-                    &realm.id,
-                )
-                .await?,
-            );
+            let client_ca_certificate_der = read_network_aaa_material(
+                network_aaa.radius_tls_client_ca_path.as_deref(),
+                "radius_tls_client_ca_path",
+                &realm.id,
+            )
+            .await?;
             let (tls_tx, tls_rx) = oneshot::channel();
             shutdown_senders.push(tls_tx);
             let tls_realm = realm.id.clone();
@@ -730,20 +745,28 @@ async fn start_network_aaa_listeners(
                 certificate_der,
                 private_key_der,
                 client_ca_certificate_der,
-                shared_secret,
+                client_fingerprints: tls_client_pins,
+                max_connections: network_aaa.radius_tls_connection_limits.max_connections,
+                handshake_timeout: std::time::Duration::from_secs(
+                    network_aaa
+                        .radius_tls_connection_limits
+                        .handshake_timeout_seconds,
+                ),
             };
             qid_network::radius_tls::validate_radius_tls_server_config(&tls_config).with_context(
                 || format!("invalid RADIUS/TLS configuration for realm {}", realm.id),
             )?;
             tokio::spawn(async move {
                 info!(realm = %tls_realm, bind = %tls_bind, "starting RADIUS/TLS listener");
-                if let Err(error) =
-                    qid_network::radius_tls::run_radius_over_tls_server_with_listener(
-                        tls_config,
-                        tls_listener,
-                        tls_rx,
-                    )
-                    .await
+                if let Err(error) = radius_eap_tls::serve_radsec(
+                    tls_config,
+                    tls_listener,
+                    shared_secret,
+                    authorizer,
+                    radsec_eap_tx,
+                    tls_rx,
+                )
+                .await
                 {
                     tracing::error!(realm = %tls_realm, error = %error, "RADIUS/TLS listener stopped");
                 }
@@ -2728,9 +2751,8 @@ mod tests {
         );
     }
 
-    const RADIUS_TEST_CONTEXT: RadiusAccessRequestContext = RadiusAccessRequestContext {
-        peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41812),
-    };
+    const RADIUS_TEST_CONTEXT: RadiusAccessRequestContext =
+        RadiusAccessRequestContext::Udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41812));
 
     #[tokio::test]
     async fn network_aaa_authorizer_requires_message_authenticator_for_nas_assertions() {

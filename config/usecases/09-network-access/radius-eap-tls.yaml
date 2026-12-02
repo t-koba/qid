@@ -49,6 +49,10 @@ realms:
         radius_tls_certificate_path: "/etc/qid/network/radius-tls.crt"
         radius_tls_private_key_path: "/etc/qid/network/radius-tls.key"
         radius_tls_client_ca_path: "/etc/qid/network/client-ca.crt"
+        # Replace this example with SHA-256 of each permitted RadSec NAS leaf in DER.
+        # These pins admit transport peers to this realm, not EAP-TLS users.
+        radius_tls_client_fingerprints:
+          - "1111111111111111111111111111111111111111111111111111111111111111"
         # Access-Requests require Message-Authenticator; only EAP-TLS is served.
         eap: true
         eap_tls: true

@@ -149,11 +149,15 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo test -p qid-network --locked --test radius_pyrad independent_pyrad_client -- --ignored --exact --nocapture
       - name: Install EAP-TLS peer build prerequisites
-        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y build-essential curl libssl-dev
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y build-essential curl libssl-dev nettle-dev pkg-config
       - name: Verify RADIUS EAP-TLS OCSP with eapol_test
         env:
           RUSTFLAGS: "-D warnings"
         run: bash ci/eap-tls-ocsp/test.sh
+      - name: Verify RadSec EAP-TLS with radsecproxy and eapol_test
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: bash ci/radsec-peer/test.sh
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin

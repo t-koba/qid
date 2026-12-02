@@ -56,7 +56,7 @@ flowchart LR
 6. Configured realms, static clients, and local policy bundles are seeded into storage without silently overwriting drift.
 7. Local signing keys and workload CA material are loaded or generated under `qid-state/` when needed.
 8. The Axum router is assembled from enabled protocol/config surfaces.
-9. In the `network-aaa` profile, configured RADIUS authentication/accounting/CoA/RADIUS-TLS listeners are started; EAP-TLS is served on the UDP authentication listener only when `eap_tls` is enabled.
+9. In the `network-aaa` profile, configured RADIUS authentication/accounting/CoA/RADIUS-TLS listeners are started; when `eap_tls` is enabled, UDP and RADIUS/TLS access requests share the realm’s bounded EAP-TLS coordinator.
 
 ## Crate Map
 
@@ -83,7 +83,7 @@ flowchart LR
 | `qid-risk` | Risk scoring and `/risk/v1/evaluate`. |
 | `qid-iga` | Entitlements, access packages, grants, JIT privilege, reviews, certifications, ReBAC, findings. |
 | `qid-vc` | Credential issuance, status and presentation verification with selective-disclosure, mdoc, HAIP and bitstring helpers. |
-| `qid-network` | RADIUS wire authentication and RADIUS/TLS transport; EAP-TLS framing, Rustls conversation, and replay-safe RADIUS State coordination used by qidd's UDP authentication listener; CAPPORT and QUIC helpers. |
+| `qid-network` | RADIUS wire authentication and RADIUS/TLS transport; EAP-TLS framing, Rustls conversation, and replay-safe RADIUS State coordination used by qidd's UDP and RADIUS/TLS authentication listeners; CAPPORT and QUIC helpers. |
 | `qid-admin` | Admin REST API, tenant/SaaS objects, audit export/verification, key rotation planning, policy simulation. |
 | `qid-ops` | Backup/restore planning, cache keys, key rotation plans, cluster/cache operations. |
 | `qidd` | HTTP daemon and runtime assembly. |

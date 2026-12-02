@@ -28,15 +28,22 @@ use super::*;
 
 #[cfg(target_os = "linux")]
 mod ocsp_peer;
+mod radsec;
+#[cfg(target_os = "linux")]
+mod radsec_peer;
 
 const SECRET: &[u8] = b"local test RADIUS secret";
 const USER: &[u8] = b"alice";
 const IDENTITY: &[u8] = b"\x02\x1e\x00\x0a\x01alice";
 
 fn request(id: u8, state: Option<&[u8]>, eap: &[u8]) -> Vec<u8> {
+    request_for(USER, id, state, eap)
+}
+
+fn request_for(user: &[u8], id: u8, state: Option<&[u8]>, eap: &[u8]) -> Vec<u8> {
     let mut attributes = vec![RadiusAttribute {
         kind: attrs::USER_NAME,
-        value: USER,
+        value: user,
     }];
     if let Some(state) = state {
         attributes.push(RadiusAttribute {
@@ -112,24 +119,35 @@ fn verify_keys(keys: &[&[u8]], request: &[u8], msk: &[u8]) {
 
 struct Identity(Certificate, KeyPair);
 
-fn issue_pki() -> anyhow::Result<[Identity; 3]> {
+fn issue_pki(server_name: &str) -> anyhow::Result<[Identity; 3]> {
     let ca_key = KeyPair::generate()?;
     let mut ca = CertificateParams::default();
     ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     let ca = ca.self_signed(&ca_key)?;
-    let leaf = |name: &str, usage| -> anyhow::Result<_> {
-        let mut params = CertificateParams::new(vec![name.into()])?;
-        params.distinguished_name = rcgen::DistinguishedName::new();
-        params
-            .distinguished_name
-            .push(rcgen::DnType::CommonName, name);
-        params.extended_key_usages = vec![usage];
-        let key = KeyPair::generate()?;
-        Ok(Identity(params.signed_by(&key, &ca, &ca_key)?, key))
-    };
-    let server = leaf("localhost", ExtendedKeyUsagePurpose::ServerAuth)?;
-    let client = leaf("client", ExtendedKeyUsagePurpose::ClientAuth)?;
+    let server = issue_leaf(
+        &ca,
+        &ca_key,
+        server_name,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    )?;
+    let client = issue_leaf(&ca, &ca_key, "client", ExtendedKeyUsagePurpose::ClientAuth)?;
     Ok([Identity(ca, ca_key), server, client])
+}
+
+fn issue_leaf(
+    ca: &Certificate,
+    ca_key: &KeyPair,
+    name: &str,
+    usage: ExtendedKeyUsagePurpose,
+) -> anyhow::Result<Identity> {
+    let mut params = CertificateParams::new(vec![name.into()])?;
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, name);
+    params.extended_key_usages = vec![usage];
+    let key = KeyPair::generate()?;
+    Ok(Identity(params.signed_by(&key, ca, ca_key)?, key))
 }
 
 fn configure_realm(
@@ -170,7 +188,7 @@ fn configure(
     version: &'static SupportedProtocolVersion,
     mapped: bool,
 ) -> anyhow::Result<ClientConnection> {
-    let pki = issue_pki()?;
+    let pki = issue_pki("localhost")?;
     configure_realm(dir, realm, &pki, mapped)?;
     let [Identity(ca, _), _, Identity(client, client_key)] = pki;
     let mut roots = RootCertStore::empty();
@@ -247,7 +265,7 @@ async fn drive_tls(
     let dir = tempfile::tempdir()?;
     let mut config = crate::tests::minimal_config();
     let realm = &mut config.realms[0];
-    let mut tls = configure(dir.path(), realm, version, mapped)?;
+    let tls = configure(dir.path(), realm, version, mapped)?;
     let db_dir = test_db_dir()?;
     let repo = provision_repo(db_dir.path(), realm).await?;
     let authorizer = crate::build_radius_authorizer(repo.clone(), &realm.id, true).await?;
@@ -267,7 +285,8 @@ async fn drive_tls(
     let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     socket.connect(server.local_addr()?).await?;
     let (stop, shutdown) = oneshot::channel();
-    let listener = tokio::spawn(runtime.serve(server, SECRET.to_vec(), authorizer, repo, shutdown));
+    let listener =
+        tokio::spawn(runtime.serve(server, SECRET.to_vec(), authorizer, repo, None, shutdown));
     let non_eap = request(1, None, &[]);
     let bytes = exchange(&socket, &non_eap).await?;
     let reply = verify(&non_eap, &bytes)?;
@@ -283,11 +302,25 @@ async fn drive_tls(
     let mut forged = request(2, None, IDENTITY);
     *forged.last_mut().context("signed request")? ^= 1;
     socket.send(&forged).await?;
+    let result = drive_eap_tls(tls, version, mapped && !storage_error, async |wire| {
+        exchange(&socket, wire).await
+    })
+    .await;
+    stop.send(()).ok();
+    listener.await?;
+    result.map(|_| ())
+}
+
+async fn drive_eap_tls(
+    mut tls: ClientConnection,
+    version: &'static SupportedProtocolVersion,
+    accepted: bool,
+    mut exchange: impl AsyncFnMut(&[u8]) -> anyhow::Result<Vec<u8>>,
+) -> anyhow::Result<Vec<u8>> {
     let mut last_eap_id = IDENTITY[1];
     let mut latest = request(3, None, IDENTITY);
-    let accepted = mapped && !storage_error;
     for radius_id in 4..16 {
-        let bytes = exchange(&socket, &latest).await?;
+        let bytes = exchange(&latest).await?;
         let reply = verify(&latest, &bytes)?;
         let values = |kind| {
             reply
@@ -331,13 +364,11 @@ async fn drive_tls(
                 // Denial releases admission immediately, not only after expiry.
                 let next = request(radius_id, None, IDENTITY);
                 assert_eq!(
-                    verify(&next, &exchange(&socket, &next).await?)?.code,
+                    verify(&next, &exchange(&next).await?)?.code,
                     RadiusCode::AccessChallenge
                 );
             }
-            stop.send(()).ok();
-            listener.await?;
-            return Ok(());
+            return Ok(latest);
         }
         assert!(keys.is_empty());
         assert_eq!(eap.code, EapCode::Request);
@@ -416,9 +447,7 @@ async fn disabled_eap_preserves_directory_assertion_and_rejects_eap() -> anyhow:
     );
     provision(&repo).await?;
     let authorizer = crate::build_radius_authorizer(repo, "corp", false).await?;
-    let context = RadiusAccessRequestContext {
-        peer: SocketAddr::from(([127, 0, 0, 1], 1812)),
-    };
+    let context = RadiusAccessRequestContext::Udp(SocketAddr::from(([127, 0, 0, 1], 1812)));
     for (eap, code) in [
         (&[][..], RadiusCode::AccessAccept),
         (IDENTITY, RadiusCode::AccessReject),
@@ -498,7 +527,8 @@ async fn non_eap_requests_do_not_serialize_the_listener() -> anyhow::Result<()> 
     let server = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let server_addr = server.local_addr()?;
     let (stop, shutdown) = oneshot::channel();
-    let listener = tokio::spawn(runtime.serve(server, SECRET.to_vec(), blocking, repo, shutdown));
+    let listener =
+        tokio::spawn(runtime.serve(server, SECRET.to_vec(), blocking, repo, None, shutdown));
 
     let wire_a = request(10, None, &[]);
     let wire_b = request(11, None, &[]);

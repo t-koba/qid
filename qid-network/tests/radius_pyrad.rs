@@ -54,7 +54,10 @@ async fn serve_fixture(socket: &UdpSocket) -> io::Result<()> {
                     request,
                     secret,
                     &|context, name, request| {
-                        assert_eq!(context.peer, peer);
+                        assert_eq!(
+                            context,
+                            qid_network::server::RadiusAccessRequestContext::Udp(peer)
+                        );
                         assert_eq!(name, "radius-fixture");
                         match request.identifier {
                             1 => RadiusAccessDecision::Accept {

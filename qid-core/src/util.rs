@@ -179,9 +179,14 @@ pub fn hex_encode_lower(bytes: &[u8]) -> String {
     out
 }
 
+/// SHA-256 digest of `input`.
+pub fn sha256(input: impl AsRef<[u8]>) -> [u8; 32] {
+    Sha256::digest(input.as_ref()).into()
+}
+
 /// SHA-256 digest of `input`, encoded as lowercase hexadecimal.
 pub fn sha256_hex(input: impl AsRef<[u8]>) -> String {
-    hex_encode_lower(&Sha256::digest(input.as_ref()))
+    hex_encode_lower(&sha256(input))
 }
 
 /// HMAC-SHA-256 digest of `input`, encoded as unpadded base64url.

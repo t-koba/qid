@@ -22,9 +22,8 @@ use zeroize::Zeroizing;
 const SECRET: &[u8] = b"synthetic test secret";
 const TTL: Duration = Duration::from_secs(30);
 const IDENTITY: &[u8] = &[2, 254, 0, 5, 1];
-const PEER: RadiusAccessRequestContext = RadiusAccessRequestContext {
-    peer: SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 18120),
-};
+const ENDPOINT: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 18120);
+const PEER: RadiusAccessRequestContext = RadiusAccessRequestContext::Udp(ENDPOINT);
 
 fn limits(frame: usize) -> RadiusEapTlsLimits {
     RadiusEapTlsLimits {
@@ -376,9 +375,8 @@ async fn validates_peer_state_and_frames_before_advancing_and_ma_before_store_ac
         );
     }
     let valid = signed(2, &valid, &[&state])?;
-    let wrong_peer = RadiusAccessRequestContext {
-        peer: SocketAddr::new(PEER.peer.ip(), PEER.peer.port() + 1),
-    };
+    let wrong_peer =
+        RadiusAccessRequestContext::Udp(SocketAddr::new(ENDPOINT.ip(), ENDPOINT.port() + 1));
     assert!(
         server
             .handle_access_request_bytes(&valid, SECRET, wrong_peer)

@@ -7,7 +7,6 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
-    net::SocketAddr,
     sync::Arc,
     time::Duration,
 };
@@ -31,7 +30,7 @@ use crate::{
 };
 
 type State = [u8; 32];
-type InitialRequest = (SocketAddr, Arc<[u8]>);
+type InitialRequest = (RadiusAccessRequestContext, Arc<[u8]>);
 const TLV_HEADER: usize = 2;
 // Reserve State and the mandatory 16-byte Message-Authenticator before splitting EAP.
 const EAP_BUDGET: usize =
@@ -214,9 +213,9 @@ impl RadiusEapTlsOutcome {
     }
 }
 
-/// Bounded RADIUS EAP-TLS session store. State binds to the exact observed
-/// `RadiusAccessRequestContext::peer`, including its port. This is transport
-/// context, not an authenticated NAS identity.
+/// Bounded RADIUS EAP-TLS session store. State and replays bind to the
+/// transport context: the observed UDP source address and port, or the
+/// authenticated RadSec client leaf fingerprint (including across connections).
 ///
 /// Each new challenge rotates State so that an older request cannot become
 /// current even if the one-byte EAP identifier wraps. Only the latest
@@ -314,7 +313,7 @@ impl RadiusEapTlsCoordinator {
             if frame.method != Some(EapMethod::Identity) {
                 return Err(bad_request("initial EAP response must be Identity").into());
             }
-            let initial = (context.peer, Arc::from(wire));
+            let initial = (context, Arc::from(wire));
             if let Some(id) = self.initial.get(&initial) {
                 return Ok(self.sessions[id].replay(None, wire)?);
             }
@@ -322,7 +321,7 @@ impl RadiusEapTlsCoordinator {
         };
         let id = *self.tokens.get(&state).ok_or_else(unknown_state)?;
         let session = &self.sessions[&id];
-        if session.initial.0 != context.peer {
+        if session.initial.0 != context {
             return Err(unknown_state().into());
         }
         if session.outstanding != Some(state) {

@@ -1,6 +1,6 @@
-use std::{future::pending, sync::Arc, time::Duration};
+use std::{future::pending, net::SocketAddr, sync::Arc, time::Duration};
 
-use qid_core::{QidResult, config::RealmConfig};
+use qid_core::{QidError, QidResult, config::RealmConfig};
 use qid_network::{
     EapCode, RADIUS_MAX_PACKET_LEN, RadiusCode, attrs,
     eap_tls::load_eap_tls_server_config,
@@ -9,6 +9,7 @@ use qid_network::{
         MAX_RADIUS_EAP_TLS_FRAME_SIZE, RadiusEapTlsCoordinator, RadiusEapTlsLimits,
         RadiusEapTlsOutcome, RadiusEapTlsReply, encode_eap_tls_mppe_keys,
     },
+    radius_tls::{RadiusTlsServerConfig, run_radius_over_tls_server_with_listener},
     server::{
         RadiusAccessAuthorizer, RadiusAccessRequestContext, encode_radius_response,
         handle_radius_access_request_bytes_with_authorizer,
@@ -16,9 +17,80 @@ use qid_network::{
 };
 use qid_storage::AnyRepository;
 use rustls::crypto::SecureRandom;
-use tokio::{net::UdpSocket, sync::oneshot, time::sleep_until};
+use tokio::{
+    net::{TcpListener, UdpSocket},
+    sync::{mpsc, oneshot},
+    time::sleep_until,
+};
 
 use crate::radius_eap_tls_policy::RadiusEapTlsPolicy;
+
+pub(super) struct RadSecEapRequest {
+    bytes: Vec<u8>,
+    context: RadiusAccessRequestContext,
+    reply: oneshot::Sender<Option<Vec<u8>>>,
+}
+
+pub(super) async fn serve_radsec(
+    config: RadiusTlsServerConfig,
+    listener: TcpListener,
+    secret: Vec<u8>,
+    non_eap: RadiusAccessAuthorizer,
+    eap: Option<mpsc::Sender<RadSecEapRequest>>,
+    shutdown: oneshot::Receiver<()>,
+) -> QidResult<()> {
+    let secret: Arc<[u8]> = secret.into();
+    run_radius_over_tls_server_with_listener(
+        config,
+        listener,
+        move |context, bytes| {
+            let non_eap = non_eap.clone();
+            let secret = secret.clone();
+            let eap = eap.clone();
+            async move {
+                if let Some(eap) = eap
+                    && carries_eap(&bytes)?
+                {
+                    let (reply, response) = oneshot::channel();
+                    let unavailable = || QidError::Internal {
+                        message: "RADIUS EAP-TLS coordinator stopped".into(),
+                    };
+                    eap.send(RadSecEapRequest {
+                        bytes,
+                        context,
+                        reply,
+                    })
+                    .await
+                    .map_err(|_| unavailable())?;
+                    return response.await.map_err(|_| unavailable());
+                }
+                handle_radius_access_request_bytes_with_authorizer(
+                    &bytes,
+                    &secret,
+                    context,
+                    non_eap.as_ref(),
+                )
+                .map(Some)
+            }
+        },
+        shutdown,
+    )
+    .await
+}
+
+// Routing only. Each access handler verifies Message-Authenticator before
+// consulting policy or State.
+fn carries_eap(bytes: &[u8]) -> QidResult<bool> {
+    Ok(parse_radius_packet(bytes)?
+        .attributes
+        .iter()
+        .any(|attr| attr.kind == attrs::EAP_MESSAGE))
+}
+
+enum Incoming {
+    Udp(std::io::Result<(usize, SocketAddr)>),
+    RadSec(Option<RadSecEapRequest>),
+}
 
 pub(super) struct RadiusEapTls {
     coordinator: RadiusEapTlsCoordinator,
@@ -56,13 +128,14 @@ impl RadiusEapTls {
         secret: Vec<u8>,
         non_eap: RadiusAccessAuthorizer,
         repo: Arc<AnyRepository>,
+        mut radsec: Option<mpsc::Receiver<RadSecEapRequest>>,
         mut shutdown: oneshot::Receiver<()>,
     ) {
         let socket = Arc::new(socket);
         let mut buffer = [0; RADIUS_MAX_PACKET_LEN];
         loop {
             let expiry = self.coordinator.next_expiry();
-            let received = tokio::select! {
+            let incoming = tokio::select! {
                 biased;
                 _ = &mut shutdown => return,
                 _ = async { match expiry {
@@ -72,21 +145,42 @@ impl RadiusEapTls {
                     self.coordinator.expire();
                     continue;
                 }
-                received = socket.recv_from(&mut buffer) => received,
+                incoming = async {
+                    if let Some(radsec) = &mut radsec {
+                        tokio::select! {
+                            request = radsec.recv() => Incoming::RadSec(request),
+                            received = socket.recv_from(&mut buffer) => Incoming::Udp(received),
+                        }
+                    } else {
+                        Incoming::Udp(socket.recv_from(&mut buffer).await)
+                    }
+                } => incoming,
             };
-            let Ok((size, peer)) = received else { continue };
+            let (size, peer) = match incoming {
+                Incoming::RadSec(Some(request)) => {
+                    if !request.reply.is_closed() {
+                        let response = tokio::select! {
+                            biased;
+                            _ = &mut shutdown => return,
+                            response = self.handle_eap(&request.bytes, &secret, request.context, &repo) => response,
+                        };
+                        let _ = request.reply.send(response);
+                    }
+                    continue;
+                }
+                Incoming::RadSec(None) => {
+                    radsec = None;
+                    continue;
+                }
+                Incoming::Udp(Ok(received)) => received,
+                Incoming::Udp(Err(_)) => continue,
+            };
             let bytes = &buffer[..size];
-            let context = RadiusAccessRequestContext { peer };
-            // This parse only routes the datagram. Each handler verifies
-            // Message-Authenticator itself before consulting policy or State.
-            let Ok(packet) = parse_radius_packet(bytes) else {
+            let context = RadiusAccessRequestContext::Udp(peer);
+            let Ok(is_eap) = carries_eap(bytes) else {
                 continue;
             };
-            if packet
-                .attributes
-                .iter()
-                .any(|attr| attr.kind == attrs::EAP_MESSAGE)
-            {
+            if is_eap {
                 // Coordinator state is `&mut` and stays serialized here with
                 // the single `next_expiry` timer above.
                 let response = tokio::select! {

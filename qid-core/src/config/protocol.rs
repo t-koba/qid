@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// A configuration that may be written as a bare boolean or as an object with
@@ -837,6 +837,25 @@ impl Default for EapTlsSessionLimitsConfig {
     }
 }
 
+/// Per-realm limits for persistent RadSec streams.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct RadiusTlsConnectionLimitsConfig {
+    /// Maximum simultaneous authenticated or handshaking TCP connections.
+    pub max_connections: usize,
+    /// Maximum time allowed for the TLS handshake.
+    pub handshake_timeout_seconds: u64,
+}
+
+impl Default for RadiusTlsConnectionLimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: 128,
+            handshake_timeout_seconds: 10,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkAaaProtocolConfig {
@@ -854,6 +873,11 @@ pub struct NetworkAaaProtocolConfig {
     pub radius_tls_private_key_path: Option<String>,
     #[serde(default)]
     pub radius_tls_client_ca_path: Option<String>,
+    /// SHA-256 of each permitted RadSec client leaf in DER, as 64 hex digits.
+    #[serde(default)]
+    pub radius_tls_client_fingerprints: Vec<String>,
+    #[serde(default)]
+    pub radius_tls_connection_limits: RadiusTlsConnectionLimitsConfig,
     #[serde(default)]
     pub eap: bool,
     #[serde(default)]
@@ -1027,6 +1051,52 @@ impl NetworkAaaProtocolConfig {
         }))
     }
 
+    /// Validate configured RadSec connection bounds.
+    pub fn validate_radius_tls_connection_limits(&self, realm: &str) -> QidResult<()> {
+        if !self.radius_tls {
+            return Ok(());
+        }
+        let invalid = |field: &str, reason: &str| QidError::Config {
+            message: format!(
+                "realm {realm} protocols.network_aaa.radius_tls_connection_limits.{field} {reason}"
+            ),
+        };
+        let limits = self.radius_tls_connection_limits;
+        if limits.max_connections == 0 {
+            return Err(invalid("max_connections", "must be nonzero"));
+        }
+        let timeout = Duration::from_secs(limits.handshake_timeout_seconds);
+        if timeout.is_zero() || Instant::now().checked_add(timeout).is_none() {
+            return Err(invalid(
+                "handshake_timeout_seconds",
+                "must be nonzero and fit a monotonic deadline",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate the realm's RadSec client pins and normalize hex case for lookup.
+    pub fn radius_tls_client_pins(&self, realm: &str) -> QidResult<HashSet<String>> {
+        let field = format!("realm {realm} protocols.network_aaa.radius_tls_client_fingerprints");
+        if self.radius_tls && self.radius_tls_client_fingerprints.is_empty() {
+            return Err(QidError::Config {
+                message: format!("{field} must not be empty when radius_tls is enabled"),
+            });
+        }
+        let mut pins = HashSet::with_capacity(self.radius_tls_client_fingerprints.len());
+        for (index, fingerprint) in self.radius_tls_client_fingerprints.iter().enumerate() {
+            let invalid = |reason| QidError::Config {
+                message: format!("{field}[{index}]: {reason}"),
+            };
+            let pin = normalize_sha256_fingerprint(fingerprint)
+                .ok_or_else(|| invalid("fingerprint must be exactly 64 hex digits"))?;
+            if !pins.insert(pin) {
+                return Err(invalid("duplicate fingerprint"));
+            }
+        }
+        Ok(pins)
+    }
+
     /// Validate and index the realm's mappings by lowercase SHA-256 fingerprint.
     pub fn eap_tls_users_by_fingerprint(&self, realm: &str) -> QidResult<HashMap<String, String>> {
         let mut users = HashMap::with_capacity(self.eap_tls_user_mappings.len());
@@ -1036,23 +1106,22 @@ impl NetworkAaaProtocolConfig {
                     "realm {realm} protocols.network_aaa.eap_tls_user_mappings[{index}]: {reason}"
                 ),
             };
-            let fingerprint = &mapping.sha256_fingerprint;
-            if fingerprint.len() != 64 || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit())
-            {
-                return Err(invalid("sha256_fingerprint must be exactly 64 hex digits"));
-            }
+            let fingerprint = normalize_sha256_fingerprint(&mapping.sha256_fingerprint)
+                .ok_or_else(|| invalid("sha256_fingerprint must be exactly 64 hex digits"))?;
             if mapping.user_id.trim().is_empty() {
                 return Err(invalid("user_id must not be blank"));
             }
-            if users
-                .insert(fingerprint.to_ascii_lowercase(), mapping.user_id.clone())
-                .is_some()
-            {
+            if users.insert(fingerprint, mapping.user_id.clone()).is_some() {
                 return Err(invalid("duplicate sha256_fingerprint"));
             }
         }
         Ok(users)
     }
+}
+
+fn normalize_sha256_fingerprint(fingerprint: &str) -> Option<String> {
+    (fingerprint.len() == 64 && fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| fingerprint.to_ascii_lowercase())
 }
 
 /// Default lifetime of an inbound federation callback transaction proof.

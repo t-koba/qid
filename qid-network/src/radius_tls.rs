@@ -1,17 +1,23 @@
 //! RADIUS over TLS (RFC 6614).
 
 #[cfg(feature = "radius-tls")]
-use qid_core::error::{QidError, QidResult};
+use qid_core::{
+    error::{QidError, QidResult},
+    util::{hex_encode_lower, sha256},
+};
 #[cfg(feature = "radius-tls")]
 use rustls_pki_types::pem::{self as pki_pem, PemObject};
 #[cfg(feature = "radius-tls")]
-use std::sync::Arc;
+use std::{future::Future, sync::Arc, time::Duration};
 #[cfg(feature = "radius-tls")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(feature = "radius-tls")]
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(feature = "radius-tls")]
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+#[cfg(feature = "radius-tls")]
+use crate::{RADIUS_HEADER_LEN, RADIUS_MAX_PACKET_LEN, server::RadiusAccessRequestContext};
 
 pub struct RadiusTlsConfig {
     pub server_address: String,
@@ -39,8 +45,13 @@ pub struct RadiusTlsServerConfig {
     pub bind_address: String,
     pub certificate_der: Vec<u8>,
     pub private_key_der: Vec<u8>,
-    pub client_ca_certificate_der: Option<Vec<u8>>,
-    pub shared_secret: Vec<u8>,
+    pub client_ca_certificate_der: Vec<u8>,
+    /// Permitted client leaves, as lowercase hex SHA-256 digests of DER.
+    pub client_fingerprints: std::collections::HashSet<String>,
+    /// Maximum simultaneous TLS handshakes and established streams.
+    pub max_connections: usize,
+    /// Deadline for each TLS handshake.
+    pub handshake_timeout: std::time::Duration,
 }
 
 #[cfg(feature = "radius-tls")]
@@ -107,9 +118,9 @@ pub async fn send_radius_over_tls(config: &RadiusTlsConfig, packet: &[u8]) -> Qi
             message: format!("RADIUS/TLS response header read failed: {error}"),
         })?;
     let length = u16::from_be_bytes([header[2], header[3]]) as usize;
-    if length < 20 {
+    if !(RADIUS_HEADER_LEN..=RADIUS_MAX_PACKET_LEN).contains(&length) {
         return Err(QidError::BadRequest {
-            message: "RADIUS/TLS response length is shorter than 20 bytes".to_string(),
+            message: "RADIUS/TLS response length is outside the supported range".to_string(),
         });
     }
     let mut response = vec![0u8; length];
@@ -124,39 +135,47 @@ pub async fn send_radius_over_tls(config: &RadiusTlsConfig, packet: &[u8]) -> Qi
 }
 
 #[cfg(feature = "radius-tls")]
-pub async fn run_radius_over_tls_server(
+pub async fn run_radius_over_tls_server<F, Fut>(
     config: RadiusTlsServerConfig,
+    handle_request: F,
     shutdown: tokio::sync::oneshot::Receiver<()>,
-) -> QidResult<()> {
-    if config.shared_secret.is_empty() {
-        return Err(QidError::Config {
-            message: "RADIUS/TLS shared secret is required".to_string(),
-        });
-    }
+) -> QidResult<()>
+where
+    F: Fn(RadiusAccessRequestContext, Vec<u8>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = QidResult<Option<Vec<u8>>>> + Send,
+{
     let listener = TcpListener::bind(&config.bind_address)
         .await
         .map_err(|error| QidError::Internal {
             message: format!("RADIUS/TLS bind failed: {error}"),
         })?;
-    run_radius_over_tls_server_with_listener(config, listener, shutdown).await
+    run_radius_over_tls_server_with_listener(config, listener, handle_request, shutdown).await
 }
 
+/// Frame requests from authenticated, pinned clients. The caller supplies the
+/// packet handler, including RADIUS authentication; `Ok(None)` sends no reply.
 #[cfg(feature = "radius-tls")]
-pub async fn run_radius_over_tls_server_with_listener(
+pub async fn run_radius_over_tls_server_with_listener<F, Fut>(
     config: RadiusTlsServerConfig,
     listener: TcpListener,
+    handle_request: F,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
-) -> QidResult<()> {
-    if config.shared_secret.is_empty() {
-        return Err(QidError::Config {
-            message: "RADIUS/TLS shared secret is required".to_string(),
-        });
-    }
+) -> QidResult<()>
+where
+    F: Fn(RadiusAccessRequestContext, Vec<u8>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = QidResult<Option<Vec<u8>>>> + Send,
+{
     let acceptor = TlsAcceptor::from(Arc::new(build_radius_tls_server_config(&config)?));
+    let pins = Arc::new(config.client_fingerprints);
+    let max_connections = config.max_connections;
+    let handshake_timeout = config.handshake_timeout;
+    let handle_request = Arc::new(handle_request);
+    let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             biased;
             _ = &mut shutdown => return Ok(()),
+            _ = connections.join_next(), if !connections.is_empty() => {},
             accepted = listener.accept() => {
                 let (tcp, peer) = match accepted {
                     Ok(accepted) => accepted,
@@ -165,10 +184,24 @@ pub async fn run_radius_over_tls_server_with_listener(
                         continue;
                     }
                 };
+                if connections.len() >= max_connections {
+                    tracing::warn!(peer = %peer, max_connections, "RADIUS/TLS connection limit reached");
+                    drop(tcp);
+                    continue;
+                }
                 let acceptor = acceptor.clone();
-                let shared_secret = config.shared_secret.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = handle_radius_tls_connection(acceptor, tcp, shared_secret).await {
+                let pins = pins.clone();
+                let handle_request = handle_request.clone();
+                connections.spawn(async move {
+                    if let Err(error) = handle_radius_tls_connection(
+                        acceptor,
+                        tcp,
+                        &pins,
+                        handshake_timeout,
+                        &*handle_request,
+                    )
+                    .await
+                    {
                         tracing::warn!(peer = %peer, error = %error, "RADIUS/TLS connection failed");
                     }
                 });
@@ -184,17 +217,36 @@ pub fn validate_radius_tls_server_config(config: &RadiusTlsServerConfig) -> QidR
 }
 
 #[cfg(feature = "radius-tls")]
-async fn handle_radius_tls_connection(
+async fn handle_radius_tls_connection<F, Fut>(
     acceptor: TlsAcceptor,
     tcp: TcpStream,
-    shared_secret: Vec<u8>,
-) -> QidResult<()> {
-    let mut stream = acceptor
-        .accept(tcp)
+    pins: &std::collections::HashSet<String>,
+    handshake_timeout: Duration,
+    handle_request: &F,
+) -> QidResult<()>
+where
+    F: Fn(RadiusAccessRequestContext, Vec<u8>) -> Fut,
+    Fut: Future<Output = QidResult<Option<Vec<u8>>>>,
+{
+    let mut stream = tokio::time::timeout(handshake_timeout, acceptor.accept(tcp))
         .await
+        .map_err(|_| QidError::Unauthorized {
+            message: "RADIUS/TLS handshake timed out".to_string(),
+        })?
         .map_err(|error| QidError::Unauthorized {
             message: format!("RADIUS/TLS handshake failed: {error}"),
         })?;
+    let peer_fingerprint = stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .map(sha256)
+        .filter(|fingerprint| pins.contains(&hex_encode_lower(fingerprint)))
+        .ok_or_else(|| QidError::Unauthorized {
+            message: "RADIUS/TLS client leaf is not pinned".to_string(),
+        })?;
+    let context = RadiusAccessRequestContext::Tls { peer_fingerprint };
     loop {
         let mut header = [0u8; 4];
         match stream.read_exact(&mut header).await {
@@ -207,7 +259,7 @@ async fn handle_radius_tls_connection(
             }
         }
         let length = u16::from_be_bytes([header[2], header[3]]) as usize;
-        if !(20..=4096).contains(&length) {
+        if !(RADIUS_HEADER_LEN..=RADIUS_MAX_PACKET_LEN).contains(&length) {
             return Err(QidError::BadRequest {
                 message: "RADIUS/TLS packet length is invalid".to_string(),
             });
@@ -220,7 +272,10 @@ async fn handle_radius_tls_connection(
             .map_err(|error| QidError::Internal {
                 message: format!("RADIUS/TLS request body read failed: {error}"),
             })?;
-        let response = crate::server::handle_radius_access_request_bytes(&packet, &shared_secret)?;
+        let Some(response) = handle_request(context, packet).await? else {
+            continue;
+        };
+        validate_radius_packet_length(&response)?;
         stream
             .write_all(&response)
             .await
@@ -239,6 +294,22 @@ fn build_radius_tls_server_config(
             message: "RADIUS/TLS certificate and private key are required".to_string(),
         });
     }
+    if config.client_fingerprints.is_empty() || config.client_ca_certificate_der.is_empty() {
+        return Err(QidError::Config {
+            message: "RADIUS/TLS requires a client CA and pinned client leaves".to_string(),
+        });
+    }
+    if config.max_connections == 0
+        || config.handshake_timeout.is_zero()
+        || std::time::Instant::now()
+            .checked_add(config.handshake_timeout)
+            .is_none()
+    {
+        return Err(QidError::Config {
+            message: "RADIUS/TLS connection limits must fit a positive monotonic deadline"
+                .to_string(),
+        });
+    }
     let cert_chain = parse_certificate_chain(&config.certificate_der)?;
     let private_key = parse_private_key(&config.private_key_der)?;
     let builder = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -248,34 +319,31 @@ fn build_radius_tls_server_config(
     .map_err(|error| QidError::Config {
         message: format!("RADIUS/TLS protocol version configuration is invalid: {error}"),
     })?;
-    let server_config = if let Some(client_ca) = config.client_ca_certificate_der.as_ref() {
-        let mut roots = rustls::RootCertStore::empty();
-        for certificate in parse_certificate_chain(client_ca)? {
-            roots
-                .add(certificate)
-                .map_err(|error| QidError::BadRequest {
-                    message: format!("RADIUS/TLS client CA certificate is invalid: {error}"),
-                })?;
-        }
-        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-            Arc::new(roots),
-            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-        )
-        .build()
-        .map_err(|error| QidError::BadRequest {
-            message: format!("RADIUS/TLS client verifier is invalid: {error}"),
-        })?;
-        builder
-            .with_client_cert_verifier(verifier)
-            .with_single_cert(cert_chain, private_key)
-    } else {
-        builder
-            .with_no_client_auth()
-            .with_single_cert(cert_chain, private_key)
+    let mut roots = rustls::RootCertStore::empty();
+    for certificate in parse_certificate_chain(&config.client_ca_certificate_der)? {
+        roots
+            .add(certificate)
+            .map_err(|error| QidError::BadRequest {
+                message: format!("RADIUS/TLS client CA certificate is invalid: {error}"),
+            })?;
     }
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+    )
+    .build()
     .map_err(|error| QidError::BadRequest {
-        message: format!("RADIUS/TLS certificate chain is invalid: {error}"),
+        message: format!("RADIUS/TLS client verifier is invalid: {error}"),
     })?;
+    let mut server_config = builder
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(cert_chain, private_key)
+        .map_err(|error| QidError::BadRequest {
+            message: format!("RADIUS/TLS certificate chain is invalid: {error}"),
+        })?;
+    // Require fresh certificate authentication for each TLS connection.
+    server_config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    server_config.send_tls13_tickets = 0;
     Ok(server_config)
 }
 
@@ -327,9 +395,9 @@ fn parse_private_key(
 
 #[cfg(feature = "radius-tls")]
 fn validate_radius_packet_length(packet: &[u8]) -> QidResult<()> {
-    if packet.len() < 20 {
+    if !(RADIUS_HEADER_LEN..=RADIUS_MAX_PACKET_LEN).contains(&packet.len()) {
         return Err(QidError::BadRequest {
-            message: "RADIUS packet is shorter than 20 bytes".to_string(),
+            message: "RADIUS packet length is outside the supported range".to_string(),
         });
     }
     let declared = u16::from_be_bytes([packet[2], packet[3]]) as usize;
@@ -355,5 +423,20 @@ mod tests {
             ca_certificate_der: None,
         };
         assert_eq!(config.server_port, 2083);
+    }
+
+    #[cfg(feature = "radius-tls")]
+    #[test]
+    fn radius_tls_packets_are_bounded_and_length_consistent() {
+        let mut packet = vec![0; RADIUS_HEADER_LEN];
+        packet[2..4].copy_from_slice(&(RADIUS_HEADER_LEN as u16).to_be_bytes());
+        assert!(validate_radius_packet_length(&packet).is_ok());
+
+        packet.push(0);
+        assert!(validate_radius_packet_length(&packet).is_err());
+
+        let mut oversized = vec![0; RADIUS_MAX_PACKET_LEN + 1];
+        oversized[2..4].copy_from_slice(&((RADIUS_MAX_PACKET_LEN + 1) as u16).to_be_bytes());
+        assert!(validate_radius_packet_length(&oversized).is_err());
     }
 }

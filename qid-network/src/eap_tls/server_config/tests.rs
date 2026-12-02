@@ -510,6 +510,23 @@ fn ocsp_resolver_fails_closed_on_clock_rollback_or_unavailable_time() -> TestRes
             .is_none()
     );
 
+    let monotonic_expired = super::ExpiringOcspResolver {
+        certified_key: certified_key.clone(),
+        next_update: now + Duration::from_secs(60),
+        expires_at: monotonic_now + Duration::from_secs(1),
+        expired: Default::default(),
+        clock_error_logged: Default::default(),
+    };
+    // Keep the monotonic deadline independently covered while wall time is still valid.
+    assert!(
+        monotonic_expired
+            .resolve_at(
+                Some(now + Duration::from_secs(10)),
+                monotonic_now + Duration::from_secs(2)
+            )
+            .is_none()
+    );
+
     let clock_unavailable = super::ExpiringOcspResolver {
         certified_key,
         next_update: now + Duration::from_secs(60),

@@ -396,7 +396,6 @@ realm NULL {{
             Command::new(self.eapol)
                 .current_dir(self.dir)
                 .args([
-                    "-d",
                     "-c",
                     &format!("{user_leaf}.conf"),
                     "-a",

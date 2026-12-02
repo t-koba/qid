@@ -411,6 +411,46 @@ fn radsec_client_fingerprints_validate_per_realm() {
 }
 
 #[test]
+fn radsec_tls_profile_defaults_to_rfc6614_and_requires_tls_for_opt_in() {
+    let mut config = minimal_config();
+    for (aaa, profile) in [
+        (serde_json::json!({}), RadiusTlsProfile::Rfc6614),
+        (
+            serde_json::json!({"radius_tls_profile": "rfc6614"}),
+            RadiusTlsProfile::Rfc6614,
+        ),
+        (
+            serde_json::json!({
+                "radius_tls": true,
+                "radius_tls_client_fingerprints": ["ab".repeat(32)],
+                "radius_tls_profile": "radius_v11",
+            }),
+            RadiusTlsProfile::RadiusV11,
+        ),
+    ] {
+        config.realms[0].protocols.network_aaa = serde_json::from_value(aaa).unwrap();
+        assert_eq!(
+            config.realms[0].protocols.network_aaa.radius_tls_profile,
+            profile
+        );
+        config.validate().unwrap();
+    }
+    config.realms[0].protocols.network_aaa =
+        serde_json::from_value(serde_json::json!({"radius_tls_profile": "radius_v11"})).unwrap();
+    let error = config.validate().unwrap_err().message();
+    assert!(
+        error.contains("realm corp protocols.network_aaa.radius_tls_profile requires radius_tls"),
+        "{error}"
+    );
+    assert!(
+        serde_json::from_value::<NetworkAaaProtocolConfig>(serde_json::json!({
+            "radius_tls_profile": "unknown"
+        }))
+        .is_err()
+    );
+}
+
+#[test]
 fn radsec_connection_limits_validate_when_enabled() {
     let mut config = minimal_config();
     let aaa = serde_json::json!({

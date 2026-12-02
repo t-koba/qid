@@ -1,4 +1,6 @@
-//! RADIUS over TLS (RFC 6614).
+//! RADIUS over TLS (RFC 6614 and RFC 9765).
+
+use qid_core::config::RadiusTlsProfile;
 
 #[cfg(feature = "radius-tls")]
 use qid_core::{
@@ -17,6 +19,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 #[cfg(feature = "radius-tls")]
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+#[cfg(feature = "radius-tls")]
+use zeroize::Zeroizing;
 
 #[cfg(feature = "radius-tls")]
 use crate::{RADIUS_HEADER_LEN, RADIUS_MAX_PACKET_LEN, server::RadiusAccessRequestContext};
@@ -45,6 +49,7 @@ impl Default for RadiusTlsTransport {
 
 pub struct RadiusTlsServerConfig {
     pub bind_address: String,
+    pub profile: RadiusTlsProfile,
     pub certificate_der: Vec<u8>,
     pub private_key_der: Vec<u8>,
     pub client_ca_certificate_der: Vec<u8>,
@@ -61,6 +66,9 @@ pub struct RadiusTlsServerConfig {
     /// Deadline for writing and flushing each response.
     pub write_timeout: std::time::Duration,
 }
+
+#[cfg(feature = "radius-tls")]
+const RADIUS_V11_ALPN: &[u8] = b"radius/1.1";
 
 #[cfg(feature = "radius-tls")]
 #[derive(Clone, Copy)]
@@ -169,7 +177,7 @@ where
 }
 
 /// Frame requests from authenticated, pinned clients. The caller supplies the
-/// packet handler, including RADIUS authentication; `Ok(None)` sends no reply.
+/// packet handler for the configured profile; `Ok(None)` sends no reply.
 #[cfg(feature = "radius-tls")]
 pub async fn run_radius_over_tls_server_with_listener<F, Fut>(
     config: RadiusTlsServerConfig,
@@ -182,6 +190,7 @@ where
     Fut: Future<Output = QidResult<Option<Vec<u8>>>> + Send,
 {
     let acceptor = TlsAcceptor::from(Arc::new(build_radius_tls_server_config(&config)?));
+    let profile = config.profile;
     let pins = Arc::new(config.client_fingerprints);
     let max_connections = config.max_connections;
     let handshake_timeout = config.handshake_timeout;
@@ -217,6 +226,7 @@ where
                     if let Err(error) = handle_radius_tls_connection(
                         acceptor,
                         tcp,
+                        profile,
                         &pins,
                         handshake_timeout,
                         timeouts,
@@ -242,6 +252,7 @@ pub fn validate_radius_tls_server_config(config: &RadiusTlsServerConfig) -> QidR
 async fn handle_radius_tls_connection<F, Fut>(
     acceptor: TlsAcceptor,
     tcp: TcpStream,
+    profile: RadiusTlsProfile,
     pins: &std::collections::HashSet<String>,
     handshake_timeout: Duration,
     timeouts: StreamTimeouts,
@@ -259,9 +270,13 @@ where
         .map_err(|error| QidError::Unauthorized {
             message: format!("RADIUS/TLS handshake failed: {error}"),
         })?;
-    let peer_fingerprint = stream
-        .get_ref()
-        .1
+    let (_, session) = stream.get_ref();
+    if profile == RadiusTlsProfile::RadiusV11 && session.alpn_protocol() != Some(RADIUS_V11_ALPN) {
+        return Err(QidError::Unauthorized {
+            message: "RADIUS/1.1 requires negotiated ALPN radius/1.1".to_string(),
+        });
+    }
+    let peer_fingerprint = session
         .peer_certificates()
         .and_then(|chain| chain.first())
         .map(sha256)
@@ -326,6 +341,8 @@ where
         let Some(response) = handle_request(context, packet?).await? else {
             continue;
         };
+        // RADIUS/1.1 may carry raw MPPE keys. Wipe the buffer even if writing is interrupted.
+        let response = Zeroizing::new(response);
         validate_radius_packet_length(&response)?;
         let Ok(result) = timeout(timeouts.write, async {
             stream.write_all(&response).await?;
@@ -379,8 +396,11 @@ fn build_radius_tls_server_config(
     let private_key = parse_private_key(&config.private_key_der)?;
     let builder = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
+    ));
+    let builder = match config.profile {
+        RadiusTlsProfile::Rfc6614 => builder.with_safe_default_protocol_versions(),
+        RadiusTlsProfile::RadiusV11 => builder.with_protocol_versions(&[&rustls::version::TLS13]),
+    }
     .map_err(|error| QidError::Config {
         message: format!("RADIUS/TLS protocol version configuration is invalid: {error}"),
     })?;
@@ -406,6 +426,9 @@ fn build_radius_tls_server_config(
         .map_err(|error| QidError::BadRequest {
             message: format!("RADIUS/TLS certificate chain is invalid: {error}"),
         })?;
+    if config.profile == RadiusTlsProfile::RadiusV11 {
+        server_config.alpn_protocols = vec![RADIUS_V11_ALPN.to_vec()];
+    }
     // Require fresh certificate authentication for each TLS connection.
     server_config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     server_config.send_tls13_tickets = 0;

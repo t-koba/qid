@@ -25,6 +25,18 @@ const IDENTITY: &[u8] = &[2, 254, 0, 5, 1];
 const ENDPOINT: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 18120);
 const PEER: RadiusAccessRequestContext = RadiusAccessRequestContext::Udp(ENDPOINT);
 
+fn legacy_header(reply: &qid_network::radius_eap_tls::RadiusEapTlsReply) -> (u8, [u8; 16]) {
+    use qid_network::radius_eap_tls::RadiusEapTlsReplyHeader::Legacy;
+    let Legacy {
+        identifier,
+        request_authenticator,
+    } = reply.header
+    else {
+        panic!("expected a legacy RADIUS reply");
+    };
+    (identifier, request_authenticator)
+}
+
 fn limits(frame: usize) -> RadiusEapTlsLimits {
     RadiusEapTlsLimits {
         max_sessions: 1,
@@ -215,8 +227,10 @@ fn signed_tls_conversation_replays_only_current_requests_and_requires_external_a
                     assert!(!authorized);
                     let request = parse_radius_packet(&latest)?;
                     let reply = authorization.reply();
-                    assert_eq!(reply.radius_identifier, request.identifier);
-                    assert_eq!(reply.request_authenticator, request.authenticator);
+                    assert_eq!(
+                        legacy_header(reply),
+                        (request.identifier, request.authenticator)
+                    );
                     assert_eq!(reply.eap_identifier, prior_eap_id);
                     assert_eq!(
                         authorization.peer_certificate_chain(),
@@ -235,8 +249,7 @@ fn signed_tls_conversation_replays_only_current_requests_and_requires_external_a
                 RadiusEapTlsOutcome::SuccessReady(success) => {
                     assert!(authorized && fragmented_attribute);
                     let reply = success.reply();
-                    assert_eq!(reply.radius_identifier, latest[1]);
-                    assert_eq!(reply.request_authenticator, [latest[1]; 16]);
+                    assert_eq!(legacy_header(reply), (latest[1], [latest[1]; 16]));
                     assert_eq!(reply.eap_identifier, prior_eap_id);
                     assert_eq!(success.protocol_version(), version.version);
                     // MSK is available only after method success and matches the peer.
@@ -472,7 +485,7 @@ fn coordinator_preserves_fatal_tls_alert_for_outer_layer() -> TestResult {
     };
     assert_eq!(error.tls_output().first(), Some(&21)); // TLS Alert record
     let reply = error.reply().ok_or("missing fatal request context")?;
-    assert_eq!(reply.radius_identifier, 1);
+    assert_eq!(legacy_header(reply).0, 1);
     assert_eq!(reply.eap_identifier, request.identifier);
     assert!(server.next_expiry().is_none());
     assert!(
@@ -622,7 +635,7 @@ fn success_preserves_version_and_msk_for_tls12_and_tls13() -> TestResult {
         };
         // Version is exposed for revocation/policy handling.
         assert_eq!(success.protocol_version(), version.version);
-        assert_eq!(success.reply().radius_identifier, latest[1]);
+        assert_eq!(legacy_header(success.reply()).0, latest[1]);
         // MSK matches the peer exporter and the duplicate outcome.
         let msk = server.export_msk(success)?;
         assert_eq!(msk.as_slice(), expected_msk(&client, version)?.as_slice());

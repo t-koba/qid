@@ -1,5 +1,8 @@
 use qid_core::error::QidError;
-use qid_network::{RadiusCode, attrs, server, server::RadiusAccessDecision};
+use qid_network::{
+    RadiusCode, attrs,
+    server::{self, RadiusAccessDecision, RadiusAccessRequest},
+};
 use std::{io, time::Duration};
 use tokio::{net::UdpSocket, process::Command, time::timeout};
 
@@ -59,6 +62,9 @@ async fn serve_fixture(socket: &UdpSocket) -> io::Result<()> {
                             qid_network::server::RadiusAccessRequestContext::Udp(peer)
                         );
                         assert_eq!(name, "radius-fixture");
+                        let RadiusAccessRequest::Legacy(request) = request else {
+                            panic!("expected legacy UDP request");
+                        };
                         match request.identifier {
                             1 => RadiusAccessDecision::Accept {
                                 reply_message: "fixture accepted".into(),

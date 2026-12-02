@@ -55,6 +55,8 @@ pub enum RadiusCode {
     DisconnectRequest,
     DisconnectACK,
     DisconnectNAK,
+    /// Protocol-Error (RFC 7930).
+    ProtocolError,
     Other(u8),
 }
 
@@ -73,6 +75,7 @@ impl RadiusCode {
             Self::DisconnectRequest => 40,
             Self::DisconnectACK => 41,
             Self::DisconnectNAK => 42,
+            Self::ProtocolError => 52,
             Self::Other(code) => code,
         }
     }
@@ -91,6 +94,7 @@ impl RadiusCode {
             40 => Self::DisconnectRequest,
             41 => Self::DisconnectACK,
             42 => Self::DisconnectNAK,
+            52 => Self::ProtocolError,
             other => Self::Other(other),
         }
     }
@@ -238,6 +242,7 @@ pub mod attrs {
     pub const CALLING_STATION_ID: u8 = 31;
     pub const EAP_MESSAGE: u8 = 79;
     pub const MESSAGE_AUTHENTICATOR: u8 = 80;
+    pub const ERROR_CAUSE: u8 = 101;
 }
 
 /// EAP (RFC 3748) frame decoder.

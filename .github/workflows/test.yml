@@ -93,6 +93,33 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo test -p qid-tls --all-features --locked --offline --test wolfssl_tls_pok_interop -- --ignored --nocapture
 
+  radius-v11-peer:
+    name: RADIUS/1.1 Peer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Fetch Rust dependencies for the offline test step
+        run: cargo fetch --locked
+      # FreeRADIUS 3.2.11 and hostap 2.12 are GPL test-only peers: this
+      # repository ships no FreeRADIUS or hostap source, binaries, or product
+      # dependency on them. The ignored Rust test drives the pinned FreeRADIUS
+      # daemon as an outbound RADIUS/1.1 TLS proxy to qidd's production
+      # radius_v11 listener (TLS 1.3, ALPN radius/1.1, pinned outer leaf, no
+      # shared secret) with eapol_test as the supplicant. It checks mapped
+      # Access-Accept with matching MSK/MPPE keys, unmapped Access-Reject, and
+      # bounded failure for missing ALPN and TLS 1.2. This checks only the
+      # pinned peers and this transport; it does not establish generic
+      # RADIUS/1.1, NAS, or Wi-Fi interoperability.
+      - name: Install RADIUS/1.1 peer build prerequisites
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y build-essential curl libpcre3-dev libssl-dev libtalloc-dev nettle-dev pkg-config
+      - name: Verify RADIUS/1.1 with FreeRADIUS and eapol_test
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: bash ci/radius-v11-peer/test.sh
+
   postgres-push:
     name: PostgreSQL Push Storage
     runs-on: ubuntu-latest

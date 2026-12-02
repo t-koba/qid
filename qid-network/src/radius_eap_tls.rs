@@ -19,14 +19,15 @@ use zeroize::Zeroizing;
 use crate::eap_tls::{EapTlsConversation, EapTlsFatal, EapTlsProgress, MIN_FRAGMENT_FRAME_SIZE};
 use crate::server::{
     RadiusAccessDecision, RadiusAccessRequestContext, eap_request_frame, encode_radius_response,
-    verify_radius_access_request,
+    require_radius_v11_access_request, verify_radius_access_request,
 };
 mod mppe;
-pub use mppe::encode_eap_tls_mppe_keys;
+pub use mppe::{encode_eap_tls_mppe_keys, encode_eap_tls_mppe_keys_v11};
 
 use crate::{
     EapCode, EapFrame, EapMethod, RADIUS_HEADER_LEN, RADIUS_MAX_ATTRIBUTE_VALUE_LEN,
-    RADIUS_MAX_PACKET_LEN, RadiusCode, attrs,
+    RADIUS_MAX_PACKET_LEN, RadiusAttribute, RadiusCode, attrs,
+    radius_v11::{encode_radius_v11_packet, parse_radius_v11_packet},
 };
 
 type State = [u8; 32];
@@ -56,9 +57,19 @@ pub struct RadiusEapTlsLimits {
 /// Information needed to reply to the latest authenticated Access-Request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RadiusEapTlsReply {
-    pub radius_identifier: u8,
-    pub request_authenticator: [u8; 16],
+    pub header: RadiusEapTlsReplyHeader,
     pub eap_identifier: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RadiusEapTlsReplyHeader {
+    Legacy {
+        identifier: u8,
+        request_authenticator: [u8; 16],
+    },
+    V11 {
+        token: [u8; 4],
+    },
 }
 
 /// An error from the coordinator. A TLS protocol failure preserves any Rustls
@@ -135,11 +146,22 @@ impl RadiusEapTlsChallenge {
         }
     }
 
-    /// Sign the challenge with the shared secret of the triggering request.
+    pub fn attributes(&self) -> &[(u8, Vec<u8>)] {
+        &self.attributes
+    }
+
+    /// Sign a legacy challenge with the shared secret of the triggering request.
     pub fn encode(&self, shared_secret: &[u8]) -> QidResult<Vec<u8>> {
+        let RadiusEapTlsReplyHeader::Legacy {
+            identifier,
+            request_authenticator,
+        } = self.reply.header
+        else {
+            return Err(bad_request("RADIUS/1.1 challenges are not signed"));
+        };
         encode_radius_response(
-            self.reply.radius_identifier,
-            &self.reply.request_authenticator,
+            identifier,
+            &request_authenticator,
             RadiusCode::AccessChallenge,
             self.attributes.clone(),
             shared_secret,
@@ -287,13 +309,49 @@ impl RadiusEapTlsCoordinator {
         context: RadiusAccessRequestContext,
     ) -> Result<Arc<RadiusEapTlsOutcome>, RadiusEapTlsError> {
         let (packet, wire) = verify_radius_access_request(bytes, shared_secret)?;
-        let frame = eap_request_frame(&packet)?
+        self.handle_access_request(
+            &packet.attributes,
+            wire,
+            RadiusEapTlsReplyHeader::Legacy {
+                identifier: packet.identifier,
+                request_authenticator: packet.authenticator,
+            },
+            context,
+        )
+    }
+
+    /// Process a RADIUS/1.1 Access-Request after TLS client authentication and pinning.
+    pub fn handle_v11_access_request_bytes(
+        &mut self,
+        bytes: &[u8],
+        context: RadiusAccessRequestContext,
+    ) -> Result<Arc<RadiusEapTlsOutcome>, RadiusEapTlsError> {
+        let mut packet = parse_radius_v11_packet(bytes)?;
+        require_radius_v11_access_request(packet.code, context)?;
+        packet.ignore_message_authenticator();
+        // Ignored fields must not affect the identity of an exact EAP replay.
+        let wire = encode_radius_v11_packet(&packet)?;
+        self.handle_access_request(
+            &packet.attributes,
+            &wire,
+            RadiusEapTlsReplyHeader::V11 {
+                token: packet.token,
+            },
+            context,
+        )
+    }
+
+    fn handle_access_request(
+        &mut self,
+        attributes: &[RadiusAttribute<'_>],
+        wire: &[u8],
+        header: RadiusEapTlsReplyHeader,
+        context: RadiusAccessRequestContext,
+    ) -> Result<Arc<RadiusEapTlsOutcome>, RadiusEapTlsError> {
+        let frame = eap_request_frame(attributes)?
             .filter(|frame| frame.code == EapCode::Response)
             .ok_or_else(|| bad_request("expected RADIUS EAP-Response"))?;
-        let mut states = packet
-            .attributes
-            .iter()
-            .filter(|attr| attr.kind == attrs::STATE);
+        let mut states = attributes.iter().filter(|attr| attr.kind == attrs::STATE);
         let state = states
             .next()
             .map(|attr| {
@@ -306,8 +364,7 @@ impl RadiusEapTlsCoordinator {
         let now = Instant::now();
         self.expire_at(now);
         let reply = RadiusEapTlsReply {
-            radius_identifier: packet.identifier,
-            request_authenticator: packet.authenticator,
+            header,
             eap_identifier: frame.identifier,
         };
         let Some(state) = state else {
@@ -322,7 +379,10 @@ impl RadiusEapTlsCoordinator {
         };
         let id = *self.tokens.get(&state).ok_or_else(unknown_state)?;
         let session = &self.sessions[&id];
-        if session.initial.0 != context {
+        if session.initial.0 != context
+            || std::mem::discriminant(&session.latest.reply.header)
+                != std::mem::discriminant(&header)
+        {
             return Err(unknown_state().into());
         }
         if session.outstanding != Some(state) {

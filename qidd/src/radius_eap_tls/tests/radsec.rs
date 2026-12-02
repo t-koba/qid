@@ -26,6 +26,7 @@ fn transport_config(
     let limits = aaa.radius_tls_connection_limits;
     Ok(RadiusTlsServerConfig {
         bind_address: addr.to_string(),
+        profile: aaa.radius_tls_profile,
         certificate_der: server.der().to_vec(),
         private_key_der: key.serialize_der(),
         client_ca_certificate_der: ca.der().to_vec(),
@@ -41,18 +42,29 @@ fn transport_config(
 async fn connect(
     addr: SocketAddr,
     ca: &Certificate,
+    identity: &Identity,
+) -> anyhow::Result<TlsStream<TcpStream>> {
+    // TLS 1.2 makes client receipt of the server's Finished follow client authentication.
+    connect_with_tls(addr, ca, identity, &TLS12, None).await
+}
+
+async fn connect_with_tls(
+    addr: SocketAddr,
+    ca: &Certificate,
     Identity(cert, key): &Identity,
+    version: &'static SupportedProtocolVersion,
+    alpn: Option<&[u8]>,
 ) -> anyhow::Result<TlsStream<TcpStream>> {
     let mut roots = RootCertStore::empty();
     roots.add(ca.der().clone())?;
-    let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
-        // TLS 1.2 makes client receipt of the server's Finished follow client authentication.
-        .with_protocol_versions(&[&TLS12])?
+    let mut config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_protocol_versions(&[version])?
         .with_root_certificates(roots)
         .with_client_auth_cert(
             vec![cert.der().clone()],
             PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
         )?;
+    config.alpn_protocols = alpn.into_iter().map(<[u8]>::to_vec).collect();
     let connector = TlsConnector::from(Arc::new(config));
     Ok(timeout(IO_TIMEOUT, async {
         connector
@@ -101,7 +113,7 @@ async fn radsec_requires_pinned_leaves_and_authorizes_non_eap() -> anyhow::Resul
     let server = tokio::spawn(serve_radsec(
         config,
         tcp,
-        SECRET.to_vec(),
+        Some(SECRET.to_vec()),
         authorizer,
         None,
         shutdown,
@@ -129,6 +141,12 @@ async fn radsec_requires_pinned_leaves_and_authorizes_non_eap() -> anyhow::Resul
             expected
         );
     }
+    let mut tls13 = connect_with_tls(addr, ca, mapped, &TLS13, Some(b"radius/1.1")).await?;
+    assert_eq!(tls13.get_ref().1.alpn_protocol(), None);
+    assert_eq!(
+        verify(&accept, &exchange_tls(&mut tls13, &accept).await?)?.code,
+        RadiusCode::AccessAccept,
+    );
     let mut forged = accept;
     *forged.last_mut().context("signed request")? ^= 1;
     stream.write_all(&forged).await?;
@@ -139,6 +157,138 @@ async fn radsec_requires_pinned_leaves_and_authorizes_non_eap() -> anyhow::Resul
     ));
     stop.send(()).ok();
     server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn radsec_v11_requires_tls13_and_alpn() -> anyhow::Result<()> {
+    let mut config = crate::tests::minimal_config();
+    let realm = &mut config.realms[0];
+    realm.protocols.network_aaa.radius_tls_profile = RadiusTlsProfile::RadiusV11;
+    let pki = issue_pki("localhost")?;
+    let [Identity(ca, _), _, peer] = &pki;
+    let tcp = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = tcp.local_addr()?;
+    let config = transport_config(addr, &pki, realm, &[peer])?;
+    let (stop, shutdown) = oneshot::channel();
+    let server = tokio::spawn(run_radius_over_tls_server_with_listener(
+        config,
+        tcp,
+        |_, packet| async { Ok(Some(packet)) },
+        shutdown,
+    ));
+    let alpn = &b"radius/1.1"[..];
+    for (version, offered, alert) in [
+        (&TLS12, alpn, rustls::AlertDescription::ProtocolVersion),
+        (
+            &TLS13,
+            &b"radius/1.0"[..],
+            rustls::AlertDescription::NoApplicationProtocol,
+        ),
+    ] {
+        let error = connect_with_tls(addr, ca, peer, version, Some(offered))
+            .await
+            .unwrap_err();
+        let tls_error = error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            .and_then(|source| source.downcast_ref::<rustls::Error>());
+        assert_eq!(
+            tls_error,
+            Some(&rustls::Error::AlertReceived(alert)),
+            "{error:#}"
+        );
+    }
+    let mut stream = connect_with_tls(addr, ca, peer, &TLS13, None).await?;
+    assert_eq!(stream.get_ref().1.alpn_protocol(), None);
+    match timeout(IO_TIMEOUT, stream.read(&mut [0])).await? {
+        Ok(0) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {}
+        result => anyhow::bail!("expected stream closure without ALPN, got {result:?}"),
+    }
+    stop.send(()).ok();
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn radsec_v11_access_uses_neither_a_secret_nor_message_authenticator() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db_dir = test_db_dir()?;
+    let mut config = crate::tests::minimal_config();
+    config.profile = crate::DeploymentProfile::NetworkAaa;
+    let realm = &mut config.realms[0];
+    let pki = issue_pki("localhost")?;
+    let [Identity(ca, _), _, peer] = &pki;
+    let probe = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = probe.local_addr()?;
+    configure_radsec_only(dir.path(), realm, addr, &pki, None)?;
+    realm.protocols.network_aaa.radius_tls_profile = RadiusTlsProfile::RadiusV11;
+    let repo = provision_repo(db_dir.path(), realm).await?;
+    drop(probe);
+    let listeners = crate::start_network_aaa_listeners(&config, repo).await?;
+    let alpn = Some(&b"radius/1.1"[..]);
+    let mut stream = connect_with_tls(addr, ca, peer, &TLS13, alpn).await?;
+    assert_eq!(stream.get_ref().1.alpn_protocol(), alpn);
+    // Accounting is unsupported, but RFC 9765 §6.1 requires a reply on this stream.
+    let mut accounting = request_v11(USER, 2, None, &[], false)?;
+    accounting[0] = RadiusCode::AccountingRequest.as_byte();
+    let response = exchange_tls(&mut stream, &accounting).await?;
+    let error = verify_v11(&accounting, &response)?;
+    assert_eq!(response[0], 52);
+    assert_eq!(error.code, RadiusCode::ProtocolError);
+    let [cause] = error.attributes.as_slice() else {
+        anyhow::bail!("expected only Error-Cause in the Protocol-Error response");
+    };
+    assert_eq!(cause.kind, 101);
+    assert_eq!(cause.value, 506u32.to_be_bytes());
+    for (user, id, bogus_mac, code) in [
+        (USER, 3, false, RadiusCode::AccessAccept),
+        (USER, 4, true, RadiusCode::AccessAccept),
+        (&b"unknown"[..], 5, false, RadiusCode::AccessReject),
+    ] {
+        let wire = request_v11(user, id, None, &[], bogus_mac)?;
+        let response = exchange_tls(&mut stream, &wire).await?;
+        assert_eq!(verify_v11(&wire, &response)?.code, code);
+    }
+    for listener in listeners {
+        listener.send(()).ok();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn radsec_v11_eap_tls_uses_explicit_leaf_mapping_and_raw_mppe_keys() -> anyhow::Result<()> {
+    for mapped in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let db_dir = test_db_dir()?;
+        let mut config = crate::tests::minimal_config();
+        config.profile = crate::DeploymentProfile::NetworkAaa;
+        let realm = &mut config.realms[0];
+        let tls = configure(dir.path(), realm, &TLS13, mapped)?;
+        // The pinned outer NAS leaf is not the EAP user leaf.
+        let pki = issue_pki("localhost")?;
+        let [Identity(ca, _), _, peer] = &pki;
+        let probe = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let addr = probe.local_addr()?;
+        configure_radsec_only(dir.path(), realm, addr, &pki, None)?;
+        realm.protocols.network_aaa.radius_tls_profile = RadiusTlsProfile::RadiusV11;
+        let repo = provision_repo(db_dir.path(), realm).await?;
+        drop(probe);
+        let listeners = crate::start_network_aaa_listeners(&config, repo).await?;
+        let mut stream = connect_with_tls(addr, ca, peer, &TLS13, Some(b"radius/1.1")).await?;
+        drive_eap_tls(
+            tls,
+            &TLS13,
+            mapped,
+            RadiusTlsProfile::RadiusV11,
+            async |wire| exchange_tls(&mut stream, wire).await,
+        )
+        .await?;
+        for listener in listeners {
+            listener.send(()).ok();
+        }
+    }
     Ok(())
 }
 
@@ -164,7 +314,13 @@ async fn radsec_only_listener_authorizes_eap_tls_without_udp_bind() -> anyhow::R
     let [Identity(ca, _), _, peer] = &pki;
     let probe = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = probe.local_addr()?;
-    configure_radsec_only(dir.path(), realm, addr, &pki, std::str::from_utf8(SECRET)?)?;
+    configure_radsec_only(
+        dir.path(),
+        realm,
+        addr,
+        &pki,
+        Some(std::str::from_utf8(SECRET)?),
+    )?;
     let repo = provision_repo(db_dir.path(), realm).await?;
     drop(probe);
     let listeners = crate::start_network_aaa_listeners(&config, repo).await?;
@@ -174,7 +330,7 @@ async fn radsec_only_listener_authorizes_eap_tls_without_udp_bind() -> anyhow::R
         verify(&non_eap, &exchange_tls(&mut stream, &non_eap).await?)?.code,
         RadiusCode::AccessReject,
     );
-    drive_eap_tls(tls, &TLS13, true, async |wire| {
+    drive_eap_tls(tls, &TLS13, true, RadiusTlsProfile::Rfc6614, async |wire| {
         exchange_tls(&mut stream, wire).await
     })
     .await?;
@@ -208,8 +364,7 @@ async fn radsec_eap_challenge_success_and_replay_are_bound_to_the_tls_leaf() -> 
     let (stop_udp, udp_shutdown) = oneshot::channel();
     let (stop_tls, tls_shutdown) = oneshot::channel();
     let coordinator = tokio::spawn(runtime.serve(
-        Some(udp),
-        SECRET.to_vec(),
+        Some((udp, SECRET.to_vec())),
         authorizer.clone(),
         repo,
         Some(rx),
@@ -218,7 +373,7 @@ async fn radsec_eap_challenge_success_and_replay_are_bound_to_the_tls_leaf() -> 
     let server = tokio::spawn(serve_radsec(
         config,
         tcp,
-        SECRET.to_vec(),
+        Some(SECRET.to_vec()),
         authorizer,
         Some(tx),
         tls_shutdown,
@@ -226,7 +381,7 @@ async fn radsec_eap_challenge_success_and_replay_are_bound_to_the_tls_leaf() -> 
     let mut a = connect(addr, ca, peer_a).await?;
     let mut b = connect(addr, ca, &peer_b).await?;
     let mut first_accept = None;
-    let terminal = drive_eap_tls(tls, &TLS13, true, async |wire| {
+    let terminal = drive_eap_tls(tls, &TLS13, true, RadiusTlsProfile::Rfc6614, async |wire| {
         if wire[1] == 4 {
             // B has a trusted, pinned certificate and valid RADIUS MAC, but not A's State.
             assert_silent(&mut b, wire).await?;
@@ -281,7 +436,7 @@ async fn radsec_enforces_connection_cap() -> anyhow::Result<()> {
     let server = tokio::spawn(serve_radsec(
         tls,
         tcp,
-        SECRET.to_vec(),
+        Some(SECRET.to_vec()),
         Arc::new(|_, _, _| RadiusAccessDecision::Reject {
             reply_message: "unused".into(),
         }),
@@ -312,7 +467,7 @@ async fn radsec_expires_incomplete_tls_handshakes() -> anyhow::Result<()> {
     let server = tokio::spawn(serve_radsec(
         tls,
         tcp,
-        SECRET.to_vec(),
+        Some(SECRET.to_vec()),
         Arc::new(|_, _, _| RadiusAccessDecision::Reject {
             reply_message: "unused".into(),
         }),
@@ -352,7 +507,7 @@ async fn radsec_reclaims_stalled_authenticated_streams() -> anyhow::Result<()> {
         let server = tokio::spawn(serve_radsec(
             tls,
             tcp,
-            SECRET.to_vec(),
+            Some(SECRET.to_vec()),
             Arc::new(|_, _, _| RadiusAccessDecision::Reject {
                 reply_message: "test policy".into(),
             }),

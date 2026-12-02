@@ -1536,6 +1536,15 @@ impl RealmConfig {
                     ),
                 })?;
         }
+        if !network_aaa.radius_tls && network_aaa.radius_tls_profile != RadiusTlsProfile::default()
+        {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {} protocols.network_aaa.radius_tls_profile requires radius_tls to be enabled",
+                    self.id
+                ),
+            });
+        }
         network_aaa.radius_tls_client_pins(&self.id)?;
         network_aaa.validate_radius_tls_connection_limits(&self.id)?;
         network_aaa.eap_tls_material(&self.id)?;

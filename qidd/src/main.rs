@@ -8,7 +8,8 @@ use axum::{
 };
 use clap::Parser;
 use qid_core::config::{
-    DeploymentProfile, QidConfig, StaticClientConfig, effective_hsts_config, public_url_scheme,
+    DeploymentProfile, QidConfig, RadiusTlsProfile, StaticClientConfig, effective_hsts_config,
+    public_url_scheme,
 };
 use qid_core::jwt::Signer;
 use qid_core::models::{Client, PolicyBundle};
@@ -588,12 +589,13 @@ async fn start_network_aaa_listeners(
                 realm.id
             );
         }
-        let shared_secret = network_aaa
-            .shared_secret
-            .as_deref()
-            .context("network-aaa shared_secret is required")?
-            .as_bytes()
-            .to_vec();
+        let shared_secret = || {
+            network_aaa
+                .shared_secret
+                .as_deref()
+                .map(|secret| secret.as_bytes().to_vec())
+                .context("network-aaa shared_secret is required for legacy RADIUS")
+        };
         let authorizer = build_radius_authorizer(repo.clone(), &realm.id, network_aaa.eap_tls)
             .await
             .with_context(|| format!("failed to build RADIUS authorizer for realm {}", realm.id))?;
@@ -610,6 +612,7 @@ async fn start_network_aaa_listeners(
         };
 
         let auth_socket = if network_aaa.radius {
+            let secret = shared_secret()?;
             let auth_bind = parse_network_bind(
                 network_aaa.radius_authentication_bind.as_deref(),
                 "radius_authentication_bind",
@@ -624,14 +627,13 @@ async fn start_network_aaa_listeners(
                     )
                 })?;
             info!(realm = %realm.id, bind = %auth_bind, "starting RADIUS authentication listener");
-            Some(socket)
+            Some((socket, secret))
         } else {
             None
         };
         if eap_tls.is_some() || auth_socket.is_some() {
             let (auth_tx, auth_rx) = oneshot::channel();
             shutdown_senders.push(auth_tx);
-            let auth_secret = shared_secret.clone();
             let auth_realm = realm.id.clone();
             let auth_repo = repo.clone();
             let auth_authorizer = authorizer.clone();
@@ -641,14 +643,13 @@ async fn start_network_aaa_listeners(
                     eap_tls
                         .serve(
                             auth_socket,
-                            auth_secret,
                             auth_authorizer,
                             auth_repo,
                             radsec_eap_rx,
                             auth_rx,
                         )
                         .await;
-                } else if let Some(auth_socket) = auth_socket
+                } else if let Some((auth_socket, auth_secret)) = auth_socket
                     && let Err(error) =
                         qid_network::server::run_radius_server_with_socket_and_cache_config(
                             auth_socket,
@@ -665,6 +666,7 @@ async fn start_network_aaa_listeners(
         }
 
         if network_aaa.accounting {
+            let accounting_secret = shared_secret()?;
             let accounting_bind = parse_network_bind(
                 network_aaa.accounting_bind.as_deref(),
                 "accounting_bind",
@@ -680,7 +682,6 @@ async fn start_network_aaa_listeners(
                 })?;
             let (accounting_tx, accounting_rx) = oneshot::channel();
             shutdown_senders.push(accounting_tx);
-            let accounting_secret = shared_secret.clone();
             let accounting_realm = realm.id.clone();
             tokio::spawn(async move {
                 info!(realm = %accounting_realm, bind = %accounting_bind, "starting RADIUS accounting listener");
@@ -697,6 +698,7 @@ async fn start_network_aaa_listeners(
         }
 
         if network_aaa.coa {
+            let coa_secret = shared_secret()?;
             let coa_bind =
                 parse_network_bind(network_aaa.coa_bind.as_deref(), "coa_bind", &realm.id)?;
             let coa_socket = tokio::net::UdpSocket::bind(coa_bind)
@@ -706,7 +708,6 @@ async fn start_network_aaa_listeners(
                 })?;
             let (coa_tx, coa_rx) = oneshot::channel();
             shutdown_senders.push(coa_tx);
-            let coa_secret = shared_secret.clone();
             let coa_realm = realm.id.clone();
             tokio::spawn(async move {
                 info!(realm = %coa_realm, bind = %coa_bind, "starting RADIUS CoA listener");
@@ -755,6 +756,7 @@ async fn start_network_aaa_listeners(
             let limits = network_aaa.radius_tls_connection_limits;
             let tls_config = qid_network::radius_tls::RadiusTlsServerConfig {
                 bind_address: tls_bind.clone(),
+                profile: network_aaa.radius_tls_profile,
                 certificate_der,
                 private_key_der,
                 client_ca_certificate_der,
@@ -768,12 +770,16 @@ async fn start_network_aaa_listeners(
             qid_network::radius_tls::validate_radius_tls_server_config(&tls_config).with_context(
                 || format!("invalid RADIUS/TLS configuration for realm {}", realm.id),
             )?;
+            let legacy_secret = match tls_config.profile {
+                RadiusTlsProfile::Rfc6614 => Some(shared_secret()?),
+                RadiusTlsProfile::RadiusV11 => None,
+            };
             tokio::spawn(async move {
                 info!(realm = %tls_realm, bind = %tls_bind, "starting RADIUS/TLS listener");
                 if let Err(error) = radius_eap_tls::serve_radsec(
                     tls_config,
                     tls_listener,
-                    shared_secret,
+                    legacy_secret,
                     authorizer,
                     radsec_eap_tx,
                     tls_rx,
@@ -803,37 +809,38 @@ async fn build_radius_authorizer(
             allowed_subjects.insert(email);
         }
     }
+    use qid_network::server::{RadiusAccessDecision, RadiusAccessRequest, attrs};
+
     Ok(Arc::new(move |_, user_name, request| {
-        let has_message_authenticator = request
-            .attributes
-            .iter()
-            .any(|attr| attr.kind == qid_network::server::attrs::MESSAGE_AUTHENTICATOR);
-        if !has_message_authenticator {
-            return qid_network::server::RadiusAccessDecision::Reject {
+        let attributes = request.attributes();
+        if matches!(request, RadiusAccessRequest::Legacy(_))
+            && !attributes
+                .iter()
+                .any(|attr| attr.kind == attrs::MESSAGE_AUTHENTICATOR)
+        {
+            return RadiusAccessDecision::Reject {
                 reply_message: "RADIUS Access-Request requires Message-Authenticator".to_string(),
             };
         }
-
-        let has_eap = request
-            .attributes
+        let has_eap = attributes
             .iter()
-            .any(|attr| attr.kind == qid_network::server::attrs::EAP_MESSAGE);
+            .any(|attr| attr.kind == attrs::EAP_MESSAGE);
         if has_eap || require_eap_tls {
-            return qid_network::server::RadiusAccessDecision::Reject {
+            return RadiusAccessDecision::Reject {
                 reply_message: "EAP method authentication is not implemented".to_string(),
             };
         }
 
-        // The wire handler has already verified Message-Authenticator with the
-        // shared secret. This non-EAP policy trusts that RADIUS client to assert
+        // The transport has verified the legacy Message-Authenticator or a
+        // pinned RADIUS/1.1 TLS leaf. This policy trusts that client to assert
         // the subject; it does not verify User-Password or another user secret.
         if allowed_subjects.contains(user_name) {
-            qid_network::server::RadiusAccessDecision::Accept {
+            RadiusAccessDecision::Accept {
                 reply_message: "access accepted by directory authority".to_string(),
                 session_timeout_seconds: Some(3600),
             }
         } else {
-            qid_network::server::RadiusAccessDecision::Reject {
+            RadiusAccessDecision::Reject {
                 reply_message: "subject is not present in directory authority".to_string(),
             }
         }
@@ -3045,7 +3052,11 @@ mod tests {
             attributes: Vec::new(),
         };
         assert!(matches!(
-            authorizer(RADIUS_TEST_CONTEXT, "alice@example.com", &unauthenticated),
+            authorizer(
+                RADIUS_TEST_CONTEXT,
+                "alice@example.com",
+                qid_network::server::RadiusAccessRequest::Legacy(&unauthenticated)
+            ),
             qid_network::server::RadiusAccessDecision::Reject { .. }
         ));
 
@@ -3061,7 +3072,9 @@ mod tests {
             authorizer(
                 RADIUS_TEST_CONTEXT,
                 "alice@example.com",
-                &request_with_message_authenticator
+                qid_network::server::RadiusAccessRequest::Legacy(
+                    &request_with_message_authenticator
+                )
             ),
             qid_network::server::RadiusAccessDecision::Accept { .. }
         ));
@@ -3069,7 +3082,9 @@ mod tests {
             authorizer(
                 RADIUS_TEST_CONTEXT,
                 "mallory@example.com",
-                &request_with_message_authenticator
+                qid_network::server::RadiusAccessRequest::Legacy(
+                    &request_with_message_authenticator
+                )
             ),
             qid_network::server::RadiusAccessDecision::Reject { .. }
         ));
@@ -3111,7 +3126,11 @@ mod tests {
             ],
         };
         assert!(matches!(
-            authorizer(RADIUS_TEST_CONTEXT, "alice@example.com", &request),
+            authorizer(
+                RADIUS_TEST_CONTEXT,
+                "alice@example.com",
+                qid_network::server::RadiusAccessRequest::Legacy(&request)
+            ),
             qid_network::server::RadiusAccessDecision::Reject { .. }
         ));
     }

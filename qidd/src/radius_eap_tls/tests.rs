@@ -11,7 +11,10 @@ use qid_core::{
 };
 use qid_network::{
     EapMethod, RADIUS_MAX_ATTRIBUTE_VALUE_LEN, RADIUS_MAX_PACKET_LEN, RadiusAttribute,
-    RadiusPacket, eap_tls::EapTlsPacket, encode_radius_packet, parse_eap_frame,
+    RadiusPacket,
+    eap_tls::EapTlsPacket,
+    encode_radius_packet, parse_eap_frame,
+    radius_v11::{RadiusV11Packet, encode_radius_v11_packet},
 };
 use qid_storage::{RealmRepository, UserRepository};
 use rcgen::{
@@ -28,6 +31,8 @@ use super::*;
 
 #[cfg(target_os = "linux")]
 mod ocsp_peer;
+#[cfg(target_os = "linux")]
+mod radius_v11_peer;
 mod radsec;
 #[cfg(target_os = "linux")]
 mod radsec_peer;
@@ -40,7 +45,11 @@ fn request(id: u8, state: Option<&[u8]>, eap: &[u8]) -> Vec<u8> {
     request_for(USER, id, state, eap)
 }
 
-fn request_for(user: &[u8], id: u8, state: Option<&[u8]>, eap: &[u8]) -> Vec<u8> {
+fn request_attributes<'a>(
+    user: &'a [u8],
+    state: Option<&'a [u8]>,
+    eap: &'a [u8],
+) -> Vec<RadiusAttribute<'a>> {
     let mut attributes = vec![RadiusAttribute {
         kind: attrs::USER_NAME,
         value: user,
@@ -58,6 +67,11 @@ fn request_for(user: &[u8], id: u8, state: Option<&[u8]>, eap: &[u8]) -> Vec<u8>
                 value,
             }),
     );
+    attributes
+}
+
+fn request_for(user: &[u8], id: u8, state: Option<&[u8]>, eap: &[u8]) -> Vec<u8> {
+    let mut attributes = request_attributes(user, state, eap);
     attributes.push(RadiusAttribute {
         kind: attrs::MESSAGE_AUTHENTICATOR,
         value: &[0; 16],
@@ -72,6 +86,44 @@ fn request_for(user: &[u8], id: u8, state: Option<&[u8]>, eap: &[u8]) -> Vec<u8>
     let signed = mac(&wire);
     wire[offset..].copy_from_slice(&signed);
     wire
+}
+
+fn request_v11(
+    user: &[u8],
+    id: u8,
+    state: Option<&[u8]>,
+    eap: &[u8],
+    bogus_mac: bool,
+) -> QidResult<Vec<u8>> {
+    let mut attributes = request_attributes(user, state, eap);
+    if bogus_mac {
+        attributes.push(RadiusAttribute {
+            kind: attrs::MESSAGE_AUTHENTICATOR,
+            value: &[0x7c; 16],
+        });
+    }
+    let mut wire = encode_radius_v11_packet(&RadiusV11Packet {
+        code: RadiusCode::AccessRequest,
+        token: [0xff, id, 0, 0x80],
+        attributes,
+    })?;
+    wire[1] = 0xff;
+    wire[8..20].fill(0x9a);
+    Ok(wire)
+}
+
+fn verify_v11<'a>(request: &[u8], response: &'a [u8]) -> anyhow::Result<RadiusV11Packet<'a>> {
+    let packet = parse_radius_v11_packet(response)?;
+    assert_eq!(packet.token, request[4..8]);
+    assert_eq!(response[1], 0);
+    assert_eq!(response[8..20], [0; 12]);
+    assert!(
+        packet
+            .attributes
+            .iter()
+            .all(|a| a.kind != attrs::MESSAGE_AUTHENTICATOR)
+    );
+    Ok(packet)
 }
 
 fn mac(wire: &[u8]) -> [u8; 16] {
@@ -188,7 +240,7 @@ fn configure_radsec_only(
     realm: &mut RealmConfig,
     addr: SocketAddr,
     [Identity(ca, _), Identity(server, key), Identity(peer, _)]: &[Identity; 3],
-    secret: &str,
+    secret: Option<&str>,
 ) -> anyhow::Result<()> {
     let aaa = &mut realm.protocols.network_aaa;
     aaa.radius = false;
@@ -196,7 +248,7 @@ fn configure_radsec_only(
     aaa.eap = true;
     aaa.radius_tls = true;
     aaa.radius_tls_bind = Some(addr.to_string());
-    aaa.shared_secret = Some(secret.into());
+    aaa.shared_secret = secret.map(str::to_owned);
     aaa.radius_tls_certificate_path = write_pem(dir, "radsec-server.pem", server.pem())?;
     aaa.radius_tls_private_key_path = write_pem(dir, "radsec-server-key.pem", key.serialize_pem())?;
     aaa.radius_tls_client_ca_path = write_pem(dir, "radsec-ca.pem", ca.pem())?;
@@ -308,8 +360,7 @@ async fn drive_tls(
     socket.connect(server.local_addr()?).await?;
     let (stop, shutdown) = oneshot::channel();
     let listener = tokio::spawn(runtime.serve(
-        Some(server),
-        SECRET.to_vec(),
+        Some((server, SECRET.to_vec())),
         authorizer,
         repo,
         None,
@@ -330,36 +381,63 @@ async fn drive_tls(
     let mut forged = request(2, None, IDENTITY);
     *forged.last_mut().context("signed request")? ^= 1;
     socket.send(&forged).await?;
-    let result = drive_eap_tls(tls, version, mapped && !storage_error, async |wire| {
-        let response = exchange(&socket, wire).await?;
-        if parse_radius_packet(&response)?.code == RadiusCode::AccessAccept {
-            ensure!(
-                exchange(&socket, wire).await? == response,
-                "UDP terminal Access-Accept replay changed"
-            );
-        }
-        Ok(response)
-    })
+    let result = drive_eap_tls(
+        tls,
+        version,
+        mapped && !storage_error,
+        RadiusTlsProfile::Rfc6614,
+        async |wire| {
+            let response = exchange(&socket, wire).await?;
+            if parse_radius_packet(&response)?.code == RadiusCode::AccessAccept {
+                ensure!(
+                    exchange(&socket, wire).await? == response,
+                    "UDP terminal Access-Accept replay changed"
+                );
+            }
+            Ok(response)
+        },
+    )
     .await;
     stop.send(()).ok();
     listener.await?;
     result.map(|_| ())
 }
 
+fn decode_access_reply<'a>(
+    profile: RadiusTlsProfile,
+    request: &[u8],
+    response: &'a [u8],
+) -> anyhow::Result<(RadiusCode, Vec<RadiusAttribute<'a>>)> {
+    Ok(match profile {
+        RadiusTlsProfile::Rfc6614 => {
+            let packet = verify(request, response)?;
+            (packet.code, packet.attributes)
+        }
+        RadiusTlsProfile::RadiusV11 => {
+            let packet = verify_v11(request, response)?;
+            (packet.code, packet.attributes)
+        }
+    })
+}
+
 async fn drive_eap_tls(
     mut tls: ClientConnection,
     version: &'static SupportedProtocolVersion,
     accepted: bool,
+    profile: RadiusTlsProfile,
     mut exchange: impl AsyncFnMut(&[u8]) -> anyhow::Result<Vec<u8>>,
 ) -> anyhow::Result<Vec<u8>> {
     let mut last_eap_id = IDENTITY[1];
-    let mut latest = request(3, None, IDENTITY);
+    let make_request = |id, state: Option<&[u8]>, eap: &[u8]| match profile {
+        RadiusTlsProfile::Rfc6614 => Ok(request(id, state, eap)),
+        RadiusTlsProfile::RadiusV11 => request_v11(USER, id, state, eap, id % 2 == 0),
+    };
+    let mut latest = make_request(3, None, IDENTITY)?;
     for radius_id in 4..16 {
         let bytes = exchange(&latest).await?;
-        let reply = verify(&latest, &bytes)?;
+        let (code, attributes) = decode_access_reply(profile, &latest, &bytes)?;
         let values = |kind| {
-            reply
-                .attributes
+            attributes
                 .iter()
                 .filter(move |attr| attr.kind == kind)
                 .map(|attr| attr.value)
@@ -371,12 +449,12 @@ async fn drive_eap_tls(
                 .collect::<Vec<_>>(),
         )?;
         let keys: Vec<_> = values(attrs::VENDOR_SPECIFIC).collect();
-        if reply.code != RadiusCode::AccessChallenge {
+        if code != RadiusCode::AccessChallenge {
             assert_eq!(eap.identifier, last_eap_id);
             assert_eq!(eap.length, 4);
             assert_eq!(values(attrs::STATE).count(), 0);
             if accepted {
-                assert_eq!(reply.code, RadiusCode::AccessAccept);
+                assert_eq!(code, RadiusCode::AccessAccept);
                 assert_eq!(eap.code, EapCode::Success);
                 let mut msk = [0; 128];
                 if version.version == TLS13.version {
@@ -391,15 +469,27 @@ async fn drive_eap_tls(
                 } else {
                     tls.export_keying_material(&mut msk, b"client EAP encryption", None)?;
                 }
-                verify_keys(&keys, &latest, &msk[..64]);
+                match profile {
+                    RadiusTlsProfile::Rfc6614 => verify_keys(&keys, &latest, &msk[..64]),
+                    RadiusTlsProfile::RadiusV11 => {
+                        assert_eq!(keys.len(), 2);
+                        for ((&attr, key), kind) in
+                            keys.iter().zip(msk[..64].chunks_exact(32)).zip([17, 16])
+                        {
+                            assert_eq!(attr.len(), 38);
+                            assert_eq!(attr[..6], [0, 0, 1, 55, kind, 34]);
+                            assert_eq!(&attr[6..], key);
+                        }
+                    }
+                }
             } else {
-                assert_eq!(reply.code, RadiusCode::AccessReject);
+                assert_eq!(code, RadiusCode::AccessReject);
                 assert_eq!(eap.code, EapCode::Failure);
                 assert!(keys.is_empty());
                 // Denial releases admission immediately, not only after expiry.
-                let next = request(radius_id, None, IDENTITY);
+                let next = make_request(radius_id, None, IDENTITY)?;
                 assert_eq!(
-                    verify(&next, &exchange(&next).await?)?.code,
+                    decode_access_reply(profile, &next, &exchange(&next).await?)?.0,
                     RadiusCode::AccessChallenge
                 );
             }
@@ -447,7 +537,7 @@ async fn drive_eap_tls(
         eap_wire.push(EapMethod::Tls.as_byte());
         eap_wire.extend(response.method_data);
         last_eap_id = eap.identifier;
-        latest = request(radius_id, Some(state), &eap_wire);
+        latest = make_request(radius_id, Some(state), &eap_wire)?;
     }
     anyhow::bail!("TLS exchange did not terminate")
 }
@@ -554,6 +644,9 @@ async fn non_eap_requests_do_not_serialize_the_listener() -> anyhow::Result<()> 
     let entered_auth = Arc::clone(&entered);
     let release_auth = Arc::clone(&release);
     let blocking: RadiusAccessAuthorizer = Arc::new(move |_, _, request| {
+        let qid_network::server::RadiusAccessRequest::Legacy(request) = request else {
+            panic!("expected legacy UDP request");
+        };
         let first_for_identifier = entered_auth
             .lock()
             .expect("concurrency test request set")
@@ -576,8 +669,7 @@ async fn non_eap_requests_do_not_serialize_the_listener() -> anyhow::Result<()> 
     let server_addr = server.local_addr()?;
     let (stop, shutdown) = oneshot::channel();
     let listener = tokio::spawn(runtime.serve(
-        Some(server),
-        SECRET.to_vec(),
+        Some((server, SECRET.to_vec())),
         blocking,
         repo,
         None,

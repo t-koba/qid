@@ -80,7 +80,7 @@ async fn independent_radsec_peer() -> anyhow::Result<()> {
     write_identity(dir, "unpinned", &unpinned)?;
     let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let backend = probe.local_addr()?;
-    configure_radsec_only(dir, realm, backend, &outer, RADSEC_SECRET)?;
+    configure_radsec_only(dir, realm, backend, &outer, Some(RADSEC_SECRET))?;
     let repo = provision_repo(db_dir.path(), realm).await?;
 
     // The current-thread runtime keeps the scoped subscriber active in the

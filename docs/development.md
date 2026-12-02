@@ -388,6 +388,42 @@ configuration, and this EAP-TLS setup. It does not establish generic RadSec, NAS
 or Wi-Fi interoperability, or cover accounting, CoA, or revocation. Neither peer
 is shipped or required at runtime.
 
+## Independent RADIUS/1.1 Peer
+
+In the Linux `radius-v11-peer` CI job, `ci/radius-v11-peer/test.sh` builds the
+[FreeRADIUS 3.2.11 release](https://freeradius.org/ftp/pub/freeradius/freeradius-server-3.2.11.tar.gz)
+(SHA-256 `6cc6be535ca33ad13080b7d4114b75f810a946f11ae0788f54557a271066b114`)
+with `--with-radiusv11` (verified via `WITH_RADIUSV11`) and the same pinned
+hostap 2.12 OpenSSL `eapol_test` described above. The script verifies both
+checksums before extraction. With the Linux build prerequisites above, plus
+`libtalloc-dev`, `libpcre3-dev`, `nettle-dev`, and `pkg-config`, run:
+
+```bash
+bash ci/radius-v11-peer/test.sh
+# Optional offline source archives (the same checksums are required):
+bash ci/radius-v11-peer/test.sh /path/to/freeradius-server-3.2.11.tar.gz /path/to/wpa_supplicant-2.12.tar.gz
+```
+
+`eapol_test` sends RADIUS over loopback UDP to the pinned `radiusd`, which
+proxies it over mutual TLS 1.3 with ALPN `radius/1.1` to qidd's production
+RADIUS/TLS listener in the `radius_v11` profile with no shared secret. The
+outer TLS client leaf is explicitly pinned and independent of the inner
+EAP-TLS user leaves. qidd's UDP authentication listener is disabled.
+The successful `home_server` uses FreeRADIUS's TCP-plus-TLS transport and
+requires `radiusv1_1 = require` inside its `tls` block, with TLS 1.3. The test
+requires multiple Access-Challenge replies and then Access-Accept with
+`MPPE keys OK: 1 mismatch: 0` for the mapped leaf, or Access-Reject for the
+CA-trusted unmapped leaf claiming the same EAP identity. Two failure
+`home_server` variants (without RADIUS/1.1 ALPN, and with TLS 1.2) must fail
+within the bounded peer timeout and be explicitly refused by qidd before a
+successful RADIUS response; FreeRADIUS may surface those failures as a reject
+or as no response.
+
+A passing run covers only these exact peer versions, this transport without a
+shared secret, and this EAP-TLS setup. It does not establish generic
+RADIUS/1.1, NAS, or Wi-Fi interoperability, or cover accounting, CoA, or
+revocation. Neither peer is shipped or required at runtime.
+
 ## Independent Bouncy Castle TLS Client
 
 `qid-tls/tests/bctls_v2_interop.rs` drives `ci/bctls/V2Client.java` through

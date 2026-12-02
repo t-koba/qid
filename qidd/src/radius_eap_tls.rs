@@ -2,7 +2,7 @@ use std::{future::pending, net::SocketAddr, sync::Arc, time::Duration};
 
 use qid_core::{
     QidError, QidResult,
-    config::{RadiusUdpDuplicateCacheConfig, RealmConfig},
+    config::{RadiusTlsProfile, RadiusUdpDuplicateCacheConfig, RealmConfig},
 };
 use qid_network::{
     EapCode, RadiusCode, attrs,
@@ -10,13 +10,16 @@ use qid_network::{
     parse_radius_packet,
     radius_eap_tls::{
         MAX_RADIUS_EAP_TLS_FRAME_SIZE, RadiusEapTlsCoordinator, RadiusEapTlsLimits,
-        RadiusEapTlsOutcome, RadiusEapTlsReply, encode_eap_tls_mppe_keys,
+        RadiusEapTlsOutcome, RadiusEapTlsReply, RadiusEapTlsReplyHeader, encode_eap_tls_mppe_keys,
+        encode_eap_tls_mppe_keys_v11,
     },
     radius_tls::{RadiusTlsServerConfig, run_radius_over_tls_server_with_listener},
     radius_udp::{DATAGRAM_BUFFER_LEN, DuplicateRequestKey, RadiusUdpDuplicateCache},
+    radius_v11::parse_radius_v11_packet,
     server::{
         RadiusAccessAuthorizer, RadiusAccessRequestContext, encode_radius_response,
-        handle_radius_access_request_bytes_with_authorizer,
+        encode_radius_v11_response, handle_radius_access_request_bytes_with_authorizer,
+        handle_radius_v11_access_request_with_authorizer,
     },
 };
 use qid_storage::AnyRepository;
@@ -26,55 +29,99 @@ use tokio::{
     sync::{mpsc, oneshot},
     time::sleep_until,
 };
+use zeroize::Zeroizing;
 
 use crate::radius_eap_tls_policy::RadiusEapTlsPolicy;
 
+const RESOURCES_UNAVAILABLE: u32 = 506;
+
 pub(super) struct RadSecEapRequest {
     bytes: Vec<u8>,
+    legacy_secret: Option<Arc<[u8]>>,
     context: RadiusAccessRequestContext,
-    reply: oneshot::Sender<Option<Vec<u8>>>,
+    reply: oneshot::Sender<Option<Zeroizing<Vec<u8>>>>,
 }
 
 pub(super) async fn serve_radsec(
     config: RadiusTlsServerConfig,
     listener: TcpListener,
-    secret: Vec<u8>,
+    legacy_secret: Option<Vec<u8>>,
     non_eap: RadiusAccessAuthorizer,
     eap: Option<mpsc::Sender<RadSecEapRequest>>,
     shutdown: oneshot::Receiver<()>,
 ) -> QidResult<()> {
-    let secret: Arc<[u8]> = secret.into();
+    let legacy_secret = match (config.profile, legacy_secret) {
+        (RadiusTlsProfile::Rfc6614, Some(secret)) => Some(Arc::<[u8]>::from(secret)),
+        (RadiusTlsProfile::RadiusV11, None) => None,
+        _ => {
+            return Err(QidError::Config {
+                message: "only RFC 6614 requires a RADIUS/TLS shared secret".into(),
+            });
+        }
+    };
     run_radius_over_tls_server_with_listener(
         config,
         listener,
         move |context, bytes| {
             let non_eap = non_eap.clone();
-            let secret = secret.clone();
+            let legacy_secret = legacy_secret.clone();
             let eap = eap.clone();
             async move {
-                if let Some(eap) = eap
-                    && carries_eap(&bytes)?
-                {
-                    let (reply, response) = oneshot::channel();
-                    let unavailable = || QidError::Internal {
-                        message: "RADIUS EAP-TLS coordinator stopped".into(),
-                    };
-                    eap.send(RadSecEapRequest {
-                        bytes,
-                        context,
-                        reply,
-                    })
-                    .await
-                    .map_err(|_| unavailable())?;
-                    return response.await.map_err(|_| unavailable());
+                match legacy_secret.as_deref() {
+                    Some(secret) if eap.is_none() || !carries_eap(&bytes)? => {
+                        return handle_radius_access_request_bytes_with_authorizer(
+                            &bytes,
+                            secret,
+                            context,
+                            non_eap.as_ref(),
+                        )
+                        .map(Some);
+                    }
+                    Some(_) => {}
+                    None => {
+                        let packet = parse_radius_v11_packet(&bytes)?;
+                        match packet.code {
+                            RadiusCode::AccountingRequest => {
+                                // RFC 9765 §6.1 requires Protocol-Error if accounting is unavailable.
+                                return encode_radius_v11_response(
+                                    packet.token,
+                                    RadiusCode::ProtocolError,
+                                    vec![(
+                                        attrs::ERROR_CAUSE,
+                                        RESOURCES_UNAVAILABLE.to_be_bytes().to_vec(),
+                                    )],
+                                )
+                                .map(Some);
+                            }
+                            RadiusCode::AccessRequest => {}
+                            _ => return Ok(None),
+                        }
+                        if eap.is_none() || !has_eap(&packet.attributes) {
+                            return handle_radius_v11_access_request_with_authorizer(
+                                packet,
+                                context,
+                                non_eap.as_ref(),
+                            )
+                            .map(Some);
+                        }
+                    }
                 }
-                handle_radius_access_request_bytes_with_authorizer(
-                    &bytes,
-                    &secret,
+                let unavailable = || QidError::Internal {
+                    message: "RADIUS EAP-TLS coordinator stopped".into(),
+                };
+                let eap = eap.ok_or_else(unavailable)?;
+                let (reply, response) = oneshot::channel();
+                eap.send(RadSecEapRequest {
+                    bytes,
+                    legacy_secret,
                     context,
-                    non_eap.as_ref(),
-                )
-                .map(Some)
+                    reply,
+                })
+                .await
+                .map_err(|_| unavailable())?;
+                // Hand off the allocation to the TLS writer's zeroizing guard.
+                let response = response.await.map_err(|_| unavailable())?;
+                Ok(response.map(|mut wire| std::mem::take(&mut *wire)))
             }
         },
         shutdown,
@@ -82,19 +129,23 @@ pub(super) async fn serve_radsec(
     .await
 }
 
-// Routing only. Each access handler verifies Message-Authenticator before
+// Routing only. The legacy access handlers verify Message-Authenticator before
 // consulting policy or State.
 fn carries_eap(bytes: &[u8]) -> QidResult<bool> {
-    Ok(parse_radius_packet(bytes)?
-        .attributes
+    Ok(has_eap(&parse_radius_packet(bytes)?.attributes))
+}
+
+fn has_eap(attributes: &[qid_network::RadiusAttribute<'_>]) -> bool {
+    attributes
         .iter()
-        .any(|attr| attr.kind == attrs::EAP_MESSAGE))
+        .any(|attr| attr.kind == attrs::EAP_MESSAGE)
 }
 
 enum Incoming<'a> {
     Udp(
         &'a Arc<UdpSocket>,
         &'a Arc<RadiusUdpDuplicateCache>,
+        &'a Arc<[u8]>,
         std::io::Result<(usize, SocketAddr)>,
     ),
     RadSec(Option<RadSecEapRequest>),
@@ -134,16 +185,15 @@ impl RadiusEapTls {
 
     pub(super) async fn serve(
         mut self,
-        socket: Option<UdpSocket>,
-        secret: Vec<u8>,
+        udp: Option<(UdpSocket, Vec<u8>)>,
         non_eap: RadiusAccessAuthorizer,
         repo: Arc<AnyRepository>,
         mut radsec: Option<mpsc::Receiver<RadSecEapRequest>>,
         mut shutdown: oneshot::Receiver<()>,
     ) {
-        let socket = if let Some(socket) = socket {
+        let socket = if let Some((socket, secret)) = udp {
             match RadiusUdpDuplicateCache::new(self.udp_cache_config) {
-                Ok(cache) => Some((Arc::new(socket), Arc::new(cache))),
+                Ok(cache) => Some((Arc::new(socket), Arc::new(cache), Arc::<[u8]>::from(secret))),
                 Err(error) => {
                     tracing::error!(%error, "invalid RADIUS UDP duplicate response cache configuration");
                     return;
@@ -175,7 +225,7 @@ impl RadiusEapTls {
                 incoming = async {
                     let recv_udp = async {
                         match &socket {
-                            Some((socket, cache)) => Incoming::Udp(socket, cache, socket.recv_from(&mut buffer).await),
+                            Some((socket, cache, secret)) => Incoming::Udp(socket, cache, secret, socket.recv_from(&mut buffer).await),
                             None => pending().await,
                         }
                     };
@@ -189,15 +239,15 @@ impl RadiusEapTls {
                     }
                 } => incoming,
             };
-            let (socket, cache, size, peer) = match incoming {
+            let (socket, cache, secret, size, peer) = match incoming {
                 Incoming::RadSec(Some(request)) => {
                     if !request.reply.is_closed() {
                         let response = tokio::select! {
                             biased;
                             _ = &mut shutdown => return,
-                            response = self.handle_eap(&request.bytes, &secret, request.context, &repo) => response,
+                            response = self.handle_eap(&request.bytes, request.legacy_secret.as_deref(), request.context, &repo) => response,
                         };
-                        let _ = request.reply.send(response);
+                        let _ = request.reply.send(response.map(Zeroizing::new));
                     }
                     continue;
                 }
@@ -208,8 +258,8 @@ impl RadiusEapTls {
                     radsec = None;
                     continue;
                 }
-                Incoming::Udp(socket, cache, Ok((size, peer))) if size < buffer.len() => {
-                    (socket, cache, size, peer)
+                Incoming::Udp(socket, cache, secret, Ok((size, peer))) if size < buffer.len() => {
+                    (socket, cache, secret, size, peer)
                 }
                 Incoming::Udp(..) => continue,
             };
@@ -232,7 +282,7 @@ impl RadiusEapTls {
                 let response = tokio::select! {
                     biased;
                     _ = &mut shutdown => return,
-                    response = self.handle_eap(bytes, &secret, context, &repo) => response,
+                    response = self.handle_eap(bytes, Some(secret), context, &repo) => response,
                 };
                 if let Some(response) = response {
                     let response = cache.insert(key, response);
@@ -266,36 +316,50 @@ impl RadiusEapTls {
     async fn handle_eap(
         &mut self,
         bytes: &[u8],
-        secret: &[u8],
+        legacy_secret: Option<&[u8]>,
         context: RadiusAccessRequestContext,
         repo: &AnyRepository,
     ) -> Option<Vec<u8>> {
         use RadiusEapTlsOutcome::{AuthorizationRequired, Challenge, SuccessReady};
 
-        let mut outcome = match self
-            .coordinator
-            .handle_access_request_bytes(bytes, secret, context)
-        {
+        let result = match legacy_secret {
+            Some(secret) => self
+                .coordinator
+                .handle_access_request_bytes(bytes, secret, context),
+            None => self
+                .coordinator
+                .handle_v11_access_request_bytes(bytes, context),
+        };
+        let mut outcome = match result {
             Ok(outcome) => outcome,
-            Err(error) => return reject(error.reply()?, secret),
+            Err(error) => return reject(error.reply()?, legacy_secret),
         };
         if let AuthorizationRequired(authorization) = &*outcome {
             if !matches!(
                 self.policy.authorize(repo, authorization).await,
                 Ok(Some(_))
             ) {
-                return self.reject_outcome(&outcome, secret);
+                return self.reject_outcome(&outcome, legacy_secret);
             }
             outcome = match self.coordinator.begin_success(authorization) {
                 Ok(outcome) => outcome,
-                Err(_) => return self.reject_outcome(&outcome, secret),
+                Err(_) => return self.reject_outcome(&outcome, legacy_secret),
             };
         }
         let encoded = match &*outcome {
-            Challenge(challenge) => challenge.encode(secret).ok(),
+            Challenge(challenge) => encode_eap_reply(
+                outcome.reply(),
+                legacy_secret,
+                RadiusCode::AccessChallenge,
+                challenge.attributes().to_vec(),
+            )
+            .ok(),
             SuccessReady(success) => {
-                let radsec = matches!(context, RadiusAccessRequestContext::Tls { .. });
-                if radsec
+                // RADIUS/1.1 key encoding is deterministic; legacy TLS needs
+                // to replay the original salts and ciphertext.
+                let cache = legacy_secret.is_some()
+                    && matches!(context, RadiusAccessRequestContext::Tls { .. });
+                if cache
                     && let Some(response) =
                         self.coordinator.cached_radsec_success_response(&outcome)
                 {
@@ -305,16 +369,28 @@ impl RadiusEapTls {
                     .export_msk(success)
                     .and_then(|msk| {
                         let reply = success.reply();
-                        let keys = encode_eap_tls_mppe_keys(
-                            &msk,
-                            secret,
-                            &reply.request_authenticator,
-                            self.random,
-                        )?;
-                        encode_terminal(reply, secret, Some(keys))
+                        let keys = match (reply.header, legacy_secret) {
+                            (
+                                RadiusEapTlsReplyHeader::Legacy {
+                                    request_authenticator,
+                                    ..
+                                },
+                                Some(secret),
+                            ) => encode_eap_tls_mppe_keys(
+                                &msk,
+                                secret,
+                                &request_authenticator,
+                                self.random,
+                            )?,
+                            (RadiusEapTlsReplyHeader::V11 { .. }, None) => {
+                                encode_eap_tls_mppe_keys_v11(&msk)
+                            }
+                            _ => return Err(reply_profile_mismatch()),
+                        };
+                        encode_terminal(reply, legacy_secret, Some(keys))
                     })
                     .and_then(|response| {
-                        if radsec {
+                        if cache {
                             self.coordinator
                                 .cache_radsec_success_response(&outcome, response)
                         } else {
@@ -325,26 +401,26 @@ impl RadiusEapTls {
             }
             AuthorizationRequired(_) => None,
         };
-        encoded.or_else(|| self.reject_outcome(&outcome, secret))
+        encoded.or_else(|| self.reject_outcome(&outcome, legacy_secret))
     }
 
     fn reject_outcome(
         &mut self,
         outcome: &Arc<RadiusEapTlsOutcome>,
-        secret: &[u8],
+        legacy_secret: Option<&[u8]>,
     ) -> Option<Vec<u8>> {
         self.coordinator.discard_outcome(outcome);
-        reject(outcome.reply(), secret)
+        reject(outcome.reply(), legacy_secret)
     }
 }
 
-fn reject(reply: &RadiusEapTlsReply, secret: &[u8]) -> Option<Vec<u8>> {
-    encode_terminal(reply, secret, None).ok()
+fn reject(reply: &RadiusEapTlsReply, legacy_secret: Option<&[u8]>) -> Option<Vec<u8>> {
+    encode_terminal(reply, legacy_secret, None).ok()
 }
 
 fn encode_terminal(
     reply: &RadiusEapTlsReply,
-    secret: &[u8],
+    legacy_secret: Option<&[u8]>,
     keys: Option<[(u8, Vec<u8>); 2]>,
 ) -> QidResult<Vec<u8>> {
     let (radius, eap) = if keys.is_some() {
@@ -359,13 +435,34 @@ fn encode_terminal(
     if let Some(keys) = keys {
         attributes.extend(keys);
     }
-    encode_radius_response(
-        reply.radius_identifier,
-        &reply.request_authenticator,
-        radius,
-        attributes,
-        secret,
-    )
+    encode_eap_reply(reply, legacy_secret, radius, attributes)
+}
+
+fn encode_eap_reply(
+    reply: &RadiusEapTlsReply,
+    legacy_secret: Option<&[u8]>,
+    code: RadiusCode,
+    attributes: Vec<(u8, Vec<u8>)>,
+) -> QidResult<Vec<u8>> {
+    match (reply.header, legacy_secret) {
+        (
+            RadiusEapTlsReplyHeader::Legacy {
+                identifier,
+                request_authenticator,
+            },
+            Some(secret),
+        ) => encode_radius_response(identifier, &request_authenticator, code, attributes, secret),
+        (RadiusEapTlsReplyHeader::V11 { token }, None) => {
+            encode_radius_v11_response(token, code, attributes)
+        }
+        _ => Err(reply_profile_mismatch()),
+    }
+}
+
+fn reply_profile_mismatch() -> QidError {
+    QidError::Internal {
+        message: "EAP-TLS reply does not match RADIUS profile".into(),
+    }
 }
 
 #[cfg(test)]

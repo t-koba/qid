@@ -1,7 +1,7 @@
 use qid_core::error::QidError;
 use qid_network::{
     RADIUS_MAX_PACKET_LEN, RadiusCode, parse_radius_packet,
-    server::{self, RadiusAccessDecision, RadiusAccessRequestContext},
+    server::{self, RadiusAccessDecision, RadiusAccessRequest, RadiusAccessRequestContext},
 };
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -99,7 +99,7 @@ async fn udp_listener_replays_exact_duplicate_without_authorizing_again() {
     let calls = Arc::new(AtomicUsize::new(0));
     let authorizer = Arc::new({
         let calls = calls.clone();
-        move |_, _: &str, _: &qid_network::RadiusPacket<'_>| RadiusAccessDecision::Accept {
+        move |_, _: &str, _: RadiusAccessRequest<'_>| RadiusAccessDecision::Accept {
             reply_message: calls.fetch_add(1, Ordering::Relaxed).to_string(),
             session_timeout_seconds: None,
         }

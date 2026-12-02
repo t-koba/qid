@@ -1,4 +1,4 @@
-//! RFC 2548 protection for EAP-TLS master session keys.
+//! Microsoft MPPE attributes for EAP-TLS, with RFC 2548 protection on legacy RADIUS.
 
 use md5::{Digest, Md5};
 use qid_core::error::{QidError, QidResult};
@@ -38,7 +38,7 @@ pub fn encode_eap_tls_mppe_keys(
     let send_salt = fresh_salt(secure_random, Some(recv_salt))?;
     let recv = vendor_attribute(
         MS_MPPE_RECV_KEY,
-        recv_salt,
+        &recv_salt,
         &encrypt_key(
             &msk[..MPPE_KEY_LEN],
             shared_secret,
@@ -48,7 +48,7 @@ pub fn encode_eap_tls_mppe_keys(
     );
     let send = vendor_attribute(
         MS_MPPE_SEND_KEY,
-        send_salt,
+        &send_salt,
         &encrypt_key(
             &msk[MPPE_KEY_LEN..],
             shared_secret,
@@ -60,6 +60,22 @@ pub fn encode_eap_tls_mppe_keys(
         (attrs::VENDOR_SPECIFIC, recv),
         (attrs::VENDOR_SPECIFIC, send),
     ])
+}
+
+/// Encode the MSK halves as raw MS-MPPE-Recv-Key and MS-MPPE-Send-Key strings
+/// (RFC 9765 §5 and RFC 8044), without salt, key length, padding or encryption.
+pub fn encode_eap_tls_mppe_keys_v11(msk: &[u8; 64]) -> [(u8, Vec<u8>); 2] {
+    let (recv, send) = msk.split_at(MPPE_KEY_LEN);
+    [
+        (
+            attrs::VENDOR_SPECIFIC,
+            vendor_attribute(MS_MPPE_RECV_KEY, &[], recv),
+        ),
+        (
+            attrs::VENDOR_SPECIFIC,
+            vendor_attribute(MS_MPPE_SEND_KEY, &[], send),
+        ),
+    ]
 }
 
 fn fresh_salt(
@@ -113,14 +129,14 @@ fn encrypt_key(
     ciphertext
 }
 
-fn vendor_attribute(vendor_type: u8, salt: [u8; SALT_LEN], ciphertext: &[u8]) -> Vec<u8> {
-    let subattribute_len = 2 + salt.len() + ciphertext.len();
+fn vendor_attribute(vendor_type: u8, salt: &[u8], value: &[u8]) -> Vec<u8> {
+    let subattribute_len = 2 + salt.len() + value.len();
     let mut attribute = Vec::with_capacity(4 + subattribute_len);
     attribute.extend_from_slice(&MICROSOFT_VENDOR_ID.to_be_bytes());
     attribute.push(vendor_type);
     attribute.push(subattribute_len as u8);
-    attribute.extend_from_slice(&salt);
-    attribute.extend_from_slice(ciphertext);
+    attribute.extend_from_slice(salt);
+    attribute.extend_from_slice(value);
     attribute
 }
 

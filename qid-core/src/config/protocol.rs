@@ -869,6 +869,15 @@ impl RadiusUdpDuplicateCacheConfig {
     }
 }
 
+/// Protocol profile for the realm's RADIUS/TLS listener.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RadiusTlsProfile {
+    #[default]
+    Rfc6614,
+    RadiusV11,
+}
+
 /// Per-realm limits for persistent RadSec streams.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -910,6 +919,8 @@ pub struct NetworkAaaProtocolConfig {
     /// Enable RADIUS authentication over mutual TLS (RadSec).
     #[serde(default)]
     pub radius_tls: bool,
+    #[serde(default)]
+    pub radius_tls_profile: RadiusTlsProfile,
     #[serde(default)]
     pub radius_tls_bind: Option<String>,
     #[serde(default)]

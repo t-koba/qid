@@ -4,7 +4,7 @@ use qid_core::error::{QidError, QidResult};
 
 use crate::{
     RADIUS_HEADER_LEN, RADIUS_MAX_ATTRIBUTE_VALUE_LEN, RADIUS_MAX_PACKET_LEN, RadiusAttribute,
-    RadiusCode, encode_radius_attributes, parse_radius_wire,
+    RadiusCode, attrs, encode_radius_attributes, parse_radius_wire,
 };
 
 #[derive(Debug, Clone)]
@@ -24,6 +24,14 @@ pub fn parse_radius_v11_packet(bytes: &[u8]) -> QidResult<RadiusV11Packet<'_>> {
         token,
         attributes,
     })
+}
+
+impl RadiusV11Packet<'_> {
+    /// RFC 9765 §5: a received Message-Authenticator has no semantics on this transport.
+    pub(crate) fn ignore_message_authenticator(&mut self) {
+        self.attributes
+            .retain(|attr| attr.kind != attrs::MESSAGE_AUTHENTICATOR);
+    }
 }
 
 /// Encode a RADIUS/1.1 packet with both reserved fields zeroed.

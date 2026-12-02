@@ -13,6 +13,7 @@ rust-version.workspace = true
 [dependencies]
 base64 = { workspace = true }
 qid-core = { workspace = true }
+qid-network = { workspace = true, features = ["radius-tls"] }
 qid-policy = { workspace = true }
 qid-storage = { workspace = true }
 serde = { workspace = true }

@@ -115,7 +115,7 @@ smallest interoperable OIDC authorization-code deployment, then move to
 
 ### 09-network-access
 
-- `radius-eap-tls.yaml`: network access profile with RADIUS/TLS, EAP-TLS, CAPPORT, accounting, and directory authority.
+- `radius-eap-tls.yaml`: network access profile with RADIUS/TLS, EAP-TLS material, CAPPORT, accounting, and directory authority. Like the captive-portal example, it requires separately provisioned EAP-TLS files for `qidc check`; the UDP listener still rejects EAP.
 - `captive-portal-oidc-bridge.yaml`: CAPPORT / captive-portal bridge from network access to OIDC login.
 
 ### 10-storage-and-ops

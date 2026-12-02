@@ -11,6 +11,9 @@ use zeroize::Zeroizing;
 
 use crate::{EapCode, EapFrame, EapMethod};
 
+mod server_config;
+pub use server_config::load_eap_tls_server_config;
+
 const LENGTH_INCLUDED: u8 = 0x80;
 const MORE_FRAGMENTS: u8 = 0x40;
 const START: u8 = 0x20;
@@ -381,13 +384,7 @@ impl EapTlsServerSession {
             });
         }
         let mut config = config.clone();
-        config.session_storage = Arc::new(NoServerSessionStorage {});
-        config.ticketer = Arc::new(NoTickets);
-        config.send_tls13_tickets = 0;
-        config.max_tls13_tickets = 0;
-        config.max_early_data_size = 0;
-        config.key_log = Arc::new(NoKeyLog {});
-        config.enable_secret_extraction = false;
+        harden_eap_tls_config(&mut config);
         let connection =
             ServerConnection::new(Arc::new(config)).map_err(|error| QidError::Config {
                 message: format!("invalid EAP-TLS server configuration: {error}"),
@@ -943,6 +940,16 @@ impl Write for BoundedWriter {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+fn harden_eap_tls_config(config: &mut ServerConfig) {
+    config.session_storage = Arc::new(NoServerSessionStorage {});
+    config.ticketer = Arc::new(NoTickets);
+    config.send_tls13_tickets = 0;
+    config.max_tls13_tickets = 0;
+    config.max_early_data_size = 0;
+    config.key_log = Arc::new(NoKeyLog {});
+    config.enable_secret_extraction = false;
 }
 
 // Rustls's disabled stateless ticketer isn't public.

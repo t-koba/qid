@@ -58,10 +58,15 @@ realms:
         radius_tls_certificate_path: "/etc/qid/network/radius-tls.crt"
         radius_tls_private_key_path: "/etc/qid/network/radius-tls.key"
         radius_tls_client_ca_path: "/etc/qid/network/client-ca.crt"
-        # Access-Requests require Message-Authenticator; the built-in listener rejects EAP.
-        # Profile flags and fixed wire vectors do not establish EAP-TLS or generic NAS support.
+        # Access-Requests require Message-Authenticator; the UDP listener still rejects EAP.
         eap: true
         eap_tls: true
+        # Provision these files separately from RadSec, relative to the working directory.
+        eap_tls_certificate_path: "eap-tls/server.pem"
+        eap_tls_private_key_path: "eap-tls/server-key.pem"
+        eap_tls_client_ca_path: "eap-tls/client-ca.pem"
+        eap_tls_client_crl_paths: ["eap-tls/client-ca.crl.pem"]
+        eap_tls_server_ocsp_response_path: "eap-tls/server.ocsp.der"
         # CAPPORT bindings are process-local and not shared across qidd instances; use one qidd instance.
         capport: true
         coa: true

@@ -40,6 +40,49 @@ fn minimal_config() -> QidConfig {
 }
 
 #[test]
+fn eap_tls_requires_its_own_material_in_any_profile() {
+    let mut config = minimal_config();
+    let material = serde_json::json!({
+        "eap_tls": true,
+        "radius_tls_certificate_path": "radsec.pem",
+        "radius_tls_private_key_path": "radsec-key.pem",
+        "radius_tls_client_ca_path": "radsec-ca.pem",
+        "eap_tls_certificate_path": "eap.pem",
+        "eap_tls_private_key_path": "eap-key.pem",
+        "eap_tls_client_ca_path": "eap-ca.pem",
+        "eap_tls_client_crl_paths": ["eap.crl"],
+        "eap_tls_server_ocsp_response_path": "eap.ocsp",
+    });
+    config.realms[0].protocols.network_aaa =
+        serde_json::from_value(material.clone()).expect("EAP-TLS configuration parses");
+    config.validate().expect("all paths supplied");
+
+    for (field, invalid) in [
+        ("eap_tls_certificate_path", serde_json::Value::Null),
+        ("eap_tls_private_key_path", serde_json::json!(" ")),
+        ("eap_tls_client_ca_path", serde_json::Value::Null),
+        ("eap_tls_client_crl_paths", serde_json::json!([])),
+        (
+            "eap_tls_client_crl_paths",
+            serde_json::json!(["crl.der", "  "]),
+        ),
+        ("eap_tls_server_ocsp_response_path", serde_json::Value::Null),
+    ] {
+        let mut incomplete = material.clone();
+        incomplete[field] = invalid;
+        config.realms[0].protocols.network_aaa =
+            serde_json::from_value(incomplete).expect("EAP-TLS configuration parses");
+        let error = config.validate().expect_err("invalid path must fail");
+        assert!(
+            error
+                .message()
+                .contains(&format!("realm corp protocols.network_aaa.{field}")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn eap_tls_user_mappings_validate_per_realm() {
     let mut config = minimal_config();
     let fingerprint = "ab".repeat(32);

@@ -584,6 +584,14 @@ fn explain_json_reports_network_aaa_obligations_from_core_validation() {
     assert_eq!(obligations["requires_radius_tls_certificate_path"], true);
     assert_eq!(obligations["requires_radius_tls_private_key_path"], true);
     assert_eq!(obligations["requires_radius_tls_client_ca_path"], true);
+    assert_eq!(obligations["requires_eap_tls_certificate_path"], true);
+    assert_eq!(obligations["requires_eap_tls_private_key_path"], true);
+    assert_eq!(obligations["requires_eap_tls_client_ca_path"], true);
+    assert_eq!(obligations["requires_eap_tls_client_crl_paths"], true);
+    assert_eq!(
+        obligations["requires_eap_tls_server_ocsp_response_path"],
+        true
+    );
     assert_eq!(obligations["requires_enabled_directory_authority"], true);
     assert!(obligations.get("requires_radius_dtls").is_none());
     assert!(obligations.get("implemented").is_none());

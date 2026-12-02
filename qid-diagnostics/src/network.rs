@@ -75,3 +75,16 @@ pub(crate) fn check_remote_signer_configuration(config: &QidConfig) -> Vec<Check
         })
         .collect()
 }
+
+/// Run the same EAP-TLS material check for `qidc check` and daemon preflight.
+pub(crate) fn check_eap_tls(config: &QidConfig) -> Vec<CheckItem> {
+    config.realms.iter().filter_map(|realm| {
+        let name = format!("network_aaa.eap_tls.realm.{}", realm.id);
+        match qid_network::eap_tls::load_eap_tls_server_config(&realm.protocols.network_aaa, &realm.id) {
+            Ok(None) => None,
+            Ok(Some(_)) => Some(check_warning(name,
+                "EAP-TLS material loaded; the built-in UDP RADIUS listener still rejects EAP requests")),
+            Err(error) => Some(check_error(name, error.to_string())),
+        }
+    }).collect()
+}

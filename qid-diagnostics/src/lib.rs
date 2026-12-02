@@ -84,6 +84,7 @@ pub fn build_check_report(
     checks.push(check_public_base_url(config));
     checks.push(check_deployment_profile(config, plan));
     checks.extend(check_profile_obligations(config));
+    checks.extend(check_eap_tls(config));
     checks.extend(check_issuer_alignment(config, plan));
     checks.extend(check_weak_flows(config));
     checks.extend(check_policy_bundles(config, config_path));

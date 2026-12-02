@@ -205,9 +205,23 @@ Profiles are not marketing labels. They are validation bundles that make a deplo
 | `network-aaa` | RADIUS, RADIUS/TLS, EAP configuration, EAP-TLS configuration, CAPPORT, CoA, accounting, directory authority, mTLS, 16+ byte shared secret, bind addresses, TLS material paths, and an enabled directory provider. |
 | `high-assurance` | All `fapi` requirements plus a remote KMS/HSM/PKCS#11 keyring declaration, admin approval, admin step-up, a declared backup target, passkeys, mTLS, and passwordless-only realms. Runtime support currently covers AWS KMS ES256 when `aws-kms-signer` is enabled; official qidd release binaries include this feature. |
 
-The `network-aaa` profile validates configuration flags; those flags do not establish runtime protocol support. Every Access-Request must carry a valid Message-Authenticator. The built-in directory authorizer's non-EAP branch trusts the authenticated RADIUS client to assert a listed identity and does not verify User-Password. The profile requires `eap_tls`, but the built-in RADIUS authorizer still rejects EAP requests; the certificate mapping policy is not yet connected to the listener.
+The built-in UDP RADIUS listener still rejects EAP, even when `eap` and `eap_tls` are enabled. Every Access-Request requires a valid Message-Authenticator. The built-in directory authorizer's non-EAP branch trusts the authenticated RADIUS client to assert a listed identity; it does not verify User-Password.
 
-`realms[].protocols.network_aaa.eap_tls_user_mappings` defaults to an empty list (deny all). Each entry pairs `sha256_fingerprint` (64 hex digits, no separators; case-insensitive) with `user_id` (the exact ID of an existing user in that realm). Duplicate fingerprints are invalid within a realm. The policy matches only SHA-256 of the complete DER leaf certificate from the authenticated EAP-TLS handshake; it does not match on names, addresses, or other certificates in the chain. Certificate renewal requires updating the mapped SHA-256 fingerprint.
+Whenever `realms[].protocols.network_aaa.eap_tls` is `true`, that realm requires these paths (relative paths use the process working directory):
+
+| Field | Contents |
+| --- | --- |
+| `eap_tls_certificate_path` | PEM server certificate chain, leaf first. |
+| `eap_tls_private_key_path` | Matching unencrypted PEM server private key. |
+| `eap_tls_client_ca_path` | PEM bundle of client trust anchors. |
+| `eap_tls_client_crl_paths` | Nonempty list of PEM CRL bundles or DER CRLs. Supply CRLs covering the client leaf and every intermediate on its path to a configured trust anchor. |
+| `eap_tls_server_ocsp_response_path` | Successful Basic OCSP response in DER for the server leaf. |
+
+`qidc check` and daemon preflight load this material and reject missing or malformed files. The EAP-TLS configuration is independent of `radius_tls_*` (RadSec) and HTTPS. It requires a client certificate, trusts only the configured anchors, and permits TLS 1.2 and 1.3 without resumption or tickets. Client handshakes fail if any non-anchor certificate is revoked, lacks an applicable CRL, or has a CRL past `nextUpdate`.
+
+For TLS `status_request`, Rustls 0.23.46 staples one response to the server leaf; it does not staple responses for the rest of the chain. The loader checks the response format, not its signature, freshness, or match to the leaf. Provision and refresh the signed response separately from client CRLs.
+
+`realms[].protocols.network_aaa.eap_tls_user_mappings` defaults to an empty list (deny all). Each entry pairs `sha256_fingerprint` (64 hex digits, no separators; case-insensitive) with `user_id` (the exact ID of an existing user in that realm). Duplicate fingerprints are invalid within a realm. The policy matches only SHA-256 of the complete DER leaf certificate from the authenticated EAP-TLS handshake; it does not match on names, addresses, or other certificates in the chain. Certificate renewal requires updating the mapped SHA-256 fingerprint. This policy is not connected to the UDP listener.
 
 ## Workload CA custody
 

@@ -20,6 +20,48 @@ link_or_copy() {
   ln "$src" "$dst" 2>/dev/null || cp "$src" "$dst"
 }
 
+# EAP-TLS samples validate file contents. Generate disposable PKI material instead
+# of checking in a private key or exempting the samples from the material check.
+(
+  mkdir -m 700 "${TMP_DIR}/eap-tls"
+  cd "${TMP_DIR}/eap-tls"
+  umask 077
+  touch index.txt
+  printf '01\n' > serial
+  printf '01\n' > crlnumber
+  cat > ca.cnf <<'EOF'
+[ca]
+default_ca = sample
+[sample]
+database = index.txt
+new_certs_dir = .
+serial = serial
+crlnumber = crlnumber
+certificate = client-ca.pem
+private_key = ca-key.pem
+default_md = sha256
+default_days = 1
+default_crl_days = 1
+policy = subject
+x509_extensions = server
+[subject]
+commonName = supplied
+[server]
+basicConstraints = critical,CA:false
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:sample.invalid
+EOF
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 1 \
+    -subj '/CN=Sample CA' -addext 'basicConstraints=critical,CA:true' \
+    -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout ca-key.pem -out client-ca.pem
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+    -subj '/CN=sample.invalid' -keyout server-key.pem -out server.csr
+  openssl ca -batch -notext -config ca.cnf -in server.csr -out server.pem
+  openssl ca -gencrl -config ca.cnf -out client-ca.crl.pem
+  openssl ocsp -index index.txt -CA client-ca.pem -rsigner client-ca.pem -rkey ca-key.pem \
+    -issuer client-ca.pem -cert server.pem -no_nonce -ndays 1 -respout server.ocsp.der
+)
+
 cargo build -p qidc --locked --target-dir "${TARGET_DIR}"
 
 if [ ! -x "${QIDC_BUILD_BIN}" ]; then

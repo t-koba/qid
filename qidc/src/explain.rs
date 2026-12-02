@@ -343,6 +343,11 @@ fn explain_deployment_profile(
             "requires_radius_tls_certificate_path": true,
             "requires_radius_tls_private_key_path": true,
             "requires_radius_tls_client_ca_path": true,
+            "requires_eap_tls_certificate_path": true,
+            "requires_eap_tls_private_key_path": true,
+            "requires_eap_tls_client_ca_path": true,
+            "requires_eap_tls_client_crl_paths": true,
+            "requires_eap_tls_server_ocsp_response_path": true,
             "requires_enabled_directory_authority": true,
         }),
     };

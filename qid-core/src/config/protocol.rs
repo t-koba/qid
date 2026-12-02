@@ -793,6 +793,16 @@ pub struct NetworkAaaProtocolConfig {
     #[serde(default)]
     pub eap_tls: bool,
     #[serde(default)]
+    pub eap_tls_certificate_path: Option<String>,
+    #[serde(default)]
+    pub eap_tls_private_key_path: Option<String>,
+    #[serde(default)]
+    pub eap_tls_client_ca_path: Option<String>,
+    #[serde(default)]
+    pub eap_tls_client_crl_paths: Vec<String>,
+    #[serde(default)]
+    pub eap_tls_server_ocsp_response_path: Option<String>,
+    #[serde(default)]
     pub eap_tls_user_mappings: Vec<EapTlsUserMappingConfig>,
     #[serde(default)]
     pub capport: bool,
@@ -819,7 +829,66 @@ pub struct EapTlsUserMappingConfig {
     pub user_id: String,
 }
 
+/// Required file paths for EAP-TLS, independent of the RADIUS/TLS transport.
+pub struct EapTlsMaterialPaths<'a> {
+    pub certificate: &'a str,
+    pub private_key: &'a str,
+    pub client_ca: &'a str,
+    pub client_crls: &'a [String],
+    pub server_ocsp_response: &'a str,
+}
+
 impl NetworkAaaProtocolConfig {
+    /// Validate the required paths without opening files; disabled EAP-TLS has no material.
+    pub fn eap_tls_material<'a>(
+        &'a self,
+        realm: &str,
+    ) -> QidResult<Option<EapTlsMaterialPaths<'a>>> {
+        if !self.eap_tls {
+            return Ok(None);
+        }
+        let invalid = |field: &str| QidError::Config {
+            message: format!(
+                "realm {realm} protocols.network_aaa.{field} requires nonblank paths when eap_tls is enabled"
+            ),
+        };
+        let required = |path: Option<&'a str>, field: &str| {
+            path.filter(|path| !path.trim().is_empty())
+                .ok_or_else(|| invalid(field))
+        };
+        let certificate = required(
+            self.eap_tls_certificate_path.as_deref(),
+            "eap_tls_certificate_path",
+        )?;
+        let private_key = required(
+            self.eap_tls_private_key_path.as_deref(),
+            "eap_tls_private_key_path",
+        )?;
+        let client_ca = required(
+            self.eap_tls_client_ca_path.as_deref(),
+            "eap_tls_client_ca_path",
+        )?;
+        if self.eap_tls_client_crl_paths.is_empty()
+            || self
+                .eap_tls_client_crl_paths
+                .iter()
+                .any(|path| path.trim().is_empty())
+        {
+            return Err(invalid("eap_tls_client_crl_paths"));
+        }
+        let server_ocsp_response = required(
+            self.eap_tls_server_ocsp_response_path.as_deref(),
+            "eap_tls_server_ocsp_response_path",
+        )?;
+        Ok(Some(EapTlsMaterialPaths {
+            certificate,
+            private_key,
+            client_ca,
+            client_crls: &self.eap_tls_client_crl_paths,
+            server_ocsp_response,
+        }))
+    }
+
     /// Validate and index the realm's mappings by lowercase SHA-256 fingerprint.
     pub fn eap_tls_users_by_fingerprint(&self, realm: &str) -> QidResult<HashMap<String, String>> {
         let mut users = HashMap::with_capacity(self.eap_tls_user_mappings.len());

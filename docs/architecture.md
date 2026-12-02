@@ -83,7 +83,7 @@ flowchart LR
 | `qid-risk` | Risk scoring and `/risk/v1/evaluate`. |
 | `qid-iga` | Entitlements, access packages, grants, JIT privilege, reviews, certifications, ReBAC, findings. |
 | `qid-vc` | Credential issuance, status and presentation verification with selective-disclosure, mdoc, HAIP and bitstring helpers. |
-| `qid-network` | RADIUS wire authentication, RADIUS/TLS transport, EAP frame codec (no EAP method), CAPPORT, QUIC helpers. |
+| `qid-network` | RADIUS wire authentication and RADIUS/TLS transport; EAP-TLS framing, Rustls conversation, and replay-safe RADIUS State coordination (not wired to qidd's UDP listener); CAPPORT and QUIC helpers. |
 | `qid-admin` | Admin REST API, tenant/SaaS objects, audit export/verification, key rotation planning, policy simulation. |
 | `qid-ops` | Backup/restore planning, cache keys, key rotation plans, cluster/cache operations. |
 | `qidd` | HTTP daemon and runtime assembly. |

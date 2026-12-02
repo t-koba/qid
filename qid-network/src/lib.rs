@@ -28,6 +28,7 @@ pub mod eap_tls;
 #[cfg(feature = "radius-tls")]
 pub mod radius_eap_tls;
 pub mod radius_tls;
+pub mod radius_v11;
 pub mod server;
 #[cfg(feature = "radius-tls")]
 pub mod tls_crl;
@@ -116,6 +117,21 @@ pub fn parse_radius_packet(bytes: &[u8]) -> QidResult<RadiusPacket<'_>> {
 }
 
 fn parse_radius_packet_with_wire(bytes: &[u8]) -> QidResult<(RadiusPacket<'_>, &[u8])> {
+    let (bytes, attributes) = parse_radius_wire(bytes)?;
+    let mut authenticator = [0u8; 16];
+    authenticator.copy_from_slice(&bytes[4..RADIUS_HEADER_LEN]);
+    Ok((
+        RadiusPacket {
+            code: RadiusCode::from_byte(bytes[0]),
+            identifier: bytes[1],
+            authenticator,
+            attributes,
+        },
+        bytes,
+    ))
+}
+
+fn parse_radius_wire(bytes: &[u8]) -> QidResult<(&[u8], Vec<RadiusAttribute<'_>>)> {
     if bytes.len() < RADIUS_HEADER_LEN {
         return Err(QidError::BadRequest {
             message: "RADIUS packet is shorter than 20 bytes".to_string(),
@@ -128,8 +144,6 @@ fn parse_radius_packet_with_wire(bytes: &[u8]) -> QidResult<(RadiusPacket<'_>, &
         });
     }
     let bytes = &bytes[..length];
-    let mut authenticator = [0u8; 16];
-    authenticator.copy_from_slice(&bytes[4..RADIUS_HEADER_LEN]);
     let mut attributes = Vec::new();
     let mut cursor = RADIUS_HEADER_LEN;
     while cursor < length {
@@ -149,15 +163,7 @@ fn parse_radius_packet_with_wire(bytes: &[u8]) -> QidResult<(RadiusPacket<'_>, &
         attributes.push(RadiusAttribute { kind, value });
         cursor += attr_len;
     }
-    Ok((
-        RadiusPacket {
-            code: RadiusCode::from_byte(bytes[0]),
-            identifier: bytes[1],
-            authenticator,
-            attributes,
-        },
-        bytes,
-    ))
+    Ok((bytes, attributes))
 }
 
 /// Encode a RADIUS packet (header + authenticator + attributes).
@@ -173,12 +179,16 @@ pub fn encode_radius_packet(packet: &RadiusPacket<'_>) -> Vec<u8> {
     buf.push(packet.identifier);
     buf.extend_from_slice(&(total_len as u16).to_be_bytes());
     buf.extend_from_slice(&packet.authenticator);
-    for attr in &packet.attributes {
+    encode_radius_attributes(&mut buf, &packet.attributes);
+    buf
+}
+
+fn encode_radius_attributes(buf: &mut Vec<u8>, attributes: &[RadiusAttribute<'_>]) {
+    for attr in attributes {
         buf.push(attr.kind);
         buf.push((attr.value.len() + 2) as u8);
         buf.extend_from_slice(attr.value);
     }
-    buf
 }
 
 /// RFC 2865 §3, RFC 2866 §4.1–4.2, and RFC 5176 §2.3.

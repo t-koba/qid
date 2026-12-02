@@ -35,28 +35,7 @@ use std::sync::Arc;
 
 use crate::{bad_request, discovery::escape_html_attr, not_found, unauthorized};
 
-#[derive(Debug, Deserialize)]
-pub struct AuthorizeRequest {
-    pub request: Option<String>,
-    pub client_id: Option<String>,
-    pub response_type: Option<String>,
-    pub redirect_uri: Option<String>,
-    pub scope: Option<String>,
-    pub state: Option<String>,
-    pub response_mode: Option<String>,
-    pub code_challenge: Option<String>,
-    pub code_challenge_method: Option<String>,
-    pub resource: Option<String>,
-    pub authorization_details: Option<serde_json::Value>,
-    pub nonce: Option<String>,
-    pub prompt: Option<String>,
-    pub request_uri: Option<String>,
-    pub max_age: Option<u64>,
-    /// OIDC acr_values parameter (space-separated list of ACR values).
-    pub acr_values: Option<String>,
-    /// OIDC claims parameter (JSON). Used to extract essential acr.
-    pub claims: Option<String>,
-}
+pub use qid_core::oauth::AuthorizeRequest;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AuthorizeParameters {
@@ -162,7 +141,7 @@ async fn authorize_with_browser_session<R: Repository>(
     }
     // max_age: re-authenticate if session exceeds the requested max age
     if let Some(max_age) = resolved.max_age
-        && (max_age == 0 || session.auth_time + max_age <= now)
+        && (max_age == 0 || now.saturating_sub(session.auth_time) >= max_age)
     {
         return Ok(None);
     }

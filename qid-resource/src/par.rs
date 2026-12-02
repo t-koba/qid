@@ -13,13 +13,14 @@ use qid_core::web::{
 };
 use qid_core::{
     QidError,
+    oauth::AuthorizeRequest,
     state::SharedState,
     tenant::RealmId,
     util::{decode_basic_credential_component, decode_form_component},
 };
 use qid_crypto::{Jwk, jwk::matching_jwk_candidates, jwt::verify_jwt_signature_with_jwk};
 use qid_storage::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
@@ -29,24 +30,16 @@ use qid_core::models::ParRequest;
 // PAR (Pushed Authorization Request)
 //
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ParRequestParams {
-    request: Option<String>,
-    response_type: Option<String>,
-    client_id: String,
-    #[serde(default, skip_serializing)]
+#[derive(Deserialize)]
+struct ParRequestParams {
     client_secret: Option<String>,
-    #[serde(default, skip_serializing)]
     client_assertion: Option<String>,
-    #[serde(default, skip_serializing)]
     client_assertion_type: Option<String>,
-    redirect_uri: Option<String>,
-    scope: Option<String>,
-    state: Option<String>,
-    response_mode: Option<String>,
-    code_challenge: Option<String>,
-    code_challenge_method: Option<String>,
-    authorization_details: Option<Value>,
+    #[serde(flatten)]
+    authorization: AuthorizeRequest,
+    // Collect remaining names after extracting credentials and shared parameters.
+    #[serde(flatten)]
+    unsupported: Map<String, Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -108,11 +101,29 @@ fn parse_par_request(headers: &HeaderMap, body: &[u8]) -> Result<ParRequestParam
             value
         }
     };
-    serde_json::from_value(value).map_err(|error| {
+    if value.get("request_uri").is_some() {
+        return Err(invalid_par_body("request_uri cannot be pushed to PAR"));
+    }
+    if value.get("max_age").is_some_and(Value::is_null) {
+        return Err(invalid_par_body("max_age must be an unsigned integer"));
+    }
+    if let Some((name, _)) = value
+        .as_object()
+        .and_then(|params| params.iter().find(|(_, value)| value.is_null()))
+    {
+        return Err(invalid_par_body(format!(
+            "PAR parameter {name} must not be null"
+        )));
+    }
+    let req: ParRequestParams = serde_json::from_value(value).map_err(|error| {
         invalid_par_body(format!(
             "the request body does not match the expected shape: {error}"
         ))
-    })
+    })?;
+    if !req.unsupported.is_empty() {
+        return Err(invalid_par_body("unsupported PAR parameter"));
+    }
+    Ok(req)
 }
 
 fn parse_par_form(body: &[u8]) -> Result<Value, QidError> {
@@ -130,12 +141,20 @@ fn parse_par_form(body: &[u8]) -> Result<Value, QidError> {
             return Err(invalid_par_body("duplicate PAR form field"));
         }
         let value = decode_form_component(value).ok_or_else(malformed)?;
-        let value = if name == "authorization_details" {
-            parse_strict_json_value(value.as_bytes()).map_err(|error| {
-                invalid_par_body(format!("authorization_details is not valid JSON: {error}"))
-            })?
-        } else {
-            Value::String(value)
+        let value = match name.as_str() {
+            "authorization_details" => {
+                parse_strict_json_value(value.as_bytes()).map_err(|error| {
+                    invalid_par_body(format!("authorization_details is not valid JSON: {error}"))
+                })?
+            }
+            "max_age" => {
+                let invalid_max_age = || invalid_par_body("max_age must be an unsigned integer");
+                if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(invalid_max_age());
+                }
+                Value::from(value.parse::<u64>().map_err(|_| invalid_max_age())?)
+            }
+            _ => Value::String(value),
         };
         params.insert(name, value);
     }
@@ -151,12 +170,15 @@ pub async fn push_authorization_request<R: Repository>(
         Ok(req) => req,
         Err(e) => return qid_http::error_response(e),
     };
-    if let Some(details) = &req.authorization_details
+    let Some(request_client_id) = req.authorization.client_id.as_deref() else {
+        return qid_http::error_response(invalid_par_body("PAR requires client_id"));
+    };
+    if let Some(details) = &req.authorization.authorization_details
         && let Err(e) = qid_core::oauth::validate_authorization_details(details)
     {
         return qid_http::error_response(e);
     }
-    let client = match authenticate_par_client(&state, &headers, &req).await {
+    let client = match authenticate_par_client(&state, &headers, request_client_id, &req).await {
         Ok(client) => client,
         Err(e) => return qid_http::error_response(e),
     };
@@ -183,13 +205,26 @@ pub async fn push_authorization_request<R: Repository>(
         .oidc
         .authorization_code
         .require_signed_request_object
-        && req.request.as_deref().unwrap_or("").trim().is_empty()
+        && req
+            .authorization
+            .request
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty()
     {
         return qid_http::error_response(QidError::BadRequest {
             message: "signed request object is required for PAR".to_string(),
         });
     }
-    let params_json = serde_json::to_value(&req).unwrap_or(Value::Null);
+    let params_json = match serde_json::to_value(&req.authorization) {
+        Ok(params) => params,
+        Err(_) => {
+            return qid_http::error_response(QidError::Internal {
+                message: "could not serialize PAR parameters".to_string(),
+            });
+        }
+    };
     let request_uri = format!("urn:ietf:params:oauth:request_uri:{}", ulid::Ulid::new());
     let now = qid_core::util::now_seconds();
     let ttl_seconds = state
@@ -198,7 +233,7 @@ pub async fn push_authorization_request<R: Repository>(
         .unwrap_or_else(|| qid_core::config::TokenTtlConfig::default().par_request_ttl_seconds);
     let par_req = ParRequest {
         request_uri: request_uri.clone(),
-        client_id: req.client_id,
+        client_id: client.client_id,
         realm_id: client.realm_id,
         params_json,
         expires_at: now + ttl_seconds,
@@ -221,6 +256,7 @@ pub async fn push_authorization_request<R: Repository>(
 async fn authenticate_par_client<R: Repository>(
     state: &SharedState<R>,
     headers: &HeaderMap,
+    request_client_id: &str,
     req: &ParRequestParams,
 ) -> qid_core::error::QidResult<qid_core::models::Client> {
     let basic_auth = extract_basic_client_auth(headers)?;
@@ -231,9 +267,8 @@ async fn authenticate_par_client<R: Repository>(
     let client_id = assertion_client_id
         .as_deref()
         .or(basic_auth.as_ref().map(|(client_id, _)| client_id.as_str()))
-        .or(Some(req.client_id.as_str()))
-        .unwrap_or("");
-    if client_id != req.client_id {
+        .unwrap_or(request_client_id);
+    if client_id != request_client_id {
         return Err(QidError::Unauthorized {
             message: "PAR client authentication does not match request client_id".to_string(),
         });

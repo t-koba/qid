@@ -1,11 +1,39 @@
-//! OAuth shared validation helpers.
+//! Shared OAuth request types and validation helpers.
 
 use crate::{
     config::{OAuthResourceServerConfig, RealmConfig},
     error::{QidError, QidResult},
     jwt::JwtClaims,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+/// Supported OAuth/OIDC authorization parameters, shared by the authorization
+/// endpoint and PAR intake/storage.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct AuthorizeRequest {
+    pub request: Option<String>,
+    pub client_id: Option<String>,
+    pub response_type: Option<String>,
+    pub redirect_uri: Option<String>,
+    pub scope: Option<String>,
+    pub state: Option<String>,
+    pub response_mode: Option<String>,
+    pub code_challenge: Option<String>,
+    pub code_challenge_method: Option<String>,
+    pub resource: Option<String>,
+    pub authorization_details: Option<serde_json::Value>,
+    pub nonce: Option<String>,
+    pub prompt: Option<String>,
+    /// A reference accepted at the authorization endpoint, not a pushed parameter.
+    #[serde(skip_serializing)]
+    pub request_uri: Option<String>,
+    pub max_age: Option<u64>,
+    /// OIDC acr_values parameter (space-separated list of ACR values).
+    pub acr_values: Option<String>,
+    /// OIDC claims parameter (JSON). Used to extract essential acr.
+    pub claims: Option<String>,
+}
 
 /// Grant types qid can redeem at the token endpoint. Registration and static
 /// client configuration share this set so that every configured grant is

@@ -234,18 +234,33 @@ async fn par_private_key_jwt_requires_only_the_client_realm_issuer() {
             "{input}.{}",
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signature.to_bytes())
         );
-        let body = serde_json::json!({"client_id":client_id,"client_assertion":assertion,"response_type":"code","redirect_uri":"https://app.example.com/callback"});
+        let body = serde_json::json!({
+            "client_id": client_id,
+            "client_assertion": assertion,
+            "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+            "response_type": "code",
+            "redirect_uri": "https://app.example.com/callback",
+        });
         let request = Request::builder()
             .method(Method::POST)
             .uri("/oauth2/par")
             .header("Content-Type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap();
-        assert_eq!(
-            app.clone().oneshot(request).await.unwrap().status(),
-            status,
-            "case {i}"
-        );
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status, "case {i}");
+        if status == StatusCode::CREATED {
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let pushed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let stored = state
+                .repo
+                .get_par_request(pushed["request_uri"].as_str().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(stored.params_json.get("client_assertion").is_none());
+            assert!(stored.params_json.get("client_assertion_type").is_none());
+        }
     }
 }
 
@@ -317,7 +332,7 @@ async fn par_rejects_duplicate_members_in_the_client_assertion_jwt() {
 }
 
 #[tokio::test]
-async fn par_rejects_duplicate_json_members() {
+async fn par_rejects_invalid_json_fields() {
     let (app, _) = setup().await;
     let authorization = format!(
         "Basic {}",
@@ -328,6 +343,18 @@ async fn par_rejects_duplicate_json_members() {
         r#"{"client_id":"other-client","client_id":"par-client","response_type":"code","redirect_uri":"https://app.example.com/callback"}"#,
         // Without strict parsing the first redirect_uri is silently dropped.
         r#"{"client_id":"par-client","response_type":"code","redirect_uri":"https://attacker.example/callback","redirect_uri":"https://app.example.com/callback"}"#,
+        r#"{"client_id":"par-client","nonce":"one","nonce":"two"}"#,
+        r#"{"client_id":"par-client","unknown":"value"}"#,
+        r#"{"client_id":"par-client","request_uri":"urn:ietf:params:oauth:request_uri:nested"}"#,
+        r#"{"client_id":"par-client","request_uri":null}"#,
+        r#"{"client_id":"par-client","max_age":"1"}"#,
+        r#"{"client_id":"par-client","max_age":null}"#,
+        r#"{"client_id":"par-client","nonce":null}"#,
+        r#"{"client_id":"par-client","claims":null}"#,
+        r#"{"client_id":"par-client","client_secret":null}"#,
+        r#"{"client_id":"par-client","max_age":-1}"#,
+        r#"{"client_id":"par-client","max_age":1.5}"#,
+        r#"{"client_id":"par-client","max_age":18446744073709551616}"#,
     ] {
         let request = Request::builder()
             .method(Method::POST)
@@ -340,7 +367,7 @@ async fn par_rejects_duplicate_json_members() {
         assert_eq!(
             response.status(),
             StatusCode::BAD_REQUEST,
-            "accepted duplicate members in {body}"
+            "accepted invalid fields in {body}"
         );
     }
 }
@@ -356,6 +383,16 @@ async fn par_rejects_invalid_form_fields() {
         ("duplicate field", &b"client_id=par-client"[..]),
         ("encoded duplicate field", b"%63lient_id=par-client"),
         ("duplicate extension field", b"ext=one&ext=two"),
+        ("duplicate max_age", b"max_age=1&%6dax_age=2"),
+        ("unknown parameter", b"unknown=value"),
+        ("pushed reference", b"request_uri=urn:ietf:params:oauth:request_uri:nested"),
+        ("empty max_age", b"max_age="),
+        ("negative max_age", b"max_age=-1"),
+        ("positive sign in max_age", b"max_age=%2B1"),
+        ("whitespace in max_age", b"max_age=1+"),
+        ("fractional max_age", b"max_age=1.5"),
+        ("exponential max_age", b"max_age=1e0"),
+        ("max_age overflow", b"max_age=18446744073709551616"),
         ("empty name", b"=value"),
         ("malformed name escape", b"ex%Gt=one"),
         ("malformed value escape", b"state=bad%2"),

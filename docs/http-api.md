@@ -81,7 +81,24 @@ POST UTF-8 `application/x-www-form-urlencoded` bodies to the discovered
 charset or `charset=UTF-8`. Form parameter names must be non-empty and unique
 after decoding; malformed escapes and invalid UTF-8 are rejected. Send form
 `authorization_details` as a JSON value encoded as a single form field;
-duplicate JSON member names are rejected at any depth.
+duplicate JSON member names are rejected at any depth. Send `max_age` as
+unsigned decimal digits in form data and as an unsigned JSON integer in JSON
+bodies. In both formats `claims` is a string containing a JSON document;
+JSON parameters must not use `null` (omit optional parameters instead).
+
+PAR preserves the supported authorization parameters for the authorization
+endpoint and rejects unsupported names. Use the returned `request_uri` at the
+authorization endpoint; do not include it in a push. Body credentials
+(`client_secret`, `client_assertion`, and `client_assertion_type`) are used only
+for PAR client authentication and are not stored with the request parameters.
+
+A pushed `nonce` is returned in the ID token. `prompt=login` forces interactive
+authentication, and `max_age` limits reuse of a browser session (`0` always
+forces reauthentication). An unmet essential `id_token.acr` in `claims` blocks
+session reuse and fails a password login that cannot satisfy it. `acr_values`
+alone does not block session reuse, but a password login whose ACR is not in the
+requested list fails. A pushed `resource` selects the configured resource
+server audience when the authorization code is exchanged for tokens.
 
 With HTTP Basic client authentication at the token and PAR endpoints, qid
 form-decodes the Base64-decoded username and password each exactly once per

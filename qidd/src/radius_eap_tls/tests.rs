@@ -510,7 +510,13 @@ async fn disabled_eap_preserves_directory_assertion_and_rejects_eap() -> anyhow:
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn non_eap_requests_do_not_serialize_the_listener() -> anyhow::Result<()> {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::{
+        collections::HashSet,
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
 
     use qid_network::server::RadiusAccessDecision;
 
@@ -534,18 +540,25 @@ async fn non_eap_requests_do_not_serialize_the_listener() -> anyhow::Result<()> 
     .await?;
     let runtime = RadiusEapTls::new(realm)?.context("runtime not configured")?;
 
-    let entered = Arc::new(AtomicUsize::new(0));
+    // A UDP client may retransmit one RADIUS identifier; only the first copy
+    // blocks so retries cannot fake overlap or consume every runtime worker.
+    let entered = Arc::new(Mutex::new(HashSet::new()));
     let release = Arc::new(AtomicBool::new(false));
     let entered_auth = Arc::clone(&entered);
     let release_auth = Arc::clone(&release);
-    let blocking: RadiusAccessAuthorizer = Arc::new(move |_, _, _| {
-        entered_auth.fetch_add(1, Ordering::SeqCst);
-        let start = std::time::Instant::now();
-        while !release_auth.load(Ordering::SeqCst) {
-            if start.elapsed() > Duration::from_secs(5) {
-                break;
+    let blocking: RadiusAccessAuthorizer = Arc::new(move |_, _, request| {
+        let first_for_identifier = entered_auth
+            .lock()
+            .expect("concurrency test request set")
+            .insert(request.identifier);
+        if first_for_identifier {
+            let start = std::time::Instant::now();
+            while !release_auth.load(Ordering::SeqCst) {
+                if start.elapsed() > Duration::from_secs(5) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
-            std::thread::sleep(Duration::from_millis(5));
         }
         RadiusAccessDecision::Reject {
             reply_message: "blocked".to_string(),
@@ -569,19 +582,38 @@ async fn non_eap_requests_do_not_serialize_the_listener() -> anyhow::Result<()> 
     let exchange_once = |wire: Vec<u8>| async move {
         let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         socket.connect(server_addr).await?;
-        socket.send(&wire).await?;
+        // RADIUS over UDP is retransmitted by clients. Retry the exact packet
+        // within the existing deadline so a lost datagram is not a false
+        // concurrency failure.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let mut response = vec![0; RADIUS_MAX_PACKET_LEN];
-        let n = tokio::time::timeout(Duration::from_secs(5), socket.recv(&mut response)).await??;
-        response.truncate(n);
-        anyhow::Ok((wire, response))
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!(
+                    "request {} received no response before the deadline",
+                    wire[1]
+                );
+            }
+            socket.send(&wire).await?;
+            let retry = (tokio::time::Instant::now() + Duration::from_millis(250)).min(deadline);
+            match tokio::time::timeout_at(retry, socket.recv(&mut response)).await {
+                Ok(Ok(n)) => {
+                    response.truncate(n);
+                    return anyhow::Ok((wire, response));
+                }
+                Ok(Err(error)) => return Err(error.into()),
+                Err(_) => continue,
+            }
+        }
     };
     let handle_a = tokio::spawn(exchange_once(wire_a));
     let handle_b = tokio::spawn(exchange_once(wire_b));
 
-    // Both authorizer entries must overlap. A serialized loop would still be
-    // blocked in the first authorizer, so the second entry never arrives.
+    // Both distinct request identifiers must enter concurrently. Retries of
+    // one request cannot satisfy this; a serialized loop blocks before the
+    // second identifier reaches the authorizer.
     tokio::time::timeout(Duration::from_secs(3), async {
-        while entered.load(Ordering::SeqCst) < 2 {
+        while entered.lock().expect("concurrency test request set").len() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })

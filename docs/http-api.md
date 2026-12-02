@@ -16,10 +16,9 @@ Every JSON request body is a JSON object. A JSON body that is an array, or any
 other shape, is rejected with HTTP 400 instead of being mapped positionally onto
 the request fields. Bodies read through qid's shared object extractor require
 unique member names at any depth: a duplicate name is rejected with HTTP 400
-instead of keeping its last value. PAR bodies and signed request object payloads
-use the same strict parser. The form-encoded
-endpoints - the token, revocation, introspection, CIBA, device authorization,
-SAML and OIDC logout endpoints - take form bodies.
+instead of keeping its last value. JSON PAR bodies and signed request object
+payloads use the same strict parser. The token, revocation, introspection, CIBA,
+device authorization, PAR, SAML and OIDC logout endpoints take form bodies.
 
 ## Health, readiness, keys
 
@@ -75,6 +74,14 @@ Every response from the token endpoint, successful or erroneous, carries
 `Cache-Control: no-store` and `Pragma: no-cache`. DPoP-Nonce challenges keep
 their existing semantics; the client-authentication error values and
 `WWW-Authenticate` behavior are described below.
+
+POST UTF-8 `application/x-www-form-urlencoded` bodies to the discovered
+`pushed_authorization_request_endpoint`. PAR also accepts JSON objects
+(`application/json` or `application/*+json`). Send one `Content-Type` with no
+charset or `charset=UTF-8`. Form parameter names must be non-empty and unique
+after decoding; malformed escapes and invalid UTF-8 are rejected. Send form
+`authorization_details` as a JSON value encoded as a single form field;
+duplicate JSON member names are rejected at any depth.
 
 With HTTP Basic client authentication at the token and PAR endpoints, qid
 form-decodes the Base64-decoded username and password each exactly once per

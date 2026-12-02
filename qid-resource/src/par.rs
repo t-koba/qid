@@ -2,16 +2,18 @@
 
 use axum::{
     Json,
+    body::Bytes,
     extract::State,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use base64::Engine;
-use qid_core::web::JsonObject;
+use qid_core::web::{parse_strict_json_value, require_json_object, sole_header_value};
 use qid_core::{QidError, state::SharedState, tenant::RealmId, util::decode_form_component};
 use qid_crypto::{Jwk, jwk::matching_jwk_candidates, jwt::verify_jwt_signature_with_jwk};
 use qid_storage::prelude::*;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::sync::Arc;
 
 use qid_core::models::ParRequest;
@@ -37,14 +39,110 @@ pub struct ParRequestParams {
     response_mode: Option<String>,
     code_challenge: Option<String>,
     code_challenge_method: Option<String>,
-    authorization_details: Option<serde_json::Value>,
+    authorization_details: Option<Value>,
+}
+
+#[derive(Clone, Copy)]
+enum ParMediaType {
+    Json,
+    Form,
+}
+
+fn invalid_par_body(message: impl Into<String>) -> QidError {
+    QidError::BadRequest {
+        message: message.into(),
+    }
+}
+
+fn par_media_type(headers: &HeaderMap) -> Result<ParMediaType, QidError> {
+    let raw = sole_header_value(headers, &header::CONTENT_TYPE)?
+        .ok_or_else(|| invalid_par_body("PAR requires a single Content-Type"))?;
+    let mime = raw
+        .parse::<mime::Mime>()
+        .map_err(|_| invalid_par_body("PAR requires a valid JSON or form-encoded Content-Type"))?;
+    if mime.type_() != mime::APPLICATION {
+        return Err(invalid_par_body("PAR requires a JSON or form-encoded body"));
+    }
+    let mut charset = None;
+    for (name, value) in mime.params() {
+        if name.as_str().eq_ignore_ascii_case("charset")
+            && charset.replace(value.as_str()).is_some()
+        {
+            return Err(invalid_par_body(
+                "PAR Content-Type has duplicate charset parameters",
+            ));
+        }
+    }
+    if charset.is_some_and(|value| !value.eq_ignore_ascii_case("utf-8")) {
+        return Err(invalid_par_body("PAR Content-Type charset must be UTF-8"));
+    }
+    if mime.subtype() == mime::JSON || mime.suffix() == Some(mime::JSON) {
+        Ok(ParMediaType::Json)
+    } else if mime
+        .subtype()
+        .as_str()
+        .eq_ignore_ascii_case("x-www-form-urlencoded")
+    {
+        Ok(ParMediaType::Form)
+    } else {
+        Err(invalid_par_body("PAR requires a JSON or form-encoded body"))
+    }
+}
+
+fn parse_par_request(headers: &HeaderMap, body: &[u8]) -> Result<ParRequestParams, QidError> {
+    let value = match par_media_type(headers)? {
+        ParMediaType::Form => parse_par_form(body)?,
+        ParMediaType::Json => {
+            let value = parse_strict_json_value(body).map_err(|error| {
+                invalid_par_body(format!("the request body is not valid JSON: {error}"))
+            })?;
+            require_json_object(&value, "the request body")?;
+            value
+        }
+    };
+    serde_json::from_value(value).map_err(|error| {
+        invalid_par_body(format!(
+            "the request body does not match the expected shape: {error}"
+        ))
+    })
+}
+
+fn parse_par_form(body: &[u8]) -> Result<Value, QidError> {
+    let malformed = || invalid_par_body("malformed PAR form field");
+    let body = std::str::from_utf8(body).map_err(|_| malformed())?;
+    let mut params = Map::new();
+    for field in body.split('&') {
+        let (name, value) = field.split_once('=').ok_or_else(malformed)?;
+        let name = decode_form_component(name).ok_or_else(malformed)?;
+        // OAuth parameter names follow RFC 6749 section 8.2.
+        if name.is_empty() || name.chars().any(char::is_control) {
+            return Err(malformed());
+        }
+        if params.contains_key(&name) {
+            return Err(invalid_par_body("duplicate PAR form field"));
+        }
+        let value = decode_form_component(value).ok_or_else(malformed)?;
+        let value = if name == "authorization_details" {
+            parse_strict_json_value(value.as_bytes()).map_err(|error| {
+                invalid_par_body(format!("authorization_details is not valid JSON: {error}"))
+            })?
+        } else {
+            Value::String(value)
+        };
+        params.insert(name, value);
+    }
+    Ok(Value::Object(params))
 }
 
 pub async fn push_authorization_request<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     headers: HeaderMap,
-    JsonObject(req): JsonObject<ParRequestParams>,
+    body: Bytes,
 ) -> Response {
+    let req = match parse_par_request(&headers, &body) {
+        Ok(req) => req,
+        Err(e) => return qid_http::error_response(e),
+    };
     if let Some(details) = &req.authorization_details
         && let Err(e) = qid_core::oauth::validate_authorization_details(details)
     {
@@ -83,7 +181,7 @@ pub async fn push_authorization_request<R: Repository>(
             message: "signed request object is required for PAR".to_string(),
         });
     }
-    let params_json = serde_json::to_value(&req).unwrap_or(serde_json::Value::Null);
+    let params_json = serde_json::to_value(&req).unwrap_or(Value::Null);
     let request_uri = format!("urn:ietf:params:oauth:request_uri:{}", ulid::Ulid::new());
     let now = qid_core::util::now_seconds();
     let ttl_seconds = state

@@ -69,49 +69,56 @@ async fn setup() -> (axum::Router, Arc<SharedState<SqlRepository>>) {
 }
 
 #[tokio::test]
-async fn par_stores_valid_authorization_details() {
+async fn par_stores_the_same_parameters_for_json_and_form() {
     let (app, state) = setup().await;
-    let request = Request::builder()
-        .method(Method::POST)
-        .uri("/oauth2/par")
-        .header("Content-Type", "application/json")
-        .header(
-            "Authorization",
-            format!(
-                "Basic {}",
-                base64::engine::general_purpose::STANDARD.encode("par-client:secret")
-            ),
-        )
-        .body(Body::from(
-            r#"{
-                "client_id":"par-client",
-                "response_type":"code",
-                "redirect_uri":"https://app.example.com/callback",
-                "authorization_details":[
-                    {
-                        "type":"payment_initiation",
-                        "actions":["initiate"]
-                    }
-                ]
-            }"#,
-        ))
-        .unwrap();
-    let response = app.oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let request_uri = json["request_uri"].as_str().unwrap();
-    let stored = state
-        .repo
-        .get_par_request(request_uri)
-        .await
-        .unwrap()
-        .expect("PAR request should be stored");
-    assert_eq!(stored.client_id, "par-client");
-    assert_eq!(
-        stored.params_json["authorization_details"][0]["type"],
-        "payment_initiation"
+    let details = r#"[{"type":"payment_initiation","actions":["initiate"]}]"#;
+    let authorization = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("par-client:secret")
     );
+    let mut stored_params = Vec::new();
+    for (content_type, body) in [
+        (
+            r#"Application/example+JSON; profile="par;v=1"; charset=UTF-8"#,
+            format!(
+                r#"{{"client_id":"par-client","response_type":"code","state":"001","authorization_details":{details}}}"#
+            ),
+        ),
+        (
+            r#"Application/X-Www-Form-Urlencoded; Charset="UTF-8""#,
+            format!(
+                "client_id=par-client&response_type=code&state=001&authorization_details={}",
+                urlencoding::encode(details)
+            ),
+        ),
+    ] {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/oauth2/par")
+            .header("Content-Type", content_type)
+            .header("Authorization", &authorization)
+            .body(Body::from(body))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED, "{content_type}");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let request_uri = json["request_uri"].as_str().unwrap();
+        let stored = state
+            .repo
+            .get_par_request(request_uri)
+            .await
+            .unwrap()
+            .expect("PAR request should be stored");
+        assert_eq!(stored.client_id, "par-client");
+        assert_eq!(stored.params_json["state"], "001");
+        assert_eq!(
+            stored.params_json["authorization_details"][0]["type"],
+            "payment_initiation"
+        );
+        stored_params.push(stored.params_json);
+    }
+    assert_eq!(stored_params[0], stored_params[1]);
 }
 
 #[tokio::test]
@@ -334,6 +341,94 @@ async fn par_rejects_duplicate_json_members() {
             response.status(),
             StatusCode::BAD_REQUEST,
             "accepted duplicate members in {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn par_rejects_invalid_form_fields() {
+    let (app, _) = setup().await;
+    let authorization = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("par-client:secret")
+    );
+    for (case, suffix) in [
+        ("duplicate field", &b"client_id=par-client"[..]),
+        ("encoded duplicate field", b"%63lient_id=par-client"),
+        ("duplicate extension field", b"ext=one&ext=two"),
+        ("empty name", b"=value"),
+        ("malformed name escape", b"ex%Gt=one"),
+        ("malformed value escape", b"state=bad%2"),
+        ("invalid UTF-8 in the body", b"state=\xff"),
+        ("invalid UTF-8 in a decoded name", b"%FF=one"),
+        ("invalid UTF-8 in a decoded value", b"state=%FF"),
+        (
+            "nested duplicate in authorization_details",
+            b"authorization_details=%5B%7B%22type%22%3A%22payment%22%2C%22nested%22%3A%7B%22key%22%3A1%2C%22key%22%3A2%7D%7D%5D",
+        ),
+    ] {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/oauth2/par")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Authorization", &authorization)
+            .body(Body::from([&b"client_id=par-client&"[..], suffix].concat()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn par_rejects_unsupported_or_ambiguous_content_types() {
+    let (app, _) = setup().await;
+    let authorization = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("par-client:secret")
+    );
+    for (content_types, body) in [
+        (&[][..], "client_id=par-client"),
+        (&["text/plain"], "client_id=par-client"),
+        (
+            &["application/x-www-form-urlencoded; charset=iso-8859-1"],
+            "client_id=par-client",
+        ),
+        (
+            &["application/x-www-form-urlencoded; charset=UTF-8; Charset=UTF-8"],
+            "client_id=par-client",
+        ),
+        (
+            &["application/x-www-form-urlencoded; charset=UTF-8, application/json"],
+            "client_id=par-client",
+        ),
+        (
+            &[
+                "application/x-www-form-urlencoded",
+                "application/x-www-form-urlencoded",
+            ],
+            "client_id=par-client",
+        ),
+        (
+            &["application/json; charset=UTF-16"],
+            r#"{"client_id":"par-client"}"#,
+        ),
+    ] {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/oauth2/par")
+            .header("Authorization", &authorization);
+        for content_type in content_types {
+            request = request.header("Content-Type", *content_type);
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "{content_types:?}"
         );
     }
 }

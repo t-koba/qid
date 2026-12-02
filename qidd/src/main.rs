@@ -2516,6 +2516,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discovered_par_endpoint_accepts_form_and_returns_usable_request_uri() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        let mut config = minimal_config();
+        config.server.paths.par = "/test/pushed-request".into();
+        config.realms[0].protocols.oauth.par.enabled = true;
+        config.realms[0].clients.push(StaticClientConfig {
+            client_id: "web".into(),
+            id: None,
+            client_type: ClientType::Confidential,
+            token_endpoint_auth_method: "client_secret_post".into(),
+            client_secret: Some("par-form-fixture".into()),
+            client_secret_hash: None,
+            mtls_certificate_thumbprints: Vec::new(),
+            jwks: qid_core::models::default_client_jwks(),
+            redirect_uris: vec!["https://app.example.com/callback".into()],
+            grant_types: vec!["authorization_code".into()],
+        });
+        let (state_dir, repo) = test_repo("par-form").await;
+        seed_configured_realms_and_clients(&repo, &config, &state_dir.path().join("qid.yaml"))
+            .await
+            .unwrap();
+        let signer = Arc::new(qid_crypto::LocalSigner::from_secret(
+            "test",
+            b"test-secret-for-tests",
+        ));
+        let state = Arc::new(SharedState::new(config.clone(), repo, signer, json!({})).unwrap());
+        let app = merge_optional_protocol_routes(qid_oidc::routes(&state.paths), &config, &state)
+            .with_state(state);
+        let request = Request::builder()
+            .uri("/.well-known/oauth-authorization-server/realms/corp")
+            .body(Body::empty())
+            .unwrap();
+        let metadata = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(metadata.status(), StatusCode::OK);
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&to_bytes(metadata.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        let par_endpoint = metadata["pushed_authorization_request_endpoint"]
+            .as_str()
+            .unwrap();
+        let challenge =
+            qid_core::util::sha256_base64url("par-test-pkce-verifier-12345678901234567890");
+        let request = Request::builder()
+            .method("POST")
+            .uri(par_endpoint)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "client_id=web&client_secret=par-form-fixture&response_type=code&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback&scope=openid+profile&state=caf%C3%A9+%2B+tea&code_challenge={challenge}&code_challenge_method=S256"
+            )))
+            .unwrap();
+        let pushed = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(pushed.status(), StatusCode::CREATED);
+        let pushed: serde_json::Value =
+            serde_json::from_slice(&to_bytes(pushed.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert!(pushed["expires_in"].as_u64().is_some_and(|ttl| ttl > 0));
+        let request_uri = pushed["request_uri"].as_str().unwrap();
+        let authorize_endpoint = metadata["authorization_endpoint"].as_str().unwrap();
+        let request = Request::builder()
+            .uri(format!(
+                "{authorize_endpoint}?client_id=web&request_uri={request_uri}"
+            ))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let login: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(login["challenge"], "login_required");
+        assert_eq!(login["state"], "café + tea");
+    }
+
+    #[tokio::test]
     async fn configured_realms_and_static_clients_are_seeded() {
         let mut config = minimal_config();
         config.realms[0].clients = vec![StaticClientConfig {

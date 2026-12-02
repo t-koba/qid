@@ -1,14 +1,23 @@
 use std::{env, fs, net::Ipv4Addr, process::Stdio};
 
+use rustls::{
+    ServerConfig, client::Resumption, pki_types::ServerName, server::WebPkiClientVerifier,
+};
 use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
     process::Command,
     time::{sleep, timeout},
 };
+use tokio_rustls::{TlsAcceptor, TlsConnector, server::TlsStream};
 
 use super::*;
 
 const UDP_SECRET: &str = "radsec-peer-udp-test";
 const RADSEC_SECRET: &str = "radsec-peer-tls-test";
+// Hostap 2.12's eapol_test summary, also checked by the independent OCSP test.
+const MATCHING_KEYS: &str = "MPPE keys OK: 1 mismatch: 0";
+const PEER_TIMEOUT: Duration = Duration::from_secs(12);
 const PIN_DENIAL: &str = "RADIUS/TLS client leaf is not pinned";
 
 #[tokio::test]
@@ -94,12 +103,23 @@ async fn independent_radsec_peer() -> anyhow::Result<()> {
         eapol: Path::new(&eapol),
         backend,
     };
-    peer.run("pinned", "mapped", Some(RadiusCode::AccessAccept))
-        .await?;
-    peer.run("pinned", "unmapped", Some(RadiusCode::AccessReject))
-        .await?;
+    peer.run_reconnect(&outer).await?;
+    peer.with_proxy("pinned", backend, async |addr| {
+        peer.exchange(
+            "pinned outer / unmapped inner",
+            addr,
+            "unmapped",
+            Some(RadiusCode::AccessReject),
+        )
+        .await
+    })
+    .await?;
     assert!(!fs::read_to_string(&qid_log)?.contains(PIN_DENIAL));
-    peer.run("unpinned", "mapped", None).await?;
+    peer.with_proxy("unpinned", backend, async |addr| {
+        peer.exchange("unpinned outer / mapped inner", addr, "mapped", None)
+            .await
+    })
+    .await?;
     let log = fs::read_to_string(qid_log)?;
     ensure!(
         log.contains(PIN_DENIAL),
@@ -126,13 +146,31 @@ struct Peer<'a> {
 }
 
 impl Peer<'_> {
-    async fn run(
+    async fn run_reconnect(&self, outer: &[Identity; 3]) -> anyhow::Result<()> {
+        const CASE: &str = "pinned outer / mapped inner with RadSec reconnect";
+        let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        self.with_proxy("pinned", relay.local_addr()?, async |addr| {
+            // Keep the proxy-facing stream open until hostap has consumed the replay.
+            let ((), _peer) = timeout(PEER_TIMEOUT, async {
+                tokio::try_join!(
+                    self.exchange(CASE, addr, "mapped", Some(RadiusCode::AccessAccept)),
+                    relay_reconnect(relay, self.backend, outer),
+                )
+            })
+            .await
+            .context("RadSec relay and hostap exchange exceeded their deadline")??;
+            println!("{CASE}: byte-identical Access-Accept after reconnect; eapol_test SUCCESS ({MATCHING_KEYS})");
+            Ok(())
+        })
+        .await
+    }
+
+    async fn with_proxy(
         &self,
         proxy_leaf: &str,
-        user_leaf: &str,
-        expected: Option<RadiusCode>,
+        backend: SocketAddr,
+        exchange: impl AsyncFnOnce(SocketAddr) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        let case = format!("{proxy_leaf} outer / {user_leaf} inner");
         let probe = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = probe.local_addr()?;
         fs::write(
@@ -160,7 +198,7 @@ realm * {{
     server qidd
 }}
 ",
-                port = self.backend.port()
+                port = backend.port()
             ),
         )?;
         let log_path = self.dir.join("proxy.log");
@@ -199,7 +237,7 @@ realm * {{
             })
             .await
             .context("radsecproxy did not bind its UDP port")??;
-            self.exchange(&case, addr, user_leaf, expected).await?;
+            exchange(addr).await?;
             ensure!(
                 child.try_wait()?.is_none(),
                 "radsecproxy exited during the exchange"
@@ -207,14 +245,19 @@ realm * {{
             Ok::<_, anyhow::Error>(())
         }
         .await;
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        result.with_context(|| {
-            format!(
-                "{case}: radsecproxy log:\n{}",
-                fs::read_to_string(log_path).unwrap_or_default()
-            )
-        })
+        let cleanup = timeout(Duration::from_secs(2), child.kill()).await;
+        result
+            .and_then(|()| {
+                cleanup
+                    .context("radsecproxy cleanup timed out")?
+                    .context("stop radsecproxy")
+            })
+            .with_context(|| {
+                format!(
+                    "{proxy_leaf} outer: radsecproxy log:\n{}",
+                    fs::read_to_string(log_path).unwrap_or_default()
+                )
+            })
     }
 
     async fn exchange(
@@ -225,7 +268,7 @@ realm * {{
         expected: Option<RadiusCode>,
     ) -> anyhow::Result<()> {
         let output = timeout(
-            Duration::from_secs(12),
+            PEER_TIMEOUT,
             Command::new(self.eapol)
                 .current_dir(self.dir)
                 .args([
@@ -265,12 +308,17 @@ realm * {{
             .filter(|&&code| code == RadiusCode::AccessChallenge.as_byte())
             .count();
         let success = output.status.success() && terminal == Some("SUCCESS");
+        let matching_keys = log.lines().any(|line| {
+            line.split_ascii_whitespace()
+                .eq(MATCHING_KEYS.split_ascii_whitespace())
+        });
         let failure = output.status.code().is_some()
             && !output.status.success()
             && terminal == Some("FAILURE");
         let matched = match expected {
             Some(RadiusCode::AccessAccept) => {
                 success
+                    && matching_keys
                     && challenges >= 2
                     && seen(RadiusCode::AccessAccept)
                     && !seen(RadiusCode::AccessReject)
@@ -299,4 +347,120 @@ realm * {{
         );
         Ok(())
     }
+}
+
+// Capture on the RadSec side: the proxy can rewrite identifiers, authenticators,
+// and MPPE attributes at the UDP boundary, so comparing UDP packets is not enough.
+// Only the relay's qidd-facing TLS connection changes. Neither RADIUS packet is
+// re-encoded, and hostap receives the replay via the original radsecproxy session.
+async fn relay_reconnect(
+    listener: TcpListener,
+    backend: SocketAddr,
+    [
+        Identity(ca, _),
+        Identity(server, server_key),
+        Identity(pinned, pinned_key),
+    ]: &[Identity; 3],
+) -> anyhow::Result<TlsStream<TcpStream>> {
+    let provider = Arc::new(default_provider());
+    let mut roots = RootCertStore::empty();
+    roots.add(ca.der().clone())?;
+    let verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots.clone()), provider.clone())
+            .build()?;
+    let acceptor = TlsAcceptor::from(Arc::new(
+        ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![server.der().clone()],
+                PrivatePkcs8KeyDer::from(server_key.serialize_der()).into(),
+            )?,
+    ));
+    let mut client = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![pinned.der().clone()],
+            PrivatePkcs8KeyDer::from(pinned_key.serialize_der()).into(),
+        )?;
+    client.resumption = Resumption::disabled();
+    let connector = TlsConnector::from(Arc::new(client));
+    let connect = async || {
+        Ok::<_, anyhow::Error>(
+            connector
+                .connect(
+                    ServerName::from(backend.ip()),
+                    TcpStream::connect(backend).await?,
+                )
+                .await?,
+        )
+    };
+
+    let mut peer = acceptor.accept(listener.accept().await?.0).await?;
+    ensure!(
+        peer.get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|chain| chain.first())
+            == Some(pinned.der()),
+        "radsecproxy did not present the leaf used for reconnect"
+    );
+    let mut qidd = connect().await.context("initial qidd TLS connection")?;
+    let (terminal, accept) = loop {
+        let request = read_frame(&mut peer)
+            .await
+            .context("read radsecproxy request")?;
+        let packet = parse_radius_packet(&request)?;
+        ensure!(
+            packet.code == RadiusCode::AccessRequest,
+            "expected Access-Request"
+        );
+        write_frame(&mut qidd, &request).await?;
+        let reply = read_frame(&mut qidd).await.context("read qidd reply")?;
+        let response = parse_radius_packet(&reply)?;
+        ensure!(
+            response.identifier == packet.identifier,
+            "mismatched RADIUS reply identifier"
+        );
+        match response.code {
+            RadiusCode::AccessAccept => break (request, reply),
+            RadiusCode::AccessChallenge => write_frame(&mut peer, &reply).await?,
+            code => anyhow::bail!("unexpected RADIUS reply: {code:?}"),
+        }
+    };
+
+    // Withhold the first Access-Accept and recover it on a new mutual TLS connection.
+    qidd.shutdown().await?;
+    drop(qidd);
+    let mut retry = connect()
+        .await
+        .context("reconnect to qidd with the same leaf")?;
+    write_frame(&mut retry, &terminal).await?;
+    let replay = read_frame(&mut retry).await.context("read qidd replay")?;
+    ensure!(
+        replay == accept,
+        "qidd changed the terminal Access-Accept bytes after reconnect (including MPPE salts)"
+    );
+    write_frame(&mut peer, &replay).await?;
+    Ok(peer)
+}
+
+async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<Vec<u8>> {
+    let mut header = [0; 20];
+    stream.read_exact(&mut header).await?;
+    let len = usize::from(u16::from_be_bytes([header[2], header[3]]));
+    ensure!(
+        (header.len()..=RADIUS_MAX_PACKET_LEN).contains(&len),
+        "invalid RadSec frame length"
+    );
+    let mut frame = vec![0; len];
+    frame[..header.len()].copy_from_slice(&header);
+    stream.read_exact(&mut frame[header.len()..]).await?;
+    Ok(frame)
+}
+
+async fn write_frame(stream: &mut (impl AsyncWrite + Unpin), wire: &[u8]) -> anyhow::Result<()> {
+    stream.write_all(wire).await?;
+    Ok(stream.flush().await?)
 }

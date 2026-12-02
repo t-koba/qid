@@ -231,29 +231,33 @@ async fn radsec_v11_access_uses_neither_a_secret_nor_message_authenticator() -> 
     let mut stream = connect_with_tls(addr, ca, peer, &TLS13, alpn).await?;
     assert_eq!(stream.get_ref().1.alpn_protocol(), alpn);
     // Accounting is unsupported, but RFC 9765 §6.1 requires a reply on this stream.
-    let mut accounting = request_v11(USER, 2, None, &[], false)?;
-    accounting[0] = RadiusCode::AccountingRequest.as_byte();
-    let response = exchange_tls(&mut stream, &accounting).await?;
-    let error = verify_v11(&accounting, &response)?;
-    assert_eq!(response[0], 52);
-    assert_eq!(error.code, RadiusCode::ProtocolError);
-    let [cause] = error.attributes.as_slice() else {
-        anyhow::bail!("expected only Error-Cause in the Protocol-Error response");
-    };
-    assert_eq!(cause.kind, 101);
-    assert_eq!(cause.value, 506u32.to_be_bytes());
+    use qid_network::radius_attrs::{ACCT_SESSION_ID, ACCT_STATUS_TYPE, NAS_IP_ADDRESS};
+    let accounting = encode_radius_v11_packet(&RadiusV11Packet {
+        code: RadiusCode::AccountingRequest,
+        token: [0xff, 2, 0, 0x80],
+        attributes: vec![
+            RadiusAttribute {
+                kind: ACCT_STATUS_TYPE,
+                value: &1u32.to_be_bytes(),
+            },
+            RadiusAttribute {
+                kind: ACCT_SESSION_ID,
+                value: b"test-session",
+            },
+            RadiusAttribute {
+                kind: NAS_IP_ADDRESS,
+                value: &[192, 0, 2, 1],
+            },
+        ],
+    })?;
+    assert_v11_protocol_error(&mut stream, &accounting, 405).await?;
 
     let mut malformed = request_v11(USER, 6, None, &[], false)?;
     malformed[21] = 1; // Invalid TLV length in a framed Access-Request.
-    let response = exchange_tls(&mut stream, &malformed).await?;
-    let error = verify_v11(&malformed, &response)?;
-    assert_eq!(response[0], 52);
-    assert_eq!(error.code, RadiusCode::ProtocolError);
-    let [cause] = error.attributes.as_slice() else {
-        anyhow::bail!("expected only Error-Cause in the Protocol-Error response");
-    };
-    assert_eq!(cause.kind, 101);
-    assert_eq!(cause.value, 506u32.to_be_bytes());
+    assert_v11_protocol_error(&mut stream, &malformed, 404).await?;
+
+    let invalid_eap = request_v11(USER, 7, None, &IDENTITY[..4], false)?;
+    assert_v11_protocol_error(&mut stream, &invalid_eap, 404).await?;
 
     for (user, id, bogus_mac, code) in [
         (USER, 3, false, RadiusCode::AccessAccept),
@@ -267,6 +271,23 @@ async fn radsec_v11_access_uses_neither_a_secret_nor_message_authenticator() -> 
     for listener in listeners {
         listener.send(()).ok();
     }
+    Ok(())
+}
+
+async fn assert_v11_protocol_error(
+    stream: &mut TlsStream<TcpStream>,
+    request: &[u8],
+    expected: u32,
+) -> anyhow::Result<()> {
+    let response = exchange_tls(stream, request).await?;
+    let error = verify_v11(request, &response)?;
+    assert_eq!(response[0], 52);
+    assert_eq!(error.code, RadiusCode::ProtocolError);
+    let [cause] = error.attributes.as_slice() else {
+        anyhow::bail!("expected only Error-Cause in the Protocol-Error response");
+    };
+    assert_eq!(cause.kind, 101);
+    assert_eq!(cause.value, expected.to_be_bytes());
     Ok(())
 }
 
@@ -290,6 +311,20 @@ async fn radsec_v11_eap_tls_uses_explicit_leaf_mapping_and_raw_mppe_keys() -> an
         drop(probe);
         let listeners = crate::start_network_aaa_listeners(&config, repo).await?;
         let mut stream = connect_with_tls(addr, ca, peer, &TLS13, Some(b"radius/1.1")).await?;
+        if mapped {
+            let invalid_state = request_v11(USER, 7, Some(&[0]), IDENTITY, false)?;
+            assert_v11_protocol_error(&mut stream, &invalid_state, 404).await?;
+
+            // Reserve the only EAP session; the driver will replay this same start.
+            let first = request_v11(USER, 3, None, IDENTITY, false)?;
+            let reply = exchange_tls(&mut stream, &first).await?;
+            assert_eq!(
+                verify_v11(&first, &reply)?.code,
+                RadiusCode::AccessChallenge
+            );
+            let next = request_v11(USER, 8, None, IDENTITY, false)?;
+            assert_v11_protocol_error(&mut stream, &next, 506).await?;
+        }
         drive_eap_tls(
             tls,
             &TLS13,

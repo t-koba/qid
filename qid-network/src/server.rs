@@ -160,9 +160,11 @@ fn process_radius_access_request(
     authorizer: impl FnOnce(&str, &RadiusPacket<'_>) -> RadiusAccessDecision,
 ) -> QidResult<Vec<u8>> {
     let (request, _) = verify_radius_access_request(request_bytes, shared_secret)?;
-    let (code, attributes) = access_response(&request.attributes, |user_name| {
-        authorizer(user_name, &request)
-    })?;
+    let (code, attributes) = access_response(
+        &request.attributes,
+        |user_name| authorizer(user_name, &request),
+        std::convert::identity,
+    )?;
     encode_radius_response(
         request.identifier,
         &request.authenticator,
@@ -180,10 +182,15 @@ pub fn handle_radius_v11_access_request_with_authorizer(
 ) -> QidResult<Vec<u8>> {
     require_radius_v11_access_request(request.code, context)?;
     request.ignore_message_authenticator();
-    let (code, attributes) = access_response(&request.attributes, |user_name| {
-        authorizer(context, user_name, RadiusAccessRequest::V11(&request))
-    })?;
-    encode_radius_v11_response(request.token, code, attributes)
+    let response_error = |error| QidError::Internal {
+        message: format!("unable to build RADIUS/1.1 Access-Request reply: {error}"),
+    };
+    let (code, attributes) = access_response(
+        &request.attributes,
+        |user_name| authorizer(context, user_name, RadiusAccessRequest::V11(&request)),
+        response_error,
+    )?;
+    encode_radius_v11_response(request.token, code, attributes).map_err(response_error)
 }
 
 pub(crate) fn require_radius_v11_access_request(
@@ -203,6 +210,7 @@ pub(crate) fn require_radius_v11_access_request(
 fn access_response(
     attributes: &[RadiusAttribute<'_>],
     authorizer: impl FnOnce(&str) -> RadiusAccessDecision,
+    response_error: impl FnOnce(QidError) -> QidError,
 ) -> QidResult<RadiusResponse> {
     let eap_frame = eap_request_frame(attributes)?;
     let eap_identifier = match eap_frame {
@@ -232,7 +240,7 @@ fn access_response(
         .find(|attr| attr.kind == attrs::USER_NAME)
         .and_then(|attr| std::str::from_utf8(attr.value).ok())
         .unwrap_or("");
-    decide_radius_response(user_name, eap_identifier, authorizer)
+    decide_radius_response(user_name, eap_identifier, authorizer).map_err(response_error)
 }
 
 // Shared byte-entry gate: neither policy nor an EAP method sees an unverified request.

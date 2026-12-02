@@ -403,6 +403,8 @@ impl EapTlsServerSession {
     /// [`EapTlsFatal::tls_output`].
     pub fn process(&mut self, mut input: &[u8]) -> Result<EapTlsHandshakeStep, EapTlsFatal> {
         let fail = |message: String| EapTlsFatal::without_alert(bad_request(&message));
+        let fail_output =
+            |message: String| EapTlsFatal::without_alert(QidError::Internal { message });
         let mut connection = self
             .connection
             .take()
@@ -442,7 +444,13 @@ impl EapTlsServerSession {
                         None => message,
                     };
                     return Err(EapTlsFatal {
-                        error: bad_request(&message),
+                        error: match error {
+                            rustls::Error::InvalidCertificate(_)
+                            | rustls::Error::NoCertificatesPresented => {
+                                QidError::Unauthorized { message }
+                            }
+                            _ => bad_request(&message),
+                        },
                         tls_output,
                     });
                 }
@@ -454,7 +462,7 @@ impl EapTlsServerSession {
             }
             output_len = state.tls_bytes_to_write();
             if output_len > self.max_output_len {
-                return Err(fail("EAP-TLS output exceeds size limit".to_string()));
+                return Err(fail_output("EAP-TLS output exceeds size limit".into()));
             }
         }
         let handshake_complete = !connection.is_handshaking();
@@ -474,10 +482,10 @@ impl EapTlsServerSession {
         while connection.wants_write() {
             connection
                 .write_tls(&mut tls_output)
-                .map_err(|error| fail(format!("could not write EAP-TLS output: {error}")))?;
+                .map_err(|error| fail_output(format!("could not write EAP-TLS output: {error}")))?;
         }
         if tls_output.len() > self.max_output_len {
-            return Err(fail("EAP-TLS output exceeds size limit".to_string()));
+            return Err(fail_output("EAP-TLS output exceeds size limit".into()));
         }
         self.connection = Some(connection);
         Ok(EapTlsHandshakeStep {

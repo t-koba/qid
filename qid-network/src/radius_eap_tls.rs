@@ -561,7 +561,9 @@ impl RadiusEapTlsCoordinator {
     ) -> Result<Arc<RadiusEapTlsOutcome>, RadiusEapTlsError> {
         if self.sessions.len() - self.completed.len() >= self.limits.max_sessions {
             return Err(RadiusEapTlsError::with_reply(
-                bad_request("RADIUS EAP-TLS session store is full"),
+                QidError::TooManyRequests {
+                    message: "RADIUS EAP-TLS session store is full".into(),
+                },
                 Some(reply),
             ));
         }

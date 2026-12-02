@@ -289,24 +289,27 @@ fn bounds_and_malformed_input_fail_closed() -> TestResult {
     let (client, server, _) = configs(&TLS13, true, false)?;
     let mut hello = Vec::new();
     connect(&Arc::new(client))?.write_tls(&mut hello)?;
-    for (max_input, max_output, data, expected) in [
+    for (max_input, max_output, data, expected, internal) in [
         (
             hello.len() - 1,
             LIMIT,
             hello.as_slice(),
             "EAP-TLS input exceeds size limit",
+            false,
         ),
         (
             hello.len(),
             1,
             hello.as_slice(),
             "EAP-TLS output exceeds size limit",
+            true,
         ),
         (
             LIMIT,
             LIMIT,
             &[0, 3, 3, 0, 1, 0],
             "EAP-TLS handshake failed",
+            false,
         ),
     ] {
         let mut server = EapTlsServerSession::new(&server, max_input, max_output)?;
@@ -314,10 +317,12 @@ fn bounds_and_malformed_input_fail_closed() -> TestResult {
             .process(data)
             .err()
             .ok_or("invalid input succeeded")?;
-        assert!(matches!(
-            error.error,
-            QidError::BadRequest { message } if message.starts_with(expected)
-        ));
+        match (error.error, internal) {
+            (QidError::BadRequest { message }, false) | (QidError::Internal { message }, true) => {
+                assert!(message.starts_with(expected), "{message}");
+            }
+            (error, _) => return Err(format!("unexpected error: {error}").into()),
+        }
         assert!(server.process(&hello).is_err());
         assert!(server.export_msk().is_err());
     }

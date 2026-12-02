@@ -33,7 +33,21 @@ use zeroize::Zeroizing;
 
 use crate::radius_eap_tls_policy::RadiusEapTlsPolicy;
 
-const RESOURCES_UNAVAILABLE: u32 = 506;
+// RFC 9765 §6.1 uses the Error-Cause values from RFC 5176 §3.5.
+enum RadiusV11ErrorCause {
+    InvalidRequest = 404,
+    UnsupportedService = 405,
+    ResourcesUnavailable = 506,
+}
+
+impl RadiusV11ErrorCause {
+    fn for_request_error(error: &QidError) -> Self {
+        match error {
+            QidError::BadRequest { .. } => Self::InvalidRequest,
+            _ => Self::ResourcesUnavailable,
+        }
+    }
+}
 
 pub(super) struct RadSecEapRequest {
     bytes: Vec<u8>,
@@ -110,7 +124,8 @@ async fn handle_radius_v11_request(
     non_eap: RadiusAccessAuthorizer,
     eap: Option<mpsc::Sender<RadSecEapRequest>>,
 ) -> QidResult<Option<Vec<u8>>> {
-    let raw_token = bytes.get(4..8).and_then(|value| value.try_into().ok());
+    use RadiusV11ErrorCause::{InvalidRequest, ResourcesUnavailable, UnsupportedService};
+
     let packet = match parse_radius_v11_packet(&bytes) {
         Ok(packet) => packet,
         Err(error) => {
@@ -118,19 +133,21 @@ async fn handle_radius_v11_request(
             if matches!(
                 code,
                 Some(RadiusCode::AccessRequest | RadiusCode::AccountingRequest)
-            ) && let Some(token) = raw_token
+            ) && let Some(token) = radius_v11_token(&bytes)
             {
                 tracing::debug!(
                     %error,
                     "unable to parse RADIUS/1.1 request; returning Protocol-Error"
                 );
-                return radius_v11_protocol_error(token).map(Some);
+                return radius_v11_protocol_error(token, InvalidRequest).map(Some);
             }
             return Err(error);
         }
     };
     match packet.code {
-        RadiusCode::AccountingRequest => return radius_v11_protocol_error(packet.token).map(Some),
+        RadiusCode::AccountingRequest => {
+            return radius_v11_protocol_error(packet.token, UnsupportedService).map(Some);
+        }
         RadiusCode::AccessRequest => {}
         _ => return Ok(None),
     }
@@ -150,17 +167,16 @@ async fn handle_radius_v11_request(
             .await
             .is_err()
         {
-            return radius_v11_protocol_error(token).map(Some);
+            return radius_v11_protocol_error(token, ResourcesUnavailable).map(Some);
         }
         return match response.await {
             Ok(Some(mut wire)) => Ok(Some(std::mem::take(&mut *wire))),
-            Ok(None) => {
+            Ok(None) | Err(_) => {
                 tracing::debug!(
                     "RADIUS/1.1 EAP coordinator could not process Access-Request; returning Protocol-Error"
                 );
-                radius_v11_protocol_error(token).map(Some)
+                radius_v11_protocol_error(token, ResourcesUnavailable).map(Some)
             }
-            Err(_) => radius_v11_protocol_error(token).map(Some),
         };
     }
 
@@ -171,19 +187,21 @@ async fn handle_radius_v11_request(
                 %error,
                 "unable to process RADIUS/1.1 Access-Request; returning Protocol-Error"
             );
-            radius_v11_protocol_error(token).map(Some)
+            radius_v11_protocol_error(token, RadiusV11ErrorCause::for_request_error(&error))
+                .map(Some)
         }
     }
 }
 
-fn radius_v11_protocol_error(token: [u8; 4]) -> QidResult<Vec<u8>> {
+fn radius_v11_token(bytes: &[u8]) -> Option<[u8; 4]> {
+    bytes.get(4..8)?.try_into().ok()
+}
+
+fn radius_v11_protocol_error(token: [u8; 4], cause: RadiusV11ErrorCause) -> QidResult<Vec<u8>> {
     encode_radius_v11_response(
         token,
         RadiusCode::ProtocolError,
-        vec![(
-            attrs::ERROR_CAUSE,
-            RESOURCES_UNAVAILABLE.to_be_bytes().to_vec(),
-        )],
+        vec![(attrs::ERROR_CAUSE, (cause as u32).to_be_bytes().to_vec())],
     )
 }
 
@@ -379,7 +397,10 @@ impl RadiusEapTls {
         repo: &AnyRepository,
     ) -> Option<Vec<u8>> {
         use RadiusEapTlsOutcome::{AuthorizationRequired, Challenge, SuccessReady};
+        use RadiusV11ErrorCause::ResourcesUnavailable;
 
+        let protocol_error =
+            |cause| radius_v11_protocol_error(radius_v11_token(bytes)?, cause).ok();
         let result = match legacy_secret {
             Some(secret) => self
                 .coordinator
@@ -390,17 +411,32 @@ impl RadiusEapTls {
         };
         let mut outcome = match result {
             Ok(outcome) => outcome,
+            Err(error)
+                if legacy_secret.is_none()
+                    && !matches!(error.error(), QidError::Unauthorized { .. }) =>
+            {
+                tracing::debug!(%error, "unable to process RADIUS/1.1 EAP request");
+                return protocol_error(RadiusV11ErrorCause::for_request_error(error.error()));
+            }
             Err(error) => return reject(error.reply()?, legacy_secret),
         };
         if let AuthorizationRequired(authorization) = &*outcome {
-            if !matches!(
-                self.policy.authorize(repo, authorization).await,
-                Ok(Some(_))
-            ) {
-                return self.reject_outcome(&outcome, legacy_secret);
+            match self.policy.authorize(repo, authorization).await {
+                Ok(Some(_)) => {}
+                Err(error) if legacy_secret.is_none() => {
+                    tracing::debug!(%error, "unable to authorize RADIUS/1.1 EAP request");
+                    self.coordinator.discard_outcome(&outcome);
+                    return protocol_error(ResourcesUnavailable);
+                }
+                _ => return self.reject_outcome(&outcome, legacy_secret),
             }
             outcome = match self.coordinator.begin_success(authorization) {
                 Ok(outcome) => outcome,
+                Err(error) if legacy_secret.is_none() => {
+                    tracing::debug!(%error, "unable to complete RADIUS/1.1 EAP authorization");
+                    self.coordinator.discard_outcome(&outcome);
+                    return protocol_error(ResourcesUnavailable);
+                }
                 Err(_) => return self.reject_outcome(&outcome, legacy_secret),
             };
         }
@@ -459,7 +495,14 @@ impl RadiusEapTls {
             }
             AuthorizationRequired(_) => None,
         };
-        encoded.or_else(|| self.reject_outcome(&outcome, legacy_secret))
+        encoded.or_else(|| {
+            if legacy_secret.is_some() {
+                self.reject_outcome(&outcome, legacy_secret)
+            } else {
+                self.coordinator.discard_outcome(&outcome);
+                protocol_error(ResourcesUnavailable)
+            }
+        })
     }
 
     fn reject_outcome(

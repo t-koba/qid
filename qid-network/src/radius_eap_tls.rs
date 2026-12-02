@@ -376,9 +376,9 @@ impl RadiusEapTlsCoordinator {
     /// task, so the transport owns the single idle timer. Arm it to
     /// [`Self::next_expiry`], call [`Self::expire`] (or deterministic
     /// [`Self::expire_at`]) when it fires, and cancel it on shutdown. No
-    /// per-session tasks are spawned; expiry always walks [`Self::deadlines`]
-    /// in order. Expiry drops the TLS conversation and the stored zeroizing
-    /// MSK.
+    /// per-session tasks are spawned; expiry always processes the internal
+    /// deadline index in order. Expiry drops the TLS conversation and the
+    /// stored zeroizing MSK.
     pub fn expire(&mut self) -> usize {
         self.expire_at(Instant::now())
     }

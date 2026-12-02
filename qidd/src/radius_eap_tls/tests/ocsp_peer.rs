@@ -5,6 +5,9 @@ use tokio::{process::Command, time::timeout};
 
 use super::*;
 
+const PEER_TIMEOUT: Duration = Duration::from_secs(12);
+const MATCHING_KEYS: &str = "MPPE keys OK: 1 mismatch: 0";
+
 #[tokio::test]
 #[ignore = "ci/eap-tls-ocsp/test.sh builds the pinned OpenSSL eapol_test and fixture generator"]
 async fn independent_ocsp_peer() -> anyhow::Result<()> {
@@ -81,6 +84,7 @@ async fn independent_ocsp_peer() -> anyhow::Result<()> {
         .await
         .context("production RADIUS listener startup")?;
     peer.run_at("valid qidd staple", bind, true).await?;
+    peer.run_with_lost_accept(bind).await?;
     for listener in listeners {
         let _ = listener.send(());
     }
@@ -101,6 +105,60 @@ async fn independent_ocsp_peer() -> anyhow::Result<()> {
         peer.run(case, unchecked_server(realm, &pki, staple)?, false)
             .await?;
     }
+    Ok(())
+}
+
+// Use the same relay socket for both copies of the request so qidd sees the
+// same UDP source. Compare complete datagrams without logging their contents.
+async fn relay_lost_accept(socket: UdpSocket, server: SocketAddr) -> anyhow::Result<()> {
+    // An extra byte ensures a truncated datagram cannot compare equal.
+    let mut request = [0; RADIUS_MAX_PACKET_LEN + 1];
+    let mut reply = [0; RADIUS_MAX_PACKET_LEN + 1];
+    let (peer, request_len, reply_len) = loop {
+        let (request_len, peer) = socket.recv_from(&mut request).await?;
+        let wire = &request[..request_len];
+        ensure!(
+            peer != server && request_len <= RADIUS_MAX_PACKET_LEN,
+            "relay expected a bounded datagram from the peer"
+        );
+        let packet = parse_radius_packet(wire)?;
+        ensure!(
+            packet.code == RadiusCode::AccessRequest,
+            "relay expected an Access-Request"
+        );
+        socket.send_to(wire, server).await?;
+
+        let (reply_len, source) = socket.recv_from(&mut reply).await?;
+        ensure!(
+            source == server && reply_len <= RADIUS_MAX_PACKET_LEN,
+            "relay expected a bounded reply from qidd"
+        );
+        let wire = &reply[..reply_len];
+        let response = parse_radius_packet(wire)?;
+        ensure!(
+            response.identifier == packet.identifier,
+            "relay received a reply for a different request"
+        );
+        if response.code == RadiusCode::AccessAccept {
+            break (peer, request_len, reply_len);
+        }
+        socket.send_to(wire, peer).await?;
+    };
+
+    let mut retry = [0; RADIUS_MAX_PACKET_LEN + 1];
+    let (len, source) = socket.recv_from(&mut retry).await?;
+    ensure!(
+        source == peer && retry[..len] == request[..request_len],
+        "peer did not retransmit the exact Access-Request"
+    );
+    socket.send_to(&retry[..len], server).await?;
+
+    let (len, source) = socket.recv_from(&mut retry).await?;
+    ensure!(
+        source == server && retry[..len] == reply[..reply_len],
+        "qidd did not replay the exact Access-Accept"
+    );
+    socket.send_to(&retry[..len], peer).await?;
     Ok(())
 }
 
@@ -164,12 +222,37 @@ impl Peer<'_> {
         let result = self.run_at(case, addr, accept).await;
         let _ = stop.send(());
         listener.await?;
-        result
+        result.map(|_| ())
     }
 
-    async fn run_at(&self, case: &str, addr: SocketAddr, accept: bool) -> anyhow::Result<()> {
+    async fn run_with_lost_accept(&self, server: SocketAddr) -> anyhow::Result<()> {
+        const CASE: &str = "valid qidd staple with dropped Access-Accept";
+        let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let addr = socket.local_addr()?;
+        // Neither side is detached: an error or timeout drops the relay and
+        // cancels the peer process if it is still running.
+        let (matching_keys, ()) = timeout(PEER_TIMEOUT, async {
+            tokio::try_join!(
+                self.run_at(CASE, addr, true),
+                relay_lost_accept(socket, server)
+            )
+        })
+        .await
+        .with_context(|| format!("{CASE}: recovery timed out"))??;
+        ensure!(
+            matching_keys,
+            "{CASE}: eapol_test did not report {MATCHING_KEYS}"
+        );
+        println!(
+            "UDP recovery: dropped one Access-Accept; received one exact Access-Request retransmission; \
+             forwarded the byte-identical Access-Accept replay; eapol_test SUCCESS ({MATCHING_KEYS})"
+        );
+        Ok(())
+    }
+
+    async fn run_at(&self, case: &str, addr: SocketAddr, accept: bool) -> anyhow::Result<bool> {
         let output = timeout(
-            Duration::from_secs(12),
+            PEER_TIMEOUT,
             Command::new(self.binary)
                 .current_dir(self.dir)
                 .args(["-c", "peer.conf", "-a", &addr.ip().to_string()])
@@ -192,6 +275,10 @@ impl Peer<'_> {
             .rev()
             .map(str::trim)
             .find(|line| matches!(*line, "SUCCESS" | "FAILURE"));
+        let matching_keys = log.lines().any(|line| {
+            line.split_ascii_whitespace()
+                .eq(MATCHING_KEYS.split_ascii_whitespace())
+        });
         let local_status_alert = log.lines().any(|line| {
             let line = line.to_ascii_lowercase();
             (line.contains("alert: write") || line.contains("alert write"))
@@ -208,7 +295,7 @@ impl Peer<'_> {
         };
         ensure!(
             expected,
-            "{case}: unexpected eapol_test outcome ({}):\n{log}",
+            "{case}: unexpected eapol_test outcome ({}, terminal={terminal:?}, local OCSP TLS alert={local_status_alert}, matching keys={matching_keys})",
             output.status
         );
         println!(
@@ -219,6 +306,6 @@ impl Peer<'_> {
                 "rejected with a local OCSP TLS alert"
             }
         );
-        Ok(())
+        Ok(matching_keys)
     }
 }

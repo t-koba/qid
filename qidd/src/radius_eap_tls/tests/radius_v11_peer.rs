@@ -135,27 +135,31 @@ async fn independent_radius_v11_peer() -> anyhow::Result<()> {
     );
     // Without RADIUS/1.1 ALPN the v11 listener closes before RADIUS. The proxy
     // may return Access-Reject or no response; neither path may become Accept.
+    let no_alpn_log_start = fs::metadata(&qid_log)?.len();
     peer.with_proxy(ProxyVariant::NoAlpn, backend, async |addr| {
         peer.exchange("no-ALPN outer / mapped inner", addr, "mapped", None)
             .await
     })
     .await?;
-    let log = fs::read_to_string(&qid_log)?;
+    let log = read_log_since(&qid_log, no_alpn_log_start)?;
     ensure!(
         log.contains("requires negotiated ALPN radius/1.1"),
         "missing ALPN was not refused before packet processing:\n{log}"
     );
     // TLS 1.2 on the outer hop cannot satisfy the v11 listener (TLS 1.3 only);
     // again, the proxy may reject or time out but must not accept.
+    let tls12_log_start = fs::metadata(&qid_log)?.len();
     peer.with_proxy(ProxyVariant::Tls12, backend, async |addr| {
         peer.exchange("TLS-1.2 outer / mapped inner", addr, "mapped", None)
             .await
     })
     .await?;
-    let log = fs::read_to_string(&qid_log)?;
+    let log = read_log_since(&qid_log, tls12_log_start)?;
+    let log_lower = log.to_ascii_lowercase();
     ensure!(
-        log.contains("RADIUS/TLS handshake failed"),
-        "TLS 1.2 was not rejected during the RADIUS/TLS handshake:\n{log}"
+        log.contains("RADIUS/TLS handshake failed")
+            && (log_lower.contains("protocol version") || log.contains("ProtocolVersion")),
+        "TLS 1.2 did not produce an isolated protocol-version refusal:\n{log}"
     );
     println!(
         "radius/1.1 peer: mapped Accept with matching keys, unmapped Reject, bounded no-ALPN and TLS 1.2 failures"
@@ -164,6 +168,13 @@ async fn independent_radius_v11_peer() -> anyhow::Result<()> {
         let _ = listener.send(());
     }
     Ok(())
+}
+
+fn read_log_since(path: &Path, offset: u64) -> anyhow::Result<String> {
+    let bytes = fs::read(path)?;
+    let offset = usize::try_from(offset)?;
+    ensure!(offset <= bytes.len(), "qidd log shrank during a peer case");
+    Ok(String::from_utf8(bytes[offset..].to_vec())?)
 }
 
 fn write_identity(dir: &Path, name: &str, Identity(cert, key): &Identity) -> anyhow::Result<()> {

@@ -413,32 +413,45 @@ fn radsec_client_fingerprints_validate_per_realm() {
 #[test]
 fn radsec_connection_limits_validate_when_enabled() {
     let mut config = minimal_config();
-    let aaa = &mut config.realms[0].protocols.network_aaa;
-    aaa.radius_tls = true;
-    aaa.radius_tls_client_fingerprints = vec!["ab".repeat(32)];
-    aaa.radius_tls_connection_limits.max_connections = 0;
-    let error = config.validate().unwrap_err().message();
-    assert!(error.contains("radius_tls_connection_limits.max_connections"));
-
-    config.realms[0]
-        .protocols
-        .network_aaa
-        .radius_tls_connection_limits
-        .max_connections = 128;
-    config.realms[0]
-        .protocols
-        .network_aaa
-        .radius_tls_connection_limits
-        .handshake_timeout_seconds = 0;
-    let error = config.validate().unwrap_err().message();
-    assert!(error.contains("radius_tls_connection_limits.handshake_timeout_seconds"));
-
-    config.realms[0]
-        .protocols
-        .network_aaa
-        .radius_tls_connection_limits
-        .handshake_timeout_seconds = 10;
+    let aaa = serde_json::json!({
+        "radius_tls": true,
+        "radius_tls_client_fingerprints": ["ab".repeat(32)],
+        "radius_tls_connection_limits": {},
+    });
+    config.realms[0].protocols.network_aaa = serde_json::from_value(aaa.clone()).unwrap();
     config.validate().unwrap();
+    assert_eq!(
+        config.realms[0]
+            .protocols
+            .network_aaa
+            .radius_tls_connection_limits,
+        RadiusTlsConnectionLimitsConfig {
+            max_connections: 128,
+            handshake_timeout_seconds: 10,
+            idle_timeout_seconds: 300,
+            frame_timeout_seconds: 30,
+            write_timeout_seconds: 30,
+        },
+    );
+
+    for (field, values) in [
+        ("max_connections", &[0][..]),
+        ("handshake_timeout_seconds", &[0, u64::MAX][..]),
+        ("idle_timeout_seconds", &[0, u64::MAX][..]),
+        ("frame_timeout_seconds", &[0, u64::MAX][..]),
+        ("write_timeout_seconds", &[0, u64::MAX][..]),
+    ] {
+        for &value in values {
+            let mut aaa = aaa.clone();
+            aaa["radius_tls_connection_limits"][field] = serde_json::json!(value);
+            config.realms[0].protocols.network_aaa = serde_json::from_value(aaa).unwrap();
+            let error = config.validate().unwrap_err().message();
+            assert!(
+                error.contains(&format!("radius_tls_connection_limits.{field}")),
+                "{error}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -752,18 +752,18 @@ async fn start_network_aaa_listeners(
             let (tls_tx, tls_rx) = oneshot::channel();
             shutdown_senders.push(tls_tx);
             let tls_realm = realm.id.clone();
+            let limits = network_aaa.radius_tls_connection_limits;
             let tls_config = qid_network::radius_tls::RadiusTlsServerConfig {
                 bind_address: tls_bind.clone(),
                 certificate_der,
                 private_key_der,
                 client_ca_certificate_der,
                 client_fingerprints: tls_client_pins,
-                max_connections: network_aaa.radius_tls_connection_limits.max_connections,
-                handshake_timeout: std::time::Duration::from_secs(
-                    network_aaa
-                        .radius_tls_connection_limits
-                        .handshake_timeout_seconds,
-                ),
+                max_connections: limits.max_connections,
+                handshake_timeout: std::time::Duration::from_secs(limits.handshake_timeout_seconds),
+                idle_timeout: std::time::Duration::from_secs(limits.idle_timeout_seconds),
+                frame_timeout: std::time::Duration::from_secs(limits.frame_timeout_seconds),
+                write_timeout: std::time::Duration::from_secs(limits.write_timeout_seconds),
             };
             qid_network::radius_tls::validate_radius_tls_server_config(&tls_config).with_context(
                 || format!("invalid RADIUS/TLS configuration for realm {}", realm.id),

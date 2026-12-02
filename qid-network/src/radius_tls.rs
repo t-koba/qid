@@ -10,9 +10,11 @@ use rustls_pki_types::pem::{self as pki_pem, PemObject};
 #[cfg(feature = "radius-tls")]
 use std::{future::Future, sync::Arc, time::Duration};
 #[cfg(feature = "radius-tls")]
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(feature = "radius-tls")]
 use tokio::net::{TcpListener, TcpStream};
+#[cfg(feature = "radius-tls")]
+use tokio::time::timeout;
 #[cfg(feature = "radius-tls")]
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
@@ -52,6 +54,20 @@ pub struct RadiusTlsServerConfig {
     pub max_connections: usize,
     /// Deadline for each TLS handshake.
     pub handshake_timeout: std::time::Duration,
+    /// Deadline for the first byte of each request.
+    pub idle_timeout: std::time::Duration,
+    /// Deadline for the rest of each request, starting after the first byte.
+    pub frame_timeout: std::time::Duration,
+    /// Deadline for writing and flushing each response.
+    pub write_timeout: std::time::Duration,
+}
+
+#[cfg(feature = "radius-tls")]
+#[derive(Clone, Copy)]
+struct StreamTimeouts {
+    idle: Duration,
+    frame: Duration,
+    write: Duration,
 }
 
 #[cfg(feature = "radius-tls")]
@@ -169,6 +185,11 @@ where
     let pins = Arc::new(config.client_fingerprints);
     let max_connections = config.max_connections;
     let handshake_timeout = config.handshake_timeout;
+    let timeouts = StreamTimeouts {
+        idle: config.idle_timeout,
+        frame: config.frame_timeout,
+        write: config.write_timeout,
+    };
     let handle_request = Arc::new(handle_request);
     let mut connections = tokio::task::JoinSet::new();
     loop {
@@ -198,6 +219,7 @@ where
                         tcp,
                         &pins,
                         handshake_timeout,
+                        timeouts,
                         &*handle_request,
                     )
                     .await
@@ -222,13 +244,14 @@ async fn handle_radius_tls_connection<F, Fut>(
     tcp: TcpStream,
     pins: &std::collections::HashSet<String>,
     handshake_timeout: Duration,
+    timeouts: StreamTimeouts,
     handle_request: &F,
 ) -> QidResult<()>
 where
     F: Fn(RadiusAccessRequestContext, Vec<u8>) -> Fut,
     Fut: Future<Output = QidResult<Option<Vec<u8>>>>,
 {
-    let mut stream = tokio::time::timeout(handshake_timeout, acceptor.accept(tcp))
+    let stream = timeout(handshake_timeout, acceptor.accept(tcp))
         .await
         .map_err(|_| QidError::Unauthorized {
             message: "RADIUS/TLS handshake timed out".to_string(),
@@ -247,41 +270,75 @@ where
             message: "RADIUS/TLS client leaf is not pinned".to_string(),
         })?;
     let context = RadiusAccessRequestContext::Tls { peer_fingerprint };
+    serve_radius_tls_stream(stream, context, timeouts, handle_request).await
+}
+
+#[cfg(feature = "radius-tls")]
+async fn serve_radius_tls_stream<F, Fut>(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    context: RadiusAccessRequestContext,
+    timeouts: StreamTimeouts,
+    handle_request: &F,
+) -> QidResult<()>
+where
+    F: Fn(RadiusAccessRequestContext, Vec<u8>) -> Fut,
+    Fut: Future<Output = QidResult<Option<Vec<u8>>>>,
+{
     loop {
         let mut header = [0u8; 4];
-        match stream.read_exact(&mut header).await {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(error) => {
+        match timeout(timeouts.idle, stream.read(&mut header[..1])).await {
+            Err(_) | Ok(Ok(0)) => return Ok(()),
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Ok(Err(error)) => {
                 return Err(QidError::Internal {
                     message: format!("RADIUS/TLS request header read failed: {error}"),
                 });
             }
         }
-        let length = u16::from_be_bytes([header[2], header[3]]) as usize;
-        if !(RADIUS_HEADER_LEN..=RADIUS_MAX_PACKET_LEN).contains(&length) {
-            return Err(QidError::BadRequest {
-                message: "RADIUS/TLS packet length is invalid".to_string(),
-            });
-        }
-        let mut packet = vec![0u8; length];
-        packet[..4].copy_from_slice(&header);
-        stream
-            .read_exact(&mut packet[4..])
-            .await
-            .map_err(|error| QidError::Internal {
-                message: format!("RADIUS/TLS request body read failed: {error}"),
-            })?;
-        let Some(response) = handle_request(context, packet).await? else {
+        let Ok(packet) = timeout(timeouts.frame, async {
+            stream
+                .read_exact(&mut header[1..])
+                .await
+                .map_err(|error| QidError::Internal {
+                    message: format!("RADIUS/TLS request header read failed: {error}"),
+                })?;
+            let length = u16::from_be_bytes([header[2], header[3]]) as usize;
+            if !(RADIUS_HEADER_LEN..=RADIUS_MAX_PACKET_LEN).contains(&length) {
+                return Err(QidError::BadRequest {
+                    message: "RADIUS/TLS packet length is invalid".to_string(),
+                });
+            }
+            let mut packet = vec![0u8; length];
+            packet[..4].copy_from_slice(&header);
+            stream
+                .read_exact(&mut packet[4..])
+                .await
+                .map_err(|error| QidError::Internal {
+                    message: format!("RADIUS/TLS request body read failed: {error}"),
+                })?;
+            Ok(packet)
+        })
+        .await
+        else {
+            return Ok(());
+        };
+        let Some(response) = handle_request(context, packet?).await? else {
             continue;
         };
         validate_radius_packet_length(&response)?;
-        stream
-            .write_all(&response)
-            .await
-            .map_err(|error| QidError::Internal {
-                message: format!("RADIUS/TLS response write failed: {error}"),
-            })?;
+        let Ok(result) = timeout(timeouts.write, async {
+            stream.write_all(&response).await?;
+            // TLS can buffer a successful write while the socket is blocked.
+            stream.flush().await
+        })
+        .await
+        else {
+            return Ok(());
+        };
+        result.map_err(|error| QidError::Internal {
+            message: format!("RADIUS/TLS response write failed: {error}"),
+        })?;
     }
 }
 
@@ -299,15 +356,23 @@ fn build_radius_tls_server_config(
             message: "RADIUS/TLS requires a client CA and pinned client leaves".to_string(),
         });
     }
-    if config.max_connections == 0
-        || config.handshake_timeout.is_zero()
-        || std::time::Instant::now()
-            .checked_add(config.handshake_timeout)
-            .is_none()
+    if config.max_connections == 0 {
+        return Err(QidError::Config {
+            message: "RADIUS/TLS connection cap must be nonzero".to_string(),
+        });
+    }
+    let now = std::time::Instant::now();
+    if [
+        config.handshake_timeout,
+        config.idle_timeout,
+        config.frame_timeout,
+        config.write_timeout,
+    ]
+    .into_iter()
+    .any(|timeout| timeout.is_zero() || now.checked_add(timeout).is_none())
     {
         return Err(QidError::Config {
-            message: "RADIUS/TLS connection limits must fit a positive monotonic deadline"
-                .to_string(),
+            message: "RADIUS/TLS timeouts must fit a positive monotonic deadline".to_string(),
         });
     }
     let cert_chain = parse_certificate_chain(&config.certificate_der)?;
@@ -412,6 +477,40 @@ fn validate_radius_packet_length(packet: &[u8]) -> QidResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "radius-tls")]
+    #[tokio::test(start_paused = true)]
+    async fn radius_tls_blocked_response_write_closes_stream() {
+        let (mut client, server) = tokio::io::duplex(RADIUS_HEADER_LEN);
+        let mut request = vec![0; RADIUS_HEADER_LEN];
+        request[2..4].copy_from_slice(&(RADIUS_HEADER_LEN as u16).to_be_bytes());
+        client.write_all(&request).await.unwrap();
+
+        let mut response = vec![0; RADIUS_HEADER_LEN + 1];
+        response[2..4].copy_from_slice(&((RADIUS_HEADER_LEN + 1) as u16).to_be_bytes());
+        let context = RadiusAccessRequestContext::Tls {
+            peer_fingerprint: [0; 32],
+        };
+        let deadline = Duration::from_secs(1);
+        let timeouts = StreamTimeouts {
+            idle: 10 * deadline,
+            frame: 10 * deadline,
+            write: deadline,
+        };
+        timeout(
+            2 * deadline,
+            serve_radius_tls_stream(server, context, timeouts, &|_, _| async {
+                Ok(Some(response.clone()))
+            }),
+        )
+        .await
+        .expect("a blocked write must not outlive its deadline")
+        .expect("a write timeout must close the stream without an I/O error");
+
+        let mut partial = Vec::new();
+        client.read_to_end(&mut partial).await.unwrap();
+        assert_eq!(partial, response[..RADIUS_HEADER_LEN]);
+    }
 
     #[cfg(feature = "radius-tls")]
     async fn start_response_peer(

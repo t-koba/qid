@@ -877,6 +877,12 @@ pub struct RadiusTlsConnectionLimitsConfig {
     pub max_connections: usize,
     /// Maximum time allowed for the TLS handshake.
     pub handshake_timeout_seconds: u64,
+    /// Maximum wait for the first byte of the next RADIUS packet.
+    pub idle_timeout_seconds: u64,
+    /// Maximum time to finish a RADIUS packet after its first byte.
+    pub frame_timeout_seconds: u64,
+    /// Maximum time to write and flush a RADIUS response.
+    pub write_timeout_seconds: u64,
 }
 
 impl Default for RadiusTlsConnectionLimitsConfig {
@@ -884,6 +890,9 @@ impl Default for RadiusTlsConnectionLimitsConfig {
         Self {
             max_connections: 128,
             handshake_timeout_seconds: 10,
+            idle_timeout_seconds: 300,
+            frame_timeout_seconds: 30,
+            write_timeout_seconds: 30,
         }
     }
 }
@@ -1101,12 +1110,22 @@ impl NetworkAaaProtocolConfig {
         if limits.max_connections == 0 {
             return Err(invalid("max_connections", "must be nonzero"));
         }
-        let timeout = Duration::from_secs(limits.handshake_timeout_seconds);
-        if timeout.is_zero() || Instant::now().checked_add(timeout).is_none() {
-            return Err(invalid(
+        let now = Instant::now();
+        for (field, seconds) in [
+            (
                 "handshake_timeout_seconds",
-                "must be nonzero and fit a monotonic deadline",
-            ));
+                limits.handshake_timeout_seconds,
+            ),
+            ("idle_timeout_seconds", limits.idle_timeout_seconds),
+            ("frame_timeout_seconds", limits.frame_timeout_seconds),
+            ("write_timeout_seconds", limits.write_timeout_seconds),
+        ] {
+            if seconds == 0 || now.checked_add(Duration::from_secs(seconds)).is_none() {
+                return Err(invalid(
+                    field,
+                    "must be nonzero and fit a monotonic deadline",
+                ));
+            }
         }
         Ok(())
     }

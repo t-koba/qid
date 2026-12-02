@@ -81,13 +81,13 @@ async fn par_stores_the_same_parameters_for_json_and_form() {
         (
             r#"Application/example+JSON; profile="par;v=1"; charset=UTF-8"#,
             format!(
-                r#"{{"client_id":"par-client","response_type":"code","state":"001","authorization_details":{details}}}"#
+                r#"{{"client_id":"par-client","response_type":"code","state":"a=b","authorization_details":{details}}}"#
             ),
         ),
         (
             r#"Application/X-Www-Form-Urlencoded; Charset="UTF-8""#,
             format!(
-                "client_id=par-client&response_type=code&state=001&authorization_details={}",
+                "client_id=par-client&response_type=code&state=a=b&authorization_details={}",
                 urlencoding::encode(details)
             ),
         ),
@@ -111,7 +111,7 @@ async fn par_stores_the_same_parameters_for_json_and_form() {
             .unwrap()
             .expect("PAR request should be stored");
         assert_eq!(stored.client_id, "par-client");
-        assert_eq!(stored.params_json["state"], "001");
+        assert_eq!(stored.params_json["state"], "a=b");
         assert_eq!(
             stored.params_json["authorization_details"][0]["type"],
             "payment_initiation"

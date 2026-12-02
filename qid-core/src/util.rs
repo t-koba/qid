@@ -113,14 +113,10 @@ pub fn has_valid_percent_escapes(value: &str) -> bool {
 ///
 /// `url::form_urlencoded::parse` decodes UTF-8 lossily, so the bytes are
 /// decoded here and converted with `String::from_utf8` to reject invalid
-/// UTF-8. Raw `&`/`=` would introduce further components and are rejected.
+/// UTF-8. Raw `&` is rejected because it introduces another form field; `=`
+/// is data after the field separator has been removed.
 pub fn decode_form_component(component: &str) -> Option<String> {
-    if !has_valid_percent_escapes(component)
-        || component
-            .as_bytes()
-            .iter()
-            .any(|byte| matches!(byte, b'&' | b'='))
-    {
+    if !has_valid_percent_escapes(component) || component.as_bytes().contains(&b'&') {
         return None;
     }
     let bytes = component.as_bytes();
@@ -352,13 +348,13 @@ mod form_component_tests {
             decode_form_component("p%40ss%3A+w%2Brd%25").as_deref(),
             Some("p@ss: w+rd%")
         );
+        assert_eq!(decode_form_component("a=b").as_deref(), Some("a=b"));
     }
 
     #[test]
     fn form_component_rejects_malformed_escapes_separators_and_non_utf8() {
         assert_eq!(decode_form_component("bad%2"), None);
         assert_eq!(decode_form_component("a&b"), None);
-        assert_eq!(decode_form_component("a=b"), None);
         assert_eq!(decode_form_component("%FF"), None);
     }
 }

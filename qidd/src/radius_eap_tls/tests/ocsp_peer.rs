@@ -173,7 +173,7 @@ impl Peer<'_> {
             .find(|line| matches!(*line, "SUCCESS" | "FAILURE"));
         let local_status_alert = log.lines().any(|line| {
             let line = line.to_ascii_lowercase();
-            line.contains("alert write")
+            (line.contains("alert: write") || line.contains("alert write"))
                 && line.contains("fatal")
                 && line.contains("bad certificate status response")
         });

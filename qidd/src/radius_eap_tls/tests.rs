@@ -203,10 +203,21 @@ async fn provision(repo: &AnyRepository) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn test_db_dir() -> anyhow::Result<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix("qid-eap-")
+        .tempdir_in("target")?)
+}
+
+fn sqlite_test_url(path: &Path) -> anyhow::Result<String> {
+    let path = path.strip_prefix(std::env::current_dir()?)?;
+    let path = path.to_str().context("test path")?.replace('\\', "/");
+    Ok(format!("sqlite://{path}"))
+}
+
 async fn provision_repo(dir: &Path, realm: &RealmConfig) -> anyhow::Result<Arc<AnyRepository>> {
-    let repo = Arc::new(
-        AnyRepository::connect(&format!("sqlite://{}", dir.join("users.sqlite").display())).await?,
-    );
+    let repo =
+        Arc::new(AnyRepository::connect(&sqlite_test_url(&dir.join("users.sqlite"))?).await?);
     repo.create_realm(
         &TenantId::from("default"),
         &RealmId::from("corp"),
@@ -235,7 +246,8 @@ async fn drive_tls(
     let mut config = crate::tests::minimal_config();
     let realm = &mut config.realms[0];
     let mut tls = configure(dir.path(), realm, version, mapped)?;
-    let repo = provision_repo(dir.path(), realm).await?;
+    let db_dir = test_db_dir()?;
+    let repo = provision_repo(db_dir.path(), realm).await?;
     let authorizer = crate::build_radius_authorizer(repo.clone(), &realm.id, true).await?;
     if storage_error {
         let AnyRepository::Sql(sql) = &*repo else {
@@ -449,12 +461,10 @@ async fn non_eap_requests_do_not_serialize_the_listener() -> anyhow::Result<()> 
     // EAP-TLS must be enabled so `serve` owns the coordinator, even though this
     // test only exercises the ordinary (non-EAP) path.
     let _ = configure(dir.path(), realm, &TLS13, false)?;
+    let db_dir = test_db_dir()?;
     let repo = Arc::new(
-        AnyRepository::connect(&format!(
-            "sqlite://{}",
-            dir.path().join("concurrency.sqlite").display()
-        ))
-        .await?,
+        AnyRepository::connect(&sqlite_test_url(&db_dir.path().join("concurrency.sqlite"))?)
+            .await?,
     );
     repo.create_realm(
         &TenantId::from("default"),

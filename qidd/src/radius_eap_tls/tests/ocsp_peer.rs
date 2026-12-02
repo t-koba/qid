@@ -68,7 +68,8 @@ async fn independent_ocsp_peer() -> anyhow::Result<()> {
     aaa.eap_tls_server_ocsp_mode = EapTlsServerOcspMode::Required;
     aaa.eap_tls_server_ocsp_response_path =
         Some(dir.join("fresh.der").to_str().context("test path")?.into());
-    let repo = provision_repo(dir, &config.realms[0]).await?;
+    let db_dir = test_db_dir()?;
+    let repo = provision_repo(db_dir.path(), &config.realms[0]).await?;
     let peer = Peer {
         binary: Path::new(&binary),
         dir,

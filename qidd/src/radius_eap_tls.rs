@@ -293,20 +293,36 @@ impl RadiusEapTls {
         }
         let encoded = match &*outcome {
             Challenge(challenge) => challenge.encode(secret).ok(),
-            SuccessReady(success) => self
-                .coordinator
-                .export_msk(success)
-                .and_then(|msk| {
-                    let reply = success.reply();
-                    let keys = encode_eap_tls_mppe_keys(
-                        &msk,
-                        secret,
-                        &reply.request_authenticator,
-                        self.random,
-                    )?;
-                    encode_terminal(reply, secret, Some(keys))
-                })
-                .ok(),
+            SuccessReady(success) => {
+                let radsec = matches!(context, RadiusAccessRequestContext::Tls { .. });
+                if radsec
+                    && let Some(response) =
+                        self.coordinator.cached_radsec_success_response(&outcome)
+                {
+                    return Some(response.to_vec());
+                }
+                self.coordinator
+                    .export_msk(success)
+                    .and_then(|msk| {
+                        let reply = success.reply();
+                        let keys = encode_eap_tls_mppe_keys(
+                            &msk,
+                            secret,
+                            &reply.request_authenticator,
+                            self.random,
+                        )?;
+                        encode_terminal(reply, secret, Some(keys))
+                    })
+                    .and_then(|response| {
+                        if radsec {
+                            self.coordinator
+                                .cache_radsec_success_response(&outcome, response)
+                        } else {
+                            Ok(response)
+                        }
+                    })
+                    .ok()
+            }
             AuthorizationRequired(_) => None,
         };
         encoded.or_else(|| self.reject_outcome(&outcome, secret))

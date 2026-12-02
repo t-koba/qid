@@ -223,6 +223,7 @@ async fn radsec_eap_challenge_success_and_replay_are_bound_to_the_tls_leaf() -> 
     ));
     let mut a = connect(addr, ca, peer_a).await?;
     let mut b = connect(addr, ca, &peer_b).await?;
+    let mut first_accept = None;
     let terminal = drive_eap_tls(tls, &TLS13, true, async |wire| {
         if wire[1] == 4 {
             // B has a trusted, pinned certificate and valid RADIUS MAC, but not A's State.
@@ -242,12 +243,20 @@ async fn radsec_eap_challenge_success_and_replay_are_bound_to_the_tls_leaf() -> 
                 assert_eq!(verify(wire, &other)?.code, RadiusCode::AccessReject);
             }
         }
+        if parse_radius_packet(&response)?.code == RadiusCode::AccessAccept {
+            first_accept = Some(response.clone());
+        }
         Ok(response)
     })
     .await?;
     assert_silent(&mut b, &terminal).await?;
+    drop(a);
+    let mut a = connect(addr, ca, peer_a).await?;
     let replay = exchange_tls(&mut a, &terminal).await?;
-    assert_eq!(verify(&terminal, &replay)?.code, RadiusCode::AccessAccept);
+    ensure!(
+        replay == first_accept.context("missing first Access-Accept")?,
+        "RadSec terminal Access-Accept replay changed after reconnect"
+    );
     stop_tls.send(()).ok();
     stop_udp.send(()).ok();
     server.await??;

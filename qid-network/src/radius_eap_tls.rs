@@ -1,9 +1,9 @@
 //! EAP-TLS RADIUS session coordination and RFC 2548 MPPE key encoding.
 //!
-//! The coordinator remains separate from policy and final response handling: it
-//! stops at `SuccessReady` and preserves the MSK in bounded zeroizing state.
-//! The caller must authorize the certificate, export the MSK, use
-//! [`encode_eap_tls_mppe_keys`], and construct the final RADIUS/EAP response.
+//! The coordinator remains separate from policy and RADIUS encoding: it stops
+//! at `SuccessReady` and preserves the MSK in bounded zeroizing state. The caller
+//! authorizes the certificate, exports the MSK, and encodes the final response;
+//! an opaque RadSec success response may be cached in that same bounded session.
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -222,8 +222,8 @@ impl RadiusEapTlsOutcome {
 /// authenticated RADIUS packet (within its declared Length) can be replayed.
 /// Success preserves the MSK in bounded zeroizing state; up to `max_sessions`
 /// lightweight success receipts remain until their original deadline or eviction.
-/// Denial, expiry, and eviction drop the stored MSK (via `Zeroizing`) together
-/// with the TLS conversation.
+/// Session removal drops the TLS conversation, the stored MSK (via `Zeroizing`),
+/// and any caller-encoded RadSec success response.
 pub struct RadiusEapTlsCoordinator {
     config: Arc<ServerConfig>,
     limits: RadiusEapTlsLimits,
@@ -242,6 +242,7 @@ struct Session {
     latest: Request,
     outcome: Arc<RadiusEapTlsOutcome>,
     msk: Option<Zeroizing<[u8; 64]>>,
+    radsec_success_response: Option<Zeroizing<Vec<u8>>>,
 }
 
 struct Request {
@@ -408,6 +409,55 @@ impl RadiusEapTlsCoordinator {
         }
     }
 
+    /// Read the caller-encoded response for the exact current RadSec success
+    /// outcome, including on authenticated replay of the latest request. The
+    /// coordinator has already bound that outcome to the outer TLS leaf.
+    pub fn cached_radsec_success_response(
+        &mut self,
+        outcome: &Arc<RadiusEapTlsOutcome>,
+    ) -> Option<&[u8]> {
+        self.radsec_success_session(outcome)?
+            .radsec_success_response
+            .as_ref()
+            .map(|response| response.as_slice())
+    }
+
+    /// Retain the first encoded response for the exact current RadSec success
+    /// outcome and return its bytes. The response is opaque to the coordinator
+    /// and stays with the session without extending its lifetime.
+    pub fn cache_radsec_success_response(
+        &mut self,
+        outcome: &Arc<RadiusEapTlsOutcome>,
+        response: Vec<u8>,
+    ) -> QidResult<Vec<u8>> {
+        if response.len() > RADIUS_MAX_PACKET_LEN {
+            return Err(bad_request("RADIUS EAP-TLS response exceeds packet limit"));
+        }
+        let session = self
+            .radsec_success_session(outcome)
+            .ok_or_else(unknown_state)?;
+        let response = Zeroizing::new(response);
+        Ok(session
+            .radsec_success_response
+            .get_or_insert(response)
+            .as_slice()
+            .to_vec())
+    }
+
+    fn radsec_success_session(
+        &mut self,
+        outcome: &Arc<RadiusEapTlsOutcome>,
+    ) -> Option<&mut Session> {
+        self.expire();
+        let RadiusEapTlsOutcome::SuccessReady(success) = &**outcome else {
+            return None;
+        };
+        let session = self.sessions.get_mut(&success.session)?;
+        (matches!(session.initial.0, RadiusAccessRequestContext::Tls { .. })
+            && Arc::ptr_eq(outcome, &session.outcome))
+        .then_some(session)
+    }
+
     /// Remove expired records in deadline order, without scanning live ones.
     /// Called automatically on verified packet processing and authorization
     /// operations.
@@ -492,6 +542,7 @@ impl RadiusEapTlsCoordinator {
                 outstanding: Some(id),
                 outcome: Arc::clone(&outcome),
                 msk: None,
+                radsec_success_response: None,
             },
         );
         Ok(outcome)

@@ -410,19 +410,23 @@ RADIUS/TLS listener in the `radius_v11` profile with no shared secret. The
 outer TLS client leaf is explicitly pinned and independent of the inner
 EAP-TLS user leaves. qidd's UDP authentication listener is disabled.
 The successful `home_server` uses FreeRADIUS's TCP-plus-TLS transport and
-requires `radiusv1_1 = require` inside its `tls` block, with TLS 1.3. The test
-requires multiple Access-Challenge replies and then Access-Accept with
-`MPPE keys OK: 1 mismatch: 0` for the mapped leaf, or Access-Reject for the
-CA-trusted unmapped leaf claiming the same EAP identity. Two failure
-`home_server` variants (without RADIUS/1.1 ALPN, and with TLS 1.2) must fail
-within the bounded peer timeout and be explicitly refused by qidd before a
-successful RADIUS response; FreeRADIUS may surface those failures as a reject
-or as no response.
+requires `radiusv1_1 = require` inside its `tls` block, with TLS 1.3. In this
+pinned FreeRADIUS 3.2.11 build, the first proxy request is encoded before TLS
+handshake/ALPN completes: it constructs Proxy-State from the legacy one-byte
+request ID, then rejects qid's echoed value against the negotiated Token. The
+test asserts this exact cold-start mismatch, then uses the established
+connection for the mapped Access-Accept with `MPPE keys OK: 1 mismatch: 0`
+and the CA-trusted unmapped Access-Reject. This does not prove that the first
+request succeeds on a cold connection. Two failure `home_server` variants
+(without RADIUS/1.1 ALPN, and with TLS 1.2) must fail within the bounded peer
+timeout and be explicitly refused by qidd before a successful RADIUS response;
+FreeRADIUS may surface those failures as a reject or as no response.
 
-A passing run covers only these exact peer versions, this transport without a
-shared secret, and this EAP-TLS setup. It does not establish generic
-RADIUS/1.1, NAS, or Wi-Fi interoperability, or cover accounting, CoA, or
-revocation. Neither peer is shipped or required at runtime.
+A passing run covers only these exact peer versions, the established
+connection using this transport without a shared secret, and this EAP-TLS
+setup. It does not establish cold-start or generic RADIUS/1.1, NAS, or Wi-Fi
+interoperability, or cover accounting, CoA, or revocation. Neither peer is
+shipped or required at runtime.
 
 ## Independent Bouncy Castle TLS Client
 

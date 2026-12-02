@@ -8,6 +8,10 @@
 // TLS client leaf is explicitly pinned and independent of the inner EAP-TLS
 // user leaves. It does not establish generic RADIUS/1.1, NAS, or Wi-Fi
 // interoperability, nor does it cover accounting, CoA, or revocation.
+// FreeRADIUS 3.2.11 encodes its first proxied request before ALPN completes,
+// then rejects the echoed Proxy-State against the negotiated Token. The test
+// asserts and isolates this cold-start limitation before exercising later
+// exchanges on the established connection; it proves no cold-start success.
 use std::{
     env, fs,
     net::Ipv4Addr,
@@ -168,7 +172,7 @@ async fn independent_radius_v11_peer() -> anyhow::Result<()> {
         "TLS 1.2 did not produce an isolated rustls version-refusal error:\n{log}"
     );
     println!(
-        "radius/1.1 peer: mapped Accept with matching keys, unmapped Reject, bounded no-ALPN and TLS 1.2 failures"
+        "radius/1.1 peer: pinned FreeRADIUS 3.2.11 cold-start mismatch isolated; established connection mapped Accept with matching keys, unmapped Reject, bounded no-ALPN and TLS 1.2 failures"
     );
     for listener in listeners {
         let _ = listener.send(());
@@ -181,6 +185,62 @@ fn read_log_since(path: &Path, offset: u64) -> anyhow::Result<String> {
     let offset = usize::try_from(offset)?;
     ensure!(offset <= bytes.len(), "qidd log shrank during a peer case");
     Ok(String::from_utf8(bytes[offset..].to_vec())?)
+}
+
+fn assert_cold_start_proxy_state_mismatch(log: &str) -> anyhow::Result<()> {
+    let sent = log
+        .find("Sent Access-Request Id ")
+        .context("FreeRADIUS did not send its cold-start Access-Request")?;
+    let alpn = log
+        .find("(TLS) ALPN server sent application protocol \"radius/1.1\"")
+        .context("FreeRADIUS did not negotiate RADIUS/1.1")?;
+    let mismatch = log
+        .find("Response does not match Proxy-State filter")
+        .context("FreeRADIUS did not expose the expected cold-start Proxy-State mismatch")?;
+    ensure!(
+        sent < alpn && alpn < mismatch,
+        "expected the first request before ALPN and the Proxy-State rejection after it"
+    );
+
+    let sent_line = log[sent..]
+        .lines()
+        .next()
+        .context("missing sent request line")?;
+    let request_id = sent_line
+        .split("Sent Access-Request Id ")
+        .nth(1)
+        .and_then(|tail| tail.split_ascii_whitespace().next())
+        .context("missing FreeRADIUS proxy request ID")?
+        .parse::<u32>()?;
+    let proxy_state = log[sent..alpn]
+        .lines()
+        .find_map(|line| line.split("Proxy-State = 0x").nth(1))
+        .and_then(|hex| hex.split_ascii_whitespace().next())
+        .context("missing cold-start Proxy-State")?;
+    let proxy_id = u8::from_str_radix(
+        proxy_state
+            .get(..2)
+            .context("short cold-start Proxy-State")?,
+        16,
+    )?;
+    let mismatch_line = log[alpn..]
+        .lines()
+        .find(|line| line.contains("Response does not match Proxy-State filter"))
+        .context("missing Proxy-State rejection line")?;
+    ensure!(
+        mismatch_line.contains("packet code 11"),
+        "cold-start mismatch did not reject an Access-Challenge"
+    );
+    let token = mismatch_line
+        .split(" - ID ")
+        .nth(1)
+        .context("missing RADIUS/1.1 response Token")?
+        .parse::<u32>()?;
+    ensure!(
+        request_id as u8 == proxy_id && token as u8 != proxy_id,
+        "cold-start request ID ({request_id}) and Proxy-State ({proxy_id:#04x}) should diverge from response Token ({token:#010x})"
+    );
+    Ok(())
 }
 
 fn write_identity(dir: &Path, name: &str, Identity(cert, key): &Identity) -> anyhow::Result<()> {
@@ -287,6 +347,22 @@ impl Peer<'_> {
             })
             .await
             .context("radiusd did not bind its UDP proxy port")??;
+            if variant == ProxyVariant::Success {
+                // FreeRADIUS 3.2.11 starts its first proxy request before TLS/ALPN
+                // completes, so it constructs Proxy-State from the legacy 8-bit
+                // ID and then checks the echoed value against the negotiated
+                // RADIUS/1.1 Token. Assert that exact cold-start limitation, then
+                // exercise the established TLS 1.3 / ALPN connection below.
+                self.exchange(
+                    "FreeRADIUS 3.2.11 initial RADIUS/1.1 proxy request",
+                    addr,
+                    "mapped",
+                    None,
+                )
+                .await?;
+                assert_cold_start_proxy_state_mismatch(&fs::read_to_string(&log_path)?)
+                    .context("pinned FreeRADIUS cold-start behavior")?;
+            }
             exchange(addr).await?;
             ensure!(
                 child.try_wait()?.is_none(),

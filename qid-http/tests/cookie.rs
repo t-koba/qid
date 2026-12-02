@@ -11,8 +11,8 @@ fn cookie_extraction_preserves_exact_name_and_opaque_value() {
             .parse()
             .unwrap(),
     );
-    // A spaced name is not an RFC 6265 token and must not normalize to `session`.
-    assert_eq!(extract_cookie(&headers, "session"), None);
+    // ASCII separator whitespace is tolerated, and the value remains opaque.
+    assert_eq!(extract_cookie(&headers, "session"), Some("a=b%20".into()));
     assert_eq!(extract_cookie(&headers, "missing"), None);
     headers.insert(COOKIE, "session= ".parse().unwrap());
     assert_eq!(extract_cookie(&headers, "session"), Some(String::new()));
@@ -31,21 +31,32 @@ fn duplicate_cookie_names_fail_closed() {
     assert_eq!(extract_cookie(&headers, "qid_session"), None);
     assert_eq!(extract_cookie(&headers, "theme"), Some("dark".into()));
 
-    // A non-token spelling is ignored rather than normalized into the name.
+    // ASCII SP/HTAB around a name are separators, so a second spelling of the
+    // same name is still a duplicate and must not bypass fail-closed handling.
     assert_eq!(
         parse_cookie("qid_session=a; qid_session =b", "qid_session"),
-        Some("a".into())
-    );
-
-    // Unicode whitespace can make a browser-non-prefixed cookie normalize to
-    // a configured __Host- name; such names must never be read by qid.
-    assert_eq!(
-        parse_cookie(
-            "\u{2000}__Host-qid-federation-tx=attacker",
-            "__Host-qid-federation-tx"
-        ),
         None
     );
+    assert_eq!(
+        parse_cookie("qid_session=a; qid_session\t=b", "qid_session"),
+        None
+    );
+    assert_eq!(
+        parse_cookie("qid_session\t= a=b%20\t", "qid_session"),
+        Some("a=b%20".into())
+    );
+
+    // Unicode whitespace remains part of the name and cannot alias a protected
+    // __Host- cookie through the ASCII-only normalization above.
+    for prefix in ["\u{2000}", "\u{0085}", "\u{00a0}"] {
+        assert_eq!(
+            parse_cookie(
+                &format!("{prefix}__Host-qid-federation-tx=attacker"),
+                "__Host-qid-federation-tx"
+            ),
+            None
+        );
+    }
 }
 
 #[test]

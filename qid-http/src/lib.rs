@@ -152,14 +152,17 @@ pub fn dpop_nonce_error_response(
 pub fn parse_cookie(cookie_header: &str, name: &str) -> Option<String> {
     let mut found: Option<&str> = None;
     for pair in cookie_header.split(';') {
-        // Only ASCII separators are trimmed. str::trim would also remove
-        // Unicode whitespace prefixes that browsers do not treat as __Host-.
-        let pair = pair.trim_ascii();
-        if let Some((key, value)) = pair.split_once('=')
-            && qid_core::util::is_cookie_name_token(key)
-            && key == name
-            && found.replace(value.trim_ascii()).is_some()
-        {
+        // Cookie names allow ASCII space/tab separators around the `=`. Strip
+        // only those before validating; Unicode trimming can alias protected names.
+        let pair = pair.trim_matches(|ch| ch == ' ' || ch == '\t');
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let key = key.trim_matches(|ch| ch == ' ' || ch == '\t');
+        if !qid_core::util::is_cookie_name_token(key) || key != name {
+            continue;
+        }
+        if found.replace(value.trim_ascii()).is_some() {
             return None;
         }
     }

@@ -51,7 +51,7 @@ realms:
           - client_credentials
     protocols:
       network_aaa:
-        # CAPPORT bindings are process-local; use one qidd instance.
+        # CAPPORT bindings are process-local and not shared across qidd instances; use one qidd instance.
         # This enables only the CAPPORT HTTP routes, not a RADIUS/EAP listener.
         capport: true
       oauth:

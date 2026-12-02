@@ -95,7 +95,7 @@ fn decode_challenge(
     };
     let (ma, encoded) = packet
         .attributes
-        .split_last()
+        .split_first()
         .ok_or("missing response MA")?;
     assert_eq!(ma.kind, attrs::MESSAGE_AUTHENTICATOR);
     assert!(
@@ -112,8 +112,8 @@ fn decode_challenge(
         packet.authenticator,
         <[u8; 16]>::from(response_hash.finalize())
     );
-    let offset = to_sign.len() - 16;
-    to_sign[offset..].fill(0);
+    let offset = 22;
+    to_sign[offset..offset + 16].fill(0);
     assert_eq!(ma.value, message_authenticator(&to_sign)?);
     let (state, eap) = encoded.split_first().ok_or("missing State")?;
     assert_eq!(state.kind, attrs::STATE);

@@ -20,18 +20,18 @@ const ACCESS_MA: &str = concat!(
     "0117002d0f7a1c632d985be4a063db5979c2841f0107616c696365",
     "5012920eb12935a39cc2057e4e613ff0e631",
 );
-const ACCESS_ACCEPT: &str = "0217001e4fd230d8dc4f07c487b75087701a3ec31b0600000e1012046f6b";
+const ACCESS_ACCEPT: &str = "02170030a3caa33b41f49db1e22641d372c3c6c0501235b509687f5e9f6e4bc435f01392e24f1b0600000e1012046f6b";
 const EAP: &str = concat!(
     "011700380f7a1c632d985be4a063db5979c2841f0107616c696365",
     "5012479ae079fc87f12cfdf8a9c7bc8cf6874f0b0209000901616c6963",
 );
 const EAP_SPLIT_HEADER: &str = "0117003a0f7a1c632d985be4a063db5979c2841f0107616c6963654f03024f0a09000901616c696350128bc7588549d41380db9425c5d122d306";
 const EAP_MALFORMED: &str = "011700300f7a1c632d985be4a063db5979c2841f0107616c6963654f03025012f3428402448ab6268f947a764f660efc";
-const EAP_ACCEPT: &str = "02170032ccca332f15fa729163fc46bb6b3bc5131b0600000e104f0603090004501234508f1bb6aa5143883b72b9537d2250";
+const EAP_ACCEPT: &str = "02170032e1ed771f5ef08e8621bd19820078e45d50128f7663ff9aa7bf153131b67011dddc8d1b0600000e104f0603090004";
 const EAP_REJECT: &str =
-    "0317002c6dfc93ff7ce974e15a830aa061a247904f0604090004501218e1c25157ece3a8a4902184c4262914";
+    "0317002caeeaaa6a50e12c76cc1c47fe378c591650122c820a0281fd48f00f42bab39b7f1c454f0604090004";
 const EAP_CHALLENGE: &str =
-    "0b17002d030a1f65c29bd522c6bd365af6e9d6304f0701090005015012436320b2b3879d5eecf53d1fc57c5778";
+    "0b17002d404c7634347c51117ace4997b97a5cf2501260c78a2e27bdcad1ca46efc5017ec86e4f070109000501";
 const EAP_NO_USER: &str = "011700310f7a1c632d985be4a063db5979c2841f501208f3077cde57027e35744dfb4db59f124f0b0209000901616c6963";
 const ACCOUNTING: &str = "04280020494504f973b4bccb32641b7f94e4fdb62806000000012c0673657373";
 const ACCOUNTING_MA: &str = concat!(
@@ -52,9 +52,7 @@ const DISCONNECT_MA: &str = concat!(
 );
 const DISCONNECT_ACK: &str = "294a001435c667838e90aaaa6623c63c9c4ffc0d";
 const DISCONNECT_MA_ACK: &str = "294a001429025b05033d68b58ea28a2d01a54af2";
-const MA_MIDDLE: &str = "02170032fb94286bbae485a2549ba66e346fb6141b0600000e105012ac1d91f7191f0d0931ec812e380467284f0603090004";
 const MA_FIRST: &str = "02170032e1ed771f5ef08e8621bd19820078e45d50128f7663ff9aa7bf153131b67011dddc8d1b0600000e104f0603090004";
-const EXPLICIT_NON_EAP: &str = "02170030771b45791bc60b9fcd44fe1ab1fa0c431b0600000e1012046f6b501252e3e0b21f71b4957e6a3508b194f9dc";
 
 fn wire(hex: &str) -> Vec<u8> {
     assert_eq!(hex.len() % 2, 0);
@@ -225,7 +223,7 @@ fn access_rejects_tampered_missing_duplicate_or_malformed_message_authenticator(
 }
 
 #[test]
-fn response_signs_explicit_message_authenticator_at_any_position() {
+fn response_normalizes_access_message_authenticator_to_first_position() {
     let request = wire(ACCESS);
     let request_authenticator: [u8; 16] = request[4..20].try_into().unwrap();
     for (attributes, code, expected) in [
@@ -236,7 +234,7 @@ fn response_signs_explicit_message_authenticator_at_any_position() {
                 (79, vec![3, 9, 0, 4]),
             ],
             RadiusCode::AccessAccept,
-            MA_MIDDLE,
+            MA_FIRST,
         ),
         (
             vec![
@@ -254,7 +252,7 @@ fn response_signs_explicit_message_authenticator_at_any_position() {
                 (80, vec![0xcc; 16]),
             ],
             RadiusCode::AccessAccept,
-            EXPLICIT_NON_EAP,
+            ACCESS_ACCEPT,
         ),
         (
             vec![(79, vec![4, 9, 0, 4]), (80, vec![0; 16])],

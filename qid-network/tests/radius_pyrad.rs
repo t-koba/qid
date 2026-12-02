@@ -1,5 +1,5 @@
 use qid_core::error::QidError;
-use qid_network::{RadiusCode, server, server::RadiusAccessDecision};
+use qid_network::{RadiusCode, attrs, server, server::RadiusAccessDecision};
 use std::{io, time::Duration};
 use tokio::{net::UdpSocket, process::Command, time::timeout};
 
@@ -32,6 +32,8 @@ async fn serve_fixture(socket: &UdpSocket) -> io::Result<()> {
     for (code, accepted) in [
         (AccessRequest, true),
         (AccessRequest, false),
+        (AccessRequest, true),
+        (AccessRequest, true),
         (AccountingRequest, true),
         (AccountingRequest, false),
         (CoARequest, true),
@@ -51,12 +53,23 @@ async fn serve_fixture(socket: &UdpSocket) -> io::Result<()> {
                     peer,
                     request,
                     secret,
-                    &|context, name, _| {
+                    &|context, name, request| {
                         assert_eq!(context.peer, peer);
                         assert_eq!(name, "radius-fixture");
-                        RadiusAccessDecision::Accept {
-                            reply_message: "fixture accepted".into(),
-                            session_timeout_seconds: None,
+                        match request.identifier {
+                            1 => RadiusAccessDecision::Accept {
+                                reply_message: "fixture accepted".into(),
+                                session_timeout_seconds: None,
+                            },
+                            3 => RadiusAccessDecision::Reject {
+                                reply_message: "fixture rejected".into(),
+                            },
+                            4 => RadiusAccessDecision::Challenge {
+                                attributes: vec![(attrs::STATE, b"fixture-state".to_vec())],
+                            },
+                            identifier => {
+                                panic!("unexpected Access-Request identifier {identifier}")
+                            }
                         }
                     },
                 )

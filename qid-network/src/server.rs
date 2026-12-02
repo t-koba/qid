@@ -444,14 +444,14 @@ fn validate_eap_challenge(attributes: &[(u8, Vec<u8>)]) -> QidResult<()> {
 
 /// Encode and sign a RADIUS response.
 ///
-/// A caller-supplied Message-Authenticator (exactly one 16-byte attribute) is
-/// computed with HMAC-MD5 using the original Request Authenticator in the
-/// packet header and a zeroed attribute value, at its own attribute position,
-/// before the MD5 Response Authenticator. For Access-Accept/Reject/Challenge
-/// carrying EAP-Message, exactly one Message-Authenticator is emitted even
-/// when the caller supplied none. Duplicates or wrong lengths are rejected,
-/// and Message-Authenticator is forbidden on Accounting-Response
-/// (RFC 2869 table).
+/// Access-Accept/Reject/Challenge responses always contain exactly one
+/// first-position Message-Authenticator, inserted if absent and normalized
+/// there if supplied. Its HMAC-MD5 uses the original Request Authenticator in
+/// the packet header and a zeroed attribute value, before the MD5 Response
+/// Authenticator. Other permitted responses retain a caller-supplied
+/// Message-Authenticator at its supplied position. Duplicates or wrong
+/// lengths are rejected, and Message-Authenticator is forbidden on
+/// Accounting-Response (RFC 2869 table).
 pub fn encode_radius_response(
     identifier: u8,
     request_authenticator: &[u8; 16],
@@ -515,9 +515,12 @@ pub fn encode_radius_response(
             message: "EAP-Message is only permitted in Access responses".to_string(),
         });
     }
-    if is_access && has_eap && message_authenticator_index.is_none() {
-        attributes.push((attrs::MESSAGE_AUTHENTICATOR, vec![0; 16]));
-        message_authenticator_index = Some(attributes.len() - 1);
+    if is_access {
+        let authenticator = message_authenticator_index
+            .map(|index| attributes.remove(index))
+            .unwrap_or_else(|| (attrs::MESSAGE_AUTHENTICATOR, vec![0; 16]));
+        attributes.insert(0, authenticator);
+        message_authenticator_index = Some(0);
     }
     if let Some(index) = message_authenticator_index {
         attributes[index].1 = vec![0; 16];
@@ -832,15 +835,15 @@ mod tests {
         assert_eq!(
             kinds,
             [
+                attrs::MESSAGE_AUTHENTICATOR,
                 attrs::EAP_MESSAGE,
                 attrs::EAP_MESSAGE,
-                attrs::STATE,
-                attrs::MESSAGE_AUTHENTICATOR
+                attrs::STATE
             ]
         );
-        let reassembled = [packet.attributes[0].value, packet.attributes[1].value].concat();
+        let reassembled = [packet.attributes[1].value, packet.attributes[2].value].concat();
         assert_eq!(reassembled, eap);
-        assert_eq!(packet.attributes[2].value, state);
+        assert_eq!(packet.attributes[3].value, state);
 
         let request_authenticator = [0x42; 16];
         verify_request_message_authenticator(
@@ -889,8 +892,9 @@ mod tests {
             )?;
             let response = crate::parse_radius_packet(&answer)?;
             assert_eq!(response.code, RadiusCode::AccessChallenge);
-            assert_eq!(response.attributes[0].kind, attrs::EAP_MESSAGE);
-            assert_eq!(response.attributes[0].value, [1, 9, 0, 6, 13, 0x20]);
+            assert_eq!(response.attributes[0].kind, attrs::MESSAGE_AUTHENTICATOR);
+            assert_eq!(response.attributes[1].kind, attrs::EAP_MESSAGE);
+            assert_eq!(response.attributes[1].value, [1, 9, 0, 6, 13, 0x20]);
         }
         Ok(())
     }
@@ -926,7 +930,9 @@ mod tests {
         )?;
         let response = crate::parse_radius_packet(&answer)?;
         assert_eq!(response.code, RadiusCode::AccessReject);
-        assert_eq!(response.attributes[0].value, [4, 9, 0, 4]);
+        assert_eq!(response.attributes[0].kind, attrs::MESSAGE_AUTHENTICATOR);
+        assert_eq!(response.attributes[1].kind, attrs::EAP_MESSAGE);
+        assert_eq!(response.attributes[1].value, [4, 9, 0, 4]);
 
         let interleaved = signed_access_request_with_attributes(vec![
             RadiusAttribute {
@@ -953,6 +959,57 @@ mod tests {
     }
 
     #[test]
+    fn all_access_responses_have_first_valid_message_authenticator() -> QidResult<()> {
+        let request_authenticator = [0x73; 16];
+        for (code, attributes) in [
+            (
+                RadiusCode::AccessAccept,
+                vec![(attrs::REPLY_MESSAGE, b"accepted".to_vec())],
+            ),
+            (
+                RadiusCode::AccessReject,
+                vec![
+                    (attrs::REPLY_MESSAGE, b"rejected".to_vec()),
+                    (attrs::MESSAGE_AUTHENTICATOR, vec![0xa5; 16]),
+                ],
+            ),
+            (
+                RadiusCode::AccessChallenge,
+                vec![(attrs::STATE, b"opaque state".to_vec())],
+            ),
+        ] {
+            let answer =
+                encode_radius_response(31, &request_authenticator, code, attributes, TEST_SECRET)?;
+            let (response, wire) = parse_radius_packet_with_wire(&answer)?;
+            assert_eq!(response.code, code);
+            assert_eq!(
+                response.attributes.first().map(|attribute| attribute.kind),
+                Some(attrs::MESSAGE_AUTHENTICATOR)
+            );
+            assert_eq!(
+                response
+                    .attributes
+                    .iter()
+                    .filter(|attribute| attribute.kind == attrs::MESSAGE_AUTHENTICATOR)
+                    .count(),
+                1
+            );
+            verify_request_message_authenticator(
+                TEST_SECRET,
+                wire,
+                &response,
+                &request_authenticator,
+                true,
+            )?;
+            assert_eq!(
+                response.authenticator,
+                radius_authenticator(TEST_SECRET, wire, &request_authenticator)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn non_eap_access_challenge_preserves_reply_message() -> QidResult<()> {
         let request = signed_access_request(None)?;
         let answer = handle_radius_access_request_bytes_with_authorizer(
@@ -965,9 +1022,10 @@ mod tests {
         )?;
         let packet = crate::parse_radius_packet(&answer)?;
         assert_eq!(packet.code, RadiusCode::AccessChallenge);
-        assert_eq!(packet.attributes.len(), 1);
-        assert_eq!(packet.attributes[0].kind, attrs::REPLY_MESSAGE);
-        assert_eq!(packet.attributes[0].value, b"Enter passcode");
+        assert_eq!(packet.attributes.len(), 2);
+        assert_eq!(packet.attributes[0].kind, attrs::MESSAGE_AUTHENTICATOR);
+        assert_eq!(packet.attributes[1].kind, attrs::REPLY_MESSAGE);
+        assert_eq!(packet.attributes[1].value, b"Enter passcode");
         Ok(())
     }
 
@@ -1056,8 +1114,9 @@ mod tests {
         )?;
         let (response, wire) = parse_radius_packet_with_wire(&answer)?;
         assert_eq!(response.code, RadiusCode::AccessReject);
-        assert_eq!(response.attributes[0].kind, attrs::EAP_MESSAGE);
-        assert_eq!(response.attributes[0].value, [2, 31, 0, 6, 3, 0]);
+        assert_eq!(response.attributes[0].kind, attrs::MESSAGE_AUTHENTICATOR);
+        assert_eq!(response.attributes[1].kind, attrs::EAP_MESSAGE);
+        assert_eq!(response.attributes[1].value, [2, 31, 0, 6, 3, 0]);
         verify_request_message_authenticator(TEST_SECRET, wire, &response, &[0x42; 16], true)?;
         assert_eq!(
             response.authenticator,

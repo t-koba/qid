@@ -299,12 +299,14 @@ cargo test -p qid-network --locked --test radius_pyrad independent_pyrad_client 
 ```
 
 The fixture uses ephemeral loopback UDP sockets to exercise the `qid-network`
-handlers. It checks non-EAP username Access-Accept with a client-generated
-Message-Authenticator and no reply without it; Accounting-Response without
-Message-Authenticator and no reply to an Accounting-Request carrying it; and
-CoA-ACK and Disconnect-ACK with and without Message-Authenticator in the
-request. pyrad verifies the response identifiers and authenticators, and the
-fixture checks response codes. This tests packet handling, not generic NAS
+handlers. It checks non-EAP username Access-Accept, Access-Reject, and
+Access-Challenge replies, independently verifies that each has exactly one
+first-position Message-Authenticator with Python's standard HMAC-MD5, and
+checks that a request without Message-Authenticator gets no reply. It also
+checks Accounting-Response without Message-Authenticator and no reply to an
+Accounting-Request carrying it, plus CoA-ACK and Disconnect-ACK with and
+without Message-Authenticator in the request. pyrad verifies response
+identifiers and authenticators. This tests packet handling, not generic NAS
 interoperability, EAP methods, or end-to-end dynamic authorization.
 
 ## Independent Bouncy Castle TLS Client

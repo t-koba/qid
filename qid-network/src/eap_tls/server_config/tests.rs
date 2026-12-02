@@ -267,7 +267,7 @@ impl Fixture {
             certified_key: Arc::new(certified_key),
             next_update: now + expires_in,
             expires_at: std::time::Instant::now() + expires_in,
-            expiry_logged: Default::default(),
+            expired: Default::default(),
             clock_error_logged: Default::default(),
         });
         Ok(server)
@@ -475,17 +475,57 @@ fn ocsp_resolver_fails_closed_on_clock_rollback_or_unavailable_time() -> TestRes
     let provider = Arc::new(default_provider());
     let certified_key = CertifiedKey::from_der(certificates, key, &provider)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    let monotonic_now = Instant::now();
+    let certified_key = Arc::new(certified_key);
     let resolver = super::ExpiringOcspResolver {
-        certified_key: Arc::new(certified_key),
+        certified_key: certified_key.clone(),
         next_update: now + Duration::from_secs(60),
-        expires_at: Instant::now()
-            .checked_sub(Duration::from_secs(1))
-            .ok_or("cannot construct expired monotonic deadline")?,
-        expiry_logged: Default::default(),
+        expires_at: monotonic_now + Duration::from_secs(60),
+        expired: Default::default(),
         clock_error_logged: Default::default(),
     };
-    assert!(resolver.resolve_at(Some(now), Instant::now()).is_none());
-    assert!(resolver.resolve_at(None, Instant::now()).is_none());
+    // An observed wall-clock expiry remains terminal after the clock moves back.
+    assert!(
+        resolver
+            .resolve_at(
+                Some(now + Duration::from_secs(61)),
+                monotonic_now + Duration::from_secs(1)
+            )
+            .is_none()
+    );
+    assert!(
+        resolver
+            .resolve_at(
+                Some(now + Duration::from_secs(59)),
+                monotonic_now + Duration::from_secs(2)
+            )
+            .is_none()
+    );
+    assert!(
+        resolver
+            .resolve_at(
+                Some(now + Duration::from_secs(59)),
+                monotonic_now + Duration::from_secs(3)
+            )
+            .is_none()
+    );
+
+    let clock_unavailable = super::ExpiringOcspResolver {
+        certified_key,
+        next_update: now + Duration::from_secs(60),
+        expires_at: monotonic_now + Duration::from_secs(60),
+        expired: Default::default(),
+        clock_error_logged: Default::default(),
+    };
+    assert!(clock_unavailable.resolve_at(None, monotonic_now).is_none());
+    assert!(
+        clock_unavailable
+            .resolve_at(
+                Some(now + Duration::from_secs(10)),
+                monotonic_now + Duration::from_secs(1)
+            )
+            .is_some()
+    );
     Ok(())
 }
 

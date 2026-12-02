@@ -110,7 +110,7 @@ pub fn load_eap_tls_server_config(
                     certified_key: Arc::new(certified_key),
                     next_update: staple.next_update,
                     expires_at: staple.expires_at,
-                    expiry_logged: AtomicBool::new(false),
+                    expired: AtomicBool::new(false),
                     clock_error_logged: AtomicBool::new(false),
                 }))
             }
@@ -148,7 +148,7 @@ struct ExpiringOcspResolver {
     certified_key: Arc<CertifiedKey>,
     next_update: Duration,
     expires_at: std::time::Instant,
-    expiry_logged: AtomicBool,
+    expired: AtomicBool,
     clock_error_logged: AtomicBool,
 }
 
@@ -158,12 +158,15 @@ impl ExpiringOcspResolver {
         now: Option<Duration>,
         monotonic_now: std::time::Instant,
     ) -> Option<Arc<CertifiedKey>> {
+        if self.expired.load(Ordering::Acquire) {
+            return None;
+        }
         match now {
             Some(now) if now < self.next_update && monotonic_now < self.expires_at => {
                 Some(self.certified_key.clone())
             }
             Some(_) => {
-                if !self.expiry_logged.swap(true, Ordering::Relaxed) {
+                if !self.expired.swap(true, Ordering::AcqRel) {
                     tracing::error!(
                         ocsp_next_update_unix_seconds = self.next_update.as_secs(),
                         "EAP-TLS server OCSP staple expired; refusing new handshakes"

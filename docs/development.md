@@ -309,6 +309,43 @@ without Message-Authenticator in the request. pyrad verifies response
 identifiers and authenticators. This tests packet handling, not generic NAS
 interoperability, EAP methods, or end-to-end dynamic authorization.
 
+## Independent RADIUS EAP-TLS OCSP Peer
+
+The Linux `all-features` CI job builds the test-only `eapol_test` target from
+[the official wpa_supplicant 2.12 release](https://w1.fi/releases/wpa_supplicant-2.12.tar.gz).
+`ci/eap-tls-ocsp/test.sh` checks SHA-256
+`08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6` before extracting.
+It uses an unmodified source tree with `CONFIG_DRIVER_NONE=y`, `CONFIG_EAP_TLS=y`,
+`CONFIG_EAPOL_TEST=y`, and `CONFIG_TLS=openssl` (with OpenSSL's OCSP support).
+No wireless driver, hostapd, or privileged port is needed. With a C toolchain,
+Make, curl, and OpenSSL development headers installed on Linux, run:
+
+```bash
+bash ci/eap-tls-ocsp/test.sh
+# Offline source input: pass the already downloaded official archive (same hash check).
+bash ci/eap-tls-ocsp/test.sh /path/to/wpa_supplicant-2.12.tar.gz
+```
+
+This is a test-only fixture: it compiles the UDP handler into qidd's unit-test
+binary and does not enable EAP-TLS in the daemon. The listener integration stays
+gated until the pinned peer passes. The ignored test runs the peer with `ocsp=2`
+and TLS 1.2 against the qidd RADIUS authentication handler on an ephemeral
+loopback socket. It uses qidd's normal required-staple loader for the positive
+case and requires `eapol_test` to report `SUCCESS`. The negative-case fixture
+uses the same UDP handler but
+injects raw staple bytes into its test-only Rustls config, bypassing qidd's
+staple loader. With the same peer config and PKI it requires success with a
+fresh staple, then failure with a missing, malformed, or expired staple. A
+negative case must log an outgoing fatal certificate-status alert from the
+peer; an Access-Reject or timeout alone does not qualify. The fresh and expired
+fixtures have matching issuer signatures and `Good` statuses, with the expired
+response's `nextUpdate` already in the past.
+
+A passing run covers this peer/backend and local TLS 1.2 EAP-TLS exchange only.
+It does not cover full daemon startup, TLS 1.3 peer OCSP, generic NAS or Wi-Fi
+interoperability, client-certificate revocation, or network OCSP fetching. The
+script removes its downloaded source and helper binaries; none are shipped.
+
 ## Independent Bouncy Castle TLS Client
 
 `qid-tls/tests/bctls_v2_interop.rs` drives `ci/bctls/V2Client.java` through

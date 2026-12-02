@@ -68,6 +68,8 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 hex = { workspace = true }
+hmac = { workspace = true }
+md-5 = "0.10"
 tempfile = { workspace = true }
 tokio = { workspace = true }
 

@@ -214,6 +214,11 @@ fn signed_tls_conversation_replays_only_current_requests_and_requires_external_a
                 }
                 RadiusEapTlsOutcome::AuthorizationRequired(authorization) => {
                     assert!(!authorized);
+                    let request = parse_radius_packet(&latest)?;
+                    let reply = authorization.reply();
+                    assert_eq!(reply.radius_identifier, request.identifier);
+                    assert_eq!(reply.request_authenticator, request.authenticator);
+                    assert_eq!(reply.eap_identifier, prior_eap_id);
                     assert_eq!(
                         authorization.peer_certificate_chain(),
                         &[cert.as_ref().ok_or("missing fixture cert")?.der().clone()]

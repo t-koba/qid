@@ -1515,6 +1515,7 @@ impl RealmConfig {
         self.protocols.workload.validate(&self.id)?;
         let network_aaa = &self.protocols.network_aaa;
         network_aaa.eap_tls_material(&self.id)?;
+        network_aaa.validate_eap_tls_session_limits(&self.id)?;
         network_aaa.eap_tls_users_by_fingerprint(&self.id)?;
         if self.id.trim().is_empty() {
             return Err(QidError::Config {

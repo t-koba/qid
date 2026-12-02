@@ -33,8 +33,10 @@ pub mod server;
 pub mod tls_crl;
 
 const RADIUS_HEADER_LEN: usize = 20;
-const RADIUS_MAX_PACKET_LEN: usize = 4096;
-const RADIUS_MAX_ATTRIBUTE_VALUE_LEN: usize = 253;
+/// Maximum RADIUS packet length in bytes (RFC 2865 §3).
+pub const RADIUS_MAX_PACKET_LEN: usize = 4096;
+/// Maximum value length of a RADIUS attribute (RFC 2865 §5).
+pub const RADIUS_MAX_ATTRIBUTE_VALUE_LEN: usize = 253;
 
 /// RADIUS (RFC 2865) packet codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

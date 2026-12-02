@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// A configuration that may be written as a bare boolean or as an object with
 /// `enabled` plus its own settings. One owned shape for that idiom: the object
@@ -814,6 +815,28 @@ impl Default for EapTlsServerOcspFreshness {
     }
 }
 
+/// Per-realm bounds for concurrent EAP-TLS handshakes and TLS flights.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct EapTlsSessionLimitsConfig {
+    pub max_sessions: usize,
+    /// Lifetime measured from session admission.
+    pub session_ttl_seconds: u64,
+    pub max_tls_input_bytes: usize,
+    pub max_tls_output_bytes: usize,
+}
+
+impl Default for EapTlsSessionLimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_sessions: 256,
+            session_ttl_seconds: 60,
+            max_tls_input_bytes: 262_144,
+            max_tls_output_bytes: 262_144,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkAaaProtocolConfig {
@@ -835,6 +858,8 @@ pub struct NetworkAaaProtocolConfig {
     pub eap: bool,
     #[serde(default)]
     pub eap_tls: bool,
+    #[serde(default)]
+    pub eap_tls_session_limits: EapTlsSessionLimitsConfig,
     /// Default: require client CRLs and deny unknown revocation status.
     #[serde(default)]
     pub eap_tls_client_revocation_mode: EapTlsClientRevocationMode,
@@ -891,6 +916,40 @@ pub struct EapTlsMaterialPaths<'a> {
 }
 
 impl NetworkAaaProtocolConfig {
+    pub(super) fn validate_eap_tls_session_limits(&self, realm: &str) -> QidResult<()> {
+        if !self.eap_tls {
+            return Ok(());
+        }
+        let invalid = |field: &str, reason: &str| QidError::Config {
+            message: format!(
+                "realm {realm} protocols.network_aaa.eap_tls_session_limits.{field} {reason}"
+            ),
+        };
+        let limits = self.eap_tls_session_limits;
+        if limits.max_sessions == 0 {
+            return Err(invalid("max_sessions", "must be nonzero"));
+        }
+        let ttl = Duration::from_secs(limits.session_ttl_seconds);
+        if ttl.is_zero() || Instant::now().checked_add(ttl).is_none() {
+            return Err(invalid(
+                "session_ttl_seconds",
+                "must be nonzero and fit a monotonic deadline",
+            ));
+        }
+        for (field, bytes) in [
+            ("max_tls_input_bytes", limits.max_tls_input_bytes),
+            ("max_tls_output_bytes", limits.max_tls_output_bytes),
+        ] {
+            if bytes == 0 || u32::try_from(bytes).is_err() || isize::try_from(bytes).is_err() {
+                return Err(invalid(
+                    field,
+                    "must be nonzero and fit the EAP-TLS length field and platform buffer size",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Validate the required paths without opening files; disabled EAP-TLS has no material.
     pub fn eap_tls_material<'a>(
         &'a self,

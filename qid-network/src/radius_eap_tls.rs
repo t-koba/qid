@@ -36,7 +36,12 @@ const TLV_HEADER: usize = 2;
 // Reserve State and the mandatory 16-byte Message-Authenticator before splitting EAP.
 const EAP_BUDGET: usize =
     RADIUS_MAX_PACKET_LEN - RADIUS_HEADER_LEN - size_of::<State>() - 16 - 2 * TLV_HEADER;
-const MAX_EAP_FRAME: usize =
+
+/// Maximum full EAP-TLS frame size (including its EAP header) that fits in a
+/// RADIUS packet after reserving the RADIUS header, the session's 32-byte State,
+/// the mandatory 16-byte Message-Authenticator, and all attribute headers
+/// (including those for the split EAP-Message attributes).
+pub const MAX_RADIUS_EAP_TLS_FRAME_SIZE: usize =
     EAP_BUDGET - TLV_HEADER * EAP_BUDGET.div_ceil(RADIUS_MAX_ATTRIBUTE_VALUE_LEN + TLV_HEADER);
 
 /// Explicit limits. TTL runs from admission, regardless of retries or progress.
@@ -119,6 +124,7 @@ impl std::error::Error for RadiusEapTlsError {
 }
 
 pub struct RadiusEapTlsChallenge {
+    session: State,
     attributes: Vec<(u8, Vec<u8>)>,
     reply: RadiusEapTlsReply,
 }
@@ -145,11 +151,17 @@ impl RadiusEapTlsChallenge {
 /// An authenticated peer awaiting the caller's authorization decision.
 pub struct RadiusEapTlsAuthorization {
     session: State,
+    reply: RadiusEapTlsReply,
     peer_chain: Vec<CertificateDer<'static>>,
     protocol_version: ProtocolVersion,
 }
 
 impl RadiusEapTlsAuthorization {
+    /// Reply context for the authenticated request that triggered authorization.
+    pub fn reply(&self) -> &RadiusEapTlsReply {
+        &self.reply
+    }
+
     pub fn peer_certificate_chain(&self) -> &[CertificateDer<'static>] {
         &self.peer_chain
     }
@@ -189,6 +201,17 @@ pub enum RadiusEapTlsOutcome {
     /// Export the MSK via the coordinator; this crate never emits
     /// `Access-Accept`, `EAP-Success`, or MPPE attributes.
     SuccessReady(RadiusEapTlsSuccess),
+}
+
+impl RadiusEapTlsOutcome {
+    /// Reply context for the authenticated request that produced this outcome.
+    pub fn reply(&self) -> &RadiusEapTlsReply {
+        match self {
+            Self::Challenge(challenge) => &challenge.reply,
+            Self::AuthorizationRequired(authorization) => authorization.reply(),
+            Self::SuccessReady(success) => success.reply(),
+        }
+    }
 }
 
 /// Bounded RADIUS EAP-TLS session store. State binds to the exact observed
@@ -235,7 +258,8 @@ impl RadiusEapTlsCoordinator {
             || Instant::now().checked_add(limits.session_ttl).is_none()
             || limits.max_tls_input_len == 0
             || limits.max_tls_output_len == 0
-            || !(MIN_FRAGMENT_FRAME_SIZE..=MAX_EAP_FRAME).contains(&limits.max_eap_frame_size)
+            || !(MIN_FRAGMENT_FRAME_SIZE..=MAX_RADIUS_EAP_TLS_FRAME_SIZE)
+                .contains(&limits.max_eap_frame_size)
         {
             return Err(QidError::Config {
                 message: "invalid RADIUS EAP-TLS session, TTL, or frame/flight limit".into(),
@@ -342,6 +366,23 @@ impl RadiusEapTlsCoordinator {
         Ok(())
     }
 
+    /// Release an exchange whose current outcome cannot be used to reply.
+    /// A stale outcome cannot discard a newer exchange step.
+    pub fn discard_outcome(&mut self, outcome: &Arc<RadiusEapTlsOutcome>) {
+        let id = match &**outcome {
+            RadiusEapTlsOutcome::Challenge(challenge) => challenge.session,
+            RadiusEapTlsOutcome::AuthorizationRequired(authorization) => authorization.session,
+            RadiusEapTlsOutcome::SuccessReady(success) => success.session,
+        };
+        if self
+            .sessions
+            .get(&id)
+            .is_some_and(|session| Arc::ptr_eq(outcome, &session.outcome))
+        {
+            self.remove(id);
+        }
+    }
+
     /// Export the MSK for a method-complete handle. Succeeds only while the
     /// matching session is still stored as `SuccessReady`; the cached
     /// duplicate outcome (`Arc` clone via replay) exports the same bytes.
@@ -434,7 +475,7 @@ impl RadiusEapTlsCoordinator {
             self.limits.max_eap_frame_size,
         )
         .map_err(|error| RadiusEapTlsError::with_reply(error, Some(reply)))?;
-        let outcome = challenge(id, frame, reply);
+        let outcome = challenge(id, id, frame, reply);
         self.deadlines.insert((deadline, id));
         self.tokens.insert(id, id);
         self.initial.insert(initial.clone(), id);
@@ -502,7 +543,7 @@ impl RadiusEapTlsCoordinator {
                     }
                     session.outstanding = Some(next);
                     let reply = session.latest.reply;
-                    let outcome = challenge(next, frame, reply);
+                    let outcome = challenge(id, next, frame, reply);
                     session.outcome = Arc::clone(&outcome);
                     outcome
                 };
@@ -543,6 +584,7 @@ impl RadiusEapTlsCoordinator {
                     let outcome = Arc::new(RadiusEapTlsOutcome::AuthorizationRequired(
                         RadiusEapTlsAuthorization {
                             session: id,
+                            reply: session.latest.reply,
                             peer_chain: chain,
                             protocol_version: version,
                         },
@@ -656,7 +698,12 @@ impl Session {
     }
 }
 
-fn challenge(state: State, frame: EapFrame, reply: RadiusEapTlsReply) -> Arc<RadiusEapTlsOutcome> {
+fn challenge(
+    session: State,
+    state: State,
+    frame: EapFrame,
+    reply: RadiusEapTlsReply,
+) -> Arc<RadiusEapTlsOutcome> {
     let mut bytes = Vec::with_capacity(frame.length.into());
     bytes.extend([frame.code.as_byte(), frame.identifier]);
     bytes.extend(frame.length.to_be_bytes());
@@ -669,6 +716,7 @@ fn challenge(state: State, frame: EapFrame, reply: RadiusEapTlsReply) -> Arc<Rad
             .map(|chunk| (attrs::EAP_MESSAGE, chunk.to_vec())),
     );
     Arc::new(RadiusEapTlsOutcome::Challenge(RadiusEapTlsChallenge {
+        session,
         attributes,
         reply,
     }))

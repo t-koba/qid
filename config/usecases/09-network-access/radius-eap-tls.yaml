@@ -54,7 +54,7 @@ realms:
         eap_tls: true
         # Provision these files separately from RadSec, relative to the working directory.
         # Include the leaf followed by its issuing CA for OCSP validation.
-        eap_tls_certificate_path: "eap-tls/server.pem"
+        eap_tls_certificate_path: "eap-tls/server-chain.pem"
         eap_tls_private_key_path: "eap-tls/server-key.pem"
         eap_tls_client_ca_path: "eap-tls/client-ca.pem"
         eap_tls_client_crl_paths: ["eap-tls/client-ca.crl.pem"]

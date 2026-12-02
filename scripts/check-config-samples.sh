@@ -53,10 +53,11 @@ subjectAltName = DNS:sample.invalid
 EOF
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 1 \
     -subj '/CN=Sample CA' -addext 'basicConstraints=critical,CA:true' \
-    -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout ca-key.pem -out client-ca.pem
+    -addext 'keyUsage=critical,digitalSignature,keyCertSign,cRLSign' -keyout ca-key.pem -out client-ca.pem
   openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
     -subj '/CN=sample.invalid' -keyout server-key.pem -out server.csr
   openssl ca -batch -notext -config ca.cnf -in server.csr -out server.pem
+  cat server.pem client-ca.pem > server-chain.pem
   openssl ca -gencrl -config ca.cnf -out client-ca.crl.pem
   openssl ocsp -index index.txt -CA client-ca.pem -rsigner client-ca.pem -rkey ca-key.pem \
     -issuer client-ca.pem -cert server.pem -no_nonce -ndays 1 -respout server.ocsp.der

@@ -387,20 +387,25 @@ ops:
 
 `ops.cluster.multi_region_active_active` is a declared topology label, not validated active-active HA or leader election. It records deployment intent alongside `cluster_id`, `region`, and `node_id`; qid does not prove multi-region replication or elect a global leader from this flag.
 
-## Push Challenge and OIDC Continuation Cleanup
+## Push and Protocol State Cleanup
 
 `qid-worker push-cleanup` is a one-shot, bounded cleanup operation. Configure an
 external scheduler to invoke it repeatedly with the current QID configuration;
-QID does not schedule the command. Each invocation deletes at most `--limit`
-expired push records and at most `--limit` expired OIDC authorization
-continuations (default `100`, range `1..=1000`). Pending push records remain
-available through the maximum quota-retention horizon: login rows are retained
+QID does not schedule the command. Each invocation deletes up to `--limit`
+expired records independently for push, OIDC authorization continuations, admin
+elevations, and DCR initial access token usage (default `100`, range
+`1..=1000`). With file storage, the worker can open the store only when the
+server or another process does not hold its exclusive lock.
+
+Pending push records remain available through the maximum quota-retention
+horizon: login rows are retained
 until immutable expiry is strictly older than 86400 seconds, so resent sends
 cannot disappear from a rolling quota early. Pending registrations retain the
 original-issuance horizon and must also be expired. Enrolled and revoked
 authenticator records are retained. Expired OIDC continuations, including
-consumed records, are deleted in bounded batches. Without the external schedule,
-expired OIDC request context remains stored until cleanup is run.
+consumed records, and DCR usage counters become eligible for removal at their
+expiry. Without the external schedule, expired state remains stored until cleanup
+runs.
 
 ```sh
 cargo run --bin qid-worker -- --config /etc/qid/qid.yaml push-cleanup --limit 100

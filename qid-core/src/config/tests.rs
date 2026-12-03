@@ -1979,8 +1979,65 @@ fn oauth_protocol_defaults() {
     assert!(!oauth.device_authorization.enabled);
     assert!(!oauth.ciba.enabled);
     assert!(!oauth.dynamic_client_registration.enabled);
+    assert!(!oauth.dynamic_client_registration.allow_open_registration);
+    assert_eq!(
+        oauth
+            .dynamic_client_registration
+            .initial_access_token_max_registrations,
+        None
+    );
     assert!(!oauth.private_key_jwt.enabled);
     assert_eq!(oauth.default_scope, "api");
+}
+
+#[test]
+fn dcr_initial_access_token_limit_is_positive_and_dcr_only() {
+    for yaml in [
+        "true",
+        "{enabled: true}",
+        "{enabled: true, allow_open_registration: true}",
+    ] {
+        let dcr: DynamicClientRegistrationConfig = Yaml::from_str(yaml).unwrap();
+        assert!(dcr.enabled);
+        assert_eq!(
+            dcr.allow_open_registration,
+            yaml.contains("allow_open_registration: true")
+        );
+        assert_eq!(dcr.initial_access_token_max_registrations, None);
+    }
+    for limit in [1, u32::MAX] {
+        let oauth: OAuthProtocolConfig = Yaml::from_str(&format!(
+            "dynamic_client_registration: {{enabled: true, initial_access_token_max_registrations: {limit}}}"
+        )).unwrap();
+        assert_eq!(
+            oauth
+                .dynamic_client_registration
+                .initial_access_token_max_registrations
+                .map(|v| v.get()),
+            Some(limit)
+        );
+    }
+    for invalid in ["0", "-1", "4294967296", "1.5", "true", "'1'"] {
+        let yaml = format!(
+            "dynamic_client_registration: {{enabled: true, initial_access_token_max_registrations: {invalid}}}"
+        );
+        assert!(
+            Figment::new()
+                .merge(Yaml::string(&yaml))
+                .extract::<OAuthProtocolConfig>()
+                .is_err(),
+            "accepted {invalid}"
+        );
+    }
+    for field in [
+        "initial_access_token_max_registrations: 1",
+        "allow_open_registration: true",
+    ] {
+        assert!(
+            Yaml::from_str::<ProtocolFeatureConfig>(&format!("enabled: true\n{field}")).is_err(),
+            "DCR field leaked into generic protocol config: {field}"
+        );
+    }
 }
 
 #[test]
@@ -2105,9 +2162,8 @@ fn protocol_features_accept_a_bare_boolean_or_an_object() {
     assert!(partial.dpop.nonce);
     // The same shape serves the other feature configurations.
     let oidc: OidcProtocolConfig =
-        serde_json::from_str(r#"{"implicit":{"allow_open_registration":true}}"#).unwrap();
-    assert!(!oidc.implicit.enabled);
-    assert!(oidc.implicit.allow_open_registration);
+        serde_json::from_str(r#"{"implicit":{"enabled":true}}"#).unwrap();
+    assert!(oidc.implicit.enabled);
     let ciba: OAuthProtocolConfig = serde_json::from_str(r#"{"ciba":true}"#).unwrap();
     assert!(ciba.ciba.enabled);
     assert_eq!(ciba.ciba.mode, CibaMode::Poll);

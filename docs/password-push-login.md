@@ -110,7 +110,7 @@ issuance; see [the continuation contract](oidc-authorization-continuation.md).
 This direct endpoint neither creates nor consumes OIDC continuations or codes.
 OIDC continuation rows are deleted after expiry by `qid-worker push-cleanup`;
 QID does not schedule the command. Configure an external scheduler to run it
-repeatedly, as described in [operations](operations.md#push-challenge-and-oidc-continuation-cleanup).
+repeatedly, as described in [operations](operations.md#push-and-protocol-state-cleanup).
 
 ## Account-owned enrollment and revocation
 

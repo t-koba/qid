@@ -37,7 +37,7 @@ pub(crate) struct Args {
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
-    /// Delete one bounded batch of expired push records outside quota retention.
+    /// Delete bounded batches of expired push, OIDC, admin elevation, and DCR usage records.
     /// Schedule repeated invocations externally; never deletes authenticator tombstones.
     PushCleanup {
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=1000))]
@@ -399,19 +399,23 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<serde_json::Value> {
             Ok(serde_json::json!({"command": "scim_outbound_sync", "report": report}))
         }
         Command::PushCleanup { limit } => {
-            use qid_storage::{AdminRepository, OidcContinuationRepository, PushRepository};
+            use qid_storage::{
+                AdminRepository, ClientRepository, OidcContinuationRepository, PushRepository,
+            };
             let now = now_seconds();
             let push_deleted = repo.cleanup_expired_push_records(now, limit).await?;
             let oidc_continuations_deleted =
                 repo.cleanup_expired_oidc_continuations(now, limit).await?;
             let admin_elevations_deleted =
                 repo.cleanup_expired_admin_elevations(now, limit).await?;
+            let dcr_iat_uses_deleted = repo.cleanup_expired_dcr_iat_uses(now, limit).await?;
             Ok(serde_json::json!({
                 "command": "push_cleanup",
-                "deleted": push_deleted + oidc_continuations_deleted + admin_elevations_deleted,
+                "deleted": push_deleted + oidc_continuations_deleted + admin_elevations_deleted + dcr_iat_uses_deleted,
                 "push_deleted": push_deleted,
                 "oidc_continuations_deleted": oidc_continuations_deleted,
-                "admin_elevations_deleted": admin_elevations_deleted
+                "admin_elevations_deleted": admin_elevations_deleted,
+                "dcr_iat_uses_deleted": dcr_iat_uses_deleted
             }))
         }
         Command::RetentionEvaluate {

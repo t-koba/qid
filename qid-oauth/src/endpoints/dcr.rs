@@ -14,8 +14,9 @@ use qid_core::{
     state::SharedState,
     tenant::RealmId,
 };
-use qid_storage::prelude::*;
+use qid_storage::{DcrInitialAccessTokenUse, prelude::*};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, sync::Arc};
 
 use super::{extract_basic_client_auth, oauth_feature_enabled, verify_client_secret};
@@ -159,13 +160,24 @@ fn validate_callback_destinations<R: Repository>(
     None
 }
 
+fn initial_access_token_fingerprint(realm: &str, issuer: &str, token: &str) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"qid:dcr:initial-access-token:v1\0");
+    for part in [realm, issuer, token] {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part.as_bytes());
+    }
+    digest.finalize().into()
+}
+
 pub async fn dynamic_client_registration<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     headers: HeaderMap,
     JsonObject(req): JsonObject<DynamicClientRegistrationRequest>,
 ) -> Response {
-    let realm = match super::error_response_or_return!(extract_bearer_token(&headers)) {
-        Some(token) if !token.is_empty() => {
+    let (realm, token_use) = match super::error_response_or_return!(extract_bearer_token(&headers))
+    {
+        Some(token) => {
             let data = match state.signer.decode_signature_only(token) {
                 Ok(data) => data,
                 Err(_) => {
@@ -176,15 +188,14 @@ pub async fn dynamic_client_registration<R: Repository>(
             };
             // Validate the initial access token claims.
             let now = qid_core::util::now_seconds() as usize;
-            if let Some(exp) = data.claims.exp {
-                if exp <= now {
-                    return qid_http::error_response(QidError::Unauthorized {
-                        message: "initial access token has expired".to_string(),
-                    });
-                }
-            } else {
+            let Some(exp) = data.claims.exp else {
                 return qid_http::error_response(QidError::Unauthorized {
                     message: "initial access token must have an exp claim".to_string(),
+                });
+            };
+            if exp <= now {
+                return qid_http::error_response(QidError::Unauthorized {
+                    message: "initial access token has expired".to_string(),
                 });
             }
             if let Some(nbf) = data.claims.nbf
@@ -195,10 +206,10 @@ pub async fn dynamic_client_registration<R: Repository>(
                 });
             }
             // The aud claim must match the DCR endpoint.
-            let dcr_issuer = data.claims.iss.as_deref().unwrap_or("");
+            let issuer = data.claims.iss.as_deref().unwrap_or("");
             let dcr_url = format!(
                 "{}{}",
-                dcr_issuer.trim_end_matches('/'),
+                issuer.trim_end_matches('/'),
                 state.paths.dynamic_client_registration
             );
             if let Some(aud) = &data.claims.aud {
@@ -212,7 +223,6 @@ pub async fn dynamic_client_registration<R: Repository>(
                     message: "initial access token must have an aud claim".to_string(),
                 });
             }
-            let issuer = data.claims.iss.as_deref().unwrap_or("");
             let realm = match state.plan.realms.iter().find(|r| r.issuer == issuer) {
                 Some(r) => r,
                 None => {
@@ -221,16 +231,28 @@ pub async fn dynamic_client_registration<R: Repository>(
                     });
                 }
             };
-            if !oauth_feature_enabled(&state, &realm.id, |oauth| {
-                oauth.dynamic_client_registration.enabled
-            }) {
+            let Some(dcr) = state
+                .config
+                .realms
+                .iter()
+                .find(|config| config.id == realm.id)
+                .map(|config| &config.protocols.oauth.dynamic_client_registration)
+                .filter(|dcr| dcr.enabled)
+            else {
                 return qid_http::error_response(QidError::BadRequest {
                     message: "dynamic client registration is disabled".to_string(),
                 });
-            }
-            realm
+            };
+            let token_use =
+                dcr.initial_access_token_max_registrations
+                    .map(|limit| DcrInitialAccessTokenUse {
+                        fingerprint: initial_access_token_fingerprint(&realm.id, issuer, token),
+                        expires_at: exp as u64,
+                        limit,
+                    });
+            (realm, token_use)
         }
-        _ => {
+        None => {
             let mut open_realms = state.config.realms.iter().filter(|realm| {
                 realm.protocols.oauth.dynamic_client_registration.enabled
                     && realm
@@ -263,7 +285,7 @@ pub async fn dynamic_client_registration<R: Repository>(
                 });
             }
             match state.realm(&open_realm.id) {
-                Some(realm) => realm,
+                Some(realm) => (realm, None),
                 None => {
                     return qid_http::error_response(QidError::Config {
                         message: format!("realm {} is not available at runtime", open_realm.id),
@@ -336,42 +358,43 @@ pub async fn dynamic_client_registration<R: Repository>(
     {
         return qid_http::error_response(error);
     }
-    match state.repo.create_client(&client).await {
-        Ok(()) => match build_dynamic_client_registration_response(
-            &state,
-            &realm.issuer,
-            DynamicClientRegistrationResponseInput {
-                client_id,
-                client_id_issued_at: Some(qid_core::util::now_seconds()),
-                client_record_id: client.id.clone(),
-                client_secret: generated_secret,
-                redirect_uris: req.redirect_uris,
-                grant_types: metadata.grant_types,
-                token_endpoint_auth_method: metadata.auth_method,
-                mtls_certificate_thumbprints: req.mtls_certificate_thumbprints,
-                jwks: req.jwks,
-                client_name: req.client_name,
-                client_uri: req.client_uri,
-                logo_uri: req.logo_uri,
-                contacts: req.contacts,
-                post_logout_redirect_uris: req.post_logout_redirect_uris,
-                default_max_age: req.default_max_age,
-                require_auth_time: req.require_auth_time,
-                sector_identifier_uri: req.sector_identifier_uri,
-                subject_type: req.subject_type,
-                backchannel_logout_uri: req.backchannel_logout_uri,
-                frontchannel_logout_uri: req.frontchannel_logout_uri,
-                backchannel_client_notification_endpoint: req
-                    .backchannel_client_notification_endpoint
-                    .clone(),
-                require_pushed_authorization_requests: req.require_pushed_authorization_requests,
-            },
-        ) {
-            Ok(response) => Json(response).into_response(),
-            Err(e) => qid_http::error_response(e),
+    let response = super::error_response_or_return!(build_dynamic_client_registration_response(
+        &state,
+        &realm.issuer,
+        DynamicClientRegistrationResponseInput {
+            client_id,
+            client_id_issued_at: Some(qid_core::util::now_seconds()),
+            client_record_id: client.id.clone(),
+            client_secret: generated_secret,
+            redirect_uris: req.redirect_uris,
+            grant_types: metadata.grant_types,
+            token_endpoint_auth_method: metadata.auth_method,
+            mtls_certificate_thumbprints: req.mtls_certificate_thumbprints,
+            jwks: req.jwks,
+            client_name: req.client_name,
+            client_uri: req.client_uri,
+            logo_uri: req.logo_uri,
+            contacts: req.contacts,
+            post_logout_redirect_uris: req.post_logout_redirect_uris,
+            default_max_age: req.default_max_age,
+            require_auth_time: req.require_auth_time,
+            sector_identifier_uri: req.sector_identifier_uri,
+            subject_type: req.subject_type,
+            backchannel_logout_uri: req.backchannel_logout_uri,
+            frontchannel_logout_uri: req.frontchannel_logout_uri,
+            backchannel_client_notification_endpoint: req
+                .backchannel_client_notification_endpoint
+                .clone(),
+            require_pushed_authorization_requests: req.require_pushed_authorization_requests,
         },
-        Err(e) => qid_http::error_response(e),
-    }
+    ));
+    super::error_response_or_return!(
+        state
+            .repo
+            .create_client_with_dcr_iat_use(&client, token_use)
+            .await
+    );
+    Json(response).into_response()
 }
 
 struct DynamicClientRegistrationResponseInput {

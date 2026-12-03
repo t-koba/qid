@@ -138,7 +138,8 @@ delegate!(UserRepository {
 });
 
 delegate!(ClientRepository {
-    create_client(&self, client: &qid_core::models::Client) -> QidResult<()>;
+    create_client_with_dcr_iat_use(&self, client: &qid_core::models::Client, token_use: Option<DcrInitialAccessTokenUse>) -> QidResult<()>;
+    cleanup_expired_dcr_iat_uses(&self, now: u64, limit: u32) -> QidResult<u64>;
     update_client(&self, client: &qid_core::models::Client) -> QidResult<()>;
     get_client_by_client_id(&self, realm_id: &qid_core::tenant::RealmId, client_id: &str) -> QidResult<Option<qid_core::models::Client>>;
     find_clients_by_client_id(&self, realm_ids: &[qid_core::tenant::RealmId], client_id: &str) -> QidResult<Vec<qid_core::models::Client>>;

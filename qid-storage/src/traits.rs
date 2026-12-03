@@ -11,6 +11,7 @@ use qid_core::{
     tenant::{RealmId, TenantId},
 };
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU32;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SsfStreamRecord {
@@ -130,6 +131,41 @@ pub trait UserRepository: Send + Sync + 'static {
     -> QidResult<Option<PasswordCredential>>;
 }
 
+/// Metering data from a validated DCR initial access token, never the token itself.
+#[derive(Debug, Clone, Copy)]
+pub struct DcrInitialAccessTokenUse {
+    /// Domain-separated digest of the exact bearer token, scoped to realm and issuer.
+    pub fingerprint: [u8; 32],
+    pub expires_at: u64,
+    pub limit: NonZeroU32,
+}
+
+impl DcrInitialAccessTokenUse {
+    pub(crate) fn live_expiry(self) -> QidResult<u64> {
+        if self.expires_at <= qid_core::util::now_seconds() {
+            return Err(QidError::Unauthorized {
+                message: "initial access token has expired".into(),
+            });
+        }
+        Ok(self.expires_at)
+    }
+
+    pub(crate) fn exhausted() -> QidError {
+        QidError::Unauthorized {
+            message: "initial access token registration limit reached".into(),
+        }
+    }
+
+    pub(crate) fn validate_cleanup_limit(limit: u32) -> QidResult<()> {
+        if !(1..=1000).contains(&limit) {
+            return Err(QidError::BadRequest {
+                message: "DCR initial access token cleanup limit must be in 1..=1000".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 pub trait ClientRepository: Send + Sync + 'static {
     /// Create a client.
@@ -137,7 +173,19 @@ pub trait ClientRepository: Send + Sync + 'static {
     /// A client id names one client in a realm, so a client whose record ID
     /// is taken, or whose client id the realm already holds, is refused and
     /// the incumbent stays as it is.
-    async fn create_client(&self, client: &Client) -> QidResult<()>;
+    async fn create_client(&self, client: &Client) -> QidResult<()> {
+        self.create_client_with_dcr_iat_use(client, None).await
+    }
+    /// Commit a client and, when supplied, one successful IAT use together.
+    /// Conflicts consume nothing. An expired or exhausted token is unauthorized.
+    /// Deleting a client does not affect recorded uses.
+    async fn create_client_with_dcr_iat_use(
+        &self,
+        client: &Client,
+        token_use: Option<DcrInitialAccessTokenUse>,
+    ) -> QidResult<()>;
+    /// Remove at most `limit` (1..=1000) usage records with expiry at or before `now`.
+    async fn cleanup_expired_dcr_iat_uses(&self, now: u64, limit: u32) -> QidResult<u64>;
     /// Update mutable metadata only when an existing record ID, realm and
     /// client ID match; mismatches conflict without mutation and a missing
     /// record is refused. Identical retries succeed.

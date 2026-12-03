@@ -1,10 +1,17 @@
 use async_trait::async_trait;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use sqlx::AnyConnection;
 
 use super::*;
+use crate::DcrInitialAccessTokenUse;
 
-#[async_trait]
-impl ClientRepository for SqlRepository {
-    async fn create_client(&self, client: &Client) -> QidResult<()> {
+// Fixed-width decimal preserves unsigned epoch ordering on both SQL backends.
+fn dcr_expiry_key(seconds: u64) -> String {
+    format!("{seconds:020}")
+}
+
+impl SqlRepository {
+    async fn insert_client(conn: &mut AnyConnection, client: &Client) -> QidResult<()> {
         // The unique constraints of the table hold the invariant, so the
         // insert refuses a client whose record ID or whose client id in the
         // realm is taken. The read names the reason of the refusal.
@@ -37,17 +44,18 @@ impl ClientRepository for SqlRepository {
         .bind(&client.frontchannel_logout_uri)
         .bind(&client.backchannel_client_notification_endpoint)
         .bind(client.require_pushed_authorization_requests as i64)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await
         .map_err(storage_to_qid_error)?;
         if result.rows_affected() == 0 {
-            let incumbent = self
-                .find_clients_by_client_id(
-                    &[RealmId::from(client.realm_id.clone())],
-                    &client.client_id,
-                )
-                .await?;
-            let message = if incumbent.is_empty() {
+            let incumbent =
+                sqlx::query("SELECT 1 FROM clients WHERE realm_id = $1 AND client_id = $2")
+                    .bind(&client.realm_id)
+                    .bind(&client.client_id)
+                    .fetch_optional(conn)
+                    .await
+                    .map_err(storage_to_qid_error)?;
+            let message = if incumbent.is_none() {
                 format!("client record ID {} already exists", client.id)
             } else {
                 format!(
@@ -58,6 +66,59 @@ impl ClientRepository for SqlRepository {
             return Err(QidError::Conflict { message });
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl ClientRepository for SqlRepository {
+    async fn create_client_with_dcr_iat_use(
+        &self,
+        client: &Client,
+        token_use: Option<DcrInitialAccessTokenUse>,
+    ) -> QidResult<()> {
+        let Some(token_use) = token_use else {
+            let mut conn = self.pool.acquire().await.map_err(storage_to_qid_error)?;
+            return Self::insert_client(&mut conn, client).await;
+        };
+        let expires_at = token_use.live_expiry()?;
+        let mut tx = self
+            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        Self::insert_client(&mut tx, client).await?;
+        let result = sqlx::query(
+            "INSERT INTO dcr_initial_access_token_uses (expires_at, fingerprint, registrations) VALUES ($1, $2, 1)
+             ON CONFLICT (expires_at, fingerprint) DO UPDATE SET registrations = dcr_initial_access_token_uses.registrations + 1
+             WHERE dcr_initial_access_token_uses.registrations < $3",
+        )
+        .bind(dcr_expiry_key(expires_at))
+        .bind(URL_SAFE_NO_PAD.encode(token_use.fingerprint))
+        .bind(i64::from(token_use.limit.get()))
+        .execute(&mut *tx)
+        .await
+        .map_err(storage_to_qid_error)?;
+        if result.rows_affected() == 0 {
+            return Err(DcrInitialAccessTokenUse::exhausted());
+        }
+        // Recheck once the usage write holds the row lock: cleanup may have
+        // removed the counter while this request was waiting to write.
+        token_use.live_expiry()?;
+        tx.commit().await.map_err(storage_to_qid_error)
+    }
+
+    async fn cleanup_expired_dcr_iat_uses(&self, now: u64, limit: u32) -> QidResult<u64> {
+        DcrInitialAccessTokenUse::validate_cleanup_limit(limit)?;
+        let deleted = sqlx::query(
+            "DELETE FROM dcr_initial_access_token_uses WHERE (expires_at, fingerprint) IN (
+                 SELECT expires_at, fingerprint FROM dcr_initial_access_token_uses
+                 WHERE expires_at <= $1 ORDER BY expires_at, fingerprint LIMIT $2
+             )",
+        )
+        .bind(dcr_expiry_key(now))
+        .bind(i64::from(limit))
+        .execute(&self.pool)
+        .await
+        .map_err(storage_to_qid_error)?;
+        Ok(deleted.rows_affected())
     }
 
     async fn update_client(&self, client: &Client) -> QidResult<()> {

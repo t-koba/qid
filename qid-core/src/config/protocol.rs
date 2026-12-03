@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 /// A configuration that may be written as a bare boolean or as an object with
@@ -221,7 +222,7 @@ pub struct OAuthProtocolConfig {
     #[serde(default)]
     pub ciba: CibaConfig,
     #[serde(default)]
-    pub dynamic_client_registration: ProtocolFeatureConfig,
+    pub dynamic_client_registration: DynamicClientRegistrationConfig,
     #[serde(default)]
     pub private_key_jwt: ProtocolFeatureConfig,
     #[serde(default)]
@@ -249,7 +250,7 @@ impl Default for OAuthProtocolConfig {
             mtls: ProtocolFeatureConfig::default(),
             device_authorization: ProtocolFeatureConfig::default(),
             ciba: CibaConfig::default(),
-            dynamic_client_registration: ProtocolFeatureConfig::default(),
+            dynamic_client_registration: DynamicClientRegistrationConfig::default(),
             private_key_jwt: ProtocolFeatureConfig::default(),
             jarm: ProtocolFeatureConfig::default(),
             default_scope: default_oauth_scope(),
@@ -348,22 +349,32 @@ impl OAuthResourceServerConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProtocolFeatureConfig {
     pub enabled: bool,
-    /// Allow dynamic client registration without an initial access token.
-    /// Default: `false` (fail closed).
-    pub allow_open_registration: bool,
 }
 
 impl ProtocolFeatureConfig {
     pub fn enabled() -> Self {
-        Self {
-            enabled: true,
-            allow_open_registration: false,
-        }
+        Self { enabled: true }
     }
 }
 
 impl<'de> Deserialize<'de> for ProtocolFeatureConfig {
-    enabled_or_object!(enabled = "bool::default"; allow_open_registration: bool = "bool::default");
+    enabled_or_object!(enabled = "bool::default";);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DynamicClientRegistrationConfig {
+    pub enabled: bool,
+    /// Allow dynamic client registration without an initial access token; default `false`.
+    pub allow_open_registration: bool,
+    /// Maximum successful registrations per initial access token. Absent means unlimited.
+    pub initial_access_token_max_registrations: Option<NonZeroU32>,
+}
+
+impl<'de> Deserialize<'de> for DynamicClientRegistrationConfig {
+    enabled_or_object!(enabled = "bool::default";
+        allow_open_registration: bool = "bool::default",
+        initial_access_token_max_registrations: Option<NonZeroU32> = "Option::default",
+    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]

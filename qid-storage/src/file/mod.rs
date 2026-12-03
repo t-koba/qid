@@ -73,6 +73,9 @@ struct Store {
     users: HashMap<String, User>,
     credentials_password: HashMap<String, PasswordCredential>,
     clients: HashMap<String, Client>,
+    // Expiration is part of the immutable token; bucket by expiry for bounded cleanup.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dcr_iat_uses: BTreeMap<u64, BTreeMap<String, u32>>,
     sessions: HashMap<String, Session>,
     authorization_codes: HashMap<String, AuthorizationCode>,
     token_families: HashMap<String, TokenFamily>,

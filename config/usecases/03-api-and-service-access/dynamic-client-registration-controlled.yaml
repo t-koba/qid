@@ -39,6 +39,8 @@ realms:
         dynamic_client_registration:
           enabled: true
           allow_open_registration: false
+          # Optional; omit for unlimited successful registrations per IAT.
+          # initial_access_token_max_registrations: 1
         private_key_jwt:
           enabled: true
         mtls:

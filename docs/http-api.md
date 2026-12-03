@@ -70,6 +70,37 @@ Routes below are installed for OAuth. When `server.http_message_signatures.enabl
 | `POST` | `/oauth2/challenge` | OAuth challenge helper. |
 | `POST` | configurable `par`, default `/oauth2/par` | Pushed Authorization Request, installed when PAR is enabled. |
 
+### Dynamic client registration
+
+DCR is disabled by default. To enable protected registration and cap each
+initial access token (IAT) at one successful registration, set these fields
+under the realm's `protocols.oauth`:
+
+```yaml
+dynamic_client_registration:
+  enabled: true
+  initial_access_token_max_registrations: 1
+```
+
+The limit accepts `1` through `4294967295`. Omit it for unlimited reuse until
+the token expires, as with the shorthand `dynamic_client_registration: true`.
+Only registrations committed while the limit is configured are counted. A
+validation failure or a duplicate client ID does not consume a use and retains
+its existing error response. An otherwise valid new registration with an
+exhausted token returns HTTP 401; deleting a client does not restore quota.
+A fresh valid IAT can register the deleted client's ID when it is available.
+Issue distinct bearer tokens for independent quotas; reissuing the exact same
+token bytes does not reset the count. No `jti` claim is required.
+
+The limit does not enable or restrict tokenless registration
+(`allow_open_registration: false` by default) and does not apply to DCR
+management or its registration access tokens. qid stores only a realm- and
+issuer-bound SHA-256 fingerprint, registration count, and token expiry, not
+the IAT. Schedule [`qid-worker push-cleanup`](operations.md#push-and-protocol-state-cleanup)
+to remove expired counters.
+
+### Token and pushed authorization requests
+
 Every response from the token endpoint, successful or erroneous, carries
 `Cache-Control: no-store` and `Pragma: no-cache`. DPoP-Nonce challenges keep
 their existing semantics; the client-authentication error values and

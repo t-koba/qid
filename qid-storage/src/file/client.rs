@@ -1,11 +1,124 @@
 use async_trait::async_trait;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
 use super::*;
+use crate::DcrInitialAccessTokenUse;
+
+impl Store {
+    fn remove_dcr_iat_use(&mut self, expiry: u64, fingerprint: &str) {
+        if let std::collections::btree_map::Entry::Occupied(mut bucket) =
+            self.dcr_iat_uses.entry(expiry)
+        {
+            bucket.get_mut().remove(fingerprint);
+            if bucket.get().is_empty() {
+                bucket.remove();
+            }
+        }
+    }
+}
+
+impl FileRepository {
+    // Persist metered client creation and cleanup before releasing the store lock,
+    // including in interval mode. A failed write can still be undone in memory.
+    async fn persist_dcr_store(
+        &self,
+        save_guard: &tokio::sync::MutexGuard<'_, ()>,
+        store: &Store,
+    ) -> QidResult<()> {
+        let content = serde_json::to_string(store).map_err(|e| QidError::Internal {
+            message: format!("failed to serialize store: {e}"),
+        })?;
+        self.write_store_content_locked(save_guard, &content).await
+    }
+}
+
+fn storage_task_failed(error: tokio::task::JoinError) -> QidError {
+    QidError::Internal {
+        message: format!("DCR storage task failed: {error}"),
+    }
+}
 
 #[async_trait]
 impl ClientRepository for FileRepository {
-    async fn create_client(&self, client: &Client) -> QidResult<()> {
-        self.insert_new(client, |store| &mut store.clients).await
+    async fn create_client_with_dcr_iat_use(
+        &self,
+        client: &Client,
+        token_use: Option<DcrInitialAccessTokenUse>,
+    ) -> QidResult<()> {
+        let Some(token_use) = token_use else {
+            return self.insert_new(client, |store| &mut store.clients).await;
+        };
+        let repo = self.clone();
+        let client = client.clone();
+        // A dropped HTTP request cannot cancel the write or its rollback.
+        tokio::spawn(async move {
+            let save_guard = repo.save_lock.lock().await;
+            let mut store = repo.store.write().await;
+            let expiry = token_use.live_expiry()?;
+            insert::validate_new_record(&store.clients, &client)?;
+            let fingerprint = URL_SAFE_NO_PAD.encode(token_use.fingerprint);
+            let uses = store.dcr_iat_uses.entry(expiry).or_default();
+            let previous = uses.get(&fingerprint).copied().unwrap_or(0);
+            if previous >= token_use.limit.get() {
+                return Err(DcrInitialAccessTokenUse::exhausted());
+            }
+            uses.insert(fingerprint.clone(), previous + 1);
+            let id = client.id.clone();
+            store.clients.insert(id.clone(), client);
+            if let Err(error) = repo.persist_dcr_store(&save_guard, &store).await {
+                store.clients.remove(&id);
+                if previous == 0 {
+                    store.remove_dcr_iat_use(expiry, &fingerprint);
+                } else {
+                    store
+                        .dcr_iat_uses
+                        .entry(expiry)
+                        .or_default()
+                        .insert(fingerprint, previous);
+                }
+                return Err(error);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(storage_task_failed)?
+    }
+
+    async fn cleanup_expired_dcr_iat_uses(&self, now: u64, limit: u32) -> QidResult<u64> {
+        DcrInitialAccessTokenUse::validate_cleanup_limit(limit)?;
+        let repo = self.clone();
+        tokio::spawn(async move {
+            let save_guard = repo.save_lock.lock().await;
+            let mut store = repo.store.write().await;
+            let expired: Vec<_> = store
+                .dcr_iat_uses
+                .range(..=now)
+                .flat_map(|(&expiry, uses)| {
+                    uses.iter()
+                        .map(move |(fingerprint, &count)| (expiry, fingerprint.clone(), count))
+                })
+                .take(limit as usize)
+                .collect();
+            if expired.is_empty() {
+                return Ok(0);
+            }
+            for (expiry, fingerprint, _) in &expired {
+                store.remove_dcr_iat_use(*expiry, fingerprint);
+            }
+            if let Err(error) = repo.persist_dcr_store(&save_guard, &store).await {
+                for (expiry, fingerprint, count) in expired {
+                    store
+                        .dcr_iat_uses
+                        .entry(expiry)
+                        .or_default()
+                        .insert(fingerprint, count);
+                }
+                return Err(error);
+            }
+            Ok(expired.len() as u64)
+        })
+        .await
+        .map_err(storage_task_failed)?
     }
 
     async fn update_client(&self, client: &Client) -> QidResult<()> {

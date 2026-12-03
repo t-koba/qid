@@ -4769,20 +4769,182 @@ async fn dynamic_client_registration_management_omits_client_id_issued_at() {
 }
 
 async fn register_dcr_client(app: &Router, path: &str, metadata: &str) -> serde_json::Value {
+    let response = dcr_register(app, path, None, metadata).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    json_body(response).await
+}
+
+async fn dcr_register(
+    app: &Router,
+    path: &str,
+    iat: Option<&str>,
+    metadata: &str,
+) -> axum::response::Response {
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header("Content-Type", "application/json");
+    if let Some(iat) = iat {
+        req = req.header("Authorization", format!("Bearer {iat}"));
+    }
+    app.clone()
+        .oneshot(req.body(Body::from(metadata.to_string())).unwrap())
+        .await
+        .unwrap()
+}
+
+fn dcr_iat(state: &SharedState<SqlRepository>, subject: &str) -> String {
+    let issuer = &state.plan.realms[0].issuer;
+    state
+        .signer
+        .sign(&JwtClaims {
+            iss: Some(issuer.clone()),
+            sub: Some(subject.to_string()),
+            aud: Some(Audience::single(format!(
+                "{}{}",
+                issuer.trim_end_matches('/'),
+                state.paths.dynamic_client_registration
+            ))),
+            exp: Some((util::now_seconds() + 600) as usize),
+            nbf: None,
+            iat: None,
+            jti: None,
+            extra: HashMap::new(),
+        })
+        .unwrap()
+}
+
+fn dcr_metadata(client_id: &str) -> String {
+    serde_json::json!({
+        "client_id": client_id,
+        "redirect_uris": ["https://app.example.com/cb"],
+        "grant_types": ["authorization_code"],
+        "token_endpoint_auth_method": "none",
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn dynamic_client_registration_initial_access_token_is_reusable_by_default() {
+    let mut config = test_helpers::test_config();
+    config.realms[0]
+        .protocols
+        .oauth
+        .dynamic_client_registration
+        .enabled = true;
+    let (app, _, state) = setup_with_config(config).await;
+    let path = &state.paths.dynamic_client_registration;
+    let token = dcr_iat(&state, "default");
+    for id in ["default-one", "default-two", "default-three"] {
+        assert_eq!(
+            dcr_register(&app, path, Some(&token), &dcr_metadata(id))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        state
+            .repo
+            .cleanup_expired_dcr_iat_uses(u64::MAX, 10)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn dynamic_client_registration_initial_access_token_limits_successes_only() {
+    let mut config = dcr_open_config();
+    config.realms[0]
+        .protocols
+        .oauth
+        .dynamic_client_registration
+        .initial_access_token_max_registrations = std::num::NonZeroU32::new(2);
+    let (app, _, state) = setup_with_config(config).await;
+    let path = &state.paths.dynamic_client_registration;
+    let token = dcr_iat(&state, "limited");
+    let first = dcr_metadata("limited-one");
+    assert_eq!(
+        dcr_register(
+            &app,
+            path,
+            Some(&token),
+            &first.replace("https://", "http://")
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let response = dcr_register(&app, path, Some(&token), &first).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let registration = json_body(response).await;
+    assert_eq!(
+        dcr_register(&app, path, Some(&token), &first)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        dcr_register(&app, path, Some(&token), &dcr_metadata("limited-two"))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let blocked = dcr_metadata("limited-three");
+    assert_eq!(
+        dcr_register(&app, path, Some(&token), &blocked)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        dcr_register(&app, path, Some(&token), &dcr_metadata("limited-two"))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    // Open creation and RAT-based deletion are independent of the exhausted IAT.
+    assert_eq!(
+        dcr_register(&app, path, None, &blocked).await.status(),
+        StatusCode::OK
+    );
+    let management_path = state
+        .paths
+        .dynamic_client_registration_management
+        .replace(":client_id", "limited-one");
     let response = app
         .clone()
         .oneshot(
             Request::builder()
-                .method(Method::POST)
-                .uri(path)
-                .header("Content-Type", "application/json")
-                .body(Body::from(metadata.to_string()))
+                .method(Method::DELETE)
+                .uri(management_path)
+                .header(
+                    "Authorization",
+                    format!(
+                        "Bearer {}",
+                        registration["registration_access_token"].as_str().unwrap()
+                    ),
+                )
+                .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    json_body(response).await
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        dcr_register(&app, path, Some(&token), &first)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let fresh_token = dcr_iat(&state, "fresh");
+    assert_eq!(
+        dcr_register(&app, path, Some(&fresh_token), &first)
+            .await
+            .status(),
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]

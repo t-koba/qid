@@ -1411,3 +1411,34 @@ async fn federated_provisioning_rolls_back_file_write_then_retries() {
     drop(repo);
     provisioning.assert_state(&file.reopen().await, true).await;
 }
+
+#[tokio::test]
+async fn failed_dcr_iat_write_rolls_back_the_client_and_use() {
+    use crate::DcrInitialAccessTokenUse;
+    use std::num::NonZeroU32;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("store.json");
+    let repo = FileRepository::new(file.to_str().unwrap()).await.unwrap();
+    let realm = RealmId::from("realm");
+    let client: Client = serde_json::from_value(serde_json::json!({
+        "id": "record", "realm_id": "realm", "client_id": "public", "client_type": "public",
+        "redirect_uris": [], "grant_types": [],
+    }))
+    .unwrap();
+    let usage = Some(DcrInitialAccessTokenUse {
+        fingerprint: [17; 32],
+        expires_at: qid_core::util::now_seconds() + 600,
+        limit: NonZeroU32::MIN,
+    });
+    let (reached, resume) = pause_next_write(&repo, true);
+    let (result, ()) = tokio::join!(repo.create_client_with_dcr_iat_use(&client, usage), async {
+        reached.await.unwrap();
+        resume.send(()).unwrap();
+    });
+    assert!(matches!(result, Err(QidError::Internal { .. })));
+    assert!(repo.list_clients(&realm).await.unwrap().is_empty());
+    repo.create_client_with_dcr_iat_use(&client, usage)
+        .await
+        .unwrap();
+}

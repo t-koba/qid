@@ -164,15 +164,9 @@ jobs:
           RUSTFLAGS: "-D warnings"
         shell: bash
         run: |
-          set -euo pipefail
           test_name=rfc9701_pinned_pyjwt_resource_server
-          tests=$(cargo test -p qid-oauth --locked --offline --test token_flows "$test_name" -- --ignored --exact --list)
-          if [[ $(grep -Fxc -- "$test_name: test" <<<"$tests" || true) != 1 ]]; then
-            printf '%s\n' "$tests" >&2
-            echo "expected exactly one ignored RFC 9701 verifier test named $test_name" >&2
-            exit 1
-          fi
-          printf '%s\n' "$tests"
+          bash ./scripts/check-rust-test-selection.sh "$test_name" \
+            -p qid-oauth --locked --offline --test token_flows "$test_name"
       - name: Verify RFC 9701 introspection responses with PyJWT
         env:
           RUSTFLAGS: "-D warnings"
@@ -226,13 +220,27 @@ jobs:
       - name: Install the pinned independent EST client
         run: python3 -m pip install -r qid-resource/tests/workload/requirements-est.txt
       - name: Verify workload EST with an independent client
-        run: cargo test -p qid-resource --locked --test workload est::independent_python_est_client -- --ignored --exact --nocapture
+        env:
+          RUSTFLAGS: "-D warnings"
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_name=est::independent_python_est_client
+          bash ./scripts/check-rust-test-selection.sh "$test_name" \
+            -p qid-resource --locked --test workload "$test_name"
+          cargo test -p qid-resource --locked --test workload "$test_name" -- --ignored --exact --nocapture
       - name: Install the pinned independent RADIUS client
         run: python3 -m pip install -r qid-network/tests/radius/requirements.txt
       - name: Verify RADIUS UDP wire handling with pyrad
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo test -p qid-network --locked --test radius_pyrad independent_pyrad_client -- --ignored --exact --nocapture
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_name=independent_pyrad_client
+          bash ./scripts/check-rust-test-selection.sh "$test_name" \
+            -p qid-network --locked --test radius_pyrad "$test_name"
+          cargo test -p qid-network --locked --test radius_pyrad "$test_name" -- --ignored --exact --nocapture
       - name: Install EAP-TLS peer build prerequisites
         run: sudo apt-get update && sudo apt-get install --no-install-recommends -y build-essential curl libssl-dev nettle-dev pkg-config
       - name: Verify RADIUS EAP-TLS OCSP with eapol_test
@@ -278,10 +286,16 @@ jobs:
           done
           cp="$dir/bcprov-jdk18on.jar:$dir/bcutil-jdk18on.jar:$dir/bctls-jdk18on.jar"
           javac -cp "$cp" -d "$dir/classes" ci/bctls/V2Client.java
+          bctls_test=bouncy_castle_v2_client_receives_two_distinct_staples
+          bash ./scripts/check-rust-test-selection.sh "$bctls_test" \
+            -p qid-tls --locked --test bctls_v2_interop "$bctls_test"
+          backend_test=tls::qid_backend::tests::bctls_listener_receives_two_distinct_staples
+          bash ./scripts/check-rust-test-selection.sh "$backend_test" \
+            -p qidd --no-default-features --features tls-qid --locked --offline --bin qidd "$backend_test"
           QID_BCTLS_JARS="$cp" QID_BCTLS_CLASSES="$dir/classes" \
-            cargo test -p qid-tls --locked --test bctls_v2_interop -- --ignored --exact --nocapture
+            cargo test -p qid-tls --locked --test bctls_v2_interop "$bctls_test" -- --ignored --exact --nocapture
           QID_BCTLS_JARS="$cp" QID_BCTLS_CLASSES="$dir/classes" \
-            cargo test -p qidd --no-default-features --features tls-qid --locked --offline --bin qidd tls::qid_backend::tests::bctls_listener_receives_two_distinct_staples -- --ignored --exact --nocapture
+            cargo test -p qidd --no-default-features --features tls-qid --locked --offline --bin qidd "$backend_test" -- --ignored --exact --nocapture
       - name: Test the qid TLS backend
         env:
           RUSTFLAGS: "-D warnings"

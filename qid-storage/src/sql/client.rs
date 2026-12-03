@@ -261,7 +261,7 @@ impl ClientRepository for SqlRepository {
         limit: usize,
     ) -> QidResult<Vec<Client>> {
         let rows: Vec<ClientRow> = sqlx::query_as(
-            "SELECT id, realm_id, client_id, client_type, token_endpoint_auth_method, client_secret_hash, mtls_certificate_thumbprints, jwks, redirect_uris, grant_types, client_name, client_uri, logo_uri, contacts, post_logout_redirect_uris, default_max_age, require_auth_time, sector_identifier_uri, subject_type, backchannel_logout_uri, frontchannel_logout_uri, backchannel_client_notification_endpoint, require_pushed_authorization_requests FROM clients WHERE realm_id = ? ORDER BY id ASC LIMIT ? OFFSET ?",
+            "SELECT id, realm_id, client_id, client_type, token_endpoint_auth_method, client_secret_hash, mtls_certificate_thumbprints, jwks, redirect_uris, grant_types, client_name, client_uri, logo_uri, contacts, post_logout_redirect_uris, default_max_age, require_auth_time, sector_identifier_uri, subject_type, backchannel_logout_uri, frontchannel_logout_uri, backchannel_client_notification_endpoint, require_pushed_authorization_requests FROM clients WHERE realm_id = $1 ORDER BY id ASC LIMIT $2 OFFSET $3",
         )
             .bind(realm_id.as_str())
             .bind(page_bound(limit))

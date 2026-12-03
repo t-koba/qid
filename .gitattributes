@@ -1,1 +1,2 @@
 qid-saml/tests/fixtures/vgi-saml-signed-response-ecdsa.xml -text
+qid-storage/migrations/*.sql text eol=lf

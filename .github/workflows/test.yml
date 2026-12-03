@@ -159,6 +159,18 @@ jobs:
       # neither is a qid runtime dependency.
       - name: Install the pinned independent JWT verifier
         run: python3 -m pip install -r ci/rfc9701-introspection/requirements.txt
+      - name: Check exact RFC 9701 verifier test selection
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_name=rfc9701_pinned_pyjwt_resource_server
+          tests=$(cargo test -p qid-oauth --locked --offline --test token_flows "$test_name" -- --ignored --exact --list)
+          if [[ $(grep -Fxc -- "$test_name: test" <<<"$tests" || true) != 1 ]]; then
+            printf '%s\n' "$tests" >&2
+            echo "expected exactly one ignored RFC 9701 verifier test named $test_name" >&2
+            exit 1
+          fi
+          printf '%s\n' "$tests"
       - name: Verify RFC 9701 introspection responses with PyJWT
         env:
           RUSTFLAGS: "-D warnings"

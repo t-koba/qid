@@ -2,7 +2,8 @@ use super::*;
 
 #[test]
 fn postgres_migrations_adapt_sqlite_expressions_and_keep_source_checksums() {
-    let postgres = postgres_migrator();
+    let mut postgres = unlocked_migrator();
+    adapt_postgres_migrations(&mut postgres);
     assert_eq!(postgres.iter().count(), MIGRATOR.iter().count());
     for (original, adapted) in MIGRATOR.iter().zip(postgres.iter()) {
         let expected_sql = original

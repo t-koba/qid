@@ -737,10 +737,10 @@ async fn test_connect_and_migrate() {
 }
 
 #[tokio::test]
-async fn test_migration_plan_reports_pending_and_applied_migrations() {
-    let repo = SqlRepository::connect(&db_url())
-        .await
-        .expect("connect failed");
+async fn test_migration_plan_reports_pending_applied_and_divergent_migrations() {
+    let dir = tempfile::tempdir().expect("create test directory");
+    let url = format!("sqlite:{}", dir.path().join("migration-plan.db").display());
+    let repo = SqlRepository::connect(&url).await.expect("connect failed");
 
     let pending = repo.migration_plan().await.expect("migration plan failed");
     assert!(pending.ready);
@@ -758,8 +758,54 @@ async fn test_migration_plan_reports_pending_and_applied_migrations() {
     assert!(applied.pending.is_empty());
     assert!(applied.divergent.is_empty());
     assert!(applied.unknown_applied.is_empty());
-    assert!(!applied.applied.is_empty());
+    let version = applied.current_version.expect("applied version");
+    let pool = sqlx::SqlitePool::connect(&url)
+        .await
+        .expect("connect SQLite");
+    let checksum: Vec<u8> =
+        sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
+            .bind(version)
+            .fetch_one(&pool)
+            .await
+            .expect("read canonical checksum");
+    let mut altered = checksum.clone();
+    altered[0] ^= 1;
+    let update_checksum = "UPDATE _sqlx_migrations SET checksum = ? WHERE version = ?";
+    sqlx::query(update_checksum)
+        .bind(&altered)
+        .bind(version)
+        .execute(&pool)
+        .await
+        .expect("alter checksum");
+
+    let plan = repo.migration_plan().await.expect("read divergent plan");
+    assert!(!plan.ready);
+    assert_eq!(plan.divergent.len(), 1);
+    assert_eq!(plan.divergent[0].version, version);
+    assert_eq!(
+        plan.divergent[0].checksum_hex,
+        Some(qid_core::util::hex_encode_lower(&altered))
+    );
+    assert!(matches!(
+        repo.migrate().await,
+        Err(sqlx::migrate::MigrateError::VersionMismatch(v)) if v == version
+    ));
+    assert_eq!(
+        repo.migration_plan().await.expect("recheck divergence"),
+        plan
+    );
+
+    sqlx::query(update_checksum)
+        .bind(&checksum)
+        .bind(version)
+        .execute(&pool)
+        .await
+        .expect("restore checksum");
+    repo.migrate()
+        .await
+        .expect("retry after restoring checksum");
     repo.close().await;
+    pool.close().await;
 }
 
 #[tokio::test]

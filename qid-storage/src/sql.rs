@@ -4,7 +4,10 @@ use qid_core::{
     models::*,
     tenant::{RealmId, TenantId},
 };
-use sqlx::{AnyPool, AssertSqlSafe, SqlSafeStr};
+use sqlx::{
+    AnyConnection, AnyPool, AssertSqlSafe, SqlSafeStr,
+    migrate::{AppliedMigration, Migrate, MigrateError, Migration, Migrator},
+};
 use std::collections::BTreeMap;
 
 use crate::{
@@ -49,7 +52,11 @@ mod workload;
 
 use row::*;
 
-static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+/// Serializes concurrent SQLite migrations in this process without a database
+/// transaction, so each migration keeps its standard per-migration transaction
+/// and `no_tx` keeps working.
+static SQLITE_MIGRATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const POSTGRES_EPOCH_DEFAULT: &str = "FLOOR(EXTRACT(EPOCH FROM NOW()))::BIGINT";
 
 fn page_bound(value: usize) -> i64 {
@@ -84,11 +91,75 @@ impl SqlRepository {
         self.pool.close().await;
     }
 
-    pub async fn migrate(&self) -> Result<(), sqlx::migrate::MigrateError> {
+    pub async fn migrate(&self) -> Result<(), MigrateError> {
         match self.database_kind {
-            SqlDatabaseKind::Sqlite => MIGRATOR.run(&self.pool).await,
-            SqlDatabaseKind::Postgres => postgres_migrator().run(&self.pool).await,
+            SqlDatabaseKind::Sqlite => self.migrate_sqlite().await,
+            SqlDatabaseKind::Postgres => self.migrate_postgres().await,
         }
+    }
+
+    async fn migrate_sqlite(&self) -> Result<(), MigrateError> {
+        // Serialize in-process concurrent migrations without an outer database
+        // transaction, so standard per-migration transactions (and `no_tx`)
+        // keep working. A bounded retry handles the race where an older
+        // migrator committed a CRLF checksum between our pre-read and
+        // `Migrator::run` validation.
+        let _guard = SQLITE_MIGRATE_LOCK.lock().await;
+        match self.run_sqlite_migrations_once().await {
+            Ok(()) => Ok(()),
+            Err(MigrateError::VersionMismatch(version)) => {
+                if self.is_legacy_crlf_applied(version).await {
+                    self.run_sqlite_migrations_once().await
+                } else {
+                    Err(MigrateError::VersionMismatch(version))
+                }
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    async fn run_sqlite_migrations_once(&self) -> Result<(), MigrateError> {
+        let migrator = self.sqlite_adjusted_migrator().await?;
+        migrator.run(&self.pool).await
+    }
+
+    async fn sqlite_adjusted_migrator(&self) -> Result<Migrator, MigrateError> {
+        let mut conn = self.pool.acquire().await?;
+        conn.ensure_migrations_table(&MIGRATOR.table_name).await?;
+        let applied = conn.list_applied_migrations(&MIGRATOR.table_name).await?;
+        Ok(crlf_adjusted_migrator(&applied, SqlDatabaseKind::Sqlite))
+    }
+
+    async fn is_legacy_crlf_applied(&self, version: i64) -> bool {
+        let Ok(mut conn) = self.pool.acquire().await else {
+            return false;
+        };
+        let Ok(applied) = conn.list_applied_migrations(&MIGRATOR.table_name).await else {
+            return false;
+        };
+        let Some(row) = applied.iter().find(|row| row.version == version) else {
+            return false;
+        };
+        let Some(source) = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == version)
+        else {
+            return false;
+        };
+        // Only the exact legacy CRLF checksum qualifies for a retry; any other
+        // checksum (including arbitrary tampering) must propagate as a mismatch.
+        matches_crlf_checksum(source, &row.checksum)
+    }
+
+    async fn migrate_postgres(&self) -> Result<(), MigrateError> {
+        let mut conn = self.pool.acquire().await?;
+        // The advisory lock is session-scoped. Do not return the session to
+        // the pool if migration or unlock is cancelled or the lock state is uncertain.
+        conn.close_on_drop();
+        conn.lock().await?;
+        let result = run_migrations_locked(&mut conn, self.database_kind).await;
+        let unlock = conn.unlock().await;
+        result.and(unlock)
     }
 
     pub async fn migration_plan(&self) -> QidResult<MigrationPlan> {
@@ -131,45 +202,107 @@ impl SqlDatabaseKind {
     }
 }
 
-// The shared migration set contains SQLite-specific PRAGMAs, time expressions and collations.
-// Adapt them for PostgreSQL while retaining the canonical source checksums and shared schema.
-fn postgres_migrator() -> sqlx::migrate::Migrator {
-    let migrations = MIGRATOR
-        .iter()
-        .cloned()
-        .map(|mut migration| {
-            // Only embedded migrations and fixed SQL replacements enter this statement.
-            migration.sql = AssertSqlSafe(
-                migration
-                    .sql
-                    .as_str()
-                    .replace("PRAGMA foreign_keys = off;", "")
-                    .replace("\r\n", "\n")
-                    .replace("PRAGMA foreign_keys = on;", "")
-                    .replace("DATETIME", "BIGINT")
-                    .replace("CURRENT_TIMESTAMP", POSTGRES_EPOCH_DEFAULT)
-                    .replace("strftime('%s', 'now')", POSTGRES_EPOCH_DEFAULT)
-                    .replace("substr(external_id, 1, 128) COLLATE BINARY", "substr(external_id, 1, 128) COLLATE \"C\"")
-                    .replace(
-                        "LOWER(hostname) FROM custom_domains\n    GROUP BY LOWER(hostname) HAVING",
-                        "LOWER(hostname COLLATE \"C\") FROM custom_domains\n    GROUP BY LOWER(hostname COLLATE \"C\") HAVING",
-                    )
-                    .replace(
-                        "ON custom_domains (LOWER(hostname));",
-                        "ON custom_domains (LOWER(hostname COLLATE \"C\"));",
-                    ),
-            )
-            .into_sql_str();
-            migration
-        })
-        .collect::<Vec<_>>();
-    sqlx::migrate::Migrator {
-        migrations: std::borrow::Cow::Owned(migrations),
+fn unlocked_migrator() -> Migrator {
+    Migrator {
+        migrations: MIGRATOR.migrations.clone(),
+        ignore_missing: MIGRATOR.ignore_missing,
+        locking: false,
+        no_tx: MIGRATOR.no_tx,
+        table_name: MIGRATOR.table_name.clone(),
+        create_schemas: MIGRATOR.create_schemas.clone(),
+    }
+}
+
+async fn run_migrations_locked(
+    conn: &mut AnyConnection,
+    database_kind: SqlDatabaseKind,
+) -> Result<(), MigrateError> {
+    let mut migrator = unlocked_migrator();
+    conn.ensure_migrations_table(&migrator.table_name).await?;
+    let applied = conn.list_applied_migrations(&migrator.table_name).await?;
+    apply_crlf_adjustment(&mut migrator, &applied);
+    if database_kind == SqlDatabaseKind::Postgres {
+        adapt_postgres_migrations(&mut migrator);
+    }
+    migrator.run_direct(None, conn, false).await
+}
+
+fn crlf_adjusted_migrator(
+    applied: &[AppliedMigration],
+    database_kind: SqlDatabaseKind,
+) -> Migrator {
+    let mut migrator = Migrator {
+        migrations: MIGRATOR.migrations.clone(),
         ignore_missing: MIGRATOR.ignore_missing,
         locking: MIGRATOR.locking,
         no_tx: MIGRATOR.no_tx,
         table_name: MIGRATOR.table_name.clone(),
         create_schemas: MIGRATOR.create_schemas.clone(),
+    };
+    // Only substitute in-memory checksums for already-applied versions; pending
+    // migrations keep their canonical LF checksums when they are recorded.
+    apply_crlf_adjustment(&mut migrator, applied);
+    if database_kind == SqlDatabaseKind::Postgres {
+        adapt_postgres_migrations(&mut migrator);
+    }
+    migrator
+}
+
+fn apply_crlf_adjustment(migrator: &mut Migrator, applied: &[AppliedMigration]) {
+    for row in applied {
+        if let Ok(index) = MIGRATOR
+            .migrations
+            .binary_search_by_key(&row.version, |migration| migration.version)
+        {
+            let source = &MIGRATOR.migrations[index];
+            if source.checksum != row.checksum && matches_crlf_checksum(source, &row.checksum) {
+                // Only substitute an in-memory checksum for an already-applied version.
+                migrator.migrations.to_mut()[index].checksum = row.checksum.clone();
+            }
+        }
+    }
+}
+
+fn matches_crlf_checksum(source: &Migration, applied: &[u8]) -> bool {
+    // Hash the CRLF form of the canonical source, never the dialect-adapted SQL.
+    // Normalize first so the helper is correct even if the source already
+    // contains CRLF sequences.
+    let normalized = source.sql.as_str().replace("\r\n", "\n");
+    let crlf = AssertSqlSafe(normalized.replace('\n', "\r\n")).into_sql_str();
+    let legacy = Migration::new(
+        source.version,
+        source.description.clone(),
+        source.migration_type,
+        crlf,
+        source.no_tx,
+    );
+    legacy.checksum.as_ref() == applied
+}
+
+// The shared migration set contains SQLite-specific PRAGMAs, time expressions and collations.
+// Adapt them for PostgreSQL while retaining the source checksums and shared schema.
+fn adapt_postgres_migrations(migrator: &mut Migrator) {
+    for migration in migrator.migrations.to_mut() {
+        // Only embedded migrations and fixed SQL replacements enter this statement.
+        migration.sql = AssertSqlSafe(
+            migration.sql.as_str()
+                .replace("PRAGMA foreign_keys = off;", "")
+                .replace("\r\n", "\n")
+                .replace("PRAGMA foreign_keys = on;", "")
+                .replace("DATETIME", "BIGINT")
+                .replace("CURRENT_TIMESTAMP", POSTGRES_EPOCH_DEFAULT)
+                .replace("strftime('%s', 'now')", POSTGRES_EPOCH_DEFAULT)
+                .replace("substr(external_id, 1, 128) COLLATE BINARY", "substr(external_id, 1, 128) COLLATE \"C\"")
+                .replace(
+                    "LOWER(hostname) FROM custom_domains\n    GROUP BY LOWER(hostname) HAVING",
+                    "LOWER(hostname COLLATE \"C\") FROM custom_domains\n    GROUP BY LOWER(hostname COLLATE \"C\") HAVING",
+                )
+                .replace(
+                    "ON custom_domains (LOWER(hostname));",
+                    "ON custom_domains (LOWER(hostname COLLATE \"C\"));",
+                )
+        )
+        .into_sql_str();
     }
 }
 
@@ -200,17 +333,8 @@ async fn migration_plan_for_pool(
     database_kind: SqlDatabaseKind,
 ) -> QidResult<MigrationPlan> {
     let embedded = MIGRATOR
-        .migrations
         .iter()
-        .map(|migration| {
-            (
-                migration.version,
-                (
-                    migration.description.to_string(),
-                    qid_core::util::hex_encode_lower(&migration.checksum),
-                ),
-            )
-        })
+        .map(|migration| (migration.version, migration))
         .collect::<BTreeMap<_, _>>();
     let applied = load_applied_migrations(pool, database_kind).await?;
 
@@ -219,39 +343,35 @@ async fn migration_plan_for_pool(
     let mut divergent = Vec::new();
     let mut unknown_applied = Vec::new();
 
-    for (version, (description, expected_checksum_hex)) in &embedded {
-        match applied.get(version) {
-            Some((_, checksum_hex)) if checksum_hex == expected_checksum_hex => {
-                applied_items.push(MigrationPlanItem {
-                    version: *version,
-                    description: description.clone(),
-                    checksum_hex: Some(checksum_hex.clone()),
-                    expected_checksum_hex: Some(expected_checksum_hex.clone()),
-                });
+    for (&version, migration) in &embedded {
+        let mut item = MigrationPlanItem {
+            version,
+            description: migration.description.to_string(),
+            checksum_hex: None,
+            expected_checksum_hex: Some(qid_core::util::hex_encode_lower(&migration.checksum)),
+        };
+        match applied.get(&version) {
+            Some((description, checksum)) => {
+                item.checksum_hex = Some(qid_core::util::hex_encode_lower(checksum));
+                if checksum == migration.checksum.as_ref()
+                    || matches_crlf_checksum(migration, checksum)
+                {
+                    applied_items.push(item);
+                } else {
+                    item.description = description.clone();
+                    divergent.push(item);
+                }
             }
-            Some((applied_description, checksum_hex)) => {
-                divergent.push(MigrationPlanItem {
-                    version: *version,
-                    description: applied_description.clone(),
-                    checksum_hex: Some(checksum_hex.clone()),
-                    expected_checksum_hex: Some(expected_checksum_hex.clone()),
-                });
-            }
-            None => pending.push(MigrationPlanItem {
-                version: *version,
-                description: description.clone(),
-                checksum_hex: None,
-                expected_checksum_hex: Some(expected_checksum_hex.clone()),
-            }),
+            None => pending.push(item),
         }
     }
 
-    for (version, (description, checksum_hex)) in &applied {
-        if !embedded.contains_key(version) {
+    for (&version, (description, checksum)) in &applied {
+        if !embedded.contains_key(&version) {
             unknown_applied.push(MigrationPlanItem {
-                version: *version,
+                version,
                 description: description.clone(),
-                checksum_hex: Some(checksum_hex.clone()),
+                checksum_hex: Some(qid_core::util::hex_encode_lower(checksum)),
                 expected_checksum_hex: None,
             });
         }
@@ -271,20 +391,21 @@ async fn migration_plan_for_pool(
 async fn load_applied_migrations(
     pool: &AnyPool,
     database_kind: SqlDatabaseKind,
-) -> QidResult<BTreeMap<i64, (String, String)>> {
-    let exists: Option<(i64,)> = match database_kind {
-        SqlDatabaseKind::Sqlite => sqlx::query_as(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
-        )
-        .fetch_optional(pool)
-        .await,
-        SqlDatabaseKind::Postgres => sqlx::query_as(
-            "SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = '_sqlx_migrations'",
-        )
-        .fetch_optional(pool)
-        .await,
-    }
-    .map_err(storage_to_qid_error)?;
+) -> QidResult<BTreeMap<i64, (String, Vec<u8>)>> {
+    let exists: Option<(i64,)> =
+        match database_kind {
+            SqlDatabaseKind::Sqlite => sqlx::query_as(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+            )
+            .fetch_optional(pool)
+            .await,
+            SqlDatabaseKind::Postgres => {
+                sqlx::query_as("SELECT 1::BIGINT WHERE to_regclass('_sqlx_migrations') IS NOT NULL")
+                    .fetch_optional(pool)
+                    .await
+            }
+        }
+        .map_err(storage_to_qid_error)?;
     if exists.is_none() {
         return Ok(BTreeMap::new());
     }
@@ -297,12 +418,7 @@ async fn load_applied_migrations(
     .map_err(storage_to_qid_error)?;
     Ok(rows
         .into_iter()
-        .map(|(version, description, checksum)| {
-            (
-                version,
-                (description, qid_core::util::hex_encode_lower(&checksum)),
-            )
-        })
+        .map(|(version, description, checksum)| (version, (description, checksum)))
         .collect())
 }
 

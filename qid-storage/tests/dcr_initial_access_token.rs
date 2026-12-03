@@ -10,11 +10,15 @@ use qid_core::{
 use qid_storage::{
     ClientRepository, DcrInitialAccessTokenUse, FileRepository, RealmRepository, SqlRepository,
 };
-use sqlx::{ConnectOptions, Connection, PgConnection, SqlSafeStr, postgres::PgConnectOptions};
+use sqlx::{
+    AssertSqlSafe, ConnectOptions, Connection, PgConnection, SqlSafeStr, migrate::Migration,
+    postgres::PgConnectOptions,
+};
 use std::{borrow::Cow, future::Future, num::NonZeroU32};
 
 const PREDECESSOR_VERSION: i64 = 20261204000001;
 const PREDECESSOR_CHECKSUM: &str = "65cccda33ff3bd3a7d08de1cecc5c962b5876c7f180a52cfb76648dd2627f8a09e8ba75b1b922705b12f85e6e92f18b3";
+const PREDECESSOR_CRLF_CHECKSUM: &str = "149ecf5dc64dee80242e871e4011218215c28af1d3f366df531d4ae6c7fc16122eb7a827d966b1ed88ad8645c557c11f";
 const LEGACY_EXPIRY: &str = "00000000000000000001";
 const INSERT_LEGACY_USE: &str = "INSERT INTO dcr_initial_access_token_uses (fingerprint, expires_at, registrations) VALUES ('legacy-fingerprint', $1, 1)";
 const FIRST_CONFLICT_TOKEN_BYTE: u8 = 12;
@@ -44,22 +48,30 @@ fn migrator_before_dcr_zero_registration() -> sqlx::migrate::Migrator {
             .cloned()
             .collect(),
     );
+    let migration = migrator.migrations.to_mut().last_mut().unwrap();
+    assert_eq!(migration.version, PREDECESSOR_VERSION);
+    assert_eq!(
+        hex_encode_lower(&migration.checksum),
+        PREDECESSOR_CHECKSUM,
+        "an applied SQLx migration must keep its published checksum"
+    );
+    *migration = Migration::new(
+        migration.version,
+        migration.description.clone(),
+        migration.migration_type,
+        AssertSqlSafe(migration.sql.as_str().replace('\n', "\r\n")).into_sql_str(),
+        migration.no_tx,
+    );
+    assert_eq!(
+        hex_encode_lower(&migration.checksum),
+        PREDECESSOR_CRLF_CHECKSUM
+    );
     migrator
 }
 
 #[tokio::test]
 async fn dcr_iat_zero_registration_migration_upgrades_predecessor_checksum() {
     let predecessor = migrator_before_dcr_zero_registration();
-    let migration = predecessor
-        .iter()
-        .find(|migration| migration.version == PREDECESSOR_VERSION)
-        .unwrap();
-    assert_eq!(
-        hex_encode_lower(&migration.checksum),
-        PREDECESSOR_CHECKSUM,
-        "an applied SQLx migration must keep its published checksum"
-    );
-
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("predecessor.db");
     std::fs::File::create(&database).unwrap();
@@ -73,8 +85,6 @@ async fn dcr_iat_zero_registration_migration_upgrades_predecessor_checksum() {
         .unwrap();
     pool.close().await;
 
-    // This validates the already-applied 20261204 checksum before running the
-    // new forward migration that permits retention-only rows.
     let expires_at = upgrade_and_retain_first_conflict(&url).await;
 
     let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
@@ -137,13 +147,6 @@ async fn dcr_iat_zero_registration_migration_upgrades_predecessor_checksum_postg
         }
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
         predecessor.run(&pool).await.unwrap();
-        let (version, checksum): (i64, String) = sqlx::query_as(
-            "SELECT version, encode(checksum, 'hex') FROM _sqlx_migrations WHERE success ORDER BY version DESC LIMIT 1",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!((version, checksum.as_str()), (PREDECESSOR_VERSION, PREDECESSOR_CHECKSUM));
         sqlx::query(INSERT_LEGACY_USE)
             .bind(LEGACY_EXPIRY)
             .execute(&pool)
@@ -179,7 +182,31 @@ async fn dcr_iat_zero_registration_migration_upgrades_predecessor_checksum_postg
 
 async fn upgrade_and_retain_first_conflict(url: &str) -> u64 {
     let repo = SqlRepository::connect(url).await.unwrap();
-    repo.migrate().await.unwrap();
+    let before = repo.migration_plan().await.unwrap();
+    assert!(before.ready, "{before:?}");
+    assert_eq!(before.current_version, Some(PREDECESSOR_VERSION));
+    let predecessor = before.applied.last().unwrap();
+    assert_eq!(
+        predecessor.checksum_hex.as_deref(),
+        Some(PREDECESSOR_CRLF_CHECKSUM)
+    );
+    assert_eq!(
+        predecessor.expected_checksum_hex.as_deref(),
+        Some(PREDECESSOR_CHECKSUM)
+    );
+    assert!(!before.pending.is_empty());
+
+    let (first, second) = tokio::join!(repo.migrate(), repo.migrate());
+    first.unwrap();
+    second.unwrap();
+    let after = repo.migration_plan().await.unwrap();
+    assert!(after.ready, "{after:?}");
+    assert!(after.pending.is_empty());
+    assert_eq!(after.applied[..before.applied.len()], before.applied);
+    for migration in &after.applied[before.applied.len()..] {
+        assert_eq!(migration.checksum_hex, migration.expected_checksum_hex);
+    }
+
     repo.create_realm(
         &"tenant".into(),
         &RealmId::from("realm"),

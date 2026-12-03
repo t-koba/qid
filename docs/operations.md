@@ -63,6 +63,8 @@ For Postgres, set `QID_DATABASE_URL` or pass `--database-url`.
 
 PostgreSQL applies the shared versioned migrations with SQLite-only foreign-key `PRAGMA` directives omitted and SQLite epoch-time defaults translated to PostgreSQL expressions; the schema changes and recorded source checksums remain unchanged.
 
+Migration source files use LF on every platform to keep new checksums stable. For databases created by older CRLF checkouts, the migrator accepts only the SHA-384 checksum of identical migration SQL with CRLF line endings; it preserves the recorded checksum and still rejects other changes.
+
 Storage diagnostics are a startup safety gate. A storage audit error means qid may not have verified realm, tenant, connector, SAML, OIDC, or SaaS object references; daemon preflight treats that as an error.
 
 One SPIFFE ID names one workload identity in a realm. A database that already holds two workload identities with the same SPIFFE ID in one realm fails the migration that adds the unique index; remove the redundant identity before migrating.

@@ -814,6 +814,10 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         '\0',
         '\u{1}'
     );
+    const CUSTOM_SCHEMA: &str = "urn:example:scim:2.0:team'sprofile";
+    let custom = format!("{department} \" ' OR '1'='1 \0");
+    let custom_case_mismatch = custom.to_ascii_lowercase();
+    let custom_sentinel_mismatch = custom.replace('\0', "\u{1}0");
     for (id, owner, value) in [
         (
             format!("{suffix}-user-b"),
@@ -838,6 +842,14 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     ] {
         let user_external_id =
             (value.as_deref() == Some(department.as_str())).then(|| external_id.clone());
+        let custom_fields = if user_external_id.is_some() {
+            serde_json::json!({"code": custom, "tags": ["other", custom, custom]})
+        } else {
+            serde_json::json!({
+                "code": [custom],
+                "tags": [[custom], custom_case_mismatch, custom_sentinel_mismatch, 7]
+            })
+        };
         let enterprise = value
             .map(|value| serde_json::json!({"department": value}))
             .unwrap_or_else(|| serde_json::json!({}));
@@ -850,7 +862,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
             emails_json: serde_json::json!([]),
             enterprise_json: enterprise,
             custom_attributes: serde_json::from_value(
-                serde_json::json!({"urn:example:profile": {"badge": 7}}),
+                serde_json::json!({"urn:example:profile": {"badge": 7}, (CUSTOM_SCHEMA): custom_fields}),
             )
             .unwrap(),
             directory_provider_id: None,
@@ -866,6 +878,35 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         users[0].custom_attributes["urn:example:profile"]["badge"],
         7
     );
+    for (attribute, multi_valued) in [("code", false), ("tags", true)] {
+        for (value, expected_total) in [
+            (custom.as_str(), 2),
+            (custom.split('\0').next().unwrap(), 0),
+            ("7", 0),
+        ] {
+            let (total, page) = repo
+                .list_filtered_scim_users(
+                    &realm,
+                    &ScimUserFilter::CustomString {
+                        schema: CUSTOM_SCHEMA.into(),
+                        attribute: attribute.into(),
+                        multi_valued,
+                        value: value.into(),
+                    },
+                    1,
+                    1,
+                )
+                .await
+                .unwrap();
+            assert_eq!(total, expected_total, "{attribute}: {value:?}");
+            if total == 2 {
+                assert_eq!(page.len(), 1);
+                assert_eq!(page[0].id, format!("{suffix}-user-b"));
+            } else {
+                assert!(page.is_empty());
+            }
+        }
+    }
     let mut updated = users[0].clone();
     updated.custom_attributes.clear();
     repo.update_scim_user(&updated).await.unwrap();

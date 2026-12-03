@@ -477,6 +477,13 @@ pub enum ScimUserFilter {
     ExternalId(String),
     Active(bool),
     Enterprise(ScimEnterpriseAttribute, String),
+    /// Schema and attribute use the canonical lowercase storage keys.
+    CustomString {
+        schema: String,
+        attribute: String,
+        multi_valued: bool,
+        value: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]

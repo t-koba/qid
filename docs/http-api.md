@@ -519,8 +519,21 @@ accepts a single object containing any combination of supported core User
 attributes, the Enterprise User extension, and configured custom extensions.
 Omitted Enterprise and custom extension attributes are preserved even on
 pathless `replace`. The PATCH is atomic, and required attributes are checked on
-the final result. Custom attribute filters and PATCH value-path filters are not
-supported and return HTTP 400.
+the final result. PATCH value-path filters are not supported and return HTTP 400.
+
+`GET <base>/Users` supports one custom attribute filter of the form
+`<schema-URN>:<attribute> eq "value"`, for example
+`urn:example:scim:schemas:Profile:staffCode eq "OPS"` (URL-encode the `filter`
+parameter). The schema URN and flat attribute name are resolved case-insensitively
+in the authenticated realm. Only readable configured `string` attributes with
+`caseExact: true` (`case_exact: true` in config) are eligible: attributes with
+`returned: never` or `mutability: writeOnly` are not filterable. Values are quoted
+JSON strings and compared exactly, with no case folding. For a multi-valued
+attribute, any matching string element qualifies the user once. Missing or
+nonmatching values do not qualify. Unknown or unsupported attributes, malformed
+filters, other operators, and value paths return HTTP 400. Filtering does not
+change response projection, and cursors remain bound to the original filter.
+This is a limited subset, not general SCIM filter conformance.
 
 On User GET and list, `attributes` and `excludedAttributes` select custom
 attributes by qualified name or whole extension URN; they do not change the

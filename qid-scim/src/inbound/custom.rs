@@ -55,6 +55,20 @@ fn attribute_for<'a>(
         .ok_or_else(|| invalid("unknown SCIM custom attribute"))
 }
 
+pub(crate) fn filter_attribute<'a>(
+    schemas: &'a Schemas,
+    path: &str,
+) -> Option<(&'a CustomScimSchemaConfig, &'a CustomScimAttributeConfig)> {
+    let (id, name) = path.rsplit_once(':')?;
+    let schema = schema_for(schemas, id)?;
+    let attr = attribute_for(schema, name).ok()?;
+    (attr.case_exact
+        && attr.r#type == "string"
+        && attr.returned() != "never"
+        && attr.mutability() != "writeOnly")
+        .then_some((schema, attr))
+}
+
 fn invalid(message: &str) -> QidError {
     QidError::BadRequest {
         message: message.into(),

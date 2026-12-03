@@ -37,8 +37,10 @@ pub(crate) async fn list_users<R: Repository>(
     };
     let (start, count) = (pagination.start, pagination.count);
     let realm_id = RealmId(realm);
+    let protocol = custom::protocol(&state, &realm_id.0);
     let (total, page) = if let Some(filter) = query.filter.as_deref() {
-        let filter = match filter::parse_user_filter(filter) {
+        let schemas = protocol.map_or(&[][..], |scim| scim.custom_schemas.as_slice());
+        let filter = match filter::parse_user_filter(filter, schemas) {
             Ok(Some(filter)) => filter,
             Ok(None) => return pagination.response(0, Vec::new()),
             Err(e) => return qid_http::error_response(e),
@@ -66,7 +68,6 @@ pub(crate) async fn list_users<R: Repository>(
         };
         (total, page)
     };
-    let protocol = custom::protocol(&state, &realm_id.0);
     let resources = page
         .into_iter()
         .map(|user| crate::response::scim_user(user, protocol, &projection))

@@ -1,6 +1,10 @@
 //! SCIM 2.0 filter parsing and helpers.
 
-use qid_core::error::{QidError, QidResult};
+use crate::inbound::custom::{Schemas, filter_attribute};
+use qid_core::{
+    config::{CustomScimAttributeConfig, CustomScimSchemaConfig},
+    error::{QidError, QidResult},
+};
 use qid_storage::{ScimEnterpriseAttribute, ScimGroupFilter, ScimUserFilter};
 
 #[derive(Debug)]
@@ -111,14 +115,15 @@ fn unescape_filter_value(value: &str) -> QidResult<String> {
     })
 }
 
-enum UserField {
+enum UserField<'a> {
     UserName,
     ExternalId,
     Active,
     Enterprise(ScimEnterpriseAttribute),
+    Custom(&'a CustomScimSchemaConfig, &'a CustomScimAttributeConfig),
 }
 
-fn user_field(attribute: &str) -> Option<UserField> {
+fn user_field(attribute: &str) -> Option<UserField<'_>> {
     use ScimEnterpriseAttribute::*;
     Some(match attribute {
         "userName" => UserField::UserName,
@@ -142,16 +147,35 @@ fn user_field(attribute: &str) -> Option<UserField> {
     })
 }
 
-/// A valid value of the wrong type is a non-match, not a syntax error.
-pub(crate) fn parse_user_filter(filter: &str) -> QidResult<Option<ScimUserFilter>> {
+/// Built-in filters treat a valid value of the wrong type as a non-match.
+pub(crate) fn parse_user_filter(
+    filter: &str,
+    schemas: &Schemas,
+) -> QidResult<Option<ScimUserFilter>> {
     use EqFilterValue::{Bool, String};
-    let (field, value) = parse_eq_filter_with(filter, user_field)?;
+    let (field, value) = parse_eq_filter_with(filter, |path| {
+        user_field(path).or_else(|| {
+            let (schema, attr) = filter_attribute(schemas, path)?;
+            Some(UserField::Custom(schema, attr))
+        })
+    })?;
     Ok(match (field, value) {
         (UserField::UserName, String(value)) => Some(ScimUserFilter::UserName(value)),
         (UserField::ExternalId, String(value)) => Some(ScimUserFilter::ExternalId(value)),
         (UserField::Active, Bool(value)) => Some(ScimUserFilter::Active(value)),
         (UserField::Enterprise(field), String(value)) => {
             Some(ScimUserFilter::Enterprise(field, value))
+        }
+        (UserField::Custom(schema, attr), String(value)) => Some(ScimUserFilter::CustomString {
+            schema: schema.id.to_ascii_lowercase(),
+            attribute: attr.name.to_ascii_lowercase(),
+            multi_valued: attr.multi_valued,
+            value,
+        }),
+        (UserField::Custom(..), Bool(_)) => {
+            return Err(QidError::BadRequest {
+                message: "SCIM custom attribute filter requires a quoted string".into(),
+            });
         }
         _ => None,
     })

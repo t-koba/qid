@@ -9,7 +9,7 @@ impl SqlRepository {
         source: &str,
         predicate: &str,
         realm: &'q RealmId,
-        value: V,
+        values: &[V],
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<T>)>
@@ -28,9 +28,12 @@ impl SqlRepository {
             .map_err(storage_to_qid_error)?;
         // The source and predicate come only from backend constants and typed fields.
         let scope = format!("FROM {source} WHERE realm_id = $1 AND {predicate}");
-        let (total,): (i64,) = sqlx::query_as(AssertSqlSafe(format!("SELECT COUNT(*) {scope}")))
-            .bind(realm.as_str())
-            .bind(value)
+        let mut count =
+            sqlx::query_as(AssertSqlSafe(format!("SELECT COUNT(*) {scope}"))).bind(realm.as_str());
+        for &value in values {
+            count = count.bind(value);
+        }
+        let (total,): (i64,) = count
             .fetch_one(&mut *tx)
             .await
             .map_err(storage_to_qid_error)?;
@@ -38,16 +41,21 @@ impl SqlRepository {
         let page = if limit == 0 || offset >= total {
             Vec::new()
         } else {
-            let rows: Vec<Row> = sqlx::query_as(AssertSqlSafe(format!(
-                "SELECT * {scope} ORDER BY id ASC LIMIT $3 OFFSET $4"
+            let mut query = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT * {scope} ORDER BY id ASC LIMIT ${} OFFSET ${}",
+                values.len() + 2,
+                values.len() + 3,
             )))
-            .bind(realm.as_str())
-            .bind(value)
-            .bind(page_bound(limit))
-            .bind(page_bound(offset))
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(storage_to_qid_error)?;
+            .bind(realm.as_str());
+            for &value in values {
+                query = query.bind(value);
+            }
+            let rows: Vec<Row> = query
+                .bind(page_bound(limit))
+                .bind(page_bound(offset))
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(storage_to_qid_error)?;
             rows.into_iter().map(Into::into).collect()
         };
         tx.commit().await.map_err(storage_to_qid_error)?;
@@ -82,7 +90,7 @@ impl SqlRepository {
             }
         };
         let predicate = format!("{column} COLLATE {collation} = $2");
-        self.filtered_scim_page::<Row, T, _>(source, &predicate, realm, value, offset, limit)
+        self.filtered_scim_page::<Row, T, _>(source, &predicate, realm, &[value], offset, limit)
             .await
     }
 
@@ -116,9 +124,23 @@ impl SqlRepository {
                 "substr(external_id, 1, 128) COLLATE \"C\" = substr($2, 1, 128) AND external_id COLLATE \"C\" = $2"
             }
         };
-        self.filtered_scim_page::<Row, T, _>(source, predicate, realm, value, offset, limit)
+        self.filtered_scim_page::<Row, T, _>(source, predicate, realm, &[value], offset, limit)
             .await
     }
+}
+
+// PostgreSQL jsonb cannot represent U+0000. Map U+0000/U+0001 reversibly to
+// U+0001 + '0'/'1' in both operands. The regex skips escaped backslash pairs.
+fn postgres_scim_json(column: &str) -> String {
+    format!(
+        r#"regexp_replace({column},
+        $pattern$(?<!\\)((?:\\\\)*)\\u000([01])$pattern$,
+        $replacement$\1\\u0001\2$replacement$, 'g')::jsonb"#
+    )
+}
+
+fn postgres_scim_json_string(value: &str) -> String {
+    serde_json::json!(value.replace('\u{1}', "\u{1}1").replace('\0', "\u{1}0")).to_string()
 }
 
 fn encode_custom_attributes(user: &ScimUser) -> QidResult<String> {
@@ -288,7 +310,7 @@ impl ScimRepository for SqlRepository {
                     TABLE,
                     "(active <> 0) = $2",
                     realm_id,
-                    *value,
+                    &[*value],
                     offset,
                     limit,
                 )
@@ -308,29 +330,74 @@ impl ScimRepository for SqlRepository {
                         (predicate, value)
                     }
                     SqlDatabaseKind::Postgres => {
-                        // JSON strings can contain a NUL, even though PostgreSQL jsonb
-                        // cannot. Reversibly encode U+0000/U+0001 as U+0001 + '0'/'1'
-                        // before conversion. The regex skips escaped backslash pairs.
-                        let predicate = format!(
-                            r#"
-                            (regexp_replace(enterprise_json,
-                                $pattern$(?<!\\)((?:\\\\)*)\\u000([01])$pattern$,
-                                $replacement$\1\\u0001\2$replacement$, 'g')::jsonb -> '{key}')
-                            = CAST($2 AS jsonb)"#
-                        );
-                        let value = value.replace('\u{1}', "\u{1}1").replace('\0', "\u{1}0");
-                        (predicate, serde_json::Value::String(value).to_string())
+                        let json = postgres_scim_json("enterprise_json");
+                        let predicate = format!("({json} -> '{key}') = CAST($2 AS jsonb)");
+                        (predicate, postgres_scim_json_string(value))
                     }
                 };
                 self.filtered_scim_page::<ScimUserRow, _, _>(
                     TABLE,
                     &predicate,
                     realm_id,
-                    value.as_str(),
+                    &[value.as_str()],
                     offset,
                     limit,
                 )
                 .await
+            }
+            ScimUserFilter::CustomString {
+                schema,
+                attribute,
+                multi_valued,
+                value,
+            } => {
+                match self.database_kind {
+                    SqlDatabaseKind::Sqlite => {
+                        let path = format!(
+                            "$.{}.{}",
+                            serde_json::json!(schema),
+                            serde_json::json!(attribute)
+                        );
+                        let value = serde_json::json!(value).to_string();
+                        // The writer uses canonical JSON. Compare encoded strings with `->`:
+                        // SQLite's decoded text (including json_each.value) can truncate NUL.
+                        let predicate = if *multi_valued {
+                            "EXISTS (SELECT 1 FROM json_each(custom_attributes_json, $3) AS item
+                             WHERE typeof(item.key) = 'integer' AND item.type = 'text'
+                             AND (custom_attributes_json -> item.fullkey) COLLATE BINARY = $2)"
+                        } else {
+                            "(custom_attributes_json -> $3) COLLATE BINARY = $2"
+                        };
+                        self.filtered_scim_page::<ScimUserRow, _, _>(
+                            TABLE,
+                            predicate,
+                            realm_id,
+                            &[value.as_str(), path.as_str()],
+                            offset,
+                            limit,
+                        )
+                        .await
+                    }
+                    SqlDatabaseKind::Postgres => {
+                        let json = postgres_scim_json("custom_attributes_json");
+                        let field = format!("({json} -> CAST($3 AS text) -> CAST($4 AS text))");
+                        let predicate = if *multi_valued {
+                            format!("{field} @> jsonb_build_array(CAST($2 AS jsonb))")
+                        } else {
+                            format!("{field} = CAST($2 AS jsonb)")
+                        };
+                        let value = postgres_scim_json_string(value);
+                        self.filtered_scim_page::<ScimUserRow, _, _>(
+                            TABLE,
+                            &predicate,
+                            realm_id,
+                            &[value.as_str(), schema.as_str(), attribute.as_str()],
+                            offset,
+                            limit,
+                        )
+                        .await
+                    }
+                }
             }
         }
     }

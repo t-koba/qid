@@ -2075,18 +2075,16 @@ async fn configured_custom_user_extensions_round_trip_and_obey_metadata() {
         json!({"memo": "by request", "enabled": false})
     );
 
-    // Configured attribute filters fail closed, not as empty/unfiltered pages.
-    custom_user_request(
+    let (_, list) = custom_user_request(
         &app,
         Method::GET,
         &format!("{USERS}?filter={CUSTOM_URN}:label%20eq%20%22Ops%22"),
         Value::Null,
         None,
-        StatusCode::BAD_REQUEST,
+        StatusCode::OK,
     )
     .await;
-    let (_, list) =
-        custom_user_request(&app, Method::GET, USERS, Value::Null, None, StatusCode::OK).await;
+    assert_eq!(list["totalResults"], 1);
     assert_eq!(list["Resources"][0], full);
 
     for extension in [
@@ -3893,6 +3891,214 @@ async fn scim_filtered_pages_on_file() {
 async fn scim_filtered_pages_on_sqlite() {
     let fixture = SqliteTestDb::setup().await;
     assert_filtered_pages(qid_storage::AnyRepository::Sql((*fixture.repo).clone())).await;
+    fixture.cleanup().await;
+}
+
+async fn assert_custom_filters(repo: Arc<impl Repository>) {
+    use qid_core::models::ScimUser;
+    use serde_json::{Value, json};
+
+    const SCHEMA: &str = "urn:example:SCIM:2.0:Team'sProfile";
+    let mut schema = custom_schema(SCHEMA, "Profile", "StaffCode");
+    schema.attributes[0].case_exact = true;
+    let mut tags = schema.attributes[0].clone();
+    tags.name = "Badges".into();
+    tags.multi_valued = true;
+    let mut folded = schema.attributes[0].clone();
+    folded.name = "Folded".into();
+    folded.case_exact = false;
+    let mut flag = folded.clone();
+    flag.name = "Enabled".into();
+    flag.r#type = "boolean".into();
+    let mut hidden = schema.attributes[0].clone();
+    hidden.name = "Hidden".into();
+    hidden.returned = "never".into();
+    let mut write_only = schema.attributes[0].clone();
+    write_only.name = "WriteOnly".into();
+    write_only.mutability = "writeOnly".into();
+    write_only.returned.clear();
+    schema
+        .attributes
+        .extend([tags, folded, flag, hidden, write_only]);
+    let mut config = scim_test_config();
+    config.realms[0].protocols.scim.custom_schemas = vec![schema];
+    let key = SCHEMA.to_ascii_lowercase();
+    let exact = "Ops ' OR '1'='1 \" \\\0tail 東京";
+    for realm in ["corp", "other"] {
+        repo.create_realm(
+            &"tenant".into(),
+            &realm.into(),
+            &format!("https://{realm}.example.com"),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    for (id, realm, attrs) in [
+        (
+            "d",
+            "corp",
+            json!({"staffcode": exact, "badges": [exact], "hidden": "x", "writeonly": "x"}),
+        ),
+        (
+            "a",
+            "corp",
+            json!({"staffcode": exact, "badges": ["unrelated", exact, exact]}),
+        ),
+        ("b", "other", json!({"staffcode": exact, "badges": [exact]})),
+        ("c", "corp", json!({"staffcode": [exact], "badges": exact})),
+        (
+            "e",
+            "corp",
+            json!({"staffcode": 42, "badges": [42, [exact]]}),
+        ),
+        (
+            "f",
+            "corp",
+            json!({"staffcode": exact.to_ascii_lowercase(), "badges": [exact.to_ascii_lowercase()]}),
+        ),
+        ("g", "corp", json!({})),
+    ] {
+        repo.create_scim_user(&ScimUser {
+            id: id.into(),
+            realm_id: realm.into(),
+            user_name: id.into(),
+            external_id: None,
+            name_json: json!({}),
+            emails_json: json!([]),
+            enterprise_json: json!({}),
+            custom_attributes: serde_json::from_value(json!({(&key): attrs})).unwrap(),
+            directory_provider_id: None,
+            deprovisioned_at: None,
+            active: true,
+        })
+        .await
+        .unwrap();
+    }
+    let signer = Arc::new(LocalSigner::from_secret("test", b"test-secret-for-tests"));
+    let state = SharedState::new(config, repo, signer, json!({})).unwrap();
+    let app = qid_scim::scim_routes().with_state(Arc::new(state));
+    async fn request(
+        app: &Router,
+        realm: &str,
+        filter: &str,
+        params: &[(&str, &str)],
+        expected: StatusCode,
+    ) -> Value {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("filter", filter)
+            .extend_pairs(params.iter().copied())
+            .finish();
+        let response = realm_request(
+            app,
+            Method::GET,
+            &format!("Users?{query}"),
+            realm,
+            Value::Null,
+        )
+        .await;
+        let status = response.status();
+        let body = response_json(response).await;
+        assert_eq!(status, expected, "{filter}: {body}");
+        body
+    }
+    let scalar = format!(
+        "{}:sTaFfCoDe eq {}",
+        SCHEMA.to_ascii_uppercase(),
+        json!(exact)
+    );
+    let multi = format!("{SCHEMA}:Badges eq {}", json!(exact));
+    for filter in [&scalar, &multi] {
+        let list = request(&app, "corp", filter, &[("realm", "other")], StatusCode::OK).await;
+        assert_eq!(list["totalResults"], 2);
+        assert_eq!(list["Resources"][0]["id"], "a");
+        assert_eq!(list["Resources"][1]["id"], "d");
+        assert_eq!(list["Resources"][0][SCHEMA]["StaffCode"], exact);
+    }
+    let params = [("count", "1"), ("excludedAttributes", SCHEMA)];
+    let first = request(&app, "corp", &multi, &params, StatusCode::OK).await;
+    assert_eq!(first["totalResults"], 2);
+    assert_eq!(first["itemsPerPage"], 1);
+    assert_eq!(first["Resources"][0]["id"], "a");
+    assert!(first["Resources"][0].get(SCHEMA).is_none());
+    let cursor = first["nextCursor"].as_str().unwrap();
+    let second = request(
+        &app,
+        "corp",
+        &multi,
+        &[("count", "1"), ("startIndex", "2")],
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(second["totalResults"], 2);
+    assert_eq!(second["Resources"][0]["id"], "d");
+    assert!(second.get("nextCursor").is_none());
+    assert_eq!(
+        request(
+            &app,
+            "corp",
+            &multi,
+            &[("cursor", cursor), ("count", "0")],
+            StatusCode::OK
+        )
+        .await,
+        second
+    );
+    request(
+        &app,
+        "corp",
+        &scalar,
+        &[("cursor", cursor)],
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    request(
+        &app,
+        "other",
+        &multi,
+        &[("realm", "corp")],
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+
+    for attr in ["StaffCode", "Badges"] {
+        for mismatch in ["42", exact.split('\0').next().unwrap(), "not present"] {
+            let filter = format!("{SCHEMA}:{attr} eq {}", json!(mismatch));
+            let list = request(&app, "corp", &filter, &[], StatusCode::OK).await;
+            assert_eq!(list["totalResults"], 0, "{filter}");
+        }
+    }
+    for filter in [
+        format!(r#"{SCHEMA}:Folded eq "x""#),
+        format!(r#"{SCHEMA}:Enabled eq "true""#),
+        format!(r#"{SCHEMA}:Hidden eq "x""#),
+        format!(r#"{SCHEMA}:WriteOnly eq "x""#),
+        format!(r#"{SCHEMA}:Unknown eq "x""#),
+        r#"urn:example:unknown:StaffCode eq "x""#.into(),
+        r#"StaffCode eq "x""#.into(),
+        format!("{SCHEMA}:StaffCode eq true"),
+        format!(r#"{SCHEMA}:StaffCode eq "\q""#),
+        format!(r#"{SCHEMA}:StaffCode ne "x""#),
+        format!(r#"{SCHEMA}:StaffCode eq "x" or active eq true"#),
+        format!(r#"{SCHEMA}:Badges[value eq "x"]"#),
+        format!(r#"{SCHEMA}:Badges.value eq "x""#),
+    ] {
+        request(&app, "corp", &filter, &[], StatusCode::BAD_REQUEST).await;
+    }
+}
+
+#[tokio::test]
+async fn scim_custom_filters_on_file() {
+    let (app, repo, path) = setup_with_store().await;
+    drop(app);
+    assert_custom_filters(repo).await;
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn scim_custom_filters_on_sqlite() {
+    let fixture = SqliteTestDb::setup().await;
+    assert_custom_filters(fixture.repo.clone()).await;
     fixture.cleanup().await;
 }
 

@@ -82,6 +82,26 @@ impl ScimRepository for FileRepository {
                             .and_then(serde_json::Value::as_str)
                             == Some(value.as_str())
                     }
+                    ScimUserFilter::CustomString {
+                        schema,
+                        attribute,
+                        multi_valued,
+                        value,
+                    } => u
+                        .custom_attributes
+                        .get(schema)
+                        .and_then(|attrs| attrs.get(attribute))
+                        .is_some_and(|stored| {
+                            let matches =
+                                |v: &serde_json::Value| v.as_str() == Some(value.as_str());
+                            if *multi_valued {
+                                stored
+                                    .as_array()
+                                    .is_some_and(|items| items.iter().any(matches))
+                            } else {
+                                matches(stored)
+                            }
+                        }),
                 }
         });
         Ok(filtered_page(matches, offset, limit))

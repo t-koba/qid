@@ -1,11 +1,23 @@
 #![allow(clippy::unwrap_used)]
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use qid_core::{error::QidError, models::Client, tenant::RealmId, util::now_seconds};
+use qid_core::{
+    error::QidError,
+    models::Client,
+    tenant::RealmId,
+    util::{hex_encode_lower, now_seconds},
+};
 use qid_storage::{
     ClientRepository, DcrInitialAccessTokenUse, FileRepository, RealmRepository, SqlRepository,
 };
-use std::num::NonZeroU32;
+use sqlx::{ConnectOptions, Connection, PgConnection, SqlSafeStr, postgres::PgConnectOptions};
+use std::{borrow::Cow, future::Future, num::NonZeroU32};
+
+const PREDECESSOR_VERSION: i64 = 20261204000001;
+const PREDECESSOR_CHECKSUM: &str = "65cccda33ff3bd3a7d08de1cecc5c962b5876c7f180a52cfb76648dd2627f8a09e8ba75b1b922705b12f85e6e92f18b3";
+const LEGACY_EXPIRY: &str = "00000000000000000001";
+const INSERT_LEGACY_USE: &str = "INSERT INTO dcr_initial_access_token_uses (fingerprint, expires_at, registrations) VALUES ('legacy-fingerprint', $1, 1)";
+const FIRST_CONFLICT_TOKEN_BYTE: u8 = 12;
 
 fn client(id: &str) -> Client {
     serde_json::from_value(serde_json::json!({
@@ -24,14 +36,11 @@ fn token_use(byte: u8, expires_at: u64) -> Option<DcrInitialAccessTokenUse> {
 }
 
 fn migrator_before_dcr_zero_registration() -> sqlx::migrate::Migrator {
-    use std::borrow::Cow;
-
-    const ZERO_REGISTRATION_VERSION: i64 = 20261205000001;
     let mut migrator = sqlx::migrate!("./migrations");
     migrator.migrations = Cow::Owned(
         migrator
             .iter()
-            .filter(|migration| migration.version < ZERO_REGISTRATION_VERSION)
+            .filter(|migration| migration.version <= PREDECESSOR_VERSION)
             .cloned()
             .collect(),
     );
@@ -40,17 +49,14 @@ fn migrator_before_dcr_zero_registration() -> sqlx::migrate::Migrator {
 
 #[tokio::test]
 async fn dcr_iat_zero_registration_migration_upgrades_predecessor_checksum() {
-    let checksum = migrator_before_dcr_zero_registration()
+    let predecessor = migrator_before_dcr_zero_registration();
+    let migration = predecessor
         .iter()
-        .find(|migration| migration.version == 20261204000001)
-        .unwrap()
-        .checksum
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+        .find(|migration| migration.version == PREDECESSOR_VERSION)
+        .unwrap();
     assert_eq!(
-        checksum,
-        "65cccda33ff3bd3a7d08de1cecc5c962b5876c7f180a52cfb76648dd2627f8a09e8ba75b1b922705b12f85e6e92f18b3",
+        hex_encode_lower(&migration.checksum),
+        PREDECESSOR_CHECKSUM,
         "an applied SQLx migration must keep its published checksum"
     );
 
@@ -59,39 +65,17 @@ async fn dcr_iat_zero_registration_migration_upgrades_predecessor_checksum() {
     std::fs::File::create(&database).unwrap();
     let url = format!("sqlite:{}", database.display());
     let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
-    migrator_before_dcr_zero_registration()
-        .run(&pool)
+    predecessor.run(&pool).await.unwrap();
+    sqlx::query(INSERT_LEGACY_USE)
+        .bind(LEGACY_EXPIRY)
+        .execute(&pool)
         .await
         .unwrap();
-    sqlx::query(
-        "INSERT INTO dcr_initial_access_token_uses (fingerprint, expires_at, registrations) VALUES ('legacy-fingerprint', '00000000000000000001', 1)",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
     pool.close().await;
 
     // This validates the already-applied 20261204 checksum before running the
     // new forward migration that permits retention-only rows.
-    let repo = SqlRepository::connect(&url).await.unwrap();
-    repo.migrate().await.unwrap();
-    repo.create_realm(
-        &"tenant".into(),
-        &RealmId::from("realm"),
-        "https://id.example.com",
-        None,
-    )
-    .await
-    .unwrap();
-    let incumbent = client("upgrade-incumbent");
-    repo.create_client(&incumbent).await.unwrap();
-    let expires_at = now_seconds() + 600;
-    assert!(matches!(
-        repo.create_client_with_dcr_iat_use(&incumbent, token_use(42, expires_at))
-            .await,
-        Err(QidError::Conflict { .. })
-    ));
-    repo.close().await;
+    let expires_at = upgrade_and_retain_first_conflict(&url).await;
 
     let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
     let legacy: (String, i64) = sqlx::query_as(
@@ -100,8 +84,8 @@ async fn dcr_iat_zero_registration_migration_upgrades_predecessor_checksum() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(legacy, ("00000000000000000001".to_string(), 1));
-    let retention_fingerprint = URL_SAFE_NO_PAD.encode([42; 32]);
+    assert_eq!(legacy, (LEGACY_EXPIRY.to_owned(), 1));
+    let retention_fingerprint = URL_SAFE_NO_PAD.encode([FIRST_CONFLICT_TOKEN_BYTE; 32]);
     let retention: (String, i64) = sqlx::query_as(
         "SELECT expires_at, registrations FROM dcr_initial_access_token_uses WHERE fingerprint = ?",
     )
@@ -119,6 +103,95 @@ async fn dcr_iat_zero_registration_migration_upgrades_predecessor_checksum() {
     .unwrap();
     assert_eq!(index_count, 1);
     pool.close().await;
+}
+
+#[tokio::test]
+async fn dcr_iat_zero_registration_migration_upgrades_predecessor_checksum_postgres() {
+    with_postgres_schema(|url| async move {
+        let mut predecessor = migrator_before_dcr_zero_registration();
+        // Replay the historical PostgreSQL SQL without changing the source
+        // checksums recorded by SQLx.
+        const EPOCH_DEFAULT: &str = "FLOOR(EXTRACT(EPOCH FROM NOW()))::BIGINT";
+        for migration in predecessor.migrations.to_mut() {
+            migration.sql = sqlx::AssertSqlSafe(
+                migration
+                    .sql
+                    .as_str()
+                    .replace("PRAGMA foreign_keys = off;", "")
+                    .replace("\r\n", "\n")
+                    .replace("PRAGMA foreign_keys = on;", "")
+                    .replace("DATETIME", "BIGINT")
+                    .replace("CURRENT_TIMESTAMP", EPOCH_DEFAULT)
+                    .replace("strftime('%s', 'now')", EPOCH_DEFAULT)
+                    .replace("substr(external_id, 1, 128) COLLATE BINARY", "substr(external_id, 1, 128) COLLATE \"C\"")
+                    .replace(
+                        "LOWER(hostname) FROM custom_domains\n    GROUP BY LOWER(hostname) HAVING",
+                        "LOWER(hostname COLLATE \"C\") FROM custom_domains\n    GROUP BY LOWER(hostname COLLATE \"C\") HAVING",
+                    )
+                    .replace(
+                        "ON custom_domains (LOWER(hostname));",
+                        "ON custom_domains (LOWER(hostname COLLATE \"C\"));",
+                    ),
+            )
+            .into_sql_str();
+        }
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        predecessor.run(&pool).await.unwrap();
+        let (version, checksum): (i64, String) = sqlx::query_as(
+            "SELECT version, encode(checksum, 'hex') FROM _sqlx_migrations WHERE success ORDER BY version DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((version, checksum.as_str()), (PREDECESSOR_VERSION, PREDECESSOR_CHECKSUM));
+        sqlx::query(INSERT_LEGACY_USE)
+            .bind(LEGACY_EXPIRY)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let expires_at = upgrade_and_retain_first_conflict(&url).await;
+        for (fingerprint, expected) in [
+            ("legacy-fingerprint".to_owned(), (LEGACY_EXPIRY.to_owned(), 1)),
+            (URL_SAFE_NO_PAD.encode([FIRST_CONFLICT_TOKEN_BYTE; 32]), (format!("{expires_at:020}"), 0)),
+        ] {
+            let usage: (String, i64) = sqlx::query_as(
+                "SELECT expires_at, registrations FROM dcr_initial_access_token_uses WHERE fingerprint = $1",
+            )
+            .bind(&fingerprint)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(usage, expected, "row for {fingerprint}");
+        }
+        let index: String = sqlx::query_scalar(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema()
+             AND tablename = 'dcr_initial_access_token_uses' AND indexname = 'idx_dcr_iat_uses_expires_at'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(index.ends_with("(expires_at, fingerprint)"), "{index}");
+        pool.close().await;
+    })
+    .await;
+}
+
+async fn upgrade_and_retain_first_conflict(url: &str) -> u64 {
+    let repo = SqlRepository::connect(url).await.unwrap();
+    repo.migrate().await.unwrap();
+    repo.create_realm(
+        &"tenant".into(),
+        &RealmId::from("realm"),
+        "https://id.example.com",
+        None,
+    )
+    .await
+    .unwrap();
+    let expires_at = now_seconds() + 600;
+    first_conflict(&repo, expires_at).await;
+    repo.close().await;
+    expires_at
 }
 
 async fn single_success(a: &impl ClientRepository, b: &impl ClientRepository, expiry: u64) {
@@ -245,18 +318,44 @@ async fn dcr_iat_file_usage_is_atomic_durable_and_cleanup_is_bounded() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dcr_iat_usage_is_atomic_on_postgres_shared_pools() {
-    use sqlx::{ConnectOptions, Connection, PgConnection, postgres::PgConnectOptions};
+    with_postgres_schema(|url| async move {
+        let a = SqlRepository::connect(&url).await.unwrap();
+        a.migrate().await.unwrap();
+        a.create_realm(
+            &"tenant".into(),
+            &RealmId::from("realm"),
+            "https://id.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+        let b = SqlRepository::connect(&url).await.unwrap();
+        let expiry = now_seconds() + 600;
+        single_success(&a, &b, expiry).await;
+        cleanup_contract(&a, expiry).await;
+        shared_pool_first_use_conflict_and_success(&a, expiry, expiry + 600).await;
+        a.close().await;
+        b.close().await;
+    })
+    .await;
+}
 
+async fn with_postgres_schema<F>(test: impl FnOnce(String) -> F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let url = match std::env::var("QID_TEST_POSTGRES_URL") {
         Ok(url) => url,
         Err(std::env::VarError::NotPresent) => {
-            eprintln!("skipping PostgreSQL DCR usage: QID_TEST_POSTGRES_URL is unset");
+            eprintln!("skipping PostgreSQL DCR test: QID_TEST_POSTGRES_URL is unset");
             return;
         }
         Err(_) => panic!("QID_TEST_POSTGRES_URL must be valid Unicode"),
     };
     assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
-    let options: PgConnectOptions = url.parse().expect("valid PostgreSQL test URL");
+    let options: PgConnectOptions = url
+        .parse()
+        .unwrap_or_else(|_| panic!("QID_TEST_POSTGRES_URL must be a valid PostgreSQL URL"));
     let mut issuer = PgConnection::connect_with(&options).await.unwrap();
     let schema = format!("dcr_iat_{}", ulid::Ulid::new().to_string().to_lowercase());
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
@@ -267,28 +366,14 @@ async fn dcr_iat_usage_is_atomic_on_postgres_shared_pools() {
     repo_url
         .query_pairs_mut()
         .append_pair("options", &format!("-c search_path={schema}"));
-    let a = SqlRepository::connect(repo_url.as_str()).await.unwrap();
-    a.migrate().await.unwrap();
-    a.create_realm(
-        &"tenant".into(),
-        &RealmId::from("realm"),
-        "https://id.example.com",
-        None,
-    )
-    .await
-    .unwrap();
-    let b = SqlRepository::connect(repo_url.as_str()).await.unwrap();
-    let expiry = now_seconds() + 600;
-    single_success(&a, &b, expiry).await;
-    cleanup_contract(&a, expiry).await;
-    shared_pool_first_use_conflict_and_success(&a, expiry, expiry + 600).await;
-    a.close().await;
-    b.close().await;
+    // Drop the schema even if a test assertion panics.
+    let result = tokio::spawn(test(repo_url.into())).await;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&mut issuer)
         .await
         .unwrap();
     issuer.close().await.unwrap();
+    result.unwrap();
 }
 
 fn token_use_limit(byte: u8, expires_at: u64, limit: u32) -> Option<DcrInitialAccessTokenUse> {
@@ -383,8 +468,11 @@ async fn first_conflict(repo: &impl ClientRepository, later: u64) {
     let incumbent = client("dup-held");
     repo.create_client(&incumbent).await.unwrap();
     assert!(matches!(
-        repo.create_client_with_dcr_iat_use(&incumbent, token_use(12, later))
-            .await,
+        repo.create_client_with_dcr_iat_use(
+            &incumbent,
+            token_use(FIRST_CONFLICT_TOKEN_BYTE, later)
+        )
+        .await,
         Err(QidError::Conflict { .. })
     ));
 }
@@ -396,12 +484,18 @@ async fn shorter_success_after_first_conflict(
 ) {
     // The first conflict uses no quota. Success must increment from zero
     // without shortening retention to this token's earlier expiry.
-    repo.create_client_with_dcr_iat_use(&client("dup-fresh"), token_use(12, early))
-        .await
-        .unwrap();
+    repo.create_client_with_dcr_iat_use(
+        &client("dup-fresh"),
+        token_use(FIRST_CONFLICT_TOKEN_BYTE, early),
+    )
+    .await
+    .unwrap();
     assert!(matches!(
-        repo.create_client_with_dcr_iat_use(&client("dup-over-quota"), token_use(12, early))
-            .await,
+        repo.create_client_with_dcr_iat_use(
+            &client("dup-over-quota"),
+            token_use(FIRST_CONFLICT_TOKEN_BYTE, early)
+        )
+        .await,
         Err(QidError::Unauthorized { .. })
     ));
     assert_retained_until(repo, early, later).await;

@@ -476,6 +476,160 @@ async fn scim_group_patch_add_members_appends_instead_of_replacing() {
     assert_eq!(members, vec!["user-1", "user-2", "user-3"]);
 }
 
+async fn assert_patch_requires_values(app: &Router) {
+    use serde_json::json;
+
+    let (_, user) = custom_user_request(
+        app,
+        Method::POST,
+        "/scim/v2/Users",
+        json!({"realm": "corp", "externalId": "external-1", "userName": "value-check@example.com",
+            "name": {"givenName": "Alice"}, "emails": [{"value": "alice@example.com"}]}),
+        None,
+        StatusCode::CREATED,
+    )
+    .await;
+    let user_uri = format!("/scim/v2/Users/{}", user["id"].as_str().unwrap());
+    let user_version = user["meta"]["version"].as_str().unwrap();
+    let missing_value_error = "bad request: SCIM PATCH add and replace operations require a value";
+
+    for missing in [
+        json!({"op": "replace", "path": "emails"}),
+        json!({"op": "replace", "path": "name"}),
+        json!({"op": "replace", "path": ENTERPRISE_USER_SCHEMA}),
+        json!({"op": "replace"}),
+        json!({"op": "add", "path": "emails"}),
+    ] {
+        let (_, error) = custom_user_request(
+            app,
+            Method::PATCH,
+            &user_uri,
+            json!({"Operations": [
+                {"op": "replace", "path": "userName", "value": "must-not-commit"},
+                missing
+            ]}),
+            Some(user_version),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(error["error"], missing_value_error);
+        let current = version_test_get(app, &user_uri).await;
+        assert_eq!(current["meta"]["version"], user["meta"]["version"]);
+        assert_eq!(current["userName"], "value-check@example.com");
+        assert_eq!(current["externalId"], "external-1");
+        assert_eq!(current["emails"][0]["value"], "alice@example.com");
+        assert_eq!(current["name"]["givenName"], "Alice");
+    }
+
+    let (_, null_error) = custom_user_request(
+        app,
+        Method::PATCH,
+        &user_uri,
+        json!({"Operations": [{"op": "replace", "path": "active", "value": null}]}),
+        Some(user_version),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_ne!(null_error["error"], missing_value_error);
+
+    // Bulk uses the same mutation path and reports the invalid PATCH per operation.
+    let bulk = version_test_bulk(
+        app,
+        json!({"Operations": [{
+            "method": "PATCH",
+            "path": format!("/Users/{}", user["id"].as_str().unwrap()),
+            "data": {"Operations": [{"op": "replace", "path": "emails"}]}
+        }]}),
+    )
+    .await;
+    assert_eq!(bulk["Operations"][0]["status"], "400");
+    assert_eq!(
+        version_test_get(app, &user_uri).await["meta"]["version"],
+        user["meta"]["version"]
+    );
+
+    let (_, removed) = custom_user_request(
+        app,
+        Method::PATCH,
+        &user_uri,
+        json!({"Operations": [{"op": "remove", "path": "externalId"}]}),
+        Some(user_version),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(removed.get("externalId").is_none());
+
+    let (_, group) = custom_user_request(
+        app,
+        Method::POST,
+        "/scim/v2/Groups",
+        json!({"realm": "corp", "displayName": "value-check-group", "members": [{"value": "member-1"}]}),
+        None,
+        StatusCode::CREATED,
+    )
+    .await;
+    let group_uri = format!("/scim/v2/Groups/{}", group["id"].as_str().unwrap());
+    let group_version = group["meta"]["version"].as_str().unwrap();
+    for missing in [
+        json!({"op": "replace", "path": "members"}),
+        json!({"op": "add", "path": "members"}),
+    ] {
+        let (_, error) = custom_user_request(
+            app,
+            Method::PATCH,
+            &group_uri,
+            json!({"Operations": [
+                {"op": "replace", "path": "displayName", "value": "must-not-commit"},
+                missing
+            ]}),
+            Some(group_version),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(error["error"], missing_value_error);
+        let current = version_test_get(app, &group_uri).await;
+        assert_eq!(current["meta"]["version"], group["meta"]["version"]);
+        assert_eq!(current["displayName"], "value-check-group");
+        assert_eq!(current["members"][0]["value"], "member-1");
+    }
+
+    let (_, removed) = custom_user_request(
+        app,
+        Method::PATCH,
+        &group_uri,
+        json!({"Operations": [{"op": "remove", "path": "members"}]}),
+        Some(group_version),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(removed["members"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn scim_patch_requires_values_for_add_and_replace() {
+    let (app, repo, path) = setup_with_store().await;
+    assert_patch_requires_values(&app).await;
+    drop((app, repo));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn sql_scim_patch_requires_values_for_add_and_replace() {
+    let fixture = SqliteTestDb::setup().await;
+    let repo = fixture.repo.clone();
+    repo.create_realm(
+        &"tenant".into(),
+        &"corp".into(),
+        "https://corp.example.com",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_patch_requires_values(&test_app(repo.clone())).await;
+    drop(repo);
+    fixture.cleanup().await;
+}
+
 #[tokio::test]
 async fn scim_bulk_dispatches_create_and_delete_operations() {
     let app = setup().await;

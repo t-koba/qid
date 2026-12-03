@@ -510,9 +510,12 @@ preserve a stored value. PUT preserves entirely omitted extensions and omitted
 optional attributes. Clients cannot change an assigned `immutable` value.
 
 PATCH supports `add`, `replace`, and `remove` on an extension URN or a qualified
-`<schema-URN>:<attribute>` path. An `add` appends to an existing multi-valued
-attribute; `replace` on an explicit whole custom extension clears omitted
-configured attributes. PATCH rejects explicit writes or removals of `readOnly`
+`<schema-URN>:<attribute>` path. For Users and Groups, every `add` and
+`replace` operation requires a `value` member; omission returns HTTP 400 without
+mutation, while an explicit JSON `null` is still validated as supplied. An `add`
+appends to an
+existing multi-valued attribute; `replace` on an explicit whole custom extension
+clears omitted configured attributes. PATCH rejects explicit writes or removals of `readOnly`
 attributes. Neither replacement nor removal of a whole extension can clear a
 stored `readOnly` or assigned `immutable` value. Pathless `add` or `replace`
 accepts a single object containing any combination of supported core User

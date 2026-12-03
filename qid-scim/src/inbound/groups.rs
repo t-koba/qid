@@ -16,7 +16,9 @@ use std::sync::Arc;
 
 use crate::{ScimRequestContext, filter, scoped_realm};
 
-use super::{CreateGroup, ListQuery, PatchOperation, PatchRequest, string_value};
+use super::{
+    CreateGroup, ListQuery, PatchOperation, PatchRequest, require_patch_value, string_value,
+};
 
 pub(crate) async fn list_groups<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
@@ -223,19 +225,21 @@ pub(crate) async fn patch_group_record<R: Repository>(
 }
 
 fn apply_group_patch(group: &mut ScimGroup, op: PatchOperation) -> Result<(), QidError> {
+    require_patch_value(&op)?;
     let op_name = op.op.to_ascii_lowercase();
     let path = op.path.unwrap_or_default();
+    let value = op.value.into_option();
     match (op_name.as_str(), path.as_str()) {
         ("add" | "replace", "displayName") => {
-            group.display_name = string_value(op.value, "displayName")?
+            group.display_name = string_value(value, "displayName")?
         }
         ("add" | "replace", "externalId") => {
-            group.external_id = Some(string_value(op.value, "externalId")?);
+            group.external_id = Some(string_value(value, "externalId")?);
         }
         ("remove", "externalId") => group.external_id = None,
         ("add", "members") => {
             let mut members = group.members_json.as_array().cloned().unwrap_or_default();
-            match op.value {
+            match value {
                 Some(serde_json::Value::Array(values)) => {
                     for value in &values {
                         super::complex::validate_member(value)?;
@@ -251,7 +255,7 @@ fn apply_group_patch(group: &mut ScimGroup, op: PatchOperation) -> Result<(), Qi
             group.members_json = serde_json::Value::Array(members);
         }
         ("replace", "members") => {
-            let value = op.value.unwrap_or(serde_json::json!([]));
+            let value = value.unwrap_or(serde_json::json!([]));
             super::complex::validate_members(&value)?;
             group.members_json = value;
         }

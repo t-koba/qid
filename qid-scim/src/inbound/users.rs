@@ -20,7 +20,8 @@ use crate::{ENTERPRISE_USER_SCHEMA, ScimRequestContext, filter, scoped_realm};
 
 use super::{
     CreateUser, DeleteQuery, ListQuery, PatchOperation, PatchRequest, bool_value,
-    reject_unsupported_user_extensions, string_value, unsupported_schema_error,
+    reject_unsupported_user_extensions, require_patch_value, string_value,
+    unsupported_schema_error,
 };
 
 pub(crate) async fn list_users<R: Repository>(
@@ -331,9 +332,10 @@ fn apply_user_patch<'a>(
     schemas: &'a custom::Schemas,
     written: &mut BTreeSet<&'a str>,
 ) -> Result<(), QidError> {
+    require_patch_value(&op)?;
     let op_name = op.op.to_ascii_lowercase();
     let path = op.path.as_deref().unwrap_or_default();
-    let mut value = op.value;
+    let mut value = op.value.into_option();
     if path.is_empty() && matches!(op_name.as_str(), "add" | "replace") {
         let Some(serde_json::Value::Object(mut object)) = value else {
             return Err(QidError::BadRequest {

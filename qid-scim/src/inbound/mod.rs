@@ -79,13 +79,59 @@ pub(crate) struct PatchRequest {
     pub(crate) operations: Vec<PatchOperation>,
 }
 
+#[derive(Debug, Default)]
+pub(crate) enum PatchValue {
+    #[default]
+    Missing,
+    Present(serde_json::Value),
+}
+
+impl<'de> Deserialize<'de> for PatchValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        serde_json::Value::deserialize(deserializer).map(Self::Present)
+    }
+}
+
+impl PatchValue {
+    pub(crate) fn as_ref(&self) -> Option<&serde_json::Value> {
+        match self {
+            Self::Missing => None,
+            Self::Present(value) => Some(value),
+        }
+    }
+
+    pub(crate) fn into_option(self) -> Option<serde_json::Value> {
+        match self {
+            Self::Missing => None,
+            Self::Present(value) => Some(value),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct PatchOperation {
     pub(crate) op: String,
     #[serde(default)]
     pub(crate) path: Option<String>,
     #[serde(default)]
-    pub(crate) value: Option<serde_json::Value>,
+    pub(crate) value: PatchValue,
+}
+
+/// RFC 7644 §3.5.2.1 and §3.5.2.3 require values for Add and Replace.
+pub(crate) fn require_patch_value(operation: &PatchOperation) -> Result<(), QidError> {
+    if matches!(
+        operation.op.to_ascii_lowercase().as_str(),
+        "add" | "replace"
+    ) && matches!(&operation.value, PatchValue::Missing)
+    {
+        return Err(QidError::BadRequest {
+            message: "SCIM PATCH add and replace operations require a value".into(),
+        });
+    }
+    Ok(())
 }
 
 /// SCIM user create/replace payload. There is intentionally no

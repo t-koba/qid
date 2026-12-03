@@ -538,8 +538,8 @@ Direct PATCH and Bulk PATCH accept one simple `eq` selector in these paths:
 - **Users:** `emails[type eq "work"]` selects email records, and
   `emails[type eq "work"].display` selects a subattribute of those records.
   Supported selector fields and suffixes are `value`, `display`, `type`, and
-  `primary`. The first three are strings (selectors compare quoted JSON strings
-  case-insensitively); `primary` is a JSON boolean (`true` or `false`, unquoted).
+  `primary`. The first three are quoted JSON strings; `primary` is a JSON
+  boolean (`true` or `false`, unquoted).
   - Filtered `add` requires a suffix and exactly one existing email record.
     It inserts a missing subattribute or overwrites its current value. It never
     creates an email record from the selector. Setting `primary` to `true`
@@ -550,9 +550,13 @@ Direct PATCH and Bulk PATCH accept one simple `eq` selector in these paths:
     for a suffixed path, and applies to all matches. If a replacement sets
     `primary` to `true`, only the last matching record in array order remains
     primary.
-- **Groups:** `members[value eq "user-id"]` compares a quoted JSON string
-  case-insensitively. Only `remove` of whole matching member records is
-  supported, without a subattribute suffix. Member subattributes are immutable.
+- **Groups:** `members[value eq "user-id"]` selects by a quoted JSON string.
+  Only `remove` of whole matching member records is supported, without a
+  subattribute suffix. Member subattributes are immutable.
+
+For these string selectors, qid uses Unicode canonical caseless matching (full
+Unicode default case folding with canonical normalization). For example, `ΟΣ`
+matches `οσ`, and `Maße` matches `MASSE`.
 
 With no match, filtered `remove` on supported email or Group paths succeeds
 without changing the resource. On supported User email paths, filtered `replace`
@@ -563,8 +567,9 @@ paths, Group paths, and compound filters), and `invalidValue` for a missing
 `value` or a wrong-typed value on an otherwise supported User email target.
 These SCIM errors have HTTP status `400` (Bulk operation status `400`).
 Operations within one PATCH run in order; if any fails, none are applied. This
-is qid's supported subset, not a claim of full RFC 7644 or SCIM Interoperability
-Profile conformance.
+is qid's supported subset. qid does not claim that RFC 7644 mandates its matching
+algorithm or that it fully conforms to RFC 7644 or the SCIM Interoperability
+Profile.
 
 ### List filtering
 

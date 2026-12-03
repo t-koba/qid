@@ -1,6 +1,7 @@
 //! SCIM 2.0 filter parsing and helpers.
 
 use crate::inbound::custom::{Schemas, filter_attribute};
+use caseless::Caseless;
 use qid_core::{
     config::{CustomScimAttributeConfig, CustomScimSchemaConfig},
     error::{QidError, QidResult},
@@ -50,7 +51,7 @@ impl ValuePath<'_> {
                 if actual.is_ascii() && expected.is_ascii() {
                     actual.eq_ignore_ascii_case(expected)
                 } else {
-                    actual.to_lowercase() == *expected
+                    actual.chars().canonical_caseless_match(expected.chars())
                 }
             }),
             EqFilterValue::Bool(expected) => value.as_bool() == Some(*expected),
@@ -89,11 +90,12 @@ pub(crate) fn parse_value_path<'a>(
         ),
     };
     let ((attribute, ty), value) = parse_eq_filter_with(filter, field)?;
-    let value = match (ty, value) {
-        ("string", EqFilterValue::String(s)) => EqFilterValue::String(s.to_lowercase()),
-        ("boolean", value @ EqFilterValue::Bool(_)) => value,
-        _ => return Err(invalid()),
-    };
+    if !matches!(
+        (ty, &value),
+        ("string", EqFilterValue::String(_)) | ("boolean", EqFilterValue::Bool(_))
+    ) {
+        return Err(invalid());
+    }
     Ok(ValuePath {
         selector: EqFilter { attribute, value },
         subattribute,

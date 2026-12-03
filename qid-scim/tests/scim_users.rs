@@ -3044,7 +3044,7 @@ async fn scim_patch_value_path_edits_selected_emails_in_order() {
             "emails": [
                 {"value": "first@example.test", "type": "work"},
                 {"value": "second@example.test", "type": "WORK"},
-                {"value": "home@example.test", "display": "Home", "primary": true},
+                {"value": "home@example.test", "display": "ΟΣ", "primary": true},
                 {"value": "OLD@example.test", "display": "Superseded"},
                 {"value": "drop@example.test", "primary": false}
             ]
@@ -3059,7 +3059,8 @@ async fn scim_patch_value_path_edits_selected_emails_in_order() {
         {"op": "remove", "path": "emails[primary eq false]"},
         {"op": "replace", "path": r#"emails[display eq "équipe ] AND \"team\""].primary"#, "value": true},
         {"op": "remove", "path": "emails[primary eq true].display"},
-        {"op": "replace", "path": r#"emails[value eq "old@example.test"]"#, "value": {"value": "new@example.test"}}
+        {"op": "replace", "path": r#"emails[value eq "old@example.test"]"#, "value": {"value": "new@example.test"}},
+        {"op": "replace", "path": r#"emails[display eq "οσ"].display"#, "value": "Home"}
     ]})).await;
     assert_eq!(response.status(), StatusCode::OK);
     let patched = response_json(response).await;

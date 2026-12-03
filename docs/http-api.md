@@ -525,8 +525,12 @@ pathless `replace`. Replacing the whole `name` object or Enterprise extension
 also updates only supplied subattributes and preserves omitted ones, whether the
 whole complex attribute is named explicitly or included in a pathless value.
 Explicit whole custom-extension replacement still clears omitted configured
-attributes. The PATCH is atomic, and required attributes are checked on the
-final result. PATCH value-path filters are not supported and return HTTP 400.
+attributes. When an `emails` add/replace supplies a `primary:true` entry, the
+last such entry in that operation's array order remains primary and every other
+email is set to `primary:false`; an operation with no `primary:true` leaves
+existing primary flags alone. The PATCH is atomic, and required attributes are
+checked on the final result. PATCH value-path filters are not supported and
+return HTTP 400.
 
 `GET <base>/Users` supports one custom attribute filter of the form
 `<schema-URN>:<attribute> eq "value"`, for example

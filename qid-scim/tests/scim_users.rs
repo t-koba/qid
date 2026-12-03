@@ -3469,7 +3469,7 @@ async fn scim_user_patch_add_merges_complex_attributes() {
 }
 
 #[tokio::test]
-async fn scim_user_patch_add_appends_emails() {
+async fn scim_user_patch_add_appends_emails_and_keeps_one_primary() {
     let app = setup().await;
     let create_request = Request::builder()
         .method(Method::POST)
@@ -3511,40 +3511,66 @@ async fn scim_user_patch_add_appends_emails() {
     );
     assert_eq!(patched["emails"][0]["primary"], true);
 
-    // Bulk PATCH shares the helper and must append as well.
+    // A new primary demotes every previously stored email.
+    let patch_request = Request::builder()
+        .method(Method::PATCH)
+        .uri(format!("/scim/v2/Users/{id}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            r#"{"Operations":[{"op":"add","value":{"active":false,"emails":[{"value":"b-primary@example.com","primary":true}]}}]}"#,
+        ))
+        .unwrap();
+    let patch_response = app.clone().oneshot(patch_request).await.unwrap();
+    assert_eq!(patch_response.status(), StatusCode::OK);
+    let patched = response_json(patch_response).await;
+    assert_eq!(patched["active"], false);
+    assert_eq!(patched["emails"][0]["primary"], false);
+    assert_eq!(patched["emails"][1]["primary"], false);
+    assert_eq!(patched["emails"][2]["primary"], true);
+
+    // Bulk PATCH shares the helper and the newest primary demotes all others.
     let bulk_request = Request::builder()
         .method(Method::POST)
         .uri("/scim/v2/Bulk")
         .header("Content-Type", "application/json")
         .body(Body::from(format!(
-            r#"{{"Operations":[{{"method":"PATCH","path":"/Users/{id}","data":{{"Operations":[{{"op":"add","path":"emails","value":[{{"value":"c@example.com"}}]}}]}}}}]}}"#
+            r#"{{"Operations":[{{"method":"PATCH","path":"/Users/{id}","data":{{"Operations":[{{"op":"add","path":"emails","value":[{{"value":"c@example.com","primary":true}}]}}]}}}}]}}"#
         )))
         .unwrap();
     let bulk_response = app.clone().oneshot(bulk_request).await.unwrap();
     assert_eq!(bulk_response.status(), StatusCode::OK);
     let bulk = response_json(bulk_response).await;
     assert_eq!(bulk["Operations"][0]["status"], "200");
+    let bulk_user = &bulk["Operations"][0]["response"];
     assert_eq!(
-        email_values(&bulk["Operations"][0]["response"]),
-        vec!["a@example.com", "b@example.com", "c@example.com"]
+        email_values(bulk_user),
+        vec![
+            "a@example.com",
+            "b@example.com",
+            "b-primary@example.com",
+            "c@example.com"
+        ]
     );
+    assert_eq!(bulk_user["emails"][0]["primary"], false);
+    assert_eq!(bulk_user["emails"][1]["primary"], false);
+    assert_eq!(bulk_user["emails"][2]["primary"], false);
+    assert_eq!(bulk_user["emails"][3]["primary"], true);
 
-    // Explicit `replace` stays whole-array replacement.
+    // Explicit `replace` stays whole-array replacement; the last supplied
+    // primary wins when one operation marks more than one email as primary.
     let patch_request = Request::builder()
         .method(Method::PATCH)
         .uri(format!("/scim/v2/Users/{id}"))
         .header("Content-Type", "application/json")
         .body(Body::from(
-            r#"{"Operations":[{"op":"replace","path":"emails","value":[{"value":"solo@example.com"}]}]}"#,
+            r#"{"Operations":[{"op":"replace","path":"emails","value":[{"value":"first@example.com","primary":true},{"value":"solo@example.com","primary":true}]}]}"#,
         ))
         .unwrap();
     let patch_response = app.clone().oneshot(patch_request).await.unwrap();
     assert_eq!(patch_response.status(), StatusCode::OK);
     let patched = response_json(patch_response).await;
-    assert_eq!(
-        patched["emails"],
-        serde_json::json!([{"value": "solo@example.com"}])
-    );
+    assert_eq!(patched["emails"][0]["primary"], false);
+    assert_eq!(patched["emails"][1]["primary"], true);
 
     // Malformed `add` values fail closed and keep stored entries.
     let before_request = Request::builder()

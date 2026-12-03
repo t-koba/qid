@@ -409,8 +409,20 @@ fn apply_user_attribute(
             merge_complex_replace(&mut user.name_json, value, "name")?;
         }
         ("add", "name") => merge_complex_add(&mut user.name_json, value, "name")?,
-        ("add", "emails") => merge_complex_add(&mut user.emails_json, value, "emails")?,
-        ("replace", "emails") => user.emails_json = value.unwrap_or(serde_json::json!([])),
+        ("add", "emails") => {
+            let sets_primary = patch_sets_primary(value.as_ref());
+            merge_complex_add(&mut user.emails_json, value, "emails")?;
+            if sets_primary {
+                enforce_email_primary(&mut user.emails_json);
+            }
+        }
+        ("replace", "emails") => {
+            let sets_primary = patch_sets_primary(value.as_ref());
+            user.emails_json = value.unwrap_or(serde_json::json!([]));
+            if sets_primary {
+                enforce_email_primary(&mut user.emails_json);
+            }
+        }
         ("replace", ENTERPRISE_USER_SCHEMA) | ("replace", "enterprise") => {
             let value = value.unwrap_or(serde_json::json!({}));
             super::complex::validate_enterprise(Some(&value))?;
@@ -436,6 +448,36 @@ fn apply_user_attribute(
         _ => return Err(super::unsupported_patch(op_name, path)),
     }
     Ok(())
+}
+
+fn patch_sets_primary(value: Option<&serde_json::Value>) -> bool {
+    value
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("primary").and_then(serde_json::Value::as_bool) == Some(true))
+        })
+}
+
+/// RFC 7644 §3.5.2 makes the last supplied primary email the only primary.
+fn enforce_email_primary(emails: &mut serde_json::Value) {
+    let Some(items) = emails.as_array_mut() else {
+        return;
+    };
+    let Some(primary) = items
+        .iter()
+        .rposition(|item| item.get("primary").and_then(serde_json::Value::as_bool) == Some(true))
+    else {
+        return;
+    };
+    for (index, item) in items.iter_mut().enumerate() {
+        if index != primary
+            && let Some(object) = item.as_object_mut()
+        {
+            object.insert("primary".into(), serde_json::Value::Bool(false));
+        }
+    }
 }
 
 fn merge_complex_add(

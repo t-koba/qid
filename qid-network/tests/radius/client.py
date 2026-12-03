@@ -40,7 +40,24 @@ def verify_access_response_message_authenticator(
     assert hmac.compare_digest(actual, expected), f"{label}: invalid Message-Authenticator"
 
 
-def exchange(udp, request, message_authenticator, response_code, secret):
+def radius_attributes(raw_packet):
+    packet_length = int.from_bytes(raw_packet[2:4], "big")
+    assert packet_length == len(raw_packet), "inconsistent RADIUS length"
+    attributes = []
+    offset = 20
+    while offset < packet_length:
+        assert offset + 2 <= packet_length, "truncated RADIUS attribute header"
+        kind, length = raw_packet[offset], raw_packet[offset + 1]
+        assert 2 <= length <= packet_length - offset, "invalid RADIUS attribute length"
+        attributes.append((kind, raw_packet[offset + 2:offset + length]))
+        offset += length
+    return attributes
+
+
+def exchange(
+    udp, request, message_authenticator, response_code, secret,
+    error_cause=None, echoed_context=(),
+):
     label = f"request {request.code}, Message-Authenticator={message_authenticator}"
     wire = request.RequestPacket()
     request_authenticator = wire[4:20]
@@ -63,6 +80,18 @@ def exchange(udp, request, message_authenticator, response_code, secret):
         )
     if response_code == packet.AccountingResponse:
         assert 80 not in reply, "Accounting-Response carried Message-Authenticator"
+    if error_cause is not None:
+        attributes = radius_attributes(raw_reply)
+        errors = [value for kind, value in attributes if kind == 101]
+        assert errors == [error_cause.to_bytes(4, "big")], (
+            f"{label}: expected Error-Cause {error_cause}"
+        )
+        context = sorted(
+            (kind, value)
+            for kind, value in attributes
+            if kind in (24, 33)
+        )
+        assert context == sorted(echoed_context), f"{label}: state context was not echoed"
 
 
 def main(port, secret):
@@ -72,6 +101,8 @@ def main(port, secret):
         "ATTRIBUTE Acct-Status-Type 40 integer\n"
         "ATTRIBUTE Acct-Session-Id 44 string\n"
         "ATTRIBUTE State 24 string\n"
+        "ATTRIBUTE Proxy-State 33 string\n"
+        "ATTRIBUTE Error-Cause 101 integer\n"
     ))
     common = {"dict": dictionary, "secret": secret}
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
@@ -96,16 +127,21 @@ def main(port, secret):
             )
             exchange(udp, request, ma, None if ma else packet.AccountingResponse, secret)
 
-        for ident, code, ack, attrs in (
-            (5, packet.CoARequest, packet.CoAACK, {"Session_Timeout": 30}),
-            (7, packet.DisconnectRequest, packet.DisconnectACK, {}),
+        for ident, code, nak, attrs, state in (
+            (5, packet.CoARequest, packet.CoANAK, {"Session_Timeout": 30}, "opaque-state"),
+            (7, packet.DisconnectRequest, packet.DisconnectNAK, {}, None),
         ):
             for offset, ma in enumerate((False, True)):
+                context = {"Proxy_State": "opaque-proxy-state"}
+                expected_context = [(33, b"opaque-proxy-state")]
+                if state is not None:
+                    context["State"] = state
+                    expected_context.append((24, state.encode("ascii")))
                 request = packet.CoAPacket(
                     code=code, id=ident + offset, Acct_Session_Id="fixture-session",
-                    message_authenticator=ma, **attrs, **common,
+                    message_authenticator=ma, **attrs, **context, **common,
                 )
-                exchange(udp, request, ma, ack, secret)
+                exchange(udp, request, ma, nak, secret, 406, expected_context)
 
 
 if __name__ == "__main__":

@@ -269,6 +269,18 @@ fn network_aaa_profile_requires_only_enabled_authentication_transports() {
             .contains("radius_tls_bind")
     );
 
+    let mut coa_opt_in = both.clone();
+    let aaa = &mut coa_opt_in.realms[0].protocols.network_aaa;
+    aaa.coa = true;
+    aaa.coa_bind = None;
+    assert!(
+        coa_opt_in
+            .validate()
+            .unwrap_err()
+            .message()
+            .contains("coa_bind")
+    );
+
     let mut udp_only = both;
     let aaa = &mut udp_only.realms[0].protocols.network_aaa;
     aaa.radius_tls = false;

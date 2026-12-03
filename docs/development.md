@@ -322,10 +322,11 @@ Access-Challenge replies, independently verifies that each has exactly one
 first-position Message-Authenticator with Python's standard HMAC-MD5, and
 checks that a request without Message-Authenticator gets no reply. It also
 checks Accounting-Response without Message-Authenticator and no reply to an
-Accounting-Request carrying it, plus CoA-ACK and Disconnect-ACK with and
-without Message-Authenticator in the request. pyrad verifies response
-identifiers and authenticators. This tests packet handling, not generic NAS
-interoperability, EAP methods, or end-to-end dynamic authorization.
+Accounting-Request carrying it. CoA and Disconnect requests with and without
+Message-Authenticator receive authenticated NAKs with Error-Cause 406; the
+fixture also checks required Proxy-State and CoA State echoes. pyrad verifies
+response identifiers and authenticators. This tests packet handling, not
+generic NAS interoperability, EAP methods, or end-to-end dynamic authorization.
 
 ## Independent RADIUS EAP-TLS OCSP Peer
 

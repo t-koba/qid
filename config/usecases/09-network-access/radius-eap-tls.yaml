@@ -73,8 +73,6 @@ realms:
         #   - sha256_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         #     user_id: "example-user-id"
         capport: true
-        coa: true
-        coa_bind: "0.0.0.0:3799"
         accounting: true
         accounting_bind: "0.0.0.0:1813"
         directory_authority: true

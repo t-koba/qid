@@ -505,7 +505,7 @@ local storage schema or durable sync cursor is added.
 
 ## Network AAA
 
-In addition to HTTP, the `network-aaa` profile starts UDP accounting and CoA listeners and at least one authentication listener: UDP RADIUS, RADIUS/TLS (RadSec Access-Request only), or both. RadSec-only authentication does not open a UDP authentication socket.
+In addition to HTTP, the `network-aaa` profile starts UDP accounting and at least one authentication listener: UDP RADIUS, RADIUS/TLS (RadSec Access-Request only), or both. RadSec-only authentication does not open a UDP authentication socket. The CoA/Disconnect listener is optional; when enabled, it authenticates requests and returns CoA-NAK or Disconnect-NAK with Error-Cause 406 (Unsupported Extension), because qid has no NAS session-action handler. It does not change session authorization or disconnect users, and is not end-to-end dynamic authorization.
 
 RADIUS/DTLS is not implemented. This includes RFC 7360 and DTLS 1.3 from RFC 9147; `qid-network` does not expose a UDP DTLS transport or configuration placeholder.
 

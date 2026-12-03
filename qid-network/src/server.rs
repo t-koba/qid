@@ -14,8 +14,8 @@
 //!   Accounting-Request (code 4) packets and responds with
 //!   Accounting-Response (code 5) after packet authenticator validation.
 //! * **CoA** — `run_radius_coa_server` listens for CoA-Request / Disconnect-
-//!   Request (RFC 5176), validates the authenticator, and returns the matching
-//!   ACK response code.
+//!   Request (RFC 5176), validates authenticators, and returns NAKs with
+//!   Error-Cause 406 because qid has no session-action handler.
 
 use qid_core::{
     config::RadiusUdpDuplicateCacheConfig,
@@ -327,8 +327,9 @@ pub async fn handle_radius_accounting_request(
 }
 
 /// Handle a single RADIUS CoA-Request / Disconnect-Request packet
-/// (RFC 5176). Validates the authenticator and returns CoA-ACK /
-/// Disconnect-ACK for accepted requests.
+/// (RFC 5176). Validate authenticators, then return a NAK with Error-Cause 406
+/// because this server has no session-action handler. Preserve required
+/// Proxy-State attributes and CoA State attributes unchanged.
 pub async fn handle_radius_coa_request(
     socket: &tokio::net::UdpSocket,
     peer: std::net::SocketAddr,
@@ -348,14 +349,26 @@ pub async fn handle_radius_coa_request(
     verify_request_message_authenticator(shared_secret, wire, &request, &[0; 16], false)?;
     verify_signed_request(shared_secret, wire, &request)?;
     let response_code = match request.code {
-        RadiusCode::CoARequest => RadiusCode::CoAACK,
-        _ => RadiusCode::DisconnectACK,
+        RadiusCode::CoARequest => RadiusCode::CoANAK,
+        RadiusCode::DisconnectRequest => RadiusCode::DisconnectNAK,
+        _ => unreachable!("request code was validated above"),
     };
+    let error_cause = 406u32.to_be_bytes(); // RFC 5176: Unsupported Extension.
+    let mut response_attributes: Vec<_> = request
+        .attributes
+        .iter()
+        .filter(|attribute| {
+            attribute.kind == attrs::PROXY_STATE
+                || (request.code == RadiusCode::CoARequest && attribute.kind == attrs::STATE)
+        })
+        .map(|attribute| (attribute.kind, attribute.value.to_vec()))
+        .collect();
+    response_attributes.push((attrs::ERROR_CAUSE, error_cause.to_vec()));
     let encoded = encode_radius_response(
         request.identifier,
         &request.authenticator,
         response_code,
-        Vec::new(),
+        response_attributes,
         shared_secret,
     )?;
     socket
@@ -852,10 +865,9 @@ pub async fn run_radius_accounting_server_with_socket(
     }
 }
 
-/// Start a RADIUS CoA / Disconnect UDP server (RFC 5176).  Accepts
-/// CoA-Request and Disconnect-Request packets and responds with their
-/// respective ACK.  Override `handle_radius_coa_request` for
-/// production use.
+/// Start the opt-in RADIUS CoA / Disconnect UDP listener (RFC 5176).
+/// Authenticated requests receive NAK with Error-Cause 406 because qid does
+/// not apply NAS session changes; this listener is not dynamic authorization.
 pub async fn run_radius_coa_server(
     bind_addr: std::net::SocketAddr,
     shared_secret: Vec<u8>,
@@ -1476,5 +1488,151 @@ mod tests {
         // RFC 2865 §5.27: 3600 is 0x00000E10, not ASCII "3600".
         assert_eq!(value, 3600u32.to_be_bytes().to_vec());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn unsupported_coa_and_disconnect_nak_with_error_cause_and_context() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let cases = [
+            (RadiusCode::CoARequest, RadiusCode::CoANAK, true),
+            (
+                RadiusCode::DisconnectRequest,
+                RadiusCode::DisconnectNAK,
+                false,
+            ),
+        ];
+
+        for (request_code, response_code, include_state) in cases {
+            for include_message_authenticator in [false, true] {
+                let mut attributes = vec![RadiusAttribute {
+                    kind: attrs::PROXY_STATE,
+                    value: b"first proxy",
+                }];
+                if include_state {
+                    attributes.push(RadiusAttribute {
+                        kind: attrs::STATE,
+                        value: b"opaque state",
+                    });
+                }
+                attributes.push(RadiusAttribute {
+                    kind: attrs::PROXY_STATE,
+                    value: b"second proxy",
+                });
+                let request =
+                    signed_coa_request(request_code, attributes, include_message_authenticator)
+                        .unwrap();
+                let (request_packet, _) = parse_radius_packet_with_wire(&request).unwrap();
+                let request_authenticator: [u8; 16] =
+                    request_packet.authenticator.try_into().unwrap();
+
+                handle_radius_coa_request(&server, peer_addr, request, TEST_SECRET)
+                    .await
+                    .unwrap();
+
+                let mut response_buffer = [0u8; RADIUS_MAX_PACKET_LEN];
+                let (response_len, _) = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    peer.recv_from(&mut response_buffer),
+                )
+                .await
+                .expect("CoA NAK response should arrive within one second")
+                .unwrap();
+                let (response, response_wire) =
+                    parse_radius_packet_with_wire(&response_buffer[..response_len]).unwrap();
+                assert_eq!(response.code, response_code);
+                assert_eq!(response.identifier, 7);
+                assert_eq!(
+                    response.authenticator,
+                    radius_authenticator(TEST_SECRET, response_wire, &request_authenticator)
+                );
+                assert_eq!(
+                    response
+                        .attributes
+                        .iter()
+                        .filter(|attribute| attribute.kind == attrs::ERROR_CAUSE)
+                        .map(|attribute| attribute.value)
+                        .collect::<Vec<_>>(),
+                    [406u32.to_be_bytes().as_slice()]
+                );
+                assert_eq!(
+                    response
+                        .attributes
+                        .iter()
+                        .filter(|attribute| {
+                            attribute.kind == attrs::PROXY_STATE
+                                || (include_state && attribute.kind == attrs::STATE)
+                        })
+                        .map(|attribute| (attribute.kind, attribute.value))
+                        .collect::<Vec<_>>(),
+                    if include_state {
+                        vec![
+                            (attrs::PROXY_STATE, b"first proxy".as_slice()),
+                            (attrs::STATE, b"opaque state".as_slice()),
+                            (attrs::PROXY_STATE, b"second proxy".as_slice()),
+                        ]
+                    } else {
+                        vec![
+                            (attrs::PROXY_STATE, b"first proxy".as_slice()),
+                            (attrs::PROXY_STATE, b"second proxy".as_slice()),
+                        ]
+                    }
+                );
+            }
+        }
+
+        for corrupt_message_authenticator in [false, true] {
+            let mut invalid = signed_coa_request(
+                RadiusCode::CoARequest,
+                vec![RadiusAttribute {
+                    kind: attrs::PROXY_STATE,
+                    value: b"proxy",
+                }],
+                true,
+            )
+            .unwrap();
+            if corrupt_message_authenticator {
+                let authenticator_offset = invalid.len() - 16;
+                invalid[authenticator_offset] ^= 1;
+            } else {
+                invalid[4] ^= 1;
+            }
+            assert!(
+                handle_radius_coa_request(&server, peer_addr, invalid, TEST_SECRET)
+                    .await
+                    .is_err()
+            );
+            let mut response_buffer = [0u8; RADIUS_MAX_PACKET_LEN];
+            assert!(peer.try_recv(&mut response_buffer).is_err());
+        }
+    }
+
+    fn signed_coa_request(
+        code: RadiusCode,
+        mut attributes: Vec<RadiusAttribute<'_>>,
+        include_message_authenticator: bool,
+    ) -> QidResult<Vec<u8>> {
+        if include_message_authenticator {
+            attributes.push(RadiusAttribute {
+                kind: attrs::MESSAGE_AUTHENTICATOR,
+                value: &[0; 16],
+            });
+        }
+        let mut wire = encode_radius_packet(&RadiusPacket {
+            code,
+            identifier: 7,
+            authenticator: [0; 16],
+            attributes,
+        });
+        if include_message_authenticator {
+            let offset = wire.len() - 16;
+            let message_authenticator =
+                radius_message_authenticator(TEST_SECRET, &wire, &[0; 16], offset)?;
+            wire[offset..].copy_from_slice(&message_authenticator);
+        }
+        let request_authenticator = radius_authenticator(TEST_SECRET, &wire, &[0; 16]);
+        wire[4..20].copy_from_slice(&request_authenticator);
+        Ok(wire)
     }
 }

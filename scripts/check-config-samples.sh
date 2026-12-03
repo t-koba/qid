@@ -99,25 +99,35 @@ for sample in "${samples[@]}"; do
     fi
     env_overrides+=("${name}=${PLACEHOLDER_URL}")
   done < <(sed -n 's/^[[:space:]]*url_env:[[:space:]]*\([^[:space:]#][^[:space:]#]*\).*/\1/p' "${sample}" | sort -u)
+  qidc_exit=0
   (
     cd "${TMP_DIR}"
     env "${env_overrides[@]}" "${QIDC}" --config "${sample}" check >"${REPORT_FILE}"
-  )
-  python3 - "${rel}" "${REPORT_FILE}" <<'PY'
+  ) || qidc_exit=$?
+  python3 - "${rel}" "${REPORT_FILE}" "${qidc_exit}" <<'PY_REPORT'
 import json
 import sys
 
-rel = sys.argv[1]
-path = sys.argv[2]
-with open(path, "r", encoding="utf-8") as handle:
-    report = json.load(handle)
-
-status = report.get("status")
-errors = int(report.get("summary", {}).get("errors", 0))
-if status == "error" or errors > 0:
-    print(f"{rel}: qidc check reported status={status!r} errors={errors}", file=sys.stderr)
+rel, path, exit_text = sys.argv[1:]
+try:
+    with open(path, "r", encoding="utf-8") as handle:
+        report = json.load(handle)
+    status = report.get("status")
+    errors = int(report.get("summary", {}).get("errors", 0))
+except (OSError, TypeError, ValueError, AttributeError):
+    print(
+        f"{rel}: qidc check exited with status {exit_text} without a valid JSON report",
+        file=sys.stderr,
+    )
     sys.exit(1)
-PY
+
+if status == "error" or errors > 0 or exit_text != "0":
+    print(
+        f"{rel}: qidc check reported status={status!r} errors={errors} exit={exit_text}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY_REPORT
 done
 
 echo "checked ${#samples[@]} config sample(s)"

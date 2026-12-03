@@ -319,6 +319,8 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Test config sample failure reporting
+        run: bash ./scripts/test_check_config_samples_reporting.sh
       - name: Validate sample configs
         env:
           RUSTFLAGS: "-D warnings"

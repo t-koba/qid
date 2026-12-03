@@ -535,24 +535,36 @@ checked on the final result.
 
 Direct PATCH and Bulk PATCH accept one simple `eq` selector in these paths:
 
-- **Users:** `emails[type eq "work"]` targets every matching email record;
-  `emails[type eq "work"].display` targets the named subattribute in each
-  matching record. Selectors and suffixes may use `value`, `display`, `type`,
-  or `primary`. The first three compare quoted JSON strings case-insensitively;
-  `primary` compares the JSON booleans `true` and `false` without quotes.
-  `remove` deletes the matching records or the named subattribute. `replace`
-  takes one email object for a whole-record path, or a value of the named
-  subattribute's type for a suffixed path. If a replacement sets `primary` to
-  `true`, only the last matching record in array order remains primary.
+- **Users:** `emails[type eq "work"]` selects email records, and
+  `emails[type eq "work"].display` selects a subattribute of those records.
+  Supported selector fields and suffixes are `value`, `display`, `type`, and
+  `primary`. The first three are strings (selectors compare quoted JSON strings
+  case-insensitively); `primary` is a JSON boolean (`true` or `false`, unquoted).
+  - Filtered `add` requires a suffix and exactly one existing email record.
+    It inserts a missing subattribute or overwrites its current value. It never
+    creates an email record from the selector. Setting `primary` to `true`
+    sets all other emails to `primary:false`. Unfiltered `add` to `emails`
+    still appends email records.
+  - `remove` deletes all matching records or the named subattribute from each.
+    `replace` takes one email object for a whole-record path, or a typed value
+    for a suffixed path, and applies to all matches. If a replacement sets
+    `primary` to `true`, only the last matching record in array order remains
+    primary.
 - **Groups:** `members[value eq "user-id"]` compares a quoted JSON string
   case-insensitively. Only `remove` of whole matching member records is
   supported, without a subattribute suffix. Member subattributes are immutable.
 
-A filtered `remove` with no matches succeeds without changing the resource.
-A filtered `replace` with no matches returns a SCIM Error with status `400`
-(Bulk operation status `400` inside the Bulk response) and `scimType: "noTarget"`.
-Filtered `add`, compound filters, and other value paths are not supported.
-Operations within a PATCH run in order; if any fails, none are applied.
+With no match, filtered `remove` on supported email or Group paths succeeds
+without changing the resource. On supported User email paths, filtered `replace`
+and filtered `add` return `scimType: "noTarget"`; filtered `add` never creates
+an email record from its selector. Filtered `add` returns `invalidPath` for
+multiple matches or malformed or unsupported paths (including whole-record
+paths, Group paths, and compound filters), and `invalidValue` for a missing
+`value` or a wrong-typed value on an otherwise supported User email target.
+These SCIM errors have HTTP status `400` (Bulk operation status `400`).
+Operations within one PATCH run in order; if any fails, none are applied. This
+is qid's supported subset, not a claim of full RFC 7644 or SCIM Interoperability
+Profile conformance.
 
 ### List filtering
 

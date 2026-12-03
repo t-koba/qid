@@ -1,10 +1,11 @@
-//! Conditional SCIM writes: match policy stays outside storage.
+//! SCIM write conditions and protocol errors stay outside storage.
 use axum::{
     Json,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use qid_core::error::QidError;
+use qid_core::error::{QidError, QidResult};
+use qid_storage::ScimMutation;
 
 pub(super) type WriteResult<T> = Result<T, WriteError>;
 
@@ -12,6 +13,8 @@ pub(super) type WriteResult<T> = Result<T, WriteError>;
 pub(super) enum WriteError {
     PreconditionFailed,
     NoTarget,
+    InvalidPath(&'static str),
+    InvalidValue(QidError),
     Other(QidError),
 }
 
@@ -25,7 +28,7 @@ impl WriteError {
     pub(super) fn status_code(&self) -> u16 {
         match self {
             Self::PreconditionFailed => 412,
-            Self::NoTarget => 400,
+            Self::NoTarget | Self::InvalidPath(_) | Self::InvalidValue(_) => 400,
             Self::Other(error) => error.status_code(),
         }
     }
@@ -33,6 +36,8 @@ impl WriteError {
     pub(super) fn scim_type(&self) -> Option<&'static str> {
         match self {
             Self::NoTarget => Some("noTarget"),
+            Self::InvalidPath(_) => Some("invalidPath"),
+            Self::InvalidValue(_) => Some("invalidValue"),
             _ => None,
         }
     }
@@ -41,7 +46,8 @@ impl WriteError {
         match self {
             Self::PreconditionFailed => "SCIM resource version mismatch".to_string(),
             Self::NoTarget => "SCIM PATCH value path matched no records".to_string(),
-            Self::Other(error) => error.message(),
+            Self::InvalidPath(detail) => detail.to_string(),
+            Self::InvalidValue(error) | Self::Other(error) => error.message(),
         }
     }
 }
@@ -50,7 +56,7 @@ impl IntoResponse for WriteError {
     fn into_response(self) -> Response {
         match self {
             Self::PreconditionFailed => crate::response::precondition_failed(&self.message()),
-            Self::NoTarget => (
+            Self::NoTarget | Self::InvalidPath(_) | Self::InvalidValue(_) => (
                 StatusCode::BAD_REQUEST,
                 Json(crate::response::scim_error_body(
                     "400",
@@ -62,6 +68,41 @@ impl IntoResponse for WriteError {
             Self::Other(error) => qid_http::error_response(error),
         }
     }
+}
+
+/// Retain protocol errors when rejecting a mutation under the storage lock.
+pub(super) fn replace_or_reject<T>(
+    value: WriteResult<T>,
+    rejection: &mut Option<WriteError>,
+) -> QidResult<ScimMutation<T>> {
+    match value {
+        Ok(value) => Ok(ScimMutation::Replace(value)),
+        Err(WriteError::Other(error)) => Err(error),
+        Err(error) => {
+            *rejection = Some(error);
+            Ok(ScimMutation::Reject)
+        }
+    }
+}
+
+pub(super) fn resolve_mutation<T>(
+    value: Option<T>,
+    rejection: Option<WriteError>,
+    conditional: bool,
+    resource: &str,
+) -> WriteResult<T> {
+    value.ok_or_else(|| {
+        rejection.unwrap_or_else(|| {
+            if conditional {
+                WriteError::PreconditionFailed
+            } else {
+                QidError::NotFound {
+                    resource: resource.to_string(),
+                }
+                .into()
+            }
+        })
+    })
 }
 
 /// Keep the complete client condition, not the bytes of a previously read row.

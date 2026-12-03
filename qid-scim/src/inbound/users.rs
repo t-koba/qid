@@ -1,5 +1,5 @@
 use super::custom::{self, Projection};
-use super::write::{Condition, WriteError, WriteResult};
+use super::write::{self, Condition, WriteError, WriteResult};
 use axum::{
     extract::{Extension, Path, Query, State},
     http::{HeaderMap, StatusCode},
@@ -333,9 +333,16 @@ fn apply_user_patch<'a>(
     schemas: &'a custom::Schemas,
     written: &mut BTreeSet<&'a str>,
 ) -> WriteResult<()> {
-    require_patch_value(&op)?;
     let op_name = op.op.to_ascii_lowercase();
     let path = op.path.as_deref().unwrap_or_default();
+    let filtered_add = op_name == "add" && path.contains(['[', ']']);
+    require_patch_value(&op).map_err(|err| {
+        if filtered_add {
+            WriteError::InvalidValue(err)
+        } else {
+            err.into()
+        }
+    })?;
     let mut value = op.value.into_option();
     if path.is_empty() && matches!(op_name.as_str(), "add" | "replace") {
         let Some(serde_json::Value::Object(mut object)) = value else {
@@ -356,17 +363,19 @@ fn apply_user_patch<'a>(
         }
         return Ok(());
     }
-    if custom::patch(
-        schemas,
-        &mut user.custom_attributes,
-        written,
-        &op_name,
-        path,
-        &mut value,
-    )? {
+    if !filtered_add
+        && custom::patch(
+            schemas,
+            &mut user.custom_attributes,
+            written,
+            &op_name,
+            path,
+            &mut value,
+        )?
+    {
         return Ok(());
     }
-    if path.contains('[') {
+    if filtered_add || path.contains('[') {
         return patch_email_selection(&mut user.emails_json, &op_name, path, value);
     }
     Ok(apply_user_attribute(user, &op_name, path, value, true)?)
@@ -461,10 +470,23 @@ fn patch_email_selection(
     path: &str,
     value: Option<Value>,
 ) -> WriteResult<()> {
-    if !matches!(op, "remove" | "replace") {
+    if !matches!(op, "add" | "remove" | "replace") {
         return Err(super::unsupported_patch(op, path).into());
     }
-    let selection = filter::parse_value_path(path, "emails", &super::schemas::EMAIL_SUBATTRIBUTES)?;
+    let add = op == "add";
+    let selection = filter::parse_value_path(path, "emails", &super::schemas::EMAIL_SUBATTRIBUTES)
+        .map_err(|err| {
+            if add {
+                WriteError::InvalidPath("unsupported SCIM PATCH add value path")
+            } else {
+                err.into()
+            }
+        })?;
+    if add && selection.subattribute.is_none() {
+        return Err(WriteError::InvalidPath(
+            "SCIM PATCH add value path must name an email subattribute",
+        ));
+    }
     if op == "remove" {
         if let Some(items) = emails.as_array_mut() {
             if let Some((key, _)) = selection.subattribute {
@@ -484,21 +506,29 @@ fn patch_email_selection(
     let mut selected = items
         .iter_mut()
         .enumerate()
-        .filter(|(_, item)| selection.matches(item))
-        .peekable();
-    if selected.peek().is_none() {
-        return Err(WriteError::NoTarget);
+        .filter(|(_, item)| selection.matches(item));
+    let first = selected.next().ok_or(WriteError::NoTarget)?;
+    if add && selected.next().is_some() {
+        return Err(WriteError::InvalidPath(
+            "SCIM PATCH add value path matched more than one email record",
+        ));
     }
     let value = value.unwrap_or(Value::Null);
     let sets_primary = if let Some((key, ty)) = selection.subattribute {
-        super::complex::validate_subattribute(ty, &value, "emails", key)?;
+        super::complex::validate_subattribute(ty, &value, "emails", key).map_err(|err| {
+            if add {
+                WriteError::InvalidValue(err)
+            } else {
+                err.into()
+            }
+        })?;
         key == "primary" && value.as_bool() == Some(true)
     } else {
         super::complex::validate_email(&value)?;
         email_is_primary(&value)
     };
-    let mut last_match = None;
-    for (index, item) in selected {
+    let mut last_match = first.0;
+    for (index, item) in std::iter::once(first).chain(selected) {
         if let Some((key, _)) = selection.subattribute {
             if let Some(record) = item.as_object_mut() {
                 record.insert(key.into(), value.clone());
@@ -506,10 +536,10 @@ fn patch_email_selection(
         } else {
             *item = value.clone();
         }
-        last_match = Some(index);
+        last_match = index;
     }
-    if sets_primary && let Some(index) = last_match {
-        set_email_primary(items, index);
+    if sets_primary {
+        set_email_primary(items, last_match);
     }
     Ok(())
 }
@@ -757,8 +787,6 @@ async fn write_user<R: Repository>(
     transform: impl FnOnce(ScimUser, bool) -> WriteResult<ScimUser> + Send,
 ) -> WriteResult<ScimUser> {
     let conditional = expected.is_some();
-    // The storage mutator returns repository errors or rejects a write. Keep
-    // protocol-specific errors here, without losing the locked-row decision.
     let mut rejected = None;
     let rejection = &mut rejected;
     let result = state
@@ -773,30 +801,11 @@ async fn write_user<R: Repository>(
                 {
                     return Ok(ScimMutation::Reject);
                 }
-                match transform(current.clone(), conditional) {
-                    Ok(value) => Ok(ScimMutation::Replace(value)),
-                    Err(WriteError::Other(error)) => Err(error),
-                    Err(error) => {
-                        *rejection = Some(error);
-                        Ok(ScimMutation::Reject)
-                    }
-                }
+                write::replace_or_reject(transform(current.clone(), conditional), rejection)
             }),
         )
         .await?;
-    result.ok_or_else(|| {
-        if let Some(error) = rejected {
-            return error;
-        }
-        if conditional {
-            WriteError::PreconditionFailed
-        } else {
-            QidError::NotFound {
-                resource: "scim user".to_string(),
-            }
-            .into()
-        }
-    })
+    write::resolve_mutation(result, rejected, conditional, "scim user")
 }
 
 pub(super) fn user_version<R: Repository>(state: &SharedState<R>, user: &ScimUser) -> String {

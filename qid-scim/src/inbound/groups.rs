@@ -1,15 +1,11 @@
-use super::write::{Condition, WriteError, WriteResult};
+use super::write::{self, Condition, WriteError, WriteResult};
 use axum::{
     extract::{Extension, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
 use qid_core::{
-    error::{QidError, QidResult},
-    models::ScimGroup,
-    state::SharedState,
-    tenant::RealmId,
-    web::JsonObject,
+    error::QidResult, models::ScimGroup, state::SharedState, tenant::RealmId, web::JsonObject,
 };
 use qid_storage::{ScimMutation, prelude::*};
 use std::sync::Arc;
@@ -169,7 +165,7 @@ pub(crate) async fn replace_group_record<R: Repository>(
         if conditional {
             req.realm.get_or_insert(current.realm_id.clone());
         }
-        replace_group_value(current, req)
+        replace_group_value(current, req).map_err(Into::into)
     })
     .await
 }
@@ -224,12 +220,17 @@ pub(crate) async fn patch_group_record<R: Repository>(
     .await
 }
 
-fn apply_group_patch(group: &mut ScimGroup, op: PatchOperation) -> Result<(), QidError> {
-    require_patch_value(&op)?;
+fn apply_group_patch(group: &mut ScimGroup, op: PatchOperation) -> WriteResult<()> {
     let op_name = op.op.to_ascii_lowercase();
-    let path = op.path.unwrap_or_default();
+    let path = op.path.as_deref().unwrap_or_default();
+    if op_name == "add" && path.contains(['[', ']']) {
+        return Err(WriteError::InvalidPath(
+            "SCIM PATCH add value paths are not supported for Groups",
+        ));
+    }
+    require_patch_value(&op)?;
     let value = op.value.into_option();
-    match (op_name.as_str(), path.as_str()) {
+    match (op_name.as_str(), path) {
         ("add" | "replace", "displayName") => {
             group.display_name = string_value(value, "displayName")?
         }
@@ -264,13 +265,13 @@ fn apply_group_patch(group: &mut ScimGroup, op: PatchOperation) -> Result<(), Qi
             let selection =
                 filter::parse_value_path(path, "members", &super::schemas::MEMBER_SUBATTRIBUTES)?;
             if selection.subattribute.is_some() {
-                return Err(super::unsupported_patch(&op.op, path));
+                return Err(super::unsupported_patch(&op.op, path).into());
             }
             if let Some(members) = group.members_json.as_array_mut() {
                 members.retain(|item| !selection.matches(item));
             }
         }
-        _ => return Err(super::unsupported_patch(op.op.as_str(), path.as_str())),
+        _ => return Err(super::unsupported_patch(&op.op, path).into()),
     }
     Ok(())
 }
@@ -336,10 +337,12 @@ async fn write_group<R: Repository>(
     id: &str,
     expected: Option<Condition>,
     realm: Option<&str>,
-    transform: impl FnOnce(ScimGroup, bool) -> QidResult<ScimGroup> + Send,
+    transform: impl FnOnce(ScimGroup, bool) -> WriteResult<ScimGroup> + Send,
 ) -> WriteResult<ScimGroup> {
     let conditional = expected.is_some();
-    state
+    let mut rejected = None;
+    let rejection = &mut rejected;
+    let result = state
         .repo
         .mutate_scim_group(
             id,
@@ -349,19 +352,9 @@ async fn write_group<R: Repository>(
                 {
                     return Ok(ScimMutation::Reject);
                 }
-                let value = transform(current.clone(), conditional)?;
-                Ok(ScimMutation::Replace(value))
+                write::replace_or_reject(transform(current.clone(), conditional), rejection)
             }),
         )
-        .await?
-        .ok_or_else(|| {
-            if conditional {
-                WriteError::PreconditionFailed
-            } else {
-                QidError::NotFound {
-                    resource: "scim group".to_string(),
-                }
-                .into()
-            }
-        })
+        .await?;
+    write::resolve_mutation(result, rejected, conditional, "scim group")
 }

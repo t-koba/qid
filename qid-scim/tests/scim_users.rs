@@ -3088,6 +3088,194 @@ async fn scim_patch_value_path_edits_selected_emails_in_order() {
 }
 
 #[tokio::test]
+async fn scim_patch_value_path_adds_email_subattributes_direct_and_bulk() {
+    use serde_json::json;
+
+    let (app, repo, store) = setup_with_store().await;
+    let edits = json!({"Operations": [
+        {"op": "add", "path": r#"emails[type eq "WORK"].display"#, "value": "Office"},
+        {"op": "Add", "path": r#"emails[display eq "office"].value"#, "value": "new@example.test"},
+        {"op": "add", "path": r#"emails[value eq "new@example.test"].primary"#, "value": true},
+        {"op": "add", "path": "emails[primary eq true].type", "value": "other"}
+    ]});
+    for bulk in [false, true] {
+        let response = realm_request(
+            &app,
+            Method::POST,
+            "Users",
+            "corp",
+            json!({
+                "userName": format!("filtered-add-{bulk}"),
+                "emails": [
+                    {"value": "work@example.test", "type": "work"},
+                    {"value": "home@example.test", "type": "home", "primary": true}
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created = response_json(response).await;
+        let path = format!("Users/{}", created["id"].as_str().unwrap());
+        let updated = if bulk {
+            let response = version_test_bulk(
+                &app,
+                json!({"Operations": [{
+                    "method": "PATCH", "path": format!("/{path}"), "data": edits
+                }]}),
+            )
+            .await;
+            assert_eq!(response["Operations"][0]["status"], "200", "{response}");
+            response["Operations"][0]["response"].clone()
+        } else {
+            let response = realm_request(&app, Method::PATCH, &path, "corp", edits.clone()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            response_json(response).await
+        };
+        assert_eq!(
+            updated["emails"],
+            json!([
+                {"value": "new@example.test", "type": "other", "display": "Office", "primary": true},
+                {"value": "home@example.test", "type": "home", "primary": false}
+            ])
+        );
+        assert_eq!(
+            get_json(&app, &format!("/scim/v2/{path}"), None).await,
+            updated
+        );
+    }
+    drop((app, repo));
+    std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn sql_scim_patch_value_path_add_errors_match_bulk_and_roll_back() {
+    use serde_json::{Value, json};
+
+    let fixture = SqliteTestDb::setup().await;
+    fixture
+        .repo
+        .create_realm(
+            &"tenant".into(),
+            &"corp".into(),
+            "https://corp.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+    let app = test_app(fixture.repo.clone());
+    let response = realm_request(
+        &app,
+        Method::POST,
+        "Users",
+        "corp",
+        json!({
+            "userName": "filtered-add-errors",
+            "emails": [
+                {"value": "first@example.test", "type": "work", "display": "First"},
+                {"value": "second@example.test", "type": "WORK"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = response_json(response).await;
+    let id = created["id"].as_str().unwrap();
+    let uri = format!("/scim/v2/Users/{id}");
+    let version = created["meta"]["version"].as_str().unwrap();
+    for (path, value, scim_type) in [
+        (
+            r#"emails[value eq "absent@example.test"].display"#,
+            json!("Missing"),
+            "noTarget",
+        ),
+        (
+            r#"emails[type eq "work"].display"#,
+            json!("Ambiguous"),
+            "invalidPath",
+        ),
+        (
+            r#"emails[display eq "Changed"].primary"#,
+            json!("true"),
+            "invalidValue",
+        ),
+        (
+            r#"emails[display eq "Changed"].type"#,
+            Value::Null,
+            "invalidValue",
+        ),
+        (
+            r#"emails[display eq "Changed"]"#,
+            json!({"display": "Whole"}),
+            "invalidPath",
+        ),
+        (
+            r#"emails[display eq "Changed".type"#,
+            json!("home"),
+            "invalidPath",
+        ),
+        (
+            r#"emails[display eq "Changed" and type eq "work"].type"#,
+            json!("home"),
+            "invalidPath",
+        ),
+        (
+            r#"emails[display ne "Changed"].type"#,
+            json!("home"),
+            "invalidPath",
+        ),
+        (
+            r#"emails[primary eq "true"].display"#,
+            json!("Wrong selector type"),
+            "invalidPath",
+        ),
+        (
+            r#"emails[display eq "Changed"].unknown"#,
+            json!("Unknown target"),
+            "invalidPath",
+        ),
+        (
+            r#"name[display eq "Changed"].value"#,
+            json!("Wrong collection"),
+            "invalidPath",
+        ),
+    ] {
+        let edits = json!({"Operations": [
+            {"op": "add", "path": r#"emails[value eq "first@example.test"].display"#, "value": "Changed"},
+            {"op": "add", "path": path, "value": value}
+        ]});
+        let (_, error) = custom_user_request(
+            &app,
+            Method::PATCH,
+            &uri,
+            edits.clone(),
+            Some(version),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(
+            error["schemas"],
+            json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+        );
+        assert_eq!(error["status"], "400");
+        assert_eq!(error["scimType"], scim_type, "{path}");
+        assert_eq!(get_json(&app, &uri, None).await, created, "direct {path}");
+
+        let bulk = version_test_bulk(
+            &app,
+            json!({"Operations": [{
+                "method": "PATCH", "path": format!("/Users/{id}"), "version": version, "data": edits
+            }]}),
+        )
+        .await;
+        assert_eq!(bulk["Operations"][0]["status"], "400", "{path}");
+        assert_eq!(bulk["Operations"][0]["response"], error, "{path}");
+        assert_eq!(get_json(&app, &uri, None).await, created, "Bulk {path}");
+    }
+    drop(app);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
 async fn scim_patch_value_path_rejects_invalid_or_missing_email_targets_atomically() {
     use serde_json::json;
 
@@ -3108,10 +3296,6 @@ async fn scim_patch_value_path_rejects_invalid_or_missing_email_targets_atomical
         ),
         (
             json!({"op": "replace", "path": r#"emails[type eq "work"]"#, "value": [{"value": "other@example.test"}]}),
-            false,
-        ),
-        (
-            json!({"op": "add", "path": r#"emails[type eq "work"]"#, "value": {"value": "other@example.test"}}),
             false,
         ),
         (
@@ -3202,17 +3386,32 @@ async fn scim_patch_value_path_removes_only_whole_group_members() {
         ("replace", ""),
         ("replace", ".value"),
         ("add", ""),
+        ("add", ".value"),
         ("remove", ".value"),
     ] {
         let selector = format!(r#"members[value eq "match"]{path_suffix}"#);
-        let response = realm_request(&app, Method::PATCH, &path, "corp", json!({"Operations": [
+        let edits = json!({"Operations": [
             {"op": op, "path": selector, "value": if path_suffix.is_empty() { json!({"value": "other"}) } else { json!("other") }}
-        ]})).await;
+        ]});
+        let response = realm_request(&app, Method::PATCH, &path, "corp", edits.clone()).await;
         assert_eq!(
             response.status(),
             StatusCode::BAD_REQUEST,
             "{op} {selector}"
         );
+        if op == "add" {
+            let error = response_json(response).await;
+            assert_eq!(error["scimType"], "invalidPath");
+            let bulk = version_test_bulk(
+                &app,
+                json!({"Operations": [{
+                    "method": "PATCH", "path": format!("/{path}"), "data": edits
+                }]}),
+            )
+            .await;
+            assert_eq!(bulk["Operations"][0]["status"], "400");
+            assert_eq!(bulk["Operations"][0]["response"], error);
+        }
     }
     for invalid in [r#"members[display eq "match"]"#, "members[value eq true]"] {
         let response = realm_request(

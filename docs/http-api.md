@@ -529,8 +529,32 @@ attributes. When an `emails` add/replace supplies a `primary:true` entry, the
 last such entry in that operation's array order remains primary and every other
 email is set to `primary:false`; an operation with no `primary:true` leaves
 existing primary flags alone. The PATCH is atomic, and required attributes are
-checked on the final result. PATCH value-path filters are not supported and
-return HTTP 400.
+checked on the final result.
+
+### PATCH value paths
+
+Direct PATCH and Bulk PATCH accept one simple `eq` selector in these paths:
+
+- **Users:** `emails[type eq "work"]` targets every matching email record;
+  `emails[type eq "work"].display` targets the named subattribute in each
+  matching record. Selectors and suffixes may use `value`, `display`, `type`,
+  or `primary`. The first three compare quoted JSON strings case-insensitively;
+  `primary` compares the JSON booleans `true` and `false` without quotes.
+  `remove` deletes the matching records or the named subattribute. `replace`
+  takes one email object for a whole-record path, or a value of the named
+  subattribute's type for a suffixed path. If a replacement sets `primary` to
+  `true`, only the last matching record in array order remains primary.
+- **Groups:** `members[value eq "user-id"]` compares a quoted JSON string
+  case-insensitively. Only `remove` of whole matching member records is
+  supported, without a subattribute suffix. Member subattributes are immutable.
+
+A filtered `remove` with no matches succeeds without changing the resource.
+A filtered `replace` with no matches returns a SCIM Error with status `400`
+(Bulk operation status `400` inside the Bulk response) and `scimType: "noTarget"`.
+Filtered `add`, compound filters, and other value paths are not supported.
+Operations within a PATCH run in order; if any fails, none are applied.
+
+### List filtering
 
 `GET <base>/Users` supports one custom attribute filter of the form
 `<schema-URN>:<attribute> eq "value"`, for example

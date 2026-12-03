@@ -209,15 +209,23 @@ pub(crate) fn precondition_failed(detail: &str) -> axum::response::Response {
 }
 
 pub(crate) fn scim_error(status: StatusCode, detail: &str) -> axum::response::Response {
-    (
-        status,
-        Json(serde_json::json!({
-            "schemas": ["urn:ietf:params:scim:api:messages:2.0:Error"],
-            "detail": detail,
-            "status": status.as_str()
-        })),
-    )
-        .into_response()
+    (status, Json(scim_error_body(status.as_str(), detail, None))).into_response()
+}
+
+pub(crate) fn scim_error_body(
+    status: &str,
+    detail: &str,
+    scim_type: Option<&str>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "schemas": ["urn:ietf:params:scim:api:messages:2.0:Error"],
+        "detail": detail,
+        "status": status
+    });
+    if let Some(scim_type) = scim_type {
+        body["scimType"] = scim_type.into();
+    }
+    body
 }
 
 /// Sanitized enterprise projection for SCIM responses and ETags.

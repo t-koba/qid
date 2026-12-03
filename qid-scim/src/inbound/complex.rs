@@ -54,13 +54,23 @@ fn validate_subattributes(
                 "an advertised attribute",
             ));
         };
-        let (valid, expected) = match *ty {
-            "boolean" => (item.is_boolean(), "a boolean"),
-            _ => (item.is_string(), "a string"),
-        };
-        if !valid {
-            return Err(invalid(&format!("{attribute}.{key}"), expected));
-        }
+        validate_subattribute(ty, item, attribute, key)?;
+    }
+    Ok(())
+}
+
+pub(super) fn validate_subattribute(
+    ty: &str,
+    value: &Value,
+    attribute: &str,
+    key: &str,
+) -> Result<(), QidError> {
+    let (valid, expected) = match ty {
+        "boolean" => (value.is_boolean(), "a boolean"),
+        _ => (value.is_string(), "a string"),
+    };
+    if !valid {
+        return Err(invalid(&format!("{attribute}.{key}"), expected));
     }
     Ok(())
 }
@@ -76,9 +86,13 @@ pub(crate) fn validate_emails(value: &Value) -> Result<(), QidError> {
         return Err(invalid("emails", "an array"));
     };
     for item in items {
-        validate_subattributes(item, "emails", &EMAIL_SUBATTRIBUTES)?;
+        validate_email(item)?;
     }
     Ok(())
+}
+
+pub(super) fn validate_email(value: &Value) -> Result<(), QidError> {
+    validate_subattributes(value, "emails", &EMAIL_SUBATTRIBUTES)
 }
 
 /// The `enterprise` extension is an object; a sequence would be stored as it

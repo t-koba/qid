@@ -260,6 +260,16 @@ fn apply_group_patch(group: &mut ScimGroup, op: PatchOperation) -> Result<(), Qi
             group.members_json = value;
         }
         ("remove", "members") => group.members_json = serde_json::json!([]),
+        ("remove", path) if path.contains('[') => {
+            let selection =
+                filter::parse_value_path(path, "members", &super::schemas::MEMBER_SUBATTRIBUTES)?;
+            if selection.subattribute.is_some() {
+                return Err(super::unsupported_patch(&op.op, path));
+            }
+            if let Some(members) = group.members_json.as_array_mut() {
+                members.retain(|item| !selection.matches(item));
+            }
+        }
         _ => return Err(super::unsupported_patch(op.op.as_str(), path.as_str())),
     }
     Ok(())

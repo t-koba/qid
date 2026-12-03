@@ -61,6 +61,8 @@ pub(crate) const EMAIL_SUBATTRIBUTES: [(&str, &str); 4] = [
     ("primary", "boolean"),
 ];
 
+pub(super) const MEMBER_SUBATTRIBUTES: [(&str, &str); 1] = [("value", "string")];
+
 fn complex(name: &str, multi: bool, table: &[(&str, &str)]) -> Value {
     let subs = table
         .iter()
@@ -169,10 +171,14 @@ fn schema_definitions(
             ])
         }),
         (CORE_GROUP_SCHEMA, "Group", "Group", || {
+            let mut members = complex("members", true, &MEMBER_SUBATTRIBUTES);
+            let value = &mut members["subAttributes"][0];
+            value["caseExact"] = false.into();
+            value["mutability"] = "immutable".into();
             json!([
                 attr("externalId", "string", false, false),
                 attr("displayName", "string", false, true),
-                attr("members", "complex", true, false),
+                members,
             ])
         }),
         (

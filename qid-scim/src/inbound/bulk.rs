@@ -19,8 +19,11 @@ use super::groups::{
 use super::users::{
     create_user_record, delete_user_record, patch_user_record, replace_user_record, user_version,
 };
-use super::{CreateGroup, PatchRequest};
-use crate::{ScimRequestContext, response::scim_error};
+use super::{CreateGroup, PatchRequest, write::WriteError};
+use crate::{
+    ScimRequestContext,
+    response::{scim_error, scim_error_body},
+};
 
 pub(super) fn bulk_limits<R>(state: &SharedState<R>, realm: Option<&str>) -> (usize, usize) {
     let limits =
@@ -196,7 +199,7 @@ async fn apply_bulk_operation<R: Repository>(
             } else {
                 create_user_record(state, req)
                     .await
-                    .map_err(super::write::WriteError::from)
+                    .map_err(WriteError::from)
             };
             let status = if id.is_some() { "200" } else { "201" };
             match result {
@@ -207,7 +210,7 @@ async fn apply_bulk_operation<R: Repository>(
                     Some(format!("/scim/v2/Users/{}", user.id)),
                     Some(user_response(state, user, &projection)),
                 ),
-                Err(e) => bulk_error(op.bulk_id, &e.status_code().to_string(), &e.message()),
+                Err(e) => bulk_write_error(op.bulk_id, e),
             }
         }
         ("PATCH", path) if path.starts_with("/Users/") => {
@@ -239,7 +242,7 @@ async fn apply_bulk_operation<R: Repository>(
                     Some(format!("/scim/v2/Users/{}", user.id)),
                     Some(user_response(state, user, &projection)),
                 ),
-                Err(e) => bulk_error(op.bulk_id, &e.status_code().to_string(), &e.message()),
+                Err(e) => bulk_write_error(op.bulk_id, e),
             }
         }
         (verb, path)
@@ -276,7 +279,7 @@ async fn apply_bulk_operation<R: Repository>(
             } else {
                 create_group_record(state, req)
                     .await
-                    .map_err(super::write::WriteError::from)
+                    .map_err(WriteError::from)
             };
             let status = if id.is_some() { "200" } else { "201" };
             match result {
@@ -287,7 +290,7 @@ async fn apply_bulk_operation<R: Repository>(
                     Some(format!("/scim/v2/Groups/{}", group.id)),
                     Some(crate::response::scim_group(group)),
                 ),
-                Err(e) => bulk_error(op.bulk_id, &e.status_code().to_string(), &e.message()),
+                Err(e) => bulk_write_error(op.bulk_id, e),
             }
         }
         ("PATCH", path) if path.starts_with("/Groups/") => {
@@ -318,7 +321,7 @@ async fn apply_bulk_operation<R: Repository>(
                     Some(format!("/scim/v2/Groups/{}", group.id)),
                     Some(crate::response::scim_group(group)),
                 ),
-                Err(e) => bulk_error(op.bulk_id, &e.status_code().to_string(), &e.message()),
+                Err(e) => bulk_write_error(op.bulk_id, e),
             }
         }
         ("DELETE", path) if path.starts_with("/Users/") => {
@@ -335,7 +338,7 @@ async fn apply_bulk_operation<R: Repository>(
             let hard_delete = query.as_deref() == Some("hard_delete=true");
             match delete_user_record(state, id, hard_delete, expected, context_realm).await {
                 Ok(()) => bulk_success(method, op.bulk_id, "204", None, None),
-                Err(e) => bulk_error(op.bulk_id, &e.status_code().to_string(), &e.message()),
+                Err(e) => bulk_write_error(op.bulk_id, e),
             }
         }
         ("DELETE", path) if path.starts_with("/Groups/") => {
@@ -351,7 +354,7 @@ async fn apply_bulk_operation<R: Repository>(
                 };
             match delete_group_record(state, id, expected, context_realm).await {
                 Ok(()) => bulk_success(method, op.bulk_id, "204", None, None),
-                Err(e) => bulk_error(op.bulk_id, &e.status_code().to_string(), &e.message()),
+                Err(e) => bulk_write_error(op.bulk_id, e),
             }
         }
         _ => bulk_error(op.bulk_id, "400", "unsupported bulk operation"),
@@ -451,14 +454,24 @@ fn bulk_success(
 }
 
 fn bulk_error(bulk_id: Option<String>, status: &str, detail: &str) -> serde_json::Value {
-    let mut item = serde_json::json!({
-        "status": status,
-        "response": {
-            "schemas": ["urn:ietf:params:scim:api:messages:2.0:Error"],
-            "detail": detail,
-            "status": status
-        }
-    });
+    bulk_error_item(bulk_id, status, scim_error_body(status, detail, None))
+}
+
+fn bulk_write_error(bulk_id: Option<String>, error: WriteError) -> serde_json::Value {
+    let status = error.status_code().to_string();
+    bulk_error_item(
+        bulk_id,
+        &status,
+        scim_error_body(&status, &error.message(), error.scim_type()),
+    )
+}
+
+fn bulk_error_item(
+    bulk_id: Option<String>,
+    status: &str,
+    response: serde_json::Value,
+) -> serde_json::Value {
+    let mut item = serde_json::json!({ "status": status, "response": response });
     if let Some(bulk_id) = bulk_id {
         item["bulkId"] = serde_json::Value::String(bulk_id);
     }

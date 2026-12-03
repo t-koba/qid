@@ -14,6 +14,7 @@ use qid_core::{
     web::JsonObject,
 };
 use qid_storage::{ScimMutation, prelude::*};
+use serde_json::Value;
 use std::{collections::BTreeSet, sync::Arc};
 
 use crate::{ENTERPRISE_USER_SCHEMA, ScimRequestContext, filter, scoped_realm};
@@ -254,7 +255,7 @@ pub(crate) async fn replace_user_record<R: Repository>(
         if conditional {
             req.realm.get_or_insert(current.realm_id.clone());
         }
-        replace_user_value(state, current, req)
+        Ok(replace_user_value(state, current, req)?)
     })
     .await?;
     publish_user_write(&user, "replaced");
@@ -331,7 +332,7 @@ fn apply_user_patch<'a>(
     op: PatchOperation,
     schemas: &'a custom::Schemas,
     written: &mut BTreeSet<&'a str>,
-) -> Result<(), QidError> {
+) -> WriteResult<()> {
     require_patch_value(&op)?;
     let op_name = op.op.to_ascii_lowercase();
     let path = op.path.as_deref().unwrap_or_default();
@@ -340,7 +341,8 @@ fn apply_user_patch<'a>(
         let Some(serde_json::Value::Object(mut object)) = value else {
             return Err(QidError::BadRequest {
                 message: "pathless SCIM PATCH value must be an object".into(),
-            });
+            }
+            .into());
         };
         custom::patch_object(
             schemas,
@@ -364,7 +366,10 @@ fn apply_user_patch<'a>(
     )? {
         return Ok(());
     }
-    apply_user_attribute(user, &op_name, path, value, true)
+    if path.contains('[') {
+        return patch_email_selection(&mut user.emails_json, &op_name, path, value);
+    }
+    Ok(apply_user_attribute(user, &op_name, path, value, true)?)
 }
 
 fn apply_user_attribute(
@@ -450,14 +455,73 @@ fn apply_user_attribute(
     Ok(())
 }
 
+fn patch_email_selection(
+    emails: &mut Value,
+    op: &str,
+    path: &str,
+    value: Option<Value>,
+) -> WriteResult<()> {
+    if !matches!(op, "remove" | "replace") {
+        return Err(super::unsupported_patch(op, path).into());
+    }
+    let selection = filter::parse_value_path(path, "emails", &super::schemas::EMAIL_SUBATTRIBUTES)?;
+    if op == "remove" {
+        if let Some(items) = emails.as_array_mut() {
+            if let Some((key, _)) = selection.subattribute {
+                for item in items.iter_mut().filter(|item| selection.matches(item)) {
+                    if let Some(record) = item.as_object_mut() {
+                        record.remove(key);
+                    }
+                }
+            } else {
+                items.retain(|item| !selection.matches(item));
+            }
+        }
+        return Ok(());
+    }
+
+    let items = emails.as_array_mut().ok_or(WriteError::NoTarget)?;
+    let mut selected = items
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, item)| selection.matches(item))
+        .peekable();
+    if selected.peek().is_none() {
+        return Err(WriteError::NoTarget);
+    }
+    let value = value.unwrap_or(Value::Null);
+    let sets_primary = if let Some((key, ty)) = selection.subattribute {
+        super::complex::validate_subattribute(ty, &value, "emails", key)?;
+        key == "primary" && value.as_bool() == Some(true)
+    } else {
+        super::complex::validate_email(&value)?;
+        email_is_primary(&value)
+    };
+    let mut last_match = None;
+    for (index, item) in selected {
+        if let Some((key, _)) = selection.subattribute {
+            if let Some(record) = item.as_object_mut() {
+                record.insert(key.into(), value.clone());
+            }
+        } else {
+            *item = value.clone();
+        }
+        last_match = Some(index);
+    }
+    if sets_primary && let Some(index) = last_match {
+        set_email_primary(items, index);
+    }
+    Ok(())
+}
+
+fn email_is_primary(item: &Value) -> bool {
+    item.get("primary").and_then(Value::as_bool) == Some(true)
+}
+
 fn patch_sets_primary(value: Option<&serde_json::Value>) -> bool {
     value
         .and_then(serde_json::Value::as_array)
-        .is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| item.get("primary").and_then(serde_json::Value::as_bool) == Some(true))
-        })
+        .is_some_and(|items| items.iter().any(email_is_primary))
 }
 
 /// RFC 7644 §3.5.2 makes the last supplied primary email the only primary.
@@ -465,12 +529,12 @@ fn enforce_email_primary(emails: &mut serde_json::Value) {
     let Some(items) = emails.as_array_mut() else {
         return;
     };
-    let Some(primary) = items
-        .iter()
-        .rposition(|item| item.get("primary").and_then(serde_json::Value::as_bool) == Some(true))
-    else {
-        return;
-    };
+    if let Some(primary) = items.iter().rposition(email_is_primary) {
+        set_email_primary(items, primary);
+    }
+}
+
+fn set_email_primary(items: &mut [Value], primary: usize) {
     for (index, item) in items.iter_mut().enumerate() {
         if index != primary
             && let Some(object) = item.as_object_mut()
@@ -690,10 +754,14 @@ async fn write_user<R: Repository>(
     id: &str,
     expected: Option<Condition>,
     realm: Option<&str>,
-    transform: impl FnOnce(ScimUser, bool) -> QidResult<ScimUser> + Send,
+    transform: impl FnOnce(ScimUser, bool) -> WriteResult<ScimUser> + Send,
 ) -> WriteResult<ScimUser> {
     let conditional = expected.is_some();
-    state
+    // The storage mutator returns repository errors or rejects a write. Keep
+    // protocol-specific errors here, without losing the locked-row decision.
+    let mut rejected = None;
+    let rejection = &mut rejected;
+    let result = state
         .repo
         .mutate_scim_user(
             id,
@@ -705,21 +773,30 @@ async fn write_user<R: Repository>(
                 {
                     return Ok(ScimMutation::Reject);
                 }
-                let value = transform(current.clone(), conditional)?;
-                Ok(ScimMutation::Replace(value))
+                match transform(current.clone(), conditional) {
+                    Ok(value) => Ok(ScimMutation::Replace(value)),
+                    Err(WriteError::Other(error)) => Err(error),
+                    Err(error) => {
+                        *rejection = Some(error);
+                        Ok(ScimMutation::Reject)
+                    }
+                }
             }),
         )
-        .await?
-        .ok_or_else(|| {
-            if conditional {
-                WriteError::PreconditionFailed
-            } else {
-                QidError::NotFound {
-                    resource: "scim user".to_string(),
-                }
-                .into()
+        .await?;
+    result.ok_or_else(|| {
+        if let Some(error) = rejected {
+            return error;
+        }
+        if conditional {
+            WriteError::PreconditionFailed
+        } else {
+            QidError::NotFound {
+                resource: "scim user".to_string(),
             }
-        })
+            .into()
+        }
+    })
 }
 
 pub(super) fn user_version<R: Repository>(state: &SharedState<R>, user: &ScimUser) -> String {

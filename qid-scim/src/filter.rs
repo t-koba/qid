@@ -34,6 +34,72 @@ pub fn parse_eq_filter<'a>(
     Ok(EqFilter { attribute, value })
 }
 
+/// PATCH supports one typed equality selector on a known multi-valued attribute.
+pub(crate) struct ValuePath<'a> {
+    selector: EqFilter<'a>,
+    pub(crate) subattribute: Option<(&'a str, &'a str)>,
+}
+
+impl ValuePath<'_> {
+    pub(crate) fn matches(&self, item: &serde_json::Value) -> bool {
+        let Some(value) = item.get(self.selector.attribute) else {
+            return false;
+        };
+        match &self.selector.value {
+            EqFilterValue::String(expected) => value.as_str().is_some_and(|actual| {
+                if actual.is_ascii() && expected.is_ascii() {
+                    actual.eq_ignore_ascii_case(expected)
+                } else {
+                    actual.to_lowercase() == *expected
+                }
+            }),
+            EqFilterValue::Bool(expected) => value.as_bool() == Some(*expected),
+        }
+    }
+}
+
+pub(crate) fn parse_value_path<'a>(
+    path: &str,
+    attribute: &str,
+    fields: &'a [(&str, &str)],
+) -> QidResult<ValuePath<'a>> {
+    let invalid = || QidError::BadRequest {
+        message: "unsupported SCIM PATCH value path".into(),
+    };
+    let (_, tail) = path
+        .split_once('[')
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case(attribute))
+        .ok_or_else(invalid)?;
+    // A quoted selector value can itself contain closing brackets. The last
+    // bracket must terminate the selector; the filter parser checks its content.
+    let (filter, suffix) = tail.rsplit_once(']').ok_or_else(invalid)?;
+    let field = |name: &str| {
+        fields
+            .iter()
+            .copied()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+    };
+    let subattribute = match suffix {
+        "" => None,
+        _ => Some(
+            suffix
+                .strip_prefix('.')
+                .and_then(field)
+                .ok_or_else(invalid)?,
+        ),
+    };
+    let ((attribute, ty), value) = parse_eq_filter_with(filter, field)?;
+    let value = match (ty, value) {
+        ("string", EqFilterValue::String(s)) => EqFilterValue::String(s.to_lowercase()),
+        ("boolean", value @ EqFilterValue::Bool(_)) => value,
+        _ => return Err(invalid()),
+    };
+    Ok(ValuePath {
+        selector: EqFilter { attribute, value },
+        subattribute,
+    })
+}
+
 fn parse_eq_filter_with<'a, A>(
     filter: &'a str,
     field: impl FnOnce(&'a str) -> Option<A>,

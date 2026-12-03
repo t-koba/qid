@@ -1233,6 +1233,24 @@ async fn scim_schema_discovery_advertises_only_supported_schemas() {
         }),
         "built-in enterprise extension stays advertised"
     );
+    let members = schemas["Resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|schema| schema["id"] == "urn:ietf:params:scim:schemas:core:2.0:Group")
+        .unwrap()["attributes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|attribute| attribute["name"] == "members")
+        .unwrap();
+    assert_eq!(
+        members["subAttributes"],
+        serde_json::json!([{
+            "name": "value", "type": "string", "multiValued": false, "required": false,
+            "caseExact": false, "mutability": "immutable"
+        }])
+    );
 }
 
 async fn assert_scim_discovery_not_found(app: &Router, path: &str, realm: &str) {
@@ -3009,6 +3027,229 @@ async fn version_test_get(app: &Router, path: &str) -> serde_json::Value {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     response_json(response).await
+}
+
+#[tokio::test]
+async fn scim_patch_value_path_edits_selected_emails_in_order() {
+    use serde_json::json;
+
+    let app = setup().await;
+    let response = realm_request(
+        &app,
+        Method::POST,
+        "Users",
+        "corp",
+        json!({
+            "userName": "filtered-emails",
+            "emails": [
+                {"value": "first@example.test", "type": "work"},
+                {"value": "second@example.test", "type": "WORK"},
+                {"value": "home@example.test", "display": "Home", "primary": true},
+                {"value": "OLD@example.test", "display": "Superseded"},
+                {"value": "drop@example.test", "primary": false}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = response_json(response).await;
+    let path = format!("Users/{}", created["id"].as_str().unwrap());
+    let response = realm_request(&app, Method::PATCH, &path, "corp", json!({"Operations": [
+        {"op": "replace", "path": r#"emails[type eq "WoRk"].display"#, "value": "Équipe ] and \"Team\""},
+        {"op": "remove", "path": "emails[primary eq false]"},
+        {"op": "replace", "path": r#"emails[display eq "équipe ] AND \"team\""].primary"#, "value": true},
+        {"op": "remove", "path": "emails[primary eq true].display"},
+        {"op": "replace", "path": r#"emails[value eq "old@example.test"]"#, "value": {"value": "new@example.test"}}
+    ]})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let patched = response_json(response).await;
+    assert_eq!(
+        patched["emails"],
+        json!([
+            {"value": "first@example.test", "type": "work", "display": "Équipe ] and \"Team\"", "primary": false},
+            {"value": "second@example.test", "type": "WORK", "primary": true},
+            {"value": "home@example.test", "display": "Home", "primary": false},
+            {"value": "new@example.test"}
+        ])
+    );
+    assert_ne!(patched["meta"]["version"], created["meta"]["version"]);
+    let response = realm_request(
+        &app,
+        Method::PATCH,
+        &path,
+        "corp",
+        json!({"Operations": [
+            {"op": "remove", "path": r#"emails[value eq "missing@example.test"].display"#}
+        ]}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_json(response).await, patched);
+}
+
+#[tokio::test]
+async fn scim_patch_value_path_rejects_invalid_or_missing_email_targets_atomically() {
+    use serde_json::json;
+
+    let app = setup().await;
+    let response = realm_request(&app, Method::POST, "Users", "corp", json!({
+        "userName": "atomic-filtered-emails", "emails": [{"value": "keep@example.test", "type": "work"}]
+    })).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = response_json(response).await;
+    let id = created["id"].as_str().unwrap();
+    let path = format!("/scim/v2/Users/{id}");
+    let version = &created["meta"]["version"];
+    let remove = json!({"op": "remove", "path": r#"emails[value eq "keep@example.test"]"#});
+    let mut rejected = vec![
+        (
+            json!({"op": "replace", "path": r#"emails[type eq "work"].primary"#, "value": "true"}),
+            false,
+        ),
+        (
+            json!({"op": "replace", "path": r#"emails[type eq "work"]"#, "value": [{"value": "other@example.test"}]}),
+            false,
+        ),
+        (
+            json!({"op": "add", "path": r#"emails[type eq "work"]"#, "value": {"value": "other@example.test"}}),
+            false,
+        ),
+        (
+            json!({"op": "replace", "path": r#"emails[value eq "keep@example.test"]"#, "value": {"value": "new@example.test"}}),
+            true,
+        ),
+        (
+            json!({"op": "replace", "path": "emails[primary eq true].display", "value": "Missing"}),
+            true,
+        ),
+    ];
+    rejected.extend(
+        [
+            r#"emails[type eq "work""#,
+            r#"emails[type eq "work"][primary eq false]"#,
+            r#"emails[type eq "work" and value eq "keep@example.test"]"#,
+            r#"emails[type ne "home"]"#,
+            r#"emails[unknown eq "work"]"#,
+            r#"emails[type eq "work"].unknown"#,
+            r#"emails[primary eq "true"]"#,
+            "emails[type eq false]",
+            r#"name[value eq "keep@example.test"]"#,
+        ]
+        .into_iter()
+        .map(|path| (json!({"op": "remove", "path": path}), false)),
+    );
+    for (operation, no_target) in rejected {
+        let first_op = if no_target {
+            remove.clone()
+        } else {
+            json!({"op": "replace", "path": "userName", "value": "must-not-persist"})
+        };
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(&path)
+                    .header("Content-Type", "application/json")
+                    .header(IF_MATCH, version.as_str().unwrap())
+                    .body(Body::from(
+                        json!({"Operations": [first_op, operation]}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{operation}");
+        let error = response_json(response).await;
+        if no_target {
+            assert_eq!(
+                error["schemas"],
+                json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+            );
+            assert_eq!(error["status"], "400");
+            assert_eq!(error["scimType"], "noTarget");
+        } else {
+            assert_ne!(error["scimType"], "noTarget");
+        }
+        assert_eq!(get_json(&app, &path, None).await, created);
+    }
+
+    let response = version_test_bulk(&app, json!({"Operations": [{
+        "method": "PATCH", "path": format!("/Users/{id}"), "version": version,
+        "data": {"Operations": [remove, {"op": "replace", "path": r#"emails[type eq "work"].display"#, "value": "Missing"}]}
+    }]})).await;
+    assert_eq!(response["Operations"][0]["status"], "400");
+    assert_eq!(
+        response["Operations"][0]["response"]["scimType"],
+        "noTarget"
+    );
+    assert_eq!(get_json(&app, &path, None).await, created);
+}
+
+#[tokio::test]
+async fn scim_patch_value_path_removes_only_whole_group_members() {
+    use serde_json::json;
+
+    let app = setup().await;
+    let response = realm_request(&app, Method::POST, "Groups", "corp", json!({
+        "displayName": "filtered-members", "members": [{"value": "MATCH"}, {"value": "Match"}, {"value": "keep"}]
+    })).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = response_json(response).await;
+    let id = created["id"].as_str().unwrap();
+    let path = format!("Groups/{id}");
+    for (op, path_suffix) in [
+        ("replace", ""),
+        ("replace", ".value"),
+        ("add", ""),
+        ("remove", ".value"),
+    ] {
+        let selector = format!(r#"members[value eq "match"]{path_suffix}"#);
+        let response = realm_request(&app, Method::PATCH, &path, "corp", json!({"Operations": [
+            {"op": op, "path": selector, "value": if path_suffix.is_empty() { json!({"value": "other"}) } else { json!("other") }}
+        ]})).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "{op} {selector}"
+        );
+    }
+    for invalid in [r#"members[display eq "match"]"#, "members[value eq true]"] {
+        let response = realm_request(
+            &app,
+            Method::PATCH,
+            &path,
+            "corp",
+            json!({"Operations": [
+                {"op": "remove", "path": invalid}
+            ]}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{invalid}");
+    }
+    let response = version_test_bulk(
+        &app,
+        json!({"Operations": [{
+            "method": "PATCH", "path": format!("/{path}"), "version": created["meta"]["version"],
+            "data": {"Operations": [{"op": "remove", "path": r#"members[value eq "match"]"#}]}
+        }]}),
+    )
+    .await;
+    assert_eq!(response["Operations"][0]["status"], "200");
+    let patched = &response["Operations"][0]["response"];
+    assert_eq!(patched["members"], json!([{"value": "keep"}]));
+    let response = realm_request(
+        &app,
+        Method::PATCH,
+        &path,
+        "corp",
+        json!({"Operations": [
+            {"op": "remove", "path": r#"members[value eq "match"]"#}
+        ]}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_json(response).await, *patched);
 }
 
 #[tokio::test]

@@ -1,5 +1,9 @@
 //! Conditional SCIM writes: match policy stays outside storage.
-use axum::response::{IntoResponse, Response};
+use axum::{
+    Json,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use qid_core::error::QidError;
 
 pub(super) type WriteResult<T> = Result<T, WriteError>;
@@ -7,6 +11,7 @@ pub(super) type WriteResult<T> = Result<T, WriteError>;
 #[derive(Debug)]
 pub(super) enum WriteError {
     PreconditionFailed,
+    NoTarget,
     Other(QidError),
 }
 
@@ -20,13 +25,22 @@ impl WriteError {
     pub(super) fn status_code(&self) -> u16 {
         match self {
             Self::PreconditionFailed => 412,
+            Self::NoTarget => 400,
             Self::Other(error) => error.status_code(),
+        }
+    }
+
+    pub(super) fn scim_type(&self) -> Option<&'static str> {
+        match self {
+            Self::NoTarget => Some("noTarget"),
+            _ => None,
         }
     }
 
     pub(super) fn message(&self) -> String {
         match self {
             Self::PreconditionFailed => "SCIM resource version mismatch".to_string(),
+            Self::NoTarget => "SCIM PATCH value path matched no records".to_string(),
             Self::Other(error) => error.message(),
         }
     }
@@ -36,6 +50,15 @@ impl IntoResponse for WriteError {
     fn into_response(self) -> Response {
         match self {
             Self::PreconditionFailed => crate::response::precondition_failed(&self.message()),
+            Self::NoTarget => (
+                StatusCode::BAD_REQUEST,
+                Json(crate::response::scim_error_body(
+                    "400",
+                    &self.message(),
+                    self.scim_type(),
+                )),
+            )
+                .into_response(),
             Self::Other(error) => qid_http::error_response(error),
         }
     }

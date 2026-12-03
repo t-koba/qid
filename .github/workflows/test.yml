@@ -160,6 +160,8 @@ jobs:
       - name: Install the pinned independent JWT verifier
         run: python3 -m pip install -r ci/rfc9701-introspection/requirements.txt
       - name: Check exact RFC 9701 verifier test selection
+        env:
+          RUSTFLAGS: "-D warnings"
         shell: bash
         run: |
           set -euo pipefail

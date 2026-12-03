@@ -14,7 +14,7 @@ EOF
 cat >"${work}/target/debug/qidc" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-case "${QID_CONFIG_CHECK_FAKE_MODE:-success}" in
+case "${QID_CONFIG_CHECK_FAKE_MODE:-}" in
   error)
     printf '%s\n' '{"status":"error","summary":{"errors":2},"diagnostic":"REPORT_SHOULD_NOT_BE_DUMPED"}'
     exit 1
@@ -22,8 +22,25 @@ case "${QID_CONFIG_CHECK_FAKE_MODE:-success}" in
   no-report)
     exit 1
     ;;
-  success)
-    printf '%s\n' '{"status":"ok","summary":{"errors":0}}'
+  malformed)
+    printf '%s\n' '{"status":'
+    exit 1
+    ;;
+  missing-summary)
+    printf '%s\n' '{}'
+    ;;
+  string-count)
+    printf '%s\n' '{"status":"ok","summary":{"errors":"0"}}'
+    ;;
+  negative-count)
+    printf '%s\n' '{"status":"ok","summary":{"errors":-1}}'
+    ;;
+  boolean-count)
+    printf '%s\n' '{"status":"ok","summary":{"errors":false}}'
+    ;;
+  unknown-status)
+    printf '%s\n' '{"status":"SYNTHETIC_STATUS_MARKER","summary":{"errors":0}}'
+    exit 1
     ;;
   *)
     echo "unknown fake mode" >&2
@@ -46,20 +63,29 @@ run_checker() {
   printf '%s' "${result}"
 }
 
-status="$(run_checker error "${work}/error.log")"
-[[ "${status}" == 1 ]]
-grep -Fq "config/qid.example.yaml: qidc check reported status='error' errors=2 exit=1" "${work}/error.log"
-if grep -Fq 'REPORT_SHOULD_NOT_BE_DUMPED' "${work}/error.log"; then
-  echo "config report contents leaked to output" >&2
-  exit 1
-fi
+assert_failure() {
+  local mode="$1" expected="$2" status output
+  output="${work}/${mode}.log"
+  status="$(run_checker "${mode}" "${output}")"
+  [[ "${status}" == 1 ]]
+  grep -Fq "${expected}" "${output}"
+  if grep -Fq 'REPORT_SHOULD_NOT_BE_DUMPED' "${output}" || \
+    grep -Fq 'SYNTHETIC_STATUS_MARKER' "${output}"; then
+    echo "config report contents leaked to output" >&2
+    exit 1
+  fi
+  if grep -Fq 'Traceback' "${output}"; then
+    echo "invalid config report produced a traceback" >&2
+    exit 1
+  fi
+}
 
-status="$(run_checker no-report "${work}/no-report.log")"
-[[ "${status}" == 1 ]]
-grep -Fq "config/qid.example.yaml: qidc check exited with status 1 without a valid JSON report" "${work}/no-report.log"
-if grep -Fq 'Traceback' "${work}/no-report.log"; then
-  echo "invalid config report produced a traceback" >&2
-  exit 1
-fi
-
-echo "config sample checker reports nonzero and missing-report failures safely"
+assert_failure error "config/qid.example.yaml: qidc check reported status=error errors=2 exit=1"
+assert_failure no-report "config/qid.example.yaml: qidc check exited with status 1 without a valid JSON report"
+assert_failure malformed "config/qid.example.yaml: qidc check exited with status 1 without a valid JSON report"
+assert_failure missing-summary "config/qid.example.yaml: qidc check returned an invalid report (exit=0)"
+assert_failure string-count "config/qid.example.yaml: qidc check returned an invalid report (exit=0)"
+assert_failure negative-count "config/qid.example.yaml: qidc check returned an invalid report (exit=0)"
+assert_failure boolean-count "config/qid.example.yaml: qidc check returned an invalid report (exit=0)"
+assert_failure unknown-status "config/qid.example.yaml: qidc check returned an invalid report (exit=1)"
+echo "config sample checker validates failure reports safely"

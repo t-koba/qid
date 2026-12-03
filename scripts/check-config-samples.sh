@@ -112,18 +112,23 @@ rel, path, exit_text = sys.argv[1:]
 try:
     with open(path, "r", encoding="utf-8") as handle:
         report = json.load(handle)
-    status = report.get("status")
-    errors = int(report.get("summary", {}).get("errors", 0))
-except (OSError, TypeError, ValueError, AttributeError):
+except (OSError, ValueError):
     print(
         f"{rel}: qidc check exited with status {exit_text} without a valid JSON report",
         file=sys.stderr,
     )
     sys.exit(1)
 
+status = report.get("status") if isinstance(report, dict) else None
+summary = report.get("summary") if isinstance(report, dict) else None
+errors = summary.get("errors") if isinstance(summary, dict) else None
+if status not in ("ok", "warning", "error") or type(errors) is not int or errors < 0:
+    print(f"{rel}: qidc check returned an invalid report (exit={exit_text})", file=sys.stderr)
+    sys.exit(1)
+
 if status == "error" or errors > 0 or exit_text != "0":
     print(
-        f"{rel}: qidc check reported status={status!r} errors={errors} exit={exit_text}",
+        f"{rel}: qidc check reported status={status} errors={errors} exit={exit_text}",
         file=sys.stderr,
     )
     sys.exit(1)

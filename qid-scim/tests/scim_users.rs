@@ -1592,41 +1592,467 @@ async fn post_user(app: &Router, body: &str) -> (StatusCode, serde_json::Value) 
 }
 
 #[test]
-fn scim_custom_schemas_are_rejected_by_config_validation() {
-    fn single_realm_config() -> qid_core::config::QidConfig {
-        let mut config = test_helpers::test_config();
-        config.realms[0].id = "corp".to_string();
-        config.realms[0].issuer = "https://id.example.com/realms/corp".to_string();
-        config.realms.truncate(1);
-        config
+fn scim_custom_schema_config_rejects_ambiguous_or_unsupported_definitions() {
+    let mut config = scim_test_config();
+    config.realms.truncate(1);
+    config.realms[0].issuer = "https://id.example.com/realms/corp".into();
+    config.realms[0].protocols.scim.enabled = true;
+    let valid = custom_schema(CUSTOM_URN, "Custom", "customAttr");
+    config.realms[0].protocols.scim.custom_schemas = vec![valid.clone()];
+    config.validate().unwrap();
+
+    // Disabled protocol configuration is still validated.
+    config.realms[0].protocols.scim.enabled = false;
+    let mut invalid = Vec::new();
+    for id in [
+        "urn:x:bad",
+        "urn:example:",
+        "urn:example:bad%q",
+        CORE_USER_SCHEMA,
+        ENTERPRISE_USER_SCHEMA,
+    ] {
+        invalid.push((
+            vec![custom_schema(id, "Custom", "customAttr")],
+            "schema URN",
+        ));
     }
-    let mut enabled = single_realm_config();
-    enabled.realms[0].protocols.scim.enabled = true;
-    enabled.realms[0].protocols.scim.custom_schemas =
-        vec![custom_schema(CUSTOM_URN, "Custom", "customAttr")];
-    let err = enabled.validate().unwrap_err().to_string();
-    assert!(
-        err.contains("custom_schemas are unsupported"),
-        "unexpected error: {err}"
+    invalid.push((
+        vec![
+            valid.clone(),
+            custom_schema(&CUSTOM_URN.to_ascii_uppercase(), "Duplicate", "ok"),
+        ],
+        "schema URN",
+    ));
+    invalid.push((
+        vec![
+            valid.clone(),
+            custom_schema(&format!("{CUSTOM_URN}:customAttr"), "Collision", "ok"),
+        ],
+        "attribute path",
+    ));
+    invalid.push((vec![custom_schema(CUSTOM_URN, " ", "ok")], "schema name"));
+    invalid.push((
+        vec![custom_schema(CUSTOM_URN, "Custom", "invalid.name")],
+        "attribute name",
+    ));
+    let mut duplicate = valid.clone();
+    duplicate
+        .attributes
+        .push(qid_core::config::CustomScimAttributeConfig {
+            name: "CUSTOMATTR".into(),
+            ..valid.attributes[0].clone()
+        });
+    invalid.push((vec![duplicate], "attribute name"));
+    for (field, value, detail) in [
+        ("type", "complex", "subattributes"),
+        ("type", "number", "type"),
+        ("mutability", "ignored", "mutability"),
+        ("returned", "ignored", "returned"),
+        ("mutability", "writeOnly", "returned"),
+    ] {
+        let mut schema = valid.clone();
+        let attr = &mut schema.attributes[0];
+        *match field {
+            "type" => &mut attr.r#type,
+            "mutability" => &mut attr.mutability,
+            _ => &mut attr.returned,
+        } = value.into();
+        invalid.push((vec![schema], detail));
+    }
+    for (schemas, detail) in invalid {
+        config.realms[0].protocols.scim.custom_schemas = schemas;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains(detail), "{detail}: {error}");
+    }
+}
+
+async fn custom_user_request(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    data: serde_json::Value,
+    version: Option<&str>,
+    expected: StatusCode,
+) -> (Option<String>, serde_json::Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/scim+json");
+    if let Some(version) = version {
+        request = request.header(IF_MATCH, version);
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::from(data.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let etag = response
+        .headers()
+        .get(ETAG)
+        .map(|value| value.to_str().unwrap().to_owned());
+    let body = response_json(response).await;
+    assert_eq!(status, expected, "{body}");
+    (etag, body)
+}
+
+async fn setup_custom_users(
+    schema: qid_core::config::CustomScimSchemaConfig,
+) -> (Router, Arc<FileRepository>, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("qid-scim-custom-{}", ulid::Ulid::new()));
+    let repo = Arc::new(
+        FileRepository::new(dir.join("store.json").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    repo.migrate().await.unwrap();
+    let mut config = scim_test_config();
+    config.realms[0].protocols.scim.custom_schemas = vec![schema];
+    let signer = Arc::new(LocalSigner::from_secret("test", b"test-secret-for-tests"));
+    let app = qid_scim::scim_routes().with_state(Arc::new(
+        SharedState::new(config, repo.clone(), signer, serde_json::json!({})).unwrap(),
+    ));
+    (app, repo, dir)
+}
+
+#[tokio::test]
+async fn configured_custom_user_extensions_round_trip_and_obey_metadata() {
+    use serde_json::{Value, json};
+    const USERS: &str = "/scim/v2/Users";
+    let mut schema = custom_schema(CUSTOM_URN, "Custom", "label");
+    schema.attributes[0].required = true;
+    schema.attributes[0].case_exact = true;
+    for (name, ty, multi, mutability, returned) in [
+        ("badges", "integer", true, "", ""),
+        ("enabled", "boolean", false, "", "always"),
+        ("score", "decimal", false, "", ""),
+        ("expires", "dateTime", false, "", ""),
+        ("picture", "binary", false, "", ""),
+        ("link", "reference", false, "", ""),
+        ("key", "string", false, "immutable", ""),
+        ("memo", "string", false, "", "request"),
+        ("secret", "string", false, "writeOnly", ""),
+    ] {
+        schema
+            .attributes
+            .push(qid_core::config::CustomScimAttributeConfig {
+                name: name.into(),
+                r#type: ty.into(),
+                multi_valued: multi,
+                required: false,
+                case_exact: false,
+                mutability: mutability.into(),
+                returned: returned.into(),
+            });
+    }
+    let (app, repo, dir) = setup_custom_users(schema).await;
+    let other_scope = app
+        .clone()
+        .layer(axum::Extension(qid_scim::ScimRequestContext {
+            realm_id: "other".into(),
+        }));
+    let (_, discovery) = custom_user_request(
+        &app,
+        Method::GET,
+        "/scim/v2/Schemas",
+        Value::Null,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let found = discovery["Resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == CUSTOM_URN)
+        .unwrap();
+    assert_eq!(
+        found["attributes"][0],
+        json!({"name": "label", "type": "string", "multiValued": false, "caseExact": true, "required": true, "mutability": "readWrite", "returned": "default"})
+    );
+    let (_, types) = custom_user_request(
+        &app,
+        Method::GET,
+        "/scim/v2/ResourceTypes",
+        Value::Null,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        types["Resources"][0]["schemaExtensions"][1],
+        json!({"schema": CUSTOM_URN, "required": false})
+    );
+    let (_, other_discovery) = custom_user_request(
+        &other_scope,
+        Method::GET,
+        "/scim/v2/Schemas?realm=corp",
+        Value::Null,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(!other_discovery.to_string().contains(CUSTOM_URN));
+
+    let create = json!({"userName": "custom", "schemas": [CORE_USER_SCHEMA, CUSTOM_URN],
+        (CUSTOM_URN.to_ascii_uppercase()): {"LABEL": "Ops", "badges": [1, 2], "enabled": false, "score": 2.5,
+          "expires": "2031-01-02T03:04:05Z", "picture": "-w", "link": "/Users/123", "key": "once",
+          "secret": "private", "memo": "by request"}, (ENTERPRISE_USER_SCHEMA): {"department": "Engineering"}});
+    custom_user_request(
+        &other_scope,
+        Method::POST,
+        USERS,
+        create.clone(),
+        None,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let (tag, created) =
+        custom_user_request(&app, Method::POST, USERS, create, None, StatusCode::CREATED).await;
+    let tag = tag.unwrap();
+    let id = created["id"].as_str().unwrap();
+    let uri = format!("{USERS}/{id}");
+    assert_eq!(
+        created["schemas"],
+        json!([CORE_USER_SCHEMA, ENTERPRISE_USER_SCHEMA, CUSTOM_URN])
+    );
+    assert_eq!(created["meta"]["version"], tag);
+    assert_eq!(created[CUSTOM_URN]["memo"], "by request");
+    assert!(created[CUSTOM_URN].get("secret").is_none());
+    let (_, full) =
+        custom_user_request(&app, Method::GET, &uri, Value::Null, None, StatusCode::OK).await;
+    assert_eq!(
+        full[CUSTOM_URN],
+        json!({"label": "Ops", "badges": [1, 2], "enabled": false, "score": 2.5,
+          "expires": "2031-01-02T03:04:05Z", "picture": "-w", "link": "/Users/123", "key": "once"})
+    );
+    let (_, selected) = custom_user_request(&app, Method::GET, &format!("{uri}?attributes={CUSTOM_URN}:memo,{CUSTOM_URN}:secret&excludedAttributes={CUSTOM_URN}:enabled"), Value::Null, None, StatusCode::OK).await;
+    assert_eq!(
+        selected[CUSTOM_URN],
+        json!({"memo": "by request", "enabled": false})
     );
 
-    let mut disabled = single_realm_config();
-    disabled.realms[0].protocols.scim.enabled = false;
-    disabled.realms[0].protocols.scim.custom_schemas =
-        vec![custom_schema(CUSTOM_URN, "Custom", "customAttr")];
-    let err = disabled.validate().unwrap_err().to_string();
-    assert!(
-        err.contains("custom_schemas are unsupported"),
-        "disabled realms must also fail: {err}"
+    // Configured attribute filters fail closed, not as empty/unfiltered pages.
+    custom_user_request(
+        &app,
+        Method::GET,
+        &format!("{USERS}?filter={CUSTOM_URN}:label%20eq%20%22Ops%22"),
+        Value::Null,
+        None,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let (_, list) =
+        custom_user_request(&app, Method::GET, USERS, Value::Null, None, StatusCode::OK).await;
+    assert_eq!(list["Resources"][0], full);
+
+    for extension in [
+        json!({"badges": [1]}),
+        json!({"label": "x", "badges": [1.5]}),
+        json!({"label": "x", "enabled": "true"}),
+        json!({"label": "x", "expires": "2025-02-30T00:00:00Z"}),
+        json!({"label": "x", "picture": "%%%"}),
+        json!({"label": "x", "link": "http://"}),
+        json!({"label": "x", "other": "unknown"}),
+        json!({"label": "x", "LABEL": "duplicate"}),
+        json!(["positionally invalid"]),
+        Value::Null,
+    ] {
+        custom_user_request(
+            &app,
+            Method::POST,
+            USERS,
+            json!({"userName": "not-created", (CUSTOM_URN): extension}),
+            None,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    for path in [format!("{CUSTOM_URN}:label"), CUSTOM_URN.into()] {
+        custom_user_request(&app, Method::PATCH, &uri, json!({"Operations": [
+            {"op": "replace", "path": "userName", "value": "not-committed"}, {"op": "remove", "path": path}
+        ]}), Some(&tag), StatusCode::BAD_REQUEST).await;
+    }
+    custom_user_request(
+        &app,
+        Method::PUT,
+        &uri,
+        json!({"userName": "not-committed", (CUSTOM_URN): {"label": "Ops", "key": "changed"}}),
+        Some(&tag),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+
+    let (updated_tag, updated) = custom_user_request(
+        &app,
+        Method::PATCH,
+        &uri,
+        json!({"Operations": [
+            {"op": "add", "path": format!("{CUSTOM_URN}:badges"), "value": [3]},
+            {"op": "replace", "value": {(CUSTOM_URN): {"memo": "explicit edit"}}},
+            {"op": "remove", "path": format!("{CUSTOM_URN}:score")}
+        ]}),
+        Some(&tag),
+        StatusCode::OK,
+    )
+    .await;
+    let updated_tag = updated_tag.unwrap();
+    assert_ne!(tag, updated_tag);
+    assert_eq!(updated["userName"], "custom");
+    assert_eq!(updated[CUSTOM_URN]["badges"], json!([1, 2, 3]));
+    assert_eq!(updated[CUSTOM_URN]["memo"], "explicit edit");
+    assert!(updated[CUSTOM_URN].get("score").is_none());
+
+    let (_, bulk) = custom_user_request(&app, Method::POST, "/scim/v2/Bulk", json!({"failOnErrors": 0, "Operations": [
+        {"method": "PUT", "path": format!("/Users/{id}"), "version": tag, "data": {"userName": "stale"}},
+        {"method": "PUT", "path": format!("/Users/{id}"), "version": updated_tag,
+            "data": {"userName": "custom", (CUSTOM_URN): {"label": "Platform"}}},
+        {"method": "PATCH", "path": format!("/Users/{id}"), "data": {"Operations": [
+            {"op": "replace", "path": format!("{CUSTOM_URN}:secret"), "value": "new private value"}]}},
+        {"method": "POST", "path": "/Users", "data": {"userName": "other", (CUSTOM_URN): {"label": "new"}}}
+    ]}), None, StatusCode::OK).await;
+    let operations = bulk["Operations"].as_array().unwrap();
+    assert_eq!(
+        operations
+            .iter()
+            .map(|op| op["status"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["412", "200", "200", "201"]
     );
-    assert!(
-        !err.contains(CUSTOM_URN),
-        "config error must not echo values: {err}"
+    assert_ne!(
+        operations[1]["response"]["meta"]["version"],
+        operations[2]["response"]["meta"]["version"]
+    );
+    let attrs = &operations[2]["response"][CUSTOM_URN];
+    assert_eq!(attrs["label"], "Platform");
+    assert_eq!(attrs["badges"], json!([1, 2, 3]));
+    assert!(attrs.get("secret").is_none());
+    let stored = repo.get_scim_user(id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.custom_attributes[&CUSTOM_URN.to_ascii_lowercase()]["secret"],
+        "new private value"
+    );
+    drop((app, other_scope, repo));
+    let reopened = FileRepository::new(dir.join("store.json").to_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(reopened.get_scim_user(id).await.unwrap(), Some(stored));
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn custom_user_writes_validate_required_and_read_only_attributes() {
+    use serde_json::{Value, json};
+    const USERS: &str = "/scim/v2/Users";
+    let mut schema = custom_schema(CUSTOM_URN, "Custom", "label");
+    schema.attributes[0].required = true;
+    let mut server = custom_schema(CUSTOM_URN, "Custom", "server")
+        .attributes
+        .remove(0);
+    server.mutability = "readOnly".into();
+    schema.attributes.push(server);
+    let (app, repo, dir) = setup_custom_users(schema).await;
+
+    let (_, created) = custom_user_request(
+        &app,
+        Method::POST,
+        USERS,
+        json!({"userName": "custom", (CUSTOM_URN): {"label": "Ops", "SERVER": 123}}),
+        None,
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(created[CUSTOM_URN], json!({"label": "Ops"}));
+    let id = created["id"].as_str().unwrap();
+    let uri = format!("{USERS}/{id}");
+    let mut stored = repo.get_scim_user(id).await.unwrap().unwrap();
+    let attrs = stored
+        .custom_attributes
+        .get_mut(&CUSTOM_URN.to_ascii_lowercase())
+        .unwrap();
+    assert_eq!(attrs.insert("server".into(), json!("owned")), None);
+    repo.update_scim_user(&stored).await.unwrap();
+
+    let (tag, preserved) = custom_user_request(
+        &app,
+        Method::PUT,
+        &uri,
+        json!({"userName": "custom"}),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        preserved[CUSTOM_URN],
+        json!({"label": "Ops", "server": "owned"})
     );
 
-    single_realm_config()
-        .validate()
-        .expect("empty custom_schemas stays valid");
+    let (tag, updated) = custom_user_request(
+        &app,
+        Method::PUT,
+        &uri,
+        json!({"userName": "custom", (CUSTOM_URN): {"label": "Platform", "server": "forged"}}),
+        tag.as_deref(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        updated[CUSTOM_URN],
+        json!({"label": "Platform", "server": "owned"})
+    );
+    let stored = repo.get_scim_user(id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.custom_attributes[&CUSTOM_URN.to_ascii_lowercase()]["server"],
+        "owned"
+    );
+
+    for body in [
+        json!({"userName": "not-committed", (CUSTOM_URN): {}}),
+        json!({"userName": "not-committed", "schemas": [CORE_USER_SCHEMA, CUSTOM_URN]}),
+    ] {
+        let (_, error) = custom_user_request(
+            &app,
+            Method::PUT,
+            &uri,
+            body,
+            tag.as_deref(),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(
+            error["error"],
+            "bad request: missing required SCIM custom attribute"
+        );
+    }
+    let server_path = format!("{CUSTOM_URN}:server");
+    for op in [
+        json!({"op": "replace", "path": server_path, "value": "forged"}),
+        json!({"op": "remove", "path": server_path}),
+        json!({"op": "add", "value": {(CUSTOM_URN): {"server": "forged"}}}),
+        json!({"op": "replace", "path": CUSTOM_URN, "value": {"label": "not-committed"}}),
+    ] {
+        let (_, error) = custom_user_request(
+            &app,
+            Method::PATCH,
+            &uri,
+            json!({"Operations": [op]}),
+            tag.as_deref(),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(
+            error["error"],
+            "bad request: SCIM custom attribute is not mutable"
+        );
+    }
+    assert_eq!(repo.get_scim_user(id).await.unwrap(), Some(stored));
+    assert_eq!(
+        custom_user_request(&app, Method::GET, &uri, Value::Null, None, StatusCode::OK).await,
+        (tag, updated)
+    );
+    drop((app, repo));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
@@ -2889,6 +3315,7 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
             name_json: json!({}),
             emails_json: json!([]),
             enterprise_json: enterprise,
+            custom_attributes: Default::default(),
             directory_provider_id: None,
             deprovisioned_at: None,
             active: id != "c",

@@ -1,4 +1,20 @@
-use axum::{Json, response::IntoResponse};
+use axum::{
+    Json,
+    extract::{Extension, Query, State},
+    response::IntoResponse,
+};
+use qid_core::state::SharedState;
+use qid_storage::prelude::Repository;
+use std::sync::Arc;
+
+use super::custom;
+use crate::{ScimRequestContext, scoped_realm};
+
+#[derive(serde::Deserialize)]
+pub(crate) struct DiscoveryQuery {
+    #[serde(default = "super::default_realm")]
+    realm: String,
+}
 
 use crate::{
     CORE_DEVICE_SCHEMA, ENTERPRISE_USER_SCHEMA, RFC_9944_DEVICE_SCHEMA,
@@ -56,11 +72,14 @@ pub(crate) async fn service_provider_config() -> impl IntoResponse {
     }))
 }
 
-pub(crate) async fn schemas() -> impl IntoResponse {
+pub(crate) async fn schemas<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+    context: Option<Extension<ScimRequestContext>>,
+    Query(query): Query<DiscoveryQuery>,
+) -> impl IntoResponse {
     // Advertise only implemented subsets, not full RFC attribute sets.
-    // Custom schemas are rejected during configuration validation, so
-    // discovery cannot list extensions whose values are silently discarded.
-    let resources = vec![
+    let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm);
+    let mut resources = vec![
         serde_json::json!({
         "id": "urn:ietf:params:scim:schemas:core:2.0:User",
         "name": "User",
@@ -114,6 +133,16 @@ pub(crate) async fn schemas() -> impl IntoResponse {
             read_only_attr("createdAt", "integer", false, false),
             ]}),
     ];
+    resources.extend(custom::configured(&state, &realm).iter().map(|schema| {
+        let attributes = schema.attributes.iter().map(|attr| serde_json::json!({
+            "name": attr.name, "type": attr.r#type, "multiValued": attr.multi_valued,
+            "required": attr.required, "caseExact": attr.case_exact,
+            "mutability": attr.mutability(), "returned": attr.returned(),
+        })).collect::<Vec<_>>();
+        serde_json::json!({
+            "id": schema.id, "name": schema.name, "description": schema.description, "attributes": attributes,
+        })
+    }));
     Json(serde_json::json!({
         "schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"],
         "totalResults": resources.len(),
@@ -121,9 +150,19 @@ pub(crate) async fn schemas() -> impl IntoResponse {
     }))
 }
 
-pub(crate) async fn resource_types() -> impl IntoResponse {
-    let user_extensions =
+pub(crate) async fn resource_types<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+    context: Option<Extension<ScimRequestContext>>,
+    Query(query): Query<DiscoveryQuery>,
+) -> impl IntoResponse {
+    let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm);
+    let mut user_extensions =
         vec![serde_json::json!({"schema": ENTERPRISE_USER_SCHEMA, "required": false})];
+    user_extensions.extend(
+        custom::configured(&state, &realm)
+            .iter()
+            .map(|schema| serde_json::json!({"schema": schema.id, "required": false})),
+    );
     let device_extensions =
         vec![serde_json::json!({"schema": RFC_9944_DEVICE_SCHEMA, "required": false})];
     Json(serde_json::json!({

@@ -20,7 +20,7 @@ async fn exercise_cas(repo: &AnyRepository) {
         .await
         .unwrap();
     }
-    let user = ScimUser {
+    let mut user = ScimUser {
         id: "user".into(),
         realm_id: "corp".into(),
         external_id: None,
@@ -28,10 +28,13 @@ async fn exercise_cas(repo: &AnyRepository) {
         name_json: serde_json::json!({}),
         emails_json: serde_json::json!([]),
         enterprise_json: serde_json::json!({}),
+        custom_attributes: Default::default(),
         directory_provider_id: None,
         deprovisioned_at: None,
         active: true,
     };
+    user.custom_attributes =
+        serde_json::from_value(serde_json::json!({"urn:example:profile": {"badge": 7}})).unwrap();
     repo.create_scim_user(&user).await.unwrap();
     assert!(
         repo.delete_scim_user(&user.id, Some("other"))
@@ -196,6 +199,11 @@ async fn exercise_cas(repo: &AnyRepository) {
     lifecycle.name_json = serde_json::json!({"givenName": "Alice"});
     lifecycle.emails_json = serde_json::json!([{"value": "alice@example.com"}]);
     lifecycle.enterprise_json = serde_json::json!({"department": "Engineering"});
+    lifecycle
+        .custom_attributes
+        .get_mut("urn:example:profile")
+        .unwrap()
+        .insert("badge".into(), 8.into());
     lifecycle.directory_provider_id = Some("directory".into());
     lifecycle.deprovisioned_at = Some(1234);
     repo.update_scim_user(&lifecycle).await.unwrap();
@@ -455,6 +463,7 @@ fn scim_user(id: &str, realm: &str, user_name: &str) -> ScimUser {
         name_json: serde_json::json!({}),
         emails_json: serde_json::json!([]),
         enterprise_json: serde_json::json!({}),
+        custom_attributes: Default::default(),
         directory_provider_id: None,
         deprovisioned_at: None,
         active: true,

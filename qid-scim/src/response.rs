@@ -10,6 +10,7 @@ use axum::{
 };
 use base64::Engine;
 use qid_core::{
+    config::ScimProtocolConfig,
     error::{QidError, QidResult},
     models::{ScimGroup, ScimUser},
 };
@@ -35,7 +36,7 @@ pub fn encode_cursor(
     });
     let body =
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
-    let tag = compute_cursor_tag(secret, &body)?;
+    let tag = compute_scim_tag(secret, b"", &body)?;
     Ok(format!("{SCIM_CURSOR_PREFIX}{body}.{tag}"))
 }
 
@@ -47,7 +48,7 @@ pub fn decode_cursor(
     let body_and_tag = cursor.strip_prefix(SCIM_CURSOR_PREFIX)?;
     let (body, tag) = body_and_tag.split_once('.')?;
     if !qid_core::util::constant_time_eq(
-        compute_cursor_tag(secret, body).ok()?.as_bytes(),
+        compute_scim_tag(secret, b"", body).ok()?.as_bytes(),
         tag.as_bytes(),
     ) {
         return None;
@@ -77,12 +78,13 @@ pub struct CursorState {
 const SCIM_CURSOR_PREFIX: &str = "scim-cursor-v1-";
 const SCIM_CURSOR_VERSION: u64 = 1;
 
-fn compute_cursor_tag(secret: &[u8], body: &str) -> QidResult<String> {
+fn compute_scim_tag(secret: &[u8], domain: &[u8], body: &str) -> QidResult<String> {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).map_err(|error| QidError::Internal {
-        message: format!("SCIM cursor HMAC initialization failed: {error}"),
+        message: format!("SCIM HMAC initialization failed: {error}"),
     })?;
+    mac.update(domain);
     mac.update(body.as_bytes());
     let result = mac.finalize().into_bytes();
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(result))
@@ -100,9 +102,14 @@ pub fn filter_fingerprint(filter: Option<&str>) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&digest[..16])
 }
 
-pub(crate) fn scim_user_response(status: StatusCode, user: ScimUser) -> axum::response::Response {
-    let etag = scim_user_version(&user);
-    (status, [(ETAG, etag)], Json(scim_user(user))).into_response()
+pub(crate) fn scim_user_response(
+    status: StatusCode,
+    user: ScimUser,
+    protocol: Option<&ScimProtocolConfig>,
+    projection: &crate::inbound::custom::Projection,
+) -> axum::response::Response {
+    let (etag, value) = project_scim_user(user, protocol, projection);
+    (status, [(ETAG, etag)], Json(value)).into_response()
 }
 
 pub(crate) fn scim_group_response(
@@ -242,10 +249,25 @@ pub(crate) fn strip_stored_enterprise_marker(enterprise_json: &mut serde_json::V
     }
 }
 
-pub(crate) fn scim_user(user: ScimUser) -> serde_json::Value {
-    let version = scim_user_version(&user);
+pub(crate) fn scim_user(
+    user: ScimUser,
+    protocol: Option<&ScimProtocolConfig>,
+    projection: &crate::inbound::custom::Projection,
+) -> serde_json::Value {
+    project_scim_user(user, protocol, projection).1
+}
+
+fn project_scim_user(
+    user: ScimUser,
+    protocol: Option<&ScimProtocolConfig>,
+    projection: &crate::inbound::custom::Projection,
+) -> (String, serde_json::Value) {
+    let version = scim_user_version(&user, protocol);
+    let extensions = protocol
+        .map(|scim| projection.project(&scim.custom_schemas, &user))
+        .unwrap_or_default();
     let enterprise = projected_enterprise_json(&user);
-    let mut schemas = vec!["urn:ietf:params:scim:schemas:core:2.0:User"];
+    let mut schemas = vec![crate::inbound::CORE_USER_SCHEMA.to_owned()];
     let mut value = serde_json::json!({
         "id": user.id,
         "userName": user.user_name,
@@ -258,11 +280,15 @@ pub(crate) fn scim_user(user: ScimUser) -> serde_json::Value {
         value["externalId"] = serde_json::Value::String(external_id);
     }
     if enterprise.as_object().is_some_and(|obj| !obj.is_empty()) {
-        schemas.push(ENTERPRISE_USER_SCHEMA);
+        schemas.push(ENTERPRISE_USER_SCHEMA.to_owned());
         value[ENTERPRISE_USER_SCHEMA] = enterprise;
     }
+    for (schema, extension) in extensions {
+        value[&schema] = extension;
+        schemas.push(schema);
+    }
     value["schemas"] = serde_json::json!(schemas);
-    value
+    (version, value)
 }
 
 pub(crate) fn scim_group(group: ScimGroup) -> serde_json::Value {
@@ -280,7 +306,7 @@ pub(crate) fn scim_group(group: ScimGroup) -> serde_json::Value {
     value
 }
 
-pub(crate) fn scim_user_version(user: &ScimUser) -> String {
+pub(crate) fn scim_user_version(user: &ScimUser, protocol: Option<&ScimProtocolConfig>) -> String {
     let material = serde_json::json!({
         "id": user.id,
         "realm_id": user.realm_id,
@@ -291,6 +317,15 @@ pub(crate) fn scim_user_version(user: &ScimUser) -> String {
         "enterprise": projected_enterprise_json(user),
         "active": user.active
     });
+    // Include non-returned changes in the version, but do not expose an
+    // unkeyed guessing oracle for write-only values.
+    if !user.custom_attributes.is_empty()
+        && let Some(key) = protocol.and_then(|scim| scim.cursor_secret.as_deref())
+        && let Ok(body) = serde_json::to_string(&(&material, &user.custom_attributes))
+        && let Ok(tag) = compute_scim_tag(key.as_bytes(), b"qid-scim-user-version-v1\0", &body)
+    {
+        return format!("W/\"{tag}\"");
+    }
     weak_etag(&material)
 }
 
@@ -329,11 +364,12 @@ mod tests {
                 "source": "urn:qid:directory:ldap",
                 "department": "Platform",
             }),
+            custom_attributes: Default::default(),
             directory_provider_id: Some("ad-main".to_string()),
             deprovisioned_at: None,
             active: true,
         };
-        let body = scim_user(user);
+        let body = scim_user(user, None, &Default::default());
         assert_eq!(body["userName"], "alice@example.com");
         // Server-owned ownership stays out of the wire projection, even when set.
         assert!(body.get("directory_provider_id").is_none());
@@ -350,6 +386,7 @@ mod tests {
             name_json: serde_json::json!({}),
             emails_json: serde_json::json!([]),
             enterprise_json: enterprise,
+            custom_attributes: Default::default(),
             directory_provider_id: None,
             deprovisioned_at,
             active: true,
@@ -388,19 +425,22 @@ mod tests {
             None,
             serde_json::json!({ "department": "Platform", "deprovisioned_at": 1_050 }),
         );
-        let body = scim_user(user);
+        let body = scim_user(user, None, &Default::default());
         let enterprise = &body[ENTERPRISE_USER_SCHEMA];
         assert_eq!(enterprise["department"], "Platform");
         assert!(enterprise.get("deprovisioned_at").is_none());
         // Forged marker must not affect the version either.
-        let forged_version = scim_user_version(&lifecycle_user(
+        let forged_version = scim_user_version(
+            &lifecycle_user(
+                None,
+                serde_json::json!({ "department": "Platform", "deprovisioned_at": 9_999 }),
+            ),
             None,
-            serde_json::json!({ "department": "Platform", "deprovisioned_at": 9_999 }),
-        ));
-        let clean_version = scim_user_version(&lifecycle_user(
+        );
+        let clean_version = scim_user_version(
+            &lifecycle_user(None, serde_json::json!({ "department": "Platform" })),
             None,
-            serde_json::json!({ "department": "Platform" }),
-        ));
+        );
         assert_eq!(forged_version, clean_version);
     }
 
@@ -410,19 +450,19 @@ mod tests {
             Some(1_050),
             serde_json::json!({ "department": "Platform", "deprovisioned_at": 9_999 }),
         );
-        let body = scim_user(user);
+        let body = scim_user(user, None, &Default::default());
         let enterprise = &body[ENTERPRISE_USER_SCHEMA];
         assert_eq!(enterprise["department"], "Platform");
         assert_eq!(enterprise["deprovisioned_at"], 1_050);
         // Trusted value is part of the version, distinct from None.
-        let some_version = scim_user_version(&lifecycle_user(
-            Some(1_050),
-            serde_json::json!({ "department": "Platform" }),
-        ));
-        let none_version = scim_user_version(&lifecycle_user(
+        let some_version = scim_user_version(
+            &lifecycle_user(Some(1_050), serde_json::json!({ "department": "Platform" })),
             None,
-            serde_json::json!({ "department": "Platform" }),
-        ));
+        );
+        let none_version = scim_user_version(
+            &lifecycle_user(None, serde_json::json!({ "department": "Platform" })),
+            None,
+        );
         assert_ne!(some_version, none_version);
     }
 }

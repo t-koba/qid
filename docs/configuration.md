@@ -705,7 +705,7 @@ Validation rules:
 | `oidc` | OIDC enablement, auth code, PKCE, request object policy, discovery, userinfo, logout, session management. |
 | `oauth` | Introspection, revocation, PAR, RAR, DPoP, mTLS, device flow, CIBA, DCR, private_key_jwt, JARM, token TTL, resource servers. |
 | `saml` | SAML IdP routes, metadata signing, assertion signing/encryption, SP registration, clock skew. SP signing certificates accept PEM or bare standard base64 DER; encryption certificates require a compact bare standard base64 DER value. |
-| `scim` | SCIM base path, cursor secret, and callback host allowlist. Only core User/Group and the Enterprise User extension are supported; `custom_schemas` entries are rejected. |
+| `scim` | SCIM base path, cursor secret, callback host allowlist, and optional [custom User schemas](#scim-custom-user-schemas). |
 | `fedcm` | FedCM route surface. The `enabled` switch decides whether a realm serves the FedCM routes and appears in the FedCM discovery documents; it is off unless the configuration sets it. |
 | `federation` | Inbound OIDC/SAML/social/Kerberos providers, claim mappings, per-provider `trusted_audiences`, optional per-provider `authorization_response_iss_parameter_supported` (default `false`), and `transaction_ttl_seconds` (default 300, must be positive). |
 | `directory` | LDAP, Active Directory, CSV HR pulls, and inbound HR webhook bindings; sync filters and attribute mapping apply only to pulls. |
@@ -713,6 +713,42 @@ Validation rules:
 | `vc` | Dedicated issuer key reference and credential lifetime ceiling; the deployment serves the qid-private VC routes under the `vc` profile. |
 | `workload` | SPIFFE, SVID, RATS/EAT, token exchange, CA key reference. |
 | `network_aaa` | RADIUS/TLS/EAP/CAPPORT/CoA/accounting/directory authority. |
+
+### SCIM custom User schemas
+
+`realms[].protocols.scim.custom_schemas` is empty by default. Each entry needs a
+unique schema URN, a name, a description, and one or more attributes. Do not reuse
+built-in schema IDs. Attribute names start with a letter and use ASCII letters,
+digits, `_`, or `-`. IDs and attribute names match case-insensitively; discovery
+and responses use the configured spelling.
+
+```yaml
+# In a realm's protocols.scim block:
+custom_schemas:
+  - id: urn:example:scim:schemas:Profile
+    name: Profile
+    description: Organization-specific User profile
+    attributes:
+      - name: staffCode
+        type: string
+        required: true
+        case_exact: true
+      - name: costCenters
+        type: integer
+        multi_valued: true
+```
+
+`type` defaults to `string`; other supported types are `boolean`, `integer`,
+`decimal`, `dateTime` (RFC 3339), `binary` (base64 or base64url), and `reference`
+(absolute or relative URI; not dereferenced). `complex` requires subattributes,
+which this configuration does not support. `multi_valued`, `required`, and
+`case_exact` default to `false`; only strings can set `case_exact`. Each extension
+is optional, but its required attributes must be assigned when the extension is
+supplied. Mutability is `readWrite` by default; `readOnly`, `immutable`, and
+`writeOnly` are also supported. Since SCIM clients cannot set `readOnly` attributes,
+they cannot be configured as required. `returned` is `default` unless otherwise
+set to `always`, `never`, or `request`. `writeOnly` attributes must use `never`,
+which is their default. See the [SCIM API](http-api.md#scim) for wire behavior.
 
 ### OAuth introspection signing
 

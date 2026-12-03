@@ -110,6 +110,7 @@ fn user(id: &str) -> ScimUser {
         name_json: json!({}),
         emails_json: json!([]),
         enterprise_json: json!({}),
+        custom_attributes: Default::default(),
         directory_provider_id: None,
         deprovisioned_at: None,
         active: true,

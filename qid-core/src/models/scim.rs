@@ -1,4 +1,8 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Client-owned values, keyed by normalized schema URN and attribute name.
+pub type ScimCustomAttributes = BTreeMap<String, BTreeMap<String, serde_json::Value>>;
 
 /// A SCIM user.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -11,6 +15,8 @@ pub struct ScimUser {
     pub emails_json: serde_json::Value,
     #[serde(default)]
     pub enterprise_json: serde_json::Value,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_attributes: ScimCustomAttributes,
     /// Server-owned directory provider that owns this user for lifecycle
     /// reconciliation. Never accepted from SCIM clients and never rendered
     /// in SCIM responses; directory sync is the only writer.
@@ -72,6 +78,7 @@ mod tests {
         }))
         .unwrap();
 
+        assert!(user.custom_attributes.is_empty());
         assert_eq!(user.directory_provider_id, None);
         assert_eq!(user.deprovisioned_at, None);
         assert_eq!(user.enterprise_json["deprovisioned_at"], 1_050);

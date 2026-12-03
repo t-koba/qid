@@ -9,7 +9,7 @@ use qid_core::{
     tenant::RealmId,
     util::now_seconds,
 };
-use qid_storage::prelude::*;
+use qid_storage::{ScimMutation, prelude::*};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -350,7 +350,7 @@ pub async fn sync_ldap_entries<R: Repository>(
                 if scim_user_semantic_eq(&before, &user) {
                     result.unchanged_user_ids.push(user.id);
                 } else {
-                    state.repo.update_scim_user(&user).await?;
+                    update_directory_user(state, &user).await?;
                     result.updated_user_ids.push(user.id);
                 }
             }
@@ -371,7 +371,7 @@ pub async fn sync_ldap_entries<R: Repository>(
                 }
                 user.active = false;
                 mark_deprovisioned(&mut user, options.synced_at)?;
-                state.repo.update_scim_user(&user).await?;
+                update_directory_user(state, &user).await?;
                 result.deactivated_user_ids.push(user.id);
             }
         }
@@ -646,6 +646,7 @@ fn scim_user_from_ldap_entry(
         name_json: serde_json::json!({}),
         emails_json: serde_json::json!([]),
         enterprise_json: serde_json::json!({}),
+        custom_attributes: Default::default(),
         directory_provider_id: Some(provider_id.to_string()),
         deprovisioned_at: None,
         active: entry.enabled,
@@ -741,6 +742,33 @@ fn mark_ldap_source(
 }
 
 // Ownership helpers deliberately read only the server-owned
+async fn update_directory_user<R: Repository>(
+    state: &SharedState<R>,
+    planned: &ScimUser,
+) -> QidResult<()> {
+    state
+        .repo
+        .mutate_scim_user(
+            &planned.id,
+            Box::new(|current| {
+                if current.realm_id != planned.realm_id
+                    || current.directory_provider_id != planned.directory_provider_id
+                    || current.external_id != planned.external_id
+                {
+                    return Err(QidError::Conflict {
+                        message: "directory user changed since planning".into(),
+                    });
+                }
+                let mut updated = planned.clone();
+                // Retain custom attributes from the locked row, not the directory snapshot.
+                updated.custom_attributes = current.custom_attributes.clone();
+                Ok(ScimMutation::Replace(updated))
+            }),
+        )
+        .await
+        .map(|_| ())
+}
+
 // `directory_provider_id` and raw `external_id`. `enterprise_json` keys such
 // as `source`, `ldap_dn`, or `ldap_provider_id` are informational and may be
 // forged through SCIM, so they are never used as authority here.
@@ -765,6 +793,7 @@ fn scim_user_from_hr_record(realm_id: &str, record: &HrRecord) -> QidResult<Scim
         name_json: serde_json::json!({}),
         emails_json: serde_json::json!([]),
         enterprise_json: serde_json::json!({}),
+        custom_attributes: Default::default(),
         directory_provider_id: None,
         deprovisioned_at: None,
         active: true,

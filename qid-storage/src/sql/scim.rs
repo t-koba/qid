@@ -121,6 +121,12 @@ impl SqlRepository {
     }
 }
 
+fn encode_custom_attributes(user: &ScimUser) -> QidResult<String> {
+    serde_json::to_string(&user.custom_attributes).map_err(|_| QidError::Internal {
+        message: "SCIM custom attribute serialization failed".into(),
+    })
+}
+
 fn sqlite_deprovisioned_at(value: Option<u64>) -> QidResult<Option<i64>> {
     value
         .map(|value| {
@@ -202,7 +208,7 @@ impl ScimRepository for SqlRepository {
         // conflict, every other storage error is preserved.
         let deprovisioned_at = sqlite_deprovisioned_at(user.deprovisioned_at)?;
         sqlx::query(
-            "INSERT INTO scim_users (id, realm_id, external_id, user_name, name_json, emails_json, enterprise_json, directory_provider_id, deprovisioned_at, active) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            "INSERT INTO scim_users (id, realm_id, external_id, user_name, name_json, emails_json, enterprise_json, directory_provider_id, deprovisioned_at, active, custom_attributes_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(&user.id)
         .bind(&user.realm_id)
@@ -214,6 +220,7 @@ impl ScimRepository for SqlRepository {
         .bind(&user.directory_provider_id)
         .bind(deprovisioned_at)
         .bind(user.active as i64)
+        .bind(encode_custom_attributes(user)?)
         .execute(&self.pool)
         .await
         .map_err(|error| {
@@ -371,7 +378,7 @@ impl ScimRepository for SqlRepository {
                         message: "serialized mutation cannot change resource identity".into(),
                     });
                 }
-                sqlx::query("UPDATE scim_users SET external_id = $1, user_name = $2, name_json = $3, emails_json = $4, enterprise_json = $5, directory_provider_id = $6, deprovisioned_at = $7, active = $8, updated_at = $9 WHERE id = $10")
+                sqlx::query("UPDATE scim_users SET external_id = $1, user_name = $2, name_json = $3, emails_json = $4, enterprise_json = $5, directory_provider_id = $6, deprovisioned_at = $7, active = $8, updated_at = $9, custom_attributes_json = $10 WHERE id = $11")
                     .bind(&replacement.external_id)
                     .bind(&replacement.user_name)
                     .bind(replacement.name_json.to_string())
@@ -381,6 +388,7 @@ impl ScimRepository for SqlRepository {
                     .bind(sqlite_deprovisioned_at(replacement.deprovisioned_at)?)
                     .bind(replacement.active as i64)
                     .bind(qid_core::util::now_seconds() as i64)
+                    .bind(encode_custom_attributes(&replacement)?)
                     .bind(id)
                     .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
                 replacement

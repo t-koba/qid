@@ -77,6 +77,7 @@ async fn conditions_match_current_resources_on_both_backends() {
             name_json: serde_json::json!({}),
             emails_json: serde_json::json!([]),
             enterprise_json: serde_json::json!({}),
+            custom_attributes: Default::default(),
             directory_provider_id: Some("directory".into()),
             deprovisioned_at: Some(1234),
             active: true,
@@ -94,7 +95,10 @@ async fn conditions_match_current_resources_on_both_backends() {
         exercise_current_conditions(&state, &user, &group).await;
         // A specific stale condition (including a list with no current match)
         // must reject every mutation after an intervening write or deletion.
-        let version = format!("W/\"other\", {}", crate::response::scim_user_version(&user));
+        let version = format!(
+            "W/\"other\", {}",
+            crate::response::scim_user_version(&user, None)
+        );
         let checked_user = check_user_preconditions(&state, &user.id, Some("corp"), Some(&version))
             .await
             .unwrap();
@@ -219,8 +223,8 @@ async fn exercise_current_conditions(
                     _ => v1,
                 };
                 let uv = version(
-                    crate::response::scim_user_version(user),
-                    crate::response::scim_user_version(&v2),
+                    crate::response::scim_user_version(user, None),
+                    crate::response::scim_user_version(&v2, None),
                 );
                 let gv = version(
                     crate::response::scim_group_version(group),
@@ -230,7 +234,7 @@ async fn exercise_current_conditions(
                 headers.insert(IF_MATCH, HeaderValue::from_str(&uv).unwrap());
                 crate::response::check_if_match(
                     &headers,
-                    &crate::response::scim_user_version(user),
+                    &crate::response::scim_user_version(user, None),
                 )
                 .unwrap();
                 let uc = Condition::from_headers(user.realm_id.clone(), &headers).unwrap();
@@ -361,12 +365,12 @@ async fn exercise_current_conditions(
         let mut unowned = user.clone();
         unowned.directory_provider_id = None;
         state.repo.update_scim_user(&unowned).await.unwrap();
-        let version = crate::response::scim_user_version(&unowned);
+        let version = crate::response::scim_user_version(&unowned, None);
         let condition = check_user_preconditions(state, &user.id, Some("corp"), Some(&version))
             .await
             .unwrap();
         state.repo.update_scim_user(user).await.unwrap();
-        assert_eq!(version, crate::response::scim_user_version(user));
+        assert_eq!(version, crate::response::scim_user_version(user, None));
         let result = if operation == "patch" {
             patch_user_record(
                 state,
@@ -433,6 +437,7 @@ async fn conditional_put_rejects_explicit_realm_move_preserves_omitted() {
             name_json: serde_json::json!({}),
             emails_json: serde_json::json!([]),
             enterprise_json: serde_json::json!({}),
+            custom_attributes: Default::default(),
             directory_provider_id: None,
             deprovisioned_at: None,
             active: true,
@@ -466,7 +471,7 @@ async fn conditional_put_rejects_explicit_realm_move_preserves_omitted() {
         // Direct If-Match and Bulk version share the record path.
         for via_bulk in [false, true] {
             let before_user = repo.get_scim_user(&user.id).await.unwrap().unwrap();
-            let version = crate::response::scim_user_version(&before_user);
+            let version = crate::response::scim_user_version(&before_user, None);
             let expected = if via_bulk {
                 check_user_preconditions(&state, &user.id, None, Some(&version))
                     .await
@@ -490,7 +495,7 @@ async fn conditional_put_rejects_explicit_realm_move_preserves_omitted() {
             let stored = repo.get_scim_user(&user.id).await.unwrap().unwrap();
             assert_eq!(stored.realm_id, "other");
             assert_eq!(stored.user_name, before_user.user_name);
-            let version = crate::response::scim_user_version(&stored);
+            let version = crate::response::scim_user_version(&stored, None);
             let expected = if via_bulk {
                 check_user_preconditions(&state, &user.id, None, Some(&version))
                     .await
@@ -561,7 +566,7 @@ async fn conditional_put_rejects_explicit_realm_move_preserves_omitted() {
                 &state,
                 &user.id,
                 Some("other"),
-                Some(&crate::response::scim_user_version(&current)),
+                Some(&crate::response::scim_user_version(&current, None)),
             )
             .await
             .unwrap();
@@ -627,7 +632,7 @@ async fn exercise_unconditional_realms(
                 Some(&headers),
                 "scim user",
                 |u| &u.realm_id,
-                crate::response::scim_user_version,
+                |user| crate::response::scim_user_version(user, None),
             )
             .unwrap();
             let checked_group = checked_resource(
@@ -783,11 +788,12 @@ fn split_if_match_field_lines_keep_every_candidate() {
         name_json: serde_json::json!({}),
         emails_json: serde_json::json!([]),
         enterprise_json: serde_json::json!({}),
+        custom_attributes: Default::default(),
         directory_provider_id: None,
         deprovisioned_at: None,
         active: true,
     };
-    let version = crate::response::scim_user_version(&user);
+    let version = crate::response::scim_user_version(&user, None);
 
     let mut headers = HeaderMap::new();
     headers.append(IF_MATCH, HeaderValue::from_static("\"stale\""));
@@ -796,7 +802,7 @@ fn split_if_match_field_lines_keep_every_candidate() {
     let condition = Condition::from_headers("corp".into(), &headers)
         .unwrap()
         .unwrap();
-    assert!(condition.matches_user(&user));
+    assert!(condition.matches_user(&user, || crate::response::scim_user_version(&user, None)));
 
     let mut stale = HeaderMap::new();
     stale.append(IF_MATCH, HeaderValue::from_static("\"one\""));
@@ -805,7 +811,7 @@ fn split_if_match_field_lines_keep_every_candidate() {
     let condition = Condition::from_headers("corp".into(), &stale)
         .unwrap()
         .unwrap();
-    assert!(!condition.matches_user(&user));
+    assert!(!condition.matches_user(&user, || crate::response::scim_user_version(&user, None)));
 
     let mut bad = HeaderMap::new();
     bad.append(IF_MATCH, HeaderValue::from_str(&version).unwrap());

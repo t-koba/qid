@@ -408,6 +408,7 @@ async fn hr_route_preflights_the_whole_batch_without_effects_on_both_backends() 
                     name_json: json!({}),
                     emails_json: json!([]),
                     enterprise_json: json!({}),
+                    custom_attributes: Default::default(),
                     directory_provider_id: None,
                     deprovisioned_at: None,
                     active: true,

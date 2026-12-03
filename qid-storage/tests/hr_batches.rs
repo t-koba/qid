@@ -14,6 +14,7 @@ fn user(id: &str) -> ScimUser {
         name_json: serde_json::json!({}),
         emails_json: serde_json::json!([]),
         enterprise_json: serde_json::json!({}),
+        custom_attributes: Default::default(),
         directory_provider_id: None,
         deprovisioned_at: None,
         active: true,
@@ -81,11 +82,16 @@ async fn exercise(repo: &AnyRepository) {
     let mut changed = first.clone();
     changed.receipt.digest = "different".into();
     assert!(repo.apply_hr_batch(&changed).await.is_err());
+    let custom =
+        serde_json::from_value(serde_json::json!({"urn:example:profile": {"badge": 7}})).unwrap();
+    let mut client_updated = repo.get_scim_user("a").await.unwrap().unwrap();
+    client_updated.custom_attributes = custom;
+    repo.update_scim_user(&client_updated).await.unwrap();
     let mut leaver = first.clone();
     leaver.receipt.sequence = 2;
     leaver.receipt.digest = "leaver".into();
     for c in leaver.changes.as_mut().unwrap() {
-        c.expected = Some(c.user.clone());
+        c.expected = repo.get_scim_user(&c.user.id).await.unwrap();
         c.user.active = false;
         c.user.deprovisioned_at = Some(100);
     }
@@ -98,10 +104,12 @@ async fn exercise(repo: &AnyRepository) {
         repo.apply_hr_batch(&first).await,
         Err(QidError::Conflict { .. })
     ));
+    let departed = repo.get_scim_user("a").await.unwrap().unwrap();
     assert!(
-        !repo.get_scim_user("a").await.unwrap().unwrap().active,
+        !departed.active,
         "old joiner cannot reactivate after leaver"
     );
+    assert_eq!(departed.custom_attributes, client_updated.custom_attributes);
     // Same sequence with distinct bodies concurrently: exactly one success.
     let third = batch(3, "third-a", vec![user("c")]);
     let mut third_b = third.clone();

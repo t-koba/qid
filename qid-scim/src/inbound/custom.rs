@@ -1,0 +1,485 @@
+//! Realm-local vocabulary, write validation and projection for flat User extensions.
+use std::collections::{BTreeMap, BTreeSet};
+
+use base64::{Engine, engine::general_purpose};
+use qid_core::{
+    config::{CustomScimAttributeConfig, CustomScimSchemaConfig, ScimProtocolConfig},
+    error::{QidError, QidResult},
+    models::{ScimCustomAttributes, ScimUser},
+    state::SharedState,
+};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+
+use super::{CORE_USER_SCHEMA, PatchRequest, has_urn_scheme, unsupported_schema_error};
+use crate::ENTERPRISE_USER_SCHEMA;
+
+type Attributes = BTreeMap<String, Value>;
+pub(crate) type Schemas = [CustomScimSchemaConfig];
+
+pub(crate) fn protocol<'a, R>(
+    state: &'a SharedState<R>,
+    realm: &str,
+) -> Option<&'a ScimProtocolConfig> {
+    let scim = &state
+        .config
+        .realms
+        .iter()
+        .find(|r| r.id == realm)?
+        .protocols
+        .scim;
+    // Custom values require a realm key for opaque resource versions. Enabled
+    // SCIM realms already require that key during configuration validation.
+    scim.cursor_secret.as_ref()?;
+    Some(scim)
+}
+
+pub(super) fn configured<'a, R>(state: &'a SharedState<R>, realm: &str) -> &'a Schemas {
+    protocol(state, realm).map_or(&[], |scim| &scim.custom_schemas)
+}
+
+fn schema_for<'a>(schemas: &'a Schemas, id: &str) -> Option<&'a CustomScimSchemaConfig> {
+    schemas
+        .iter()
+        .find(|schema| schema.id.eq_ignore_ascii_case(id))
+}
+
+fn attribute_for<'a>(
+    schema: &'a CustomScimSchemaConfig,
+    name: &str,
+) -> QidResult<&'a CustomScimAttributeConfig> {
+    schema
+        .attributes
+        .iter()
+        .find(|attr| attr.name.eq_ignore_ascii_case(name))
+        .ok_or_else(|| invalid("unknown SCIM custom attribute"))
+}
+
+fn invalid(message: &str) -> QidError {
+    QidError::BadRequest {
+        message: message.into(),
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Input {
+    declared: Vec<String>,
+    objects: Map<String, Value>,
+}
+
+impl Input {
+    pub(super) fn take(object: &mut Map<String, Value>) -> QidResult<Self> {
+        let declared = object
+            .remove("schemas")
+            .map(|value| serde_json::from_value(value).map_err(|_| unsupported_schema_error()))
+            .transpose()?
+            .unwrap_or_default();
+        let keys: Vec<_> = object
+            .keys()
+            .filter(|id| has_urn_scheme(id) && id.as_str() != ENTERPRISE_USER_SCHEMA)
+            .cloned()
+            .collect();
+        let objects = keys
+            .into_iter()
+            .filter_map(|key| object.remove(&key).map(|value| (key, value)))
+            .collect();
+        Ok(Self { declared, objects })
+    }
+
+    pub(super) fn write(
+        self,
+        schemas: &Schemas,
+        stored: &mut ScimCustomAttributes,
+    ) -> QidResult<()> {
+        let written = self.apply(schemas, stored, None)?;
+        finish_write(schemas, stored, &written)
+    }
+
+    fn apply<'a>(
+        self,
+        schemas: &'a Schemas,
+        stored: &mut ScimCustomAttributes,
+        patch_op: Option<&str>,
+    ) -> QidResult<BTreeSet<&'a str>> {
+        let mut written = BTreeSet::new();
+        for (id, value) in self.objects {
+            let schema = schema_for(schemas, &id).ok_or_else(unsupported_schema_error)?;
+            if !written.insert(schema.id.as_str()) {
+                return Err(invalid("duplicate SCIM custom extension"));
+            }
+            let attrs = stored.entry(schema.id.to_ascii_lowercase()).or_default();
+            let provided = write_object(schema, attrs, value, patch_op)?;
+            if patch_op.is_none() {
+                // POST and PUT must supply required attributes for each included
+                // extension; a stored value alone cannot satisfy the request.
+                require_attributes(schema, |attr| provided.contains(attr.name.as_str()))?;
+            }
+        }
+        for id in self.declared {
+            if id != CORE_USER_SCHEMA && id != ENTERPRISE_USER_SCHEMA {
+                let schema = schema_for(schemas, &id).ok_or_else(unsupported_schema_error)?;
+                if written.insert(&schema.id) && patch_op.is_none() {
+                    require_attributes(schema, |_| false)?;
+                }
+                stored.entry(schema.id.to_ascii_lowercase()).or_default();
+            }
+        }
+        Ok(written)
+    }
+}
+
+// Validate the final state, so one PATCH can set required attributes in
+// separate operations. An absent optional extension has no required values.
+pub(super) fn finish_write(
+    schemas: &Schemas,
+    stored: &mut ScimCustomAttributes,
+    written: &BTreeSet<&str>,
+) -> QidResult<()> {
+    for schema in schemas
+        .iter()
+        .filter(|schema| written.contains(schema.id.as_str()))
+    {
+        let key = schema.id.to_ascii_lowercase();
+        if let Some(attrs) = stored.get(&key) {
+            require_attributes(schema, |attr| {
+                attrs
+                    .get(&attr.name.to_ascii_lowercase())
+                    .is_some_and(|value| valid_value(attr, value) && assigned(value))
+            })?;
+            if attrs.is_empty() {
+                stored.remove(&key);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_attributes(
+    schema: &CustomScimSchemaConfig,
+    present: impl FnMut(&CustomScimAttributeConfig) -> bool,
+) -> QidResult<()> {
+    if schema
+        .attributes
+        .iter()
+        .filter(|attr| attr.required)
+        .all(present)
+    {
+        Ok(())
+    } else {
+        Err(invalid("missing required SCIM custom attribute"))
+    }
+}
+
+pub(super) fn patch<'a>(
+    schemas: &'a Schemas,
+    stored: &mut ScimCustomAttributes,
+    written: &mut BTreeSet<&'a str>,
+    op: &str,
+    path: &str,
+    value: &mut Option<Value>,
+) -> QidResult<bool> {
+    if path.is_empty()
+        && matches!(op, "add" | "replace")
+        && value
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|obj| {
+                obj.keys()
+                    .any(|key| has_urn_scheme(key) && key != ENTERPRISE_USER_SCHEMA)
+            })
+        && let Some(Value::Object(mut object)) = value.take()
+    {
+        let input = Input::take(&mut object)?;
+        if !object.is_empty() {
+            return Err(invalid(
+                "pathless SCIM custom PATCH accepts only extension objects",
+            ));
+        }
+        // A pathless operation supplies extension attributes, not a replacement
+        // for the entire resource or for each extension object.
+        written.extend(input.apply(schemas, stored, Some(op))?);
+        return Ok(true);
+    }
+    let schema = schema_for(schemas, path);
+    let (schema, attr) = if let Some(schema) = schema {
+        (schema, None)
+    } else if let Some((schema, name)) = path
+        .rsplit_once(':')
+        .and_then(|(id, name)| Some((schema_for(schemas, id)?, name)))
+    {
+        (schema, Some(attribute_for(schema, name)?))
+    } else {
+        return Ok(false);
+    };
+    if !matches!(op, "add" | "replace" | "remove") {
+        return Err(super::unsupported_patch(op, path));
+    }
+    written.insert(&schema.id);
+    let key = schema.id.to_ascii_lowercase();
+    if op == "remove" && value.is_some() {
+        return Err(invalid("SCIM custom remove does not accept a value"));
+    }
+    let value = value.take();
+    if let Some(attr) = attr {
+        if op == "remove" && !stored.contains_key(&key) {
+            check_mutability(attr, None, None)?;
+        } else {
+            write_attribute(stored.entry(key).or_default(), attr, value, op)?;
+        }
+    } else if op == "remove" {
+        if let Some(attrs) = stored.get_mut(&key) {
+            clear_omitted(schema, attrs, &BTreeSet::new())?;
+        }
+        stored.remove(&key);
+    } else {
+        let attrs = stored.entry(key).or_default();
+        let provided = write_object(schema, attrs, value.unwrap_or(Value::Null), Some(op))?;
+        if op == "replace" {
+            // Clear omitted configured attributes, respecting mutability.
+            clear_omitted(schema, attrs, &provided)?;
+        }
+    }
+    Ok(true)
+}
+
+fn write_object<'a>(
+    schema: &'a CustomScimSchemaConfig,
+    attrs: &mut Attributes,
+    value: Value,
+    patch_op: Option<&str>,
+) -> QidResult<BTreeSet<&'a str>> {
+    let Value::Object(object) = value else {
+        return Err(invalid("SCIM custom extension must be a JSON object"));
+    };
+    let mut provided = BTreeSet::new();
+    for (name, value) in object {
+        let attr = attribute_for(schema, &name)?;
+        if patch_op.is_none() && attr.mutability() == "readOnly" {
+            continue;
+        }
+        if !provided.insert(attr.name.as_str()) {
+            return Err(invalid("duplicate SCIM custom attribute"));
+        }
+        write_attribute(attrs, attr, Some(value), patch_op.unwrap_or("replace"))?;
+    }
+    Ok(provided)
+}
+
+fn clear_omitted(
+    schema: &CustomScimSchemaConfig,
+    attrs: &mut Attributes,
+    provided: &BTreeSet<&str>,
+) -> QidResult<()> {
+    for attr in &schema.attributes {
+        let name = attr.name.to_ascii_lowercase();
+        if !provided.contains(attr.name.as_str())
+            && let Some(current) = attrs.get(&name)
+        {
+            check_mutability(attr, Some(current), None)?;
+            attrs.remove(&name);
+        }
+    }
+    Ok(())
+}
+
+fn write_attribute(
+    attrs: &mut Attributes,
+    attr: &CustomScimAttributeConfig,
+    value: Option<Value>,
+    op: &str,
+) -> QidResult<()> {
+    let key = attr.name.to_ascii_lowercase();
+    let current = attrs.get(&key);
+    if op == "remove" {
+        check_mutability(attr, current, None)?;
+        attrs.remove(&key);
+        return Ok(());
+    }
+    let mut value = value.unwrap_or(Value::Null);
+    if op == "add"
+        && attr.multi_valued
+        && let (Some(Value::Array(current)), Value::Array(added)) = (current, &mut value)
+    {
+        let mut combined = current.clone();
+        combined.append(added);
+        value = Value::Array(combined);
+    }
+    if !valid_value(attr, &value) {
+        return Err(invalid("invalid SCIM custom attribute value"));
+    }
+    check_mutability(attr, current, Some(&value))?;
+    attrs.insert(key, value);
+    Ok(())
+}
+
+fn check_mutability(
+    attr: &CustomScimAttributeConfig,
+    current: Option<&Value>,
+    new: Option<&Value>,
+) -> QidResult<()> {
+    if attr.mutability() == "readOnly"
+        || (attr.mutability() == "immutable" && current.is_some_and(assigned) && current != new)
+    {
+        return Err(invalid("SCIM custom attribute is not mutable"));
+    }
+    Ok(())
+}
+
+fn assigned(value: &Value) -> bool {
+    !value.is_null() && !value.as_array().is_some_and(Vec::is_empty)
+}
+
+fn valid_value(attr: &CustomScimAttributeConfig, value: &Value) -> bool {
+    let scalar = |value: &Value| match attr.r#type.as_str() {
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "decimal" => value.is_number(),
+        "dateTime" => value.as_str().is_some_and(|s| {
+            time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).is_ok()
+        }),
+        "binary" => value.as_str().is_some_and(|s| {
+            [
+                general_purpose::STANDARD,
+                general_purpose::STANDARD_NO_PAD,
+                general_purpose::URL_SAFE,
+                general_purpose::URL_SAFE_NO_PAD,
+            ]
+            .iter()
+            .any(|engine| engine.decode(s).is_ok())
+        }),
+        "reference" => value.as_str().is_some_and(valid_reference),
+        _ => false,
+    };
+    if attr.multi_valued {
+        value
+            .as_array()
+            .is_some_and(|items| items.iter().all(scalar))
+    } else {
+        scalar(value)
+    }
+}
+
+fn valid_reference(reference: &str) -> bool {
+    if reference.is_empty() {
+        return false;
+    }
+    let mut bytes = reference.bytes();
+    while let Some(ch) = bytes.next() {
+        if ch == b'%' {
+            if !(0..2).all(|_| bytes.next().is_some_and(|ch| ch.is_ascii_hexdigit())) {
+                return false;
+            }
+        } else if !ch.is_ascii_alphanumeric() && !b"-._~:/?#[]@!$&'()*+,;=".contains(&ch) {
+            return false;
+        }
+    }
+    // Parse URI references without dereferencing them. A base is needed for
+    // relative SCIM resource references such as /Users/123.
+    use url::{ParseError, Url};
+    match Url::parse(reference) {
+        Ok(_) => true,
+        Err(ParseError::RelativeUrlWithoutBase) => Url::parse("https://example.invalid/")
+            .and_then(|base| base.join(reference))
+            .is_ok(),
+        Err(_) => false,
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct Projection {
+    attributes: Option<String>,
+    #[serde(rename = "excludedAttributes")]
+    excluded: Option<String>,
+    #[serde(skip)]
+    written: BTreeSet<String>,
+}
+
+impl Projection {
+    pub(super) fn for_write(input: &Input) -> Self {
+        let mut result = Self::default();
+        for (id, object) in &input.objects {
+            result.record_object(id, object);
+        }
+        result
+    }
+
+    pub(super) fn for_patch(request: &PatchRequest) -> Self {
+        let mut result = Self::default();
+        for op in &request.operations {
+            if !op.op.eq_ignore_ascii_case("remove")
+                && let Some(value) = op.value.as_ref()
+            {
+                if let Some(path) = op.path.as_deref().filter(|path| !path.is_empty()) {
+                    if value.is_object() {
+                        result.record_object(path, value);
+                    } else {
+                        result.written.insert(path.to_ascii_lowercase());
+                    }
+                } else if let Some(object) = value.as_object() {
+                    for (id, value) in object {
+                        result.record_object(id, value);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn record_object(&mut self, schema: &str, value: &Value) {
+        if let Some(object) = value.as_object() {
+            self.written.extend(
+                object
+                    .keys()
+                    .map(|name| format!("{schema}:{name}").to_ascii_lowercase()),
+            );
+        }
+    }
+
+    pub(crate) fn project(&self, schemas: &Schemas, user: &ScimUser) -> Map<String, Value> {
+        let mut result = Map::new();
+        if user.custom_attributes.is_empty() {
+            return result;
+        }
+        for schema in schemas {
+            let Some(stored) = user.custom_attributes.get(&schema.id.to_ascii_lowercase()) else {
+                continue;
+            };
+            let mut object = Map::new();
+            for attr in &schema.attributes {
+                if let Some(value) = stored.get(&attr.name.to_ascii_lowercase()) {
+                    let returned = attr.returned();
+                    if returned == "never" {
+                        continue;
+                    }
+                    let path = format!("{}:{}", schema.id, attr.name);
+                    let matches = |list: &str| {
+                        list.split(',').map(str::trim).any(|part| {
+                            part.eq_ignore_ascii_case(&schema.id)
+                                || part.eq_ignore_ascii_case(&path)
+                        })
+                    };
+                    let visible = match returned {
+                        "always" => true,
+                        "request" => {
+                            self.written.contains(&path.to_ascii_lowercase())
+                                || self.attributes.as_deref().is_some_and(matches)
+                        }
+                        "default" => self.attributes.as_deref().is_none_or(matches),
+                        _ => false,
+                    };
+                    if visible
+                        && (returned == "always" || !self.excluded.as_deref().is_some_and(matches))
+                        && valid_value(attr, value)
+                    {
+                        object.insert(attr.name.clone(), value.clone());
+                    }
+                }
+            }
+            if !object.is_empty() {
+                result.insert(schema.id.clone(), Value::Object(object));
+            }
+        }
+        result
+    }
+}

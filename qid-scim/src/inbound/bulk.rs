@@ -8,11 +8,12 @@ use qid_storage::prelude::*;
 use serde::Deserialize;
 use std::sync::Arc;
 
+use super::custom::{self, Projection};
 use super::groups::{
     create_group_record, delete_group_record, patch_group_record, replace_group_record,
 };
 use super::users::{
-    create_user_record, delete_user_record, patch_user_record, replace_user_record,
+    create_user_record, delete_user_record, patch_user_record, replace_user_record, user_version,
 };
 use super::{CreateGroup, MAX_BULK_OPERATIONS, PatchRequest};
 use crate::ScimRequestContext;
@@ -143,6 +144,7 @@ async fn apply_bulk_operation<R: Repository>(
             if let Some(realm_id) = context_realm {
                 req.realm = Some(realm_id.to_string());
             }
+            let projection = Projection::for_write(&req.custom);
             let result = if let Some(id) = id {
                 replace_user_record(state, id, req, expected, context_realm).await
             } else {
@@ -157,7 +159,7 @@ async fn apply_bulk_operation<R: Repository>(
                     op.bulk_id,
                     status,
                     Some(format!("/scim/v2/Users/{}", user.id)),
-                    Some(crate::response::scim_user(user)),
+                    Some(user_response(state, user, &projection)),
                 ),
                 Err(e) => bulk_error(op.bulk_id, &e.status_code().to_string(), &e.message()),
             }
@@ -176,19 +178,20 @@ async fn apply_bulk_operation<R: Repository>(
             let Some(data) = op.data else {
                 return bulk_error(op.bulk_id, "400", "data required");
             };
-            let req = match super::parse_object::<PatchRequest>(data, "user patch") {
+            let req = match super::parse_user_patch(data) {
                 Ok(req) => req,
                 Err(e) => {
                     return bulk_error(op.bulk_id, &e.status_code().to_string(), &e.message());
                 }
             };
+            let projection = Projection::for_patch(&req);
             match patch_user_record(state, id, req, expected, context_realm).await {
                 Ok(user) => bulk_success(
                     method,
                     op.bulk_id,
                     "200",
                     Some(format!("/scim/v2/Users/{}", user.id)),
-                    Some(crate::response::scim_user(user)),
+                    Some(user_response(state, user, &projection)),
                 ),
                 Err(e) => bulk_error(op.bulk_id, &e.status_code().to_string(), &e.message()),
             }
@@ -310,6 +313,15 @@ async fn apply_bulk_operation<R: Repository>(
 }
 
 // Carry the full condition into the serialized mutation for revalidation.
+fn user_response<R: Repository>(
+    state: &SharedState<R>,
+    user: qid_core::models::ScimUser,
+    projection: &Projection,
+) -> serde_json::Value {
+    let protocol = custom::protocol(state, &user.realm_id);
+    crate::response::scim_user(user, protocol, projection)
+}
+
 async fn check_user_preconditions<R: Repository>(
     state: &SharedState<R>,
     id: &str,
@@ -329,11 +341,8 @@ async fn check_user_preconditions<R: Repository>(
         return Err((404, "scim user not found".to_string()));
     }
     if let Some(version) = version {
-        crate::response::check_resource_version(
-            version,
-            &crate::response::scim_user_version(&user),
-        )
-        .map_err(|detail| (412, detail.to_string()))?;
+        crate::response::check_resource_version(version, &user_version(state, &user))
+            .map_err(|detail| (412, detail.to_string()))?;
     }
     Ok(version.map(|version| super::write::Condition::new(user.realm_id, version)))
 }

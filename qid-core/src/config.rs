@@ -1983,14 +1983,7 @@ impl RealmConfig {
             &self.id,
             &self.protocols.federation.inbound_providers,
         )?;
-        if !self.protocols.scim.custom_schemas.is_empty() {
-            return Err(QidError::Config {
-                message: format!(
-                    "realm {} SCIM custom_schemas are unsupported; remove them until custom User extensions are implemented",
-                    self.id
-                ),
-            });
-        }
+        self.protocols.scim.validate_custom_schemas(&self.id)?;
         if self.protocols.scim.enabled {
             let Some(cursor_secret) = self.protocols.scim.cursor_secret.as_deref() else {
                 return Err(QidError::Config {

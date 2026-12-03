@@ -109,6 +109,7 @@ async fn directory_sync_reports_failed_audit_without_losing_deactivation() {
             name_json: serde_json::json!({}),
             emails_json: serde_json::json!([]),
             enterprise_json: serde_json::json!({}),
+            custom_attributes: Default::default(),
             directory_provider_id: Some("corp-ldap".to_string()),
             deprovisioned_at: None,
             active: true,

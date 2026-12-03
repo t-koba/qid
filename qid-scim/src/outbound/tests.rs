@@ -49,6 +49,7 @@ fn local_user() -> ScimUser {
             "department": "Platform",
             "costCenter": "RND"
         }),
+        custom_attributes: Default::default(),
         directory_provider_id: None,
         deprovisioned_at: None,
         active: true,

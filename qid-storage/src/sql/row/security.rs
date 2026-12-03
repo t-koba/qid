@@ -231,9 +231,21 @@ pub(in crate::sql) struct ScimUserRow {
     name_json: String,
     emails_json: String,
     enterprise_json: String,
+    #[sqlx(try_from = "String")]
+    custom_attributes_json: StoredCustomAttributes,
     directory_provider_id: Option<String>,
     deprovisioned_at: Option<i64>,
     active: i64,
+}
+
+struct StoredCustomAttributes(qid_core::models::ScimCustomAttributes);
+
+impl TryFrom<String> for StoredCustomAttributes {
+    type Error = serde_json::Error;
+
+    fn try_from(json: String) -> Result<Self, Self::Error> {
+        serde_json::from_str(&json).map(Self)
+    }
 }
 
 impl From<ScimUserRow> for ScimUser {
@@ -247,6 +259,7 @@ impl From<ScimUserRow> for ScimUser {
             emails_json: serde_json::from_str(&row.emails_json).unwrap_or_default(),
             enterprise_json: serde_json::from_str(&row.enterprise_json)
                 .unwrap_or_else(|_| serde_json::json!({})),
+            custom_attributes: row.custom_attributes_json.0,
             directory_provider_id: row.directory_provider_id,
             // Legacy rows predate the server-owned column and read as `None`;
             // legacy `enterprise_json.deprovisioned_at` markers are not trusted

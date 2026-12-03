@@ -1,3 +1,4 @@
+use super::custom::{self, Projection};
 use super::write::{Condition, WriteError, WriteResult};
 use axum::{
     extract::{Extension, Path, Query, State},
@@ -13,7 +14,7 @@ use qid_core::{
     web::JsonObject,
 };
 use qid_storage::{ScimMutation, prelude::*};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use crate::{ENTERPRISE_USER_SCHEMA, ScimRequestContext, filter, scoped_realm};
 
@@ -26,6 +27,7 @@ pub(crate) async fn list_users<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
     Query(query): Query<ListQuery>,
+    Query(projection): Query<Projection>,
 ) -> impl IntoResponse {
     metrics::counter!("qid_scim_operations_total", "operation" => "list_users").increment(1);
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
@@ -64,7 +66,11 @@ pub(crate) async fn list_users<R: Repository>(
         };
         (total, page)
     };
-    let resources = page.into_iter().map(crate::response::scim_user).collect();
+    let protocol = custom::protocol(&state, &realm_id.0);
+    let resources = page
+        .into_iter()
+        .map(|user| crate::response::scim_user(user, protocol, &projection))
+        .collect();
     pagination.response(total, resources)
 }
 
@@ -98,8 +104,9 @@ pub(crate) async fn create_user<R: Repository>(
     metrics::counter!("qid_scim_operations_total", "operation" => "create_user").increment(1);
     let mut req = parse_body!(raw, super::parse_create_user);
     req.realm = super::realm_opt(context.as_ref().map(|ext| &ext.0), req.realm);
+    let projection = Projection::for_write(&req.custom);
     match create_user_record(&state, req).await {
-        Ok(user) => crate::response::scim_user_response(StatusCode::CREATED, user),
+        Ok(user) => user_response(&state, StatusCode::CREATED, user, &projection),
         Err(e) => qid_http::error_response(e),
     }
 }
@@ -115,14 +122,19 @@ pub(crate) async fn create_user_record<R: Repository>(
     // marker so storage never persists a forged value. SCIM create never
     // stamps a deprovision.
     crate::response::strip_stored_enterprise_marker(&mut enterprise_json);
+    let realm_id = req.realm.unwrap_or_else(super::default_realm);
+    let mut custom_attributes = Default::default();
+    req.custom
+        .write(custom::configured(state, &realm_id), &mut custom_attributes)?;
     let user = ScimUser {
         id: ulid::Ulid::new().to_string(),
-        realm_id: req.realm.unwrap_or_else(super::default_realm),
+        realm_id,
         external_id: req.external_id,
         user_name: req.user_name,
         name_json: req.name.unwrap_or_else(|| serde_json::json!({})),
         emails_json: req.emails.unwrap_or_else(|| serde_json::json!([])),
         enterprise_json,
+        custom_attributes,
         // Server-owned: SCIM clients can neither set nor clear ownership.
         directory_provider_id: None,
         deprovisioned_at: None,
@@ -137,6 +149,7 @@ pub(crate) async fn get_user<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
     Path(id): Path<String>,
+    Query(projection): Query<Projection>,
 ) -> impl IntoResponse {
     metrics::counter!("qid_scim_operations_total", "operation" => "get_user").increment(1);
     match super::write::checked_resource(
@@ -145,9 +158,9 @@ pub(crate) async fn get_user<R: Repository>(
         None,
         "scim user",
         |value| &value.realm_id,
-        crate::response::scim_user_version,
+        |user| user_version(&state, user),
     ) {
-        Ok(value) => crate::response::scim_user_response(StatusCode::OK, value),
+        Ok(value) => user_response(&state, StatusCode::OK, value, &projection),
         Err(response) => *response,
     }
 }
@@ -166,7 +179,7 @@ pub(crate) async fn replace_user<R: Repository>(
         Some(&headers),
         "scim user",
         |value| &value.realm_id,
-        crate::response::scim_user_version,
+        |user| user_version(&state, user),
     ) {
         Ok(value) => value,
         Err(response) => return *response,
@@ -177,13 +190,18 @@ pub(crate) async fn replace_user<R: Repository>(
         Ok(expected) => expected,
         Err(error) => return error.into_response(),
     };
+    let projection = Projection::for_write(&req.custom);
     match replace_user_record(&state, &id, req, expected, Some(&existing.realm_id)).await {
-        Ok(user) => crate::response::scim_user_response(StatusCode::OK, user),
+        Ok(user) => user_response(&state, StatusCode::OK, user, &projection),
         Err(e) => e.into_response(),
     }
 }
 
-fn replace_user_value(existing: ScimUser, req: CreateUser) -> QidResult<ScimUser> {
+fn replace_user_value<R: Repository>(
+    state: &SharedState<R>,
+    existing: ScimUser,
+    req: CreateUser,
+) -> QidResult<ScimUser> {
     // PUT preserves provider-owned raw-DN externalId; only identical round-trips are allowed.
     if existing.directory_provider_id.is_some()
         && let Some(supplied) = req.external_id.as_deref()
@@ -201,6 +219,11 @@ fn replace_user_value(existing: ScimUser, req: CreateUser) -> QidResult<ScimUser
     let mut enterprise_json = req.enterprise.unwrap_or(existing.enterprise_json);
     // Preserve the authoritative lifecycle timestamp, stripping any client-supplied marker.
     crate::response::strip_stored_enterprise_marker(&mut enterprise_json);
+    let mut custom_attributes = existing.custom_attributes;
+    req.custom.write(
+        custom::configured(state, &existing.realm_id),
+        &mut custom_attributes,
+    )?;
     Ok(ScimUser {
         id: existing.id.clone(),
         realm_id: req.realm.unwrap_or_else(super::default_realm),
@@ -209,6 +232,7 @@ fn replace_user_value(existing: ScimUser, req: CreateUser) -> QidResult<ScimUser
         name_json: req.name.unwrap_or(existing.name_json),
         emails_json: req.emails.unwrap_or(existing.emails_json),
         enterprise_json,
+        custom_attributes,
         // PUT cannot forge or clear directory ownership.
         directory_provider_id: existing.directory_provider_id,
         deprovisioned_at: existing.deprovisioned_at,
@@ -228,7 +252,7 @@ pub(crate) async fn replace_user_record<R: Repository>(
         if conditional {
             req.realm.get_or_insert(current.realm_id.clone());
         }
-        replace_user_value(current, req)
+        replace_user_value(state, current, req)
     })
     .await?;
     publish_user_write(&user, "replaced");
@@ -243,17 +267,14 @@ pub(crate) async fn patch_user<R: Repository>(
     JsonObject(raw): JsonObject<serde_json::Value>,
 ) -> impl IntoResponse {
     metrics::counter!("qid_scim_operations_total", "operation" => "patch_user").increment(1);
-    let req = parse_body!(raw, |body| super::parse_object::<PatchRequest>(
-        body,
-        "patch request"
-    ));
+    let req = parse_body!(raw, super::parse_user_patch);
     let user = match super::write::checked_resource(
         state.repo.get_scim_user(&id).await,
         context.as_ref().map(|ctx| ctx.realm_id.as_str()),
         Some(&headers),
         "scim user",
         |value| &value.realm_id,
-        crate::response::scim_user_version,
+        |user| user_version(&state, user),
     ) {
         Ok(value) => value,
         Err(response) => return *response,
@@ -262,8 +283,9 @@ pub(crate) async fn patch_user<R: Repository>(
         Ok(expected) => expected,
         Err(error) => return error.into_response(),
     };
+    let projection = Projection::for_patch(&req);
     match patch_user_record(&state, &id, req, expected, Some(&user.realm_id)).await {
-        Ok(user) => crate::response::scim_user_response(StatusCode::OK, user),
+        Ok(user) => user_response(&state, StatusCode::OK, user, &projection),
         Err(e) => e.into_response(),
     }
 }
@@ -279,9 +301,12 @@ pub(crate) async fn patch_user_record<R: Repository>(
     let user = write_user(state, id, expected, realm, move |current, _| {
         let mut user = current;
         let trusted_deprovisioned_at = user.deprovisioned_at;
+        let schemas = custom::configured(state, &user.realm_id);
+        let mut written = BTreeSet::new();
         for op in req.operations {
-            apply_user_patch(&mut user, op)?;
+            apply_user_patch(&mut user, op, schemas, &mut written)?;
         }
+        custom::finish_write(schemas, &mut user.custom_attributes, &written)?;
         // SCIM PATCH keeps the authoritative timestamp while applying other attributes.
         user.deprovisioned_at = trusted_deprovisioned_at;
         crate::response::strip_stored_enterprise_marker(&mut user.enterprise_json);
@@ -299,9 +324,24 @@ fn owned_external_id_conflict(action: &str) -> QidError {
     }
 }
 
-fn apply_user_patch(user: &mut ScimUser, op: PatchOperation) -> Result<(), QidError> {
+fn apply_user_patch<'a>(
+    user: &mut ScimUser,
+    mut op: PatchOperation,
+    schemas: &'a custom::Schemas,
+    written: &mut BTreeSet<&'a str>,
+) -> Result<(), QidError> {
     let op_name = op.op.to_ascii_lowercase();
     let path = op.path.unwrap_or_default();
+    if custom::patch(
+        schemas,
+        &mut user.custom_attributes,
+        written,
+        &op_name,
+        &path,
+        &mut op.value,
+    )? {
+        return Ok(());
+    }
     // The advertised complex containers are checked before they are stored.
     match (path.as_str(), op.value.as_ref()) {
         ("name", Some(value)) => super::complex::validate_name(value)?,
@@ -432,7 +472,7 @@ pub(crate) async fn delete_user<R: Repository>(
         Some(&headers),
         "scim user",
         |value| &value.realm_id,
-        crate::response::scim_user_version,
+        |user| user_version(&state, user),
     ) {
         Ok(value) => value,
         Err(response) => return *response,
@@ -461,7 +501,7 @@ pub(crate) async fn delete_user_record<R: Repository>(
             .mutate_scim_user(
                 id,
                 Box::new(move |current| {
-                    if !condition.matches_user(current) {
+                    if !condition.matches_user(current, || user_version(state, current)) {
                         return Ok(ScimMutation::Reject);
                     }
                     Ok(if hard_delete {
@@ -514,7 +554,9 @@ async fn write_user<R: Repository>(
         .mutate_scim_user(
             id,
             Box::new(move |current| {
-                if expected.as_ref().is_some_and(|c| !c.matches_user(current))
+                if expected
+                    .as_ref()
+                    .is_some_and(|c| !c.matches_user(current, || user_version(state, current)))
                     || (!conditional && realm.is_some_and(|r| r != current.realm_id))
                 {
                     return Ok(ScimMutation::Reject);
@@ -534,6 +576,20 @@ async fn write_user<R: Repository>(
                 .into()
             }
         })
+}
+
+pub(super) fn user_version<R: Repository>(state: &SharedState<R>, user: &ScimUser) -> String {
+    crate::response::scim_user_version(user, custom::protocol(state, &user.realm_id))
+}
+
+fn user_response<R: Repository>(
+    state: &SharedState<R>,
+    status: StatusCode,
+    user: ScimUser,
+    projection: &Projection,
+) -> axum::response::Response {
+    let protocol = custom::protocol(state, &user.realm_id);
+    crate::response::scim_user_response(status, user, protocol, projection)
 }
 
 fn publish_user_write(user: &ScimUser, operation: &str) {

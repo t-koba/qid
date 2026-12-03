@@ -13,6 +13,7 @@ macro_rules! parse_body {
 
 mod bulk;
 mod complex;
+pub(crate) mod custom;
 mod groups;
 mod list;
 mod schemas;
@@ -109,6 +110,8 @@ pub(crate) struct CreateUser {
     pub(crate) enterprise: Option<serde_json::Value>,
     #[serde(default)]
     pub(crate) active: Option<bool>,
+    #[serde(skip)]
+    custom: custom::Input,
 }
 
 #[derive(Debug, Deserialize)]
@@ -225,16 +228,8 @@ pub(crate) fn unsupported_patch(op: &str, path: &str) -> QidError {
 
 /// Schemas with implemented User behavior.
 pub(crate) const CORE_USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
-pub(crate) const ENTERPRISE_SCHEMA: &str =
-    "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
+use crate::ENTERPRISE_USER_SCHEMA;
 
-/// Fail closed when a payload carries a schema without implemented behavior.
-///
-/// `CreateUser` serde intentionally ignores unknown fields, so the raw value
-/// must be inspected first: an unsupported `schemas` entry or any top-level
-/// URN key other than the Enterprise extension is rejected with a static
-/// error that never echoes client-supplied values. Ordinary unknown fields
-/// without a URN keep their existing lenient behavior.
 pub(crate) fn unsupported_schema_error() -> QidError {
     QidError::BadRequest {
         message: "unsupported SCIM schema extension".to_string(),
@@ -258,7 +253,7 @@ pub(crate) fn reject_unsupported_user_extensions(raw: &serde_json::Value) -> Res
         for entry in entries {
             let supported = entry
                 .as_str()
-                .is_some_and(|id| id == CORE_USER_SCHEMA || id == ENTERPRISE_SCHEMA);
+                .is_some_and(|id| id == CORE_USER_SCHEMA || id == ENTERPRISE_USER_SCHEMA);
             if !supported {
                 return Err(unsupported_schema_error());
             }
@@ -266,7 +261,7 @@ pub(crate) fn reject_unsupported_user_extensions(raw: &serde_json::Value) -> Res
     }
     if object
         .keys()
-        .any(|key| has_urn_scheme(key) && key != ENTERPRISE_SCHEMA)
+        .any(|key| has_urn_scheme(key) && key != ENTERPRISE_USER_SCHEMA)
     {
         return Err(unsupported_schema_error());
     }
@@ -275,9 +270,33 @@ pub(crate) fn reject_unsupported_user_extensions(raw: &serde_json::Value) -> Res
 
 /// Validate the raw User payload and deserialize it without widening
 /// `deny_unknown_fields` to other fields.
-pub(crate) fn parse_create_user(raw: serde_json::Value) -> Result<CreateUser, QidError> {
-    reject_unsupported_user_extensions(&raw)?;
-    parse_object(raw, "user")
+pub(crate) fn parse_create_user(mut raw: serde_json::Value) -> Result<CreateUser, QidError> {
+    let custom = raw
+        .as_object_mut()
+        .map(custom::Input::take)
+        .transpose()?
+        .unwrap_or_default();
+    let mut req: CreateUser = parse_object(raw, "user")?;
+    req.custom = custom;
+    Ok(req)
+}
+
+pub(crate) fn parse_user_patch(raw: serde_json::Value) -> Result<PatchRequest, QidError> {
+    if let Some(object) = raw.as_object() {
+        let schemas = object.get("schemas");
+        if object.keys().any(|key| has_urn_scheme(key))
+            || schemas.is_some_and(|schemas| {
+                schemas.as_array().is_none_or(|entries| {
+                    entries.iter().any(|entry| {
+                        entry.as_str() != Some("urn:ietf:params:scim:api:messages:2.0:PatchOp")
+                    })
+                })
+            })
+        {
+            return Err(unsupported_schema_error());
+        }
+    }
+    parse_object(raw, "user patch")
 }
 
 /// Reject a `schemas` array that names a schema the endpoint does not

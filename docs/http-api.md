@@ -476,7 +476,46 @@ Groups accept optional string `externalId` on create, Bulk create, PUT and PATCH
 
 SCIM routes are protected by bearer token checks. Accepted scopes are `scim`, `scim.read`, and `scim.write`; write methods require `scim` or `scim.write`.
 
-User schema discovery lists only core User and the Enterprise User extension. Custom User extensions are unsupported: non-empty `protocols.scim.custom_schemas` fails configuration validation, and writes carrying another User schema ID or top-level extension URN return HTTP 400 (including PATCH and Bulk) instead of silently discarding values. Every SCIM write body must be a JSON object: a JSON sequence is rejected with HTTP 400 instead of being mapped positionally onto the payload, and the same holds for the complex containers. The advertised complex containers are validated before they are stored: `name` must be an object whose advertised subattributes are strings, `emails` an array of objects whose `primary` subattribute is a boolean and whose other advertised subattributes are strings, `members` an array of member objects, and the Enterprise User extension an object. The schema discovery owns that vocabulary, so a subattribute it does not advertise is rejected rather than stored unchecked; the Enterprise User extension is the one exception, because its server-owned `deprovisioned_at` marker is accepted and stripped. A malformed container is a client error (HTTP 400) on create, replace, patch and Bulk, and the stored record is left unchanged.
+### User extensions and write validation
+
+`/Schemas` and the User entry in `/ResourceTypes` include Enterprise User and
+any [custom User extensions configured for the authenticated realm](configuration.md#scim-custom-user-schemas).
+Send each custom extension as an object under its schema URN. A multi-valued
+attribute takes an array of its configured type; other attributes take a single
+value. POST, PUT, PATCH and their Bulk equivalents reject undeclared schema IDs,
+unknown extension attributes, and invalid writable values with HTTP 400. POST
+and PUT ignore client-supplied `readOnly` values; PUT preserves any stored
+`readOnly` values. Each extension included in POST or PUT (as an object or in
+`schemas`) must supply its required attributes, even if PUT would otherwise
+preserve a stored value. PUT preserves entirely omitted extensions and omitted
+optional attributes. Clients cannot change an assigned `immutable` value.
+
+PATCH supports `add`, `replace`, and `remove` on an extension URN or a qualified
+`<schema-URN>:<attribute>` path. An `add` appends to an existing multi-valued
+attribute; `replace` on a whole extension clears omitted configured attributes.
+PATCH rejects explicit writes or removals of `readOnly` attributes. Neither
+replacement nor removal of a whole extension can clear a stored `readOnly` or
+assigned `immutable` value. Pathless `add` or `replace` accepts an object of
+custom extension objects and updates their supplied attributes. Required
+attributes are checked on the final result. Custom attribute filters and PATCH
+value-path filters are not supported and return HTTP 400.
+
+On User GET and list, `attributes` and `excludedAttributes` select custom
+attributes by qualified name or whole extension URN; they do not change the
+built-in User fields. `always` is returned regardless of selection, `never`
+and `writeOnly` are not returned, and `request` requires selection on reads or
+an explicit write of that attribute. Returned extensions appear under their
+URNs and in `schemas`. An opaque resource version covers all stored custom
+values, so even a change to a non-returned value invalidates an earlier ETag. Directory
+and HR updates preserve client-owned custom attributes.
+
+Every SCIM write body must be a JSON object; malformed or unknown fields in
+schema-validated complex containers cause HTTP 400 without applying the write.
+`name` takes an object of strings, `emails` an array of objects whose `primary`
+is a boolean and whose other advertised subattributes are strings, `members`
+an array of member objects, and the Enterprise User extension an object. The
+Enterprise `deprovisioned_at` marker remains server-owned: client values are
+stripped and only the authoritative timestamp is returned.
 
 Device IDs and EventSubscription IDs are global within each resource type. POST inserts a new ID or deliberately upserts an existing ID in the authenticated realm (both return `201`). The authenticated context, not a supplied body realm, determines ownership. Reusing another realm's ID returns `409 Conflict` and leaves the incumbent record unchanged; ownership is enforced atomically by storage.
 

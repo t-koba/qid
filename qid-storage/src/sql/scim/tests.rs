@@ -95,6 +95,12 @@ async fn scim_external_id_index_migration_preserves_rows_and_serves_filtered_pag
         tx.commit().await.unwrap();
     }
     MIGRATOR.run(&pool).await.unwrap();
+    let legacy_custom: Vec<(String,)> =
+        sqlx::query_as("SELECT DISTINCT custom_attributes_json FROM scim_users")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(legacy_custom, [("{}".to_owned(),)]);
     sqlx::query("ANALYZE").execute(&pool).await.unwrap();
 
     for table in ["scim_users", "scim_groups"] {

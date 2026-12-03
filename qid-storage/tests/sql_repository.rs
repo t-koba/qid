@@ -3255,6 +3255,7 @@ async fn test_scim_user_enterprise_extension_crud() {
             "department": "Engineering",
             "employeeNumber": "E42"
         }),
+        custom_attributes: Default::default(),
         directory_provider_id: Some("ad-main".to_string()),
         deprovisioned_at: None,
         active: true,
@@ -3310,6 +3311,7 @@ async fn sql_scim_pages_and_counts_are_stable() {
             name_json: serde_json::json!({}),
             emails_json: serde_json::json!([]),
             enterprise_json: serde_json::json!({}),
+            custom_attributes: Default::default(),
             directory_provider_id: None,
             deprovisioned_at: None,
             active: true,
@@ -4846,6 +4848,7 @@ async fn sql_scim_deprovisioned_at_persists_and_defaults_to_none() {
         name_json: serde_json::json!({}),
         emails_json: serde_json::json!([]),
         enterprise_json: serde_json::json!({"department": "Engineering"}),
+        custom_attributes: Default::default(),
         directory_provider_id: None,
         deprovisioned_at: Some(1_050),
         active: false,

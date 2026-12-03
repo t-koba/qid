@@ -599,12 +599,7 @@ pub struct ScimProtocolConfig {
     /// wildcard entries must be of the form `*.example.com`.
     #[serde(default)]
     pub event_callback_allowed_hosts: Vec<String>,
-    /// Unsupported SCIM schema extensions.
-    ///
-    /// Only core User/Group and the Enterprise User extension have behavior;
-    /// any declared entry is rejected by configuration validation.
-    /// The field is retained so existing files fail with a clear error
-    /// instead of an unknown-field error.
+    /// Optional, realm-local SCIM User extensions with flat attributes.
     #[serde(default)]
     pub custom_schemas: Vec<CustomScimSchemaConfig>,
 }
@@ -625,8 +620,7 @@ fn default_scim_base_path() -> String {
     "/scim/v2".to_string()
 }
 
-/// Legacy custom schema configuration retained only so validation can report
-/// that custom User extensions are unsupported.
+/// A configurable SCIM User extension.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CustomScimSchemaConfig {
@@ -661,6 +655,154 @@ pub struct CustomScimAttributeConfig {
 
 fn default_scim_attr_type() -> String {
     "string".to_string()
+}
+
+impl CustomScimAttributeConfig {
+    pub fn mutability(&self) -> &str {
+        if self.mutability.is_empty() {
+            "readWrite"
+        } else {
+            &self.mutability
+        }
+    }
+
+    pub fn returned(&self) -> &str {
+        if !self.returned.is_empty() {
+            &self.returned
+        } else if self.mutability() == "writeOnly" {
+            "never"
+        } else {
+            "default"
+        }
+    }
+}
+
+impl ScimProtocolConfig {
+    pub(super) fn validate_custom_schemas(&self, realm: &str) -> crate::error::QidResult<()> {
+        use std::collections::{HashMap, HashSet};
+        let error = |detail: &str| crate::error::QidError::Config {
+            message: format!("realm {realm} SCIM custom_schemas: {detail}"),
+        };
+        let mut ids = HashMap::new();
+        for schema in &self.custom_schemas {
+            let id = schema.id.to_ascii_lowercase();
+            if !valid_scim_schema_urn(&id)
+                || id.starts_with("urn:ietf:params:scim:schemas:core:")
+                || id.starts_with("urn:ietf:params:scim:api:messages:")
+                || matches!(
+                    id.as_str(),
+                    "urn:ietf:params:scim:schemas:extension:enterprise:2.0:user"
+                        | "urn:ietf:params:scim:schemas:extension:device:2.0:device"
+                )
+                || ids.insert(id, schema).is_some()
+            {
+                return Err(error("expected a unique, non-reserved schema URN"));
+            }
+            if schema.name.trim().is_empty() || schema.name.chars().any(char::is_control) {
+                return Err(error(
+                    "expected a non-blank schema name without control characters",
+                ));
+            }
+            if schema.attributes.is_empty() {
+                return Err(error("each schema must define at least one attribute"));
+            }
+            let mut attributes = HashSet::new();
+            for attr in &schema.attributes {
+                let mut name = attr.name.bytes();
+                if !name.next().is_some_and(|ch| ch.is_ascii_alphabetic())
+                    || !name.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-'))
+                    || !attributes.insert(attr.name.to_ascii_lowercase())
+                {
+                    return Err(error(
+                        "expected a unique SCIM attribute name within each schema",
+                    ));
+                }
+                if attr.r#type == "complex" {
+                    return Err(error(
+                        "complex attributes require subattributes and are unsupported",
+                    ));
+                }
+                if !matches!(
+                    attr.r#type.as_str(),
+                    "string"
+                        | "boolean"
+                        | "integer"
+                        | "decimal"
+                        | "dateTime"
+                        | "binary"
+                        | "reference"
+                ) {
+                    return Err(error("unsupported attribute type"));
+                }
+                if !matches!(
+                    attr.mutability(),
+                    "readWrite" | "readOnly" | "immutable" | "writeOnly"
+                ) || (attr.required && attr.mutability() == "readOnly")
+                {
+                    return Err(error(
+                        "invalid attribute mutability (readOnly cannot be required)",
+                    ));
+                }
+                if !matches!(attr.returned(), "always" | "never" | "default" | "request")
+                    || (attr.mutability() == "writeOnly" && attr.returned() != "never")
+                {
+                    return Err(error(
+                        "invalid returned metadata (writeOnly must be never returned)",
+                    ));
+                }
+                if attr.case_exact && attr.r#type != "string" {
+                    return Err(error("case_exact applies only to string attributes"));
+                }
+            }
+        }
+        if ids.keys().any(|id| {
+            id.rsplit_once(':').is_some_and(|(prefix, name)| {
+                ids.get(prefix).is_some_and(|schema| {
+                    schema
+                        .attributes
+                        .iter()
+                        .any(|attr| attr.name.eq_ignore_ascii_case(name))
+                })
+            })
+        }) {
+            return Err(error(
+                "a schema URN conflicts with a qualified attribute path",
+            ));
+        }
+        Ok(())
+    }
+}
+
+// RFC 8141 assigned-name syntax, without optional URI components or literal commas, which
+// collide with SCIM attribute paths or query selectors.
+fn valid_scim_schema_urn(id: &str) -> bool {
+    let Some((nid, nss)) = id.strip_prefix("urn:").and_then(|id| id.split_once(':')) else {
+        return false;
+    };
+    let nid = nid.as_bytes();
+    if !(2..=32).contains(&nid.len())
+        || nid == b"urn"
+        || !nid[0].is_ascii_alphanumeric()
+        || !nid[nid.len() - 1].is_ascii_alphanumeric()
+        || !nid
+            .iter()
+            .all(|ch| ch.is_ascii_alphanumeric() || *ch == b'-')
+        || nss.is_empty()
+        || nss.starts_with('/')
+    {
+        return false;
+    }
+    let mut bytes = nss.bytes();
+    while let Some(ch) = bytes.next() {
+        if ch == b'%' {
+            if !(0..2).all(|_| bytes.next().is_some_and(|ch| ch.is_ascii_hexdigit())) {
+                return false;
+            }
+        } else if !ch.is_ascii_alphanumeric() && !b"-._~!$&'()*+;=:@/".contains(&ch) {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]

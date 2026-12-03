@@ -56,7 +56,7 @@ pub use saas::{
     default_custom_domain_verification_status,
 };
 pub use saml::SamlPersistentNameIdBinding;
-pub use scim::{FedCmIdentity, ScimGroup, ScimUser};
+pub use scim::{FedCmIdentity, ScimCustomAttributes, ScimGroup, ScimUser};
 pub use subject::{Subject, SubjectKind, User};
 pub use workload::{WorkloadCertificate, WorkloadIdentity};
 

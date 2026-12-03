@@ -139,6 +139,7 @@ async fn deprovision_sla_audit_reports_met_pending_violated_and_missing() {
         name_json: serde_json::json!({}),
         emails_json: serde_json::json!([]),
         enterprise_json: serde_json::json!({}),
+        custom_attributes: Default::default(),
         directory_provider_id: None,
         deprovisioned_at: None,
         active: false,
@@ -155,6 +156,7 @@ async fn deprovision_sla_audit_reports_met_pending_violated_and_missing() {
             name_json: serde_json::json!({}),
             emails_json: serde_json::json!([]),
             enterprise_json: serde_json::json!({}),
+            custom_attributes: Default::default(),
             directory_provider_id: None,
             deprovisioned_at: None,
             active: true,
@@ -171,6 +173,7 @@ async fn deprovision_sla_audit_reports_met_pending_violated_and_missing() {
             name_json: serde_json::json!({}),
             emails_json: serde_json::json!([]),
             enterprise_json: serde_json::json!({}),
+            custom_attributes: Default::default(),
             directory_provider_id: None,
             deprovisioned_at: None,
             active: true,
@@ -253,6 +256,20 @@ async fn ldap_sync_creates_updates_deactivates_missing_and_tracks_unchanged() {
     assert_eq!(first.created_user_ids.len(), 2);
     assert!(first.updated_user_ids.is_empty());
 
+    let mut alice = state
+        .repo
+        .list_scim_users(&RealmId::from("corp".to_string()))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|user| user.user_name == "alice@example.com")
+        .unwrap();
+    alice.custom_attributes = serde_json::from_value(serde_json::json!({
+        "urn:example:profile": {"badge": 7}
+    }))
+    .unwrap();
+    state.repo.update_scim_user(&alice).await.unwrap();
+
     let second = sync_ldap_entries(
         &state,
         "corp",
@@ -291,6 +308,7 @@ async fn ldap_sync_creates_updates_deactivates_missing_and_tracks_unchanged() {
         .unwrap();
     assert_eq!(alice.enterprise_json["source"], LDAP_SOURCE_SCHEMA);
     assert_eq!(alice.enterprise_json["department"], "Platform");
+    assert_eq!(alice.custom_attributes["urn:example:profile"]["badge"], 7);
     assert_eq!(user_employment_state(alice), Some(EmploymentState::Active));
     assert_eq!(
         alice.enterprise_json["manager"]["externalId"],
@@ -340,6 +358,7 @@ async fn ldap_sync_skips_break_glass_accounts_when_deactivating_missing_users() 
             "source": LDAP_SOURCE_SCHEMA,
             "ldap_dn": "uid=local-admin,ou=people,dc=example,dc=com"
         }),
+        custom_attributes: Default::default(),
         directory_provider_id: Some("provider-a".to_string()),
         deprovisioned_at: None,
         active: true,
@@ -515,6 +534,7 @@ async fn nested_group_expansion_flattens_users_and_stops_cycles() {
                 name_json: serde_json::json!({}),
                 emails_json: serde_json::json!([]),
                 enterprise_json: serde_json::json!({}),
+                custom_attributes: Default::default(),
                 directory_provider_id: None,
                 deprovisioned_at: None,
                 active: true,
@@ -588,6 +608,7 @@ async fn dynamic_group_sync_replaces_user_members_and_preserves_nested_groups() 
                 "department": "Platform",
                 "manager": { "externalId": "hr-manager" }
             }),
+            custom_attributes: Default::default(),
             directory_provider_id: None,
             deprovisioned_at: None,
             active: true,
@@ -604,6 +625,7 @@ async fn dynamic_group_sync_replaces_user_members_and_preserves_nested_groups() 
             name_json: serde_json::json!({}),
             emails_json: serde_json::json!([]),
             enterprise_json: serde_json::json!({ "department": "Sales" }),
+            custom_attributes: Default::default(),
             directory_provider_id: None,
             deprovisioned_at: None,
             active: true,
@@ -689,6 +711,7 @@ async fn dynamic_group_any_mode_requires_at_least_one_condition() {
             "department": "Engineering",
             "employment_state": "active"
         }),
+        custom_attributes: Default::default(),
         directory_provider_id: None,
         deprovisioned_at: None,
         active: true,
@@ -910,6 +933,7 @@ async fn ldap_sync_ignores_unrelated_ownerless_fake_marker() {
             "ldap_provider_id": "provider-a",
             "ldap_dn": "uid=ghost,ou=people,dc=example,dc=com"
         }),
+        custom_attributes: Default::default(),
         directory_provider_id: None,
         deprovisioned_at: None,
         active: true,
@@ -978,6 +1002,7 @@ async fn ldap_sync_rejects_colliding_unowned_dn_before_any_write() {
                 "ldap_provider_id": "provider-a",
                 "ldap_dn": "uid=clash,ou=people,dc=example,dc=com"
             }),
+            custom_attributes: Default::default(),
             directory_provider_id: None,
             deprovisioned_at: None,
             active: true,
@@ -997,6 +1022,7 @@ async fn ldap_sync_rejects_colliding_unowned_dn_before_any_write() {
                 "source": LDAP_SOURCE_SCHEMA,
                 "ldap_dn": "uid=owned,ou=people,dc=example,dc=com"
             }),
+            custom_attributes: Default::default(),
             directory_provider_id: Some("provider-a".to_string()),
             deprovisioned_at: None,
             active: true,
@@ -1080,6 +1106,7 @@ async fn ldap_sync_rejects_duplicate_owned_keys() {
                     "source": LDAP_SOURCE_SCHEMA,
                     "ldap_dn": "uid=dup,ou=people,dc=example,dc=com"
                 }),
+                custom_attributes: Default::default(),
                 directory_provider_id: Some("provider-a".to_string()),
                 deprovisioned_at: None,
                 active: true,
@@ -1319,6 +1346,7 @@ async fn audit_deprovision_sla_ignores_forged_enterprise_marker() {
             name_json: serde_json::json!({}),
             emails_json: serde_json::json!([]),
             enterprise_json: serde_json::json!({ "deprovisioned_at": 1_050 }),
+            custom_attributes: Default::default(),
             directory_provider_id: None,
             deprovisioned_at: None,
             active: false,
@@ -1354,6 +1382,7 @@ async fn audit_deprovision_sla_disambiguates_shared_dn_by_provider_id() {
         name_json: serde_json::json!({}),
         emails_json: serde_json::json!([]),
         enterprise_json: serde_json::json!({}),
+        custom_attributes: Default::default(),
         directory_provider_id: Some("provider-a".to_string()),
         deprovisioned_at: None,
         active: false,
@@ -1370,6 +1399,7 @@ async fn audit_deprovision_sla_disambiguates_shared_dn_by_provider_id() {
             name_json: serde_json::json!({}),
             emails_json: serde_json::json!([]),
             enterprise_json: serde_json::json!({}),
+            custom_attributes: Default::default(),
             directory_provider_id: Some("provider-b".to_string()),
             deprovisioned_at: None,
             active: true,
@@ -1469,6 +1499,7 @@ fn find_deprovision_user_is_order_independent_for_shared_dn() {
         name_json: serde_json::json!({}),
         emails_json: serde_json::json!([]),
         enterprise_json: serde_json::json!({}),
+        custom_attributes: Default::default(),
         directory_provider_id: Some("provider-a".to_string()),
         deprovisioned_at: Some(1_050),
         active: false,
@@ -1481,6 +1512,7 @@ fn find_deprovision_user_is_order_independent_for_shared_dn() {
         name_json: serde_json::json!({}),
         emails_json: serde_json::json!([]),
         enterprise_json: serde_json::json!({}),
+        custom_attributes: Default::default(),
         directory_provider_id: Some("provider-b".to_string()),
         deprovisioned_at: None,
         active: true,
@@ -1672,6 +1704,7 @@ async fn hr_import_leaver_conflicts_on_provider_owned_duplicates_without_mutatio
                 name_json: serde_json::json!({}),
                 emails_json: serde_json::json!([]),
                 enterprise_json: serde_json::json!({}),
+                custom_attributes: Default::default(),
                 directory_provider_id: Some(provider.to_string()),
                 deprovisioned_at: None,
                 active: true,
@@ -1689,6 +1722,7 @@ async fn hr_import_leaver_conflicts_on_provider_owned_duplicates_without_mutatio
             name_json: serde_json::json!({}),
             emails_json: serde_json::json!([]),
             enterprise_json: serde_json::json!({ "department": "Engineering" }),
+            custom_attributes: Default::default(),
             directory_provider_id: None,
             deprovisioned_at: None,
             active: true,
@@ -1778,6 +1812,7 @@ fn find_hr_user_is_order_independent_for_shared_external_id() {
         name_json: serde_json::json!({}),
         emails_json: serde_json::json!([]),
         enterprise_json: serde_json::json!({}),
+        custom_attributes: Default::default(),
         directory_provider_id: Some("provider-a".to_string()),
         deprovisioned_at: None,
         active: true,
@@ -1793,6 +1828,7 @@ fn find_hr_user_is_order_independent_for_shared_external_id() {
             "ldap_dn": shared.clone(),
             "source": LDAP_SOURCE_SCHEMA,
         }),
+        custom_attributes: Default::default(),
         directory_provider_id: Some("provider-b".to_string()),
         deprovisioned_at: None,
         active: true,
@@ -1817,6 +1853,7 @@ fn find_hr_user_is_order_independent_for_shared_external_id() {
         name_json: serde_json::json!({}),
         emails_json: serde_json::json!([]),
         enterprise_json: serde_json::json!({ "ldap_dn": shared.clone() }),
+        custom_attributes: Default::default(),
         directory_provider_id: None,
         deprovisioned_at: None,
         active: true,

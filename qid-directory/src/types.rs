@@ -102,7 +102,7 @@ pub async fn import_hr_records<R: Repository>(
         let result = match (record.event.clone(), current) {
             (LifecycleEvent::Joiner | LifecycleEvent::Mover, Some(mut user)) => {
                 apply_hr_record(&mut user, &record)?;
-                state.repo.update_scim_user(&user).await?;
+                update_directory_user(state, &user).await?;
                 HrImportResult {
                     external_id: record.external_id,
                     user_id: user.id,
@@ -122,7 +122,7 @@ pub async fn import_hr_records<R: Repository>(
                 user.active = false;
                 mark_hr_source(&mut user, &record)?;
                 mark_deprovisioned(&mut user, now_seconds())?;
-                state.repo.update_scim_user(&user).await?;
+                update_directory_user(state, &user).await?;
                 HrImportResult {
                     external_id: record.external_id,
                     user_id: user.id,

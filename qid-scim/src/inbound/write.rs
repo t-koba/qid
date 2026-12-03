@@ -68,13 +68,13 @@ impl Condition {
         }
     }
 
-    pub(super) fn matches_user(&self, user: &qid_core::models::ScimUser) -> bool {
+    pub(super) fn matches_user(
+        &self,
+        user: &qid_core::models::ScimUser,
+        version: impl FnOnce() -> String,
+    ) -> bool {
         self.realm_id == user.realm_id
-            && crate::response::check_resource_version(
-                &self.version,
-                &crate::response::scim_user_version(user),
-            )
-            .is_ok()
+            && crate::response::check_resource_version(&self.version, &version()).is_ok()
     }
 
     pub(super) fn matches_group(&self, group: &qid_core::models::ScimGroup) -> bool {

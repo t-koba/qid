@@ -49,9 +49,14 @@ impl FileRepository {
         )?;
         let mut candidate = store.clone();
         for change in changes {
-            candidate
-                .scim_users
-                .insert(change.user.id.clone(), change.user.clone());
+            let mut user = change.user.clone();
+            // HR does not own custom attributes. `expected` was verified under the store lock.
+            user.custom_attributes = change
+                .expected
+                .as_ref()
+                .map(|current| current.custom_attributes.clone())
+                .unwrap_or_default();
+            candidate.scim_users.insert(user.id.clone(), user);
         }
         candidate
             .hr_receipts

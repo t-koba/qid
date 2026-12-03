@@ -79,6 +79,7 @@ impl SqlRepository {
                 .map(i64::try_from)
                 .transpose()
                 .map_err(|_| crate::hr::conflict())?;
+            // Leave custom_attributes_json at its default on insert and unchanged on conflict.
             let written = sqlx::query("INSERT INTO scim_users (id, realm_id, external_id, user_name, name_json, emails_json, enterprise_json, directory_provider_id, deprovisioned_at, active) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (id) DO UPDATE SET external_id = excluded.external_id, user_name = excluded.user_name, name_json = excluded.name_json, emails_json = excluded.emails_json, enterprise_json = excluded.enterprise_json, deprovisioned_at = excluded.deprovisioned_at, active = excluded.active WHERE scim_users.realm_id = excluded.realm_id")
                 .bind(&u.id).bind(&u.realm_id).bind(&u.external_id).bind(&u.user_name).bind(u.name_json.to_string()).bind(u.emails_json.to_string()).bind(u.enterprise_json.to_string()).bind(&u.directory_provider_id).bind(deprovisioned_at).bind(u.active as i64)
                 .execute(&mut *tx).await.map_err(storage_to_qid_error)?;

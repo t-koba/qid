@@ -849,6 +849,10 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
             name_json: serde_json::json!({}),
             emails_json: serde_json::json!([]),
             enterprise_json: enterprise,
+            custom_attributes: serde_json::from_value(
+                serde_json::json!({"urn:example:profile": {"badge": 7}}),
+            )
+            .unwrap(),
             directory_provider_id: None,
             deprovisioned_at: None,
             active: true,
@@ -858,6 +862,21 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     }
     assert_eq!(repo.count_scim_users(&realm).await.unwrap(), 3);
     let users = repo.list_scim_users_page(&realm, 0, 10).await.unwrap();
+    assert_eq!(
+        users[0].custom_attributes["urn:example:profile"]["badge"],
+        7
+    );
+    let mut updated = users[0].clone();
+    updated.custom_attributes.clear();
+    repo.update_scim_user(&updated).await.unwrap();
+    assert!(
+        repo.get_scim_user(&updated.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .custom_attributes
+            .is_empty()
+    );
     assert_eq!(
         users
             .iter()
@@ -1059,6 +1078,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
             name_json: serde_json::json!({}),
             emails_json: serde_json::json!([]),
             enterprise_json: serde_json::json!({}),
+            custom_attributes: Default::default(),
             directory_provider_id: None,
             deprovisioned_at: None,
             active: true,

@@ -480,6 +480,16 @@ fn merge_object_attributes(
     target: &mut serde_json::Map<String, serde_json::Value>,
     updates: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), QidError> {
+    let mut merged = target.clone();
+    merge_object_attributes_into(&mut merged, updates)?;
+    *target = merged;
+    Ok(())
+}
+
+fn merge_object_attributes_into(
+    target: &mut serde_json::Map<String, serde_json::Value>,
+    updates: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), QidError> {
     let mut seen = BTreeSet::new();
     for (key, update) in updates {
         if !seen.insert(key.to_ascii_lowercase()) {
@@ -500,10 +510,13 @@ fn merge_object_attributes(
             first
         };
         let target_key = existing_key.unwrap_or_else(|| key.clone());
-        if let Some(update) = update.as_object()
-            && let Some(serde_json::Value::Object(existing)) = target.get_mut(&target_key)
-        {
-            merge_object_attributes(existing, update)?;
+        if let Some(updates) = update.as_object() {
+            let mut nested = match target.get(&target_key) {
+                Some(serde_json::Value::Object(existing)) => existing.clone(),
+                _ => serde_json::Map::new(),
+            };
+            merge_object_attributes_into(&mut nested, updates)?;
+            target.insert(target_key, serde_json::Value::Object(nested));
             continue;
         }
         target.insert(target_key, update.clone());

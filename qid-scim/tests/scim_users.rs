@@ -2320,6 +2320,11 @@ async fn scim_pathless_user_patch_rejects_invalid_mixed_values_atomically() {
             json!({"department": "Sales", "Department": "Engineering"}),
             "enterprise attribute names must be unique ignoring case",
         ),
+        (
+            ENTERPRISE_USER_SCHEMA,
+            json!({"manager": {"value": "a", "Value": "b"}}),
+            "enterprise attribute names must be unique ignoring case",
+        ),
         ("schemas", json!(["urn:example:unknown"]), UNSUPPORTED_ERROR),
         ("urn:example:unknown", json!({}), UNSUPPORTED_ERROR),
     ] {

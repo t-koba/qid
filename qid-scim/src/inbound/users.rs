@@ -402,19 +402,17 @@ fn apply_user_attribute(
             }
         }
         ("add" | "replace", "active") => user.active = bool_value(value, "active")?,
-        ("replace", "name") => user.name_json = value.unwrap_or(serde_json::json!({})),
+        ("replace", "name") => {
+            let value = value.unwrap_or(serde_json::json!({}));
+            merge_complex_replace(&mut user.name_json, value, "name")?;
+        }
         ("add", "name") => merge_complex_add(&mut user.name_json, value, "name")?,
         ("add", "emails") => merge_complex_add(&mut user.emails_json, value, "emails")?,
         ("replace", "emails") => user.emails_json = value.unwrap_or(serde_json::json!([])),
-        ("replace", ENTERPRISE_USER_SCHEMA) | ("replace", "enterprise") if !explicit_path => {
-            let value = value.unwrap_or(serde_json::json!({}));
-            super::complex::validate_enterprise(Some(&value))?;
-            merge_complex_replace(&mut user.enterprise_json, value, "enterprise")?;
-        }
         ("replace", ENTERPRISE_USER_SCHEMA) | ("replace", "enterprise") => {
             let value = value.unwrap_or(serde_json::json!({}));
             super::complex::validate_enterprise(Some(&value))?;
-            user.enterprise_json = value;
+            merge_complex_replace(&mut user.enterprise_json, value, "enterprise")?;
         }
         ("add", ENTERPRISE_USER_SCHEMA) | ("add", "enterprise") => {
             super::complex::validate_enterprise(value.as_ref())?;
@@ -474,15 +472,16 @@ fn merge_complex_replace(
     let (Some(target), Some(updates)) = (target.as_object_mut(), value.as_object()) else {
         return Err(bad());
     };
-    merge_object_attributes(target, updates)
+    merge_object_attributes(target, updates, attribute)
 }
 
 fn merge_object_attributes(
     target: &mut serde_json::Map<String, serde_json::Value>,
     updates: &serde_json::Map<String, serde_json::Value>,
+    attribute: &str,
 ) -> Result<(), QidError> {
     let mut merged = target.clone();
-    merge_object_attributes_into(&mut merged, updates)?;
+    merge_object_attributes_into(&mut merged, updates, attribute)?;
     *target = merged;
     Ok(())
 }
@@ -490,12 +489,13 @@ fn merge_object_attributes(
 fn merge_object_attributes_into(
     target: &mut serde_json::Map<String, serde_json::Value>,
     updates: &serde_json::Map<String, serde_json::Value>,
+    attribute: &str,
 ) -> Result<(), QidError> {
     let mut seen = BTreeSet::new();
     for (key, update) in updates {
         if !seen.insert(key.to_ascii_lowercase()) {
             return Err(QidError::BadRequest {
-                message: "enterprise attribute names must be unique ignoring case".into(),
+                message: format!("{attribute} attribute names must be unique ignoring case"),
             });
         }
         let existing_key = {
@@ -505,7 +505,9 @@ fn merge_object_attributes_into(
             let first = matches.next().cloned();
             if matches.next().is_some() {
                 return Err(QidError::Conflict {
-                    message: "stored enterprise attribute names are ambiguous ignoring case".into(),
+                    message: format!(
+                        "stored {attribute} attribute names are ambiguous ignoring case"
+                    ),
                 });
             }
             first
@@ -516,7 +518,7 @@ fn merge_object_attributes_into(
                 Some(serde_json::Value::Object(existing)) => existing.clone(),
                 _ => serde_json::Map::new(),
             };
-            merge_object_attributes_into(&mut nested, updates)?;
+            merge_object_attributes_into(&mut nested, updates, attribute)?;
             target.insert(target_key, serde_json::Value::Object(nested));
             continue;
         }

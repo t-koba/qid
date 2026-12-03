@@ -518,8 +518,12 @@ stored `readOnly` or assigned `immutable` value. Pathless `add` or `replace`
 accepts a single object containing any combination of supported core User
 attributes, the Enterprise User extension, and configured custom extensions.
 Omitted Enterprise and custom extension attributes are preserved even on
-pathless `replace`. The PATCH is atomic, and required attributes are checked on
-the final result. PATCH value-path filters are not supported and return HTTP 400.
+pathless `replace`. Replacing the whole `name` object or Enterprise extension
+also updates only supplied subattributes and preserves omitted ones, whether the
+whole complex attribute is named explicitly or included in a pathless value.
+Explicit whole custom-extension replacement still clears omitted configured
+attributes. The PATCH is atomic, and required attributes are checked on the
+final result. PATCH value-path filters are not supported and return HTTP 400.
 
 `GET <base>/Users` supports one custom attribute filter of the form
 `<schema-URN>:<attribute> eq "value"`, for example

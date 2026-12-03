@@ -2182,6 +2182,150 @@ async fn configured_custom_user_extensions_round_trip_and_obey_metadata() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+async fn assert_complex_replace_preserves_omitted(app: &Router) {
+    use serde_json::{Value, json};
+
+    let (tag, created) = custom_user_request(
+        app,
+        Method::POST,
+        "/scim/v2/Users",
+        json!({
+            "userName": "partial-replace@example.com",
+            "name": {"givenName": "Ada", "familyName": "Lovelace"},
+            (ENTERPRISE_USER_SCHEMA): {
+                "department": "Engineering",
+                "employeeNumber": "E1",
+                "manager": {"value": "manager-1", "displayName": "Alice"}
+            }
+        }),
+        None,
+        StatusCode::CREATED,
+    )
+    .await;
+    let uri = format!("/scim/v2/Users/{}", created["id"].as_str().unwrap());
+    let (tag, pathless) = custom_user_request(
+        app,
+        Method::PATCH,
+        &uri,
+        json!({"Operations": [{
+            "op": "replace",
+            "value": {
+                "name": {"givenName": "Grace"},
+                (ENTERPRISE_USER_SCHEMA): {
+                    "department": "Research",
+                    "manager": {"displayName": "Bob"}
+                }
+            }
+        }]}),
+        tag.as_deref(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        pathless["name"],
+        json!({"givenName": "Grace", "familyName": "Lovelace"})
+    );
+    assert_eq!(
+        pathless[ENTERPRISE_USER_SCHEMA],
+        json!({
+            "department": "Research",
+            "employeeNumber": "E1",
+            "manager": {"value": "manager-1", "displayName": "Bob"}
+        })
+    );
+    assert_eq!(
+        custom_user_request(app, Method::GET, &uri, Value::Null, None, StatusCode::OK)
+            .await
+            .1,
+        pathless
+    );
+
+    let (tag, explicit) = custom_user_request(
+        app,
+        Method::PATCH,
+        &uri,
+        json!({"Operations": [
+            {"op": "replace", "path": "name", "value": {"middleName": "Byron"}},
+            {
+                "op": "replace",
+                "path": ENTERPRISE_USER_SCHEMA,
+                "value": {"organization": "Research Labs"}
+            }
+        ]}),
+        tag.as_deref(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        explicit["name"],
+        json!({"givenName": "Grace", "familyName": "Lovelace", "middleName": "Byron"})
+    );
+    assert_eq!(
+        explicit[ENTERPRISE_USER_SCHEMA],
+        json!({
+            "department": "Research",
+            "employeeNumber": "E1",
+            "manager": {"value": "manager-1", "displayName": "Bob"},
+            "organization": "Research Labs"
+        })
+    );
+    assert_eq!(
+        custom_user_request(app, Method::GET, &uri, Value::Null, None, StatusCode::OK)
+            .await
+            .1,
+        explicit
+    );
+
+    let (_, error) = custom_user_request(
+        app,
+        Method::PATCH,
+        &uri,
+        json!({"Operations": [{
+            "op": "replace",
+            "value": {"active": false, "name": {"givenName": false}}
+        }]}),
+        tag.as_deref(),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(
+        error["error"],
+        "bad request: name.givenName must be a string"
+    );
+    assert_eq!(
+        custom_user_request(app, Method::GET, &uri, Value::Null, None, StatusCode::OK)
+            .await
+            .1,
+        explicit
+    );
+}
+
+#[tokio::test]
+async fn scim_patch_replace_preserves_omitted_complex_subattributes() {
+    let (app, repo, path) = setup_with_store().await;
+    assert_complex_replace_preserves_omitted(&app).await;
+    drop((app, repo));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn sql_scim_patch_replace_preserves_omitted_complex_subattributes() {
+    let fixture = SqliteTestDb::setup().await;
+    let repo = fixture.repo.clone();
+    repo.create_realm(
+        &"tenant".into(),
+        &"corp".into(),
+        "https://corp.example.com",
+        None,
+    )
+    .await
+    .unwrap();
+    let app = test_app(repo.clone());
+    assert_complex_replace_preserves_omitted(&app).await;
+    drop((app, repo));
+    fixture.cleanup().await;
+}
+
 #[tokio::test]
 async fn scim_pathless_user_patch_combines_core_and_extension_attributes() {
     use serde_json::{Value, json};
@@ -3083,7 +3227,7 @@ async fn scim_user_patch_add_merges_complex_attributes() {
         "E1"
     );
 
-    // Explicit `replace` still replaces the whole object.
+    // Whole-complex `replace` updates supplied subattributes and preserves omissions.
     let patch_request = Request::builder()
         .method(Method::PATCH)
         .uri(format!("/scim/v2/Users/{id}"))
@@ -3095,7 +3239,14 @@ async fn scim_user_patch_add_merges_complex_attributes() {
     let patch_response = app.clone().oneshot(patch_request).await.unwrap();
     assert_eq!(patch_response.status(), StatusCode::OK);
     let patched = response_json(patch_response).await;
-    assert_eq!(patched["name"], serde_json::json!({"givenName": "Solo"}));
+    assert_eq!(
+        patched["name"],
+        serde_json::json!({
+            "givenName": "Solo",
+            "middleName": "M",
+            "familyName": "Lovelace"
+        })
+    );
 
     let patch_request = Request::builder()
         .method(Method::PATCH)
@@ -3110,7 +3261,13 @@ async fn scim_user_patch_add_merges_complex_attributes() {
     let patched = response_json(patch_response).await;
     assert_eq!(
         patched[ENTERPRISE_USER_SCHEMA],
-        serde_json::json!({"department": "Solo"})
+        serde_json::json!({
+            "department": "Solo",
+            "costCenter": "RND",
+            "employeeNumber": "E1",
+            "organization": "Example",
+            "division": "Research"
+        })
     );
 
     // Malformed `add` values fail closed and keep stored fields.

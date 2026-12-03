@@ -1,8 +1,8 @@
--- Fingerprint is the unique quota key; expiry holds the max observed valid exp even before any successful registration.
+-- Fingerprint is the unique quota key; expiry is retention metadata holding the max observed valid exp.
 CREATE TABLE IF NOT EXISTS dcr_initial_access_token_uses_new (
     fingerprint TEXT PRIMARY KEY,
     expires_at TEXT NOT NULL CHECK (length(expires_at) = 20),
-    registrations BIGINT NOT NULL CHECK (registrations BETWEEN 0 AND 4294967295)
+    registrations BIGINT NOT NULL CHECK (registrations BETWEEN 1 AND 4294967295)
 );
 INSERT INTO dcr_initial_access_token_uses_new (fingerprint, expires_at, registrations)
     SELECT fingerprint, MAX(expires_at), CASE WHEN SUM(registrations) > 4294967295 THEN 4294967295 ELSE SUM(registrations) END

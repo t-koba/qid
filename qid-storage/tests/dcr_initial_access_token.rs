@@ -23,6 +23,104 @@ fn token_use(byte: u8, expires_at: u64) -> Option<DcrInitialAccessTokenUse> {
     })
 }
 
+fn migrator_before_dcr_zero_registration() -> sqlx::migrate::Migrator {
+    use std::borrow::Cow;
+
+    const ZERO_REGISTRATION_VERSION: i64 = 20261205000001;
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.migrations = Cow::Owned(
+        migrator
+            .iter()
+            .filter(|migration| migration.version < ZERO_REGISTRATION_VERSION)
+            .cloned()
+            .collect(),
+    );
+    migrator
+}
+
+#[tokio::test]
+async fn dcr_iat_zero_registration_migration_upgrades_predecessor_checksum() {
+    let checksum = migrator_before_dcr_zero_registration()
+        .iter()
+        .find(|migration| migration.version == 20261204000001)
+        .unwrap()
+        .checksum
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    assert_eq!(
+        checksum,
+        "65cccda33ff3bd3a7d08de1cecc5c962b5876c7f180a52cfb76648dd2627f8a09e8ba75b1b922705b12f85e6e92f18b3",
+        "an applied SQLx migration must keep its published checksum"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("predecessor.db");
+    std::fs::File::create(&database).unwrap();
+    let url = format!("sqlite:{}", database.display());
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    migrator_before_dcr_zero_registration()
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO dcr_initial_access_token_uses (fingerprint, expires_at, registrations) VALUES ('legacy-fingerprint', '00000000000000000001', 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    // This validates the already-applied 20261204 checksum before running the
+    // new forward migration that permits retention-only rows.
+    let repo = SqlRepository::connect(&url).await.unwrap();
+    repo.migrate().await.unwrap();
+    repo.create_realm(
+        &"tenant".into(),
+        &RealmId::from("realm"),
+        "https://id.example.com",
+        None,
+    )
+    .await
+    .unwrap();
+    let incumbent = client("upgrade-incumbent");
+    repo.create_client(&incumbent).await.unwrap();
+    let expires_at = now_seconds() + 600;
+    assert!(matches!(
+        repo.create_client_with_dcr_iat_use(&incumbent, token_use(42, expires_at))
+            .await,
+        Err(QidError::Conflict { .. })
+    ));
+    repo.close().await;
+
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let legacy: (String, i64) = sqlx::query_as(
+        "SELECT expires_at, registrations FROM dcr_initial_access_token_uses WHERE fingerprint = 'legacy-fingerprint'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(legacy, ("00000000000000000001".to_string(), 1));
+    let retention_fingerprint = URL_SAFE_NO_PAD.encode([42; 32]);
+    let retention: (String, i64) = sqlx::query_as(
+        "SELECT expires_at, registrations FROM dcr_initial_access_token_uses WHERE fingerprint = ?",
+    )
+    .bind(retention_fingerprint)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retention.0, format!("{expires_at:020}"));
+    assert_eq!(retention.1, 0);
+    let index_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_dcr_iat_uses_expires_at'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(index_count, 1);
+    pool.close().await;
+}
+
 async fn single_success(a: &impl ClientRepository, b: &impl ClientRepository, expiry: u64) {
     let first = client("first");
     let second = client("second");

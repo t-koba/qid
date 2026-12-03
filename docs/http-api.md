@@ -83,21 +83,27 @@ dynamic_client_registration:
 ```
 
 The limit accepts `1` through `4294967295`. Omit it for unlimited reuse until
-the token expires, as with the shorthand `dynamic_client_registration: true`.
+the token expires, as with the shorthand `dynamic_client_registration: true`;
+without a cap no `jti` is required. With a cap, the IAT must carry a nonempty
+verified `jti`; a missing or blank `jti` is rejected with HTTP 401 before storage.
 Only registrations committed while the limit is configured are counted. A
 validation failure or a duplicate client ID does not consume a use and retains
 its existing error response. An otherwise valid new registration with an
 exhausted token returns HTTP 401; deleting a client does not restore quota.
 A fresh valid IAT can register the deleted client's ID when it is available.
-Issue distinct bearer tokens for independent quotas; reissuing the exact same
-token bytes does not reset the count. No `jti` claim is required.
+Issue a fresh grant (unique `jti`) for an independent quota; equivalent valid
+JWT header/signature encodings of the same claims/`jti` share one quota entry,
+while a fresh `jti` is a distinct grant. The token `exp` bounds the counter lifetime.
 
 The limit does not enable or restrict tokenless registration
 (`allow_open_registration: false` by default) and does not apply to DCR
-management or its registration access tokens. qid stores only a realm- and
-issuer-bound SHA-256 fingerprint, registration count, and token expiry, not
-the IAT. Schedule [`qid-worker push-cleanup`](operations.md#push-and-protocol-state-cleanup)
-to remove expired counters.
+management or its registration access tokens. qid stores only a domain-separated
+SHA-256 fingerprint over realm, verified issuer, and exact `jti`, plus the
+registration count and token expiry — never bearer bytes or the raw `jti`.
+With file storage, each successful metered registration also reclaims up to 100
+expired counters inside the same lock and single serialization; schedule
+[`qid-worker push-cleanup`](operations.md#push-and-protocol-state-cleanup)
+for idle cleanup of any remainder.
 
 ### Token and pushed authorization requests
 

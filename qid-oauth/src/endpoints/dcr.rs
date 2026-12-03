@@ -160,10 +160,17 @@ fn validate_callback_destinations<R: Repository>(
     None
 }
 
-fn initial_access_token_fingerprint(realm: &str, issuer: &str, token: &str) -> [u8; 32] {
+/// Stable credential identity for a metered initial access token.
+///
+/// The fingerprint binds the realm, the verified issuer, and the exact
+/// verified `jti`. It never persists bearer bytes or the raw `jti`; `exp`
+/// remains the bounded counter lifetime. Fresh grants need a unique `jti`,
+/// while equivalent valid JWT header/signature encodings of the same
+/// claims/`jti` share one quota entry.
+fn initial_access_token_fingerprint(realm: &str, issuer: &str, jti: &str) -> [u8; 32] {
     let mut digest = Sha256::new();
-    digest.update(b"qid:dcr:initial-access-token:v1\0");
-    for part in [realm, issuer, token] {
+    digest.update(b"qid:dcr:initial-access-token-jti:v1\0");
+    for part in [realm, issuer, jti] {
         digest.update((part.len() as u64).to_be_bytes());
         digest.update(part.as_bytes());
     }
@@ -243,13 +250,28 @@ pub async fn dynamic_client_registration<R: Repository>(
                     message: "dynamic client registration is disabled".to_string(),
                 });
             };
-            let token_use =
-                dcr.initial_access_token_max_registrations
-                    .map(|limit| DcrInitialAccessTokenUse {
-                        fingerprint: initial_access_token_fingerprint(&realm.id, issuer, token),
+            // Without a configured cap the token is unmetered and needs no `jti`.
+            // With a cap, the verified `jti` is the stable grant identity.
+            let token_use = match dcr.initial_access_token_max_registrations {
+                None => None,
+                Some(limit) => {
+                    let Some(jti) = data.claims.jti.as_deref() else {
+                        return qid_http::error_response(QidError::Unauthorized {
+                            message: "initial access token must have a jti claim".to_string(),
+                        });
+                    };
+                    if jti.trim().is_empty() {
+                        return qid_http::error_response(QidError::Unauthorized {
+                            message: "initial access token must have a jti claim".to_string(),
+                        });
+                    }
+                    Some(DcrInitialAccessTokenUse {
+                        fingerprint: initial_access_token_fingerprint(&realm.id, issuer, jti),
                         expires_at: exp as u64,
                         limit,
-                    });
+                    })
+                }
+            };
             (realm, token_use)
         }
         None => {

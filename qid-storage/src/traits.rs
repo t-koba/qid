@@ -132,15 +132,25 @@ pub trait UserRepository: Send + Sync + 'static {
 }
 
 /// Metering data from a validated DCR initial access token, never the token itself.
+///
+/// The fingerprint is a domain-separated SHA-256 over the realm, the verified
+/// issuer, and the exact verified `jti`. Neither bearer bytes nor the raw
+/// `jti` are persisted. `expires_at` (the token `exp`) bounds the counter
+/// lifetime; fresh grants need a unique `jti`, while equivalent valid JWT
+/// header/signature encodings of the same claims/`jti` share one quota entry.
+/// When the per-realm cap is absent there is no metering and no `jti` is required.
 #[derive(Debug, Clone, Copy)]
 pub struct DcrInitialAccessTokenUse {
-    /// Domain-separated digest of the exact bearer token, scoped to realm and issuer.
+    /// Domain-separated digest of realm, verified issuer, and exact verified `jti`.
     pub fingerprint: [u8; 32],
     pub expires_at: u64,
     pub limit: NonZeroU32,
 }
 
 impl DcrInitialAccessTokenUse {
+    /// Bounded opportunistic reclamation performed inside the file-store
+    /// metered registration path. Matches the worker default (`push-cleanup --limit`).
+    pub const OPPORTUNISTIC_CLEANUP_LIMIT: u32 = 100;
     pub(crate) fn live_expiry(self) -> QidResult<u64> {
         if self.expires_at <= qid_core::util::now_seconds() {
             return Err(QidError::Unauthorized {
@@ -178,7 +188,12 @@ pub trait ClientRepository: Send + Sync + 'static {
     }
     /// Commit a client and, when supplied, one successful IAT use together.
     /// Conflicts consume nothing. An expired or exhausted token is unauthorized.
+    /// A missing or blank `jti` with a configured limit is unauthorized before storage.
     /// Deleting a client does not affect recorded uses.
+    /// The file backend also reclaims up to
+    /// [`DcrInitialAccessTokenUse::OPPORTUNISTIC_CLEANUP_LIMIT`] expired counters
+    /// inside the same lock and single serialization as a successful registration;
+    /// the scheduled `push-cleanup` command remains for idle cleanup.
     async fn create_client_with_dcr_iat_use(
         &self,
         client: &Client,

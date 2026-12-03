@@ -63,6 +63,25 @@ impl ClientRepository for FileRepository {
                 return Err(DcrInitialAccessTokenUse::exhausted());
             }
             uses.insert(fingerprint.clone(), previous + 1);
+            // Bounded opportunistic reclamation for the live file store: the
+            // worker cannot open the store while the server holds its exclusive
+            // lock, so reclaim expired counters here within the already-open
+            // repository. This piggybacks on the single serialization below;
+            // the scheduled `push-cleanup` command remains for idle cleanup.
+            let now = qid_core::util::now_seconds();
+            let opportunistic: Vec<(u64, String, u32)> = store
+                .dcr_iat_uses
+                .range(..=now)
+                .flat_map(|(&bucket_expiry, uses)| {
+                    uses.iter().map(move |(bucket_fingerprint, &count)| {
+                        (bucket_expiry, bucket_fingerprint.clone(), count)
+                    })
+                })
+                .take(DcrInitialAccessTokenUse::OPPORTUNISTIC_CLEANUP_LIMIT as usize)
+                .collect();
+            for (bucket_expiry, bucket_fingerprint, _) in &opportunistic {
+                store.remove_dcr_iat_use(*bucket_expiry, bucket_fingerprint);
+            }
             let id = client.id.clone();
             store.clients.insert(id.clone(), client);
             if let Err(error) = repo.persist_dcr_store(&save_guard, &store).await {
@@ -75,6 +94,13 @@ impl ClientRepository for FileRepository {
                         .entry(expiry)
                         .or_default()
                         .insert(fingerprint, previous);
+                }
+                for (bucket_expiry, bucket_fingerprint, count) in opportunistic {
+                    store
+                        .dcr_iat_uses
+                        .entry(bucket_expiry)
+                        .or_default()
+                        .insert(bucket_fingerprint, count);
                 }
                 return Err(error);
             }

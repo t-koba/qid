@@ -395,7 +395,10 @@ QID does not schedule the command. Each invocation deletes up to `--limit`
 expired records independently for push, OIDC authorization continuations, admin
 elevations, and DCR initial access token usage (default `100`, range
 `1..=1000`). With file storage, the worker can open the store only when the
-server or another process does not hold its exclusive lock.
+server or another process does not hold its exclusive lock. The live file store
+therefore also reclaims up to 100 expired DCR counters inside each successful
+metered registration, within the already-open repository and its single
+serialization; the scheduled command remains for idle cleanup.
 
 Pending push records remain available through the maximum quota-retention
 horizon: login rows are retained

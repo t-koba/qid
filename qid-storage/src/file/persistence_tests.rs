@@ -1442,3 +1442,86 @@ async fn failed_dcr_iat_write_rolls_back_the_client_and_use() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn metered_file_registration_reclaims_only_a_bounded_expired_batch() {
+    use crate::DcrInitialAccessTokenUse;
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use std::num::NonZeroU32;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("store.json");
+    let repo = FileRepository::new(file.to_str().unwrap()).await.unwrap();
+    let now = qid_core::util::now_seconds();
+    // Seed more than the opportunistic bound as already-expired counters while
+    // the same repository stays open. Direct store access keeps the test free of
+    // clock sleeps; the registration below must reclaim only the bounded batch.
+    let seeded = DcrInitialAccessTokenUse::OPPORTUNISTIC_CLEANUP_LIMIT as usize + 50;
+    assert!(seeded > 100);
+    {
+        let mut store = repo.store.write().await;
+        for i in 0..seeded {
+            let fingerprint = format!("expired-{i:04}");
+            store
+                .dcr_iat_uses
+                .entry(now - 10)
+                .or_default()
+                .insert(fingerprint, 1);
+        }
+    }
+    {
+        let store = repo.store.read().await;
+        let total: usize = store.dcr_iat_uses.values().map(|bucket| bucket.len()).sum();
+        assert_eq!(total, seeded);
+    }
+    let client: Client = serde_json::from_value(serde_json::json!({
+        "id": "live-record", "realm_id": "realm", "client_id": "live-public", "client_type": "public",
+        "redirect_uris": [], "grant_types": [],
+    }))
+    .unwrap();
+    let usage = Some(DcrInitialAccessTokenUse {
+        fingerprint: [42; 32],
+        expires_at: now + 600,
+        limit: NonZeroU32::MIN,
+    });
+    // The same repository remains open: no drop/reopen between seeding and registration.
+    repo.create_client_with_dcr_iat_use(&client, usage)
+        .await
+        .unwrap();
+    {
+        let store = repo.store.read().await;
+        assert!(store.clients.contains_key("live-record"));
+        let remaining: usize = store.dcr_iat_uses.values().map(|bucket| bucket.len()).sum();
+        assert_eq!(
+            remaining,
+            seeded - DcrInitialAccessTokenUse::OPPORTUNISTIC_CLEANUP_LIMIT as usize + 1,
+            "only the bounded batch is reclaimed alongside the new live counter"
+        );
+        let live_key = URL_SAFE_NO_PAD.encode([42; 32]);
+        assert_eq!(
+            store
+                .dcr_iat_uses
+                .get(&(now + 600))
+                .and_then(|bucket| bucket.get(&live_key))
+                .copied(),
+            Some(1)
+        );
+    }
+    // The surviving expired counters remain eligible for the scheduled idle cleanup.
+    let leftover = seeded - DcrInitialAccessTokenUse::OPPORTUNISTIC_CLEANUP_LIMIT as usize;
+    assert_eq!(
+        repo.cleanup_expired_dcr_iat_uses(now, 1000).await.unwrap(),
+        leftover as u64
+    );
+    assert_eq!(
+        repo.cleanup_expired_dcr_iat_uses(now, 1000).await.unwrap(),
+        0
+    );
+    // The live counter expires at now+600, so a future cleanup reclaims it.
+    assert_eq!(
+        repo.cleanup_expired_dcr_iat_uses(now + 600 + 1, 1000)
+            .await
+            .unwrap(),
+        1
+    );
+}

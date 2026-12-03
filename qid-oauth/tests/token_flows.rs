@@ -4794,6 +4794,14 @@ async fn dcr_register(
 }
 
 fn dcr_iat(state: &SharedState<SqlRepository>, subject: &str) -> String {
+    dcr_iat_with_jti_opt(state, subject, None)
+}
+
+fn dcr_iat_with_jti_opt(
+    state: &SharedState<SqlRepository>,
+    subject: &str,
+    jti: Option<&str>,
+) -> String {
     let issuer = &state.plan.realms[0].issuer;
     state
         .signer
@@ -4808,10 +4816,14 @@ fn dcr_iat(state: &SharedState<SqlRepository>, subject: &str) -> String {
             exp: Some((util::now_seconds() + 600) as usize),
             nbf: None,
             iat: None,
-            jti: None,
+            jti: jti.map(str::to_string),
             extra: HashMap::new(),
         })
         .unwrap()
+}
+
+fn dcr_iat_with_jti(state: &SharedState<SqlRepository>, subject: &str, jti: &str) -> String {
+    dcr_iat_with_jti_opt(state, subject, Some(jti))
 }
 
 fn dcr_metadata(client_id: &str) -> String {
@@ -4863,7 +4875,7 @@ async fn dynamic_client_registration_initial_access_token_limits_successes_only(
         .initial_access_token_max_registrations = std::num::NonZeroU32::new(2);
     let (app, _, state) = setup_with_config(config).await;
     let path = &state.paths.dynamic_client_registration;
-    let token = dcr_iat(&state, "limited");
+    let token = dcr_iat_with_jti(&state, "limited", "limited-grant");
     let first = dcr_metadata("limited-one");
     assert_eq!(
         dcr_register(
@@ -4938,9 +4950,129 @@ async fn dynamic_client_registration_initial_access_token_limits_successes_only(
             .status(),
         StatusCode::UNAUTHORIZED
     );
-    let fresh_token = dcr_iat(&state, "fresh");
+    let fresh_token = dcr_iat_with_jti(&state, "fresh", "fresh-grant");
     assert_eq!(
         dcr_register(&app, path, Some(&fresh_token), &first)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn dynamic_client_registration_metered_token_requires_jti() {
+    let mut config = dcr_open_config();
+    config.realms[0]
+        .protocols
+        .oauth
+        .dynamic_client_registration
+        .initial_access_token_max_registrations = std::num::NonZeroU32::new(2);
+    let (app, _, state) = setup_with_config(config).await;
+    let path = &state.paths.dynamic_client_registration;
+    for token in [
+        dcr_iat(&state, "missing-jti"),
+        dcr_iat_with_jti(&state, "blank-jti", ""),
+        dcr_iat_with_jti(&state, "spaces-jti", "   "),
+    ] {
+        assert_eq!(
+            dcr_register(&app, path, Some(&token), &dcr_metadata("jti-required-one"))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    // Rejected `jti` failures consume no quota: a well-formed grant still has its full limit.
+    let valid = dcr_iat_with_jti(&state, "valid", "jti-required-grant");
+    assert_eq!(
+        dcr_register(&app, path, Some(&valid), &dcr_metadata("jti-required-one"))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        dcr_register(&app, path, Some(&valid), &dcr_metadata("jti-required-two"))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        dcr_register(
+            &app,
+            path,
+            Some(&valid),
+            &dcr_metadata("jti-required-three")
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn dynamic_client_registration_metered_by_stable_jti_identity() {
+    let mut config = dcr_open_config();
+    config.realms[0]
+        .protocols
+        .oauth
+        .dynamic_client_registration
+        .initial_access_token_max_registrations = std::num::NonZeroU32::new(1);
+    let (app, _, state) = setup_with_config(config).await;
+    let path = &state.paths.dynamic_client_registration;
+    let issuer = state.plan.realms[0].issuer.clone();
+    let audience = format!(
+        "{}{}",
+        issuer.trim_end_matches('/'),
+        state.paths.dynamic_client_registration
+    );
+    let claims = JwtClaims {
+        iss: Some(issuer),
+        sub: Some("stable-subject".to_string()),
+        aud: Some(Audience::single(audience)),
+        exp: Some((util::now_seconds() + 600) as usize),
+        nbf: None,
+        iat: None,
+        jti: Some("stable-grant".to_string()),
+        extra: HashMap::new(),
+    };
+    let first_encoding = state.signer.sign_with_typ(&claims, "JWT").unwrap();
+    let second_encoding = state.signer.sign_with_typ(&claims, "at+jwt").unwrap();
+    assert_ne!(first_encoding, second_encoding);
+    // Both encodings verify and carry the same verified `jti`.
+    assert_eq!(
+        decode_claims(&state, &first_encoding).jti,
+        Some("stable-grant".to_string())
+    );
+    assert_eq!(
+        decode_claims(&state, &second_encoding).jti,
+        Some("stable-grant".to_string())
+    );
+    assert_eq!(
+        dcr_register(
+            &app,
+            path,
+            Some(&first_encoding),
+            &dcr_metadata("stable-one")
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    // An equivalent valid representation shares the single quota entry.
+    assert_eq!(
+        dcr_register(
+            &app,
+            path,
+            Some(&second_encoding),
+            &dcr_metadata("stable-two")
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    // A fresh `jti` is a distinct grant with its own quota.
+    let fresh = dcr_iat_with_jti(&state, "stable-subject", "fresh-stable-grant");
+    assert_eq!(
+        dcr_register(&app, path, Some(&fresh), &dcr_metadata("stable-two"))
             .await
             .status(),
         StatusCode::OK

@@ -2020,6 +2020,134 @@ async fn configured_custom_user_extensions_round_trip_and_obey_metadata() {
 }
 
 #[tokio::test]
+async fn scim_pathless_user_patch_combines_core_and_extension_attributes() {
+    use serde_json::{Value, json};
+
+    let mut schema = custom_schema(CUSTOM_URN, "Profile", "label");
+    let mut region = schema.attributes[0].clone();
+    region.name = "region".into();
+    schema.attributes.push(region);
+    let (app, repo, dir) = setup_custom_users(schema).await;
+    let (mut tag, created) = custom_user_request(
+        &app,
+        Method::POST,
+        "/scim/v2/Users",
+        json!({"userName": "before", (CUSTOM_URN): {"label": "Ops", "region": "West"}}),
+        None,
+        StatusCode::CREATED,
+    )
+    .await;
+    let uri = format!("/scim/v2/Users/{}", created["id"].as_str().unwrap());
+    for (op, value, expected) in [
+        (
+            "add",
+            json!({"userName": "core", "name": {"givenName": "Alice"}}),
+            json!({"userName": "core", "name": {"givenName": "Alice"}}),
+        ),
+        (
+            "replace",
+            json!({"userName": "mixed", "active": false, (CUSTOM_URN): {"label": "Platform"}}),
+            json!({"userName": "mixed", "active": false, (CUSTOM_URN): {"label": "Platform", "region": "West"}}),
+        ),
+        (
+            "add",
+            json!({
+                "schemas": [CORE_USER_SCHEMA, ENTERPRISE_USER_SCHEMA, CUSTOM_URN],
+                (ENTERPRISE_USER_SCHEMA): {"department": "Engineering"},
+                (CUSTOM_URN): {"region": "East"}
+            }),
+            json!({
+                (ENTERPRISE_USER_SCHEMA): {"department": "Engineering"},
+                (CUSTOM_URN): {"label": "Platform", "region": "East"}
+            }),
+        ),
+    ] {
+        let (next_tag, updated) = custom_user_request(
+            &app,
+            Method::PATCH,
+            &uri,
+            json!({"Operations": [{"op": op, "value": value}]}),
+            tag.as_deref(),
+            StatusCode::OK,
+        )
+        .await;
+        for (key, expected) in expected.as_object().unwrap() {
+            assert_eq!(&updated[key], expected, "{key}");
+        }
+        assert!(next_tag.is_some());
+        assert_ne!(tag, next_tag);
+        assert_eq!(
+            custom_user_request(&app, Method::GET, &uri, Value::Null, None, StatusCode::OK).await,
+            (next_tag.clone(), updated)
+        );
+        tag = next_tag;
+    }
+    drop((app, repo));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn scim_pathless_user_patch_rejects_invalid_mixed_values_atomically() {
+    use serde_json::{Value, json};
+
+    let (app, repo, dir) = setup_custom_users(custom_schema(CUSTOM_URN, "Profile", "label")).await;
+    let (tag, created) = custom_user_request(
+        &app,
+        Method::POST,
+        "/scim/v2/Users",
+        json!({"userName": "before", (CUSTOM_URN): {"label": "Ops"}}),
+        None,
+        StatusCode::CREATED,
+    )
+    .await;
+    let id = created["id"].as_str().unwrap();
+    let uri = format!("/scim/v2/Users/{id}");
+    let stored = repo.get_scim_user(id).await.unwrap().unwrap();
+    for (key, invalid, message) in [
+        (
+            "id",
+            json!("forged"),
+            "unsupported SCIM PATCH operation replace id",
+        ),
+        (
+            "name",
+            json!({"givenName": false}),
+            "name.givenName must be a string",
+        ),
+        (
+            ENTERPRISE_USER_SCHEMA,
+            json!([]),
+            "enterprise must be an object",
+        ),
+        ("schemas", json!(["urn:example:unknown"]), UNSUPPORTED_ERROR),
+        ("urn:example:unknown", json!({}), UNSUPPORTED_ERROR),
+    ] {
+        let mut value = json!({"active": false, (CUSTOM_URN): {"label": "not committed"}});
+        value[key] = invalid;
+        let (_, error) = custom_user_request(
+            &app,
+            Method::PATCH,
+            &uri,
+            json!({"Operations": [{"op": "replace", "value": value}]}),
+            tag.as_deref(),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(error["error"], format!("bad request: {message}"));
+        assert_eq!(
+            repo.get_scim_user(id).await.unwrap().as_ref(),
+            Some(&stored)
+        );
+    }
+    assert_eq!(
+        custom_user_request(&app, Method::GET, &uri, Value::Null, None, StatusCode::OK).await,
+        (tag, created)
+    );
+    drop((app, repo));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn custom_user_writes_validate_required_and_read_only_attributes() {
     use serde_json::{Value, json};
     const USERS: &str = "/scim/v2/Users";

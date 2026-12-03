@@ -170,6 +170,19 @@ fn require_attributes(
     }
 }
 
+pub(super) fn patch_object<'a>(
+    schemas: &'a Schemas,
+    stored: &mut ScimCustomAttributes,
+    written: &mut BTreeSet<&'a str>,
+    op: &str,
+    object: &mut Map<String, Value>,
+) -> QidResult<()> {
+    // A pathless operation updates the supplied custom attributes without
+    // replacing the entire extension. Leave built-in attributes for the caller.
+    written.extend(Input::take(object)?.apply(schemas, stored, Some(op))?);
+    Ok(())
+}
+
 pub(super) fn patch<'a>(
     schemas: &'a Schemas,
     stored: &mut ScimCustomAttributes,
@@ -178,28 +191,6 @@ pub(super) fn patch<'a>(
     path: &str,
     value: &mut Option<Value>,
 ) -> QidResult<bool> {
-    if path.is_empty()
-        && matches!(op, "add" | "replace")
-        && value
-            .as_ref()
-            .and_then(Value::as_object)
-            .is_some_and(|obj| {
-                obj.keys()
-                    .any(|key| has_urn_scheme(key) && key != ENTERPRISE_USER_SCHEMA)
-            })
-        && let Some(Value::Object(mut object)) = value.take()
-    {
-        let input = Input::take(&mut object)?;
-        if !object.is_empty() {
-            return Err(invalid(
-                "pathless SCIM custom PATCH accepts only extension objects",
-            ));
-        }
-        // A pathless operation supplies extension attributes, not a replacement
-        // for the entire resource or for each extension object.
-        written.extend(input.apply(schemas, stored, Some(op))?);
-        return Ok(true);
-    }
     let schema = schema_for(schemas, path);
     let (schema, attr) = if let Some(schema) = schema {
         (schema, None)

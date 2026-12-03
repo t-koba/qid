@@ -326,44 +326,72 @@ fn owned_external_id_conflict(action: &str) -> QidError {
 
 fn apply_user_patch<'a>(
     user: &mut ScimUser,
-    mut op: PatchOperation,
+    op: PatchOperation,
     schemas: &'a custom::Schemas,
     written: &mut BTreeSet<&'a str>,
 ) -> Result<(), QidError> {
     let op_name = op.op.to_ascii_lowercase();
-    let path = op.path.unwrap_or_default();
+    let path = op.path.as_deref().unwrap_or_default();
+    let mut value = op.value;
+    if path.is_empty() && matches!(op_name.as_str(), "add" | "replace") {
+        let Some(serde_json::Value::Object(mut object)) = value else {
+            return Err(QidError::BadRequest {
+                message: "pathless SCIM PATCH value must be an object".into(),
+            });
+        };
+        custom::patch_object(
+            schemas,
+            &mut user.custom_attributes,
+            written,
+            &op_name,
+            &mut object,
+        )?;
+        for (attribute, value) in object {
+            apply_user_attribute(user, &op_name, &attribute, Some(value), false)?;
+        }
+        return Ok(());
+    }
     if custom::patch(
         schemas,
         &mut user.custom_attributes,
         written,
         &op_name,
-        &path,
-        &mut op.value,
+        path,
+        &mut value,
     )? {
         return Ok(());
     }
+    apply_user_attribute(user, &op_name, path, value, true)
+}
+
+fn apply_user_attribute(
+    user: &mut ScimUser,
+    op_name: &str,
+    path: &str,
+    value: Option<serde_json::Value>,
+    explicit_path: bool,
+) -> Result<(), QidError> {
     // The advertised complex containers are checked before they are stored.
-    match (path.as_str(), op.value.as_ref()) {
+    match (path, value.as_ref()) {
         ("name", Some(value)) => super::complex::validate_name(value)?,
         ("emails", Some(value)) => super::complex::validate_emails(value)?,
         _ => {}
     }
     let enterprise_path = format!("{ENTERPRISE_USER_SCHEMA}:");
     let core_path = format!("{}:", super::CORE_USER_SCHEMA);
-    let unsupported_urn_path = super::has_urn_scheme(&path)
+    let unsupported_urn_path = super::has_urn_scheme(path)
         && path != ENTERPRISE_USER_SCHEMA
         && !path.starts_with(&enterprise_path)
         && path != super::CORE_USER_SCHEMA
         && !path.starts_with(&core_path);
-    let bad =
-        matches!(op.value.as_ref(), Some(v) if reject_unsupported_user_extensions(v).is_err());
+    let bad = matches!(value.as_ref(), Some(v) if reject_unsupported_user_extensions(v).is_err());
     if unsupported_urn_path || bad {
         return Err(unsupported_schema_error());
     }
-    match (op_name.as_str(), path.as_str()) {
-        ("add" | "replace", "userName") => user.user_name = string_value(op.value, "userName")?,
+    match (op_name, path) {
+        ("add" | "replace", "userName") => user.user_name = string_value(value, "userName")?,
         ("add" | "replace", "externalId") => {
-            let new_value = string_value(op.value, "externalId")?;
+            let new_value = string_value(value, "externalId")?;
             if user.directory_provider_id.is_some() {
                 if user.external_id.as_deref() != Some(new_value.as_str()) {
                     return Err(owned_external_id_conflict("changed"));
@@ -372,19 +400,19 @@ fn apply_user_patch<'a>(
                 user.external_id = Some(new_value);
             }
         }
-        ("add" | "replace", "active") => user.active = bool_value(op.value, "active")?,
-        ("replace", "name") => user.name_json = op.value.unwrap_or(serde_json::json!({})),
-        ("add", "name") => merge_complex_add(&mut user.name_json, op.value, "name")?,
-        ("add", "emails") => merge_complex_add(&mut user.emails_json, op.value, "emails")?,
-        ("replace", "emails") => user.emails_json = op.value.unwrap_or(serde_json::json!([])),
+        ("add" | "replace", "active") => user.active = bool_value(value, "active")?,
+        ("replace", "name") => user.name_json = value.unwrap_or(serde_json::json!({})),
+        ("add", "name") => merge_complex_add(&mut user.name_json, value, "name")?,
+        ("add", "emails") => merge_complex_add(&mut user.emails_json, value, "emails")?,
+        ("replace", "emails") => user.emails_json = value.unwrap_or(serde_json::json!([])),
         ("replace", ENTERPRISE_USER_SCHEMA) | ("replace", "enterprise") => {
-            let value = op.value.unwrap_or(serde_json::json!({}));
+            let value = value.unwrap_or(serde_json::json!({}));
             super::complex::validate_enterprise(Some(&value))?;
             user.enterprise_json = value;
         }
         ("add", ENTERPRISE_USER_SCHEMA) | ("add", "enterprise") => {
-            super::complex::validate_enterprise(op.value.as_ref())?;
-            merge_complex_add(&mut user.enterprise_json, op.value, "enterprise")?;
+            super::complex::validate_enterprise(value.as_ref())?;
+            merge_complex_add(&mut user.enterprise_json, value, "enterprise")?;
         }
         ("remove", "externalId") => {
             if user.directory_provider_id.is_some() {
@@ -398,7 +426,8 @@ fn apply_user_patch<'a>(
         ("remove", ENTERPRISE_USER_SCHEMA) | ("remove", "enterprise") => {
             user.enterprise_json = serde_json::json!({});
         }
-        _ => apply_enterprise_patch(user, op_name.as_str(), path.as_str(), op.value)?,
+        _ if explicit_path => apply_enterprise_patch(user, op_name, path, value)?,
+        _ => return Err(super::unsupported_patch(op_name, path)),
     }
     Ok(())
 }

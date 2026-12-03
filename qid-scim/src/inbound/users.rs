@@ -405,6 +405,11 @@ fn apply_user_attribute(
         ("add", "name") => merge_complex_add(&mut user.name_json, value, "name")?,
         ("add", "emails") => merge_complex_add(&mut user.emails_json, value, "emails")?,
         ("replace", "emails") => user.emails_json = value.unwrap_or(serde_json::json!([])),
+        ("replace", ENTERPRISE_USER_SCHEMA) | ("replace", "enterprise") if !explicit_path => {
+            let value = value.unwrap_or(serde_json::json!({}));
+            super::complex::validate_enterprise(Some(&value))?;
+            merge_complex_replace(&mut user.enterprise_json, value, "enterprise")?;
+        }
         ("replace", ENTERPRISE_USER_SCHEMA) | ("replace", "enterprise") => {
             let value = value.unwrap_or(serde_json::json!({}));
             super::complex::validate_enterprise(Some(&value))?;
@@ -454,6 +459,37 @@ fn merge_complex_add(
     };
     stored.extend(added);
     Ok(())
+}
+
+/// Replace the supplied subattributes of a complex object, preserving omitted ones.
+fn merge_complex_replace(
+    target: &mut serde_json::Value,
+    value: serde_json::Value,
+    attribute: &str,
+) -> Result<(), QidError> {
+    let bad = || QidError::BadRequest {
+        message: format!("{attribute} must be an object"),
+    };
+    let (Some(target), Some(updates)) = (target.as_object_mut(), value.as_object()) else {
+        return Err(bad());
+    };
+    merge_object_attributes(target, updates);
+    Ok(())
+}
+
+fn merge_object_attributes(
+    target: &mut serde_json::Map<String, serde_json::Value>,
+    updates: &serde_json::Map<String, serde_json::Value>,
+) {
+    for (key, update) in updates {
+        if let Some(serde_json::Value::Object(existing)) = target.get_mut(key)
+            && let Some(update) = update.as_object()
+        {
+            merge_object_attributes(existing, update);
+            continue;
+        }
+        target.insert(key.clone(), update.clone());
+    }
 }
 
 fn apply_enterprise_patch(

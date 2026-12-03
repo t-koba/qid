@@ -2032,7 +2032,15 @@ async fn scim_pathless_user_patch_combines_core_and_extension_attributes() {
         &app,
         Method::POST,
         "/scim/v2/Users",
-        json!({"userName": "before", (CUSTOM_URN): {"label": "Ops", "region": "West"}}),
+        json!({
+            "userName": "before",
+            (ENTERPRISE_USER_SCHEMA): {
+                "department": "Engineering",
+                "costCenter": "42",
+                "manager": {"value": "manager-1", "displayName": "Alice"}
+            },
+            (CUSTOM_URN): {"label": "Ops", "region": "West"}
+        }),
         None,
         StatusCode::CREATED,
     )
@@ -2057,8 +2065,31 @@ async fn scim_pathless_user_patch_combines_core_and_extension_attributes() {
                 (CUSTOM_URN): {"region": "East"}
             }),
             json!({
-                (ENTERPRISE_USER_SCHEMA): {"department": "Engineering"},
+                (ENTERPRISE_USER_SCHEMA): {
+                    "department": "Engineering",
+                    "costCenter": "42",
+                    "manager": {"value": "manager-1", "displayName": "Alice"}
+                },
                 (CUSTOM_URN): {"label": "Platform", "region": "East"}
+            }),
+        ),
+        (
+            "replace",
+            json!({
+                "schemas": [CORE_USER_SCHEMA, ENTERPRISE_USER_SCHEMA, CUSTOM_URN],
+                (ENTERPRISE_USER_SCHEMA): {
+                    "department": "Sales",
+                    "manager": {"displayName": "Bob"}
+                },
+                (CUSTOM_URN): {"region": "Central"}
+            }),
+            json!({
+                (ENTERPRISE_USER_SCHEMA): {
+                    "department": "Sales",
+                    "costCenter": "42",
+                    "manager": {"value": "manager-1", "displayName": "Bob"}
+                },
+                (CUSTOM_URN): {"label": "Platform", "region": "Central"}
             }),
         ),
     ] {

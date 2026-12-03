@@ -500,15 +500,16 @@ optional attributes. Clients cannot change an assigned `immutable` value.
 
 PATCH supports `add`, `replace`, and `remove` on an extension URN or a qualified
 `<schema-URN>:<attribute>` path. An `add` appends to an existing multi-valued
-attribute; `replace` on a whole extension clears omitted configured attributes.
-PATCH rejects explicit writes or removals of `readOnly` attributes. Neither
-replacement nor removal of a whole extension can clear a stored `readOnly` or
-assigned `immutable` value. Pathless `add` or `replace` accepts a single object
-containing any combination of supported core User attributes, the Enterprise
-User extension, and configured custom extensions. Omitted custom attributes
-are preserved even on pathless `replace`. The PATCH is atomic, and required
-attributes are checked on the final result. Custom attribute filters and PATCH
-value-path filters are not supported and return HTTP 400.
+attribute; `replace` on an explicit whole custom extension clears omitted
+configured attributes. PATCH rejects explicit writes or removals of `readOnly`
+attributes. Neither replacement nor removal of a whole extension can clear a
+stored `readOnly` or assigned `immutable` value. Pathless `add` or `replace`
+accepts a single object containing any combination of supported core User
+attributes, the Enterprise User extension, and configured custom extensions.
+Omitted Enterprise and custom extension attributes are preserved even on
+pathless `replace`. The PATCH is atomic, and required attributes are checked on
+the final result. Custom attribute filters and PATCH value-path filters are not
+supported and return HTTP 400.
 
 On User GET and list, `attributes` and `excludedAttributes` select custom
 attributes by qualified name or whole extension URN; they do not change the

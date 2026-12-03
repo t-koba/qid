@@ -44,12 +44,6 @@ export LD_LIBRARY_PATH="$install_dir/lib:$install_dir/lib/freeradius${LD_LIBRARY
 
 cd "$repo_root"
 test_name=radius_eap_tls::tests::radius_v11_peer::independent_radius_v11_peer
-peer_tests=$(cargo test -p qidd --locked --bin qidd "$test_name" -- --ignored --exact --list)
-if [[ $(grep -Fxc -- "$test_name: test" <<<"$peer_tests" || true) != 1 ]]; then
-  printf '%s\n' "$peer_tests" >&2
-  echo "expected exactly one ignored peer test named $test_name" >&2
-  exit 1
-fi
-printf '%s\n' "$peer_tests"
+bash ./scripts/check-rust-test-selection.sh "$test_name" -p qidd --locked --bin qidd "$test_name"
 QID_FREERADIUS="$radiusd" QID_FREERADIUS_RADDB="$raddb" QID_FREERADIUS_DICTIONARIES="$dictionaries" \
   cargo test -p qidd --locked --bin qidd "$test_name" -- --ignored --exact --nocapture

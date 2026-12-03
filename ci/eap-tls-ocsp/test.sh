@@ -16,6 +16,8 @@ cc -std=c11 -O2 -Wall -Wextra -Werror "$repo_root/ci/eap-tls-ocsp/make-staples.c
 
 cd "$repo_root"
 export QID_EAPOL_TEST
+test_name=radius_eap_tls::tests::ocsp_peer::independent_ocsp_peer
+bash ./scripts/check-rust-test-selection.sh "$test_name" -p qidd --locked --bin qidd "$test_name"
 QID_MAKE_OCSP_STAPLES="$work/make-staples" \
-  cargo test -p qidd --locked --bin qidd radius_eap_tls::tests::ocsp_peer::independent_ocsp_peer \
+  cargo test -p qidd --locked --bin qidd "$test_name" \
     -- --ignored --exact --nocapture

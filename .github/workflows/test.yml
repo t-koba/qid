@@ -91,7 +91,17 @@ jobs:
       - name: Verify TLS-POK against wolfSSL
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo test -p qid-tls --all-features --locked --offline --test wolfssl_tls_pok_interop -- --ignored --nocapture
+        shell: bash
+        run: |
+          set -euo pipefail
+          for test_name in \
+            wolfssl_server_completes_tls_pok_handshake \
+            qid_client_rejects_wrong_pinned_server_key \
+            wolfssl_server_rejects_wrong_imported_psk; do
+            bash ./scripts/check-rust-test-selection.sh "$test_name" \
+              -p qid-tls --all-features --locked --offline --test wolfssl_tls_pok_interop "$test_name"
+          done
+          cargo test -p qid-tls --all-features --locked --offline --test wolfssl_tls_pok_interop -- --ignored --nocapture
 
   radius-v11-peer:
     name: RADIUS/1.1 Peer

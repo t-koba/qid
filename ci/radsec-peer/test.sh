@@ -23,6 +23,8 @@ build_eapol_test "$work" "${2:-}"
 
 cd "$repo_root"
 export QID_EAPOL_TEST
+test_name=radius_eap_tls::tests::radsec_peer::independent_radsec_peer
+bash ./scripts/check-rust-test-selection.sh "$test_name" -p qidd --locked --bin qidd "$test_name"
 QID_RADSECPROXY="$work/radsecproxy-1.9.3/radsecproxy" \
-  cargo test -p qidd --locked --bin qidd radius_eap_tls::tests::radsec_peer::independent_radsec_peer \
+  cargo test -p qidd --locked --bin qidd "$test_name" \
     -- --ignored --exact --nocapture

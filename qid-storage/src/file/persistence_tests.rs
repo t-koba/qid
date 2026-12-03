@@ -1462,17 +1462,20 @@ async fn metered_file_registration_reclaims_only_a_bounded_expired_batch() {
         let mut store = repo.store.write().await;
         for i in 0..seeded {
             let fingerprint = format!("expired-{i:04}");
-            store
-                .dcr_iat_uses
-                .entry(now - 10)
-                .or_default()
-                .insert(fingerprint, 1);
+            store.dcr_iat_uses.insert(
+                fingerprint.clone(),
+                super::DcrIatUseEntry {
+                    expires_at: now - 10,
+                    registrations: 1,
+                },
+            );
+            store.dcr_iat_expiries.insert((now - 10, fingerprint));
         }
     }
     {
         let store = repo.store.read().await;
-        let total: usize = store.dcr_iat_uses.values().map(|bucket| bucket.len()).sum();
-        assert_eq!(total, seeded);
+        assert_eq!(store.dcr_iat_uses.len(), seeded);
+        assert_eq!(store.dcr_iat_expiries.len(), seeded);
     }
     let client: Client = serde_json::from_value(serde_json::json!({
         "id": "live-record", "realm_id": "realm", "client_id": "live-public", "client_type": "public",
@@ -1491,21 +1494,23 @@ async fn metered_file_registration_reclaims_only_a_bounded_expired_batch() {
     {
         let store = repo.store.read().await;
         assert!(store.clients.contains_key("live-record"));
-        let remaining: usize = store.dcr_iat_uses.values().map(|bucket| bucket.len()).sum();
         assert_eq!(
-            remaining,
+            store.dcr_iat_uses.len(),
             seeded - DcrInitialAccessTokenUse::OPPORTUNISTIC_CLEANUP_LIMIT as usize + 1,
             "only the bounded batch is reclaimed alongside the new live counter"
         );
-        let live_key = URL_SAFE_NO_PAD.encode([42; 32]);
         assert_eq!(
-            store
-                .dcr_iat_uses
-                .get(&(now + 600))
-                .and_then(|bucket| bucket.get(&live_key))
-                .copied(),
-            Some(1)
+            store.dcr_iat_expiries.len(),
+            store.dcr_iat_uses.len(),
+            "expiry index stays consistent with the rows"
         );
+        let live_key = URL_SAFE_NO_PAD.encode([42; 32]);
+        let entry = store
+            .dcr_iat_uses
+            .get(&live_key)
+            .expect("live counter remains");
+        assert_eq!(entry.expires_at, now + 600);
+        assert_eq!(entry.registrations, 1);
     }
     // The surviving expired counters remain eligible for the scheduled idle cleanup.
     let leftover = seeded - DcrInitialAccessTokenUse::OPPORTUNISTIC_CLEANUP_LIMIT as usize;
@@ -1524,4 +1529,40 @@ async fn metered_file_registration_reclaims_only_a_bounded_expired_batch() {
             .unwrap(),
         1
     );
+}
+
+#[tokio::test]
+async fn dcr_legacy_buckets_migrate_to_fingerprint_key() {
+    // Old files bucketed counters by expiry; the same fingerprint could appear
+    // in several buckets with split counts. Reopening merges to one fingerprint
+    // row with the max expiry and summed registrations and rebuilds the index.
+    let (file, empty_repo) = TestFile::new().await;
+    drop(empty_repo);
+    let mut value = serde_json::to_value(Store::default()).unwrap();
+    value["dcr_iat_uses"] =
+        serde_json::json!({"1000": {"fp-legacy": 1}, "2000": {"fp-legacy": 2, "fp-other": 1}});
+    tokio::fs::write(&file.0, serde_json::to_vec(&value).unwrap())
+        .await
+        .unwrap();
+    let repo = file.reopen().await;
+    {
+        let store = repo.store.read().await;
+        assert_eq!(store.dcr_iat_uses.len(), 2);
+        assert_eq!(store.dcr_iat_expiries.len(), 2);
+        let legacy = store.dcr_iat_uses.get("fp-legacy").unwrap();
+        assert_eq!(legacy.expires_at, 2000);
+        assert_eq!(legacy.registrations, 3);
+        let other = store.dcr_iat_uses.get("fp-other").unwrap();
+        assert_eq!(other.expires_at, 2000);
+        assert_eq!(other.registrations, 1);
+    }
+    let persisted = tokio::fs::read(&file.0).await.unwrap();
+    drop(repo);
+    let reopened = file.reopen().await;
+    assert_eq!(
+        tokio::fs::read(&file.0).await.unwrap(),
+        persisted,
+        "reopening migrated keys must be a no-op"
+    );
+    drop(reopened);
 }

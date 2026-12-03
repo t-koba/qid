@@ -5080,6 +5080,103 @@ async fn dynamic_client_registration_metered_by_stable_jti_identity() {
 }
 
 #[tokio::test]
+async fn dynamic_client_registration_metered_jti_shares_quota_across_exp() {
+    use qid_storage::ClientRepository;
+    let mut config = dcr_open_config();
+    config.realms[0]
+        .protocols
+        .oauth
+        .dynamic_client_registration
+        .initial_access_token_max_registrations = std::num::NonZeroU32::new(1);
+    let (app, _, state) = setup_with_config(config).await;
+    let path = &state.paths.dynamic_client_registration;
+    let issuer = state.plan.realms[0].issuer.clone();
+    let audience = format!(
+        "{}{}",
+        issuer.trim_end_matches('/'),
+        state.paths.dynamic_client_registration
+    );
+    let now = util::now_seconds();
+    let exp_early = now + 600;
+    let exp_later = now + 1200;
+    let exp_latest = now + 1800;
+    let token_for = |jti: &str, exp: u64| {
+        state
+            .signer
+            .sign(&JwtClaims {
+                iss: Some(issuer.clone()),
+                sub: Some("exp-subject".to_string()),
+                aud: Some(Audience::single(audience.clone())),
+                exp: Some(exp as usize),
+                nbf: None,
+                iat: None,
+                jti: Some(jti.to_string()),
+                extra: HashMap::new(),
+            })
+            .unwrap()
+    };
+    let early = token_for("shared-exp-grant", exp_early);
+    let later = token_for("shared-exp-grant", exp_later);
+    let latest = token_for("shared-exp-grant", exp_latest);
+    // Same verified `jti` with a different valid `exp` shares one quota entry.
+    assert_eq!(
+        dcr_register(&app, path, Some(&early), &dcr_metadata("exp-one"))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        dcr_register(&app, path, Some(&later), &dcr_metadata("exp-two"))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED,
+        "same jti with a different exp must not exceed one quota"
+    );
+    // The exhausted attempt extended the row: cleanup at the old exp retains it.
+    assert_eq!(
+        state
+            .repo
+            .cleanup_expired_dcr_iat_uses(exp_early, 10)
+            .await
+            .unwrap(),
+        0
+    );
+    // A conflicting valid token with a later exp still extends without consuming.
+    assert_eq!(
+        dcr_register(&app, path, Some(&latest), &dcr_metadata("exp-one"))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        state
+            .repo
+            .cleanup_expired_dcr_iat_uses(exp_later, 10)
+            .await
+            .unwrap(),
+        0,
+        "cleanup at the superseded exp must retain the extended row"
+    );
+    assert_eq!(
+        state
+            .repo
+            .cleanup_expired_dcr_iat_uses(exp_latest, 10)
+            .await
+            .unwrap(),
+        1,
+        "cleanup at the latest observed exp removes the row"
+    );
+    // A fresh `jti` is a distinct grant with its own quota.
+    let fresh = token_for("fresh-exp-grant", exp_later);
+    assert_eq!(
+        dcr_register(&app, path, Some(&fresh), &dcr_metadata("exp-two"))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn dynamic_client_registration_rat_is_bound_to_client_record() {
     const PUBLIC_ID: &str = "dcr-rebound-client";
     let mut config = test_helpers::test_config();

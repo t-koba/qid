@@ -93,13 +93,16 @@ exhausted token returns HTTP 401; deleting a client does not restore quota.
 A fresh valid IAT can register the deleted client's ID when it is available.
 Issue a fresh grant (unique `jti`) for an independent quota; equivalent valid
 JWT header/signature encodings of the same claims/`jti` share one quota entry,
-while a fresh `jti` is a distinct grant. The token `exp` bounds the counter lifetime.
+while a fresh `jti` is a distinct grant. For one `jti`, qid retains the counter
+through the greatest valid `exp` observed; a later valid same-`jti` attempt
+extends retention even if it conflicts or is exhausted.
 
 The limit does not enable or restrict tokenless registration
 (`allow_open_registration: false` by default) and does not apply to DCR
 management or its registration access tokens. qid stores only a domain-separated
 SHA-256 fingerprint over realm, verified issuer, and exact `jti`, plus the
-registration count and token expiry — never bearer bytes or the raw `jti`.
+registration count and the latest-observed token expiry — never bearer bytes or
+the raw `jti`.
 With file storage, each successful metered registration also reclaims up to 100
 expired counters inside the same lock and single serialization; schedule
 [`qid-worker push-cleanup`](operations.md#push-and-protocol-state-cleanup)

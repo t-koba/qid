@@ -3,10 +3,12 @@ use qid_core::{
     models::*,
     tenant::{RealmId, TenantId},
 };
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::ErrorKind;
+use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,6 +61,159 @@ fn scoped_record_key(scope: &str, id: &str) -> String {
     format!("{}:{scope}{id}", scope.len())
 }
 
+/// File quota row keyed by fingerprint; expiry is mutable retention metadata.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct DcrIatUseEntry {
+    expires_at: u64,
+    registrations: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DcrIatUses {
+    entries: HashMap<String, DcrIatUseEntry>,
+    migrated: bool,
+}
+
+impl DcrIatUses {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl Deref for DcrIatUses {
+    type Target = HashMap<String, DcrIatUseEntry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl DerefMut for DcrIatUses {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.entries
+    }
+}
+
+impl Serialize for DcrIatUses {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.entries.serialize(serializer)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DcrIatUseData {
+    Current(HashMap<String, DcrIatUseEntry>),
+    Legacy(BTreeMap<String, HashMap<String, u64>>),
+}
+
+impl<'de> Deserialize<'de> for DcrIatUses {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match DcrIatUseData::deserialize(deserializer)? {
+            DcrIatUseData::Current(entries) => Ok(Self {
+                entries,
+                migrated: false,
+            }),
+            DcrIatUseData::Legacy(buckets) => {
+                // Older files bucketed counts under expiry. Merge any repeated
+                // fingerprint to its max expiry and summed successful registrations.
+                let mut entries: HashMap<String, DcrIatUseEntry> = HashMap::new();
+                for (expiry_str, bucket) in buckets {
+                    let expiry = expiry_str.parse::<u64>().map_err(D::Error::custom)?;
+                    for (fingerprint, count) in bucket {
+                        let count = count.min(u32::MAX as u64) as u32;
+                        let entry = entries.entry(fingerprint).or_insert(DcrIatUseEntry {
+                            expires_at: expiry,
+                            registrations: 0,
+                        });
+                        entry.expires_at = entry.expires_at.max(expiry);
+                        entry.registrations = entry.registrations.saturating_add(count);
+                        if entry.registrations == 0 {
+                            entry.registrations = 1;
+                        }
+                    }
+                }
+                Ok(Self {
+                    entries,
+                    migrated: true,
+                })
+            }
+        }
+    }
+}
+
+impl Store {
+    fn dcr_rebuild_index(&mut self) {
+        self.dcr_iat_expiries.clear();
+        for (fingerprint, entry) in self.dcr_iat_uses.iter() {
+            self.dcr_iat_expiries
+                .insert((entry.expires_at, fingerprint.clone()));
+        }
+    }
+
+    fn dcr_extend(&mut self, fingerprint: &str, expiry: u64) -> bool {
+        let Some(entry) = self.dcr_iat_uses.get_mut(fingerprint) else {
+            return false;
+        };
+        if expiry <= entry.expires_at {
+            return false;
+        }
+        let fingerprint = fingerprint.to_owned();
+        self.dcr_iat_expiries
+            .remove(&(entry.expires_at, fingerprint.clone()));
+        entry.expires_at = expiry;
+        self.dcr_iat_expiries.insert((expiry, fingerprint));
+        true
+    }
+
+    fn dcr_restore(&mut self, fingerprint: &str, expiry: u64, registrations: u32) {
+        let fingerprint = fingerprint.to_owned();
+        if let Some(entry) = self.dcr_iat_uses.get_mut(&fingerprint) {
+            self.dcr_iat_expiries
+                .remove(&(entry.expires_at, fingerprint.clone()));
+            entry.expires_at = expiry;
+            entry.registrations = registrations;
+        } else {
+            self.dcr_iat_uses.insert(
+                fingerprint.clone(),
+                DcrIatUseEntry {
+                    expires_at: expiry,
+                    registrations,
+                },
+            );
+        }
+        self.dcr_iat_expiries.insert((expiry, fingerprint));
+    }
+
+    fn dcr_remove(&mut self, fingerprint: &str) {
+        if let Some(entry) = self.dcr_iat_uses.remove(fingerprint) {
+            self.dcr_iat_expiries
+                .remove(&(entry.expires_at, fingerprint.to_string()));
+        }
+    }
+
+    fn dcr_expired_batch(&self, now: u64, limit: usize) -> Vec<(u64, String, u32)> {
+        let mut expired = Vec::new();
+        for (expiry, fingerprint) in self.dcr_iat_expiries.iter() {
+            if *expiry > now || expired.len() >= limit {
+                break;
+            }
+            if let Some(entry) = self.dcr_iat_uses.get(fingerprint)
+                && entry.expires_at == *expiry
+            {
+                expired.push((*expiry, fingerprint.clone(), entry.registrations));
+            }
+        }
+        expired
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Store {
     #[serde(default)]
@@ -73,9 +228,14 @@ struct Store {
     users: HashMap<String, User>,
     credentials_password: HashMap<String, PasswordCredential>,
     clients: HashMap<String, Client>,
-    // Expiration is part of the immutable token; bucket by expiry for bounded cleanup.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    dcr_iat_uses: BTreeMap<u64, BTreeMap<String, u32>>,
+    // Fingerprint alone is the quota key; expiry is mutable retention metadata
+    // holding the max observed valid exp. The map is the primary identity
+    // lookup (O(1)); the set is the expiry index for bounded cleanup (O(log n)).
+    #[serde(default, skip_serializing_if = "DcrIatUses::is_empty")]
+    dcr_iat_uses: DcrIatUses,
+    // Derived on load and maintained with the rows under the store lock.
+    #[serde(skip)]
+    dcr_iat_expiries: BTreeSet<(u64, String)>,
     sessions: HashMap<String, Session>,
     authorization_codes: HashMap<String, AuthorizationCode>,
     token_families: HashMap<String, TokenFamily>,
@@ -263,7 +423,7 @@ impl FileRepository {
                 })?;
         }
         let process_lock = acquire_process_lock(&p)?;
-        let mut store = match tokio::fs::read_to_string(&p).await {
+        let mut store: Store = match tokio::fs::read_to_string(&p).await {
             Ok(content) => serde_json::from_str(&content).map_err(|e| QidError::Internal {
                 message: format!("failed to parse store file: {e}"),
             })?,
@@ -274,6 +434,8 @@ impl FileRepository {
                 });
             }
         };
+        store.dcr_rebuild_index();
+        let migrated_dcr = store.dcr_iat_uses.migrated;
         for (id, row) in &store.admin_elevations {
             if row.id != *id {
                 return Err(QidError::Internal {
@@ -304,6 +466,7 @@ impl FileRepository {
             |p| scoped_record_key(&p.tenant_id, &p.id),
             "IGA access package owners",
         )?;
+        let needs_save = rekeyed || migrated_dcr;
         let repo = Self {
             store: Arc::new(tokio::sync::RwLock::new(store)),
             path: p,
@@ -320,7 +483,7 @@ impl FileRepository {
             dirty: Arc::new(AtomicBool::new(false)),
             flush_mode,
         };
-        if rekeyed {
+        if needs_save {
             repo.save().await?;
         }
         if let FileFlushMode::Interval(interval) = flush_mode {

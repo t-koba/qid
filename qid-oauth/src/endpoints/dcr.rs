@@ -163,10 +163,12 @@ fn validate_callback_destinations<R: Repository>(
 /// Stable credential identity for a metered initial access token.
 ///
 /// The fingerprint binds the realm, the verified issuer, and the exact
-/// verified `jti`. It never persists bearer bytes or the raw `jti`; `exp`
-/// remains the bounded counter lifetime. Fresh grants need a unique `jti`,
-/// while equivalent valid JWT header/signature encodings of the same
-/// claims/`jti` share one quota entry.
+/// verified `jti`; it alone is the quota key, independent of `exp`. It never
+/// persists bearer bytes or the raw `jti`; `exp` is separate mutable retention
+/// metadata extended to the max observed valid `exp`, while the count is shared
+/// across all `exp` variants. Fresh grants need a unique `jti`, while equivalent
+/// valid JWT header/signature encodings of the same claims/`jti` share one quota
+/// entry.
 fn initial_access_token_fingerprint(realm: &str, issuer: &str, jti: &str) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(b"qid:dcr:initial-access-token-jti:v1\0");

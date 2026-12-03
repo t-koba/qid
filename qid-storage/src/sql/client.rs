@@ -81,22 +81,42 @@ impl ClientRepository for SqlRepository {
             return Self::insert_client(&mut conn, client).await;
         };
         let expires_at = token_use.live_expiry()?;
+        let fingerprint = URL_SAFE_NO_PAD.encode(token_use.fingerprint);
+        let expiry_key = dcr_expiry_key(expires_at);
+        // The fingerprint alone is the quota key; expiry is mutable retention
+        // metadata holding the max observed valid exp. Extend a present row
+        // outside the client+count transaction so an exhausted or conflicting
+        // valid token still retains the later expiry without consuming a
+        // registration. A missing row is left for the transaction below, so new
+        // rows are created only with a committed registration.
+        sqlx::query(
+            "UPDATE dcr_initial_access_token_uses SET expires_at = CASE WHEN expires_at < $2 THEN $2 ELSE expires_at END WHERE fingerprint = $1",
+        )
+        .bind(&fingerprint)
+        .bind(&expiry_key)
+        .execute(&self.pool)
+        .await
+        .map_err(storage_to_qid_error)?;
         let mut tx = self
             .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await?;
+        // The expiry extension above stays committed; the client and any
+        // count change roll back with this transaction.
         Self::insert_client(&mut tx, client).await?;
         let result = sqlx::query(
-            "INSERT INTO dcr_initial_access_token_uses (expires_at, fingerprint, registrations) VALUES ($1, $2, 1)
-             ON CONFLICT (expires_at, fingerprint) DO UPDATE SET registrations = dcr_initial_access_token_uses.registrations + 1
+            "INSERT INTO dcr_initial_access_token_uses (fingerprint, expires_at, registrations) VALUES ($1, $2, 1)
+             ON CONFLICT (fingerprint) DO UPDATE SET expires_at = CASE WHEN dcr_initial_access_token_uses.expires_at < excluded.expires_at THEN excluded.expires_at ELSE dcr_initial_access_token_uses.expires_at END, registrations = dcr_initial_access_token_uses.registrations + 1
              WHERE dcr_initial_access_token_uses.registrations < $3",
         )
-        .bind(dcr_expiry_key(expires_at))
-        .bind(URL_SAFE_NO_PAD.encode(token_use.fingerprint))
+        .bind(&fingerprint)
+        .bind(&expiry_key)
         .bind(i64::from(token_use.limit.get()))
         .execute(&mut *tx)
         .await
         .map_err(storage_to_qid_error)?;
         if result.rows_affected() == 0 {
+            // The expiry extension above stays committed; the client insert
+            // rolls back with this transaction so exhaustion consumes nothing.
             return Err(DcrInitialAccessTokenUse::exhausted());
         }
         // Recheck once the usage write holds the row lock: cleanup may have
@@ -107,9 +127,11 @@ impl ClientRepository for SqlRepository {
 
     async fn cleanup_expired_dcr_iat_uses(&self, now: u64, limit: u32) -> QidResult<u64> {
         DcrInitialAccessTokenUse::validate_cleanup_limit(limit)?;
+        // Recheck expiry on the deleted row: a concurrent registration can
+        // extend a row after the bounded subquery selects its old expiry.
         let deleted = sqlx::query(
-            "DELETE FROM dcr_initial_access_token_uses WHERE (expires_at, fingerprint) IN (
-                 SELECT expires_at, fingerprint FROM dcr_initial_access_token_uses
+            "DELETE FROM dcr_initial_access_token_uses WHERE expires_at <= $1 AND fingerprint IN (
+                 SELECT fingerprint FROM dcr_initial_access_token_uses
                  WHERE expires_at <= $1 ORDER BY expires_at, fingerprint LIMIT $2
              )",
         )

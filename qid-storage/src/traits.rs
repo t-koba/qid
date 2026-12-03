@@ -134,11 +134,14 @@ pub trait UserRepository: Send + Sync + 'static {
 /// Metering data from a validated DCR initial access token, never the token itself.
 ///
 /// The fingerprint is a domain-separated SHA-256 over the realm, the verified
-/// issuer, and the exact verified `jti`. Neither bearer bytes nor the raw
-/// `jti` are persisted. `expires_at` (the token `exp`) bounds the counter
-/// lifetime; fresh grants need a unique `jti`, while equivalent valid JWT
-/// header/signature encodings of the same claims/`jti` share one quota entry.
-/// When the per-realm cap is absent there is no metering and no `jti` is required.
+/// issuer, and the exact verified `jti`; it alone is the quota key, independent
+/// of `exp`. Neither bearer bytes nor the raw `jti` are persisted. `expires_at`
+/// (the token `exp`) is separate mutable retention metadata extended to the max
+/// observed valid `exp` for an existing fingerprint, while the registration
+/// count is shared across all `exp` variants. Fresh grants need a unique `jti`,
+/// while equivalent valid JWT header/signature encodings of the same
+/// claims/`jti` share one quota entry. When the per-realm cap is absent there is
+/// no metering and no `jti` is required.
 #[derive(Debug, Clone, Copy)]
 pub struct DcrInitialAccessTokenUse {
     /// Domain-separated digest of realm, verified issuer, and exact verified `jti`.
@@ -187,10 +190,15 @@ pub trait ClientRepository: Send + Sync + 'static {
         self.create_client_with_dcr_iat_use(client, None).await
     }
     /// Commit a client and, when supplied, one successful IAT use together.
-    /// Conflicts consume nothing. An expired or exhausted token is unauthorized.
-    /// A missing or blank `jti` with a configured limit is unauthorized before storage.
-    /// Deleting a client does not affect recorded uses.
-    /// The file backend also reclaims up to
+    /// The fingerprint alone is the quota key; expiry is max-observed retention,
+    /// not part of the key. A valid same-`jti` token that is exhausted or
+    /// conflicts still extends an existing row's expiry before returning, without
+    /// consuming a registration. New rows are created only with a successfully
+    /// committed registration. Conflicts consume no count, an expired token is
+    /// unauthorized, and a missing or blank `jti` with a configured limit is
+    /// unauthorized before storage. Deleting a client does not affect recorded uses.
+    /// Cleanup deletes by current expiry and cannot remove the row before the
+    /// latest observed `exp`. The file backend also reclaims up to
     /// [`DcrInitialAccessTokenUse::OPPORTUNISTIC_CLEANUP_LIMIT`] expired counters
     /// inside the same lock and single serialization as a successful registration;
     /// the scheduled `push-cleanup` command remains for idle cleanup.

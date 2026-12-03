@@ -99,56 +99,44 @@ impl SqlRepository {
     }
 
     async fn migrate_sqlite(&self) -> Result<(), MigrateError> {
-        // Serialize in-process concurrent migrations without an outer database
-        // transaction, so standard per-migration transactions (and `no_tx`)
-        // keep working. A bounded retry handles the race where an older
-        // migrator committed a CRLF checksum between our pre-read and
-        // `Migrator::run` validation.
+        // Keep the same lock across the canonical run and any compatibility retry.
         let _guard = SQLITE_MIGRATE_LOCK.lock().await;
-        match self.run_sqlite_migrations_once().await {
-            Ok(()) => Ok(()),
+        match MIGRATOR.run(&self.pool).await {
             Err(MigrateError::VersionMismatch(version)) => {
-                if self.is_legacy_crlf_applied(version).await {
-                    self.run_sqlite_migrations_once().await
-                } else {
-                    Err(MigrateError::VersionMismatch(version))
+                match self.sqlite_crlf_retry_migrator(version).await {
+                    Some(migrator) => migrator.run(&self.pool).await,
+                    None => Err(MigrateError::VersionMismatch(version)),
                 }
             }
-            Err(other) => Err(other),
+            result => result,
         }
     }
 
-    async fn run_sqlite_migrations_once(&self) -> Result<(), MigrateError> {
-        let migrator = self.sqlite_adjusted_migrator().await?;
-        migrator.run(&self.pool).await
-    }
-
-    async fn sqlite_adjusted_migrator(&self) -> Result<Migrator, MigrateError> {
-        let mut conn = self.pool.acquire().await?;
-        conn.ensure_migrations_table(&MIGRATOR.table_name).await?;
-        let applied = conn.list_applied_migrations(&MIGRATOR.table_name).await?;
-        Ok(crlf_adjusted_migrator(&applied, SqlDatabaseKind::Sqlite))
-    }
-
-    async fn is_legacy_crlf_applied(&self, version: i64) -> bool {
-        let Ok(mut conn) = self.pool.acquire().await else {
-            return false;
-        };
-        let Ok(applied) = conn.list_applied_migrations(&MIGRATOR.table_name).await else {
-            return false;
-        };
-        let Some(row) = applied.iter().find(|row| row.version == version) else {
-            return false;
-        };
-        let Some(source) = MIGRATOR
+    async fn sqlite_crlf_retry_migrator(&self, version: i64) -> Option<Migrator> {
+        let mut conn = self.pool.acquire().await.ok()?;
+        let applied = conn
+            .list_applied_migrations(&MIGRATOR.table_name)
+            .await
+            .ok()?;
+        let row = applied.iter().find(|row| row.version == version)?;
+        let source = MIGRATOR
             .iter()
-            .find(|migration| migration.version == version)
-        else {
-            return false;
+            .find(|migration| migration.version == version)?;
+        // Only an exact legacy CRLF checksum qualifies for a single retry.
+        if !matches_crlf_checksum(source, &row.checksum) {
+            return None;
+        }
+
+        let mut migrator = Migrator {
+            migrations: MIGRATOR.migrations.clone(),
+            ignore_missing: MIGRATOR.ignore_missing,
+            locking: MIGRATOR.locking,
+            no_tx: MIGRATOR.no_tx,
+            table_name: MIGRATOR.table_name.clone(),
+            create_schemas: MIGRATOR.create_schemas.clone(),
         };
-        // Only the exact legacy CRLF checksum qualifies for a retry; any other
-        // checksum (including arbitrary tampering) must propagate as a mismatch.
-        matches_crlf_checksum(source, &row.checksum)
+        apply_crlf_adjustment(&mut migrator, &applied);
+        Some(migrator)
     }
 
     async fn migrate_postgres(&self) -> Result<(), MigrateError> {
@@ -225,27 +213,6 @@ async fn run_migrations_locked(
         adapt_postgres_migrations(&mut migrator);
     }
     migrator.run_direct(None, conn, false).await
-}
-
-fn crlf_adjusted_migrator(
-    applied: &[AppliedMigration],
-    database_kind: SqlDatabaseKind,
-) -> Migrator {
-    let mut migrator = Migrator {
-        migrations: MIGRATOR.migrations.clone(),
-        ignore_missing: MIGRATOR.ignore_missing,
-        locking: MIGRATOR.locking,
-        no_tx: MIGRATOR.no_tx,
-        table_name: MIGRATOR.table_name.clone(),
-        create_schemas: MIGRATOR.create_schemas.clone(),
-    };
-    // Only substitute in-memory checksums for already-applied versions; pending
-    // migrations keep their canonical LF checksums when they are recorded.
-    apply_crlf_adjustment(&mut migrator, applied);
-    if database_kind == SqlDatabaseKind::Postgres {
-        adapt_postgres_migrations(&mut migrator);
-    }
-    migrator
 }
 
 fn apply_crlf_adjustment(migrator: &mut Migrator, applied: &[AppliedMigration]) {

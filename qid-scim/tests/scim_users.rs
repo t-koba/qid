@@ -2103,8 +2103,8 @@ async fn scim_pathless_user_patch_combines_core_and_extension_attributes() {
             json!({
                 "schemas": [CORE_USER_SCHEMA, ENTERPRISE_USER_SCHEMA, CUSTOM_URN],
                 (ENTERPRISE_USER_SCHEMA): {
-                    "department": "Sales",
-                    "manager": {"displayName": "Bob"}
+                    "Department": "Sales",
+                    "Manager": {"DisplayName": "Bob"}
                 },
                 (CUSTOM_URN): {"region": "Central"}
             }),
@@ -2175,6 +2175,11 @@ async fn scim_pathless_user_patch_rejects_invalid_mixed_values_atomically() {
             json!([]),
             "enterprise must be an object",
         ),
+        (
+            ENTERPRISE_USER_SCHEMA,
+            json!({"department": "Sales", "Department": "Engineering"}),
+            "enterprise attribute names must be unique ignoring case",
+        ),
         ("schemas", json!(["urn:example:unknown"]), UNSUPPORTED_ERROR),
         ("urn:example:unknown", json!({}), UNSUPPORTED_ERROR),
     ] {
@@ -2198,6 +2203,63 @@ async fn scim_pathless_user_patch_rejects_invalid_mixed_values_atomically() {
     assert_eq!(
         custom_user_request(&app, Method::GET, &uri, Value::Null, None, StatusCode::OK).await,
         (tag, created)
+    );
+    drop((app, repo));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn scim_pathless_enterprise_replace_rejects_ambiguous_stored_names() {
+    use serde_json::{Value, json};
+
+    let (app, repo, dir) = setup_custom_users(custom_schema(CUSTOM_URN, "Profile", "label")).await;
+    let (_, created) = custom_user_request(
+        &app,
+        Method::POST,
+        "/scim/v2/Users",
+        json!({
+            "userName": "before",
+            (ENTERPRISE_USER_SCHEMA): {"department": "Sales"}
+        }),
+        None,
+        StatusCode::CREATED,
+    )
+    .await;
+    let id = created["id"].as_str().unwrap();
+    let uri = format!("/scim/v2/Users/{id}");
+    let mut stored = repo.get_scim_user(id).await.unwrap().unwrap();
+    stored.enterprise_json = json!({"department": "Sales", "Department": "Duplicate"});
+    repo.update_scim_user(&stored).await.unwrap();
+    let (tag, before) =
+        custom_user_request(&app, Method::GET, &uri, Value::Null, None, StatusCode::OK).await;
+
+    let (_, error) = custom_user_request(
+        &app,
+        Method::PATCH,
+        &uri,
+        json!({
+            "Operations": [{
+                "op": "replace",
+                "value": {(ENTERPRISE_USER_SCHEMA): {"department": "Research"}}
+            }]
+        }),
+        tag.as_deref(),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("ambiguous ignoring case")
+    );
+    assert_eq!(
+        repo.get_scim_user(id).await.unwrap().as_ref(),
+        Some(&stored)
+    );
+    assert_eq!(
+        custom_user_request(&app, Method::GET, &uri, Value::Null, None, StatusCode::OK).await,
+        (tag, before)
     );
     drop((app, repo));
     std::fs::remove_dir_all(dir).unwrap();

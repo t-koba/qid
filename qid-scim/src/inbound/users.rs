@@ -473,23 +473,42 @@ fn merge_complex_replace(
     let (Some(target), Some(updates)) = (target.as_object_mut(), value.as_object()) else {
         return Err(bad());
     };
-    merge_object_attributes(target, updates);
-    Ok(())
+    merge_object_attributes(target, updates)
 }
 
 fn merge_object_attributes(
     target: &mut serde_json::Map<String, serde_json::Value>,
     updates: &serde_json::Map<String, serde_json::Value>,
-) {
+) -> Result<(), QidError> {
+    let mut seen = BTreeSet::new();
     for (key, update) in updates {
-        if let Some(serde_json::Value::Object(existing)) = target.get_mut(key)
-            && let Some(update) = update.as_object()
+        if !seen.insert(key.to_ascii_lowercase()) {
+            return Err(QidError::BadRequest {
+                message: "enterprise attribute names must be unique ignoring case".into(),
+            });
+        }
+        let existing_key = {
+            let mut matches = target
+                .keys()
+                .filter(|existing| existing.eq_ignore_ascii_case(key));
+            let first = matches.next().cloned();
+            if matches.next().is_some() {
+                return Err(QidError::Conflict {
+                    message: "stored enterprise attribute names are ambiguous ignoring case".into(),
+                });
+            }
+            first
+        };
+        let target_key = existing_key.unwrap_or_else(|| key.clone());
+        if let Some(update) = update.as_object()
+            && let Some(serde_json::Value::Object(existing)) = target.get_mut(&target_key)
         {
-            merge_object_attributes(existing, update);
+            merge_object_attributes(existing, update)?;
             continue;
         }
-        target.insert(key.clone(), update.clone());
+        target.insert(target_key, update.clone());
     }
+    Ok(())
 }
 
 fn apply_enterprise_patch(

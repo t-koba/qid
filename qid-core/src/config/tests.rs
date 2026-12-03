@@ -5048,8 +5048,8 @@ realms:
     issuer: "https://id.example.com/realms/corp"
     pairwise_subject_secret: "{secret}"
     pairwise_sector_memberships:
-      rp-one: shared.example.com
-      rp-two: shared.example.com
+      cl_01JAAAAAAAAAAAAAAAAAAAAAAAAA: shared.example.com
+      cl_01JBBBBBBBBBBBBBBBBBBBBBBBBB: shared.example.com
 "#
         ),
     )
@@ -5067,8 +5067,14 @@ realms:
     assert_eq!(
         parsed.realms[0].pairwise_sector_memberships,
         HashMap::from([
-            ("rp-one".into(), "shared.example.com".into()),
-            ("rp-two".into(), "shared.example.com".into()),
+            (
+                "cl_01JAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                "shared.example.com".into()
+            ),
+            (
+                "cl_01JBBBBBBBBBBBBBBBBBBBBBBBBB".into(),
+                "shared.example.com".into()
+            ),
         ])
     );
 
@@ -5090,27 +5096,51 @@ realms:
 }
 
 #[test]
-fn pairwise_sector_memberships_reject_invalid_client_ids_and_noncanonical_hosts() {
+fn pairwise_sector_memberships_reject_invalid_client_record_ids_and_noncanonical_hosts() {
     let mut config = minimal_config();
-    for (client_id, host, diagnostic) in [
-        ("", "rp.example.com", "invalid client ID"),
-        (" rp", "rp.example.com", "invalid client ID"),
-        ("rp\u{2003}one", "rp.example.com", "invalid client ID"),
-        ("rp\u{7f}", "rp.example.com", "invalid client ID"),
-        ("rp", "", "canonical host"),
-        ("rp", "https://rp.example.com", "canonical host"),
-        ("rp", "rp.example.com/callback", "canonical host"),
-        ("rp", "rp.example.com:443", "canonical host"),
-        ("rp", "RP.example.com", "canonical host"),
-        ("rp", "127.1", "canonical host"),
+    for (record_id, host, diagnostic) in [
+        ("", "rp.example.com", "invalid client record ID"),
+        (" cl_01JAAAA", "rp.example.com", "invalid client record ID"),
+        (
+            "cl_01J\u{2003}AAAA",
+            "rp.example.com",
+            "invalid client record ID",
+        ),
+        (
+            "cl_01J\u{7f}AAAA",
+            "rp.example.com",
+            "invalid client record ID",
+        ),
+        ("cl_01JAAAAAAAAAAAAAAAAAAAAAAAAA", "", "canonical host"),
+        (
+            "cl_01JAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "https://rp.example.com",
+            "canonical host",
+        ),
+        (
+            "cl_01JAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "rp.example.com/callback",
+            "canonical host",
+        ),
+        (
+            "cl_01JAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "rp.example.com:443",
+            "canonical host",
+        ),
+        (
+            "cl_01JAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "RP.example.com",
+            "canonical host",
+        ),
+        ("cl_01JAAAAAAAAAAAAAAAAAAAAAAAAA", "127.1", "canonical host"),
     ] {
         config.realms[0].pairwise_sector_memberships =
-            HashMap::from([(client_id.into(), host.into())]);
+            HashMap::from([(record_id.into(), host.into())]);
         let error = config.validate().unwrap_err();
         assert!(
             matches!(error, QidError::Config { message }
             if message.contains("pairwise_sector_memberships") && message.contains(diagnostic)),
-            "expected rejection of {client_id:?} -> {host:?}"
+            "expected rejection of {record_id:?} -> {host:?}"
         );
     }
 }

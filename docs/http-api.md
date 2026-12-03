@@ -112,27 +112,34 @@ for idle cleanup of any remainder.
 
 #### Pairwise client registration
 
-DCR `POST` and management `PUT` with `subject_type: pairwise` require an
-entry for the exact `client_id` in that realm's
-[`pairwise_sector_memberships`](configuration.md#realms). A new pairwise
-registration should supply its preconfigured client ID. The host-only
-binding must match the host of `sector_identifier_uri` if supplied, otherwise
-of the first entry in `redirect_uris`. If neither is supplied, the client ID
-itself must equal the configured host. A missing or mismatched binding returns
-HTTP 400. Sharing a sector requires a separate entry for each client ID;
-matching another client's sector URI or redirect host is not enough.
+A DCR `POST` requesting `subject_type: pairwise` is rejected with HTTP 400:
+a new record's random immutable `id` cannot be pre-enrolled. The operator must
+first review the exact record `id` (`Client.id`) in the admin clients listing
+(`GET /admin/api/v1/:realm/clients`) and add `record-id: host` to that realm's
+[`pairwise_sector_memberships`](configuration.md#realms). After qidd loads the
+updated config, the client uses its registration access token to `PUT` pairwise
+metadata. Management `PUT`
+checks only the authenticated record's own `id` plus sector-metadata
+consistency. The binding is never keyed by public `client_id`, which a caller
+chooses on `POST` and can reuse after `DELETE`. The host-only binding must match the host of
+`sector_identifier_uri` if supplied, otherwise of the first entry in
+`redirect_uris`. If neither is supplied, the public `client_id` itself must
+equal the configured host, but the binding key remains the record `id`. A
+missing or mismatched binding returns HTTP 400. Sharing a sector requires a
+separate entry for each record `id` with the same host; matching another
+record's sector URI or redirect host is not enough. Re-registering a deleted
+public `client_id` creates a new record `id` that inherits no membership.
 
 A supplied `sector_identifier_uri` is syntax-checked as an HTTPS URL with a
 host, and is required for pairwise clients with multiple redirect hosts. qid
 never fetches the URI or checks its redirect list. The URI is not proof of
-host control or membership. Use protected DCR and restrict who can register
-preconfigured client IDs: a binding does not authenticate the party requesting
-that ID.
+host control or membership. Use protected DCR: a binding does not authenticate
+the party requesting any public ID.
 
-Authorization-code and CIBA token issuance fail closed for existing pairwise
-clients whose binding is missing or no longer matches their metadata. Only
-the configured host is used to derive the pairwise subject. Public subjects
-are unaffected.
+Authorization-code and CIBA token issuance fail closed for pairwise clients
+whose record binding is missing or no longer matches their persisted metadata.
+Only the configured host is used to derive the pairwise subject. Public
+subjects are unaffected.
 
 ### Token and pushed authorization requests
 

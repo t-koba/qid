@@ -597,27 +597,39 @@ Optional realm fields include:
 - `pep_registrations`
 - `policy`
 - `pairwise_subject_secret`: provider-held secret that keys pairwise subject identifiers for clients with `subject_type: pairwise`, SAML `pairwise-id` attributes released by the realm's SP attribute policy and SAML persistent NameIDs. It is absent by default; when present it must be at least 32 bytes. A pairwise client in a realm without the secret fails closed at token issuance; SAML responses releasing `pairwise-id` or requesting persistent NameID fail closed without a usable secret, and persistent NameID is omitted from metadata. Public-subject clients and SAML responses using only email NameID need no configuration. Persistent NameID is a 22-character pairwise value bound to the realm issuer, user and requesting SP; SP-initiated SLO resolves the signed SessionIndexes first and verifies that value against their subject, so the raw user id cannot be used. SSO also records an SP-bound reverse binding for each persistent NameID so a signed AttributeQuery from that SP can resolve the issued value; its subject is the bound session user, never the NameID text. Changing this secret changes every pairwise subject, SAML pairwise-id and persistent NameID already issued in that realm and invalidates the earlier persistent AttributeQuery bindings.
-- `pairwise_sector_memberships`: per-realm map from an exact, case-sensitive
-  OAuth `client_id` to a canonical host. It defaults to an empty map. Client
-  IDs must be nonempty and contain no whitespace or control characters. Write
-  host values exactly as the URL host parser serializes them (for example,
-  `shared.example.com`), with no scheme, port, path, or normalization.
-  To let clients in the same realm receive the same pairwise subject for a
-  user, explicitly list each client ID with the same host:
+- `pairwise_sector_memberships`: per-realm map from the exact immutable client
+  record ID (`Client.id`) to a canonical host. It defaults to an empty map.
+  Record IDs are case-sensitive, must be nonempty and contain no whitespace or
+  control characters. The public OAuth `client_id` is caller-chosen and
+  reusable across DCR records, so it must never be used as a key: a name match
+  does not enroll any record. Write host values exactly as the URL host parser
+  serializes them (for example, `shared.example.com`), with no scheme, port,
+  path, or normalization. To let two records in the same realm receive the same
+  pairwise subject for a user, explicitly list each record ID with the same
+  host:
 
   ```yaml
   pairwise_sector_memberships:
-    web-client: shared.example.com
-    mobile-client: shared.example.com
+    cl_01JAAAAAAAAAAAAAAAAAAAAAAAAA: shared.example.com
+    cl_01JBBBBBBBBBBBBBBBBBBBBBBBBB: shared.example.com
   ```
 
-  Configure bindings before enrolling pairwise clients, including clients
-  already in storage. DCR create and update require the client's metadata to
-  match its binding. Authorization-code and CIBA token issuance also fail
-  closed if the binding is missing or disagrees with persisted metadata;
-  they use only the configured host to derive the pairwise subject. Changing
-  the host changes the subject once the metadata matches again. Public
-  subjects and SAML identifiers do not use this map. See the
+  Pairwise DCR enrollment is two-step because a fresh record ID is random and
+  cannot be preconfigured: first register as an ordinary public client (omit
+  `subject_type: pairwise`), have the operator review the exact record `id`
+  via the admin `GET /admin/api/v1/:realm/clients` listing and add that `id`
+  to this map with the intended host. After qidd loads the updated config,
+  have the client use its registration access token to `PUT` pairwise metadata (`subject_type:
+  pairwise` plus a matching `sector_identifier_uri` or `redirect_uris` host).
+  A DCR `POST` requesting pairwise is rejected; a mapping for its public
+  `client_id` never authorizes the new record. Deleting a registration and
+  re-registering the same public `client_id` creates a different record `id`
+  and inherits no membership. Pairwise management `PUT` requires the enrolled
+  record's metadata host to match its binding. Authorization-code and CIBA
+  token issuance also fail closed if the binding is missing or disagrees with
+  persisted metadata; they use only the configured host to derive the pairwise
+  subject. Changing the host changes the subject once the metadata matches
+  again. Public subjects and SAML identifiers do not use this map. See the
   [registration rules](http-api.md#pairwise-client-registration) for how the
   metadata host is selected and why the sector URI is not proof of membership.
 

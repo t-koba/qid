@@ -27,6 +27,10 @@ pub(crate) use error_response_or_return;
 
 /// Return only the configured sector, after checking that client metadata
 /// agrees with it. Non-pairwise subjects do not need a binding.
+///
+/// The binding key is the immutable client record ID (`Client.id`), never the
+/// caller-chosen public `client_id`: public IDs are reusable across DCR
+/// records, so a name match must not transfer sector membership.
 fn trusted_pairwise_sector<'a>(
     realm: &'a RealmConfig,
     client: &Client,
@@ -36,8 +40,8 @@ fn trusted_pairwise_sector<'a>(
     }
     let sector = realm
         .pairwise_sector_memberships
-        .get(&client.client_id)
-        .ok_or("pairwise_sector_memberships must bind this pairwise client")?;
+        .get(&client.id)
+        .ok_or("pairwise_sector_memberships must bind this pairwise client record")?;
     if qid_core::sector_identifier_for_client(client).as_deref() != Some(sector.as_str()) {
         return Err("client metadata does not match the sector in pairwise_sector_memberships");
     }

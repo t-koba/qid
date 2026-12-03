@@ -1352,8 +1352,10 @@ pub struct RealmConfig {
     /// issue pairwise subjects; public subjects are unaffected.
     #[serde(default)]
     pub pairwise_subject_secret: Option<PairwiseSubjectSecret>,
-    /// Trusted mapping from exact client ID to canonical sector host. Empty
-    /// by default; each client that uses pairwise subjects must be listed.
+    /// Trusted mapping from the exact immutable client record ID (`Client.id`)
+    /// to canonical sector host. Empty by default; each pairwise client
+    /// record must be listed by its record ID, never by the caller-chosen
+    /// public `client_id`.
     #[serde(default)]
     pub pairwise_sector_memberships: HashMap<String, String>,
     #[serde(default)]
@@ -1587,16 +1589,16 @@ impl RealmConfig {
                 ),
             });
         }
-        for (client_id, host) in &self.pairwise_sector_memberships {
-            if client_id.is_empty()
-                || client_id.trim() != client_id
-                || client_id
+        for (record_id, host) in &self.pairwise_sector_memberships {
+            if record_id.is_empty()
+                || record_id.trim() != record_id
+                || record_id
                     .chars()
                     .any(|c| c.is_whitespace() || c.is_control())
             {
                 return Err(QidError::Config {
                     message: format!(
-                        "realm {} pairwise_sector_memberships has an invalid client ID",
+                        "realm {} pairwise_sector_memberships has an invalid client record ID",
                         self.id
                     ),
                 });
@@ -1604,7 +1606,7 @@ impl RealmConfig {
             if !url::Host::parse(host).is_ok_and(|parsed| parsed.to_string() == *host) {
                 return Err(QidError::Config {
                     message: format!(
-                        "realm {} pairwise_sector_memberships entry for {client_id:?} must be a canonical host",
+                        "realm {} pairwise_sector_memberships entry for {record_id:?} must be a canonical host",
                         self.id
                     ),
                 });

@@ -1524,8 +1524,7 @@ mod tests {
                     signed_coa_request(request_code, attributes, include_message_authenticator)
                         .unwrap();
                 let (request_packet, _) = parse_radius_packet_with_wire(&request).unwrap();
-                let request_authenticator: [u8; 16] =
-                    request_packet.authenticator.try_into().unwrap();
+                let request_authenticator = request_packet.authenticator;
 
                 handle_radius_coa_request(&server, peer_addr, request, TEST_SECRET)
                     .await

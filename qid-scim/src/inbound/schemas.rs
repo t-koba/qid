@@ -1,14 +1,21 @@
 use axum::{
     Json,
-    extract::{Extension, Query, State},
-    response::IntoResponse,
+    extract::{Extension, Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use qid_core::state::SharedState;
 use qid_storage::prelude::Repository;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
-use super::custom;
-use crate::{ScimRequestContext, scoped_realm};
+use super::{CORE_USER_SCHEMA, custom};
+use crate::{
+    CORE_DEVICE_SCHEMA, ENTERPRISE_USER_SCHEMA, RFC_9944_DEVICE_SCHEMA,
+    RFC_9967_EVENT_SUBSCRIPTION_SCHEMA, ScimRequestContext, response::scim_error, scoped_realm,
+};
+
+const CORE_GROUP_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
 
 #[derive(serde::Deserialize)]
 pub(crate) struct DiscoveryQuery {
@@ -16,19 +23,20 @@ pub(crate) struct DiscoveryQuery {
     realm: String,
 }
 
-use crate::{
-    CORE_DEVICE_SCHEMA, ENTERPRISE_USER_SCHEMA, RFC_9944_DEVICE_SCHEMA,
-    RFC_9967_EVENT_SUBSCRIPTION_SCHEMA,
-};
+impl DiscoveryQuery {
+    fn realm(self, context: Option<Extension<ScimRequestContext>>) -> String {
+        scoped_realm(context.as_ref().map(|ext| &ext.0), self.realm)
+    }
+}
 
-fn attr(name: &str, ty: &str, multi: bool, required: bool) -> serde_json::Value {
-    serde_json::json!({"name": name, "type": ty, "multiValued": multi, "required": required})
+fn attr(name: &str, ty: &str, multi: bool, required: bool) -> Value {
+    json!({"name": name, "type": ty, "multiValued": multi, "required": required})
 }
 
 /// A server-owned attribute: it is returned to clients, and a value supplied
 /// in a request is accepted and ignored.
-fn read_only_attr(name: &str, ty: &str, multi: bool, required: bool) -> serde_json::Value {
-    serde_json::json!({"name": name, "type": ty, "multiValued": multi, "required": required, "readOnly": true})
+fn read_only_attr(name: &str, ty: &str, multi: bool, required: bool) -> Value {
+    json!({"name": name, "type": ty, "multiValued": multi, "required": required, "readOnly": true})
 }
 
 /// The advertised `name` subattributes and their JSON types. This table owns
@@ -51,16 +59,16 @@ pub(crate) const EMAIL_SUBATTRIBUTES: [(&str, &str); 4] = [
     ("primary", "boolean"),
 ];
 
-fn complex(name: &str, multi: bool, table: &[(&str, &str)]) -> serde_json::Value {
+fn complex(name: &str, multi: bool, table: &[(&str, &str)]) -> Value {
     let subs = table
         .iter()
         .map(|(sub, ty)| attr(sub, ty, false, false))
         .collect::<Vec<_>>();
-    serde_json::json!({"name": name, "type": "complex", "multiValued": multi, "required": false, "subAttributes": subs})
+    json!({"name": name, "type": "complex", "multiValued": multi, "required": false, "subAttributes": subs})
 }
 
 pub(crate) async fn service_provider_config() -> impl IntoResponse {
-    Json(serde_json::json!({
+    Json(json!({
         "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"],
         "patch": { "supported": true },
         "bulk": { "supported": true, "maxOperations": 100, "maxPayloadSize": 1048576 },
@@ -76,103 +84,214 @@ pub(crate) async fn schemas<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
     Query(query): Query<DiscoveryQuery>,
-) -> impl IntoResponse {
-    // Advertise only implemented subsets, not full RFC attribute sets.
-    let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm);
-    let mut resources = vec![
-        serde_json::json!({
-        "id": "urn:ietf:params:scim:schemas:core:2.0:User",
-        "name": "User",
-        "description": "User Account",
-        "attributes": [
-            attr("userName", "string", false, true), attr("externalId", "string", false, false),
-            attr("active", "boolean", false, false),
-            complex("name", false, &NAME_SUBATTRIBUTES),
-            complex("emails", true, &EMAIL_SUBATTRIBUTES),
-        ]}),
-        serde_json::json!({
-        "id": "urn:ietf:params:scim:schemas:core:2.0:Group",
-        "name": "Group",
-        "description": "Group",
-        "attributes": [
-            attr("externalId", "string", false, false),
-            attr("displayName", "string", false, true), attr("members", "complex", true, false),
-        ]}),
-        serde_json::json!({
-        "id": ENTERPRISE_USER_SCHEMA,
-        "name": "EnterpriseUser",
-        "description": "Enterprise User",
-        "attributes": [
-            attr("employeeNumber", "string", false, false), attr("costCenter", "string", false, false),
-            attr("organization", "string", false, false), attr("division", "string", false, false),
-            attr("department", "string", false, false), attr("manager", "complex", false, false),
-        ]}),
-        serde_json::json!({
-        "id": CORE_DEVICE_SCHEMA,
-        "name": "Device",
-        "description": "Device (implemented subset)",
-        "attributes": [
-            attr("displayName", "string", false, false),
-        ]}),
-        serde_json::json!({
-        "id": RFC_9944_DEVICE_SCHEMA,
-        "name": "DeviceExtension",
-        "description": "Device extension (implemented subset)",
-        "attributes": [
-            attr("manufacturer", "string", false, false), attr("model", "string", false, false),
-            attr("os", "string", false, false), attr("osVersion", "string", false, false),
-            attr("lastSeen", "integer", false, false),
-        ]}),
-        serde_json::json!({
-        "id": RFC_9967_EVENT_SUBSCRIPTION_SCHEMA,
-        "name": "EventSubscription",
-        "description": "Event subscription (implemented subset)",
-        "attributes": [
-            attr("callback", "string", false, true), attr("eventTypes", "string", true, true),
-            attr("enabled", "boolean", false, true),
-            read_only_attr("createdAt", "integer", false, false),
-            ]}),
-    ];
-    resources.extend(custom::configured(&state, &realm).iter().map(|schema| {
-        let attributes = schema.attributes.iter().map(|attr| serde_json::json!({
-            "name": attr.name, "type": attr.r#type, "multiValued": attr.multi_valued,
-            "required": attr.required, "caseExact": attr.case_exact,
-            "mutability": attr.mutability(), "returned": attr.returned(),
-        })).collect::<Vec<_>>();
-        serde_json::json!({
-            "id": schema.id, "name": schema.name, "description": schema.description, "attributes": attributes,
-        })
-    }));
-    Json(serde_json::json!({
-        "schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"],
-        "totalResults": resources.len(),
-        "Resources": resources,
-    }))
+) -> Json<Value> {
+    discovery_list(schema_definitions(
+        custom::configured(&state, &query.realm(context)),
+        None,
+    ))
+}
+
+pub(crate) async fn get_schema<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+    context: Option<Extension<ScimRequestContext>>,
+    Path(id): Path<String>,
+    Query(query): Query<DiscoveryQuery>,
+) -> Response {
+    // Path decodes the matched segment once, retaining any URI escapes in the schema ID.
+    discovery_entry(
+        schema_definitions(custom::configured(&state, &query.realm(context)), Some(&id)),
+        "SCIM schema not found",
+    )
 }
 
 pub(crate) async fn resource_types<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
     Query(query): Query<DiscoveryQuery>,
-) -> impl IntoResponse {
-    let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm);
-    let mut user_extensions =
-        vec![serde_json::json!({"schema": ENTERPRISE_USER_SCHEMA, "required": false})];
-    user_extensions.extend(
-        custom::configured(&state, &realm)
-            .iter()
-            .map(|schema| serde_json::json!({"schema": schema.id, "required": false})),
-    );
-    let device_extensions =
-        vec![serde_json::json!({"schema": RFC_9944_DEVICE_SCHEMA, "required": false})];
-    Json(serde_json::json!({
+) -> Json<Value> {
+    discovery_list(resource_type_definitions(
+        custom::configured(&state, &query.realm(context)),
+        None,
+    ))
+}
+
+pub(crate) async fn get_resource_type<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+    context: Option<Extension<ScimRequestContext>>,
+    Path(id): Path<String>,
+    Query(query): Query<DiscoveryQuery>,
+) -> Response {
+    discovery_entry(
+        resource_type_definitions(custom::configured(&state, &query.realm(context)), Some(&id)),
+        "SCIM resource type not found",
+    )
+}
+
+fn discovery_list(definitions: impl Iterator<Item = Value>) -> Json<Value> {
+    let resources: Vec<_> = definitions.collect();
+    Json(json!({
         "schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"],
-        "totalResults": 4,
-        "Resources": [
-            {"id": "User", "endpoint": "/Users", "schema": "urn:ietf:params:scim:schemas:core:2.0:User", "schemaExtensions": user_extensions},
-            {"id": "Group", "endpoint": "/Groups", "schema": "urn:ietf:params:scim:schemas:core:2.0:Group"},
-            {"id": "Device", "endpoint": "/Devices", "schema": CORE_DEVICE_SCHEMA, "schemaExtensions": device_extensions},
-            {"id": "EventSubscription", "endpoint": "/EventSubscriptions", "schema": RFC_9967_EVENT_SUBSCRIPTION_SCHEMA}
-        ]
+        "totalResults": resources.len(),
+        "Resources": resources,
     }))
+}
+
+fn discovery_entry(mut definitions: impl Iterator<Item = Value>, missing: &str) -> Response {
+    match definitions.next() {
+        Some(definition) => Json(definition).into_response(),
+        None => scim_error(StatusCode::NOT_FOUND, missing),
+    }
+}
+
+type BuiltinSchema = (&'static str, &'static str, &'static str, fn() -> Value);
+
+// Advertise only implemented subsets, not full RFC attribute sets. Select by
+// ID before building JSON so a lookup renders only the requested definition.
+fn schema_definitions(
+    configured: &custom::Schemas,
+    requested: Option<&str>,
+) -> impl Iterator<Item = Value> {
+    let builtins: &[BuiltinSchema] = &[
+        (CORE_USER_SCHEMA, "User", "User Account", || {
+            json!([
+                attr("userName", "string", false, true),
+                attr("externalId", "string", false, false),
+                attr("active", "boolean", false, false),
+                complex("name", false, &NAME_SUBATTRIBUTES),
+                complex("emails", true, &EMAIL_SUBATTRIBUTES),
+            ])
+        }),
+        (CORE_GROUP_SCHEMA, "Group", "Group", || {
+            json!([
+                attr("externalId", "string", false, false),
+                attr("displayName", "string", false, true),
+                attr("members", "complex", true, false),
+            ])
+        }),
+        (
+            ENTERPRISE_USER_SCHEMA,
+            "EnterpriseUser",
+            "Enterprise User",
+            || {
+                json!([
+                    attr("employeeNumber", "string", false, false),
+                    attr("costCenter", "string", false, false),
+                    attr("organization", "string", false, false),
+                    attr("division", "string", false, false),
+                    attr("department", "string", false, false),
+                    attr("manager", "complex", false, false),
+                ])
+            },
+        ),
+        (
+            CORE_DEVICE_SCHEMA,
+            "Device",
+            "Device (implemented subset)",
+            || json!([attr("displayName", "string", false, false)]),
+        ),
+        (
+            RFC_9944_DEVICE_SCHEMA,
+            "DeviceExtension",
+            "Device extension (implemented subset)",
+            || {
+                json!([
+                    attr("manufacturer", "string", false, false),
+                    attr("model", "string", false, false),
+                    attr("os", "string", false, false),
+                    attr("osVersion", "string", false, false),
+                    attr("lastSeen", "integer", false, false),
+                ])
+            },
+        ),
+        (
+            RFC_9967_EVENT_SUBSCRIPTION_SCHEMA,
+            "EventSubscription",
+            "Event subscription (implemented subset)",
+            || {
+                json!([
+                    attr("callback", "string", false, true),
+                    attr("eventTypes", "string", true, true),
+                    attr("enabled", "boolean", false, true),
+                    read_only_attr("createdAt", "integer", false, false),
+                ])
+            },
+        ),
+    ];
+    let matches = move |id: &str| requested.is_none_or(|wanted| wanted == id);
+    builtins
+        .iter()
+        .filter(move |(id, ..)| matches(id))
+        .map(|(id, name, description, attributes)| {
+            schema_definition(id, name, description, attributes())
+        })
+        .chain(
+            configured
+                .iter()
+                .filter(move |schema| matches(&schema.id))
+                .map(custom_schema_definition),
+        )
+}
+
+fn custom_schema_definition(schema: &qid_core::config::CustomScimSchemaConfig) -> Value {
+    let attributes = schema
+        .attributes
+        .iter()
+        .map(|attr| {
+            json!({
+                "name": attr.name, "type": attr.r#type, "multiValued": attr.multi_valued,
+                "required": attr.required, "caseExact": attr.case_exact,
+                "mutability": attr.mutability(), "returned": attr.returned(),
+            })
+        })
+        .collect();
+    schema_definition(&schema.id, &schema.name, &schema.description, attributes)
+}
+
+fn schema_definition(id: &str, name: &str, description: &str, attributes: Value) -> Value {
+    json!({"id": id, "name": name, "description": description, "attributes": attributes})
+}
+
+fn resource_type_definitions(
+    configured: &custom::Schemas,
+    requested: Option<&str>,
+) -> impl Iterator<Item = Value> {
+    [
+        (
+            "User",
+            "/Users",
+            CORE_USER_SCHEMA,
+            Some(ENTERPRISE_USER_SCHEMA),
+        ),
+        ("Group", "/Groups", CORE_GROUP_SCHEMA, None),
+        (
+            "Device",
+            "/Devices",
+            CORE_DEVICE_SCHEMA,
+            Some(RFC_9944_DEVICE_SCHEMA),
+        ),
+        (
+            "EventSubscription",
+            "/EventSubscriptions",
+            RFC_9967_EVENT_SUBSCRIPTION_SCHEMA,
+            None,
+        ),
+    ]
+    .into_iter()
+    .filter(move |(id, ..)| requested.is_none_or(|wanted| wanted == *id))
+    .map(|(id, endpoint, schema, builtin_extension)| {
+        let mut definition = json!({"id": id, "endpoint": endpoint, "schema": schema});
+        if let Some(builtin) = builtin_extension {
+            let extension = |schema: &str| json!({"schema": schema, "required": false});
+            let mut extensions = vec![extension(builtin)];
+            if schema == CORE_USER_SCHEMA {
+                extensions.extend(
+                    configured
+                        .iter()
+                        .map(|schema| extension(schema.id.as_str())),
+                );
+            }
+            definition["schemaExtensions"] = json!(extensions);
+        }
+        definition
+    })
 }

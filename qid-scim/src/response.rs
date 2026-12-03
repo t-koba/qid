@@ -205,12 +205,16 @@ fn parse_entity_tag_list(value: &str) -> Result<Vec<&str>, &'static str> {
 }
 
 pub(crate) fn precondition_failed(detail: &str) -> axum::response::Response {
+    scim_error(StatusCode::PRECONDITION_FAILED, detail)
+}
+
+pub(crate) fn scim_error(status: StatusCode, detail: &str) -> axum::response::Response {
     (
-        StatusCode::PRECONDITION_FAILED,
+        status,
         Json(serde_json::json!({
             "schemas": ["urn:ietf:params:scim:api:messages:2.0:Error"],
             "detail": detail,
-            "status": "412"
+            "status": status.as_str()
         })),
     )
         .into_response()

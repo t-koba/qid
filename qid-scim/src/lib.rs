@@ -74,8 +74,16 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
             get(inbound::schemas::<R>),
         )
         .route(
+            &scim_path(&base_path, "/Schemas/:id"),
+            get(inbound::get_schema::<R>),
+        )
+        .route(
             &scim_path(&base_path, "/ResourceTypes"),
             get(inbound::resource_types::<R>),
+        )
+        .route(
+            &scim_path(&base_path, "/ResourceTypes/:id"),
+            get(inbound::get_resource_type::<R>),
         )
         .route(
             &scim_path(&base_path, "/Users"),

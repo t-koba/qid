@@ -460,8 +460,10 @@ SCIM base path defaults to `/scim/v2` and can be configured per realm.
 | Method | Path | Notes |
 | --- | --- | --- |
 | `GET` | `<base>/ServiceProviderConfig` | SCIM service provider config. |
-| `GET` | `<base>/Schemas` | Schemas. |
-| `GET` | `<base>/ResourceTypes` | Resource types. |
+| `GET` | `<base>/Schemas` | List schema definitions for the authenticated realm. |
+| `GET` | `<base>/Schemas/{schema-id}` | Get one schema by its advertised URI. |
+| `GET` | `<base>/ResourceTypes` | List resource type definitions for the authenticated realm. |
+| `GET` | `<base>/ResourceTypes/{id}` | Get one resource type by its advertised ID, such as `User`. |
 | `GET, POST` | `<base>/Users` | List/create users. |
 | `GET, PUT, PATCH, DELETE` | `<base>/Users/:id` | User resource. |
 | `GET, POST` | `<base>/Groups` | List/create groups. |
@@ -474,7 +476,13 @@ SCIM base path defaults to `/scim/v2` and can be configured per realm.
 
 Groups accept optional string `externalId` on create, Bulk create, PUT and PATCH add/replace/remove, return it when assigned, and include it in ETags. PUT omission clears it. Group lists support realm-scoped `externalId eq` and `displayName eq` filters. `externalId` is not unique; outbound lookup rejects ambiguous matches rather than falling back to a name. qid-to-qid group sync uses the source group ID as the target externalId, so repeat syncs reconcile the same target group. Legacy groups without it remain valid.
 
-SCIM routes are protected by bearer token checks. Accepted scopes are `scim`, `scim.read`, and `scim.write`; write methods require `scim` or `scim.write`.
+SCIM routes require a bearer token. Reads require `scim` or `scim.read`; writes
+require `scim` or `scim.write`.
+
+Discovery lookups return the same object as the corresponding collection entry.
+Use the schema URI exactly as advertised, encoded as one path segment (for
+example, `/` as `%2F`; encode any literal `%` in the URI as `%25`). An unknown
+ID or a schema not advertised in the authenticated realm returns a SCIM 404.
 
 ### User extensions and write validation
 

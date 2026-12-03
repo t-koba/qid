@@ -943,6 +943,40 @@ async fn scim_schema_discovery_advertises_only_supported_schemas() {
     );
 }
 
+async fn assert_scim_discovery_not_found(app: &Router, path: &str, realm: &str) {
+    let response = realm_request(app, Method::GET, path, realm, serde_json::Value::Null).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    let body = response_json(response).await;
+    assert_eq!(body["status"], "404");
+    assert_eq!(
+        body["schemas"],
+        serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+    );
+}
+
+#[tokio::test]
+async fn scim_discovery_looks_up_builtin_definitions_by_id() {
+    let (app, _, path) = setup_with_store().await;
+    for (collection, unknown) in [
+        ("Schemas", "urn:example:Missing"),
+        ("ResourceTypes", "Missing"),
+    ] {
+        let prefix = format!("/scim/v2/{collection}");
+        let list = get_json(&app, &prefix, Some("corp")).await;
+        for definition in list["Resources"].as_array().unwrap() {
+            let id = definition["id"].as_str().unwrap();
+            let uri = format!("{prefix}/{id}");
+            assert_eq!(
+                &get_json(&app, &uri, Some("corp")).await,
+                definition,
+                "{uri}"
+            );
+        }
+        assert_scim_discovery_not_found(&app, &format!("{collection}/{unknown}"), "corp").await;
+    }
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
 #[tokio::test]
 async fn scim_resource_types_resolve_in_schemas_with_scoped_subset() {
     let app = setup().await;
@@ -1576,6 +1610,7 @@ async fn scim_enterprise_deprovisioned_at_is_server_owned() {
 }
 
 const CUSTOM_URN: &str = "urn:example:Custom";
+const CUSTOM_DISCOVERY_URN: &str = "urn:example:Profile/Region%2FUnit";
 const UNSUPPORTED_ERROR: &str = "unsupported SCIM schema extension";
 
 async fn post_user(app: &Router, body: &str) -> (StatusCode, serde_json::Value) {
@@ -1598,7 +1633,10 @@ fn scim_custom_schema_config_rejects_ambiguous_or_unsupported_definitions() {
     config.realms[0].issuer = "https://id.example.com/realms/corp".into();
     config.realms[0].protocols.scim.enabled = true;
     let valid = custom_schema(CUSTOM_URN, "Custom", "customAttr");
-    config.realms[0].protocols.scim.custom_schemas = vec![valid.clone()];
+    config.realms[0].protocols.scim.custom_schemas = vec![
+        valid.clone(),
+        custom_schema(CUSTOM_DISCOVERY_URN, "Profile", "label"),
+    ];
     config.validate().unwrap();
 
     // Disabled protocol configuration is still validated.
@@ -1713,6 +1751,46 @@ async fn setup_custom_users(
         SharedState::new(config, repo.clone(), signer, serde_json::json!({})).unwrap(),
     ));
     (app, repo, dir)
+}
+
+#[tokio::test]
+async fn scim_discovery_custom_lookup_decodes_one_segment_in_the_authenticated_realm() {
+    let (app, _, dir) =
+        setup_custom_users(custom_schema(CUSTOM_DISCOVERY_URN, "Profile", "label")).await;
+    // The path escape %2F represents a slash, but %252F represents the literal %2F in the URN.
+    let detail = "Schemas/urn%3Aexample%3AProfile%2FRegion%252FUnit";
+    let uri = format!("/scim/v2/{detail}");
+    let schemas = get_json(&app, "/scim/v2/Schemas", Some("corp")).await;
+    let advertised = schemas["Resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == CUSTOM_DISCOVERY_URN)
+        .unwrap();
+    assert_eq!(&get_json(&app, &uri, Some("corp")).await, advertised);
+    assert_scim_discovery_not_found(&app, &format!("{detail}?realm=corp"), "other").await;
+
+    for realm in ["corp", "other"] {
+        let types = get_json(&app, "/scim/v2/ResourceTypes", Some(realm)).await;
+        let advertised_user = types["Resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == "User")
+            .unwrap();
+        let user = get_json(&app, "/scim/v2/ResourceTypes/User?realm=corp", Some(realm)).await;
+        assert_eq!(&user, advertised_user);
+        let custom_extension =
+            serde_json::json!({"schema": CUSTOM_DISCOVERY_URN, "required": false});
+        assert_eq!(
+            user["schemaExtensions"]
+                .as_array()
+                .unwrap()
+                .contains(&custom_extension),
+            realm == "corp"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]

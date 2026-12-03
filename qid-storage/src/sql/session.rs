@@ -51,7 +51,7 @@ impl SessionRepository for SqlRepository {
         realm_scope: Option<&str>,
     ) -> QidResult<bool> {
         let rows = sqlx::query(
-            "UPDATE sessions SET idle_expires_at = ? WHERE id = ? AND (? IS NULL OR realm_id = ?)",
+            "UPDATE sessions SET idle_expires_at = $1 WHERE id = $2 AND ($3 IS NULL OR realm_id = $4)",
         )
         .bind(idle_expires_at as i64)
         .bind(id)
@@ -66,7 +66,7 @@ impl SessionRepository for SqlRepository {
 
     async fn revoke_session(&self, id: &str, realm_scope: Option<&str>) -> QidResult<bool> {
         let rows = sqlx::query(
-            "UPDATE sessions SET revoked = 1 WHERE id = ? AND revoked = 0 AND (? IS NULL OR realm_id = ?)",
+            "UPDATE sessions SET revoked = 1 WHERE id = $1 AND revoked = 0 AND ($2 IS NULL OR realm_id = $3)",
         )
         .bind(id)
         .bind(realm_scope)
@@ -85,7 +85,7 @@ impl SessionRepository for SqlRepository {
     ) -> QidResult<Vec<Session>> {
         let rows: Vec<SessionRow> = if let Some(uid) = user_id {
             sqlx::query_as(
-                "SELECT * FROM sessions WHERE realm_id = ? AND user_id = ? ORDER BY created_at DESC",
+                "SELECT * FROM sessions WHERE realm_id = $1 AND user_id = $2 ORDER BY created_at DESC",
             )
             .bind(realm_id)
             .bind(uid)
@@ -93,7 +93,7 @@ impl SessionRepository for SqlRepository {
             .await
             .map_err(storage_to_qid_error)?
         } else {
-            sqlx::query_as("SELECT * FROM sessions WHERE realm_id = ? ORDER BY created_at DESC")
+            sqlx::query_as("SELECT * FROM sessions WHERE realm_id = $1 ORDER BY created_at DESC")
                 .bind(realm_id)
                 .fetch_all(&self.pool)
                 .await

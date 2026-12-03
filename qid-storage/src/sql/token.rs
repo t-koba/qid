@@ -16,7 +16,7 @@ async fn owned_code(db: &SqlRepository, code: &AuthorizationCode) -> QidResult<A
 impl TokenRepository for SqlRepository {
     async fn create_authorization_code(&self, code: &AuthorizationCode) -> QidResult<()> {
         sqlx::query(
-            "INSERT INTO authorization_codes (code_hash, client_id, user_id, realm_id, redirect_uri, state, nonce, auth_time, acr, amr, code_challenge, code_challenge_method, scopes, resource, authorization_details, expires_at, used, created_at, session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO authorization_codes (code_hash, client_id, user_id, realm_id, redirect_uri, state, nonce, auth_time, acr, amr, code_challenge, code_challenge_method, scopes, resource, authorization_details, expires_at, used, created_at, session_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
         )
         .bind(&code.code_hash)
         .bind(&code.client_id)
@@ -48,7 +48,7 @@ impl TokenRepository for SqlRepository {
         code_hash: &str,
     ) -> QidResult<Option<AuthorizationCode>> {
         let row: Option<AuthCodeRow> =
-            sqlx::query_as("SELECT * FROM authorization_codes WHERE code_hash = ?")
+            sqlx::query_as("SELECT * FROM authorization_codes WHERE code_hash = $1")
                 .bind(code_hash)
                 .fetch_optional(&self.pool)
                 .await
@@ -60,7 +60,7 @@ impl TokenRepository for SqlRepository {
         let stored = owned_code(self, code).await?;
         crate::domain::validate_authz_code_reuse(&stored)?;
         let result =
-            sqlx::query("UPDATE authorization_codes SET used = 1 WHERE code_hash = ? AND realm_id = ? AND client_id = ? AND user_id = ? AND used = 0")
+            sqlx::query("UPDATE authorization_codes SET used = 1 WHERE code_hash = $1 AND realm_id = $2 AND client_id = $3 AND user_id = $4 AND used = 0")
                 .bind(&code.code_hash).bind(&code.realm_id)
                 .bind(&code.client_id).bind(&code.user_id)
                 .execute(&self.pool)
@@ -250,7 +250,7 @@ impl TokenRepository for SqlRepository {
 
     async fn store_par_request(&self, req: &ParRequest) -> QidResult<()> {
         let result = sqlx::query(
-            "INSERT INTO par_requests (request_uri, client_id, realm_id, params_json, expires_at, used, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (request_uri) DO NOTHING",
+            "INSERT INTO par_requests (request_uri, client_id, realm_id, params_json, expires_at, used, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (request_uri) DO NOTHING",
         )
         .bind(&req.request_uri)
         .bind(&req.client_id)
@@ -269,7 +269,7 @@ impl TokenRepository for SqlRepository {
 
     async fn get_par_request(&self, request_uri: &str) -> QidResult<Option<ParRequest>> {
         let row: Option<ParRequestRow> =
-            sqlx::query_as("SELECT * FROM par_requests WHERE request_uri = ?")
+            sqlx::query_as("SELECT * FROM par_requests WHERE request_uri = $1")
                 .bind(request_uri)
                 .fetch_optional(&self.pool)
                 .await
@@ -279,7 +279,7 @@ impl TokenRepository for SqlRepository {
 
     async fn mark_par_request_used(&self, request_uri: &str) -> QidResult<()> {
         let result =
-            sqlx::query("UPDATE par_requests SET used = 1 WHERE request_uri = ? AND used = 0")
+            sqlx::query("UPDATE par_requests SET used = 1 WHERE request_uri = $1 AND used = 0")
                 .bind(request_uri)
                 .execute(&self.pool)
                 .await

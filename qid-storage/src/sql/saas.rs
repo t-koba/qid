@@ -30,7 +30,7 @@ impl SaasRepository for SqlRepository {
     async fn store_custom_domain(&self, domain: &CustomDomain) -> QidResult<()> {
         domain.validate()?;
         let realm_tenant: Option<(String,)> =
-            sqlx::query_as("SELECT tenant_id FROM realms WHERE id = ?")
+            sqlx::query_as("SELECT tenant_id FROM realms WHERE id = $1")
                 .bind(&domain.realm_id)
                 .fetch_optional(&self.pool)
                 .await
@@ -46,7 +46,7 @@ impl SaasRepository for SqlRepository {
             });
         }
         let result = sqlx::query(
-            "INSERT INTO custom_domains (id, tenant_id, realm_id, hostname, certificate_ref, verified, verification_status, dns_challenge_name, dns_challenge_value, certificate_expires_at, certificate_renew_after, last_verified_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+            "INSERT INTO custom_domains (id, tenant_id, realm_id, hostname, certificate_ref, verified, verification_status, dns_challenge_name, dns_challenge_value, certificate_expires_at, certificate_renew_after, last_verified_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
              ON CONFLICT(id) DO UPDATE SET hostname = excluded.hostname, certificate_ref = excluded.certificate_ref, verified = excluded.verified, verification_status = excluded.verification_status, dns_challenge_name = excluded.dns_challenge_name, dns_challenge_value = excluded.dns_challenge_value, certificate_expires_at = excluded.certificate_expires_at, certificate_renew_after = excluded.certificate_renew_after, last_verified_at = excluded.last_verified_at \
              WHERE custom_domains.tenant_id = excluded.tenant_id",
         )
@@ -72,7 +72,7 @@ impl SaasRepository for SqlRepository {
 
     async fn list_custom_domains(&self, tenant_id: &str) -> QidResult<Vec<CustomDomain>> {
         let rows: Vec<CustomDomainRow> =
-            sqlx::query_as("SELECT * FROM custom_domains WHERE tenant_id = ? ORDER BY id ASC")
+            sqlx::query_as("SELECT * FROM custom_domains WHERE tenant_id = $1 ORDER BY id ASC")
                 .bind(tenant_id)
                 .fetch_all(&self.pool)
                 .await
@@ -81,7 +81,7 @@ impl SaasRepository for SqlRepository {
     }
 
     async fn delete_custom_domain(&self, tenant_id: &str, id: &str) -> QidResult<()> {
-        sqlx::query("DELETE FROM custom_domains WHERE id = ? AND tenant_id = ?")
+        sqlx::query("DELETE FROM custom_domains WHERE id = $1 AND tenant_id = $2")
             .bind(id)
             .bind(tenant_id)
             .execute(&self.pool)
@@ -93,7 +93,7 @@ impl SaasRepository for SqlRepository {
     async fn store_ciam_brand(&self, brand: &CiamBrand) -> QidResult<()> {
         brand.validate()?;
         let realm_tenant: Option<(String,)> =
-            sqlx::query_as("SELECT tenant_id FROM realms WHERE id = ?")
+            sqlx::query_as("SELECT tenant_id FROM realms WHERE id = $1")
                 .bind(&brand.realm_id)
                 .fetch_optional(&self.pool)
                 .await
@@ -109,7 +109,7 @@ impl SaasRepository for SqlRepository {
             });
         }
         let result = sqlx::query(
-            "INSERT INTO ciam_brands (id, tenant_id, realm_id, display_name, primary_color, logo_uri, privacy_policy_uri, support_uri, terms_version, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+            "INSERT INTO ciam_brands (id, tenant_id, realm_id, display_name, primary_color, logo_uri, privacy_policy_uri, support_uri, terms_version, active) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
              ON CONFLICT(id) DO UPDATE SET display_name = excluded.display_name, primary_color = excluded.primary_color, logo_uri = excluded.logo_uri, privacy_policy_uri = excluded.privacy_policy_uri, support_uri = excluded.support_uri, terms_version = excluded.terms_version, active = excluded.active \
              WHERE ciam_brands.tenant_id = excluded.tenant_id",
         )
@@ -133,7 +133,7 @@ impl SaasRepository for SqlRepository {
 
     async fn list_ciam_brands(&self, tenant_id: &str) -> QidResult<Vec<CiamBrand>> {
         let rows: Vec<CiamBrandRow> =
-            sqlx::query_as("SELECT * FROM ciam_brands WHERE tenant_id = ? ORDER BY id ASC")
+            sqlx::query_as("SELECT * FROM ciam_brands WHERE tenant_id = $1 ORDER BY id ASC")
                 .bind(tenant_id)
                 .fetch_all(&self.pool)
                 .await
@@ -142,7 +142,7 @@ impl SaasRepository for SqlRepository {
     }
 
     async fn delete_ciam_brand(&self, tenant_id: &str, id: &str) -> QidResult<()> {
-        sqlx::query("DELETE FROM ciam_brands WHERE id = ? AND tenant_id = ?")
+        sqlx::query("DELETE FROM ciam_brands WHERE id = $1 AND tenant_id = $2")
             .bind(id)
             .bind(tenant_id)
             .execute(&self.pool)
@@ -154,7 +154,7 @@ impl SaasRepository for SqlRepository {
     async fn store_app_catalog_entry(&self, entry: &AppCatalogEntry) -> QidResult<()> {
         entry.validate()?;
         let realm_tenant: Option<(String,)> =
-            sqlx::query_as("SELECT tenant_id FROM realms WHERE id = ?")
+            sqlx::query_as("SELECT tenant_id FROM realms WHERE id = $1")
                 .bind(&entry.realm_id)
                 .fetch_optional(&self.pool)
                 .await
@@ -171,7 +171,7 @@ impl SaasRepository for SqlRepository {
         }
         if let Some(oidc_client_id) = &entry.oidc_client_id {
             let client_exists: Option<(String,)> =
-                sqlx::query_as("SELECT id FROM clients WHERE realm_id = ? AND client_id = ?")
+                sqlx::query_as("SELECT id FROM clients WHERE realm_id = $1 AND client_id = $2")
                     .bind(&entry.realm_id)
                     .bind(oidc_client_id)
                     .fetch_optional(&self.pool)
@@ -185,7 +185,7 @@ impl SaasRepository for SqlRepository {
         }
         if let Some(connector_id) = &entry.marketplace_connector_id {
             let connector_row: Option<(String, String, String)> =
-                sqlx::query_as("SELECT tenant_id, connector_type, config_json FROM marketplace_connectors WHERE id = ?")
+                sqlx::query_as("SELECT tenant_id, connector_type, config_json FROM marketplace_connectors WHERE id = $1")
                     .bind(connector_id)
                     .fetch_optional(&self.pool)
                     .await
@@ -226,7 +226,7 @@ impl SaasRepository for SqlRepository {
             }
         }
         sqlx::query(
-            "INSERT INTO app_catalog_entries (id, tenant_id, realm_id, display_name, category, oidc_client_id, saml_entity_id, scim_enabled, marketplace_connector_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO app_catalog_entries (id, tenant_id, realm_id, display_name, category, oidc_client_id, saml_entity_id, scim_enabled, marketplace_connector_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(&entry.id)
         .bind(&entry.tenant_id)
@@ -248,17 +248,18 @@ impl SaasRepository for SqlRepository {
     }
 
     async fn list_app_catalog_entries(&self, tenant_id: &str) -> QidResult<Vec<AppCatalogEntry>> {
-        let rows: Vec<AppCatalogEntryRow> =
-            sqlx::query_as("SELECT * FROM app_catalog_entries WHERE tenant_id = ? ORDER BY id ASC")
-                .bind(tenant_id)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(storage_to_qid_error)?;
+        let rows: Vec<AppCatalogEntryRow> = sqlx::query_as(
+            "SELECT * FROM app_catalog_entries WHERE tenant_id = $1 ORDER BY id ASC",
+        )
+        .bind(tenant_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_to_qid_error)?;
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
     async fn delete_app_catalog_entry(&self, tenant_id: &str, id: &str) -> QidResult<()> {
-        sqlx::query("DELETE FROM app_catalog_entries WHERE id = ? AND tenant_id = ?")
+        sqlx::query("DELETE FROM app_catalog_entries WHERE id = $1 AND tenant_id = $2")
             .bind(id)
             .bind(tenant_id)
             .execute(&self.pool)
@@ -270,7 +271,7 @@ impl SaasRepository for SqlRepository {
     async fn store_marketplace_connector(&self, connector: &MarketplaceConnector) -> QidResult<()> {
         connector.validate()?;
         let result = sqlx::query(
-            "INSERT INTO marketplace_connectors (id, tenant_id, provider, connector_type, config_json, enabled) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO marketplace_connectors (id, tenant_id, provider, connector_type, config_json, enabled) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT(id) DO NOTHING",
         )
         .bind(&connector.id)
         .bind(&connector.tenant_id)
@@ -291,7 +292,7 @@ impl SaasRepository for SqlRepository {
         tenant_id: &str,
     ) -> QidResult<Vec<MarketplaceConnector>> {
         let rows: Vec<MarketplaceConnectorRow> = sqlx::query_as(
-            "SELECT * FROM marketplace_connectors WHERE tenant_id = ? ORDER BY id ASC",
+            "SELECT * FROM marketplace_connectors WHERE tenant_id = $1 ORDER BY id ASC",
         )
         .bind(tenant_id)
         .fetch_all(&self.pool)
@@ -302,7 +303,7 @@ impl SaasRepository for SqlRepository {
 
     async fn delete_marketplace_connector(&self, tenant_id: &str, id: &str) -> QidResult<()> {
         let referenced: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM app_catalog_entries WHERE tenant_id = ? AND marketplace_connector_id = ?",
+            "SELECT COUNT(*) FROM app_catalog_entries WHERE tenant_id = $1 AND marketplace_connector_id = $2",
         )
         .bind(tenant_id)
         .bind(id)
@@ -314,7 +315,7 @@ impl SaasRepository for SqlRepository {
                 message: "marketplace connector is referenced by app catalog entries".to_string(),
             });
         }
-        sqlx::query("DELETE FROM marketplace_connectors WHERE id = ? AND tenant_id = ?")
+        sqlx::query("DELETE FROM marketplace_connectors WHERE id = $1 AND tenant_id = $2")
             .bind(id)
             .bind(tenant_id)
             .execute(&self.pool)
@@ -326,7 +327,7 @@ impl SaasRepository for SqlRepository {
     async fn store_usage_billing_event(&self, event: &UsageBillingEvent) -> QidResult<()> {
         event.validate()?;
         let result = sqlx::query(
-            "INSERT INTO usage_billing_events (id, tenant_id, meter, quantity, occurred_at, idempotency_key, dimensions_json) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO usage_billing_events (id, tenant_id, meter, quantity, occurred_at, idempotency_key, dimensions_json) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT(id) DO NOTHING",
         )
         .bind(&event.id)
         .bind(&event.tenant_id)
@@ -349,7 +350,7 @@ impl SaasRepository for SqlRepository {
         limit: usize,
     ) -> QidResult<Vec<UsageBillingEvent>> {
         let rows: Vec<UsageBillingEventRow> = sqlx::query_as(
-            "SELECT * FROM usage_billing_events WHERE tenant_id = ? ORDER BY occurred_at DESC, id ASC LIMIT ?",
+            "SELECT * FROM usage_billing_events WHERE tenant_id = $1 ORDER BY occurred_at DESC, id ASC LIMIT $2",
         )
         .bind(tenant_id)
         .bind(limit as i64)
@@ -362,7 +363,7 @@ impl SaasRepository for SqlRepository {
     async fn store_compliance_evidence_pack(&self, pack: &ComplianceEvidencePack) -> QidResult<()> {
         pack.validate()?;
         let result = sqlx::query(
-            "INSERT INTO compliance_evidence_packs (id, tenant_id, period_start, period_end, controls_json, object_uri, sha256_hex, generated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO compliance_evidence_packs (id, tenant_id, period_start, period_end, controls_json, object_uri, sha256_hex, generated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT(id) DO NOTHING",
         )
         .bind(&pack.id)
         .bind(&pack.tenant_id)
@@ -385,7 +386,7 @@ impl SaasRepository for SqlRepository {
         tenant_id: &str,
     ) -> QidResult<Vec<ComplianceEvidencePack>> {
         let rows: Vec<ComplianceEvidencePackRow> = sqlx::query_as(
-            "SELECT * FROM compliance_evidence_packs WHERE tenant_id = ? ORDER BY generated_at DESC, id ASC",
+            "SELECT * FROM compliance_evidence_packs WHERE tenant_id = $1 ORDER BY generated_at DESC, id ASC",
         )
         .bind(tenant_id)
         .fetch_all(&self.pool)
@@ -398,7 +399,7 @@ impl SaasRepository for SqlRepository {
         admin.validate()?;
         for realm_id in &admin.allowed_realm_ids {
             let realm_tenant: Option<String> =
-                sqlx::query_scalar("SELECT tenant_id FROM realms WHERE id = ?")
+                sqlx::query_scalar("SELECT tenant_id FROM realms WHERE id = $1")
                     .bind(realm_id)
                     .fetch_optional(&self.pool)
                     .await
@@ -419,7 +420,7 @@ impl SaasRepository for SqlRepository {
             }
         }
         let result = sqlx::query(
-            "INSERT INTO delegated_tenant_admins (id, tenant_id, subject, roles_json, allowed_realm_ids_json, granted_by, granted_at, expires_at, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+            "INSERT INTO delegated_tenant_admins (id, tenant_id, subject, roles_json, allowed_realm_ids_json, granted_by, granted_at, expires_at, revoked) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
              ON CONFLICT(id) DO UPDATE SET subject = excluded.subject, roles_json = excluded.roles_json, allowed_realm_ids_json = excluded.allowed_realm_ids_json, granted_by = excluded.granted_by, granted_at = excluded.granted_at, expires_at = excluded.expires_at, revoked = excluded.revoked \
              WHERE delegated_tenant_admins.tenant_id = excluded.tenant_id AND delegated_tenant_admins.revoked = 0",
         )
@@ -445,7 +446,7 @@ impl SaasRepository for SqlRepository {
         tenant_id: &str,
     ) -> QidResult<Vec<DelegatedTenantAdmin>> {
         let rows: Vec<DelegatedTenantAdminRow> = sqlx::query_as(
-            "SELECT * FROM delegated_tenant_admins WHERE tenant_id = ? ORDER BY granted_at DESC, id ASC",
+            "SELECT * FROM delegated_tenant_admins WHERE tenant_id = $1 ORDER BY granted_at DESC, id ASC",
         )
         .bind(tenant_id)
         .fetch_all(&self.pool)
@@ -456,7 +457,7 @@ impl SaasRepository for SqlRepository {
 
     async fn revoke_delegated_tenant_admin(&self, tenant_id: &str, id: &str) -> QidResult<()> {
         let result = sqlx::query(
-            "UPDATE delegated_tenant_admins SET revoked = 1 WHERE tenant_id = ? AND id = ?",
+            "UPDATE delegated_tenant_admins SET revoked = 1 WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant_id)
         .bind(id)

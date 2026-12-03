@@ -30,15 +30,15 @@ const DELETE_EXPIRED: &str = "DELETE FROM admin_elevations \
 
 admin_repository! {
     [
-    get_admin(tenant_id, subject): AdminRow => Admin = "SELECT * FROM admins WHERE tenant_id = ? AND subject = ?";
-    get_admin_by_id(id): AdminRow => Admin = "SELECT * FROM admins WHERE id = ?";
-    get_admin_elevation(id): AdminElevationRow => AdminElevation = "SELECT * FROM admin_elevations WHERE id = ?";
-    get_admin_approval(id): AdminApprovalRow => AdminApproval = "SELECT * FROM admin_approvals WHERE id = ?";
+    get_admin(tenant_id, subject): AdminRow => Admin = "SELECT * FROM admins WHERE tenant_id = $1 AND subject = $2";
+    get_admin_by_id(id): AdminRow => Admin = "SELECT * FROM admins WHERE id = $1";
+    get_admin_elevation(id): AdminElevationRow => AdminElevation = "SELECT * FROM admin_elevations WHERE id = $1";
+    get_admin_approval(id): AdminApprovalRow => AdminApproval = "SELECT * FROM admin_approvals WHERE id = $1";
     ]
     async fn upsert_admin(&self, admin: &Admin) -> QidResult<()> {
         let conflict = || format!("Admin ID {} belongs to another identity", admin.id);
         let result = sqlx::query(
-            "INSERT INTO admins (id, tenant_id, subject, roles_json, created_at) VALUES (?, ?, ?, ?, ?) \
+            "INSERT INTO admins (id, tenant_id, subject, roles_json, created_at) VALUES ($1, $2, $3, $4, $5) \
              ON CONFLICT(tenant_id, subject) DO UPDATE SET roles_json = excluded.roles_json \
              WHERE NOT EXISTS (SELECT 1 FROM admins WHERE id = excluded.id \
              AND (tenant_id <> excluded.tenant_id OR subject <> excluded.subject))",
@@ -58,7 +58,7 @@ admin_repository! {
 
     async fn store_admin_elevation(&self, elevation: &AdminElevation) -> QidResult<()> {
         let result = sqlx::query(
-            "INSERT INTO admin_elevations (id, tenant_id, admin_id, source_session_id, acr, amr_json, elevation_expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO admin_elevations (id, tenant_id, admin_id, source_session_id, acr, amr_json, elevation_expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT(id) DO NOTHING",
         )
         .bind(&elevation.id)
         .bind(&elevation.tenant_id)
@@ -87,7 +87,7 @@ admin_repository! {
 
     async fn store_admin_approval(&self, approval: &AdminApproval) -> QidResult<()> {
         let result = sqlx::query(
-            "INSERT INTO admin_approvals (id, tenant_id, approver_admin_id, target_admin_id, reason, approved_at, expires_at, consumed) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO admin_approvals (id, tenant_id, approver_admin_id, target_admin_id, reason, approved_at, expires_at, consumed) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT(id) DO NOTHING",
         )
         .bind(&approval.id)
         .bind(&approval.tenant_id)
@@ -107,7 +107,7 @@ admin_repository! {
 
     async fn consume_admin_approval_if_unconsumed(&self, id: &str) -> QidResult<bool> {
         let result =
-            sqlx::query("UPDATE admin_approvals SET consumed = 1 WHERE id = ? AND consumed = 0")
+            sqlx::query("UPDATE admin_approvals SET consumed = 1 WHERE id = $1 AND consumed = 0")
                 .bind(id)
                 .execute(&self.pool)
                 .await

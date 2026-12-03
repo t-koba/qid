@@ -6,7 +6,7 @@ use super::*;
 impl VcRepository for SqlRepository {
     async fn store_vc_credential_status(&self, status: &VcCredentialStatusRecord) -> QidResult<()> {
         sqlx::query(
-            "INSERT INTO vc_credential_statuses (credential_id, realm_id, subject, issuer, status_list_uri, issued_at, expires_at, revoked, revocation_reason, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO vc_credential_statuses (credential_id, realm_id, subject, issuer, status_list_uri, issued_at, expires_at, revoked, revocation_reason, revoked_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(&status.credential_id)
         .bind(&status.realm_id)
@@ -29,7 +29,7 @@ impl VcRepository for SqlRepository {
         credential_id: &str,
     ) -> QidResult<Option<VcCredentialStatusRecord>> {
         let row: Option<VcCredentialStatusRow> =
-            sqlx::query_as("SELECT * FROM vc_credential_statuses WHERE credential_id = ?")
+            sqlx::query_as("SELECT * FROM vc_credential_statuses WHERE credential_id = $1")
                 .bind(credential_id)
                 .fetch_optional(&self.pool)
                 .await
@@ -44,7 +44,7 @@ impl VcRepository for SqlRepository {
         revoked_at: u64,
     ) -> QidResult<()> {
         let result = sqlx::query(
-            "UPDATE vc_credential_statuses SET revoked = 1, revocation_reason = ?, revoked_at = ? WHERE credential_id = ?",
+            "UPDATE vc_credential_statuses SET revoked = 1, revocation_reason = $1, revoked_at = $2 WHERE credential_id = $3",
         )
         .bind(reason)
         .bind(revoked_at as i64)

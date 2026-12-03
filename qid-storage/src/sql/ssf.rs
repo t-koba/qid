@@ -43,7 +43,7 @@ impl SsfRepository for SqlRepository {
         sqlx::query(
             "INSERT INTO ssf_streams \
              (realm_id, stream_id, delivery_json, events_requested_json, transmitter_issuer, transmitter_jwks_json, transmitter_alg, audience, status, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
              ON CONFLICT(realm_id, stream_id) DO UPDATE SET \
              delivery_json = excluded.delivery_json, \
              events_requested_json = excluded.events_requested_json, \
@@ -73,7 +73,7 @@ impl SsfRepository for SqlRepository {
 
     async fn list_ssf_streams(&self, realm_id: &str) -> QidResult<Vec<SsfStreamRecord>> {
         let rows: Vec<SsfStreamRow> =
-            sqlx::query_as("SELECT * FROM ssf_streams WHERE realm_id = ? ORDER BY stream_id ASC")
+            sqlx::query_as("SELECT * FROM ssf_streams WHERE realm_id = $1 ORDER BY stream_id ASC")
                 .bind(realm_id)
                 .fetch_all(&self.pool)
                 .await
@@ -87,7 +87,7 @@ impl SsfRepository for SqlRepository {
         stream_id: &str,
     ) -> QidResult<Option<SsfStreamRecord>> {
         let row: Option<SsfStreamRow> =
-            sqlx::query_as("SELECT * FROM ssf_streams WHERE realm_id = ? AND stream_id = ?")
+            sqlx::query_as("SELECT * FROM ssf_streams WHERE realm_id = $1 AND stream_id = $2")
                 .bind(realm_id)
                 .bind(stream_id)
                 .fetch_optional(&self.pool)
@@ -97,7 +97,7 @@ impl SsfRepository for SqlRepository {
     }
 
     async fn delete_ssf_stream(&self, realm_id: &str, stream_id: &str) -> QidResult<bool> {
-        let result = sqlx::query("DELETE FROM ssf_streams WHERE realm_id = ? AND stream_id = ?")
+        let result = sqlx::query("DELETE FROM ssf_streams WHERE realm_id = $1 AND stream_id = $2")
             .bind(realm_id)
             .bind(stream_id)
             .execute(&self.pool)
@@ -115,13 +115,13 @@ impl SsfRepository for SqlRepository {
         expires_at: u64,
         now: u64,
     ) -> QidResult<bool> {
-        sqlx::query("DELETE FROM ssf_set_replay WHERE expires_at <= ?")
+        sqlx::query("DELETE FROM ssf_set_replay WHERE expires_at <= $1")
             .bind(now as i64)
             .execute(&self.pool)
             .await
             .map_err(storage_to_qid_error)?;
         let result = sqlx::query(
-            "INSERT INTO ssf_set_replay (realm_id, issuer, stream_id, jti, expires_at) VALUES (?, ?, ?, ?, ?) \
+            "INSERT INTO ssf_set_replay (realm_id, issuer, stream_id, jti, expires_at) VALUES ($1, $2, $3, $4, $5) \
              ON CONFLICT(realm_id, issuer, stream_id, jti) DO NOTHING",
         )
         .bind(realm_id)

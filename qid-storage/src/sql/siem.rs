@@ -6,7 +6,7 @@ use super::*;
 impl SiemDeliveryRepository for SqlRepository {
     async fn upsert_siem_delivery(&self, delivery: &SiemDeliveryRecord) -> QidResult<()> {
         let result = sqlx::query(
-            "INSERT INTO siem_delivery_queue (id, realm_id, endpoint_url, payload_json, attempts, next_retry_at, status, last_error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET endpoint_url = excluded.endpoint_url, payload_json = excluded.payload_json, attempts = excluded.attempts, next_retry_at = excluded.next_retry_at, status = excluded.status, last_error = excluded.last_error, updated_at = excluded.updated_at WHERE (siem_delivery_queue.realm_id = excluded.realm_id OR (siem_delivery_queue.realm_id IS NULL AND excluded.realm_id IS NULL))",
+            "INSERT INTO siem_delivery_queue (id, realm_id, endpoint_url, payload_json, attempts, next_retry_at, status, last_error, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT(id) DO UPDATE SET endpoint_url = excluded.endpoint_url, payload_json = excluded.payload_json, attempts = excluded.attempts, next_retry_at = excluded.next_retry_at, status = excluded.status, last_error = excluded.last_error, updated_at = excluded.updated_at WHERE (siem_delivery_queue.realm_id = excluded.realm_id OR (siem_delivery_queue.realm_id IS NULL AND excluded.realm_id IS NULL))",
         )
         .bind(&delivery.id)
         .bind(&delivery.realm_id)
@@ -28,7 +28,7 @@ impl SiemDeliveryRepository for SqlRepository {
 
     async fn get_siem_delivery(&self, id: &str) -> QidResult<Option<SiemDeliveryRecord>> {
         let row: Option<SiemDeliveryRow> =
-            sqlx::query_as("SELECT * FROM siem_delivery_queue WHERE id = ?")
+            sqlx::query_as("SELECT * FROM siem_delivery_queue WHERE id = $1")
                 .bind(id)
                 .fetch_optional(&self.pool)
                 .await
@@ -45,7 +45,7 @@ impl SiemDeliveryRepository for SqlRepository {
         let limit = limit.min(1_000) as i64;
         let rows: Vec<SiemDeliveryRow> = match (realm_id, status.as_ref()) {
             (Some(realm_id), Some(status)) => sqlx::query_as(
-                "SELECT * FROM siem_delivery_queue WHERE realm_id = ? AND status = ? ORDER BY COALESCE(next_retry_at, created_at) ASC, created_at ASC, id ASC LIMIT ?",
+                "SELECT * FROM siem_delivery_queue WHERE realm_id = $1 AND status = $2 ORDER BY COALESCE(next_retry_at, created_at) ASC, created_at ASC, id ASC LIMIT $3",
             )
             .bind(realm_id)
             .bind(siem_delivery_status_to_str(status))
@@ -54,7 +54,7 @@ impl SiemDeliveryRepository for SqlRepository {
             .await
             .map_err(storage_to_qid_error)?,
             (Some(realm_id), None) => sqlx::query_as(
-                "SELECT * FROM siem_delivery_queue WHERE realm_id = ? ORDER BY COALESCE(next_retry_at, created_at) ASC, created_at ASC, id ASC LIMIT ?",
+                "SELECT * FROM siem_delivery_queue WHERE realm_id = $1 ORDER BY COALESCE(next_retry_at, created_at) ASC, created_at ASC, id ASC LIMIT $2",
             )
             .bind(realm_id)
             .bind(limit)
@@ -62,7 +62,7 @@ impl SiemDeliveryRepository for SqlRepository {
             .await
             .map_err(storage_to_qid_error)?,
             (None, Some(status)) => sqlx::query_as(
-                "SELECT * FROM siem_delivery_queue WHERE status = ? ORDER BY COALESCE(next_retry_at, created_at) ASC, created_at ASC, id ASC LIMIT ?",
+                "SELECT * FROM siem_delivery_queue WHERE status = $1 ORDER BY COALESCE(next_retry_at, created_at) ASC, created_at ASC, id ASC LIMIT $2",
             )
             .bind(siem_delivery_status_to_str(status))
             .bind(limit)
@@ -70,7 +70,7 @@ impl SiemDeliveryRepository for SqlRepository {
             .await
             .map_err(storage_to_qid_error)?,
             (None, None) => sqlx::query_as(
-                "SELECT * FROM siem_delivery_queue ORDER BY COALESCE(next_retry_at, created_at) ASC, created_at ASC, id ASC LIMIT ?",
+                "SELECT * FROM siem_delivery_queue ORDER BY COALESCE(next_retry_at, created_at) ASC, created_at ASC, id ASC LIMIT $1",
             )
             .bind(limit)
             .fetch_all(&self.pool)
@@ -90,7 +90,7 @@ impl SiemDeliveryRepository for SqlRepository {
         updated_at: u64,
     ) -> QidResult<()> {
         let result = sqlx::query(
-            "UPDATE siem_delivery_queue SET status = ?, attempts = ?, next_retry_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
+            "UPDATE siem_delivery_queue SET status = $1, attempts = $2, next_retry_at = $3, last_error = $4, updated_at = $5 WHERE id = $6",
         )
         .bind(siem_delivery_status_to_str(&status))
         .bind(attempts as i64)

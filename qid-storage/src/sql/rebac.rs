@@ -6,7 +6,7 @@ use super::*;
 impl RebacRepository for SqlRepository {
     async fn create_relationship_tuple(&self, tuple: &RelationshipTuple) -> QidResult<()> {
         let result = sqlx::query(
-            "INSERT INTO relationship_tuples (namespace, object_id, relation, subject_namespace, subject_id, subject_relation, created_at_epoch_seconds) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (namespace, object_id, relation, subject_namespace, subject_id, subject_relation) DO NOTHING",
+            "INSERT INTO relationship_tuples (namespace, object_id, relation, subject_namespace, subject_id, subject_relation, created_at_epoch_seconds) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (namespace, object_id, relation, subject_namespace, subject_id, subject_relation) DO NOTHING",
         )
         .bind(&tuple.namespace)
         .bind(&tuple.object_id)
@@ -25,7 +25,7 @@ impl RebacRepository for SqlRepository {
 
     async fn delete_relationship_tuple(&self, tuple: &RelationshipTuple) -> QidResult<()> {
         sqlx::query(
-            "DELETE FROM relationship_tuples WHERE namespace = ? AND object_id = ? AND relation = ? AND subject_namespace = ? AND subject_id = ? AND subject_relation = ?",
+            "DELETE FROM relationship_tuples WHERE namespace = $1 AND object_id = $2 AND relation = $3 AND subject_namespace = $4 AND subject_id = $5 AND subject_relation = $6",
         )
         .bind(&tuple.namespace)
         .bind(&tuple.object_id)
@@ -48,10 +48,10 @@ impl RebacRepository for SqlRepository {
     ) -> QidResult<Vec<RelationshipTuple>> {
         let sql = match relation {
             Some(_) => {
-                "SELECT * FROM relationship_tuples WHERE namespace = ? AND object_id = ? AND relation = ? ORDER BY created_at_epoch_seconds ASC LIMIT ?"
+                "SELECT * FROM relationship_tuples WHERE namespace = $1 AND object_id = $2 AND relation = $3 ORDER BY created_at_epoch_seconds ASC LIMIT $4"
             }
             None => {
-                "SELECT * FROM relationship_tuples WHERE namespace = ? AND object_id = ? ORDER BY created_at_epoch_seconds ASC LIMIT ?"
+                "SELECT * FROM relationship_tuples WHERE namespace = $1 AND object_id = $2 ORDER BY created_at_epoch_seconds ASC LIMIT $3"
             }
         };
         let mut query = sqlx::query_as::<_, RelationshipTupleRow>(sql)
@@ -79,10 +79,10 @@ impl RebacRepository for SqlRepository {
     ) -> QidResult<Vec<RelationshipTuple>> {
         let sql = match subject_relation {
             Some(_) => {
-                "SELECT * FROM relationship_tuples WHERE namespace = ? AND object_id = ? AND relation = ? AND subject_namespace = ? AND subject_id = ? AND subject_relation = ? ORDER BY created_at_epoch_seconds ASC"
+                "SELECT * FROM relationship_tuples WHERE namespace = $1 AND object_id = $2 AND relation = $3 AND subject_namespace = $4 AND subject_id = $5 AND subject_relation = $6 ORDER BY created_at_epoch_seconds ASC"
             }
             None => {
-                "SELECT * FROM relationship_tuples WHERE namespace = ? AND object_id = ? AND relation = ? AND subject_namespace = ? AND subject_id = ? ORDER BY created_at_epoch_seconds ASC"
+                "SELECT * FROM relationship_tuples WHERE namespace = $1 AND object_id = $2 AND relation = $3 AND subject_namespace = $4 AND subject_id = $5 ORDER BY created_at_epoch_seconds ASC"
             }
         };
         let mut query = sqlx::query_as::<_, RelationshipTupleRow>(sql)

@@ -7,7 +7,7 @@ impl IgaRepository for SqlRepository {
     async fn store_iga_entitlement(&self, entitlement: &IgaEntitlementRecord) -> QidResult<()> {
         entitlement.validate()?;
         sqlx::query(
-            "INSERT INTO iga_entitlements (tenant_id, id, display_name, owner, risk_level, conflicting_entitlements_json, max_duration_seconds, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(tenant_id, id) DO UPDATE SET display_name = excluded.display_name, owner = excluded.owner, risk_level = excluded.risk_level, conflicting_entitlements_json = excluded.conflicting_entitlements_json, max_duration_seconds = excluded.max_duration_seconds, active = excluded.active",
+            "INSERT INTO iga_entitlements (tenant_id, id, display_name, owner, risk_level, conflicting_entitlements_json, max_duration_seconds, active) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT(tenant_id, id) DO UPDATE SET display_name = excluded.display_name, owner = excluded.owner, risk_level = excluded.risk_level, conflicting_entitlements_json = excluded.conflicting_entitlements_json, max_duration_seconds = excluded.max_duration_seconds, active = excluded.active",
         )
         .bind(&entitlement.tenant_id)
         .bind(&entitlement.id)
@@ -25,7 +25,7 @@ impl IgaRepository for SqlRepository {
 
     async fn list_iga_entitlements(&self, tenant_id: &str) -> QidResult<Vec<IgaEntitlementRecord>> {
         let rows: Vec<IgaEntitlementRow> =
-            sqlx::query_as("SELECT * FROM iga_entitlements WHERE tenant_id = ? ORDER BY id ASC")
+            sqlx::query_as("SELECT * FROM iga_entitlements WHERE tenant_id = $1 ORDER BY id ASC")
                 .bind(tenant_id)
                 .fetch_all(&self.pool)
                 .await
@@ -34,7 +34,7 @@ impl IgaRepository for SqlRepository {
     }
 
     async fn delete_iga_entitlement(&self, tenant_id: &str, id: &str) -> QidResult<()> {
-        sqlx::query("DELETE FROM iga_entitlements WHERE tenant_id = ? AND id = ?")
+        sqlx::query("DELETE FROM iga_entitlements WHERE tenant_id = $1 AND id = $2")
             .bind(tenant_id)
             .bind(id)
             .execute(&self.pool)
@@ -46,7 +46,7 @@ impl IgaRepository for SqlRepository {
     async fn store_iga_access_package(&self, package: &IgaAccessPackageRecord) -> QidResult<()> {
         package.validate()?;
         sqlx::query(
-            "INSERT INTO iga_access_packages (id, tenant_id, display_name, owner, entitlement_ids_json, approval_policy_json, max_duration_seconds, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(tenant_id, id) DO UPDATE SET display_name = excluded.display_name, owner = excluded.owner, entitlement_ids_json = excluded.entitlement_ids_json, approval_policy_json = excluded.approval_policy_json, max_duration_seconds = excluded.max_duration_seconds, active = excluded.active",
+            "INSERT INTO iga_access_packages (id, tenant_id, display_name, owner, entitlement_ids_json, approval_policy_json, max_duration_seconds, active) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT(tenant_id, id) DO UPDATE SET display_name = excluded.display_name, owner = excluded.owner, entitlement_ids_json = excluded.entitlement_ids_json, approval_policy_json = excluded.approval_policy_json, max_duration_seconds = excluded.max_duration_seconds, active = excluded.active",
         )
         .bind(&package.id)
         .bind(&package.tenant_id)
@@ -66,17 +66,18 @@ impl IgaRepository for SqlRepository {
         &self,
         tenant_id: &str,
     ) -> QidResult<Vec<IgaAccessPackageRecord>> {
-        let rows: Vec<IgaAccessPackageRow> =
-            sqlx::query_as("SELECT * FROM iga_access_packages WHERE tenant_id = ? ORDER BY id ASC")
-                .bind(tenant_id)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(storage_to_qid_error)?;
+        let rows: Vec<IgaAccessPackageRow> = sqlx::query_as(
+            "SELECT * FROM iga_access_packages WHERE tenant_id = $1 ORDER BY id ASC",
+        )
+        .bind(tenant_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_to_qid_error)?;
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
     async fn delete_iga_access_package(&self, tenant_id: &str, id: &str) -> QidResult<()> {
-        sqlx::query("DELETE FROM iga_access_packages WHERE tenant_id = ? AND id = ?")
+        sqlx::query("DELETE FROM iga_access_packages WHERE tenant_id = $1 AND id = $2")
             .bind(tenant_id)
             .bind(id)
             .execute(&self.pool)
@@ -88,7 +89,7 @@ impl IgaRepository for SqlRepository {
     async fn store_iga_access_request(&self, request: &IgaAccessRequestRecord) -> QidResult<()> {
         request.validate()?;
         let result = sqlx::query(
-            "INSERT INTO iga_access_requests (id, tenant_id, subject, entitlement, reason, status, approval_steps_json, violations_json, package_entitlement_ids_json, expires_at_epoch_seconds, created_at_epoch_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO iga_access_requests (id, tenant_id, subject, entitlement, reason, status, approval_steps_json, violations_json, package_entitlement_ids_json, expires_at_epoch_seconds, created_at_epoch_seconds) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT(id) DO NOTHING",
         )
         .bind(&request.id)
         .bind(&request.tenant_id)
@@ -115,7 +116,7 @@ impl IgaRepository for SqlRepository {
         id: &str,
     ) -> QidResult<Option<IgaAccessRequestRecord>> {
         let row: Option<IgaAccessRequestRow> =
-            sqlx::query_as("SELECT * FROM iga_access_requests WHERE id = ? AND tenant_id = ?")
+            sqlx::query_as("SELECT * FROM iga_access_requests WHERE id = $1 AND tenant_id = $2")
                 .bind(id)
                 .bind(tenant_id)
                 .fetch_optional(&self.pool)
@@ -131,7 +132,7 @@ impl IgaRepository for SqlRepository {
         status: &str,
     ) -> QidResult<()> {
         validate_iga_access_request_status(status)?;
-        sqlx::query("UPDATE iga_access_requests SET status = ? WHERE tenant_id = ? AND id = ?")
+        sqlx::query("UPDATE iga_access_requests SET status = $1 WHERE tenant_id = $2 AND id = $3")
             .bind(status)
             .bind(tenant_id)
             .bind(id)
@@ -146,7 +147,7 @@ impl IgaRepository for SqlRepository {
         tenant_id: &str,
     ) -> QidResult<Vec<IgaAccessRequestRecord>> {
         let rows: Vec<IgaAccessRequestRow> = sqlx::query_as(
-            "SELECT * FROM iga_access_requests WHERE tenant_id = ? ORDER BY created_at_epoch_seconds DESC, id ASC",
+            "SELECT * FROM iga_access_requests WHERE tenant_id = $1 ORDER BY created_at_epoch_seconds DESC, id ASC",
         )
         .bind(tenant_id)
         .fetch_all(&self.pool)
@@ -158,7 +159,7 @@ impl IgaRepository for SqlRepository {
     async fn store_iga_approval(&self, approval: &IgaApprovalRecord) -> QidResult<()> {
         approval.validate()?;
         let result = sqlx::query(
-            "INSERT INTO iga_approvals (id, tenant_id, request_id, approver, decision, approved_at_epoch_seconds, expires_at_epoch_seconds, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO iga_approvals (id, tenant_id, request_id, approver, decision, approved_at_epoch_seconds, expires_at_epoch_seconds, reason) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT(id) DO NOTHING",
         )
         .bind(&approval.id)
         .bind(&approval.tenant_id)
@@ -182,7 +183,7 @@ impl IgaRepository for SqlRepository {
         request_id: &str,
     ) -> QidResult<Vec<IgaApprovalRecord>> {
         let rows: Vec<IgaApprovalRow> = sqlx::query_as(
-            "SELECT * FROM iga_approvals WHERE tenant_id = ? AND request_id = ? ORDER BY approved_at_epoch_seconds ASC, id ASC",
+            "SELECT * FROM iga_approvals WHERE tenant_id = $1 AND request_id = $2 ORDER BY approved_at_epoch_seconds ASC, id ASC",
         )
         .bind(tenant_id)
         .bind(request_id)
@@ -195,7 +196,7 @@ impl IgaRepository for SqlRepository {
     async fn store_iga_access_grant(&self, grant: &IgaAccessGrantRecord) -> QidResult<()> {
         grant.validate()?;
         let result = sqlx::query(
-            "INSERT INTO iga_access_grants (id, tenant_id, request_id, subject, entitlement, granted_at_epoch_seconds, expires_at_epoch_seconds, approval_ids_json, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO iga_access_grants (id, tenant_id, request_id, subject, entitlement, granted_at_epoch_seconds, expires_at_epoch_seconds, approval_ids_json, revoked) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT(id) DO NOTHING",
         )
         .bind(&grant.id)
         .bind(&grant.tenant_id)
@@ -234,7 +235,7 @@ impl IgaRepository for SqlRepository {
             // First operation: serialize on the parent, before reading grants.
             // A write (not a deferred read) also serializes SQLite connections.
             let parent = sqlx::query(
-                "UPDATE iga_access_requests SET status = status WHERE tenant_id = ? AND id = ?",
+                "UPDATE iga_access_requests SET status = status WHERE tenant_id = $1 AND id = $2",
             )
             .bind(&first.tenant_id)
             .bind(&first.request_id)
@@ -247,7 +248,7 @@ impl IgaRepository for SqlRepository {
                 });
             }
             let request: IgaAccessRequestRow = sqlx::query_as(
-                "SELECT * FROM iga_access_requests WHERE tenant_id = ? AND id = ?",
+                "SELECT * FROM iga_access_requests WHERE tenant_id = $1 AND id = $2",
             )
             .bind(&first.tenant_id)
             .bind(&first.request_id)
@@ -255,7 +256,7 @@ impl IgaRepository for SqlRepository {
             .await
             .map_err(storage_to_qid_error)?;
             let rows: Vec<IgaAccessGrantRow> = sqlx::query_as(
-                "SELECT * FROM iga_access_grants WHERE tenant_id = ? AND request_id = ?",
+                "SELECT * FROM iga_access_grants WHERE tenant_id = $1 AND request_id = $2",
             )
             .bind(&first.tenant_id)
             .bind(&first.request_id)
@@ -267,7 +268,7 @@ impl IgaRepository for SqlRepository {
             // Even ignored replay IDs must not alias a different binding.
             for candidate in candidates {
                 let row: Option<IgaAccessGrantRow> = sqlx::query_as(
-                    "SELECT * FROM iga_access_grants WHERE id = ?",
+                    "SELECT * FROM iga_access_grants WHERE id = $1",
                 )
                 .bind(&candidate.id)
                 .fetch_optional(&mut *tx)
@@ -288,7 +289,7 @@ impl IgaRepository for SqlRepository {
             }
             for grant in &missing {
                 sqlx::query(
-                    "INSERT INTO iga_access_grants (id, tenant_id, request_id, subject, entitlement, granted_at_epoch_seconds, expires_at_epoch_seconds, approval_ids_json, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO iga_access_grants (id, tenant_id, request_id, subject, entitlement, granted_at_epoch_seconds, expires_at_epoch_seconds, approval_ids_json, revoked) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
                 )
                 .bind(&grant.id)
                 .bind(&grant.tenant_id)
@@ -326,7 +327,7 @@ impl IgaRepository for SqlRepository {
     ) -> QidResult<Vec<IgaAccessGrantRecord>> {
         let rows: Vec<IgaAccessGrantRow> = if let Some(subject) = subject {
             sqlx::query_as(
-                "SELECT * FROM iga_access_grants WHERE tenant_id = ? AND subject = ? ORDER BY granted_at_epoch_seconds DESC, id ASC",
+                "SELECT * FROM iga_access_grants WHERE tenant_id = $1 AND subject = $2 ORDER BY granted_at_epoch_seconds DESC, id ASC",
             )
             .bind(tenant_id)
             .bind(subject)
@@ -335,7 +336,7 @@ impl IgaRepository for SqlRepository {
             .map_err(storage_to_qid_error)?
         } else {
             sqlx::query_as(
-                "SELECT * FROM iga_access_grants WHERE tenant_id = ? ORDER BY granted_at_epoch_seconds DESC, id ASC",
+                "SELECT * FROM iga_access_grants WHERE tenant_id = $1 ORDER BY granted_at_epoch_seconds DESC, id ASC",
             )
             .bind(tenant_id)
             .fetch_all(&self.pool)
@@ -346,7 +347,7 @@ impl IgaRepository for SqlRepository {
     }
 
     async fn revoke_iga_access_grant(&self, tenant_id: &str, id: &str) -> QidResult<()> {
-        sqlx::query("UPDATE iga_access_grants SET revoked = 1 WHERE id = ? AND tenant_id = ?")
+        sqlx::query("UPDATE iga_access_grants SET revoked = 1 WHERE id = $1 AND tenant_id = $2")
             .bind(id)
             .bind(tenant_id)
             .execute(&self.pool)
@@ -361,7 +362,7 @@ impl IgaRepository for SqlRepository {
     ) -> QidResult<()> {
         grant.validate()?;
         let result = sqlx::query(
-            "INSERT INTO iga_jit_privilege_grants (id, tenant_id, subject, entitlement, requested_by, approved_by, reason, issued_at_epoch_seconds, expires_at_epoch_seconds, revoked, constraints_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO iga_jit_privilege_grants (id, tenant_id, subject, entitlement, requested_by, approved_by, reason, issued_at_epoch_seconds, expires_at_epoch_seconds, revoked, constraints_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT(id) DO NOTHING",
         )
         .bind(&grant.id)
         .bind(&grant.tenant_id)
@@ -389,7 +390,7 @@ impl IgaRepository for SqlRepository {
     ) -> QidResult<Vec<IgaJitPrivilegeGrantRecord>> {
         let rows: Vec<IgaJitPrivilegeGrantRow> = if let Some(subject) = subject {
             sqlx::query_as(
-                "SELECT * FROM iga_jit_privilege_grants WHERE tenant_id = ? AND subject = ? ORDER BY issued_at_epoch_seconds DESC, id ASC",
+                "SELECT * FROM iga_jit_privilege_grants WHERE tenant_id = $1 AND subject = $2 ORDER BY issued_at_epoch_seconds DESC, id ASC",
             )
             .bind(tenant_id)
             .bind(subject)
@@ -398,7 +399,7 @@ impl IgaRepository for SqlRepository {
             .map_err(storage_to_qid_error)?
         } else {
             sqlx::query_as(
-                "SELECT * FROM iga_jit_privilege_grants WHERE tenant_id = ? ORDER BY issued_at_epoch_seconds DESC, id ASC",
+                "SELECT * FROM iga_jit_privilege_grants WHERE tenant_id = $1 ORDER BY issued_at_epoch_seconds DESC, id ASC",
             )
             .bind(tenant_id)
             .fetch_all(&self.pool)
@@ -410,7 +411,7 @@ impl IgaRepository for SqlRepository {
 
     async fn revoke_iga_jit_privilege_grant(&self, tenant_id: &str, id: &str) -> QidResult<()> {
         sqlx::query(
-            "UPDATE iga_jit_privilege_grants SET revoked = 1 WHERE id = ? AND tenant_id = ?",
+            "UPDATE iga_jit_privilege_grants SET revoked = 1 WHERE id = $1 AND tenant_id = $2",
         )
         .bind(id)
         .bind(tenant_id)
@@ -426,7 +427,7 @@ impl IgaRepository for SqlRepository {
     ) -> QidResult<()> {
         campaign.validate()?;
         let result = sqlx::query(
-            "INSERT INTO iga_access_review_campaigns (id, tenant_id, reviewer, subjects_json, status, created_at_epoch_seconds, due_at_epoch_seconds) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO iga_access_review_campaigns (id, tenant_id, reviewer, subjects_json, status, created_at_epoch_seconds, due_at_epoch_seconds) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT(id) DO NOTHING",
         )
         .bind(&campaign.id)
         .bind(&campaign.tenant_id)
@@ -452,7 +453,7 @@ impl IgaRepository for SqlRepository {
         id: &str,
     ) -> QidResult<Option<IgaAccessReviewCampaignRecord>> {
         let row: Option<IgaAccessReviewCampaignRow> = sqlx::query_as(
-            "SELECT * FROM iga_access_review_campaigns WHERE id = ? AND tenant_id = ?",
+            "SELECT * FROM iga_access_review_campaigns WHERE id = $1 AND tenant_id = $2",
         )
         .bind(id)
         .bind(tenant_id)
@@ -467,7 +468,7 @@ impl IgaRepository for SqlRepository {
         tenant_id: &str,
     ) -> QidResult<Vec<IgaAccessReviewCampaignRecord>> {
         let rows: Vec<IgaAccessReviewCampaignRow> = sqlx::query_as(
-            "SELECT * FROM iga_access_review_campaigns WHERE tenant_id = ? ORDER BY created_at_epoch_seconds DESC, id ASC",
+            "SELECT * FROM iga_access_review_campaigns WHERE tenant_id = $1 ORDER BY created_at_epoch_seconds DESC, id ASC",
         )
         .bind(tenant_id)
         .fetch_all(&self.pool)
@@ -478,7 +479,7 @@ impl IgaRepository for SqlRepository {
 
     async fn close_iga_access_review_campaign(&self, tenant_id: &str, id: &str) -> QidResult<bool> {
         let result = sqlx::query(
-            "UPDATE iga_access_review_campaigns SET status = 'closed' WHERE tenant_id = ? AND id = ?",
+            "UPDATE iga_access_review_campaigns SET status = 'closed' WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant_id)
         .bind(id)
@@ -494,7 +495,7 @@ impl IgaRepository for SqlRepository {
     ) -> QidResult<()> {
         decision.validate()?;
         let result = sqlx::query(
-            "INSERT INTO iga_access_review_decisions (id, tenant_id, campaign_id, subject, reviewer, decision, reason, decided_at_epoch_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO iga_access_review_decisions (id, tenant_id, campaign_id, subject, reviewer, decision, reason, decided_at_epoch_seconds) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT(id) DO NOTHING",
         )
         .bind(&decision.id)
         .bind(&decision.tenant_id)
@@ -521,7 +522,7 @@ impl IgaRepository for SqlRepository {
         campaign_id: &str,
     ) -> QidResult<Vec<IgaAccessReviewDecisionRecord>> {
         let rows: Vec<IgaAccessReviewDecisionRow> = sqlx::query_as(
-            "SELECT * FROM iga_access_review_decisions WHERE tenant_id = ? AND campaign_id = ? ORDER BY decided_at_epoch_seconds ASC, id ASC",
+            "SELECT * FROM iga_access_review_decisions WHERE tenant_id = $1 AND campaign_id = $2 ORDER BY decided_at_epoch_seconds ASC, id ASC",
         )
         .bind(tenant_id)
         .bind(campaign_id)
@@ -537,7 +538,7 @@ impl IgaRepository for SqlRepository {
     ) -> QidResult<()> {
         certification.validate()?;
         let result = sqlx::query(
-            "INSERT INTO iga_certifications (id, tenant_id, certification_type, campaign_id, subject, entitlement, certifier, decision, reason, evidence_json, decided_at_epoch_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO iga_certifications (id, tenant_id, certification_type, campaign_id, subject, entitlement, certifier, decision, reason, evidence_json, decided_at_epoch_seconds) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT(id) DO NOTHING",
         )
         .bind(&certification.id)
         .bind(&certification.tenant_id)
@@ -565,7 +566,7 @@ impl IgaRepository for SqlRepository {
     ) -> QidResult<Vec<IgaCertificationRecord>> {
         let rows: Vec<IgaCertificationRow> = if let Some(certification_type) = certification_type {
             sqlx::query_as(
-                "SELECT * FROM iga_certifications WHERE tenant_id = ? AND certification_type = ? ORDER BY decided_at_epoch_seconds DESC, id ASC",
+                "SELECT * FROM iga_certifications WHERE tenant_id = $1 AND certification_type = $2 ORDER BY decided_at_epoch_seconds DESC, id ASC",
             )
             .bind(tenant_id)
             .bind(certification_type)
@@ -574,7 +575,7 @@ impl IgaRepository for SqlRepository {
             .map_err(storage_to_qid_error)?
         } else {
             sqlx::query_as(
-                "SELECT * FROM iga_certifications WHERE tenant_id = ? ORDER BY decided_at_epoch_seconds DESC, id ASC",
+                "SELECT * FROM iga_certifications WHERE tenant_id = $1 ORDER BY decided_at_epoch_seconds DESC, id ASC",
             )
             .bind(tenant_id)
             .fetch_all(&self.pool)
@@ -587,7 +588,7 @@ impl IgaRepository for SqlRepository {
     async fn store_iga_finding(&self, finding: &IgaFindingRecord) -> QidResult<()> {
         finding.validate()?;
         let result = sqlx::query(
-            "INSERT INTO iga_findings (id, tenant_id, finding_type, subject, severity, evidence_json, detected_at_epoch_seconds, resolved) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO iga_findings (id, tenant_id, finding_type, subject, severity, evidence_json, detected_at_epoch_seconds, resolved) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT(id) DO NOTHING",
         )
         .bind(&finding.id)
         .bind(&finding.tenant_id)
@@ -612,7 +613,7 @@ impl IgaRepository for SqlRepository {
     ) -> QidResult<Vec<IgaFindingRecord>> {
         let rows: Vec<IgaFindingRow> = if let Some(finding_type) = finding_type {
             sqlx::query_as(
-                "SELECT * FROM iga_findings WHERE tenant_id = ? AND finding_type = ? ORDER BY detected_at_epoch_seconds DESC, id ASC",
+                "SELECT * FROM iga_findings WHERE tenant_id = $1 AND finding_type = $2 ORDER BY detected_at_epoch_seconds DESC, id ASC",
             )
             .bind(tenant_id)
             .bind(finding_type)
@@ -621,7 +622,7 @@ impl IgaRepository for SqlRepository {
             .map_err(storage_to_qid_error)?
         } else {
             sqlx::query_as(
-                "SELECT * FROM iga_findings WHERE tenant_id = ? ORDER BY detected_at_epoch_seconds DESC, id ASC",
+                "SELECT * FROM iga_findings WHERE tenant_id = $1 ORDER BY detected_at_epoch_seconds DESC, id ASC",
             )
             .bind(tenant_id)
             .fetch_all(&self.pool)
@@ -632,7 +633,7 @@ impl IgaRepository for SqlRepository {
     }
 
     async fn resolve_iga_finding(&self, tenant_id: &str, id: &str) -> QidResult<()> {
-        sqlx::query("UPDATE iga_findings SET resolved = 1 WHERE tenant_id = ? AND id = ?")
+        sqlx::query("UPDATE iga_findings SET resolved = 1 WHERE tenant_id = $1 AND id = $2")
             .bind(tenant_id)
             .bind(id)
             .execute(&self.pool)

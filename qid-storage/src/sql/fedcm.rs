@@ -6,7 +6,7 @@ use super::*;
 impl FedCmRepository for SqlRepository {
     async fn store_fedcm_identity(&self, identity: &FedCmIdentity) -> QidResult<()> {
         let result = sqlx::query(
-            "INSERT INTO fedcm_identities (id, realm_id, account_id, email, name, given_name, picture_url, approved_clients) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO fedcm_identities (id, realm_id, account_id, email, name, given_name, picture_url, approved_clients) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT(id) DO NOTHING",
         )
         .bind(&identity.id)
         .bind(&identity.realm_id)
@@ -29,18 +29,19 @@ impl FedCmRepository for SqlRepository {
         realm_id: &RealmId,
         account_id: &str,
     ) -> QidResult<Vec<FedCmIdentity>> {
-        let rows: Vec<FedCmIdentityRow> =
-            sqlx::query_as("SELECT * FROM fedcm_identities WHERE realm_id = ? AND account_id = ?")
-                .bind(realm_id.as_str())
-                .bind(account_id)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(storage_to_qid_error)?;
+        let rows: Vec<FedCmIdentityRow> = sqlx::query_as(
+            "SELECT * FROM fedcm_identities WHERE realm_id = $1 AND account_id = $2",
+        )
+        .bind(realm_id.as_str())
+        .bind(account_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_to_qid_error)?;
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
     async fn delete_fedcm_identity(&self, id: &str) -> QidResult<()> {
-        sqlx::query("DELETE FROM fedcm_identities WHERE id = ?")
+        sqlx::query("DELETE FROM fedcm_identities WHERE id = $1")
             .bind(id)
             .execute(&self.pool)
             .await

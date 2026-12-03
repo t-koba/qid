@@ -8,7 +8,7 @@ impl CiamRepository for SqlRepository {
         grant.validate()?;
         crate::domain::validate_ciam_consent_grant_state(grant)?;
         let result = sqlx::query(
-            "INSERT INTO ciam_consent_grants (id, realm_id, user_id, client_id, granted_claims_json, terms_version, granted_at_epoch_seconds, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+            "INSERT INTO ciam_consent_grants (id, realm_id, user_id, client_id, granted_claims_json, terms_version, granted_at_epoch_seconds, revoked) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
              ON CONFLICT(id) DO UPDATE SET granted_claims_json = excluded.granted_claims_json, terms_version = excluded.terms_version, granted_at_epoch_seconds = excluded.granted_at_epoch_seconds, revoked = excluded.revoked \
              WHERE ciam_consent_grants.realm_id = excluded.realm_id AND ciam_consent_grants.user_id = excluded.user_id AND ciam_consent_grants.client_id = excluded.client_id",
         )
@@ -36,7 +36,7 @@ impl CiamRepository for SqlRepository {
     ) -> QidResult<Vec<CiamConsentGrant>> {
         let rows: Vec<CiamConsentGrantRow> = if let Some(client_id) = client_id {
             sqlx::query_as(
-                "SELECT * FROM ciam_consent_grants WHERE realm_id = ? AND user_id = ? AND client_id = ? ORDER BY granted_at_epoch_seconds DESC, id ASC",
+                "SELECT * FROM ciam_consent_grants WHERE realm_id = $1 AND user_id = $2 AND client_id = $3 ORDER BY granted_at_epoch_seconds DESC, id ASC",
             )
             .bind(realm_id.as_str())
             .bind(user_id)
@@ -46,7 +46,7 @@ impl CiamRepository for SqlRepository {
             .map_err(storage_to_qid_error)?
         } else {
             sqlx::query_as(
-                "SELECT * FROM ciam_consent_grants WHERE realm_id = ? AND user_id = ? ORDER BY granted_at_epoch_seconds DESC, id ASC",
+                "SELECT * FROM ciam_consent_grants WHERE realm_id = $1 AND user_id = $2 ORDER BY granted_at_epoch_seconds DESC, id ASC",
             )
             .bind(realm_id.as_str())
             .bind(user_id)
@@ -58,7 +58,7 @@ impl CiamRepository for SqlRepository {
     }
 
     async fn revoke_ciam_consent_grant(&self, id: &str, _revoked_at: u64) -> QidResult<()> {
-        sqlx::query("UPDATE ciam_consent_grants SET revoked = 1 WHERE id = ?")
+        sqlx::query("UPDATE ciam_consent_grants SET revoked = 1 WHERE id = $1")
             .bind(id)
             .execute(&self.pool)
             .await
@@ -72,7 +72,7 @@ impl CiamRepository for SqlRepository {
     ) -> QidResult<()> {
         challenge.validate()?;
         let result = sqlx::query(
-            "INSERT INTO ciam_verification_challenges (id, realm_id, user_id, channel, address, purpose, code_hash, attempt_count, expires_at_epoch_seconds, consumed_at_epoch_seconds, created_at_epoch_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO ciam_verification_challenges (id, realm_id, user_id, channel, address, purpose, code_hash, attempt_count, expires_at_epoch_seconds, consumed_at_epoch_seconds, created_at_epoch_seconds) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT(id) DO NOTHING",
         )
         .bind(&challenge.id)
         .bind(&challenge.realm_id)
@@ -102,7 +102,7 @@ impl CiamRepository for SqlRepository {
         id: &str,
     ) -> QidResult<Option<CiamVerificationChallengeRecord>> {
         let row: Option<CiamVerificationChallengeRow> = sqlx::query_as(
-            "SELECT * FROM ciam_verification_challenges WHERE realm_id = ? AND id = ?",
+            "SELECT * FROM ciam_verification_challenges WHERE realm_id = $1 AND id = $2",
         )
         .bind(realm_id.as_str())
         .bind(id)
@@ -122,7 +122,7 @@ impl CiamRepository for SqlRepository {
         max_attempts: u32,
     ) -> QidResult<()> {
         let result = sqlx::query(
-            "UPDATE ciam_verification_challenges SET attempt_count = attempt_count + 1, consumed_at_epoch_seconds = CASE WHEN ? != 0 THEN ? ELSE consumed_at_epoch_seconds END WHERE realm_id = ? AND id = ? AND code_hash = ? AND consumed_at_epoch_seconds IS NULL AND expires_at_epoch_seconds >= ? AND attempt_count < ?",
+            "UPDATE ciam_verification_challenges SET attempt_count = attempt_count + 1, consumed_at_epoch_seconds = CASE WHEN $1 != 0 THEN $2 ELSE consumed_at_epoch_seconds END WHERE realm_id = $3 AND id = $4 AND code_hash = $5 AND consumed_at_epoch_seconds IS NULL AND expires_at_epoch_seconds >= $6 AND attempt_count < $7",
         )
         .bind(verified as i64)
         .bind(attempted_at as i64)
@@ -136,7 +136,7 @@ impl CiamRepository for SqlRepository {
         .map_err(storage_to_qid_error)?;
         if result.rows_affected() == 0 {
             let owner: Option<String> = sqlx::query_scalar(
-                "SELECT realm_id FROM ciam_verification_challenges WHERE id = ?",
+                "SELECT realm_id FROM ciam_verification_challenges WHERE id = $1",
             )
             .bind(id)
             .fetch_optional(&self.pool)
@@ -170,7 +170,7 @@ impl CiamRepository for SqlRepository {
         // The first statement obtains the challenge write lock; no pre-read
         // authorization or optimistic consume can race a competing confirmation.
         let row: Option<CiamVerificationChallengeRow> = sqlx::query_as(
-            "UPDATE ciam_verification_challenges SET attempt_count = attempt_count + 1 WHERE realm_id = ? AND id = ? AND user_id = ? AND channel = 'email' AND purpose = 'email_verification' AND consumed_at_epoch_seconds IS NULL AND expires_at_epoch_seconds >= ? AND attempt_count < ? AND EXISTS (SELECT 1 FROM users WHERE users.id = ciam_verification_challenges.user_id AND users.realm_id = ciam_verification_challenges.realm_id AND users.email = ciam_verification_challenges.address) RETURNING *"
+            "UPDATE ciam_verification_challenges SET attempt_count = attempt_count + 1 WHERE realm_id = $1 AND id = $2 AND user_id = $3 AND channel = 'email' AND purpose = 'email_verification' AND consumed_at_epoch_seconds IS NULL AND expires_at_epoch_seconds >= $4 AND attempt_count < $5 AND EXISTS (SELECT 1 FROM users WHERE users.id = ciam_verification_challenges.user_id AND users.realm_id = ciam_verification_challenges.realm_id AND users.email = ciam_verification_challenges.address) RETURNING *"
         ).bind(realm_id.as_str()).bind(id).bind(user_id).bind(attempted_at_i64).bind(i64::from(max_attempts))
             .fetch_optional(&mut *tx).await.map_err(storage_to_qid_error)?;
         let Some(row) = row else {
@@ -185,7 +185,7 @@ impl CiamRepository for SqlRepository {
             // Conditional write locks the user too. If its contact changed since
             // the first statement, rollback the attempt as well as consumption.
             let result = sqlx::query(
-                "UPDATE users SET email_verified = 1 WHERE id = ? AND realm_id = ? AND email = ?",
+                "UPDATE users SET email_verified = 1 WHERE id = $1 AND realm_id = $2 AND email = $3",
             )
             .bind(user_id)
             .bind(realm_id.as_str())
@@ -197,7 +197,7 @@ impl CiamRepository for SqlRepository {
                 tx.rollback().await.map_err(storage_to_qid_error)?;
                 return Ok(false);
             }
-            sqlx::query("UPDATE ciam_verification_challenges SET consumed_at_epoch_seconds = ? WHERE realm_id = ? AND id = ?")
+            sqlx::query("UPDATE ciam_verification_challenges SET consumed_at_epoch_seconds = $1 WHERE realm_id = $2 AND id = $3")
                 .bind(attempted_at_i64).bind(realm_id.as_str()).bind(id)
                 .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
         }
@@ -384,7 +384,7 @@ impl CiamRepository for SqlRepository {
         user_id: &str,
     ) -> QidResult<Vec<CiamIdentityLink>> {
         let rows: Vec<CiamIdentityLinkRow> = sqlx::query_as(
-            "SELECT * FROM ciam_identity_links WHERE realm_id = ? AND user_id = ? ORDER BY linked_at_epoch_seconds DESC, id ASC",
+            "SELECT * FROM ciam_identity_links WHERE realm_id = $1 AND user_id = $2 ORDER BY linked_at_epoch_seconds DESC, id ASC",
         )
         .bind(realm_id.as_str())
         .bind(user_id)
@@ -400,7 +400,7 @@ impl CiamRepository for SqlRepository {
         id: &str,
     ) -> QidResult<Option<CiamIdentityLink>> {
         let row: Option<CiamIdentityLinkRow> =
-            sqlx::query_as("SELECT * FROM ciam_identity_links WHERE realm_id = ? AND id = ?")
+            sqlx::query_as("SELECT * FROM ciam_identity_links WHERE realm_id = $1 AND id = $2")
                 .bind(realm_id.as_str())
                 .bind(id)
                 .fetch_optional(&self.pool)
@@ -416,7 +416,7 @@ impl CiamRepository for SqlRepository {
         external_subject: &str,
     ) -> QidResult<Option<CiamIdentityLink>> {
         let row: Option<CiamIdentityLinkRow> = sqlx::query_as(
-            "SELECT * FROM ciam_identity_links WHERE realm_id = ? AND provider = ? AND external_subject = ? AND verified = 1",
+            "SELECT * FROM ciam_identity_links WHERE realm_id = $1 AND provider = $2 AND external_subject = $3 AND verified = 1",
         )
         .bind(realm_id.as_str())
         .bind(provider)
@@ -428,7 +428,7 @@ impl CiamRepository for SqlRepository {
     }
 
     async fn delete_ciam_identity_link(&self, realm_id: &RealmId, id: &str) -> QidResult<()> {
-        sqlx::query("DELETE FROM ciam_identity_links WHERE realm_id = ? AND id = ?")
+        sqlx::query("DELETE FROM ciam_identity_links WHERE realm_id = $1 AND id = $2")
             .bind(realm_id.as_str())
             .bind(id)
             .execute(&self.pool)
@@ -440,7 +440,7 @@ impl CiamRepository for SqlRepository {
     async fn store_password_reset_token(&self, token: &PasswordResetToken) -> QidResult<()> {
         token.validate()?;
         let result = sqlx::query(
-            "INSERT INTO password_reset_tokens (id, realm_id, user_id, token_hash, device_id, risk_json, expires_at_epoch_seconds, consumed_at_epoch_seconds, created_at_epoch_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO password_reset_tokens (id, realm_id, user_id, token_hash, device_id, risk_json, expires_at_epoch_seconds, consumed_at_epoch_seconds, created_at_epoch_seconds) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT(id) DO NOTHING",
         )
         .bind(&token.id)
         .bind(&token.realm_id)
@@ -500,7 +500,7 @@ impl CiamRepository for SqlRepository {
 
     async fn get_password_reset_token(&self, id: &str) -> QidResult<Option<PasswordResetToken>> {
         let row: Option<PasswordResetTokenRow> =
-            sqlx::query_as("SELECT * FROM password_reset_tokens WHERE id = ?")
+            sqlx::query_as("SELECT * FROM password_reset_tokens WHERE id = $1")
                 .bind(id)
                 .fetch_optional(&self.pool)
                 .await
@@ -510,7 +510,7 @@ impl CiamRepository for SqlRepository {
 
     async fn consume_password_reset_token(&self, id: &str, consumed_at: u64) -> QidResult<()> {
         let result = sqlx::query(
-            "UPDATE password_reset_tokens SET consumed_at_epoch_seconds = ? WHERE id = ? AND consumed_at_epoch_seconds IS NULL",
+            "UPDATE password_reset_tokens SET consumed_at_epoch_seconds = $1 WHERE id = $2 AND consumed_at_epoch_seconds IS NULL",
         )
         .bind(consumed_at as i64)
         .bind(id)
@@ -519,7 +519,7 @@ impl CiamRepository for SqlRepository {
         .map_err(storage_to_qid_error)?;
         if result.rows_affected() == 0 {
             let exists: Option<String> =
-                sqlx::query_scalar("SELECT id FROM password_reset_tokens WHERE id = ?")
+                sqlx::query_scalar("SELECT id FROM password_reset_tokens WHERE id = $1")
                     .bind(id)
                     .fetch_optional(&self.pool)
                     .await
@@ -549,7 +549,7 @@ impl CiamRepository for SqlRepository {
         // Claim before reading: a conditional write serializes competing resets
         // without a SQLite read-to-write transaction upgrade race.
         let result = sqlx::query(
-            "UPDATE password_reset_tokens SET consumed_at_epoch_seconds = ? WHERE id = ? AND realm_id = ? AND user_id = ? AND token_hash = ? AND (device_id = ? OR (device_id IS NULL AND ? IS NULL)) AND expires_at_epoch_seconds >= ? AND consumed_at_epoch_seconds IS NULL",
+            "UPDATE password_reset_tokens SET consumed_at_epoch_seconds = $1 WHERE id = $2 AND realm_id = $3 AND user_id = $4 AND token_hash = $5 AND (device_id = $6 OR (device_id IS NULL AND $7 IS NULL)) AND expires_at_epoch_seconds >= $8 AND consumed_at_epoch_seconds IS NULL",
         )
         .bind(consumed_at as i64)
         .bind(id)
@@ -564,7 +564,7 @@ impl CiamRepository for SqlRepository {
         .map_err(storage_to_qid_error)?;
         if result.rows_affected() == 0 {
             let row: Option<PasswordResetTokenRow> =
-                sqlx::query_as("SELECT * FROM password_reset_tokens WHERE id = ?")
+                sqlx::query_as("SELECT * FROM password_reset_tokens WHERE id = $1")
                     .bind(id)
                     .fetch_optional(&mut *tx)
                     .await
@@ -587,7 +587,7 @@ impl CiamRepository for SqlRepository {
             });
         }
         sqlx::query(
-            "INSERT INTO credentials_password (user_id, hash, algorithm) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET hash = excluded.hash, algorithm = excluded.algorithm",
+            "INSERT INTO credentials_password (user_id, hash, algorithm) VALUES ($1, $2, $3) ON CONFLICT(user_id) DO UPDATE SET hash = excluded.hash, algorithm = excluded.algorithm",
         )
         .bind(&credential.user_id)
         .bind(&credential.hash)
@@ -604,7 +604,7 @@ impl CiamRepository for SqlRepository {
         user_id: &str,
     ) -> QidResult<Option<CiamProgressiveProfile>> {
         let row: Option<CiamProgressiveProfileRow> =
-            sqlx::query_as("SELECT * FROM ciam_profiles WHERE realm_id = ? AND user_id = ?")
+            sqlx::query_as("SELECT * FROM ciam_profiles WHERE realm_id = $1 AND user_id = $2")
                 .bind(realm_id.as_str())
                 .bind(user_id)
                 .fetch_optional(&self.pool)
@@ -618,7 +618,7 @@ impl CiamRepository for SqlRepository {
         profile: &CiamProgressiveProfile,
     ) -> QidResult<()> {
         let result = sqlx::query(
-            "INSERT INTO ciam_profiles (id, realm_id, user_id, profile_json, passwordless_migrated_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) \
+            "INSERT INTO ciam_profiles (id, realm_id, user_id, profile_json, passwordless_migrated_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7) \
              ON CONFLICT(id) DO UPDATE SET profile_json = excluded.profile_json, passwordless_migrated_at = COALESCE(excluded.passwordless_migrated_at, ciam_profiles.passwordless_migrated_at), updated_at = excluded.updated_at \
              WHERE ciam_profiles.realm_id = excluded.realm_id AND ciam_profiles.user_id = excluded.user_id",
         )
@@ -649,7 +649,7 @@ impl CiamRepository for SqlRepository {
         realm_id: &RealmId,
         user_id: &str,
     ) -> QidResult<()> {
-        sqlx::query("DELETE FROM ciam_profiles WHERE realm_id = ? AND user_id = ?")
+        sqlx::query("DELETE FROM ciam_profiles WHERE realm_id = $1 AND user_id = $2")
             .bind(realm_id.as_str())
             .bind(user_id)
             .execute(&self.pool)
@@ -663,7 +663,7 @@ impl CiamRepository for SqlRepository {
         realm_id: &RealmId,
     ) -> QidResult<Vec<CiamProgressiveProfile>> {
         let rows: Vec<CiamProgressiveProfileRow> = sqlx::query_as(
-            "SELECT * FROM ciam_profiles WHERE realm_id = ? AND passwordless_migrated_at IS NOT NULL ORDER BY updated_at DESC, id ASC",
+            "SELECT * FROM ciam_profiles WHERE realm_id = $1 AND passwordless_migrated_at IS NOT NULL ORDER BY updated_at DESC, id ASC",
         )
         .bind(realm_id.as_str())
         .fetch_all(&self.pool)

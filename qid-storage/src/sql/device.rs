@@ -9,7 +9,7 @@ impl DeviceRepository for SqlRepository {
         // insert itself refuses a second device that carries a taken record
         // ID. The read names the reason of the refusal.
         let result = sqlx::query(
-            "INSERT INTO devices (id, user_id, realm_id, device_name, device_type, posture, registered_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO devices (id, user_id, realm_id, device_name, device_type, posture, registered_at, last_seen_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT(id) DO NOTHING",
         )
         .bind(&device.id)
         .bind(&device.user_id)
@@ -28,7 +28,7 @@ impl DeviceRepository for SqlRepository {
     }
 
     async fn get_device(&self, device_id: &str) -> QidResult<Option<Device>> {
-        let row: Option<DeviceRow> = sqlx::query_as("SELECT * FROM devices WHERE id = ?")
+        let row: Option<DeviceRow> = sqlx::query_as("SELECT * FROM devices WHERE id = $1")
             .bind(device_id)
             .fetch_optional(&self.pool)
             .await
@@ -37,7 +37,7 @@ impl DeviceRepository for SqlRepository {
     }
 
     async fn get_user_devices(&self, user_id: &str) -> QidResult<Vec<Device>> {
-        let rows: Vec<DeviceRow> = sqlx::query_as("SELECT * FROM devices WHERE user_id = ?")
+        let rows: Vec<DeviceRow> = sqlx::query_as("SELECT * FROM devices WHERE user_id = $1")
             .bind(user_id)
             .fetch_all(&self.pool)
             .await
@@ -47,7 +47,7 @@ impl DeviceRepository for SqlRepository {
 
     async fn update_device_last_seen(&self, device: &Device) -> QidResult<()> {
         sqlx::query(
-            "UPDATE devices SET last_seen_at = CASE WHEN last_seen_at < ? THEN ? ELSE last_seen_at END WHERE id = ? AND realm_id = ? AND user_id = ?",
+            "UPDATE devices SET last_seen_at = CASE WHEN last_seen_at < $1 THEN $2 ELSE last_seen_at END WHERE id = $3 AND realm_id = $4 AND user_id = $5",
         )
         .bind(device.last_seen_at as i64)
         .bind(device.last_seen_at as i64)

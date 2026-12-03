@@ -6,7 +6,7 @@ use super::*;
 impl ServiceAccountRepository for SqlRepository {
     async fn create_service_account(&self, sa: &ServiceAccount) -> QidResult<()> {
         let result = sqlx::query(
-            "INSERT INTO service_accounts (id, client_id, realm_id, description, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            "INSERT INTO service_accounts (id, client_id, realm_id, description, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
         )
         .bind(&sa.id)
         .bind(&sa.client_id)
@@ -27,7 +27,7 @@ impl ServiceAccountRepository for SqlRepository {
         client_id: &str,
     ) -> QidResult<Option<ServiceAccount>> {
         let row: Option<ServiceAccountRow> =
-            sqlx::query_as("SELECT * FROM service_accounts WHERE realm_id = ? AND client_id = ?")
+            sqlx::query_as("SELECT * FROM service_accounts WHERE realm_id = $1 AND client_id = $2")
                 .bind(realm_id)
                 .bind(client_id)
                 .fetch_optional(&self.pool)
@@ -38,7 +38,7 @@ impl ServiceAccountRepository for SqlRepository {
 
     async fn list_service_accounts(&self, realm_id: &str) -> QidResult<Vec<ServiceAccount>> {
         let rows: Vec<ServiceAccountRow> =
-            sqlx::query_as("SELECT * FROM service_accounts WHERE realm_id = ?")
+            sqlx::query_as("SELECT * FROM service_accounts WHERE realm_id = $1")
                 .bind(realm_id)
                 .fetch_all(&self.pool)
                 .await

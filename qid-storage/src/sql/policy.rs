@@ -9,7 +9,7 @@ impl PolicyRepository for SqlRepository {
         // the identity of a bundle, so the insert itself refuses either taken
         // key atomically with no pre-read.
         let result = sqlx::query(
-            "INSERT INTO policy_bundles (id, realm_id, name, source_hash, compiled_json, version, active) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            "INSERT INTO policy_bundles (id, realm_id, name, source_hash, compiled_json, version, active) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
         )
         .bind(&bundle.id)
         .bind(&bundle.realm_id)
@@ -34,7 +34,7 @@ impl PolicyRepository for SqlRepository {
         realm_id: &RealmId,
     ) -> QidResult<Option<PolicyBundle>> {
         let rows: Vec<PolicyBundleRow> = sqlx::query_as(
-            "SELECT * FROM policy_bundles WHERE realm_id = ? AND active = 1 LIMIT 2",
+            "SELECT * FROM policy_bundles WHERE realm_id = $1 AND active = 1 LIMIT 2",
         )
         .bind(realm_id.as_str())
         .fetch_all(&self.pool)
@@ -50,7 +50,7 @@ impl PolicyRepository for SqlRepository {
 
     async fn list_policy_bundles(&self, realm_id: &RealmId) -> QidResult<Vec<PolicyBundle>> {
         let rows: Vec<PolicyBundleRow> =
-            sqlx::query_as("SELECT * FROM policy_bundles WHERE realm_id = ?")
+            sqlx::query_as("SELECT * FROM policy_bundles WHERE realm_id = $1")
                 .bind(realm_id.as_str())
                 .fetch_all(&self.pool)
                 .await
@@ -59,7 +59,7 @@ impl PolicyRepository for SqlRepository {
     }
 
     async fn delete_policy_bundle(&self, id: &str) -> QidResult<()> {
-        sqlx::query("DELETE FROM policy_bundles WHERE id = ?")
+        sqlx::query("DELETE FROM policy_bundles WHERE id = $1")
             .bind(id)
             .execute(&self.pool)
             .await

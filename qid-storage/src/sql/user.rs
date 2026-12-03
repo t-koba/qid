@@ -46,7 +46,7 @@ impl UserRepository for SqlRepository {
 
     async fn store_password_credential(&self, cred: &PasswordCredential) -> QidResult<()> {
         sqlx::query(
-            "INSERT INTO credentials_password (user_id, hash, algorithm) VALUES (?, ?, ?) \
+            "INSERT INTO credentials_password (user_id, hash, algorithm) VALUES ($1, $2, $3) \
              ON CONFLICT(user_id) DO UPDATE SET hash = excluded.hash, algorithm = excluded.algorithm",
         )
             .bind(&cred.user_id)
@@ -85,7 +85,7 @@ impl UserRepository for SqlRepository {
         user_id: &str,
     ) -> QidResult<Option<PasswordCredential>> {
         let row: Option<(String, String, String)> = sqlx::query_as(
-            "SELECT user_id, hash, algorithm FROM credentials_password WHERE user_id = ?",
+            "SELECT user_id, hash, algorithm FROM credentials_password WHERE user_id = $1",
         )
         .bind(user_id)
         .fetch_optional(&self.pool)
@@ -105,7 +105,7 @@ impl UserRepository for SqlRepository {
         limit: usize,
     ) -> QidResult<Vec<User>> {
         let rows: Vec<UserRow> = sqlx::query_as(
-            "SELECT * FROM users WHERE realm_id = ? ORDER BY id ASC LIMIT ? OFFSET ?",
+            "SELECT * FROM users WHERE realm_id = $1 ORDER BY id ASC LIMIT $2 OFFSET $3",
         )
         .bind(realm_id.as_str())
         .bind(page_bound(limit))
@@ -151,7 +151,7 @@ impl UserRepository for SqlRepository {
     }
 
     async fn update_user(&self, user: &User, realm: Option<&str>) -> QidResult<()> {
-        let result = sqlx::query("UPDATE users SET email = ?, email_verified = ?, display_name = ?, failed_login_attempts = ?, locked_until = ?, org = ?, updated_at = strftime('%s', 'now') WHERE id = ? AND realm_id = COALESCE(?, realm_id)")
+        let result = sqlx::query("UPDATE users SET email = $1, email_verified = $2, display_name = $3, failed_login_attempts = $4, locked_until = $5, org = $6, updated_at = strftime('%s', 'now') WHERE id = $7 AND realm_id = COALESCE($8, realm_id)")
             .bind(&user.email)
             .bind(user.email_verified as i64)
             .bind(&user.display_name)

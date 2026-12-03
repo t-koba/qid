@@ -205,6 +205,7 @@ pub(in crate::sql) struct TokenFamilyRow {
     issued_at: i64,
     refresh_expires_at: Option<i64>,
     session_id: Option<String>,
+    pairwise_subject: Option<String>,
     revoked: i64,
 }
 
@@ -231,6 +232,7 @@ impl From<TokenFamilyRow> for TokenFamily {
             issued_at: row.issued_at as u64,
             refresh_expires_at: row.refresh_expires_at.map(|value| value as u64),
             session_id: row.session_id,
+            pairwise_subject: row.pairwise_subject,
             revoked: row.revoked != 0,
         }
     }
@@ -253,6 +255,7 @@ pub(in crate::sql) struct AccessTokenRow {
     amr: Option<String>,
     nonce: Option<String>,
     sender_constraint: Option<String>,
+    pairwise_subject: Option<String>,
     token_format: Option<String>,
     expires_at: i64,
     revoked: i64,
@@ -281,6 +284,7 @@ impl From<AccessTokenRow> for AccessToken {
             sender_constraint: row
                 .sender_constraint
                 .and_then(|value| serde_json::from_str(&value).ok()),
+            pairwise_subject: row.pairwise_subject,
             token_format: token_format_from_str(row.token_format.as_deref()),
             expires_at: row.expires_at as u64,
             revoked: row.revoked != 0,

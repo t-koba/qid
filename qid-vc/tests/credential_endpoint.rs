@@ -156,6 +156,7 @@ async fn issue_identity_access_token(state: &SharedState<SqlRepository>, user: &
             nonce: None,
             act: None,
         },
+        None,
     )
     .await
     .unwrap();
@@ -220,6 +221,7 @@ async fn credential_endpoint_issues_sd_jwt_for_authorized_scope() {
             nonce: None,
             act: None,
         },
+        None,
     )
     .await
     .unwrap();
@@ -492,6 +494,7 @@ async fn credential_endpoint_rejects_missing_scope() {
             nonce: None,
             act: None,
         },
+        None,
     )
     .await
     .unwrap();
@@ -906,6 +909,7 @@ async fn realm_issuers_isolate_credentials_keys_status_and_metadata() {
                 audience: Some(&vc_audiences()),
                 ..Default::default()
             },
+            None,
         )
         .await
         .unwrap();

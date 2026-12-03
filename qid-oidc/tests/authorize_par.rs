@@ -1986,6 +1986,7 @@ async fn ssf_requires_scoped_metadata_and_signed_set_events() {
             user_id: "ssf-admin".to_string(),
             client_id: "ssf-admin-client".to_string(),
             realm_id: "test".to_string(),
+            pairwise_subject: None,
             scopes: vec!["ssf.manage".to_string()],
             audience: vec!["qid-ssf-admin".to_string()],
             resource: Vec::new(),
@@ -2970,6 +2971,7 @@ async fn issue_userinfo_token(
         "test",
         &["openid".into(), "email".into(), "profile".into()],
         claims,
+        None,
     )
     .await
     .unwrap();
@@ -2979,7 +2981,7 @@ async fn issue_userinfo_token(
 async fn issue_pairwise_userinfo_tokens(
     state: &SharedState<SqlRepository>,
     client: &Client,
-) -> (String, String) {
+) -> (String, String, String) {
     let code = format!("userinfo-code-{}", client.client_id);
     let verifier = PKCE_VERIFIER;
     let redirect_uri = client.redirect_uris[0].clone();
@@ -3030,6 +3032,9 @@ async fn issue_pairwise_userinfo_tokens(
     (
         tokens.access_token,
         tokens.id_token.expect("authorization code issues ID token"),
+        tokens
+            .refresh_token
+            .expect("authorization code issues refresh token"),
     )
 }
 
@@ -3068,7 +3073,7 @@ async fn userinfo_pairwise_subject_matches_id_token_and_separates_sectors() {
 
     let mut subjects = Vec::new();
     for client in [&first, &second] {
-        let (access_token, id_token) = issue_pairwise_userinfo_tokens(&state, client).await;
+        let (access_token, id_token, _) = issue_pairwise_userinfo_tokens(&state, client).await;
         let id_claims = state
             .signer
             .decode_signature_only(&id_token)
@@ -3094,6 +3099,88 @@ async fn userinfo_pairwise_subject_matches_id_token_and_separates_sectors() {
         subjects.push(id_sub);
     }
     assert_ne!(subjects[0], subjects[1]);
+}
+
+#[tokio::test]
+async fn userinfo_pairwise_subject_stays_bound_to_issued_token_after_sector_change() {
+    let mut config = test_helpers::test_config();
+    config.realms[0].pairwise_subject_secret = Some(PairwiseSubjectSecret::new(
+        "pairwise-subject-secret-for-userinfo-tests",
+    ));
+    config.realms[0]
+        .pairwise_sector_memberships
+        .insert("par-client-id".to_string(), "app.example.com".to_string());
+    let (app, state) = setup_with_config(config).await;
+    let realm_id = "test".into();
+    let mut client = state
+        .repo
+        .get_client_by_client_id(&realm_id, "par-client")
+        .await
+        .unwrap()
+        .unwrap();
+    client.subject_type = Some("pairwise".to_string());
+    state.repo.update_client(&client).await.unwrap();
+
+    let (access_token, id_token, refresh_token) =
+        issue_pairwise_userinfo_tokens(&state, &client).await;
+    let id_sub = state
+        .signer
+        .decode_signature_only(&id_token)
+        .unwrap()
+        .claims
+        .sub
+        .expect("ID token subject");
+
+    // An operator-approved sector change is bound to the same immutable
+    // client record. The already-issued access token remains live.
+    client.sector_identifier_uri = Some("https://login.example.net/sectors.json".to_string());
+    state.repo.update_client(&client).await.unwrap();
+    let mut updated_config = state.config.clone();
+    updated_config.realms[0]
+        .pairwise_sector_memberships
+        .insert(client.id.clone(), "login.example.net".to_string());
+    drop(app);
+    let updated_state = Arc::new(
+        SharedState::new(
+            updated_config,
+            Arc::clone(&state.repo),
+            Arc::clone(&state.signer),
+            serde_json::json!({}),
+        )
+        .unwrap(),
+    );
+    let refresh_pair = qid_oauth::endpoints::refresh_token_grant(
+        &updated_state,
+        &qid_oauth::endpoints::TokenRequest {
+            grant_type: "refresh_token".to_string(),
+            refresh_token: Some(refresh_token),
+            ..Default::default()
+        },
+        &client,
+        None,
+    )
+    .await
+    .unwrap();
+    let app = qid_oidc::routes(&updated_state.paths)
+        .merge(qid_oauth::routes(&updated_state.paths))
+        .with_state(updated_state.clone());
+
+    for token in [&access_token, &refresh_pair.access_token] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&updated_state.paths.userinfo)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let userinfo = json_body(response).await;
+        assert_eq!(userinfo["sub"], id_sub);
+    }
 }
 
 #[tokio::test]
@@ -3136,6 +3223,43 @@ async fn userinfo_pairwise_subject_fails_closed_for_missing_or_stale_enrollment(
             assert!(body.get(claim).is_none());
         }
     }
+}
+
+#[tokio::test]
+async fn userinfo_pairwise_subject_fails_closed_for_unbound_access_token() {
+    let mut config = test_helpers::test_config();
+    config.realms[0].pairwise_subject_secret = Some(PairwiseSubjectSecret::new(
+        "pairwise-subject-secret-for-userinfo-tests",
+    ));
+    config.realms[0]
+        .pairwise_sector_memberships
+        .insert("par-client-id".to_string(), "app.example.com".to_string());
+    let (app, state) = setup_with_config(config).await;
+    let realm_id = "test".into();
+    let mut client = state
+        .repo
+        .get_client_by_client_id(&realm_id, "par-client")
+        .await
+        .unwrap()
+        .unwrap();
+    client.subject_type = Some("pairwise".to_string());
+    state.repo.update_client(&client).await.unwrap();
+    let token = issue_userinfo_token(&state, Default::default()).await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri(&state.paths.userinfo)
+                .header("Authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let body = json_body(response).await;
+    assert_eq!(body["error"], "invalid_token");
+    assert!(body.get("sub").is_none());
 }
 
 #[tokio::test]

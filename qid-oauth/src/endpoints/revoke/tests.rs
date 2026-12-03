@@ -132,6 +132,7 @@ async fn fixture() -> (TestFile, Arc<SharedState<AnyRepository>>) {
             amr: vec!["pwd".into()],
             nonce: None,
             sender_constraint: None,
+            pairwise_subject: None,
             token_format: TokenFormat::Jwt,
             expires_at: qid_core::util::now_seconds() + 600,
             issued_at: 100,
@@ -247,6 +248,7 @@ async fn seed_families(repo: &impl TokenRepository) {
             issued_at: 100,
             refresh_expires_at: Some(qid_core::util::now_seconds() + 600),
             session_id: None,
+            pairwise_subject: None,
             revoked: false,
         })
         .await

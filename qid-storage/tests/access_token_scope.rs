@@ -47,6 +47,7 @@ async fn assert_scope(repo: &impl Repository) {
         amr: vec!["pwd".into()],
         nonce: Some("nonce".into()),
         sender_constraint: Some(serde_json::json!({"jkt": "thumbprint"})),
+        pairwise_subject: None,
         token_format: TokenFormat::Jwt,
         expires_at: 200,
         revoked: false,

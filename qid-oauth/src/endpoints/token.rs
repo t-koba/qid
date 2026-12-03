@@ -696,6 +696,8 @@ async fn advanced_subject_grant<R: Repository>(
         org: None,
     };
     let mut inherited_cnf = None;
+    let mut inherited_pairwise_subject = None;
+    let mut self_exchange = false;
     let mut inherited_auth_time = None;
     let mut inherited_acr = None;
     let mut inherited_amr = Vec::new();
@@ -729,6 +731,8 @@ async fn advanced_subject_grant<R: Repository>(
                     });
                 }
                 if decoded.client_id == client.client_id {
+                    self_exchange = true;
+                    inherited_pairwise_subject = decoded.pairwise_subject.clone();
                     // Self-exchange inherits the full subject audience set so a
                     // delegated token cannot broaden its target on a later hop.
                     subject_audience_ceiling = Some(decoded.aud.clone());
@@ -970,6 +974,16 @@ async fn advanced_subject_grant<R: Repository>(
             message: "requested audience is not authorized for this token exchange".to_string(),
         });
     }
+    let pairwise_subject = if self_exchange {
+        super::token::issued_pairwise_subject(
+            realm_config,
+            client,
+            &subject_user.id,
+            inherited_pairwise_subject.as_deref(),
+        )?
+    } else {
+        super::token::pairwise_sub_override(realm_config, client, &subject_user.id)?
+    };
     let (access_token, expires_in) = issue_access_token(
         state,
         &realm.issuer,
@@ -992,6 +1006,7 @@ async fn advanced_subject_grant<R: Repository>(
             access_expires_at: None,
             session_id: None,
         },
+        pairwise_subject.as_deref(),
     )
     .await?;
     Ok(TokenResponse {
@@ -1643,6 +1658,29 @@ pub(super) fn pairwise_sub_override(
         &realm.issuer,
         secret.as_bytes(),
     )))
+}
+
+/// Retain the pairwise identity established by a grant after validating the
+/// current registration. Missing or unexpected stored subjects fail closed.
+pub(super) fn issued_pairwise_subject(
+    realm: &qid_core::config::RealmConfig,
+    client: &Client,
+    user_id: &str,
+    issued_subject: Option<&str>,
+) -> QidResult<Option<String>> {
+    match (
+        pairwise_sub_override(realm, client, user_id)?,
+        issued_subject,
+    ) {
+        (Some(_), Some(subject)) => Ok(Some(subject.to_string())),
+        (Some(_), None) => Err(QidError::Unauthorized {
+            message: "pairwise subject is missing from token state".to_string(),
+        }),
+        (None, Some(_)) => Err(QidError::Unauthorized {
+            message: "stored pairwise subject no longer matches client".to_string(),
+        }),
+        (None, None) => Ok(None),
+    }
 }
 
 pub(super) fn oauth_realm_config<'a, R: Repository>(

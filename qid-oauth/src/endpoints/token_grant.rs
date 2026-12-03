@@ -124,6 +124,7 @@ pub async fn authorization_code_grant<R: Repository>(
             access_expires_at: None,
             session_id: auth_code.session_id.as_deref(),
         },
+        sub_override.as_deref(),
     )
     .await?;
 
@@ -266,6 +267,8 @@ pub async fn client_credentials_grant<R: Repository>(
         .unwrap_or_default();
     let audiences =
         qid_core::oauth::resolve_token_audience(realm_cfg, &audiences, &resources, &scopes, cnf)?;
+    let pairwise_subject =
+        super::token::pairwise_sub_override(realm_cfg, client, &service_user.id)?;
 
     let (access_token, expires_in) = issue_access_token(
         state,
@@ -289,6 +292,7 @@ pub async fn client_credentials_grant<R: Repository>(
             access_expires_at: None,
             session_id: None,
         },
+        pairwise_subject.as_deref(),
     )
     .await?;
 
@@ -379,7 +383,6 @@ pub async fn refresh_token_grant<R: Repository>(
             message: "refresh token was not issued to authenticated client".to_string(),
         });
     }
-
     if family.revoked {
         return Err(QidError::Unauthorized {
             message: "refresh token family revoked".to_string(),
@@ -424,6 +427,14 @@ pub async fn refresh_token_grant<R: Repository>(
         // Token theft detected: revoke the entire family to contain the breach.
         return Err(revoke_reused_family(&*state.repo, &family).await);
     }
+
+    let realm_config = super::token::oauth_realm_config(state, &family.realm_id)?;
+    let pairwise_subject = super::token::issued_pairwise_subject(
+        realm_config,
+        authenticated_client,
+        &family.user_id,
+        family.pairwise_subject.as_deref(),
+    )?;
 
     let user = state
         .repo
@@ -599,6 +610,7 @@ pub async fn refresh_token_grant<R: Repository>(
         user_id: family.user_id.clone(),
         client_id: family.client_id.clone(),
         realm_id: family.realm_id.clone(),
+        pairwise_subject,
         scopes: scopes.clone(),
         audience: family_audience.clone(),
         resource: family.resource.clone(),
@@ -836,6 +848,7 @@ mod tests {
             issued_at,
             refresh_expires_at: deadline,
             session_id: None,
+            pairwise_subject: None,
             revoked: false,
         }
     }

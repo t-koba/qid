@@ -77,7 +77,7 @@ impl TokenRepository for SqlRepository {
 
     async fn create_token_family(&self, family: &TokenFamily) -> QidResult<()> {
         sqlx::query(
-            "INSERT INTO token_families (id, user_id, client_id, realm_id, current_refresh_hash, scopes, auth_time, acr, amr, audience, resource, authorization_details, sender_constraint, issued_at, refresh_expires_at, session_id, revoked) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+            "INSERT INTO token_families (id, user_id, client_id, realm_id, current_refresh_hash, scopes, auth_time, acr, amr, audience, resource, authorization_details, sender_constraint, issued_at, refresh_expires_at, session_id, pairwise_subject, revoked) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
         )
         .bind(&family.id)
         .bind(&family.user_id)
@@ -100,6 +100,7 @@ impl TokenRepository for SqlRepository {
         .bind(family.issued_at as i64)
         .bind(family.refresh_expires_at.map(|value| value as i64))
         .bind(&family.session_id)
+        .bind(&family.pairwise_subject)
         .bind(family.revoked as i64)
         .execute(&self.pool)
         .await
@@ -201,7 +202,7 @@ impl TokenRepository for SqlRepository {
 
     async fn create_access_token(&self, token: &AccessToken) -> QidResult<()> {
         sqlx::query(
-            "INSERT INTO access_tokens (jti, family_id, user_id, client_id, realm_id, scopes, audience, resource, authorization_details, cnf, auth_time, acr, amr, nonce, sender_constraint, token_format, expires_at, revoked, issued_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
+            "INSERT INTO access_tokens (jti, family_id, user_id, client_id, realm_id, scopes, audience, resource, authorization_details, cnf, auth_time, acr, amr, nonce, sender_constraint, pairwise_subject, token_format, expires_at, revoked, issued_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",
         )
         .bind(&token.jti)
         .bind(&token.family_id)
@@ -218,6 +219,7 @@ impl TokenRepository for SqlRepository {
         .bind(serde_json::to_string(&token.amr).unwrap_or_default())
         .bind(&token.nonce)
         .bind(token.sender_constraint.as_ref().map(|value| value.to_string()))
+        .bind(&token.pairwise_subject)
         .bind(token_format_to_str(token.token_format))
         .bind(token.expires_at as i64)
         .bind(token.revoked as i64)

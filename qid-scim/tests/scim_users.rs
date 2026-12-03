@@ -611,6 +611,7 @@ async fn scim_lifecycle_mutations_do_not_touch_login_records() {
         amr: vec![],
         nonce: None,
         sender_constraint: None,
+        pairwise_subject: None,
         token_format: Default::default(),
         expires_at: 1_800_000_000,
         revoked: false,

@@ -93,6 +93,9 @@ pub struct TokenFamily {
     /// clients, offline grants) are unaffected.
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Pairwise subject established for this grant, retained through refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairwise_subject: Option<String>,
     pub revoked: bool,
 }
 
@@ -104,6 +107,9 @@ pub struct AccessToken {
     pub user_id: String,
     pub client_id: String,
     pub realm_id: String,
+    /// Pairwise subject established when this access token was issued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairwise_subject: Option<String>,
     pub scopes: Vec<String>,
     #[serde(default)]
     pub audience: Vec<String>,

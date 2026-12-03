@@ -51,6 +51,7 @@ pub struct DecodedAccessToken {
     pub acr: Option<String>,
     pub amr: Vec<String>,
     pub nonce: Option<String>,
+    pub pairwise_subject: Option<String>,
     pub token_format: TokenFormat,
     pub act: Option<serde_json::Value>,
 }
@@ -708,6 +709,7 @@ pub async fn decode_access_token<R: Repository>(
         acr: record.acr,
         amr: record.amr,
         nonce: record.nonce,
+        pairwise_subject: record.pairwise_subject,
         token_format: record.token_format,
         act,
     })

@@ -9,6 +9,7 @@ use qid_core::{
     error::{QidError, QidResult},
     models::{Client, ClientType, DeviceAuthorizationGrant},
     state::SharedState,
+    tenant::RealmId,
 };
 use qid_storage::prelude::*;
 use rand::RngCore;
@@ -475,6 +476,14 @@ pub(crate) async fn device_code_grant<R: Repository>(
         &grant.scopes,
         cnf,
     )?;
+    let client = state
+        .repo
+        .get_client_by_client_id(&RealmId::from(grant.realm_id.clone()), &grant.client_id)
+        .await?
+        .ok_or_else(|| QidError::NotFound {
+            resource: format!("client {}", grant.client_id),
+        })?;
+    let pairwise_subject = super::token::pairwise_sub_override(realm_config, &client, &user.id)?;
     state
         .repo
         .consume_device_authorization_grant(&device_code_hash)
@@ -501,6 +510,7 @@ pub(crate) async fn device_code_grant<R: Repository>(
             access_expires_at: None,
             session_id: None,
         },
+        pairwise_subject.as_deref(),
     )
     .await?;
     Ok(TokenResponse {

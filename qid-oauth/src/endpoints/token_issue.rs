@@ -39,6 +39,10 @@ pub struct TokenIssueClaims<'a> {
     pub session_id: Option<&'a str>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "token pair issuance keeps protocol context explicit at call sites"
+)]
 pub async fn issue_token_pair<R: Repository>(
     state: &SharedState<R>,
     issuer: &str,
@@ -47,6 +51,7 @@ pub async fn issue_token_pair<R: Repository>(
     realm_id: &str,
     scopes: &[String],
     claims: TokenIssueClaims<'_>,
+    pairwise_subject: Option<&str>,
 ) -> QidResult<TokenPair> {
     let now = qid_core::util::now_seconds();
     let access_jti = generate_jti();
@@ -81,6 +86,7 @@ pub async fn issue_token_pair<R: Repository>(
         issued_at: now,
         refresh_expires_at: Some(refresh_expires_at),
         session_id: claims.session_id.map(ToOwned::to_owned),
+        pairwise_subject: pairwise_subject.map(ToOwned::to_owned),
         revoked: false,
     };
     state.repo.create_token_family(&family).await?;
@@ -91,6 +97,7 @@ pub async fn issue_token_pair<R: Repository>(
         user_id: user.id.clone(),
         client_id: client_id.to_string(),
         realm_id: realm_id.to_string(),
+        pairwise_subject: pairwise_subject.map(ToOwned::to_owned),
         scopes: scopes.to_vec(),
         audience: token_audience(client_id, claims),
         resource: token_resource(claims),
@@ -236,6 +243,10 @@ pub fn access_token_type_for_cnf(cnf: Option<&serde_json::Value>) -> &'static st
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "access-token issuance keeps protocol context explicit at call sites"
+)]
 pub async fn issue_access_token<R: Repository>(
     state: &SharedState<R>,
     issuer: &str,
@@ -244,6 +255,7 @@ pub async fn issue_access_token<R: Repository>(
     realm_id: &str,
     scopes: &[String],
     claims: TokenIssueClaims<'_>,
+    pairwise_subject: Option<&str>,
 ) -> QidResult<(String, u64)> {
     let now = qid_core::util::now_seconds();
     let access_jti = generate_jti();
@@ -255,6 +267,7 @@ pub async fn issue_access_token<R: Repository>(
         user_id: user.id.clone(),
         client_id: client_id.to_string(),
         realm_id: realm_id.to_string(),
+        pairwise_subject: pairwise_subject.map(ToOwned::to_owned),
         scopes: scopes.to_vec(),
         audience: token_audience(client_id, claims),
         resource: token_resource(claims),

@@ -48,6 +48,7 @@ async fn assert_scope(repo: &impl Repository) {
         issued_at: 100,
         refresh_expires_at: Some(200),
         session_id: Some("session-b".into()),
+        pairwise_subject: None,
         revoked: false,
     };
     repo.create_token_family(&expected).await.unwrap();

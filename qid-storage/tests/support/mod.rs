@@ -6241,6 +6241,7 @@ where
             issued_at: 100,
             refresh_expires_at: Some(200),
             session_id: None,
+            pairwise_subject: None,
             revoked: false,
         }
     }
@@ -6466,6 +6467,7 @@ where
             amr: Vec::new(),
             nonce: None,
             sender_constraint: None,
+            pairwise_subject: None,
             token_format: TokenFormat::Jwt,
             expires_at: 9_999_999_999,
             revoked: false,

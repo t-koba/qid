@@ -3040,6 +3040,7 @@ fn test_family(
         issued_at,
         refresh_expires_at: deadline,
         session_id: None,
+        pairwise_subject: None,
         revoked: false,
     }
 }
@@ -3161,6 +3162,7 @@ async fn test_access_token_crud() {
         amr: vec!["webauthn".to_string()],
         nonce: Some("nonce-1".to_string()),
         sender_constraint: Some(serde_json::json!({"jkt":"thumbprint"})),
+        pairwise_subject: None,
         token_format: qid_core::models::TokenFormat::Jwt,
         expires_at: 2000,
         revoked: false,

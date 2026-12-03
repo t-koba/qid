@@ -482,6 +482,7 @@ pub(crate) async fn ciba_grant<R: Repository>(
             access_expires_at: None,
             session_id: None,
         },
+        sub_override.as_deref(),
     )
     .await?;
 

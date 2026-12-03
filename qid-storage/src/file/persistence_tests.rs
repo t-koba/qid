@@ -165,6 +165,7 @@ fn family(id: &str, hash: &str, deadline: Option<u64>) -> TokenFamily {
         issued_at: 100,
         refresh_expires_at: deadline,
         session_id: None,
+        pairwise_subject: None,
         revoked: false,
     }
 }

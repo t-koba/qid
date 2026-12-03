@@ -166,10 +166,17 @@ never fetches the URI or checks its redirect list. The URI is not proof of
 host control or membership. Use protected DCR: a binding does not authenticate
 the party requesting any public ID.
 
-Authorization-code and CIBA token issuance fail closed for pairwise clients
-whose record binding is missing or no longer matches their persisted metadata.
-Only the configured host is used to derive the pairwise subject. Public
-subjects are unaffected.
+All access-token issuance for a pairwise registration fails closed when its
+record binding is missing or no longer matches persisted metadata. Only the
+configured host is used to derive the pairwise subject. qid persists that
+subject with the access token and refresh family, and UserInfo returns the
+subject established for that grant rather than recomputing it from current
+metadata. A valid sector change therefore leaves existing grants consistent
+with their ID tokens; refresh retains the original grant's subject, while a new
+authorization uses the new sector. UserInfo still validates the current
+client-record enrollment and fails closed when it is missing or inconsistent.
+Legacy pairwise access tokens without a persisted subject also fail closed and
+require reauthorization. Public-client subjects are unaffected.
 
 ### Token and pushed authorization requests
 

@@ -151,6 +151,7 @@ async fn seed(repo: &impl Repository) {
             issued_at: 100,
             refresh_expires_at: Some(1000),
             session_id: session.map(Into::into),
+            pairwise_subject: None,
             revoked: false,
         })
         .await
@@ -185,6 +186,7 @@ async fn seed(repo: &impl Repository) {
             amr: vec![],
             nonce: None,
             sender_constraint: None,
+            pairwise_subject: None,
             token_format: TokenFormat::Jwt,
             expires_at: 1000,
             revoked: false,

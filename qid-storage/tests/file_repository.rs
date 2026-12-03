@@ -170,6 +170,7 @@ fn test_family(id: &str, hash: &str, issued_at: u64, deadline: Option<u64>) -> T
         issued_at,
         refresh_expires_at: deadline,
         session_id: None,
+        pairwise_subject: None,
         revoked: false,
     }
 }

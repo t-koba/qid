@@ -115,6 +115,7 @@ async fn revoke_route_passes_validated_realm_to_storage() {
             issued_at: now,
             refresh_expires_at: Some(now + 600),
             session_id: None,
+            pairwise_subject: None,
             revoked: false,
         })
         .await

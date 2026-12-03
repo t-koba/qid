@@ -837,13 +837,18 @@ async fn userinfo<R: Repository>(
         return invalid_token(&error.to_string());
     }
     let user_id = decoded.user_id;
-    let sub =
-        match qid_oauth::endpoints::userinfo_subject(&state, realm, &decoded.client_id, &user_id)
-            .await
-        {
-            Ok(subject) => subject,
-            Err(_) => return invalid_token("access token client is not valid for UserInfo"),
-        };
+    let sub = match qid_oauth::endpoints::userinfo_subject(
+        &state,
+        realm,
+        &decoded.client_id,
+        &user_id,
+        decoded.pairwise_subject.as_deref(),
+    )
+    .await
+    {
+        Ok(subject) => subject,
+        Err(_) => return invalid_token("access token client is not valid for UserInfo"),
+    };
 
     let mut result = serde_json::Map::new();
     result.insert("sub".to_string(), serde_json::Value::String(sub));

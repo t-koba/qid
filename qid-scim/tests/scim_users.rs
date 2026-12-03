@@ -957,13 +957,29 @@ async fn assert_scim_discovery_not_found(app: &Router, path: &str, realm: &str) 
 #[tokio::test]
 async fn scim_discovery_looks_up_builtin_definitions_by_id() {
     let (app, _, path) = setup_with_store().await;
-    for (collection, unknown) in [
-        ("Schemas", "urn:example:Missing"),
-        ("ResourceTypes", "Missing"),
+    for (collection, unknown, resource_schema) in [
+        (
+            "Schemas",
+            "urn:example:Missing",
+            "urn:ietf:params:scim:schemas:core:2.0:Schema",
+        ),
+        (
+            "ResourceTypes",
+            "Missing",
+            "urn:ietf:params:scim:schemas:core:2.0:ResourceType",
+        ),
     ] {
         let prefix = format!("/scim/v2/{collection}");
         let list = get_json(&app, &prefix, Some("corp")).await;
         for definition in list["Resources"].as_array().unwrap() {
+            assert_eq!(
+                definition["schemas"],
+                serde_json::json!([resource_schema]),
+                "{collection} resource schemas"
+            );
+            if collection == "ResourceTypes" {
+                assert_eq!(definition["name"], definition["id"]);
+            }
             let id = definition["id"].as_str().unwrap();
             let uri = format!("{prefix}/{id}");
             assert_eq!(
@@ -1767,6 +1783,10 @@ async fn scim_discovery_custom_lookup_decodes_one_segment_in_the_authenticated_r
         .iter()
         .find(|entry| entry["id"] == CUSTOM_DISCOVERY_URN)
         .unwrap();
+    assert_eq!(
+        advertised["schemas"],
+        serde_json::json!(["urn:ietf:params:scim:schemas:core:2.0:Schema"])
+    );
     assert_eq!(&get_json(&app, &uri, Some("corp")).await, advertised);
     assert_scim_discovery_not_found(&app, &format!("{detail}?realm=corp"), "other").await;
 
@@ -1779,6 +1799,11 @@ async fn scim_discovery_custom_lookup_decodes_one_segment_in_the_authenticated_r
             .find(|entry| entry["id"] == "User")
             .unwrap();
         let user = get_json(&app, "/scim/v2/ResourceTypes/User?realm=corp", Some(realm)).await;
+        assert_eq!(
+            user["schemas"],
+            serde_json::json!(["urn:ietf:params:scim:schemas:core:2.0:ResourceType"])
+        );
+        assert_eq!(user["name"], "User");
         assert_eq!(&user, advertised_user);
         let custom_extension =
             serde_json::json!({"schema": CUSTOM_DISCOVERY_URN, "required": false});

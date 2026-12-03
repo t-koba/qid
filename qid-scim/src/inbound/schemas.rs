@@ -16,6 +16,8 @@ use crate::{
 };
 
 const CORE_GROUP_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
+const SCHEMA_RESOURCE_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Schema";
+const RESOURCE_TYPE_RESOURCE_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:ResourceType";
 
 #[derive(serde::Deserialize)]
 pub(crate) struct DiscoveryQuery {
@@ -248,7 +250,13 @@ fn custom_schema_definition(schema: &qid_core::config::CustomScimSchemaConfig) -
 }
 
 fn schema_definition(id: &str, name: &str, description: &str, attributes: Value) -> Value {
-    json!({"id": id, "name": name, "description": description, "attributes": attributes})
+    json!({
+        "schemas": [SCHEMA_RESOURCE_SCHEMA],
+        "id": id,
+        "name": name,
+        "description": description,
+        "attributes": attributes
+    })
 }
 
 fn resource_type_definitions(
@@ -279,7 +287,13 @@ fn resource_type_definitions(
     .into_iter()
     .filter(move |(id, ..)| requested.is_none_or(|wanted| wanted == *id))
     .map(|(id, endpoint, schema, builtin_extension)| {
-        let mut definition = json!({"id": id, "endpoint": endpoint, "schema": schema});
+        let mut definition = json!({
+            "schemas": [RESOURCE_TYPE_RESOURCE_SCHEMA],
+            "id": id,
+            "name": id,
+            "endpoint": endpoint,
+            "schema": schema
+        });
         if let Some(builtin) = builtin_extension {
             let extension = |schema: &str| json!({"schema": schema, "required": false});
             let mut extensions = vec![extension(builtin)];

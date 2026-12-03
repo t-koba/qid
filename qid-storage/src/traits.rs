@@ -137,7 +137,7 @@ pub trait UserRepository: Send + Sync + 'static {
 /// issuer, and the exact verified `jti`; it alone is the quota key, independent
 /// of `exp`. Neither bearer bytes nor the raw `jti` are persisted. `expires_at`
 /// (the token `exp`) is separate mutable retention metadata extended to the max
-/// observed valid `exp` for an existing fingerprint, while the registration
+/// observed valid `exp` for the fingerprint, while the registration
 /// count is shared across all `exp` variants. Fresh grants need a unique `jti`,
 /// while equivalent valid JWT header/signature encodings of the same
 /// claims/`jti` share one quota entry. When the per-realm cap is absent there is
@@ -192,15 +192,15 @@ pub trait ClientRepository: Send + Sync + 'static {
     /// Commit a client and, when supplied, one successful IAT use together.
     /// The fingerprint alone is the quota key; expiry is max-observed retention,
     /// not part of the key. A valid same-`jti` token that is exhausted or
-    /// conflicts still extends an existing row's expiry before returning, without
-    /// consuming a registration. New rows are created only with a successfully
-    /// committed registration. Conflicts consume no count, an expired token is
-    /// unauthorized, and a missing or blank `jti` with a configured limit is
-    /// unauthorized before storage. Deleting a client does not affect recorded uses.
+    /// conflicts still retains its expiry without consuming a registration. A
+    /// first conflict creates a retention-only row with zero registrations.
+    /// Unexpected errors and expired tokens retain nothing from the attempt.
+    /// A missing or blank `jti` with a configured limit is unauthorized before
+    /// storage. Deleting a client does not affect recorded uses.
     /// Cleanup deletes by current expiry and cannot remove the row before the
     /// latest observed `exp`. The file backend also reclaims up to
     /// [`DcrInitialAccessTokenUse::OPPORTUNISTIC_CLEANUP_LIMIT`] expired counters
-    /// inside the same lock and single serialization as a successful registration;
+    /// inside the same lock and single serialization as any persisted metered write;
     /// the scheduled `push-cleanup` command remains for idle cleanup.
     async fn create_client_with_dcr_iat_use(
         &self,

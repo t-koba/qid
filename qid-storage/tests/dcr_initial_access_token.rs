@@ -79,6 +79,22 @@ async fn cleanup_contract(repo: &impl ClientRepository, expiry: u64) {
     assert_eq!(repo.list_clients(&realm).await.unwrap().len(), 3);
 }
 
+async fn shared_pool_first_use_conflict_and_success(repo: &SqlRepository, early: u64, later: u64) {
+    let incumbent = client("race-held");
+    let fresh = client("race-fresh");
+    repo.create_client(&incumbent).await.unwrap();
+    let (conflict, success) = tokio::join!(
+        repo.create_client_with_dcr_iat_use(&incumbent, token_use(5, later)),
+        repo.create_client_with_dcr_iat_use(&fresh, token_use(5, early)),
+    );
+    assert!(
+        matches!(conflict, Err(QidError::Conflict { .. })),
+        "{conflict:?}"
+    );
+    success.unwrap();
+    assert_retained_until(repo, early, later).await;
+}
+
 #[tokio::test]
 async fn dcr_iat_usage_is_atomic_across_sqlite_pools_and_cleanup_is_bounded() {
     let dir = tempfile::tempdir().unwrap();
@@ -97,6 +113,7 @@ async fn dcr_iat_usage_is_atomic_across_sqlite_pools_and_cleanup_is_bounded() {
     let expiry = now_seconds() + 600;
     single_success(&a, &b, expiry).await;
     cleanup_contract(&a, expiry).await;
+    shared_pool_first_use_conflict_and_success(&a, expiry, expiry + 600).await;
     a.close().await;
     b.close().await;
 }
@@ -166,6 +183,7 @@ async fn dcr_iat_usage_is_atomic_on_postgres_shared_pools() {
     let expiry = now_seconds() + 600;
     single_success(&a, &b, expiry).await;
     cleanup_contract(&a, expiry).await;
+    shared_pool_first_use_conflict_and_success(&a, expiry, expiry + 600).await;
     a.close().await;
     b.close().await;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
@@ -263,22 +281,44 @@ async fn conflict_extends_without_consuming(repo: &impl ClientRepository, early:
     ));
 }
 
-/// A client conflict with a fresh fingerprint creates no row; the next distinct
-/// client with the same fingerprint still has its full quota.
-async fn new_row_only_on_commit(repo: &impl ClientRepository, expiry: u64) {
-    repo.create_client_with_dcr_iat_use(&client("dup-held"), token_use(11, expiry))
-        .await
-        .unwrap();
-    // Fresh fingerprint, duplicate client id: conflict, no row for fingerprint 12.
+async fn first_conflict(repo: &impl ClientRepository, later: u64) {
+    let incumbent = client("dup-held");
+    repo.create_client(&incumbent).await.unwrap();
     assert!(matches!(
-        repo.create_client_with_dcr_iat_use(&client("dup-held"), token_use(12, expiry))
+        repo.create_client_with_dcr_iat_use(&incumbent, token_use(12, later))
             .await,
         Err(QidError::Conflict { .. })
     ));
-    // The conflict created nothing, so this distinct client succeeds.
-    repo.create_client_with_dcr_iat_use(&client("dup-fresh"), token_use(12, expiry))
+}
+
+async fn shorter_success_after_first_conflict(
+    repo: &impl ClientRepository,
+    early: u64,
+    later: u64,
+) {
+    // The first conflict uses no quota. Success must increment from zero
+    // without shortening retention to this token's earlier expiry.
+    repo.create_client_with_dcr_iat_use(&client("dup-fresh"), token_use(12, early))
         .await
         .unwrap();
+    assert!(matches!(
+        repo.create_client_with_dcr_iat_use(&client("dup-over-quota"), token_use(12, early))
+            .await,
+        Err(QidError::Unauthorized { .. })
+    ));
+    assert_retained_until(repo, early, later).await;
+}
+
+async fn assert_retained_until(repo: &impl ClientRepository, early: u64, later: u64) {
+    assert_eq!(
+        repo.cleanup_expired_dcr_iat_uses(early, 10).await.unwrap(),
+        0,
+        "the shorter success must not erase the conflict's later expiry"
+    );
+    assert_eq!(
+        repo.cleanup_expired_dcr_iat_uses(later, 10).await.unwrap(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -296,6 +336,8 @@ async fn dcr_iat_expiry_is_retention_not_key_sqlite() {
     .await
     .unwrap();
     let base = now_seconds() + 600;
+    first_conflict(&repo, base + 600).await;
+    shorter_success_after_first_conflict(&repo, base, base + 600).await;
     expiry_is_retention(&repo, base, base + 600).await;
     // Drain the retention row so the next phase observes only its own fingerprint.
     assert_eq!(
@@ -305,7 +347,6 @@ async fn dcr_iat_expiry_is_retention_not_key_sqlite() {
         1
     );
     conflict_extends_without_consuming(&repo, base + 1800, base + 2400).await;
-    new_row_only_on_commit(&repo, base + 3600).await;
     repo.close().await;
 }
 
@@ -387,6 +428,10 @@ async fn dcr_iat_expiry_is_retention_not_key_file() {
     let path = file.to_str().unwrap();
     let repo = FileRepository::new(path).await.unwrap();
     let base = now_seconds() + 600;
+    first_conflict(&repo, base + 600).await;
+    drop(repo);
+    let repo = FileRepository::new(path).await.unwrap();
+    shorter_success_after_first_conflict(&repo, base, base + 600).await;
     expiry_is_retention(&repo, base, base + 600).await;
     // The extended row survives a reopen with its later expiry and count.
     drop(repo);
@@ -407,23 +452,12 @@ async fn dcr_iat_expiry_is_retention_not_key_file() {
         1
     );
     conflict_extends_without_consuming(&repo, base + 1800, base + 2400).await;
-    new_row_only_on_commit(&repo, base + 3600).await;
     drop(repo);
     let repo = FileRepository::new(path).await.unwrap();
-    // All retention rows expire no later than base+4200; a bounded cleanup drains them.
-    let mut removed = 0;
-    for _ in 0..10 {
-        let count = repo
-            .cleanup_expired_dcr_iat_uses(base + 4200, 10)
+    assert_eq!(
+        repo.cleanup_expired_dcr_iat_uses(base + 2400, 10)
             .await
-            .unwrap();
-        removed += count;
-        if count == 0 {
-            break;
-        }
-    }
-    assert!(
-        removed >= 3,
-        "retention rows must drain by the latest expiry"
+            .unwrap(),
+        1
     );
 }

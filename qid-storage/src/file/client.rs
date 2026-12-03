@@ -43,135 +43,68 @@ impl ClientRepository for FileRepository {
             let mut store = repo.store.write().await;
             let expiry = token_use.live_expiry()?;
             let fingerprint = URL_SAFE_NO_PAD.encode(token_use.fingerprint);
-            let limit = token_use.limit.get();
-            // The fingerprint alone is the quota key; expiry is mutable retention
-            // metadata holding the max observed valid exp. Look up by fingerprint
-            // (O(1)) and keep the expiry index for bounded cleanup (O(log n));
-            // never scan all usage rows per registration.
-            let existing = store.dcr_iat_uses.get(&fingerprint).cloned();
-            if let Some(entry) = existing {
-                let old_expiry = entry.expires_at;
-                let old_count = entry.registrations;
-                let extended = store.dcr_extend(&fingerprint, expiry);
-                // A conflicting valid token still extends the row's expiry without
-                // consuming a registration; conflicts take precedence over
-                // exhaustion so a duplicate client reports `Conflict`.
-                if let Err(conflict) = insert::validate_new_record(&store.clients, &client) {
-                    if extended
-                        && let Err(error) = repo.persist_dcr_store(&save_guard, &store).await
-                    {
-                        store.dcr_restore(&fingerprint, old_expiry, old_count);
-                        return Err(error);
-                    }
-                    return Err(conflict);
+            let previous = store.dcr_iat_uses.get(&fingerprint).cloned();
+            let mut entry = previous.clone().unwrap_or(DcrIatUseEntry {
+                expires_at: expiry,
+                registrations: 0,
+            });
+            entry.expires_at = entry.expires_at.max(expiry);
+
+            // As in SQL, a conflict takes precedence over quota exhaustion.
+            // Both outcomes retain the max expiry without consuming a use.
+            let outcome = match insert::validate_new_record(&store.clients, &client) {
+                Ok(()) if entry.registrations >= token_use.limit.get() => {
+                    Err(DcrInitialAccessTokenUse::exhausted())
                 }
-                if old_count >= limit {
-                    // A valid exhausted token still extends the row's expiry
-                    // without consuming a registration. Persist the extension
-                    // when it moved; otherwise there is nothing to write.
-                    if extended
-                        && let Err(error) = repo.persist_dcr_store(&save_guard, &store).await
-                    {
-                        // Roll the expiry back; the count never moved.
-                        store.dcr_restore(&fingerprint, old_expiry, old_count);
-                        return Err(error);
-                    }
-                    return Err(DcrInitialAccessTokenUse::exhausted());
-                }
-                // Success: increment atomically with the client insert. The
-                // expiry already holds the max, so only the count moves here.
-                if let Some(current) = store.dcr_iat_uses.get_mut(&fingerprint) {
-                    current.registrations = old_count + 1;
-                }
-                // Bounded opportunistic reclamation for the live file store: the
-                // worker cannot open the store while the server holds its exclusive
-                // lock, so reclaim expired counters here within the already-open
-                // repository. This piggybacks on the single serialization below;
-                // the scheduled `push-cleanup` command remains for idle cleanup.
-                let now = qid_core::util::now_seconds();
-                let opportunistic = store.dcr_expired_batch(
-                    now,
-                    DcrInitialAccessTokenUse::OPPORTUNISTIC_CLEANUP_LIMIT as usize,
-                );
-                for (_, expired_fingerprint, _) in &opportunistic {
-                    // Never reclaim the row this registration just extended.
-                    if expired_fingerprint == &fingerprint {
-                        continue;
-                    }
-                    store.dcr_remove(expired_fingerprint);
-                }
-                // Filter the just-extended row out of the rollback set.
-                let opportunistic: Vec<(u64, String, u32)> = opportunistic
-                    .into_iter()
-                    .filter(|(_, fp, _)| fp != &fingerprint)
-                    .collect();
-                let id = client.id.clone();
-                store.clients.insert(id.clone(), client);
-                if let Err(error) = repo.persist_dcr_store(&save_guard, &store).await {
-                    store.clients.remove(&id);
-                    store.dcr_restore(&fingerprint, old_expiry, old_count);
-                    for (expired_at, expired_fingerprint, count) in opportunistic {
-                        store.dcr_iat_uses.insert(
-                            expired_fingerprint.clone(),
-                            DcrIatUseEntry {
-                                expires_at: expired_at,
-                                registrations: count,
-                            },
-                        );
-                        store
-                            .dcr_iat_expiries
-                            .insert((expired_at, expired_fingerprint));
-                    }
-                    return Err(error);
-                }
-                Ok(())
-            } else {
-                // No row yet: a client conflict creates nothing. New rows are
-                // created only with a successfully committed registration.
-                insert::validate_new_record(&store.clients, &client)?;
-                store.dcr_iat_uses.insert(
-                    fingerprint.clone(),
-                    DcrIatUseEntry {
-                        expires_at: expiry,
-                        registrations: 1,
-                    },
-                );
-                store.dcr_iat_expiries.insert((expiry, fingerprint.clone()));
-                let now = qid_core::util::now_seconds();
-                let opportunistic = store.dcr_expired_batch(
-                    now,
-                    DcrInitialAccessTokenUse::OPPORTUNISTIC_CLEANUP_LIMIT as usize,
-                );
-                // The fresh row expires in the future, so it never appears in
-                // the expired batch; still filter defensively.
-                let opportunistic: Vec<(u64, String, u32)> = opportunistic
-                    .into_iter()
-                    .filter(|(_, fp, _)| fp != &fingerprint)
-                    .collect();
-                for (_, expired_fingerprint, _) in &opportunistic {
-                    store.dcr_remove(expired_fingerprint);
-                }
-                let id = client.id.clone();
-                store.clients.insert(id.clone(), client);
-                if let Err(error) = repo.persist_dcr_store(&save_guard, &store).await {
-                    store.clients.remove(&id);
-                    store.dcr_remove(&fingerprint);
-                    for (expired_at, expired_fingerprint, count) in opportunistic {
-                        store.dcr_iat_uses.insert(
-                            expired_fingerprint.clone(),
-                            DcrIatUseEntry {
-                                expires_at: expired_at,
-                                registrations: count,
-                            },
-                        );
-                        store
-                            .dcr_iat_expiries
-                            .insert((expired_at, expired_fingerprint));
-                    }
-                    return Err(error);
-                }
-                Ok(())
+                outcome @ (Ok(()) | Err(QidError::Conflict { .. })) => outcome,
+                Err(error) => return Err(error),
+            };
+            token_use.live_expiry()?;
+            if outcome.is_ok() {
+                entry.registrations += 1;
             }
+            let state_changed = previous.as_ref() != Some(&entry);
+            if state_changed {
+                store.dcr_put(fingerprint.clone(), entry);
+            }
+
+            // Any persisted metered write can reclaim a bounded batch while
+            // the server holds the exclusive lock, including first conflicts
+            // that create retention-only rows.
+            let mut expired = store.dcr_expired_batch(
+                qid_core::util::now_seconds(),
+                DcrInitialAccessTokenUse::OPPORTUNISTIC_CLEANUP_LIMIT as usize,
+            );
+            expired.retain(|(fp, _)| fp != &fingerprint);
+            for (fp, _) in &expired {
+                store.dcr_remove(fp);
+            }
+            if !state_changed && expired.is_empty() {
+                return outcome;
+            }
+
+            let inserted = if outcome.is_ok() {
+                let id = client.id.clone();
+                store.clients.insert(id.clone(), client);
+                Some(id)
+            } else {
+                None
+            };
+            if let Err(error) = repo.persist_dcr_store(&save_guard, &store).await {
+                if let Some(id) = inserted {
+                    store.clients.remove(&id);
+                }
+                if let Some(previous) = previous {
+                    store.dcr_put(fingerprint, previous);
+                } else {
+                    store.dcr_remove(&fingerprint);
+                }
+                for (fp, entry) in expired {
+                    store.dcr_put(fp, entry);
+                }
+                return Err(error);
+            }
+            outcome
         })
         .await
         .map_err(storage_task_failed)?
@@ -187,19 +120,12 @@ impl ClientRepository for FileRepository {
             if expired.is_empty() {
                 return Ok(0);
             }
-            for (_, fingerprint, _) in &expired {
+            for (fingerprint, _) in &expired {
                 store.dcr_remove(fingerprint);
             }
             if let Err(error) = repo.persist_dcr_store(&save_guard, &store).await {
-                for (expiry, fingerprint, count) in expired {
-                    store.dcr_iat_uses.insert(
-                        fingerprint.clone(),
-                        DcrIatUseEntry {
-                            expires_at: expiry,
-                            registrations: count,
-                        },
-                    );
-                    store.dcr_iat_expiries.insert((expiry, fingerprint));
+                for (fingerprint, entry) in expired {
+                    store.dcr_put(fingerprint, entry);
                 }
                 return Err(error);
             }

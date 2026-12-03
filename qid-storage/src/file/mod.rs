@@ -157,36 +157,14 @@ impl Store {
         }
     }
 
-    fn dcr_extend(&mut self, fingerprint: &str, expiry: u64) -> bool {
-        let Some(entry) = self.dcr_iat_uses.get_mut(fingerprint) else {
-            return false;
-        };
-        if expiry <= entry.expires_at {
-            return false;
-        }
-        let fingerprint = fingerprint.to_owned();
-        self.dcr_iat_expiries
-            .remove(&(entry.expires_at, fingerprint.clone()));
-        entry.expires_at = expiry;
-        self.dcr_iat_expiries.insert((expiry, fingerprint));
-        true
-    }
-
-    fn dcr_restore(&mut self, fingerprint: &str, expiry: u64, registrations: u32) {
-        let fingerprint = fingerprint.to_owned();
-        if let Some(entry) = self.dcr_iat_uses.get_mut(&fingerprint) {
+    fn dcr_put(&mut self, fingerprint: String, entry: DcrIatUseEntry) {
+        let expiry = entry.expires_at;
+        if let Some(previous) = self.dcr_iat_uses.insert(fingerprint.clone(), entry) {
+            if previous.expires_at == expiry {
+                return;
+            }
             self.dcr_iat_expiries
-                .remove(&(entry.expires_at, fingerprint.clone()));
-            entry.expires_at = expiry;
-            entry.registrations = registrations;
-        } else {
-            self.dcr_iat_uses.insert(
-                fingerprint.clone(),
-                DcrIatUseEntry {
-                    expires_at: expiry,
-                    registrations,
-                },
-            );
+                .remove(&(previous.expires_at, fingerprint.clone()));
         }
         self.dcr_iat_expiries.insert((expiry, fingerprint));
     }
@@ -198,7 +176,7 @@ impl Store {
         }
     }
 
-    fn dcr_expired_batch(&self, now: u64, limit: usize) -> Vec<(u64, String, u32)> {
+    fn dcr_expired_batch(&self, now: u64, limit: usize) -> Vec<(String, DcrIatUseEntry)> {
         let mut expired = Vec::new();
         for (expiry, fingerprint) in self.dcr_iat_expiries.iter() {
             if *expiry > now || expired.len() >= limit {
@@ -207,7 +185,7 @@ impl Store {
             if let Some(entry) = self.dcr_iat_uses.get(fingerprint)
                 && entry.expires_at == *expiry
             {
-                expired.push((*expiry, fingerprint.clone(), entry.registrations));
+                expired.push((fingerprint.clone(), entry.clone()));
             }
         }
         expired

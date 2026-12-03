@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use sqlx::AnyConnection;
+use sqlx::{Acquire as _, AnyConnection};
 
 use super::*;
 use crate::DcrInitialAccessTokenUse;
@@ -83,46 +83,54 @@ impl ClientRepository for SqlRepository {
         let expires_at = token_use.live_expiry()?;
         let fingerprint = URL_SAFE_NO_PAD.encode(token_use.fingerprint);
         let expiry_key = dcr_expiry_key(expires_at);
-        // The fingerprint alone is the quota key; expiry is mutable retention
-        // metadata holding the max observed valid exp. Extend a present row
-        // outside the client+count transaction so an exhausted or conflicting
-        // valid token still retains the later expiry without consuming a
-        // registration. A missing row is left for the transaction below, so new
-        // rows are created only with a committed registration.
-        sqlx::query(
-            "UPDATE dcr_initial_access_token_uses SET expires_at = CASE WHEN expires_at < $2 THEN $2 ELSE expires_at END WHERE fingerprint = $1",
-        )
-        .bind(&fingerprint)
-        .bind(&expiry_key)
-        .execute(&self.pool)
-        .await
-        .map_err(storage_to_qid_error)?;
         let mut tx = self
             .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await?;
-        // The expiry extension above stays committed; the client and any
-        // count change roll back with this transaction.
-        Self::insert_client(&mut tx, client).await?;
-        let result = sqlx::query(
-            "INSERT INTO dcr_initial_access_token_uses (fingerprint, expires_at, registrations) VALUES ($1, $2, 1)
-             ON CONFLICT (fingerprint) DO UPDATE SET expires_at = CASE WHEN dcr_initial_access_token_uses.expires_at < excluded.expires_at THEN excluded.expires_at ELSE dcr_initial_access_token_uses.expires_at END, registrations = dcr_initial_access_token_uses.registrations + 1
-             WHERE dcr_initial_access_token_uses.registrations < $3",
+        // Retain the maximum expiry and lock the quota row before attempting
+        // registration. The unique key serializes requests even on first use.
+        sqlx::query(
+            "INSERT INTO dcr_initial_access_token_uses (fingerprint, expires_at, registrations) VALUES ($1, $2, 0)
+             ON CONFLICT (fingerprint) DO UPDATE SET expires_at = CASE WHEN dcr_initial_access_token_uses.expires_at < excluded.expires_at THEN excluded.expires_at ELSE dcr_initial_access_token_uses.expires_at END",
         )
         .bind(&fingerprint)
         .bind(&expiry_key)
-        .bind(i64::from(token_use.limit.get()))
         .execute(&mut *tx)
         .await
         .map_err(storage_to_qid_error)?;
-        if result.rows_affected() == 0 {
-            // The expiry extension above stays committed; the client insert
-            // rolls back with this transaction so exhaustion consumes nothing.
-            return Err(DcrInitialAccessTokenUse::exhausted());
+
+        let mut registration = tx.begin().await.map_err(storage_to_qid_error)?;
+        let outcome = match Self::insert_client(&mut registration, client).await {
+            Ok(()) => {
+                let updated = sqlx::query(
+                    "UPDATE dcr_initial_access_token_uses SET registrations = registrations + 1
+                     WHERE fingerprint = $1 AND registrations < $2",
+                )
+                .bind(&fingerprint)
+                .bind(i64::from(token_use.limit.get()))
+                .execute(&mut *registration)
+                .await
+                .map_err(storage_to_qid_error)?;
+                if updated.rows_affected() == 0 {
+                    Err(DcrInitialAccessTokenUse::exhausted())
+                } else {
+                    Ok(())
+                }
+            }
+            Err(error @ QidError::Conflict { .. }) => Err(error),
+            Err(error) => return Err(error),
+        };
+        if outcome.is_ok() {
+            registration.commit().await.map_err(storage_to_qid_error)?;
+        } else {
+            registration
+                .rollback()
+                .await
+                .map_err(storage_to_qid_error)?;
         }
-        // Recheck once the usage write holds the row lock: cleanup may have
-        // removed the counter while this request was waiting to write.
+        // None of the writes may survive if the token expired while waiting.
         token_use.live_expiry()?;
-        tx.commit().await.map_err(storage_to_qid_error)
+        tx.commit().await.map_err(storage_to_qid_error)?;
+        outcome
     }
 
     async fn cleanup_expired_dcr_iat_uses(&self, now: u64, limit: u32) -> QidResult<u64> {

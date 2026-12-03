@@ -1431,16 +1431,46 @@ async fn failed_dcr_iat_write_rolls_back_the_client_and_use() {
         expires_at: qid_core::util::now_seconds() + 600,
         limit: NonZeroU32::MIN,
     });
-    let (reached, resume) = pause_next_write(&repo, true);
-    let (result, ()) = tokio::join!(repo.create_client_with_dcr_iat_use(&client, usage), async {
-        reached.await.unwrap();
-        resume.send(()).unwrap();
-    });
-    assert!(matches!(result, Err(QidError::Internal { .. })));
-    assert!(repo.list_clients(&realm).await.unwrap().is_empty());
-    repo.create_client_with_dcr_iat_use(&client, usage)
-        .await
-        .unwrap();
+    for conflict in [false, true] {
+        if conflict {
+            repo.create_client(&client).await.unwrap();
+            let mut store = repo.store.write().await;
+            store.dcr_put(
+                "expired".to_string(),
+                super::DcrIatUseEntry {
+                    expires_at: qid_core::util::now_seconds().saturating_sub(1),
+                    registrations: 1,
+                },
+            );
+        }
+        let (reached, resume) = pause_next_write(&repo, true);
+        let registration = repo.create_client_with_dcr_iat_use(&client, usage);
+        tokio::pin!(registration);
+        tokio::select! {
+            outcome = &mut registration => panic!("registration did not persist: {outcome:?}"),
+            reached = reached => {
+                reached.unwrap();
+                resume.send(()).unwrap();
+            }
+        }
+        assert!(matches!(registration.await, Err(QidError::Internal { .. })));
+        assert_eq!(
+            repo.list_clients(&realm).await.unwrap().len(),
+            usize::from(conflict)
+        );
+        let store = repo.store.read().await;
+        assert_eq!(store.dcr_iat_uses.len(), usize::from(conflict));
+        assert_eq!(store.dcr_iat_expiries.len(), usize::from(conflict));
+        if conflict {
+            let expired = store.dcr_iat_uses.get("expired").unwrap();
+            assert_eq!(expired.registrations, 1);
+            assert!(
+                store
+                    .dcr_iat_expiries
+                    .contains(&(expired.expires_at, "expired".to_string()))
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1456,8 +1486,9 @@ async fn metered_file_registration_reclaims_only_a_bounded_expired_batch() {
     // Seed more than the opportunistic bound as already-expired counters while
     // the same repository stays open. Direct store access keeps the test free of
     // clock sleeps; the registration below must reclaim only the bounded batch.
-    let seeded = DcrInitialAccessTokenUse::OPPORTUNISTIC_CLEANUP_LIMIT as usize + 50;
-    assert!(seeded > 100);
+    let bound = DcrInitialAccessTokenUse::OPPORTUNISTIC_CLEANUP_LIMIT as usize;
+    let seeded = bound * 2 + 50;
+    assert!(seeded > bound * 2);
     {
         let mut store = repo.store.write().await;
         for i in 0..seeded {
@@ -1477,8 +1508,13 @@ async fn metered_file_registration_reclaims_only_a_bounded_expired_batch() {
         assert_eq!(store.dcr_iat_uses.len(), seeded);
         assert_eq!(store.dcr_iat_expiries.len(), seeded);
     }
+    let incumbent: Client = serde_json::from_value(serde_json::json!({
+        "id": "incumbent-record", "realm_id": "realm", "client_id": "live-public", "client_type": "public",
+        "redirect_uris": [], "grant_types": [],
+    }))
+    .unwrap();
     let client: Client = serde_json::from_value(serde_json::json!({
-        "id": "live-record", "realm_id": "realm", "client_id": "live-public", "client_type": "public",
+        "id": "live-record", "realm_id": "realm", "client_id": "fresh-public", "client_type": "public",
         "redirect_uris": [], "grant_types": [],
     }))
     .unwrap();
@@ -1487,18 +1523,34 @@ async fn metered_file_registration_reclaims_only_a_bounded_expired_batch() {
         expires_at: now + 600,
         limit: NonZeroU32::MIN,
     });
-    // The same repository remains open: no drop/reopen between seeding and registration.
+    repo.create_client(&incumbent).await.unwrap();
+    // A first conflict persists a zero-count retention row and still performs
+    // only one bounded cleanup batch under the open store lock.
+    assert!(matches!(
+        repo.create_client_with_dcr_iat_use(&incumbent, usage).await,
+        Err(QidError::Conflict { .. })
+    ));
+    {
+        let store = repo.store.read().await;
+        assert!(store.clients.contains_key("incumbent-record"));
+        assert_eq!(store.dcr_iat_uses.len(), seeded - bound + 1);
+        assert_eq!(store.dcr_iat_expiries.len(), store.dcr_iat_uses.len());
+        let live_key = URL_SAFE_NO_PAD.encode([42; 32]);
+        let entry = store
+            .dcr_iat_uses
+            .get(&live_key)
+            .expect("retention row remains");
+        assert_eq!(entry.expires_at, now + 600);
+        assert_eq!(entry.registrations, 0);
+    }
+    // A later success uses one registration and reclaims only the next bounded batch.
     repo.create_client_with_dcr_iat_use(&client, usage)
         .await
         .unwrap();
     {
         let store = repo.store.read().await;
         assert!(store.clients.contains_key("live-record"));
-        assert_eq!(
-            store.dcr_iat_uses.len(),
-            seeded - DcrInitialAccessTokenUse::OPPORTUNISTIC_CLEANUP_LIMIT as usize + 1,
-            "only the bounded batch is reclaimed alongside the new live counter"
-        );
+        assert_eq!(store.dcr_iat_uses.len(), seeded - bound * 2 + 1);
         assert_eq!(
             store.dcr_iat_expiries.len(),
             store.dcr_iat_uses.len(),
@@ -1513,7 +1565,7 @@ async fn metered_file_registration_reclaims_only_a_bounded_expired_batch() {
         assert_eq!(entry.registrations, 1);
     }
     // The surviving expired counters remain eligible for the scheduled idle cleanup.
-    let leftover = seeded - DcrInitialAccessTokenUse::OPPORTUNISTIC_CLEANUP_LIMIT as usize;
+    let leftover = seeded - bound * 2;
     assert_eq!(
         repo.cleanup_expired_dcr_iat_uses(now, 1000).await.unwrap(),
         leftover as u64

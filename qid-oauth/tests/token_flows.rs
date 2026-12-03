@@ -5166,14 +5166,32 @@ async fn dynamic_client_registration_metered_jti_shares_quota_across_exp() {
         1,
         "cleanup at the latest observed exp removes the row"
     );
-    // A fresh `jti` is a distinct grant with its own quota.
-    let fresh = token_for("fresh-exp-grant", exp_later);
+    // A fresh jti has its own quota. A first conflict records retention, but
+    // leaves that quota available to a shorter-lived token with the same jti.
+    let fresh_later = token_for("fresh-exp-grant", exp_latest);
+    let fresh_earlier = token_for("fresh-exp-grant", exp_later);
     assert_eq!(
-        dcr_register(&app, path, Some(&fresh), &dcr_metadata("exp-two"))
+        dcr_register(&app, path, Some(&fresh_later), &dcr_metadata("exp-one"))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        dcr_register(&app, path, Some(&fresh_earlier), &dcr_metadata("exp-two"))
             .await
             .status(),
         StatusCode::OK
     );
+    for (expiry, expected) in [(exp_later, 0), (exp_latest, 1)] {
+        assert_eq!(
+            state
+                .repo
+                .cleanup_expired_dcr_iat_uses(expiry, 10)
+                .await
+                .unwrap(),
+            expected
+        );
+    }
 }
 
 #[tokio::test]

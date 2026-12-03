@@ -290,10 +290,7 @@ pub async fn introspect<R: Repository>(
                     message: "client is not allowed to introspect this resource server".to_string(),
                 });
             }
-            if !token_targets_resource_server(&decoded, server) {
-                return Json(inactive_introspection()).into_response();
-            }
-            if !filter_decoded_for_resource_server(&mut decoded, server) {
+            if !token_eligible_for_resource_server(&mut decoded, server) {
                 return Json(inactive_introspection()).into_response();
             }
             if req.response_format.as_deref() == Some("jwt") {
@@ -357,9 +354,7 @@ async fn jwt_introspection<R: Repository>(
     let introspection = match decode_access_token(state, &req.token).await {
         Ok(mut decoded) => {
             if decoded.realm_id == realm.id
-                && token_targets_resource_server(&decoded, server)
-                && require_sender_constraint(server, decoded.cnf.as_ref()).is_ok()
-                && filter_decoded_for_resource_server(&mut decoded, server)
+                && token_eligible_for_resource_server(&mut decoded, server)
             {
                 active_introspection(decoded, None)
             } else {
@@ -519,6 +514,15 @@ fn token_targets_resource_server(
             .resource
             .iter()
             .any(|resource| server.resources.iter().any(|value| value == resource))
+}
+
+fn token_eligible_for_resource_server(
+    decoded: &mut DecodedAccessToken,
+    server: &OAuthResourceServerConfig,
+) -> bool {
+    token_targets_resource_server(decoded, server)
+        && require_sender_constraint(server, decoded.cnf.as_ref()).is_ok()
+        && filter_decoded_for_resource_server(decoded, server)
 }
 
 fn filter_decoded_for_resource_server(

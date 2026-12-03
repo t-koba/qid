@@ -6850,6 +6850,10 @@ async fn rfc9701_introspection_signs_only_claims_for_the_selected_resource_serve
         issued_at: now,
     };
     state.repo.create_access_token(&record).await.unwrap();
+    record.jti = "introspection-bound-active".into();
+    record.cnf = Some(serde_json::json!({ "jkt": "bound-key-thumbprint" }));
+    state.repo.create_access_token(&record).await.unwrap();
+    record.cnf = None;
     record.jti = "introspection-expired".into();
     record.expires_at = now - 1;
     state.repo.create_access_token(&record).await.unwrap();
@@ -6905,6 +6909,36 @@ async fn rfc9701_introspection_signs_only_claims_for_the_selected_resource_serve
             verified_introspection_jwt(response, &key.public_jwk, &issuer, audience).await,
             serde_json::json!({"active": false}),
         );
+    }
+    let bound = "&audience=api://bound";
+    for format in ["", "&response_format=jwt"] {
+        let response = post_form(
+            app.clone(),
+            &state.paths.introspect,
+            format!("token={active}&{multiple}{bound}{format}"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload = json_body(response).await;
+        assert_eq!(payload["active"], false, "{format}");
+        assert!(payload.get("token_introspection").is_none(), "{format}");
+    }
+    let response = send("oat_introspection-bound-active", multiple, bound).await;
+    let payload =
+        verified_introspection_jwt(response, &key.public_jwk, &issuer, "api://bound").await;
+    assert_eq!(payload["active"], true);
+    assert_eq!(payload["cnf"]["jkt"], "bound-key-thumbprint");
+    for format in ["", "&response_format=jwt"] {
+        let response = post_form(
+            app.clone(),
+            &state.paths.introspect,
+            format!("token=oat_introspection-bound-active&{multiple}{bound}{format}"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload = json_body(response).await;
+        assert_eq!(payload["active"], true, "{format}");
+        assert_eq!(payload["cnf"]["jkt"], "bound-key-thumbprint", "{format}");
     }
     for token in [active, invalid] {
         let response = send(

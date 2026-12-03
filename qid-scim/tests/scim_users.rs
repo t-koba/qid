@@ -990,6 +990,7 @@ async fn scim_discovery_looks_up_builtin_definitions_by_id() {
         }
         assert_scim_discovery_not_found(&app, &format!("{collection}/{unknown}"), "corp").await;
     }
+    drop(app);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
@@ -1815,6 +1816,7 @@ async fn scim_discovery_custom_lookup_decodes_one_segment_in_the_authenticated_r
             realm == "corp"
         );
     }
+    drop(app);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

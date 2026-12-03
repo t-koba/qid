@@ -1,12 +1,16 @@
 use axum::{
     Json,
-    extract::{Extension, State},
+    body::to_bytes,
+    extract::{Extension, Request, State},
+    http::StatusCode,
     response::IntoResponse,
 };
-use qid_core::{state::SharedState, web::JsonObject};
+use qid_core::{
+    config::ScimProtocolConfig, error::QidError, state::SharedState, web::parse_json_object,
+};
 use qid_storage::prelude::*;
 use serde::Deserialize;
-use std::sync::Arc;
+use std::{error::Error, sync::Arc};
 
 use super::custom::{self, Projection};
 use super::groups::{
@@ -15,8 +19,24 @@ use super::groups::{
 use super::users::{
     create_user_record, delete_user_record, patch_user_record, replace_user_record, user_version,
 };
-use super::{CreateGroup, MAX_BULK_OPERATIONS, PatchRequest};
-use crate::ScimRequestContext;
+use super::{CreateGroup, PatchRequest};
+use crate::{ScimRequestContext, response::scim_error};
+
+pub(super) fn bulk_limits<R>(state: &SharedState<R>, realm: Option<&str>) -> (usize, usize) {
+    let limits =
+        |scim: &ScimProtocolConfig| (scim.max_bulk_operations, scim.max_bulk_payload_size_bytes);
+    let default_realm = super::default_realm();
+    let realm = realm.unwrap_or(&default_realm);
+    state
+        .config
+        .realms
+        .iter()
+        .find(|configured| configured.id == realm)
+        .map_or_else(
+            || limits(&ScimProtocolConfig::default()),
+            |configured| limits(&configured.protocols.scim),
+        )
+}
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct BulkRequest {
@@ -44,23 +64,49 @@ pub(crate) struct BulkOperation {
 pub(crate) async fn bulk<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
-    JsonObject(raw): JsonObject<serde_json::Value>,
+    request: Request,
 ) -> impl IntoResponse {
+    let context_realm = context.as_ref().map(|ext| ext.realm_id.as_str());
+    let (max_operations, max_payload_size) = bulk_limits(&state, context_realm);
+    // The SCIM router checks the media type. Bound the stream itself before
+    // parsing JSON, regardless of whether it declares a Content-Length.
+    let bytes = match to_bytes(request.into_body(), max_payload_size).await {
+        Ok(bytes) => bytes,
+        Err(error)
+            if error
+                .source()
+                .is_some_and(|cause| cause.is::<http_body_util::LengthLimitError>()) =>
+        {
+            return scim_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &format!("SCIM Bulk exceeds maxPayloadSize ({max_payload_size} bytes)"),
+            );
+        }
+        Err(error) => {
+            return qid_http::error_response(QidError::BadRequest {
+                message: format!("the request body could not be read: {error}"),
+            });
+        }
+    };
+    let raw = parse_body!(&bytes, parse_json_object);
     metrics::counter!("qid_scim_operations_total", "operation" => "bulk").increment(1);
+    if raw["Operations"]
+        .as_array()
+        .is_some_and(|ops| ops.len() > max_operations)
+    {
+        return scim_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &format!("SCIM Bulk exceeds maxOperations ({max_operations})"),
+        );
+    }
     let req = parse_body!(raw, |body| super::parse_object::<BulkRequest>(
         body,
         "bulk request"
     ));
-    if req.operations.len() > MAX_BULK_OPERATIONS {
-        return qid_http::error_response(qid_core::error::QidError::BadRequest {
-            message: format!("SCIM Bulk supports at most {MAX_BULK_OPERATIONS} operations"),
-        });
-    }
     let mut failures = 0usize;
     let mut operations = Vec::new();
-    let context_realm = context.as_ref().map(|ext| ext.realm_id.clone());
     for op in req.operations {
-        let result = apply_bulk_operation(&state, context_realm.as_deref(), op).await;
+        let result = apply_bulk_operation(&state, context_realm, op).await;
         // Every failed operation counts toward failOnErrors, including server
         // errors: a batch must stop after a repository failure, not just
         // after client errors.

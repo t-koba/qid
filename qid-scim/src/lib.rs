@@ -67,7 +67,7 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
     Router::new()
         .route(
             &scim_path(&base_path, "/ServiceProviderConfig"),
-            get(inbound::service_provider_config),
+            get(inbound::service_provider_config::<R>),
         )
         .route(
             &scim_path(&base_path, "/Schemas"),

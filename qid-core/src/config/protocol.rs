@@ -585,22 +585,19 @@ pub struct SamlServiceProviderConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct ScimProtocolConfig {
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default = "default_scim_base_path")]
     pub base_path: String,
-    #[serde(default)]
+    pub max_bulk_operations: usize,
+    pub max_bulk_payload_size_bytes: usize,
     pub cursor_secret: Option<String>,
     /// Host allowlist for SCIM EventSubscription callback URLs.
     ///
     /// Entries are host names only. Exact hosts are matched literally and
     /// wildcard entries must be of the form `*.example.com`.
-    #[serde(default)]
     pub event_callback_allowed_hosts: Vec<String>,
     /// Optional, realm-local SCIM User extensions with flat attributes.
-    #[serde(default)]
     pub custom_schemas: Vec<CustomScimSchemaConfig>,
 }
 
@@ -608,16 +605,14 @@ impl Default for ScimProtocolConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            base_path: default_scim_base_path(),
+            base_path: "/scim/v2".to_string(),
+            max_bulk_operations: 100,
+            max_bulk_payload_size_bytes: 1024 * 1024,
             cursor_secret: None,
             event_callback_allowed_hosts: Vec::new(),
             custom_schemas: Vec::new(),
         }
     }
-}
-
-fn default_scim_base_path() -> String {
-    "/scim/v2".to_string()
 }
 
 /// A configurable SCIM User extension.

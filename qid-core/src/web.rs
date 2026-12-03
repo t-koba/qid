@@ -194,16 +194,23 @@ where
                 .map_err(|error| QidError::BadRequest {
                     message: format!("the request body could not be read: {error}"),
                 })?;
-        let value: serde_json::Value =
-            parse_strict_json_value(&bytes).map_err(|error| QidError::BadRequest {
-                message: format!("the request body is not valid JSON: {error}"),
-            })?;
-        require_json_object(&value, "the request body")?;
-        let body = serde_json::from_value(value).map_err(|error| QidError::BadRequest {
-            message: format!("the request body does not match the expected shape: {error}"),
+        let body = serde_json::from_value(parse_json_object(&bytes)?).map_err(|error| {
+            QidError::BadRequest {
+                message: format!("the request body does not match the expected shape: {error}"),
+            }
         })?;
         Ok(JsonObject(body))
     }
+}
+
+/// Parse an already buffered JSON body, rejecting duplicate members and
+/// non-object roots. The caller handles media type and byte limits.
+pub fn parse_json_object(bytes: &[u8]) -> Result<serde_json::Value, QidError> {
+    let value = parse_strict_json_value(bytes).map_err(|error| QidError::BadRequest {
+        message: format!("the request body is not valid JSON: {error}"),
+    })?;
+    require_json_object(&value, "the request body")?;
+    Ok(value)
 }
 
 #[cfg(test)]

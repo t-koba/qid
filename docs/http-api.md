@@ -484,6 +484,17 @@ Use the schema URI exactly as advertised, encoded as one path segment (for
 example, `/` as `%2F`; encode any literal `%` in the URI as `%25`). An unknown
 ID or a schema not advertised in the authenticated realm returns a SCIM 404.
 
+### Bulk limits
+
+`POST <base>/Bulk` accepts up to the authenticated realm's advertised
+`bulk.maxOperations` and `bulk.maxPayloadSize` from `ServiceProviderConfig`.
+The [realm settings](configuration.md#scim-bulk-limits) default to 100 operations
+and 1 MiB. The payload limit counts raw body bytes, including whitespace, even
+for chunked requests. The server checks bytes before parsing JSON and checks the
+operation count before executing any operation. Exceeding either limit rejects
+the entire request with HTTP 413 and a SCIM Error naming the limit and its value.
+`failOnErrors` only controls execution of operations in an accepted batch.
+
 ### User extensions and write validation
 
 `/Schemas` and the User entry in `/ResourceTypes` include Enterprise User and

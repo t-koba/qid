@@ -1983,9 +1983,23 @@ impl RealmConfig {
             &self.id,
             &self.protocols.federation.inbound_providers,
         )?;
-        self.protocols.scim.validate_custom_schemas(&self.id)?;
-        if self.protocols.scim.enabled {
-            let Some(cursor_secret) = self.protocols.scim.cursor_secret.as_deref() else {
+        let scim = &self.protocols.scim;
+        for (key, limit) in [
+            ("max_bulk_operations", scim.max_bulk_operations),
+            (
+                "max_bulk_payload_size_bytes",
+                scim.max_bulk_payload_size_bytes,
+            ),
+        ] {
+            if limit == 0 {
+                return Err(QidError::Config {
+                    message: format!("realm {} SCIM {key} must be greater than zero", self.id),
+                });
+            }
+        }
+        scim.validate_custom_schemas(&self.id)?;
+        if scim.enabled {
+            let Some(cursor_secret) = scim.cursor_secret.as_deref() else {
                 return Err(QidError::Config {
                     message: format!(
                         "realm {} SCIM cursor_secret is required when SCIM is enabled",
@@ -2001,7 +2015,7 @@ impl RealmConfig {
                     ),
                 });
             }
-            for host in &self.protocols.scim.event_callback_allowed_hosts {
+            for host in &scim.event_callback_allowed_hosts {
                 validate_scim_event_callback_allowed_host(host, &self.id)?;
             }
         }

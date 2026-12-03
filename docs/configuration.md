@@ -705,7 +705,7 @@ Validation rules:
 | `oidc` | OIDC enablement, auth code, PKCE, request object policy, discovery, userinfo, logout, session management. |
 | `oauth` | Introspection, revocation, PAR, RAR, DPoP, mTLS, device flow, CIBA, DCR, private_key_jwt, JARM, token TTL, resource servers. |
 | `saml` | SAML IdP routes, metadata signing, assertion signing/encryption, SP registration, clock skew. SP signing certificates accept PEM or bare standard base64 DER; encryption certificates require a compact bare standard base64 DER value. |
-| `scim` | SCIM base path, cursor secret, callback host allowlist, and optional [custom User schemas](#scim-custom-user-schemas). |
+| `scim` | SCIM base path, cursor secret, callback host allowlist, [Bulk limits](#scim-bulk-limits), and optional [custom User schemas](#scim-custom-user-schemas). |
 | `fedcm` | FedCM route surface. The `enabled` switch decides whether a realm serves the FedCM routes and appears in the FedCM discovery documents; it is off unless the configuration sets it. |
 | `federation` | Inbound OIDC/SAML/social/Kerberos providers, claim mappings, per-provider `trusted_audiences`, optional per-provider `authorization_response_iss_parameter_supported` (default `false`), and `transaction_ttl_seconds` (default 300, must be positive). |
 | `directory` | LDAP, Active Directory, CSV HR pulls, and inbound HR webhook bindings; sync filters and attribute mapping apply only to pulls. |
@@ -713,6 +713,18 @@ Validation rules:
 | `vc` | Dedicated issuer key reference and credential lifetime ceiling; the deployment serves the qid-private VC routes under the `vc` profile. |
 | `workload` | SPIFFE, SVID, RATS/EAT, token exchange, CA key reference. |
 | `network_aaa` | RADIUS/TLS/EAP/CAPPORT/CoA/accounting/directory authority. |
+
+### SCIM Bulk limits
+
+Set positive integers in `realms[].protocols.scim` to override these defaults:
+
+| Setting | Default | Advertised as |
+| --- | --- | --- |
+| `max_bulk_operations` | 100 | `bulk.maxOperations` |
+| `max_bulk_payload_size_bytes` | 1,048,576 (1 MiB) | `bulk.maxPayloadSize` |
+
+`ServiceProviderConfig` reports the authenticated realm's limits. See the
+[Bulk API](http-api.md#bulk-limits) for how requests are measured and rejected.
 
 ### SCIM custom User schemas
 

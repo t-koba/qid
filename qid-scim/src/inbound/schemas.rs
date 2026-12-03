@@ -9,7 +9,7 @@ use qid_storage::prelude::Repository;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-use super::{CORE_USER_SCHEMA, custom};
+use super::{CORE_USER_SCHEMA, bulk::bulk_limits, custom};
 use crate::{
     CORE_DEVICE_SCHEMA, ENTERPRISE_USER_SCHEMA, RFC_9944_DEVICE_SCHEMA,
     RFC_9967_EVENT_SUBSCRIPTION_SCHEMA, ScimRequestContext, response::scim_error, scoped_realm,
@@ -69,11 +69,16 @@ fn complex(name: &str, multi: bool, table: &[(&str, &str)]) -> Value {
     json!({"name": name, "type": "complex", "multiValued": multi, "required": false, "subAttributes": subs})
 }
 
-pub(crate) async fn service_provider_config() -> impl IntoResponse {
+pub(crate) async fn service_provider_config<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+    context: Option<Extension<ScimRequestContext>>,
+) -> impl IntoResponse {
+    let (max_operations, max_payload_size) =
+        bulk_limits(&state, context.as_ref().map(|ext| ext.realm_id.as_str()));
     Json(json!({
         "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"],
         "patch": { "supported": true },
-        "bulk": { "supported": true, "maxOperations": 100, "maxPayloadSize": 1048576 },
+        "bulk": { "supported": true, "maxOperations": max_operations, "maxPayloadSize": max_payload_size },
         "filter": { "supported": true, "maxResults": 200 },
         "changePassword": { "supported": false },
         "sort": { "supported": false },

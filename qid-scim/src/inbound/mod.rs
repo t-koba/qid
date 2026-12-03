@@ -33,7 +33,6 @@ use qid_core::error::QidError;
 use serde::Deserialize;
 
 pub(crate) const MAX_LIST_RESULTS: usize = 200;
-pub(crate) const MAX_BULK_OPERATIONS: usize = 100;
 
 pub(crate) fn default_realm() -> String {
     "corp".to_string()

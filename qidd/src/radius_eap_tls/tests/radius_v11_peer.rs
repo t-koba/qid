@@ -8,10 +8,10 @@
 // TLS client leaf is explicitly pinned and independent of the inner EAP-TLS
 // user leaves. It does not establish generic RADIUS/1.1, NAS, or Wi-Fi
 // interoperability, nor does it cover accounting, CoA, or revocation.
-// FreeRADIUS 3.2.11 encodes its first proxied request before ALPN completes,
-// then rejects the echoed Proxy-State against the negotiated Token. The test
-// asserts and isolates this cold-start limitation before exercising later
-// exchanges on the established connection; it proves no cold-start success.
+// FreeRADIUS 3.2.11 may create its first proxy request with a legacy 8-bit ID
+// before ALPN negotiation exposes the RADIUS/1.1 Token. The resulting
+// Access-Challenge is rejected as either a Proxy-State mismatch or an unmatched
+// request. The test isolates this cold-start limitation before later exchanges.
 use std::{
     env, fs,
     net::Ipv4Addr,
@@ -194,13 +194,17 @@ fn assert_cold_start_proxy_state_mismatch(log: &str) -> anyhow::Result<()> {
     let alpn = log
         .find("(TLS) ALPN server sent application protocol \"radius/1.1\"")
         .context("FreeRADIUS did not negotiate RADIUS/1.1")?;
-    let mismatch = log
-        .find("Response does not match Proxy-State filter")
-        .context("FreeRADIUS did not expose the expected cold-start Proxy-State mismatch")?;
     ensure!(
-        sent < alpn && alpn < mismatch,
-        "expected the first request before ALPN and the Proxy-State rejection after it"
+        sent < alpn,
+        "expected the first request before RADIUS/1.1 ALPN negotiation"
     );
+    let rejection = log[alpn..]
+        .lines()
+        .find(|line| {
+            line.contains("Response does not match Proxy-State filter")
+                || line.contains("No outstanding request was found for Access-Challenge packet")
+        })
+        .context("FreeRADIUS did not expose the cold-start Token mismatch")?;
 
     let sent_line = log[sent..]
         .lines()
@@ -223,22 +227,29 @@ fn assert_cold_start_proxy_state_mismatch(log: &str) -> anyhow::Result<()> {
             .context("short cold-start Proxy-State")?,
         16,
     )?;
-    let mismatch_line = log[alpn..]
-        .lines()
-        .find(|line| line.contains("Response does not match Proxy-State filter"))
-        .context("missing Proxy-State rejection line")?;
     ensure!(
-        mismatch_line.contains("packet code 11"),
-        "cold-start mismatch did not reject an Access-Challenge"
+        request_id <= u8::MAX as u32 && request_id as u8 == proxy_id,
+        "cold-start Proxy-State ({proxy_id:#04x}) should carry legacy request ID ({request_id})"
     );
-    let token = mismatch_line
+    if rejection.contains("Response does not match Proxy-State filter") {
+        ensure!(
+            rejection.contains("packet code 11"),
+            "cold-start mismatch did not reject an Access-Challenge"
+        );
+    } else {
+        ensure!(
+            rejection.contains("No outstanding request was found for Access-Challenge packet"),
+            "cold-start unmatched response was not an Access-Challenge"
+        );
+    }
+    let token = rejection
         .split(" - ID ")
         .nth(1)
         .context("missing RADIUS/1.1 response Token")?
         .parse::<u32>()?;
     ensure!(
-        request_id as u8 == proxy_id && token as u8 != proxy_id,
-        "cold-start request ID ({request_id}) and Proxy-State ({proxy_id:#04x}) should diverge from response Token ({token:#010x})"
+        token > u8::MAX as u32 && token != request_id,
+        "cold-start request ID ({request_id}) should differ from negotiated response Token ({token:#010x})"
     );
     Ok(())
 }
@@ -349,10 +360,10 @@ impl Peer<'_> {
             .context("radiusd did not bind its UDP proxy port")??;
             if variant == ProxyVariant::Success {
                 // FreeRADIUS 3.2.11 starts its first proxy request before TLS/ALPN
-                // completes, so it constructs Proxy-State from the legacy 8-bit
-                // ID and then checks the echoed value against the negotiated
-                // RADIUS/1.1 Token. Assert that exact cold-start limitation, then
-                // exercise the established TLS 1.3 / ALPN connection below.
+                // completes, so its Proxy-State carries the legacy 8-bit request
+                // ID while the Access-Challenge uses the negotiated Token. Assert
+                // the observed cold-start rejection, then exercise the established
+                // TLS 1.3 / ALPN connection below.
                 self.exchange(
                     "FreeRADIUS 3.2.11 initial RADIUS/1.1 proxy request",
                     addr,
@@ -361,7 +372,7 @@ impl Peer<'_> {
                 )
                 .await?;
                 assert_cold_start_proxy_state_mismatch(&fs::read_to_string(&log_path)?)
-                    .context("pinned FreeRADIUS cold-start behavior")?;
+                    .context("pinned FreeRADIUS cold-start Token mismatch")?;
             }
             exchange(addr).await?;
             ensure!(
@@ -568,4 +579,35 @@ fn copy_dir_all(src: &Path, dst: &Path) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cold_start_tests {
+    use super::assert_cold_start_proxy_state_mismatch;
+
+    const PREFIX: &str = "Sent Access-Request Id 132\n  Proxy-State = 0x8494eff5fd\n(TLS) ALPN server sent application protocol \"radius/1.1\"\n";
+
+    #[test]
+    fn accepts_proxy_state_filter_rejection() {
+        let log = format!(
+            "{PREFIX}Response does not match Proxy-State filter, packet code 11 - ID 124345732\n"
+        );
+        assert!(assert_cold_start_proxy_state_mismatch(&log).is_ok());
+    }
+
+    #[test]
+    fn accepts_unmatched_access_challenge_with_same_low_token_byte() {
+        let log = format!(
+            "{PREFIX}No outstanding request was found for Access-Challenge packet from home_server qid-v11-success - ID 124345732\n"
+        );
+        assert!(assert_cold_start_proxy_state_mismatch(&log).is_ok());
+    }
+
+    #[test]
+    fn rejects_token_equal_to_legacy_request_id() {
+        let log = format!(
+            "{PREFIX}No outstanding request was found for Access-Challenge packet from home_server qid-v11-success - ID 132\n"
+        );
+        assert!(assert_cold_start_proxy_state_mismatch(&log).is_err());
+    }
 }

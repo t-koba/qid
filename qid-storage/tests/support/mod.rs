@@ -135,6 +135,10 @@ pub async fn sql_repo() -> SqlRepository {
 }
 
 pub async fn file_repo(prefix: &str) -> FileRepository {
+    file_repo_with_path(prefix).await.0
+}
+
+pub async fn file_repo_with_path(prefix: &str) -> (FileRepository, PathBuf) {
     let dir = std::env::temp_dir().join("qid_test");
     std::fs::create_dir_all(&dir).ok();
     let path = dir.join(format!("{prefix}_{}.json", ulid::Ulid::new()));
@@ -142,7 +146,7 @@ pub async fn file_repo(prefix: &str) -> FileRepository {
         .await
         .expect("file repository creation failed");
     repo.migrate().await.expect("file migration failed");
-    repo
+    (repo, path)
 }
 
 /// The owner-bound contract of a user: a record ID names one user and an

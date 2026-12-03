@@ -48,7 +48,7 @@ async fn assert_scope(repo: &impl Repository) {
         issued_at: 100,
         refresh_expires_at: Some(200),
         session_id: Some("session-b".into()),
-        pairwise_subject: None,
+        pairwise_subject: Some("pairwise-user-a".into()),
         revoked: false,
     };
     repo.create_token_family(&expected).await.unwrap();
@@ -111,8 +111,22 @@ async fn token_family_revocation_and_rotation_are_realm_bound_file_and_sql() {
     let sql = support::sql_repo().await;
     assert_scope(&sql).await;
     sql.close().await;
-    let file = support::file_repo("token-family-scope").await;
+    let (file, path) = support::file_repo_with_path("token-family-scope").await;
     assert_scope(&file).await;
+    drop(file);
+    let reopened = qid_storage::FileRepository::new(path.to_str().unwrap())
+        .await
+        .unwrap();
+    reopened.migrate().await.unwrap();
+    let stored = reopened
+        .get_token_family("family-b")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.pairwise_subject.as_deref(), Some("pairwise-user-a"));
+    drop(reopened);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(path.with_extension("lock")).unwrap();
 }
 
 // Classify ownership before reuse, even for equal hashes, stale hashes or revoked rows.

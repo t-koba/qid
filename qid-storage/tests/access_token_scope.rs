@@ -47,7 +47,7 @@ async fn assert_scope(repo: &impl Repository) {
         amr: vec!["pwd".into()],
         nonce: Some("nonce".into()),
         sender_constraint: Some(serde_json::json!({"jkt": "thumbprint"})),
-        pairwise_subject: None,
+        pairwise_subject: Some("pairwise-user-a".into()),
         token_format: TokenFormat::Jwt,
         expires_at: 200,
         revoked: false,
@@ -92,6 +92,16 @@ async fn access_token_revocation_is_realm_bound_file_and_sql() {
     let sql = support::sql_repo().await;
     assert_scope(&sql).await;
     sql.close().await;
-    let file = support::file_repo("access-token-scope").await;
+    let (file, path) = support::file_repo_with_path("access-token-scope").await;
     assert_scope(&file).await;
+    drop(file);
+    let reopened = qid_storage::FileRepository::new(path.to_str().unwrap())
+        .await
+        .unwrap();
+    reopened.migrate().await.unwrap();
+    let stored = reopened.get_access_token("token-b").await.unwrap().unwrap();
+    assert_eq!(stored.pairwise_subject.as_deref(), Some("pairwise-user-a"));
+    drop(reopened);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(path.with_extension("lock")).unwrap();
 }

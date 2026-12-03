@@ -836,20 +836,27 @@ async fn userinfo<R: Repository>(
     ) {
         return invalid_token(&error.to_string());
     }
-    let sub = decoded.user_id;
+    let user_id = decoded.user_id;
+    let sub =
+        match qid_oauth::endpoints::userinfo_subject(&state, realm, &decoded.client_id, &user_id)
+            .await
+        {
+            Ok(subject) => subject,
+            Err(_) => return invalid_token("access token client is not valid for UserInfo"),
+        };
 
     let mut result = serde_json::Map::new();
-    result.insert("sub".to_string(), serde_json::Value::String(sub.clone()));
+    result.insert("sub".to_string(), serde_json::Value::String(sub));
 
     let scopes: Vec<&str> = decoded.scope.split(' ').collect();
     if scopes.contains(&"email")
-        && let Ok(Some(user)) = state.repo.get_user_by_id(&sub).await
+        && let Ok(Some(user)) = state.repo.get_user_by_id(&user_id).await
         && let Some(email) = user.email
     {
         result.insert("email".to_string(), serde_json::Value::String(email));
     }
     if scopes.contains(&"profile")
-        && let Ok(Some(user)) = state.repo.get_user_by_id(&sub).await
+        && let Ok(Some(user)) = state.repo.get_user_by_id(&user_id).await
         && let Some(name) = user.display_name
     {
         result.insert("name".to_string(), serde_json::Value::String(name));

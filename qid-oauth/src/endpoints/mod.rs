@@ -223,6 +223,28 @@ pub(crate) async fn find_client_across_realms_with_messages<R: Repository>(
     }
 }
 
+/// Resolve the subject UserInfo must return for a client in the token's realm.
+/// Pairwise clients use the same immutable registration and trusted sector
+/// binding as ID-token issuance; public clients keep the canonical user ID.
+pub async fn userinfo_subject<R: Repository>(
+    state: &SharedState<R>,
+    realm: &RealmConfig,
+    client_id: &str,
+    user_id: &str,
+) -> QidResult<String> {
+    let realm_id = RealmId::from(realm.id.clone());
+    let client = state
+        .repo
+        .get_client_by_client_id(&realm_id, client_id)
+        .await?
+        .filter(|client| client.realm_id == realm.id && client.client_id == client_id)
+        .ok_or_else(|| QidError::Unauthorized {
+            message: "UserInfo client registration is unavailable".to_string(),
+        })?;
+    Ok(token::pairwise_sub_override(realm, &client, user_id)?
+        .unwrap_or_else(|| user_id.to_string()))
+}
+
 pub(crate) fn token_ttl<R: Repository>(state: &SharedState<R>, realm_id: &str) -> TokenTtlConfig {
     state
         .realm(realm_id)

@@ -848,11 +848,19 @@ mod tests {
             let state = cache_expiry_reaper().state.lock().unwrap();
             assert_eq!(state.scheduled.get(&id), Some(&latest_deadline));
         }
+        // CacheStoreId uses the Arc address, which another parallel test may reuse.
+        let dropped_store = Arc::downgrade(&cache.store);
         drop(cache);
         let state = cache_expiry_reaper().state.lock().unwrap();
-        assert!(!state.stores.contains_key(&id));
-        assert!(!state.scheduled.contains_key(&id));
-        assert!(state.deadlines.values().all(|ids| !ids.contains(&id)));
+        let registered = state.stores.get(&id);
+        assert!(
+            !registered.is_some_and(|store| Weak::ptr_eq(store, &dropped_store)),
+            "the reaper must not retain the dropped store registration"
+        );
+        if registered.is_none() {
+            assert!(!state.scheduled.contains_key(&id));
+            assert!(state.deadlines.values().all(|ids| !ids.contains(&id)));
+        }
     }
 
     #[test]
@@ -898,10 +906,20 @@ mod tests {
             "a cache must have exactly one deadline-index entry"
         );
         drop(state);
+        // CacheStoreId uses the Arc address, which another parallel test may reuse.
+        let dropped_store = Arc::downgrade(&cache.store);
         drop(cache);
         let state = cache_expiry_reaper().state.lock().unwrap();
-        assert!(!state.stores.contains_key(&id));
-        assert!(!state.scheduled.contains_key(&id));
+        assert!(
+            !state
+                .stores
+                .get(&id)
+                .is_some_and(|store| Weak::ptr_eq(store, &dropped_store)),
+            "the reaper must not retain the dropped store registration"
+        );
+        if !state.stores.contains_key(&id) {
+            assert!(!state.scheduled.contains_key(&id));
+        }
     }
 
     #[test]

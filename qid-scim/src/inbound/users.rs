@@ -336,6 +336,21 @@ fn apply_user_patch<'a>(
     let op_name = op.op.to_ascii_lowercase();
     let path = op.path.as_deref().unwrap_or_default();
     let filtered_add = op_name == "add" && path.contains(['[', ']']);
+    // Validate a filtered-add target before its value so unsupported paths keep
+    // the SCIM invalidPath response even when the request omits value.
+    let add_selection = if filtered_add {
+        let selection =
+            filter::parse_value_path(path, "emails", &super::schemas::EMAIL_SUBATTRIBUTES)
+                .map_err(|_| WriteError::InvalidPath("unsupported SCIM PATCH add value path"))?;
+        if selection.subattribute.is_none() {
+            return Err(WriteError::InvalidPath(
+                "SCIM PATCH add value path must name an email subattribute",
+            ));
+        }
+        Some(selection)
+    } else {
+        None
+    };
     require_patch_value(&op).map_err(|err| {
         if filtered_add {
             WriteError::InvalidValue(err)
@@ -376,7 +391,7 @@ fn apply_user_patch<'a>(
         return Ok(());
     }
     if filtered_add || path.contains('[') {
-        return patch_email_selection(&mut user.emails_json, &op_name, path, value);
+        return patch_email_selection(&mut user.emails_json, &op_name, path, add_selection, value);
     }
     Ok(apply_user_attribute(user, &op_name, path, value, true)?)
 }
@@ -468,20 +483,24 @@ fn patch_email_selection(
     emails: &mut Value,
     op: &str,
     path: &str,
+    parsed_selection: Option<filter::ValuePath<'_>>,
     value: Option<Value>,
 ) -> WriteResult<()> {
     if !matches!(op, "add" | "remove" | "replace") {
         return Err(super::unsupported_patch(op, path).into());
     }
     let add = op == "add";
-    let selection = filter::parse_value_path(path, "emails", &super::schemas::EMAIL_SUBATTRIBUTES)
-        .map_err(|err| {
-            if add {
-                WriteError::InvalidPath("unsupported SCIM PATCH add value path")
-            } else {
-                err.into()
-            }
-        })?;
+    let selection = match parsed_selection {
+        Some(selection) => selection,
+        None => filter::parse_value_path(path, "emails", &super::schemas::EMAIL_SUBATTRIBUTES)
+            .map_err(|err| {
+                if add {
+                    WriteError::InvalidPath("unsupported SCIM PATCH add value path")
+                } else {
+                    err.into()
+                }
+            })?,
+    };
     if add && selection.subattribute.is_none() {
         return Err(WriteError::InvalidPath(
             "SCIM PATCH add value path must name an email subattribute",

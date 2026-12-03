@@ -3272,6 +3272,46 @@ async fn sql_scim_patch_value_path_add_errors_match_bulk_and_roll_back() {
         assert_eq!(bulk["Operations"][0]["response"], error, "{path}");
         assert_eq!(get_json(&app, &uri, None).await, created, "Bulk {path}");
     }
+
+    for (path, scim_type) in [
+        (r#"emails[type eq "work"]"#, "invalidPath"),
+        (r#"emails[type eq "work""#, "invalidPath"),
+        (
+            r#"emails[value eq "first@example.test"].display"#,
+            "invalidValue",
+        ),
+        (r#"name[display eq "Changed"].value"#, "invalidPath"),
+    ] {
+        let edits = json!({"Operations": [
+            {"op": "add", "path": r#"emails[value eq "first@example.test"].display"#, "value": "Changed"},
+            {"op": "add", "path": path}
+        ]});
+        let (_, error) = custom_user_request(
+            &app,
+            Method::PATCH,
+            &uri,
+            edits.clone(),
+            Some(version),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(error["scimType"], scim_type, "direct {path}");
+        assert_eq!(get_json(&app, &uri, None).await, created, "direct {path}");
+
+        let bulk = version_test_bulk(
+            &app,
+            json!({"Operations": [{
+                "method": "PATCH", "path": format!("/Users/{id}"), "version": version, "data": edits
+            }]}),
+        )
+        .await;
+        assert_eq!(bulk["Operations"][0]["status"], "400", "Bulk {path}");
+        assert_eq!(
+            bulk["Operations"][0]["response"]["scimType"], scim_type,
+            "Bulk {path}"
+        );
+        assert_eq!(get_json(&app, &uri, None).await, created, "Bulk {path}");
+    }
     drop(app);
     fixture.cleanup().await;
 }

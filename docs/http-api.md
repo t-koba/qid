@@ -542,7 +542,11 @@ Direct PATCH and Bulk PATCH accept one simple `eq` selector in these paths:
   boolean (`true` or `false`, unquoted).
   - Filtered `add` requires a suffix and exactly one existing email record.
     It inserts a missing subattribute or overwrites its current value. It never
-    creates an email record from the selector. Setting `primary` to `true`
+    creates an email record from the selector. Path syntax and the required
+    suffix are validated before value presence: malformed, unsupported, and
+    whole-record filtered-add paths return `invalidPath` even when `value` is
+    omitted; an omitted value on a supported subattribute path returns
+    `invalidValue`. Setting `primary` to `true`
     sets all other emails to `primary:false`. Unfiltered `add` to `emails`
     still appends email records.
   - `remove` deletes all matching records or the named subattribute from each.

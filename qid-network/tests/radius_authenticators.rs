@@ -14,7 +14,7 @@ use std::{
 use tokio::net::UdpSocket;
 
 // Fixed synthetic wire packets calculated with Python hashlib.md5 and hmac.digest
-// from RFC 2865 §3/§4.1, RFC 2866 §4.1-4.2, RFC 3579 §3.1-3.2, RFC 5176 §2.3/§3.4.
+// from RFC 2865 §3/§4.1, RFC 2866 §4.1-4.2, RFC 3579 §3.1-3.2, and RFC 5176 §§2.3/3.4/3.5.
 const SECRET: &[u8] = b"testing123";
 const CONTEXT: RadiusAccessRequestContext = RadiusAccessRequestContext::Udp(SocketAddr::new(
     IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42)),
@@ -48,15 +48,15 @@ const COA_MA: &str = concat!(
     "2b390039faa1845ed1801f3ec88937a2b44ded650107616c6963650406c0000201",
     "1b060000001e5012d564110c38d609ffabc59030595c9b87",
 );
-const COA_ACK: &str = "2c390014799d1a68c8a72625d6d728b7bbd2f841";
-const COA_MA_ACK: &str = "2c39001478c6e316d25d615846598ab424ea0a37";
+const COA_NAK: &str = "2d39001ac89eb55be8b359f294beaaf99ac0ace2650600000196";
+const COA_MA_NAK: &str = "2d39001abd1c2c67ca12222cb7658204518f09a0650600000196";
 const DISCONNECT: &str = "284a0021cb63bcd2d2e2f153c958be8d35cd4c030107616c6963652c0673657373";
 const DISCONNECT_MA: &str = concat!(
     "284a00335aa1d17d7454dcf8c9c84ec8d205a8360107616c6963652c0673657373",
     "5012ad9474ad0cc4a2befbeef3c4b353f835",
 );
-const DISCONNECT_ACK: &str = "294a001435c667838e90aaaa6623c63c9c4ffc0d";
-const DISCONNECT_MA_ACK: &str = "294a001429025b05033d68b58ea28a2d01a54af2";
+const DISCONNECT_NAK: &str = "2a4a001a946aa78438215ed847374e48cbca4ca4650600000196";
+const DISCONNECT_MA_NAK: &str = "2a4a001a8939179946f62a1adf02c6dd0d6d8419650600000196";
 const MA_FIRST: &str = "02170032e1ed771f5ef08e8621bd19820078e45d50128f7663ff9aa7bf153131b67011dddc8d1b0600000e104f0603090004";
 
 fn wire(hex: &str) -> Vec<u8> {
@@ -439,8 +439,8 @@ async fn accounting_coa_and_disconnect_verify_and_sign_md5_wire_packets() {
     let peer = receiver.local_addr().unwrap();
     for (packet, answer) in [
         (ACCOUNTING, "05280014d11c4bd1d1f24ea84602164f67b6c987"),
-        (COA, COA_ACK),
-        (DISCONNECT, DISCONNECT_ACK),
+        (COA, COA_NAK),
+        (DISCONNECT, DISCONNECT_NAK),
     ] {
         let handle = async |bytes| {
             if packet == ACCOUNTING {
@@ -484,7 +484,7 @@ async fn coa_and_disconnect_verify_optional_message_authenticator() {
     let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let peer = receiver.local_addr().unwrap();
-    for (packet, answer) in [(COA_MA, COA_MA_ACK), (DISCONNECT_MA, DISCONNECT_MA_ACK)] {
+    for (packet, answer) in [(COA_MA, COA_MA_NAK), (DISCONNECT_MA, DISCONNECT_MA_NAK)] {
         let request = wire(packet);
         let mut padded = request.clone();
         padded.extend_from_slice(&[0xaa, 0x55]);

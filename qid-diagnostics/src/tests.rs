@@ -392,7 +392,7 @@ fn ciam_profile_diagnostics_follow_shared_inbound_provider_requirement() {
 }
 
 #[test]
-fn network_aaa_diagnostics_check_only_enabled_authentication_transports() {
+fn network_aaa_diagnostics_check_only_enabled_transports_and_optional_coa() {
     let mut config = minimal_config();
     config.profile = DeploymentProfile::NetworkAaa;
     let radsec_fields = [
@@ -434,6 +434,25 @@ fn network_aaa_diagnostics_check_only_enabled_authentication_transports() {
             );
         }
     }
+    config.realms[0].protocols.network_aaa.coa = false;
+    config.realms[0].protocols.network_aaa.coa_bind = None;
+    let checks = check_profile_obligations(&config);
+    assert!(!checks.iter().any(|check| {
+        check.name == "profile.network-aaa.coa_bind.realm.corp"
+            || check.name == "profile.network-aaa.RADIUS CoA.realm.corp"
+    }));
+
+    config.realms[0].protocols.network_aaa.coa = true;
+    let checks = check_profile_obligations(&config);
+    assert!(checks.iter().any(|check| {
+        check.name == "profile.network-aaa.coa_bind.realm.corp"
+            && check.status == CheckStatus::Error
+    }));
+    config.realms[0].protocols.network_aaa.coa_bind = Some("127.0.0.1:3799".to_string());
+    let checks = check_profile_obligations(&config);
+    assert!(checks.iter().any(|check| {
+        check.name == "profile.network-aaa.coa_bind.realm.corp" && check.status == CheckStatus::Ok
+    }));
 }
 
 #[test]

@@ -491,7 +491,6 @@ pub(crate) fn check_profile_obligations(config: &QidConfig) -> Vec<CheckItem> {
                     (network_aaa.eap, "EAP"),
                     (network_aaa.eap_tls, "EAP-TLS"),
                     (network_aaa.capport, "CAPPORT"),
-                    (network_aaa.coa, "RADIUS CoA"),
                     (network_aaa.accounting, "RADIUS accounting"),
                     (network_aaa.directory_authority, "directory authority"),
                 ] {
@@ -536,7 +535,7 @@ pub(crate) fn check_profile_obligations(config: &QidConfig) -> Vec<CheckItem> {
                         network_aaa.accounting_bind.as_deref(),
                         "accounting_bind",
                     ),
-                    (true, network_aaa.coa_bind.as_deref(), "coa_bind"),
+                    (network_aaa.coa, network_aaa.coa_bind.as_deref(), "coa_bind"),
                 ] {
                     if !enabled {
                         continue;

@@ -107,6 +107,7 @@ realms:
         introspection:
           enabled: true
           jwt_response: true
+          signed_response_alg: ES256 # Must match crypto.default_alg for RFC 9701 responses.
         revocation: true
         dpop: true
         private_key_jwt: true

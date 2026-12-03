@@ -70,6 +70,36 @@ Routes below are installed for OAuth. When `server.http_message_signatures.enabl
 | `POST` | `/oauth2/challenge` | OAuth challenge helper. |
 | `POST` | configurable `par`, default `/oauth2/par` | Pushed Authorization Request, installed when PAR is enabled. |
 
+### Token introspection
+
+The default response is RFC 7662 JSON. Introspection requires a confidential
+client registered in the selected resource server's
+`introspection_client_ids`; qid authenticates that caller before looking up the
+token. A caller that requests the RFC 9701 representation must also authenticate;
+that request receives HTTP 400 on authentication failure rather than falling
+back to unsigned JSON.
+
+To request the signed representation, enable both
+`realms[].protocols.oauth.introspection.enabled` and
+`realms[].protocols.oauth.introspection.jwt_response`, then send
+`Accept: application/token-introspection+jwt`. Set
+`realms[].protocols.oauth.introspection.signed_response_alg` to the active
+signer's `RS256`, `ES256`, or `EdDSA` algorithm (the documented default is
+`RS256`). If the caller is allowed to introspect more than one configured
+resource server, include `audience` or `resource` in the form body so exactly
+one authorized resource server is selected. The signed response is bound to
+that server's audience, carries `Content-Type: application/token-introspection+jwt`
+and JWT `typ: token-introspection+jwt`, and contains the RFC 7662 response
+inside `token_introspection`. Inactive or not-for-this-server tokens produce
+only `{"active":false}` in that nested object.
+
+A signer/configuration error returns an error and never downgrades to JSON. The
+standard response is marked `Cache-Control: no-store`; encryption is not
+implemented or advertised. The existing proprietary
+`response_format=jwt` JSON envelope remains separate and unchanged. The realm
+setting controls the signing algorithm; DCR rejects per-client
+`introspection_signed_response_alg` overrides.
+
 ### Dynamic client registration
 
 DCR is disabled by default. To enable protected registration and cap each

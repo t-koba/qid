@@ -3,14 +3,15 @@
 use axum::{
     Form, Json,
     extract::State,
-    http::{HeaderMap, Method},
+    http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use qid_core::{
     config::{OAuthResourceServerConfig, RealmConfig},
-    error::{QidError, QidResult},
+    error::{ErrorCode, QidError, QidResult},
     jwt::{Audience, JwtClaims},
     models::{Client, ClientType, TokenFormat},
+    oauth::require_sender_constraint,
     state::SharedState,
 };
 use qid_http::ratelimit::{RateLimitConfig, RateLimiter};
@@ -21,6 +22,9 @@ use super::{
     IntrospectRequest, IntrospectResponse, decode_opaque_access_token, extract_basic_client_auth,
     verify_client_secret,
 };
+
+const INTROSPECTION_JWT_TYP: &str = "token-introspection+jwt";
+const INTROSPECTION_JWT_MEDIA_TYPE: &str = "application/token-introspection+jwt";
 
 static INTROSPECTION_RATE_LIMITER: LazyLock<RateLimiter> = LazyLock::new(|| {
     RateLimiter::new(RateLimitConfig {
@@ -149,6 +153,48 @@ pub fn bearer_token_from_value(value: &str) -> QidResult<&str> {
     Ok(token)
 }
 
+fn accepts_introspection_jwt(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| split_unquoted(value, ','))
+        .any(|media_range| {
+            let mut parts = split_unquoted(media_range, ';');
+            parts.next().is_some_and(|media_type| {
+                media_type
+                    .trim()
+                    .eq_ignore_ascii_case(INTROSPECTION_JWT_MEDIA_TYPE)
+            }) && parts.all(|parameter| {
+                let Some((name, value)) = parameter.split_once('=') else {
+                    return !parameter.trim().eq_ignore_ascii_case("q");
+                };
+                !name.trim().eq_ignore_ascii_case("q")
+                    || value
+                        .trim()
+                        .parse::<f32>()
+                        .is_ok_and(|q| q > 0.0 && q <= 1.0)
+            })
+        })
+}
+
+// Commas or semicolons inside quoted media parameters are not delimiters.
+fn split_unquoted(value: &str, separator: char) -> impl Iterator<Item = &str> {
+    let (mut quoted, mut escaped) = (false, false);
+    value.split(move |ch| {
+        if escaped {
+            escaped = false;
+        } else if quoted && ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            quoted = !quoted;
+        } else if !quoted && ch == separator {
+            return true;
+        }
+        false
+    })
+}
+
 pub async fn introspect<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     headers: HeaderMap,
@@ -165,12 +211,22 @@ pub async fn introspect<R: Repository>(
         });
     }
 
+    let standard_jwt = accepts_introspection_jwt(&headers);
+
     // RFC 7662 section 2.1: the caller must be authenticated before the token
     // is examined, so valid and invalid tokens share the same unauthenticated
     // outcome and cannot be used as a scanning oracle.
-    let caller = super::error_response_or_return!(
-        authenticate_introspection_client(&state, &headers, &req).await
-    );
+    let caller = match authenticate_introspection_client(&state, &headers, &req).await {
+        Ok(caller) => caller,
+        Err(QidError::Unauthorized { .. }) if standard_jwt => {
+            return qid_http::oauth_error_response_with_description(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::InvalidClient.as_str(),
+                "introspection client authentication failed",
+            );
+        }
+        Err(error) => return qid_http::error_response(error),
+    };
 
     // Only authenticated callers get a limiter key: a key built from raw
     // request input lets an unauthenticated caller evade the cap and exhaust
@@ -184,6 +240,10 @@ pub async fn introspect<R: Repository>(
         });
     }
 
+    if standard_jwt {
+        return super::error_response_or_return!(jwt_introspection(&state, &req, &caller).await);
+    }
+
     let result = decode_access_token(&state, &req.token).await;
     match result {
         Ok(mut decoded) => {
@@ -193,7 +253,7 @@ pub async fn introspect<R: Repository>(
                 .iter()
                 .find(|realm| realm.id == decoded.realm_id)
             else {
-                return inactive_response();
+                return Json(inactive_introspection()).into_response();
             };
             if caller.realm_id != decoded.realm_id {
                 return qid_http::error_response(QidError::Unauthorized {
@@ -219,7 +279,7 @@ pub async fn introspect<R: Repository>(
                 });
             }
             let Some(server) = select_introspection_resource_server(realm, &req, &decoded) else {
-                return inactive_response();
+                return Json(inactive_introspection()).into_response();
             };
             if !server
                 .introspection_client_ids
@@ -231,23 +291,111 @@ pub async fn introspect<R: Repository>(
                 });
             }
             if !token_targets_resource_server(&decoded, server) {
-                return inactive_response();
+                return Json(inactive_introspection()).into_response();
             }
             if !filter_decoded_for_resource_server(&mut decoded, server) {
-                return inactive_response();
+                return Json(inactive_introspection()).into_response();
             }
             if req.response_format.as_deref() == Some("jwt") {
                 match sign_introspection_response(&state, &decoded, Some(caller.client_id.as_str()))
                 {
-                    Ok(jwt) => active_response(decoded, Some(jwt)),
+                    Ok(jwt) => Json(active_introspection(decoded, Some(jwt))).into_response(),
                     Err(sign_err) => qid_http::error_response(sign_err),
                 }
             } else {
-                active_response(decoded, None)
+                Json(active_introspection(decoded, None)).into_response()
             }
         }
-        Err(_) => inactive_response(),
+        Err(_) => Json(inactive_introspection()).into_response(),
     }
+}
+
+async fn jwt_introspection<R: Repository>(
+    state: &SharedState<R>,
+    req: &IntrospectRequest,
+    caller: &IntrospectionCaller,
+) -> QidResult<Response> {
+    if req.response_format.is_some() {
+        return Err(QidError::BadRequest {
+            message: "response_format cannot be combined with JWT introspection via Accept".into(),
+        });
+    }
+    let realm = state
+        .config
+        .realms
+        .iter()
+        .find(|realm| realm.id == caller.realm_id)
+        .ok_or_else(|| QidError::BadRequest {
+            message: "introspection is not configured for caller realm".into(),
+        })?;
+    let oauth = &realm.protocols.oauth;
+    if !oauth.introspection.enabled || !oauth.introspection.jwt_response {
+        return Err(QidError::BadRequest {
+            message: "JWT introspection is disabled for caller realm".into(),
+        });
+    }
+    let mut servers = oauth.resource_servers.iter().filter(|server| {
+        server.introspection_client_ids.contains(&caller.client_id)
+            && matches_requested_resource_server(server, req)
+    });
+    let server = servers
+        .next()
+        .filter(|_| servers.next().is_none())
+        .ok_or_else(|| QidError::BadRequest {
+            message: "JWT introspection requires exactly one authorized resource server".into(),
+        })?;
+    if oauth
+        .introspection
+        .supported_signing_algorithm(state.signer.as_ref())
+        .is_none()
+    {
+        return Err(QidError::Internal {
+            message: "configured JWT introspection signing algorithm is unavailable".into(),
+        });
+    }
+
+    let introspection = match decode_access_token(state, &req.token).await {
+        Ok(mut decoded) => {
+            if decoded.realm_id == realm.id
+                && token_targets_resource_server(&decoded, server)
+                && require_sender_constraint(server, decoded.cnf.as_ref()).is_ok()
+                && filter_decoded_for_resource_server(&mut decoded, server)
+            {
+                active_introspection(decoded, None)
+            } else {
+                inactive_introspection()
+            }
+        }
+        Err(QidError::Unauthorized { .. } | QidError::Crypto { .. }) => inactive_introspection(),
+        Err(error) => return Err(error),
+    };
+    let nested = serde_json::to_value(introspection).map_err(|error| QidError::Internal {
+        message: format!("failed to encode JWT introspection response: {error}"),
+    })?;
+    let claims = JwtClaims {
+        iss: Some(realm.issuer.clone()),
+        aud: Some(Audience::single(server.audience.clone())),
+        iat: Some(qid_core::util::now_seconds() as usize),
+        sub: None,
+        exp: None,
+        nbf: None,
+        jti: None,
+        extra: [("token_introspection".to_string(), nested)].into(),
+    };
+    let jwt = state
+        .signer
+        .sign_with_typ(&claims, INTROSPECTION_JWT_TYP)
+        .map_err(|_| QidError::Internal {
+            message: "failed to sign JWT introspection response".into(),
+        })?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, INTROSPECTION_JWT_MEDIA_TYPE),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        jwt,
+    )
+        .into_response())
 }
 
 #[derive(Debug, Clone)]
@@ -335,26 +483,28 @@ fn select_introspection_resource_server<'a>(
     decoded: &DecodedAccessToken,
 ) -> Option<&'a OAuthResourceServerConfig> {
     let servers = &realm.protocols.oauth.resource_servers;
-    match (req.audience.as_deref(), req.resource.as_deref()) {
-        (Some(audience), Some(resource)) => servers.iter().find(|server| {
-            server.audience == audience && server.resources.iter().any(|value| value == resource)
-        }),
-        (Some(audience), None) => servers.iter().find(|server| server.audience == audience),
-        (None, Some(resource)) => servers
+    if req.audience.is_some() || req.resource.is_some() {
+        return servers
             .iter()
-            .find(|server| server.resources.iter().any(|value| value == resource)),
-        (None, None) => {
-            let mut matching = servers
-                .iter()
-                .filter(|server| token_targets_resource_server(decoded, server));
-            let selected = matching.next()?;
-            if matching.next().is_some() {
-                None
-            } else {
-                Some(selected)
-            }
-        }
+            .find(|server| matches_requested_resource_server(server, req));
     }
+    let mut matching = servers
+        .iter()
+        .filter(|server| token_targets_resource_server(decoded, server));
+    matching.next().filter(|_| matching.next().is_none())
+}
+
+fn matches_requested_resource_server(
+    server: &OAuthResourceServerConfig,
+    req: &IntrospectRequest,
+) -> bool {
+    req.audience
+        .as_ref()
+        .is_none_or(|audience| &server.audience == audience)
+        && req
+            .resource
+            .as_ref()
+            .is_none_or(|resource| server.resources.contains(resource))
 }
 
 fn token_targets_resource_server(
@@ -401,8 +551,11 @@ fn filter_decoded_for_resource_server(
     true
 }
 
-fn active_response(decoded: DecodedAccessToken, token_introspection: Option<String>) -> Response {
-    Json(IntrospectResponse {
+fn active_introspection(
+    decoded: DecodedAccessToken,
+    token_introspection: Option<String>,
+) -> IntrospectResponse {
+    IntrospectResponse {
         active: true,
         sub: Some(decoded.user_id),
         client_id: Some(decoded.client_id),
@@ -418,12 +571,11 @@ fn active_response(decoded: DecodedAccessToken, token_introspection: Option<Stri
         token_format: Some(decoded.token_format),
         act: decoded.act,
         token_introspection,
-    })
-    .into_response()
+    }
 }
 
-fn inactive_response() -> Response {
-    Json(IntrospectResponse {
+fn inactive_introspection() -> IntrospectResponse {
+    IntrospectResponse {
         active: false,
         sub: None,
         client_id: None,
@@ -439,8 +591,7 @@ fn inactive_response() -> Response {
         token_format: None,
         act: None,
         token_introspection: None,
-    })
-    .into_response()
+    }
 }
 
 fn sign_introspection_response<R: Repository>(
@@ -566,6 +717,32 @@ fn optional_vec<T>(value: Vec<T>) -> Option<Vec<T>> {
 mod tests {
     use super::*;
     use axum::http::{HeaderMap, HeaderValue, header::AUTHORIZATION};
+
+    #[test]
+    fn jwt_introspection_requires_an_explicit_accepted_media_type() {
+        let mut headers = HeaderMap::new();
+        assert!(!accepts_introspection_jwt(&headers));
+        headers.append(
+            header::ACCEPT,
+            HeaderValue::from_static("*/*, application/*, application/jwt"),
+        );
+        headers.append(
+            header::ACCEPT,
+            HeaderValue::from_static("application/token-introspection+jwt;q=0"),
+        );
+        headers.append(
+            header::ACCEPT,
+            HeaderValue::from_static(
+                r#"application/json; note="x,application/token-introspection+jwt,y""#,
+            ),
+        );
+        assert!(!accepts_introspection_jwt(&headers));
+        headers.append(
+            header::ACCEPT,
+            HeaderValue::from_static("Application/Token-Introspection+jwt"),
+        );
+        assert!(accepts_introspection_jwt(&headers));
+    }
 
     #[test]
     fn bearer_extractor_rejects_ambiguous_authorization_fields() {

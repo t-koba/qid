@@ -308,7 +308,9 @@ fn cnf_has_usable_sender_key(cnf: &serde_json::Value) -> bool {
     non_empty_string("jkt") || non_empty_string("x5t#S256") || non_empty_string("x5t_s256")
 }
 
-fn require_sender_constraint(
+/// Require a usable confirmation key when the resource server's policy mandates
+/// sender-constrained tokens. The resource server still verifies proof of possession.
+pub fn require_sender_constraint(
     resource_server: &OAuthResourceServerConfig,
     cnf: Option<&serde_json::Value>,
 ) -> QidResult<()> {

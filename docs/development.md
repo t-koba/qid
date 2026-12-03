@@ -287,6 +287,24 @@ When adding a new HTTP route:
 4. Update [http-api.md](http-api.md).
 5. Update config samples if the route requires new config.
 
+## Independent RFC 9701 Introspection Verifier
+
+The Linux test workflow runs qid's RFC 9701 response through a test-only
+resource-server verifier using PyJWT 2.10.1 and cryptography 46.0.3. These pinned
+Python packages are not runtime dependencies. The ignored Rust fixture sends
+active and inactive responses through the actual introspection handler, then
+checks the JWS signature, `typ`, issuer, exact audience, and nested response
+with PyJWT; it also rejects wrong issuer/audience values. To run it locally:
+
+```bash
+python3 -m pip install -r ci/rfc9701-introspection/requirements.txt
+cargo test -p qid-oauth --locked --test token_flows \
+  rfc9701_pinned_pyjwt_resource_server -- --ignored --exact --nocapture
+```
+
+The fixture provides bounded interoperability evidence only when it passes on
+an exact published head; it does not establish complete RFC 9701 conformance.
+
 ## Independent RADIUS UDP Client
 
 The Linux `all-features` CI job uses **pyrad 2.6.0** (BSD-3-Clause) as a

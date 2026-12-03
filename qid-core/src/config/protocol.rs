@@ -424,6 +424,34 @@ impl<'de> Deserialize<'de> for ParConfig {
 pub struct IntrospectionConfig {
     pub enabled: bool,
     pub jwt_response: bool,
+    /// RFC 9701 signing policy for this realm's resource servers.
+    pub signed_response_alg: IntrospectionSigningAlgorithm,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+pub enum IntrospectionSigningAlgorithm {
+    #[default]
+    #[serde(rename = "RS256")]
+    Rs256,
+    #[serde(rename = "ES256")]
+    Es256,
+    #[serde(rename = "EdDSA")]
+    EdDsa,
+}
+
+impl IntrospectionConfig {
+    pub fn supported_signing_algorithm(
+        &self,
+        signer: &dyn crate::jwt::Signer,
+    ) -> Option<&'static str> {
+        let configured = match self.signed_response_alg {
+            IntrospectionSigningAlgorithm::Rs256 => "RS256",
+            IntrospectionSigningAlgorithm::Es256 => "ES256",
+            IntrospectionSigningAlgorithm::EdDsa => "EdDSA",
+        };
+        (self.enabled && self.jwt_response && signer.algorithm() == configured)
+            .then_some(configured)
+    }
 }
 
 impl Default for IntrospectionConfig {
@@ -431,12 +459,16 @@ impl Default for IntrospectionConfig {
         Self {
             enabled: true,
             jwt_response: false,
+            signed_response_alg: IntrospectionSigningAlgorithm::default(),
         }
     }
 }
 
 impl<'de> Deserialize<'de> for IntrospectionConfig {
-    enabled_or_object!(enabled = "default_true"; jwt_response: bool = "bool::default");
+    enabled_or_object!(enabled = "default_true";
+        jwt_response: bool = "bool::default",
+        signed_response_alg: IntrospectionSigningAlgorithm = "IntrospectionSigningAlgorithm::default",
+    );
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

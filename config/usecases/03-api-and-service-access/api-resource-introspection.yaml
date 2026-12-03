@@ -37,6 +37,7 @@ realms:
         introspection:
           enabled: true
           jwt_response: true
+          signed_response_alg: ES256
         revocation: true
         tokens:
           access_token_format: jwt

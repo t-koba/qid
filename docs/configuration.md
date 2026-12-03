@@ -714,6 +714,18 @@ Validation rules:
 | `workload` | SPIFFE, SVID, RATS/EAT, token exchange, CA key reference. |
 | `network_aaa` | RADIUS/TLS/EAP/CAPPORT/CoA/accounting/directory authority. |
 
+### OAuth introspection signing
+
+`realms[].protocols.oauth.introspection.jwt_response` enables the existing
+proprietary `response_format=jwt` representation and the standard signed response
+selected by `Accept: application/token-introspection+jwt`. The standard response
+uses the realm's `signed_response_alg` (`RS256`, `ES256`, or `EdDSA`; default
+`RS256`) and requires it to match the active signer. A mismatch fails closed
+without a JSON fallback, and discovery advertises no signing algorithm until the
+configuration and signer match. DCR does not accept a per-client
+`introspection_signed_response_alg` override; the realm policy controls signing.
+Encryption is not configured or advertised.
+
 An inbound OIDC/social provider's `trusted_audiences` lists extra ID-token
 `aud` values trusted for that provider besides its `client_id`. The
 `client_id` used as the expected audience at the OIDC/social callbacks is

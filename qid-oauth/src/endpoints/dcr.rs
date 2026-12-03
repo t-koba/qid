@@ -30,6 +30,8 @@ pub struct DynamicClientRegistrationRequest {
     pub grant_types: Vec<String>,
     #[serde(default)]
     pub token_endpoint_auth_method: Option<String>,
+    // Recognize this metadata so registration cannot silently discard it.
+    pub introspection_signed_response_alg: Option<String>,
     #[serde(default)]
     pub mtls_certificate_thumbprints: Vec<String>,
     #[serde(default = "qid_core::models::default_client_jwks")]
@@ -593,6 +595,11 @@ fn validate_sector_identifier_uri(uri: &str) -> QidResult<()> {
 fn validate_dynamic_client_metadata(
     req: &DynamicClientRegistrationRequest,
 ) -> QidResult<DynamicClientMetadata> {
+    if req.introspection_signed_response_alg.is_some() {
+        return Err(QidError::BadRequest {
+            message: "introspection_signed_response_alg is set by realm introspection policy, not client registration".to_string(),
+        });
+    }
     let mut redirect_hosts = BTreeSet::new();
     for redirect_uri in &req.redirect_uris {
         redirect_hosts.insert(
@@ -1165,6 +1172,17 @@ mod tests {
             "redirect_uris": [redirect_uri],
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn dcr_rejects_client_introspection_algorithm_overrides() {
+        let req = serde_json::from_value(serde_json::json!({
+            "redirect_uris": ["https://client.example.com/cb"],
+            "introspection_signed_response_alg": "RS256",
+        }))
+        .unwrap();
+        let error = validate_dynamic_client_metadata(&req).unwrap_err();
+        assert!(error.message().contains("realm introspection policy"));
     }
 
     #[test]

@@ -1,0 +1,3 @@
+# Test-only independent JWT resource-server verifier; not a qid runtime dependency.
+PyJWT==2.10.1
+cryptography==46.0.3

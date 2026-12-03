@@ -346,6 +346,17 @@ fn oauth_authorization_server_response<R: Repository>(
             "introspection_endpoint".to_string(),
             json!(format!("{}{}", base, state.paths.introspect)),
         );
+        if let Some(algorithm) = realm
+            .protocols
+            .oauth
+            .introspection
+            .supported_signing_algorithm(state.signer.as_ref())
+        {
+            metadata.insert(
+                "introspection_signing_alg_values_supported".to_string(),
+                json!([algorithm]),
+            );
+        }
     }
     if oauth.is_some_and(|o| o.revocation.enabled) {
         metadata.insert(

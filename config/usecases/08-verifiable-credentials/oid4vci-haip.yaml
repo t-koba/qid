@@ -79,6 +79,7 @@ realms:
         introspection:
           enabled: true
           jwt_response: true
+          signed_response_alg: ES256
         par:
           enabled: true
         rar:

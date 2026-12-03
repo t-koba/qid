@@ -142,6 +142,28 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: bash ci/radius-v11-pyrad2/test.sh
 
+  oauth-introspection-rfc9701-peer:
+    name: OAuth RFC 9701 PyJWT Resource Server
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Fetch Rust dependencies for the offline test step
+        run: cargo fetch --locked
+      # PyJWT and cryptography are pinned test-only resource-server tools;
+      # neither is a qid runtime dependency.
+      - name: Install the pinned independent JWT verifier
+        run: python3 -m pip install -r ci/rfc9701-introspection/requirements.txt
+      - name: Verify RFC 9701 introspection responses with PyJWT
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test -p qid-oauth --locked --offline --test token_flows rfc9701_pinned_pyjwt_resource_server -- --ignored --exact --nocapture
+
   postgres-push:
     name: PostgreSQL Push Storage
     runs-on: ubuntu-latest

@@ -12,7 +12,7 @@ use p256::{
     pkcs8::DecodePrivateKey,
 };
 use qid_core::{
-    config::{OAuthResourceServerConfig, QidConfig},
+    config::{IntrospectionSigningAlgorithm, OAuthResourceServerConfig, QidConfig},
     jwt::{Audience, JwtClaims},
     models::{
         AccessToken, Admin, AdminElevation, Client, ClientType, ParRequest, PasswordCredential,
@@ -815,6 +815,52 @@ async fn discovery_metadata_hides_disabled_oauth_endpoints() {
     assert!(openid.get("registration_endpoint").is_none());
     assert_eq!(openid["backchannel_logout_supported"], true);
     assert_eq!(openid["frontchannel_logout_supported"], true);
+}
+
+#[tokio::test]
+async fn discovery_advertises_only_the_enabled_introspection_signing_algorithm() {
+    let (_, template) = setup().await;
+    let key = generate_es256("introspection-discovery-test").unwrap();
+    let signer = Arc::new(LocalSigner::from_ec_pem(&key.kid, key.private_pem.as_bytes()).unwrap());
+    let jwks = serde_json::json!({"keys": [key.public_jwk]});
+    for (enabled, signed_response_alg, expected) in [
+        (false, IntrospectionSigningAlgorithm::Es256, None),
+        (true, IntrospectionSigningAlgorithm::Rs256, None),
+        (
+            true,
+            IntrospectionSigningAlgorithm::Es256,
+            Some(serde_json::json!(["ES256"])),
+        ),
+    ] {
+        let mut config = template.config.clone();
+        let introspection = &mut config.realms[0].protocols.oauth.introspection;
+        introspection.jwt_response = enabled;
+        introspection.signed_response_alg = signed_response_alg;
+        let state = Arc::new(
+            SharedState::new(config, template.repo.clone(), signer.clone(), jwks.clone()).unwrap(),
+        );
+        let app = qid_oidc::routes(&state.paths).with_state(state.clone());
+        let metadata = get_json(
+            app,
+            &state.paths.well_known_oauth_authorization_server,
+            None,
+        )
+        .await;
+        assert_eq!(
+            metadata.get("introspection_signing_alg_values_supported"),
+            expected.as_ref()
+        );
+        assert!(
+            metadata
+                .get("introspection_encryption_alg_values_supported")
+                .is_none()
+        );
+        assert!(
+            metadata
+                .get("introspection_encryption_enc_values_supported")
+                .is_none()
+        );
+    }
 }
 
 #[tokio::test]

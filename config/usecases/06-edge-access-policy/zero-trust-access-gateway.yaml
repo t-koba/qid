@@ -43,6 +43,7 @@ realms:
         introspection:
           enabled: true
           jwt_response: true
+          signed_response_alg: ES256
         tokens:
           access_token_format: jwt
           access_token_ttl_seconds: 180

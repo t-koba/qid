@@ -110,6 +110,30 @@ single serialization; schedule
 [`qid-worker push-cleanup`](operations.md#push-and-protocol-state-cleanup)
 for idle cleanup of any remainder.
 
+#### Pairwise client registration
+
+DCR `POST` and management `PUT` with `subject_type: pairwise` require an
+entry for the exact `client_id` in that realm's
+[`pairwise_sector_memberships`](configuration.md#realms). A new pairwise
+registration should supply its preconfigured client ID. The host-only
+binding must match the host of `sector_identifier_uri` if supplied, otherwise
+of the first entry in `redirect_uris`. If neither is supplied, the client ID
+itself must equal the configured host. A missing or mismatched binding returns
+HTTP 400. Sharing a sector requires a separate entry for each client ID;
+matching another client's sector URI or redirect host is not enough.
+
+A supplied `sector_identifier_uri` is syntax-checked as an HTTPS URL with a
+host, and is required for pairwise clients with multiple redirect hosts. qid
+never fetches the URI or checks its redirect list. The URI is not proof of
+host control or membership. Use protected DCR and restrict who can register
+preconfigured client IDs: a binding does not authenticate the party requesting
+that ID.
+
+Authorization-code and CIBA token issuance fail closed for existing pairwise
+clients whose binding is missing or no longer matches their metadata. Only
+the configured host is used to derive the pairwise subject. Public subjects
+are unaffected.
+
 ### Token and pushed authorization requests
 
 Every response from the token endpoint, successful or erroneous, carries

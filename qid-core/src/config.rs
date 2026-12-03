@@ -5,7 +5,7 @@ use figment::{
     providers::{Env, Format, Toml},
 };
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// YAML provider backed by `serde-saphyr`, configured to preserve the scalar
@@ -1352,6 +1352,10 @@ pub struct RealmConfig {
     /// issue pairwise subjects; public subjects are unaffected.
     #[serde(default)]
     pub pairwise_subject_secret: Option<PairwiseSubjectSecret>,
+    /// Trusted mapping from exact client ID to canonical sector host. Empty
+    /// by default; each client that uses pairwise subjects must be listed.
+    #[serde(default)]
+    pub pairwise_sector_memberships: HashMap<String, String>,
     #[serde(default)]
     pub display_name: Option<String>,
     #[serde(default)]
@@ -1582,6 +1586,29 @@ impl RealmConfig {
                     self.id, PAIRWISE_SUBJECT_SECRET_MIN_BYTES
                 ),
             });
+        }
+        for (client_id, host) in &self.pairwise_sector_memberships {
+            if client_id.is_empty()
+                || client_id.trim() != client_id
+                || client_id
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(QidError::Config {
+                    message: format!(
+                        "realm {} pairwise_sector_memberships has an invalid client ID",
+                        self.id
+                    ),
+                });
+            }
+            if !url::Host::parse(host).is_ok_and(|parsed| parsed.to_string() == *host) {
+                return Err(QidError::Config {
+                    message: format!(
+                        "realm {} pairwise_sector_memberships entry for {client_id:?} must be a canonical host",
+                        self.id
+                    ),
+                });
+            }
         }
         if self
             .policy

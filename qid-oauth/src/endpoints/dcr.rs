@@ -366,6 +366,7 @@ pub async fn dynamic_client_registration<R: Repository>(
             .clone(),
         require_pushed_authorization_requests: req.require_pushed_authorization_requests,
     };
+    super::error_response_or_return!(validate_pairwise_membership(&state, &client));
     let served_realm_ids: Vec<RealmId> = state
         .config
         .realms
@@ -555,6 +556,18 @@ fn validate_registered_redirect_uri(uri: &str, field: &str) -> QidResult<url::Ur
             message: format!("{field} {uri} must use https except loopback http"),
         }),
     }
+}
+
+fn validate_pairwise_membership<R: Repository>(
+    state: &SharedState<R>,
+    client: &Client,
+) -> QidResult<()> {
+    let realm = super::token::oauth_realm_config(state, &client.realm_id)?;
+    super::trusted_pairwise_sector(realm, client)
+        .map(|_| ())
+        .map_err(|reason| QidError::BadRequest {
+            message: reason.to_string(),
+        })
 }
 
 /// OIDC Core §8.1 requires a sector URI for pairwise clients with redirect
@@ -953,6 +966,7 @@ async fn apply_management_update<R: Repository>(
             .clone(),
         require_pushed_authorization_requests: req.require_pushed_authorization_requests,
     };
+    validate_pairwise_membership(state, &updated)?;
     state
         .repo
         .update_client(&updated)

@@ -257,26 +257,23 @@ pub fn compute_pairwise_identifier(
     URL_SAFE_NO_PAD.encode(&result[..16])
 }
 
-/// Resolve the sector identifier for a client per OIDC Core §8.1.
-///
-/// Priority:
-/// 1. Host from `sector_identifier_uri`
-/// 2. Host from first `redirect_uri`
-/// 3. `client_id`
-pub fn sector_identifier_for_client(client: &crate::models::Client) -> String {
-    if let Some(uri) = &client.sector_identifier_uri
-        && let Ok(parsed) = url::Url::parse(uri)
-        && let Some(host) = parsed.host_str()
-    {
-        return host.to_string();
+/// Derive the effective sector from client metadata, not a trusted binding.
+/// Use the sector URI host if supplied, otherwise the first redirect URI
+/// host, otherwise the client ID. A supplied URI without a usable host
+/// cannot fall back to a different source.
+pub fn sector_identifier_for_client(client: &crate::models::Client) -> Option<String> {
+    let uri = match &client.sector_identifier_uri {
+        Some(uri) => uri,
+        None => match client.redirect_uris.first() {
+            Some(uri) => uri,
+            None => return Some(client.client_id.clone()),
+        },
+    };
+    let parsed = url::Url::parse(uri).ok()?;
+    if client.sector_identifier_uri.is_some() && parsed.scheme() != "https" {
+        return None;
     }
-    if let Some(uri) = client.redirect_uris.first()
-        && let Ok(parsed) = url::Url::parse(uri)
-        && let Some(host) = parsed.host_str()
-    {
-        return host.to_string();
-    }
-    client.client_id.clone()
+    parsed.host_str().map(str::to_owned)
 }
 
 /// Constant-time equality using `subtle::ConstantTimeEq`.

@@ -6,7 +6,7 @@ use axum::{
     Router,
     routing::{get, post},
 };
-use qid_core::config::{OAuthProtocolConfig, TokenTtlConfig};
+use qid_core::config::{OAuthProtocolConfig, RealmConfig, TokenTtlConfig};
 use qid_core::error::{QidError, QidResult};
 use qid_core::models::Client;
 use qid_core::tenant::RealmId;
@@ -24,6 +24,25 @@ macro_rules! error_response_or_return {
     };
 }
 pub(crate) use error_response_or_return;
+
+/// Return only the configured sector, after checking that client metadata
+/// agrees with it. Non-pairwise subjects do not need a binding.
+fn trusted_pairwise_sector<'a>(
+    realm: &'a RealmConfig,
+    client: &Client,
+) -> Result<Option<&'a str>, &'static str> {
+    if client.subject_type.as_deref() != Some("pairwise") {
+        return Ok(None);
+    }
+    let sector = realm
+        .pairwise_sector_memberships
+        .get(&client.client_id)
+        .ok_or("pairwise_sector_memberships must bind this pairwise client")?;
+    if qid_core::sector_identifier_for_client(client).as_deref() != Some(sector.as_str()) {
+        return Err("client metadata does not match the sector in pairwise_sector_memberships");
+    }
+    Ok(Some(sector))
+}
 
 /// Add OAuth endpoint routes with configurable paths.
 pub fn routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<SharedState<R>>> {

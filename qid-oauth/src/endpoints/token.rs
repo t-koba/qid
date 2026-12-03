@@ -1605,16 +1605,20 @@ fn token_endpoint_url_for_realm<R: Repository>(state: &SharedState<R>, realm_id:
 }
 
 /// Resolve the pairwise `sub` override for a client, if it uses pairwise
-/// subjects. A realm without a configured secret fails closed rather than
-/// deriving a PPID from the public issuer.
+/// subjects. Issuance requires both the realm secret and a trusted sector
+/// binding that matches the client metadata.
 pub(super) fn pairwise_sub_override(
     realm: &qid_core::config::RealmConfig,
     client: &Client,
     user_id: &str,
 ) -> QidResult<Option<String>> {
-    if client.subject_type.as_deref() != Some("pairwise") {
+    let Some(sector) =
+        super::trusted_pairwise_sector(realm, client).map_err(|reason| QidError::Config {
+            message: format!("realm {}: {reason}", realm.id),
+        })?
+    else {
         return Ok(None);
-    }
+    };
     let secret = realm
         .pairwise_subject_secret
         .as_ref()
@@ -1635,7 +1639,7 @@ pub(super) fn pairwise_sub_override(
     }
     Ok(Some(qid_core::compute_pairwise_sub(
         user_id,
-        &qid_core::sector_identifier_for_client(client),
+        sector,
         &realm.issuer,
         secret.as_bytes(),
     )))

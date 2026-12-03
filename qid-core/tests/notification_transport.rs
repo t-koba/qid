@@ -59,6 +59,7 @@ fn test_state() -> qid_core::state::SharedState<()> {
         realms: vec![RealmConfig {
             client_callback_destinations: Default::default(),
             pairwise_subject_secret: None,
+            pairwise_sector_memberships: Default::default(),
 
             id: "corp".to_string(),
             issuer: "https://id.example.com/realms/corp".to_string(),

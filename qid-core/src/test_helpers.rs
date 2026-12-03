@@ -33,6 +33,7 @@ pub fn test_config() -> QidConfig {
         realms: vec![RealmConfig {
             client_callback_destinations: Default::default(),
             pairwise_subject_secret: None,
+            pairwise_sector_memberships: Default::default(),
 
             id: "test".to_string(),
             issuer: "https://id.example.com".to_string(),

@@ -21,6 +21,7 @@ fn minimal_config() -> QidConfig {
         realms: vec![RealmConfig {
             client_callback_destinations: Default::default(),
             pairwise_subject_secret: None,
+            pairwise_sector_memberships: Default::default(),
 
             id: "corp".to_string(),
             issuer: "https://id.example.com/realms/corp".to_string(),
@@ -670,6 +671,7 @@ fn test_minimal_config_validation() {
         realms: vec![RealmConfig {
             client_callback_destinations: Default::default(),
             pairwise_subject_secret: None,
+            pairwise_sector_memberships: Default::default(),
 
             id: "corp".to_string(),
             issuer: "https://id.example.com/realms/corp".to_string(),
@@ -1007,6 +1009,7 @@ fn test_duplicate_realm_rejected() {
             RealmConfig {
                 client_callback_destinations: Default::default(),
                 pairwise_subject_secret: None,
+                pairwise_sector_memberships: Default::default(),
 
                 id: "corp".to_string(),
                 issuer: "https://id.example.com/realms/corp".to_string(),
@@ -1022,6 +1025,7 @@ fn test_duplicate_realm_rejected() {
             RealmConfig {
                 client_callback_destinations: Default::default(),
                 pairwise_subject_secret: None,
+                pairwise_sector_memberships: Default::default(),
 
                 id: "corp".to_string(),
                 issuer: "https://id.example.com/realms/corp".to_string(),
@@ -1092,6 +1096,7 @@ fn test_issuer_url_validation() {
         realms: vec![RealmConfig {
             client_callback_destinations: Default::default(),
             pairwise_subject_secret: None,
+            pairwise_sector_memberships: Default::default(),
 
             id: "test".to_string(),
             issuer: "not-a-valid-url".to_string(),
@@ -1159,6 +1164,7 @@ fn multi_realm_issuer_must_match_realm_scoped_discovery_route() {
     config.realms.push(RealmConfig {
         client_callback_destinations: Default::default(),
         pairwise_subject_secret: None,
+        pairwise_sector_memberships: Default::default(),
 
         id: "retail".to_string(),
         issuer: "https://retail.example.com".to_string(),
@@ -1200,6 +1206,7 @@ fn ops_config_rejects_incomplete_cache_and_multi_region() {
         realms: vec![RealmConfig {
             client_callback_destinations: Default::default(),
             pairwise_subject_secret: None,
+            pairwise_sector_memberships: Default::default(),
 
             id: "corp".to_string(),
             issuer: "https://id.example.com/realms/corp".to_string(),
@@ -1834,6 +1841,7 @@ fn saml_service_provider_config_validates_trust_material() {
         realms: vec![RealmConfig {
             client_callback_destinations: Default::default(),
             pairwise_subject_secret: None,
+            pairwise_sector_memberships: Default::default(),
 
             id: "corp".to_string(),
             issuer: "https://id.example.com/realms/corp".to_string(),
@@ -1916,6 +1924,7 @@ fn saml_service_provider_config_rejects_duplicates_and_missing_encryption() {
         realms: vec![RealmConfig {
             client_callback_destinations: Default::default(),
             pairwise_subject_secret: None,
+            pairwise_sector_memberships: Default::default(),
 
             id: "corp".to_string(),
             issuer: "https://id.example.com/realms/corp".to_string(),
@@ -5024,7 +5033,7 @@ fn pairwise_subject_secret_requires_32_bytes_and_redacts_debug() {
 }
 
 #[test]
-fn pairwise_subject_secret_defaults_to_absent_in_config_files() {
+fn pairwise_config_files_accept_explicit_sharing_and_default_to_unset() {
     let secret = "0123456789abcdef0123456789abcdef";
     let path = temp_config_path("pairwise.yaml");
     std::fs::write(
@@ -5038,6 +5047,9 @@ realms:
   - id: corp
     issuer: "https://id.example.com/realms/corp"
     pairwise_subject_secret: "{secret}"
+    pairwise_sector_memberships:
+      rp-one: shared.example.com
+      rp-two: shared.example.com
 "#
         ),
     )
@@ -5050,6 +5062,14 @@ realms:
             .expect("configured secret")
             .as_bytes(),
         secret.as_bytes()
+    );
+
+    assert_eq!(
+        parsed.realms[0].pairwise_sector_memberships,
+        HashMap::from([
+            ("rp-one".into(), "shared.example.com".into()),
+            ("rp-two".into(), "shared.example.com".into()),
+        ])
     );
 
     std::fs::write(
@@ -5066,6 +5086,33 @@ realms:
     .expect("write config without pairwise secret");
     let parsed = QidConfig::from_file(path.to_str().unwrap()).expect("parse config without secret");
     assert!(parsed.realms[0].pairwise_subject_secret.is_none());
+    assert!(parsed.realms[0].pairwise_sector_memberships.is_empty());
+}
+
+#[test]
+fn pairwise_sector_memberships_reject_invalid_client_ids_and_noncanonical_hosts() {
+    let mut config = minimal_config();
+    for (client_id, host, diagnostic) in [
+        ("", "rp.example.com", "invalid client ID"),
+        (" rp", "rp.example.com", "invalid client ID"),
+        ("rp\u{2003}one", "rp.example.com", "invalid client ID"),
+        ("rp\u{7f}", "rp.example.com", "invalid client ID"),
+        ("rp", "", "canonical host"),
+        ("rp", "https://rp.example.com", "canonical host"),
+        ("rp", "rp.example.com/callback", "canonical host"),
+        ("rp", "rp.example.com:443", "canonical host"),
+        ("rp", "RP.example.com", "canonical host"),
+        ("rp", "127.1", "canonical host"),
+    ] {
+        config.realms[0].pairwise_sector_memberships =
+            HashMap::from([(client_id.into(), host.into())]);
+        let error = config.validate().unwrap_err();
+        assert!(
+            matches!(error, QidError::Config { message }
+            if message.contains("pairwise_sector_memberships") && message.contains(diagnostic)),
+            "expected rejection of {client_id:?} -> {host:?}"
+        );
+    }
 }
 
 #[test]

@@ -8818,112 +8818,340 @@ async fn dpop_only_cnf_still_accepts_valid_proof() {
 
 const PAIRWISE_TEST_SECRET: &str = "0123456789abcdef0123456789abcdef";
 
-/// Redeem an authorization code with the seeded public client, optionally
-/// marked as a pairwise client with a sector identifier.
-async fn pairwise_code_token(
-    config: QidConfig,
-    pairwise: bool,
-    sector: Option<&str>,
-) -> (axum::response::Response, Arc<SharedState<SqlRepository>>) {
-    let (app, token_path, state) = setup_with_config(config).await;
-    if pairwise {
-        let mut client = state
-            .repo
-            .get_client_by_client_id(&RealmId::from("test"), "test-client")
-            .await
-            .unwrap()
-            .unwrap();
-        client.subject_type = Some("pairwise".to_string());
-        client.sector_identifier_uri = sector.map(|host| format!("https://{host}/callback"));
-        state.repo.update_client(&client).await.unwrap();
-    }
+const PAIRWISE_USER: &str = "pairwise-user";
+const PAIRWISE_REDIRECT: &str = "https://app.example.com/callback";
+
+async fn pairwise_code_app(config: QidConfig) -> (Router, Arc<SharedState<SqlRepository>>) {
+    let (app, _, state) = setup_with_config(config).await;
+    state
+        .repo
+        .create_user(&User {
+            id: PAIRWISE_USER.into(),
+            realm_id: "test".into(),
+            email: Some("pairwise-user@example.com".into()),
+            email_verified: true,
+            display_name: None,
+            failed_login_attempts: 0,
+            locked_until: None,
+            org: None,
+        })
+        .await
+        .unwrap();
+    (app, state)
+}
+
+async fn redeem_pairwise_code(
+    app: &Router,
+    state: &SharedState<SqlRepository>,
+    client_id: &str,
+) -> axum::response::Response {
+    let code = format!("pairwise-code-{client_id}");
     let verifier = "9102a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8";
-    create_user_with_code(
-        &state,
-        "pairwise-user",
-        "pairwise-code",
-        verifier,
-        vec!["openid".to_string()],
-        None,
-        None,
-        vec![],
-        vec![],
-    )
-    .await;
-    let response = post_form(
-        app,
-        &token_path,
+    state
+        .repo
+        .create_authorization_code(&AuthorizationCode {
+            code_hash: util::sha256_base64url(&code),
+            client_id: client_id.into(),
+            user_id: PAIRWISE_USER.into(),
+            realm_id: "test".into(),
+            redirect_uri: PAIRWISE_REDIRECT.into(),
+            state: None,
+            nonce: None,
+            auth_time: None,
+            acr: None,
+            amr: vec![],
+            code_challenge: Some(util::sha256_base64url(verifier)),
+            code_challenge_method: Some("S256".into()),
+            scopes: vec!["openid".into()],
+            resource: vec![],
+            authorization_details: None,
+            expires_at: util::now_seconds() + 300,
+            used: false,
+            created_at: util::now_seconds(),
+            session_id: None,
+        })
+        .await
+        .unwrap();
+    post_form(
+        app.clone(),
+        &state.paths.token,
         format!(
-            "grant_type=authorization_code&code=pairwise-code&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback&client_id=test-client&code_verifier={verifier}"
+            "grant_type=authorization_code&code={code}&redirect_uri={}&client_id={client_id}&code_verifier={verifier}",
+            urlencoding::encode(PAIRWISE_REDIRECT),
         ),
     )
-    .await;
+    .await
+}
+
+/// Persist metadata directly to exercise issuance independently of DCR.
+async fn persisted_subject_code_token(
+    config: QidConfig,
+    subject_type: &str,
+    sector_uri: Option<&str>,
+) -> (axum::response::Response, Arc<SharedState<SqlRepository>>) {
+    let (app, state) = pairwise_code_app(config).await;
+    let mut client = state
+        .repo
+        .get_client_by_client_id(&RealmId::from("test"), "test-client")
+        .await
+        .unwrap()
+        .unwrap();
+    client.subject_type = Some(subject_type.into());
+    client.sector_identifier_uri = sector_uri.map(str::to_owned);
+    state.repo.update_client(&client).await.unwrap();
+    let response = redeem_pairwise_code(&app, &state, &client.client_id).await;
     (response, state)
 }
 
 #[tokio::test]
-async fn pairwise_client_without_realm_secret_fails_closed_at_token_issuance() {
+async fn persisted_pairwise_client_fails_closed_without_a_matching_binding_and_secret() {
+    for (binding, sector_uri, secret, diagnostic) in [
+        (
+            Some("rp.example.com"),
+            "https://rp.example.com/sector.json",
+            None,
+            "pairwise_subject_secret",
+        ),
+        (
+            None,
+            "https://rp.example.com/sector.json",
+            Some(PAIRWISE_TEST_SECRET),
+            "must bind this pairwise client",
+        ),
+        (
+            Some("app.example.com"),
+            "https://rp.example.com/sector.json",
+            Some(PAIRWISE_TEST_SECRET),
+            "does not match",
+        ),
+        (
+            Some("app.example.com"),
+            "invalid-sector-uri",
+            Some(PAIRWISE_TEST_SECRET),
+            "does not match",
+        ),
+    ] {
+        let mut config = test_helpers::test_config();
+        if let Some(host) = binding {
+            config.realms[0]
+                .pairwise_sector_memberships
+                .insert("test-client".into(), host.into());
+        }
+        config.realms[0].pairwise_subject_secret =
+            secret.map(qid_core::config::PairwiseSubjectSecret::new);
+        let (response, state) =
+            persisted_subject_code_token(config, "pairwise", Some(sector_uri)).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = json_body(response).await;
+        assert!(
+            body["error"].as_str().unwrap().contains(diagnostic),
+            "{body}"
+        );
+        assert!(body.get("access_token").is_none());
+        assert!(body.get("id_token").is_none());
+        assert!(
+            state
+                .repo
+                .list_token_families("test", Some(PAIRWISE_USER), None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn public_subject_does_not_require_a_pairwise_binding_or_secret() {
     let (response, state) =
-        pairwise_code_token(test_helpers::test_config(), true, Some("rp.example.com")).await;
-    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        persisted_subject_code_token(test_helpers::test_config(), "public", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
     let body = json_body(response).await;
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .contains("pairwise_subject_secret"),
-        "failure must name the missing realm field: {body}"
-    );
-    assert!(body.get("access_token").is_none());
-    assert!(body.get("id_token").is_none());
-    assert!(
-        state
+    let claims = decode_claims(&state, body["id_token"].as_str().unwrap());
+    assert_eq!(claims.sub.as_deref(), Some(PAIRWISE_USER));
+}
+
+#[tokio::test]
+async fn dynamic_client_registration_checks_pairwise_binding_on_create_and_update() {
+    let mut config = test_helpers::test_config();
+    let realm = &mut config.realms[0];
+    realm.protocols.oauth.dynamic_client_registration.enabled = true;
+    realm.pairwise_sector_memberships = HashMap::from([
+        ("dcr-owner".into(), "owner.example.com".into()),
+        ("dcr-other".into(), "app.example.com".into()),
+    ]);
+    let (app, _, state) = setup_with_config(config).await;
+    let iat = dcr_iat(&state, "enrollment");
+    let path = &state.paths.dynamic_client_registration;
+    let metadata = |client_id: &str, redirect_uris: &[&str], sector_uri: Option<&str>| {
+        serde_json::json!({
+            "client_id": client_id,
+            "subject_type": "pairwise",
+            "token_endpoint_auth_method": "none",
+            "redirect_uris": redirect_uris,
+            "sector_identifier_uri": sector_uri,
+        })
+        .to_string()
+    };
+    for (client_id, attempts) in [
+        (
+            "Dcr-owner",
+            vec![(
+                vec![PAIRWISE_REDIRECT],
+                Some("https://owner.example.com/sector.json"),
+                "must bind this pairwise client",
+            )],
+        ),
+        (
+            "dcr-other",
+            vec![
+                (
+                    vec![PAIRWISE_REDIRECT],
+                    Some("https://owner.example.com/sector.json"),
+                    "does not match",
+                ),
+                (
+                    vec![PAIRWISE_REDIRECT],
+                    Some("http://app.example.com/sector.json"),
+                    "must use https",
+                ),
+                (
+                    vec![PAIRWISE_REDIRECT, "https://owner.example.com/callback"],
+                    None,
+                    "multiple redirect URI hosts",
+                ),
+            ],
+        ),
+    ] {
+        for (redirects, sector, diagnostic) in &attempts {
+            let response = dcr_register(
+                &app,
+                path,
+                Some(&iat),
+                &metadata(client_id, redirects, *sector),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = json_body(response).await;
+            assert!(
+                body["error"].as_str().unwrap().contains(*diagnostic),
+                "{body}"
+            );
+        }
+        let response = dcr_register(&app, path, Some(&iat), &dcr_metadata(client_id)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let registered = json_body(response).await;
+        let rat = registered["registration_access_token"].as_str().unwrap();
+        let management_path = state
+            .paths
+            .dynamic_client_registration_management
+            .replace(":client_id", client_id);
+        let put = |body: String| {
+            Request::builder()
+                .method(Method::PUT)
+                .uri(&management_path)
+                .header("Authorization", format!("Bearer {rat}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        for (redirects, sector, diagnostic) in &attempts {
+            let response = app
+                .clone()
+                .oneshot(put(metadata(client_id, redirects, *sector)))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = json_body(response).await;
+            assert!(
+                body["error"].as_str().unwrap().contains(*diagnostic),
+                "{body}"
+            );
+        }
+        let stored = state
             .repo
-            .list_token_families("test", Some("pairwise-user"), None)
+            .get_client_by_client_id(&RealmId::from("test"), client_id)
             .await
             .unwrap()
-            .is_empty(),
-        "no token family may be issued without a pairwise secret"
-    );
+            .unwrap();
+        assert!(stored.subject_type.is_none());
+        if client_id == "dcr-other" {
+            let response = app
+                .clone()
+                .oneshot(put(metadata(client_id, &[PAIRWISE_REDIRECT], None)))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(json_body(response).await["subject_type"], "pairwise");
+        }
+    }
 }
 
 #[tokio::test]
-async fn public_client_does_not_require_a_pairwise_secret() {
-    let (response, state) = pairwise_code_token(test_helpers::test_config(), false, None).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = json_body(response).await;
-    let claims = decode_claims(&state, body["id_token"].as_str().unwrap());
-    assert_eq!(claims.sub.as_deref(), Some("pairwise-user"));
-}
-
-#[tokio::test]
-async fn pairwise_subject_at_token_issuance_is_keyed_by_the_realm_secret() {
+async fn dynamic_client_registration_explicit_pairwise_members_share_the_keyed_subject() {
     let mut config = test_helpers::test_config();
-    config.realms[0].pairwise_subject_secret = Some(qid_core::config::PairwiseSubjectSecret::new(
+    let realm = &mut config.realms[0];
+    realm.protocols.oauth.dynamic_client_registration.enabled = true;
+    realm.pairwise_subject_secret = Some(qid_core::config::PairwiseSubjectSecret::new(
         PAIRWISE_TEST_SECRET,
     ));
-    let (response, state) = pairwise_code_token(config, true, Some("rp.example.com")).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = json_body(response).await;
-    let claims = decode_claims(&state, body["id_token"].as_str().unwrap());
+    realm.pairwise_sector_memberships = HashMap::from([
+        ("dcr-member-one".into(), "app.example.com".into()),
+        ("dcr-member-two".into(), "app.example.com".into()),
+    ]);
+    let (app, state) = pairwise_code_app(config).await;
+    let iat = dcr_iat(&state, "enrollment");
     let expected = qid_core::compute_pairwise_sub(
-        "pairwise-user",
-        "rp.example.com",
+        PAIRWISE_USER,
+        "app.example.com",
         &state.config.realms[0].issuer,
         PAIRWISE_TEST_SECRET.as_bytes(),
     );
-    assert_eq!(claims.sub.as_deref(), Some(expected.as_str()));
-    assert_ne!(claims.sub.as_deref(), Some("pairwise-user"));
+    for (client_id, redirects, sector_uri) in [
+        ("dcr-member-one", vec![PAIRWISE_REDIRECT], None),
+        (
+            "dcr-member-two",
+            vec!["https://other.example.com/callback", PAIRWISE_REDIRECT],
+            Some("https://app.example.com/sector.json"),
+        ),
+    ] {
+        let registration = dcr_register(
+            &app,
+            &state.paths.dynamic_client_registration,
+            Some(&iat),
+            &serde_json::json!({
+                "client_id": client_id,
+                "subject_type": "pairwise",
+                "token_endpoint_auth_method": "none",
+                "redirect_uris": redirects,
+                "sector_identifier_uri": sector_uri,
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(registration.status(), StatusCode::OK);
+        let response = redeem_pairwise_code(&app, &state, client_id).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        let claims = decode_claims(&state, body["id_token"].as_str().unwrap());
+        assert_eq!(claims.sub.as_deref(), Some(expected.as_str()));
+        assert_ne!(claims.sub.as_deref(), Some(PAIRWISE_USER));
+    }
 }
 
 async fn pairwise_ciba_token(
     secret: Option<&str>,
+    binding: Option<&str>,
 ) -> (axum::response::Response, Arc<SharedState<SqlRepository>>) {
     let mut config = test_helpers::test_config();
     config.realms[0].protocols.oauth.ciba.enabled = true;
     if let Some(secret) = secret {
         config.realms[0].pairwise_subject_secret =
             Some(qid_core::config::PairwiseSubjectSecret::new(secret));
+    }
+    if let Some(host) = binding {
+        config.realms[0]
+            .pairwise_sector_memberships
+            .insert("ciba-client".into(), host.into());
     }
     let (app, token_path, state) = setup_with_config(config).await;
     let mut client = state
@@ -8981,28 +9209,45 @@ async fn pairwise_ciba_token(
 }
 
 #[tokio::test]
-async fn ciba_pairwise_client_requires_the_realm_secret() {
-    let (denied, state) = pairwise_ciba_token(None).await;
-    assert_eq!(denied.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let body = json_body(denied).await;
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .contains("pairwise_subject_secret")
-    );
-    assert!(
-        !state
-            .repo
-            .get_backchannel_authentication_grant(&util::sha256_base64url("ciba-pairwise-request"))
-            .await
-            .unwrap()
-            .unwrap()
-            .consumed,
-        "missing secret must not consume the grant"
-    );
+async fn ciba_pairwise_issuance_requires_a_matching_binding_and_secret() {
+    for (secret, binding, diagnostic) in [
+        (None, Some("rp.example.com"), "pairwise_subject_secret"),
+        (
+            Some(PAIRWISE_TEST_SECRET),
+            None,
+            "must bind this pairwise client",
+        ),
+        (
+            Some(PAIRWISE_TEST_SECRET),
+            Some("other.example.com"),
+            "does not match",
+        ),
+    ] {
+        let (denied, state) = pairwise_ciba_token(secret, binding).await;
+        assert_eq!(denied.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = json_body(denied).await;
+        assert!(
+            body["error"].as_str().unwrap().contains(diagnostic),
+            "{body}"
+        );
+        assert!(body.get("access_token").is_none());
+        assert!(body.get("id_token").is_none());
+        assert!(
+            !state
+                .repo
+                .get_backchannel_authentication_grant(&util::sha256_base64url(
+                    "ciba-pairwise-request"
+                ))
+                .await
+                .unwrap()
+                .unwrap()
+                .consumed,
+            "pairwise configuration failure must not consume the grant"
+        );
+    }
 
-    let (issued, state) = pairwise_ciba_token(Some(PAIRWISE_TEST_SECRET)).await;
+    let (issued, state) =
+        pairwise_ciba_token(Some(PAIRWISE_TEST_SECRET), Some("rp.example.com")).await;
     assert_eq!(issued.status(), StatusCode::OK);
     let body = json_body(issued).await;
     let claims = decode_claims(&state, body["id_token"].as_str().unwrap());

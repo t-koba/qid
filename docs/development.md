@@ -88,6 +88,24 @@ fail the reporter instead of producing incomplete evidence. Capture and reportin
 run in the same test step; Cargo failures remain failures, and its captured output is
 removed after reporting. CSV artifacts use the repository's default retention.
 
+The Windows `build-test` job also uploads one
+`windows-build-test-phases-<run-id>-<attempt>` JSON artifact from those same
+commands. `build_cargo_finished_seconds` comes from the successful build's Cargo
+`Finished` line. `build_command_wall_seconds` times the build and its `tee`
+capture. `test_command_wall_seconds` measures the serial Cargo test command and its
+`tee` capture, not the subsequent CSV report, Actions step startup or exit trap.
+The shell reports wall times to millisecond precision.
+`test_binary_sum_seconds` and `test_binary_count` aggregate the durations and
+rows in the same job's test-binary CSV; they exclude doc tests and do not measure
+test compilation or process startup. The sum is not the test command wall time.
+
+Missing or unusable measurements are `null`, including a skipped command or an
+unavailable CSV. Runner setup and cleanup are always `null`; no phase is inferred
+from job totals. A failed Cargo or `tee` status stays a failure. The JSON contains
+only timings and counts, never raw logs, paths or names. The temporary build log
+is removed at step exit. Artifact uploads and other runner overhead are not
+measured, and an interrupted run may not reach the upload.
+
 Reporter tests (stdlib only):
 
 ```sh

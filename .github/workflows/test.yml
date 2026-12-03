@@ -36,39 +36,100 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Build workspace
+        id: workspace-build
+        shell: bash
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo build --workspace --all-targets --locked
+        run: |
+          build_workspace() { cargo build --workspace --all-targets --locked; }
+          if [[ "$RUNNER_OS" != Windows ]]; then
+            build_workspace
+            exit
+          fi
+
+          set +e
+          trap 'rm -f "$RUNNER_TEMP/workspace-build.log"' EXIT
+          TIMEFORMAT='build_wall_seconds=%3R'
+          # Send only Bash's timing to the step output, not the pipeline's stderr.
+          { time {
+            build_workspace 2>&1 | tee "$RUNNER_TEMP/workspace-build.log"
+            status=("${PIPESTATUS[@]}")
+          } 2>&3; } 3>&2 2>>"$GITHUB_OUTPUT" || exit "$?"
+          if [[ ${status[0]} -ne 0 ]]; then exit "${status[0]}"; fi
+          if [[ ${status[1]} -ne 0 ]]; then exit "${status[1]}"; fi
+          if duration=$(python scripts/report-build-test-timings.py cargo-finished "$RUNNER_TEMP/workspace-build.log"); then
+            printf 'cargo_finished_seconds=%s\n' "$duration" >> "$GITHUB_OUTPUT"
+          fi
       - name: Test workspace
+        id: workspace-test
         shell: bash
         env:
           RUSTFLAGS: "-D warnings"
         run: |
           set +e
           trap 'rm -f "$RUNNER_TEMP/workspace-tests.log"' EXIT
-          # Keep Windows serial while SQLite cleanup failures remain under investigation.
-          test_args=()
-          case "${RUNNER_OS:-}" in
-            Linux|macOS) ;;
-            *) test_args=(-- --test-threads=1) ;;
-          esac
-          cargo test --workspace --locked "${test_args[@]}" 2>&1 | tee "$RUNNER_TEMP/workspace-tests.log"
-          status=("${PIPESTATUS[@]}")
-          if command -v python3 >/dev/null 2>&1; then
-            python3 scripts/report-test-binary-timings.py --input "$RUNNER_TEMP/workspace-tests.log" --output "$RUNNER_TEMP/test-binary-timings.csv"
-          else
-            python scripts/report-test-binary-timings.py --input "$RUNNER_TEMP/workspace-tests.log" --output "$RUNNER_TEMP/test-binary-timings.csv"
-          fi
-          report_status=$?
-          if [[ ${status[0]} -ne 0 ]]; then exit "${status[0]}"; fi
-          if [[ ${status[1]} -ne 0 ]]; then exit "${status[1]}"; fi
-          exit "$report_status"
+          test_workspace() {
+            # Keep Windows serial while SQLite cleanup failures remain under investigation.
+            local test_args=() status=(0 0) report_status timing_status=0 python_cmd=python
+            case "$RUNNER_OS" in
+              Linux|macOS) ;;
+              *) test_args=(-- --test-threads=1) ;;
+            esac
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              TIMEFORMAT='test_command_wall_seconds=%3R'
+              { time {
+                cargo test --workspace --locked "${test_args[@]}" 2>&1 | tee "$RUNNER_TEMP/workspace-tests.log"
+                status=("${PIPESTATUS[@]}")
+              } 2>&3; } 3>&2 2>>"$GITHUB_OUTPUT"
+              timing_status=$?
+            else
+              cargo test --workspace --locked "${test_args[@]}" 2>&1 | tee "$RUNNER_TEMP/workspace-tests.log"
+              status=("${PIPESTATUS[@]}")
+            fi
+            if [[ "$RUNNER_OS" != Windows ]] && command -v python3 >/dev/null 2>&1; then
+              python_cmd=python3
+            fi
+            "$python_cmd" scripts/report-test-binary-timings.py --input "$RUNNER_TEMP/workspace-tests.log" --output "$RUNNER_TEMP/test-binary-timings.csv"
+            report_status=$?
+            if [[ "$RUNNER_OS" == Windows && ${status[1]} -eq 0 && $report_status -eq 0 ]]; then
+              echo 'test_csv_available=true' >> "$GITHUB_OUTPUT"
+            fi
+            if [[ ${status[0]} -ne 0 ]]; then return "${status[0]}"; fi
+            if [[ ${status[1]} -ne 0 ]]; then return "${status[1]}"; fi
+            if [[ $timing_status -ne 0 ]]; then return "$timing_status"; fi
+            return "$report_status"
+          }
+          test_workspace
       - name: Upload test binary timings
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: test-binary-timings-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/test-binary-timings.csv
+          if-no-files-found: error
+      - name: Report Windows build and test phases
+        if: ${{ always() && runner.os == 'Windows' }}
+        shell: bash
+        env:
+          BUILD_WALL_SECONDS: ${{ steps.workspace-build.outputs.build_wall_seconds }}
+          CARGO_FINISHED_SECONDS: ${{ steps.workspace-build.outputs.cargo_finished_seconds }}
+          TEST_COMMAND_WALL_SECONDS: ${{ steps.workspace-test.outputs.test_command_wall_seconds }}
+          TEST_CSV_AVAILABLE: ${{ steps.workspace-test.outputs.test_csv_available }}
+        run: |
+          csv_args=()
+          if [[ "$TEST_CSV_AVAILABLE" == true ]]; then
+            csv_args=(--test-csv "$RUNNER_TEMP/test-binary-timings.csv")
+          fi
+          python scripts/report-build-test-timings.py report \
+            --build-wall="$BUILD_WALL_SECONDS" --cargo-finished="$CARGO_FINISHED_SECONDS" \
+            --test-command-wall="$TEST_COMMAND_WALL_SECONDS" "${csv_args[@]}" \
+            --output "$RUNNER_TEMP/windows-build-test-phases.json"
+      - name: Upload Windows build and test phases
+        if: ${{ always() && runner.os == 'Windows' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-build-test-phases-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-build-test-phases.json
           if-no-files-found: error
 
   tls-pok-wolfssl-interop:

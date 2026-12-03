@@ -39,6 +39,7 @@ async fn independent_pyrad2_radius_v11_peer() -> anyhow::Result<()> {
     let run = timeout(
         PEER_TIMEOUT,
         Command::new(python)
+            .kill_on_drop(true)
             .arg(&script)
             .arg("--server")
             .arg("127.0.0.1")

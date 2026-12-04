@@ -630,7 +630,7 @@ case-sensitive, without Unicode normalization or wildcards. For example,
 empty stored strings never match; an empty search literal matches only
 non-empty stored strings.
 
-`GET <base>/Users` also supports `eq` and `pr` on flat custom attributes,
+`GET <base>/Users` also supports `eq`, `ne`, and `pr` on flat custom attributes,
 for example `urn:example:scim:schemas:Profile:staffCode pr`. Custom `string`
 attributes also support `co`, `sw`, and `ew`. Custom `integer` and `decimal`
 attributes also support `gt`, `ge`, `lt`, and `le`,
@@ -644,19 +644,25 @@ supported.
 
 | Attribute type | Filter literal and comparison |
 | --- | --- |
-| `string` | Quoted JSON string; exact with `caseExact: true` (`case_exact: true` in config), otherwise Unicode canonical caseless (canonical normalization and full default case folding). For both equality and substring operators, transform the stored string and the literal before comparing in caseless mode. For example, `sw "MASSE"` matches `Maße Café` only in caseless mode. |
+| `string` | Quoted JSON string; exact with `caseExact: true` (`case_exact: true` in config), otherwise Unicode canonical caseless (canonical normalization and full default case folding). For `eq`, `ne`, and substring operators, transform the stored string and the literal before comparing in caseless mode. For example, `sw "MASSE"` matches `Maße Café` only in caseless mode. |
 | `boolean` | Unquoted `true` or `false`. |
 | `integer` | Unquoted JSON integer, from −2⁶³ through 2⁶⁴−1, without a decimal point or exponent. |
 | `decimal` | Unquoted JSON number, compared by exact base-10 value; `1`, `1.0`, and `1e0` are equal. |
-| `dateTime`, `binary`, `reference` | Quoted JSON string valid for the configured type (RFC 3339, base64/base64url, or a URI reference, respectively). Equality compares the decoded JSON strings exactly, without normalizing timestamps, base64 encodings, or URIs. |
+| `dateTime`, `binary`, `reference` | Quoted JSON string valid for the configured type (RFC 3339, base64/base64url, or a URI reference, respectively). `eq` and `ne` compare the decoded JSON strings exactly, without normalizing timestamps, base64 encodings, or URIs. |
 
-Each equality, substring, or numeric range predicate on a multi-valued
-attribute takes a scalar literal and matches if any eligible array element
-satisfies that predicate. Predicates joined by `and` can match different elements
-of the same array. A custom substring predicate does not match a missing, null,
-empty, wrong-typed, or wrong-shape value, and an empty literal matches only
-non-empty strings. Substrings are literal text: `%` and `_` are not wildcards,
-and JSON escapes are decoded before comparison.
+Each comparison on a multi-valued custom attribute takes a scalar literal and
+matches if any eligible array element satisfies the predicate. Custom `ne` uses
+the same comparison rules as `eq`: a correctly typed value must differ from the
+literal. For example, `urn:example:scim:schemas:Profile:badges ne "gold"`
+matches `["gold", "silver"]` but not `["gold", "gold"]`; it is not the negation of
+an array-level `eq`. Missing, null, wrong-typed, or wrong-shape values do not
+satisfy `ne`, and an empty array has no matching element. Predicates joined by
+`and` can match different elements of the same array.
+
+Custom substring predicates do not match missing, null, empty, wrong-typed,
+or wrong-shape values, and an empty literal matches only non-empty strings.
+Substrings are literal text: `%` and `_` are not wildcards, and JSON escapes are
+decoded before comparison.
 Numeric comparisons do not round or coerce strings; missing values, nulls,
 and values of the wrong type or shape do not satisfy a range predicate.
 For `pr`, a non-empty string or any other non-null primitive value (including

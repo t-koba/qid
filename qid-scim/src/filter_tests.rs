@@ -199,7 +199,7 @@ fn custom_presence_uses_the_same_readable_primitive_vocabulary_as_equality() {
         }] if schema == "urn:example:profile" && attribute == "badges")
     ));
     for attribute in ["Secret", "Unreturned", "Complex", "Unsupported", "Unknown"] {
-        for op in ["pr", r#"eq "value""#] {
+        for op in ["pr", r#"eq "value""#, r#"ne "value""#] {
             let filter = format!("urn:example:Profile:{attribute} {op}");
             assert!(parse_user_filter(&filter, &schemas).is_err(), "{filter}");
         }
@@ -518,7 +518,6 @@ fn numeric_ranges_are_limited_to_readable_custom_user_list_attributes() {
         ("Amount", "lt null"),
         ("Amount", "le [1]"),
         ("Amount", r#"ge "1""#),
-        ("Amount", "ne 1"),
         ("Amount", "between 1"),
         (
             "Amount",
@@ -556,12 +555,6 @@ fn substring_operators_require_readable_flat_custom_user_strings() {
     }))
     .unwrap();
     let schemas = [schema];
-    for filter in [
-        r#"urn:example:Profile:Label ne "x""#,
-        r#"userName sw false or urn:example:Profile:Label ne "x""#,
-    ] {
-        assert!(parse_user_filter(filter, &schemas).is_err(), "{filter}");
-    }
     for op in ["Co", "sW", "EW"] {
         for (attribute, literal) in [("Label", r#""and \"or\" \u0000""#), ("Labels", r#""""#)] {
             let filter = format!("urn:example:PROFILE:{attribute} {op} {literal}");
@@ -592,5 +585,48 @@ fn substring_operators_require_readable_flat_custom_user_strings() {
         }
         let path = format!(r#"labels[value {op} "x"]"#);
         assert!(parse_value_path(&path, "labels", &[("value", "string")]).is_err());
+    }
+}
+
+#[test]
+fn custom_inequality_is_limited_to_user_list_primitive_atoms() {
+    use qid_storage::ScimCustomFilter;
+
+    let schema = serde_json::from_value(serde_json::json!({
+        "id": "urn:example:Profile", "name": "Profile", "description": "",
+        "attributes": [{"name": "Labels", "multi_valued": true}]
+    }))
+    .unwrap();
+    let schemas = [schema];
+    let atom = r#"URN:example:Profile:lABELS Ne "a or b""#;
+    assert!(matches!(
+        parse_user_filter(&format!("userName sw false or {atom}"), &schemas).unwrap(),
+        Some(ScimListFilter::Any(terms)) if matches!(terms.as_slice(), [ScimUserFilter::Custom {
+            schema,
+            attribute,
+            multi_valued: true,
+            predicate: ScimCustomFilter::Ne(_)
+        }] if schema == "urn:example:profile" && attribute == "labels")
+    ));
+    assert!(parse_user_filter(atom, &[]).is_err());
+    assert!(parse_group_filter(atom).is_err());
+    assert!(parse_eq_filter(atom, &["urn:example:Profile:labels"]).is_err());
+    assert!(
+        parse_value_path(
+            r#"emails[value ne "work"]"#,
+            "emails",
+            &[("value", "string")]
+        )
+        .is_err()
+    );
+    for filter in [
+        format!("({atom})"),
+        format!("not {atom}"),
+        r#"urn:example:profile:labels[value ne "a"]"#.into(),
+        r#"urn:example:profile:labels.value ne "a""#.into(),
+        "active eq true or urn:example:profile:labels ne null".into(),
+        r#"urn:example:profile:labels ne ["a"]"#.into(),
+    ] {
+        assert!(parse_user_filter(&filter, &schemas).is_err(), "{filter}");
     }
 }

@@ -458,7 +458,17 @@ impl SqlRepository {
                         self.scim_substring_predicate(bytes, filter.comparison, &filter.key, args);
                     return format!("EXISTS (SELECT 1 FROM {items} AS item WHERE {condition})");
                 }
-                let key = predicate.sql_key(*multi_valued).map(|key| args.text(key));
+                let (key, unequal_prefix) = match predicate {
+                    ScimCustomFilter::Eq(value) | ScimCustomFilter::Ne(value) => {
+                        let key = args.text(value.sql_key(*multi_valued));
+                        let prefix = matches!(predicate, ScimCustomFilter::Ne(_)).then(|| {
+                            let prefix = value.sql_prefix(*multi_valued);
+                            (prefix.len(), args.text(prefix))
+                        });
+                        (Some(key), prefix)
+                    }
+                    _ => (None, None),
+                };
                 let (items, collation) = match self.database_kind {
                     SqlDatabaseKind::Sqlite => {
                         let path = args.text(format!(
@@ -477,14 +487,22 @@ impl SqlRepository {
                         let keys = format!(
                             "(custom_filter_keys_json::jsonb -> CAST(${schema} AS text) -> CAST(${attribute} AS text))"
                         );
-                        if let Some(key) = key {
+                        if let (Some(key), None) = (key, unequal_prefix) {
                             return format!("{keys} @> jsonb_build_array(CAST(${key} AS text))");
                         }
                         (format!("jsonb_array_elements_text({keys})"), r#""C""#)
                     }
                 };
                 let condition = if let Some(key) = key {
-                    format!("item.value COLLATE {collation} = ${key}")
+                    if let Some((len, prefix)) = unequal_prefix {
+                        // Find one unequal key of the same type and shape, not
+                        // the absence of an equal key anywhere in the array.
+                        format!(
+                            "substr(item.value, 1, {len}) COLLATE {collation} = ${prefix} AND item.value COLLATE {collation} <> ${key}"
+                        )
+                    } else {
+                        format!("item.value COLLATE {collation} = ${key}")
+                    }
                 } else {
                     // The equality projection already encodes every primitive without
                     // casting the raw JSON (which can contain NULs or huge numbers).

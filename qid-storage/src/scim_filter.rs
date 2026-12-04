@@ -88,8 +88,19 @@ impl ScimCustomFilterValue {
         })
     }
 
-    fn matches(&self, candidate: &Value) -> bool {
-        self.kind.key(candidate).as_deref() == Some(&self.key)
+    fn matches(&self, candidate: &Value, equal: bool) -> bool {
+        self.kind
+            .key(candidate)
+            .is_some_and(|key| (key == self.key) == equal)
+    }
+
+    pub(crate) fn sql_key(&self, multi_valued: bool) -> String {
+        with_shape(self.key.clone(), multi_valued)
+    }
+
+    pub(crate) fn sql_prefix(&self, multi_valued: bool) -> String {
+        // Every key starts with a one-byte type tag, after the optional array tag.
+        with_shape(self.key[..1].into(), multi_valued)
     }
 }
 
@@ -221,6 +232,7 @@ fn string_mode(case_exact: bool) -> &'static str {
 #[derive(Debug)]
 pub enum ScimCustomFilter {
     Eq(ScimCustomFilterValue),
+    Ne(ScimCustomFilterValue),
     Range(ScimNumericFilter),
     Substring(ScimCustomSubstringFilter),
     Present,
@@ -229,7 +241,8 @@ pub enum ScimCustomFilter {
 impl ScimCustomFilter {
     pub(crate) fn matches(&self, stored: &Value, multi_valued: bool) -> bool {
         let matches = |value: &Value| match self {
-            Self::Eq(expected) => expected.matches(value),
+            Self::Eq(expected) => expected.matches(value, true),
+            Self::Ne(expected) => expected.matches(value, false),
             Self::Range(filter) => filter.matches(value),
             Self::Substring(filter) => filter.matches(value),
             Self::Present => match value {
@@ -244,13 +257,6 @@ impl ScimCustomFilter {
                 .is_some_and(|items| items.iter().any(matches))
         } else {
             matches(stored)
-        }
-    }
-
-    pub(crate) fn sql_key(&self, multi_valued: bool) -> Option<String> {
-        match self {
-            Self::Eq(value) => Some(with_shape(value.key.clone(), multi_valued)),
-            Self::Present | Self::Range(_) | Self::Substring(_) => None,
         }
     }
 }
@@ -453,7 +459,7 @@ mod tests {
         let zero: Value = serde_json::from_str("0").unwrap();
         let filter =
             ScimCustomFilterValue::new(ScimCustomFilterKind::Integer, &negative_zero).unwrap();
-        assert!(filter.matches(&zero));
+        assert!(filter.matches(&zero, true));
     }
 
     #[test]
@@ -463,8 +469,8 @@ mod tests {
         let nearby: Value = serde_json::from_str("0.10000000000000000002").unwrap();
         let filter =
             ScimCustomFilterValue::new(ScimCustomFilterKind::Decimal, &equivalent).unwrap();
-        assert!(filter.matches(&stored));
-        assert!(!filter.matches(&nearby));
+        assert!(filter.matches(&stored, true));
+        assert!(!filter.matches(&nearby, true));
     }
 
     fn order_key(raw: &str) -> String {

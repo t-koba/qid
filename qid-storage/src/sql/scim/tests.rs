@@ -208,8 +208,8 @@ async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
     legacy.run(&repo.pool).await.unwrap();
     sqlx::query("INSERT INTO realms (id, tenant_id, issuer) VALUES ('realm', 'tenant', 'https://example.com')")
         .execute(&repo.pool).await.unwrap();
-    let custom = json!({"urn:example:profile":{"names":["Maße Café"]}}).to_string();
-    let numeric = r#"{"urn:example:profile":{"names":["Maße Café"],"numbers":["5",null,-5,1e99999999999999999999]}}"#;
+    let custom = json!({"urn:example:profile":{"names":["Maße Café", "Distinct"]}}).to_string();
+    let numeric = r#"{"urn:example:profile":{"names":["Maße Café",null,42],"numbers":["5",null,-5,1e99999999999999999999]}}"#;
     // More than one batch of rows predates the projection.
     sqlx::query("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM ids WHERE i < 129) INSERT INTO scim_users (id, realm_id, user_name, custom_attributes_json, updated_at) SELECT 'u' || i, 'realm', 'u' || i, CASE WHEN i = 99 THEN $1 ELSE $2 END, 42 FROM ids")
         .bind(&custom).bind(numeric).execute(&repo.pool).await.unwrap();
@@ -236,20 +236,25 @@ async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
     }
     for _ in 0..2 {
         repo.migrate().await.unwrap();
-        for predicate in [
-            ScimCustomFilter::Eq(
-                ScimCustomFilterValue::new(
-                    ScimCustomFilterKind::CaselessString,
-                    &json!("MASSE CAFE\u{301}"),
-                )
-                .unwrap(),
+        let name = || {
+            ScimCustomFilterValue::new(
+                ScimCustomFilterKind::CaselessString,
+                &json!("MASSE CAFE\u{301}"),
+            )
+            .unwrap()
+        };
+        for (predicate, expected_total) in [
+            (ScimCustomFilter::Eq(name()), 129),
+            (ScimCustomFilter::Ne(name()), 1),
+            (ScimCustomFilter::Present, 129),
+            (
+                ScimCustomFilter::Substring(ScimCustomSubstringFilter::new(
+                    ScimSubstring::Contains,
+                    false,
+                    "SSE CAFE\u{301}",
+                )),
+                129,
             ),
-            ScimCustomFilter::Present,
-            ScimCustomFilter::Substring(ScimCustomSubstringFilter::new(
-                ScimSubstring::Contains,
-                false,
-                "SSE CAFE\u{301}",
-            )),
         ] {
             let (total, page) = repo
                 .list_filtered_scim_users(
@@ -260,12 +265,12 @@ async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
                         multi_valued: true,
                         predicate,
                     }]),
-                    128,
+                    expected_total - 1,
                     1,
                 )
                 .await
                 .unwrap();
-            assert_eq!(total, 129);
+            assert_eq!(total, expected_total);
             assert_eq!(page[0].id, "u99");
         }
     }
@@ -303,6 +308,6 @@ async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
             .fetch_all(&repo.pool)
             .await
             .unwrap();
-    assert_eq!(raw, [(numeric.into(), 42), (custom, 42)]);
+    assert_eq!(raw, [(custom, 42), (numeric.into(), 42)]);
     repo.close().await;
 }

@@ -419,9 +419,15 @@ fn parse_user_predicate(filter: &str, schemas: &Schemas) -> QidResult<Option<Sci
                     .ok_or_else(invalid)
             };
             let predicate = match comparison {
-                Comparison::Eq => ScimCustomFilter::Eq(
-                    ScimCustomFilterValue::new(kind, &parse_literal()?).ok_or_else(invalid)?,
-                ),
+                Comparison::Eq | Comparison::Ne => {
+                    let value =
+                        ScimCustomFilterValue::new(kind, &parse_literal()?).ok_or_else(invalid)?;
+                    if comparison == Comparison::Eq {
+                        ScimCustomFilter::Eq(value)
+                    } else {
+                        ScimCustomFilter::Ne(value)
+                    }
+                }
                 Comparison::Range(op) => ScimCustomFilter::Range(
                     ScimNumericFilter::new(
                         kind.numeric().ok_or_else(|| comparison.unsupported())?,

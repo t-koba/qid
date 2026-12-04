@@ -997,7 +997,8 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     );
     use ScimCustomFilterKind::{CaselessString, Decimal, ExactString};
     use serde_json::json;
-    let equivalent_amount = serde_json::from_str("10000000000000000001e-20").unwrap();
+    let equivalent_amount: serde_json::Value =
+        serde_json::from_str("10000000000000000001e-20").unwrap();
     let equality = [
         ("code", false, ExactString, json!(custom), 2),
         ("tags", true, ExactString, json!(custom), 2),
@@ -1017,11 +1018,37 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
             2,
         ),
         ("folded", true, CaselessString, json!("MASSE CAFÉ οσ"), 0),
-        ("amount", false, Decimal, equivalent_amount, 2),
+        ("amount", false, Decimal, equivalent_amount.clone(), 2),
         ("amount", false, Decimal, other_amount, 1),
     ]
     .map(|(attribute, multi, kind, value, total)| {
         let predicate = ScimCustomFilter::Eq(ScimCustomFilterValue::new(kind, &value).unwrap());
+        (attribute, multi, predicate, total)
+    });
+    let inequality = [
+        ("code", false, ExactString, json!(custom), 0),
+        ("code", false, ExactString, json!(custom_case_mismatch), 2),
+        ("labels", true, ExactString, json!(""), 2),
+        ("ranks", true, ScimCustomFilterKind::Integer, json!(0), 0),
+        (
+            "folded",
+            true,
+            CaselessString,
+            json!("MASSE CAFE\u{301} οσ\0tail"),
+            0,
+        ),
+        (
+            "folded",
+            true,
+            ExactString,
+            json!("MASSE CAFE\u{301} οσ\0tail"),
+            2,
+        ),
+        ("amount", false, Decimal, equivalent_amount, 1),
+        ("missing", false, ExactString, json!(""), 0),
+    ]
+    .map(|(attribute, multi, kind, value, total)| {
+        let predicate = ScimCustomFilter::Ne(ScimCustomFilterValue::new(kind, &value).unwrap());
         (attribute, multi, predicate, total)
     });
     let presence = [
@@ -1090,6 +1117,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     ];
     for (attribute, multi_valued, predicate, expected_total) in equality
         .into_iter()
+        .chain(inequality)
         .chain(presence)
         .chain(ranges)
         .chain(substrings)

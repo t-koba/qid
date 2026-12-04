@@ -5718,7 +5718,11 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
             "corp",
             json!({"staffcode": exact, "badges": ["Witness", exact, exact]}),
         ),
-        ("b", "other", json!({"staffcode": exact, "badges": [exact]})),
+        (
+            "b",
+            "other",
+            json!({"staffcode": exact, "badges": [exact, "Witness"]}),
+        ),
         ("c", "corp", json!({"staffcode": [exact], "badges": exact})),
         (
             "e",
@@ -5827,37 +5831,66 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         assert_eq!(list["Resources"][1]["id"], "d");
         assert_eq!(list["Resources"][0][SCHEMA]["StaffCode"], exact);
     }
+    let assert_ids = |list: Value, expected: &[&str], filter: &str| {
+        assert_eq!(list["totalResults"], expected.len(), "{filter}");
+        assert_eq!(
+            list["Resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|user| user["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected,
+            "{filter}"
+        );
+    };
     for (_, name, _, yes, no, invalid) in primitives {
         for name in [name.to_owned(), format!("{name}Many")] {
-            let filter = format!("{SCHEMA}:{name} eq {yes}");
-            let list = request(&app, "corp", &filter, &[], StatusCode::OK).await;
-            assert_eq!(list["totalResults"], 2, "{filter}");
-            assert_eq!(list["Resources"][0]["id"], "a", "{filter}");
-            assert_eq!(list["Resources"][1]["id"], "d", "{filter}");
-            let filter = format!("{SCHEMA}:{name} eq {no}");
-            let list = request(&app, "corp", &filter, &[], StatusCode::OK).await;
-            assert_eq!(list["totalResults"], 0, "{filter}");
-            let filter = format!("{SCHEMA}:{name} eq {invalid}");
-            request(&app, "corp", &filter, &[], StatusCode::BAD_REQUEST).await;
+            // f has a different integer or an empty string for these fields.
+            let extra = name.starts_with("Rank") || name.starts_with("Folded");
+            for (comparison, literal, expected) in [
+                ("eq", yes, &["a", "d"][..]),
+                ("eq", no, &[]),
+                ("NE", yes, if extra { &["f"] } else { &[] }),
+                ("ne", no, if extra { &["a", "d", "f"] } else { &["a", "d"] }),
+            ] {
+                let filter = format!("{SCHEMA}:{name} {comparison} {literal}");
+                assert_ids(
+                    request(&app, "corp", &filter, &[], StatusCode::OK).await,
+                    expected,
+                    &filter,
+                );
+            }
+            for comparison in ["eq", "ne"] {
+                let filter = format!("{SCHEMA}:{name} {comparison} {invalid}");
+                request(&app, "corp", &filter, &[], StatusCode::BAD_REQUEST).await;
+            }
             let filter = format!("{SCHEMA}:{name} pr");
-            let list = request(&app, "corp", &filter, &[], StatusCode::OK).await;
-            let expected: &[&str] = if name.starts_with("Rank") {
-                &["a", "d", "f"] // zero is present, even in an array
-            } else {
-                &["a", "d"]
-            };
-            assert_eq!(list["totalResults"], expected.len(), "{filter}");
-            assert_eq!(
-                list["Resources"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|user| user["id"].as_str().unwrap())
-                    .collect::<Vec<_>>(),
-                expected,
-                "{filter}"
+            assert_ids(
+                request(&app, "corp", &filter, &[], StatusCode::OK).await,
+                if name.starts_with("Rank") {
+                    &["a", "d", "f"]
+                } else {
+                    &["a", "d"]
+                },
+                &filter,
             );
         }
+    }
+    for (term, expected) in [
+        (format!("StaffCode ne {}", json!(exact)), &["f"][..]),
+        (
+            format!("Badges ne {}", json!(exact.to_ascii_lowercase())),
+            &["a", "d"],
+        ),
+        ("RankMany ne 0".into(), &["a", "d"]),
+    ] {
+        let filter = format!("{SCHEMA}:{term}");
+        assert_ids(
+            request(&app, "corp", &filter, &[("realm", "other")], StatusCode::OK).await,
+            expected,
+            &filter,
+        );
     }
     let unprojected = request(&app, "corp", "ACTIVE PR", &[], StatusCode::OK).await;
     let projected = request(
@@ -5888,12 +5921,18 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
     // Each substring atom must independently match an array element.
     let substring_and = format!(r#"{SCHEMA}:Badges sw "Ops" and {SCHEMA}:Badges ew "Witness""#);
     let substring_or = format!(r#"userName eq "a" or {SCHEMA}:Badges ew "Unique-D""#);
+    // Equality and inequality can both hold for a mixed array.
+    let mixed = format!(
+        "{SCHEMA}:Badges eq {0} and {SCHEMA}:Badges ne {0}",
+        json!(exact)
+    );
     for filter in [
         &multi,
         &presence,
         &disjunction,
         &substring_and,
         &substring_or,
+        &mixed,
     ] {
         let params = [("count", "1"), ("excludedAttributes", SCHEMA)];
         let first = request(&app, "corp", filter, &params, StatusCode::OK).await;
@@ -5942,19 +5981,6 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         .await;
     }
 
-    let assert_ids = |list: Value, expected: &[&str], filter: &str| {
-        assert_eq!(list["totalResults"], expected.len(), "{filter}");
-        assert_eq!(
-            list["Resources"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|user| user["id"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            expected,
-            "{filter}"
-        );
-    };
     for (attribute, op, literal, expected) in [
         (
             "StaffCode",
@@ -6067,7 +6093,7 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         r#"StaffCode eq "x""#.into(),
         format!("{SCHEMA}:StaffCode EQ true"),
         format!(r#"{SCHEMA}:StaffCode eq "\q""#),
-        format!(r#"{SCHEMA}:StaffCode ne "x""#),
+        format!(r#"{SCHEMA}:Hidden ne "x""#),
         format!("{SCHEMA}:StaffCode pr true"),
         format!("{SCHEMA}:Hidden pr"),
         format!("{SCHEMA}:WriteOnly pr"),
@@ -6126,12 +6152,14 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
     let list = request(&app, "corp", &filter, &[], StatusCode::OK).await;
     assert_eq!(list["totalResults"], 1);
     assert_eq!(list["Resources"][0]["id"], "a");
-    let filter = format!("{SCHEMA}:Amount gt {original}");
-    assert_ids(
-        request(&app, "corp", &filter, &[], StatusCode::OK).await,
-        &["d"],
-        &filter,
-    );
+    for op in ["gt", "ne"] {
+        let filter = format!("{SCHEMA}:Amount {op} {original}");
+        assert_ids(
+            request(&app, "corp", &filter, &[], StatusCode::OK).await,
+            &["d"],
+            &filter,
+        );
+    }
     assert_ids(
         request(&app, "corp", &split, &[], StatusCode::OK).await,
         &["a"],

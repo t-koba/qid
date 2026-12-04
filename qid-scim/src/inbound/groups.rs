@@ -261,6 +261,26 @@ fn apply_group_patch(group: &mut ScimGroup, op: PatchOperation) -> WriteResult<(
             group.members_json = value;
         }
         ("remove", "members") => group.members_json = serde_json::json!([]),
+        ("replace", path) if path.contains('[') => {
+            let selection =
+                filter::parse_value_path(path, "members", &super::schemas::MEMBER_SUBATTRIBUTES)?;
+            let matched = group
+                .members_json
+                .as_array()
+                .is_some_and(|members| members.iter().any(|member| selection.matches(member)));
+            if !matched {
+                return Err(WriteError::NoTarget);
+            }
+            if selection
+                .subattribute
+                .is_some_and(|(name, _)| name.eq_ignore_ascii_case("value"))
+            {
+                return Err(WriteError::Mutability(
+                    "SCIM Group member value is immutable",
+                ));
+            }
+            return Err(super::unsupported_patch(&op.op, path).into());
+        }
         ("remove", path) if path.contains('[') => {
             let selection =
                 filter::parse_value_path(path, "members", &super::schemas::MEMBER_SUBATTRIBUTES)?;

@@ -15,6 +15,7 @@ pub(super) enum WriteError {
     NoTarget,
     InvalidPath(&'static str),
     InvalidValue(QidError),
+    Mutability(&'static str),
     Other(QidError),
 }
 
@@ -28,7 +29,9 @@ impl WriteError {
     pub(super) fn status_code(&self) -> u16 {
         match self {
             Self::PreconditionFailed => 412,
-            Self::NoTarget | Self::InvalidPath(_) | Self::InvalidValue(_) => 400,
+            Self::NoTarget | Self::InvalidPath(_) | Self::InvalidValue(_) | Self::Mutability(_) => {
+                400
+            }
             Self::Other(error) => error.status_code(),
         }
     }
@@ -38,6 +41,7 @@ impl WriteError {
             Self::NoTarget => Some("noTarget"),
             Self::InvalidPath(_) => Some("invalidPath"),
             Self::InvalidValue(_) => Some("invalidValue"),
+            Self::Mutability(_) => Some("mutability"),
             _ => None,
         }
     }
@@ -46,7 +50,7 @@ impl WriteError {
         match self {
             Self::PreconditionFailed => "SCIM resource version mismatch".to_string(),
             Self::NoTarget => "SCIM PATCH value path matched no records".to_string(),
-            Self::InvalidPath(detail) => detail.to_string(),
+            Self::InvalidPath(detail) | Self::Mutability(detail) => detail.to_string(),
             Self::InvalidValue(error) | Self::Other(error) => error.message(),
         }
     }
@@ -56,15 +60,17 @@ impl IntoResponse for WriteError {
     fn into_response(self) -> Response {
         match self {
             Self::PreconditionFailed => crate::response::precondition_failed(&self.message()),
-            Self::NoTarget | Self::InvalidPath(_) | Self::InvalidValue(_) => (
-                StatusCode::BAD_REQUEST,
-                Json(crate::response::scim_error_body(
-                    "400",
-                    &self.message(),
-                    self.scim_type(),
-                )),
-            )
-                .into_response(),
+            Self::NoTarget | Self::InvalidPath(_) | Self::InvalidValue(_) | Self::Mutability(_) => {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(crate::response::scim_error_body(
+                        "400",
+                        &self.message(),
+                        self.scim_type(),
+                    )),
+                )
+                    .into_response()
+            }
             Self::Other(error) => qid_http::error_response(error),
         }
     }

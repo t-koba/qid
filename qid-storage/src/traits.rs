@@ -470,13 +470,14 @@ pub trait DeviceRepository: Send + Sync + 'static {
     async fn update_device_last_seen(&self, device: &Device) -> QidResult<()>;
 }
 
-/// Equality predicates on stored SCIM user fields.
+/// List predicates on stored SCIM user fields.
 #[derive(Debug)]
 pub enum ScimUserFilter {
     UserName(String),
     ExternalId(String),
     Active(bool),
     Enterprise(ScimEnterpriseAttribute, String),
+    Present(ScimUserAttribute),
     /// Schema and attribute use the canonical lowercase storage keys.
     Custom {
         schema: String,
@@ -484,6 +485,14 @@ pub enum ScimUserFilter {
         multi_valued: bool,
         value: crate::ScimCustomFilterValue,
     },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ScimUserAttribute {
+    UserName,
+    ExternalId,
+    Active,
+    Enterprise(ScimEnterpriseAttribute),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -507,11 +516,18 @@ impl ScimEnterpriseAttribute {
     }
 }
 
-/// Exact equality predicates on stored SCIM group fields.
+/// List predicates on stored SCIM group fields.
 #[derive(Debug)]
 pub enum ScimGroupFilter {
     DisplayName(String),
     ExternalId(String),
+    Present(ScimGroupAttribute),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ScimGroupAttribute {
+    DisplayName,
+    ExternalId,
 }
 
 /// A synchronous caller decision evaluated at the storage serialization point.

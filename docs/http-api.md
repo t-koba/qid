@@ -593,7 +593,20 @@ Profile.
 
 ### List filtering
 
-`GET <base>/Users` supports one custom attribute filter, for example
+`GET <base>/Users` and `GET <base>/Groups` accept a single predicate (up to
+2048 bytes). Built-in attributes support `eq` and the presence operator `pr`,
+which takes no value (for example, `filter=externalId%20pr`):
+
+| List | Built-in filter attributes |
+| --- | --- |
+| `/Users` | `userName`, `externalId`, `active`, and `enterprise.{department,employeeNumber,costCenter,organization,division}`. The Enterprise fields also accept the `urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:` prefix in place of `enterprise.`. |
+| `/Groups` | `displayName`, `externalId`. |
+
+With `pr`, a string is present only if it is non-empty; missing and null
+optional strings do not match. The required `userName` and `displayName` are
+present, and `active` is present for both `true` and `false`.
+
+`GET <base>/Users` also supports `eq` on a single custom attribute, for example
 `urn:example:scim:schemas:Profile:staffCode eq "OPS"` (URL-encode the `filter`
 parameter). The schema URN and flat attribute name are resolved case-insensitively
 in the authenticated realm. Configured primitive attributes are eligible unless
@@ -608,11 +621,12 @@ they use `returned: never` or `mutability: writeOnly`.
 | `dateTime`, `binary`, `reference` | Quoted JSON string valid for the configured type (RFC 3339, base64/base64url, or a URI reference, respectively). Equality compares the decoded JSON strings exactly, without normalizing timestamps, base64 encodings, or URIs. |
 
 A multi-valued attribute takes the same scalar literal: any matching element
-qualifies the user once. Missing or nonmatching values do not qualify. Unknown
-or unsupported attributes, malformed or wrong-typed literals, other operators,
-and value paths return HTTP 400. Filtering does not change response projection,
-and cursors remain bound to the original filter. This is a limited subset, not
-general SCIM filter conformance.
+qualifies the user once. Missing or nonmatching values do not qualify. Custom
+attributes do not support `pr`, and malformed or wrong-typed custom literals
+return HTTP 400. Unknown or unsupported attributes, other operators, compound
+filters and list value paths also return HTTP 400. Filtering does not change
+response projection, and cursors remain bound to the original filter. This is a
+limited subset, not general SCIM filter conformance.
 
 On User GET and list, `attributes` and `excludedAttributes` select custom
 attributes by qualified name or whole extension URN; they do not change the

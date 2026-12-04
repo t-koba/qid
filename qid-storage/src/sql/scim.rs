@@ -2,8 +2,8 @@ use async_trait::async_trait;
 
 use super::*;
 use crate::{
-    ScimGroupFilter, ScimMutation, ScimMutationResult, ScimMutator, ScimUserFilter,
-    scim_filter::filter_keys,
+    ScimEnterpriseAttribute, ScimGroupAttribute, ScimGroupFilter, ScimMutation, ScimMutationResult,
+    ScimMutator, ScimUserAttribute, ScimUserFilter, scim_filter::filter_keys,
 };
 
 impl SqlRepository {
@@ -95,6 +95,20 @@ impl SqlRepository {
         };
         tx.commit().await.map_err(storage_to_qid_error)?;
         Ok((total, page))
+    }
+
+    fn scim_enterprise_json_value(&self, attribute: ScimEnterpriseAttribute) -> String {
+        let key = attribute.key();
+        match self.database_kind {
+            // Keep text JSON-encoded: json_extract may truncate at an embedded NUL.
+            SqlDatabaseKind::Sqlite => format!(
+                "CASE WHEN json_valid(enterprise_json) THEN enterprise_json -> '$.{key}' END"
+            ),
+            SqlDatabaseKind::Postgres => {
+                let json = postgres_scim_json("enterprise_json");
+                format!("({json} -> '{key}')")
+            }
+        }
     }
 
     async fn scim_text_page<Row, T>(
@@ -353,29 +367,50 @@ impl ScimRepository for SqlRepository {
                 .await
             }
             ScimUserFilter::Enterprise(attribute, value) => {
-                let key = attribute.key();
+                let json = self.scim_enterprise_json_value(*attribute);
                 let (predicate, value) = match self.database_kind {
-                    SqlDatabaseKind::Sqlite => {
-                        // Keep the SCIM string JSON-encoded: json_extract may truncate
-                        // a string after an embedded NUL on supported SQLite versions.
-                        let predicate = format!(
-                            "CASE WHEN json_valid(enterprise_json) THEN \
-                             enterprise_json -> '$.{key}' END COLLATE BINARY = $2"
-                        );
-                        let value = serde_json::Value::String(value.clone()).to_string();
-                        (predicate, value)
-                    }
-                    SqlDatabaseKind::Postgres => {
-                        let json = postgres_scim_json("enterprise_json");
-                        let predicate = format!("({json} -> '{key}') = CAST($2 AS jsonb)");
-                        (predicate, postgres_scim_json_string(value))
-                    }
+                    SqlDatabaseKind::Sqlite => (
+                        format!("{json} COLLATE BINARY = $2"),
+                        serde_json::Value::String(value.clone()).to_string(),
+                    ),
+                    SqlDatabaseKind::Postgres => (
+                        format!("{json} = CAST($2 AS jsonb)"),
+                        postgres_scim_json_string(value),
+                    ),
                 };
                 self.filtered_scim_page::<ScimUserRow, _, _>(
                     TABLE,
                     &predicate,
                     realm_id,
                     &[value.as_str()],
+                    offset,
+                    limit,
+                )
+                .await
+            }
+            ScimUserFilter::Present(attribute) => {
+                let predicate;
+                let presence = match attribute {
+                    ScimUserAttribute::UserName => "octet_length(user_name) > 0",
+                    ScimUserAttribute::ExternalId => "octet_length(external_id) > 0",
+                    ScimUserAttribute::Active => "active IS NOT NULL",
+                    ScimUserAttribute::Enterprise(attribute) => {
+                        let json = self.scim_enterprise_json_value(*attribute);
+                        let text = match self.database_kind {
+                            SqlDatabaseKind::Sqlite => json,
+                            SqlDatabaseKind::Postgres => format!(r#"{json}::text COLLATE "C""#),
+                        };
+                        // Only an encoded JSON string has quotes at both ends;
+                        // require at least one character between them.
+                        predicate = format!(r#"{text} LIKE '"_%"'"#);
+                        &predicate
+                    }
+                };
+                self.filtered_scim_page::<ScimUserRow, _, &str>(
+                    TABLE,
+                    presence,
+                    realm_id,
+                    &[],
                     offset,
                     limit,
                 )
@@ -539,19 +574,29 @@ impl ScimRepository for SqlRepository {
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimGroup>)> {
+        const TABLE: &str = "scim_groups";
         let (column, value) = match filter {
             ScimGroupFilter::DisplayName(value) => ("display_name", value),
             ScimGroupFilter::ExternalId(value) => ("external_id", value),
+            ScimGroupFilter::Present(attribute) => {
+                let predicate = match attribute {
+                    ScimGroupAttribute::DisplayName => "octet_length(display_name) > 0",
+                    ScimGroupAttribute::ExternalId => "octet_length(external_id) > 0",
+                };
+                return self
+                    .filtered_scim_page::<ScimGroupRow, _, &str>(
+                        TABLE,
+                        predicate,
+                        realm_id,
+                        &[],
+                        offset,
+                        limit,
+                    )
+                    .await;
+            }
         };
-        self.scim_text_page::<ScimGroupRow, _>(
-            "scim_groups",
-            column,
-            realm_id,
-            value,
-            offset,
-            limit,
-        )
-        .await
+        self.scim_text_page::<ScimGroupRow, _>(TABLE, column, realm_id, value, offset, limit)
+            .await
     }
 
     async fn count_scim_groups(&self, realm_id: &RealmId) -> QidResult<usize> {

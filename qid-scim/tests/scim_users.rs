@@ -4938,14 +4938,20 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
         .unwrap();
     }
     let department = "R&D 'and' \\\0\u{1} 東京";
-    // Deliberately insert out of ID order, with a foreign match and a local NULL
-    // between the two local matches. The empty string must not match NULL.
+    // Out-of-order IDs with local NULL/empty values and foreign matches.
     for (id, realm, external_id, enterprise) in [
-        ("d", "corp", Some(""), json!({"department": department})),
+        (
+            "d",
+            "corp",
+            Some(""),
+            json!({"department": department, "organization": null}),
+        ),
         ("a", "corp", Some(""), json!({"department": 42})),
         ("c", "corp", None, json!({"department": {"name": "R&D"}})),
         ("b", "other", Some(""), json!({"department": department})),
-        ("e", "corp", Some("Ref"), json!({})),
+        ("e", "corp", Some("Ref"), json!({"department": ""})),
+        ("f", "corp", Some("\0"), json!({"department": "\0"})),
+        ("g", "other", Some("Foreign"), json!({})),
     ] {
         let external_id = external_id.map(str::to_owned);
         repo.create_scim_user(&ScimUser {
@@ -4975,40 +4981,76 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
     }
     let app = test_app(Arc::new(repo));
     for resource in ["Users", "Groups"] {
-        let uri = format!("/scim/v2/{resource}?realm=corp&filter=externalId%20eq%20%22%22");
-        let first = get_json(&app, &format!("{uri}&count=1"), None).await;
-        assert_eq!(first["totalResults"], 2);
-        assert_eq!(first["itemsPerPage"], 1);
-        assert_eq!(first["Resources"][0]["id"], "a");
-        let second = get_json(&app, &format!("{uri}&count=1&startIndex=2"), None).await;
-        assert_eq!(second["totalResults"], 2);
-        assert_eq!(second["startIndex"], 2);
-        assert_eq!(second["Resources"][0]["id"], "d");
-        assert!(second.get("nextCursor").is_none());
-        let cursor = first["nextCursor"].as_str().unwrap();
-        assert_eq!(
-            get_json(&app, &format!("{uri}&cursor={cursor}&count=0"), None).await,
-            second
-        );
-        let mismatched = realm_request(
+        for (filter, first_id, second_id, foreign_id) in [
+            ("externalId%20eq%20%22%22", "a", "d", "b"),
+            ("externalId%20pr", "e", "f", "g"),
+        ] {
+            let uri = format!("/scim/v2/{resource}?realm=corp&filter={filter}");
+            let first = get_json(&app, &format!("{uri}&count=1"), None).await;
+            assert_eq!(first["totalResults"], 2);
+            assert_eq!(first["itemsPerPage"], 1);
+            assert_eq!(first["Resources"][0]["id"], first_id);
+            let second = get_json(&app, &format!("{uri}&count=1&startIndex=2"), None).await;
+            assert_eq!(second["totalResults"], 2);
+            assert_eq!(second["startIndex"], 2);
+            assert_eq!(second["Resources"][0]["id"], second_id);
+            assert!(second.get("nextCursor").is_none());
+            let cursor = first["nextCursor"].as_str().unwrap();
+            assert_eq!(
+                get_json(&app, &format!("{uri}&cursor={cursor}&count=0"), None).await,
+                second
+            );
+            let mismatched = realm_request(
+                &app,
+                Method::GET,
+                &format!("{resource}?filter=externalId%20eq%20%22Ref%22&cursor={cursor}"),
+                "corp",
+                json!(null),
+            )
+            .await;
+            assert_eq!(mismatched.status(), StatusCode::BAD_REQUEST);
+            for page_query in ["count=0", "startIndex=3&count=1"] {
+                let empty = get_json(&app, &format!("{uri}&{page_query}"), None).await;
+                assert_eq!(empty["totalResults"], 2);
+                assert_eq!(empty["Resources"], json!([]));
+                assert!(empty.get("nextCursor").is_none());
+            }
+            let foreign = get_json(&app, &uri, Some("other")).await;
+            assert_eq!(foreign["totalResults"], 1);
+            assert_eq!(foreign["Resources"][0]["id"], foreign_id);
+        }
+    }
+    for (resource, filter, expected_ids) in [
+        ("Users", "userName%20pr", &["a", "c", "d", "e", "f"][..]),
+        ("Users", "active%20pr", &["a", "c", "d", "e", "f"]),
+        ("Users", "enterprise.department%20pr", &["d", "f"]),
+        ("Users", "enterprise.organization%20pr", &[]),
+        ("Groups", "displayName%20pr", &["a", "c", "d", "e", "f"]),
+    ] {
+        let list = get_json(
             &app,
-            Method::GET,
-            &format!("{resource}?filter=externalId%20eq%20%22Ref%22&cursor={cursor}"),
-            "corp",
-            json!(null),
+            &format!("/scim/v2/{resource}?realm=corp&filter={filter}"),
+            None,
         )
         .await;
-        assert_eq!(mismatched.status(), StatusCode::BAD_REQUEST);
-        for page_query in ["count=0", "startIndex=3&count=1"] {
-            let empty = get_json(&app, &format!("{uri}&{page_query}"), None).await;
-            assert_eq!(empty["totalResults"], 2);
-            assert_eq!(empty["Resources"], json!([]));
-            assert!(empty.get("nextCursor").is_none());
-        }
-        let foreign = get_json(&app, &uri, Some("other")).await;
-        assert_eq!(foreign["totalResults"], 1);
-        assert_eq!(foreign["Resources"][0]["id"], "b");
+        assert_eq!(list["totalResults"], expected_ids.len(), "{filter}");
+        let ids: Vec<_> = list["Resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected_ids, "{filter}");
     }
+    let response = realm_request(
+        &app,
+        Method::GET,
+        "Users?filter=active%20pr%20and%20userName%20pr",
+        "corp",
+        json!(null),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     for (resource, filter, expected) in [
         ("Users", r#"userName eq "User-a""#.into(), Some("a")),
         ("Users", "active eq false".into(), Some("c")),
@@ -5273,6 +5315,23 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
             request(&app, "corp", &filter, &[], StatusCode::BAD_REQUEST).await;
         }
     }
+    let unprojected = request(&app, "corp", "active pr", &[], StatusCode::OK).await;
+    let projected = request(
+        &app,
+        "corp",
+        "active pr",
+        &[("excludedAttributes", SCHEMA)],
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(unprojected["totalResults"], 6);
+    assert_eq!(projected["totalResults"], unprojected["totalResults"]);
+    assert_eq!(
+        projected["Resources"][0]["id"],
+        unprojected["Resources"][0]["id"]
+    );
+    assert_eq!(unprojected["Resources"][0][SCHEMA]["StaffCode"], exact);
+    assert!(projected["Resources"][0].get(SCHEMA).is_none());
     let multi = format!("{SCHEMA}:FoldedMany eq {}", primitives[0].3);
     let params = [("count", "1"), ("excludedAttributes", SCHEMA)];
     let first = request(&app, "corp", &multi, &params, StatusCode::OK).await;
@@ -5339,6 +5398,7 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         format!("{SCHEMA}:StaffCode eq true"),
         format!(r#"{SCHEMA}:StaffCode eq "\q""#),
         format!(r#"{SCHEMA}:StaffCode ne "x""#),
+        format!("{SCHEMA}:StaffCode pr"),
         format!(r#"{SCHEMA}:StaffCode eq "x" or active eq true"#),
         format!(r#"{SCHEMA}:Badges[value eq "x"]"#),
         format!(r#"{SCHEMA}:Badges.value eq "x""#),

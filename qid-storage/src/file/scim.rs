@@ -1,7 +1,10 @@
 use async_trait::async_trait;
 
 use super::*;
-use crate::{ScimGroupFilter, ScimMutation, ScimMutationResult, ScimMutator, ScimUserFilter};
+use crate::{
+    ScimGroupAttribute, ScimGroupFilter, ScimMutation, ScimMutationResult, ScimMutator,
+    ScimUserAttribute, ScimUserFilter,
+};
 
 /// The input is already ordered by ID. Count every match, cloning only the page.
 fn filtered_page<'a, T: Clone + 'a>(
@@ -82,6 +85,18 @@ impl ScimRepository for FileRepository {
                             .and_then(serde_json::Value::as_str)
                             == Some(value.as_str())
                     }
+                    ScimUserFilter::Present(attribute) => match attribute {
+                        ScimUserAttribute::UserName => !u.user_name.is_empty(),
+                        ScimUserAttribute::ExternalId => {
+                            u.external_id.as_ref().is_some_and(|id| !id.is_empty())
+                        }
+                        ScimUserAttribute::Active => true,
+                        ScimUserAttribute::Enterprise(attribute) => u
+                            .enterprise_json
+                            .get(attribute.key())
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|value| !value.is_empty()),
+                    },
                     ScimUserFilter::Custom {
                         schema,
                         attribute,
@@ -171,6 +186,12 @@ impl ScimRepository for FileRepository {
                 && match filter {
                     ScimGroupFilter::DisplayName(value) => &g.display_name == value,
                     ScimGroupFilter::ExternalId(value) => g.external_id.as_ref() == Some(value),
+                    ScimGroupFilter::Present(ScimGroupAttribute::DisplayName) => {
+                        !g.display_name.is_empty()
+                    }
+                    ScimGroupFilter::Present(ScimGroupAttribute::ExternalId) => {
+                        g.external_id.as_ref().is_some_and(|id| !id.is_empty())
+                    }
                 }
         });
         Ok(filtered_page(matches, offset, limit))

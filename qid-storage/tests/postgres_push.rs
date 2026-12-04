@@ -870,7 +870,8 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     };
     use qid_storage::{
         ScimCustomFilterKind, ScimCustomFilterValue, ScimDeviceRecord, ScimEnterpriseAttribute,
-        ScimEventSubscriptionRecord, ScimGroupFilter, ScimUserFilter,
+        ScimEventSubscriptionRecord, ScimGroupAttribute, ScimGroupFilter, ScimUserAttribute,
+        ScimUserFilter,
     };
     use sqlx::AssertSqlSafe;
 
@@ -940,7 +941,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         (
             format!("{suffix}-user-no-match"),
             realm.clone(),
-            Some("other".to_owned()),
+            Some(String::new()),
         ),
     ] {
         let user_external_id =
@@ -1078,18 +1079,21 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     );
 
     let truncated_department = department.split('\0').next().unwrap().to_owned();
-    let (total, page) = repo
-        .list_filtered_scim_users(
-            &realm,
-            &ScimUserFilter::Enterprise(ScimEnterpriseAttribute::Department, department),
-            1,
-            1,
-        )
-        .await
-        .unwrap();
-    assert_eq!(total, 2);
-    assert_eq!(page.len(), 1);
-    assert_eq!(page[0].id, format!("{suffix}-user-b"));
+    for filter in [
+        ScimUserFilter::Enterprise(ScimEnterpriseAttribute::Department, department),
+        ScimUserFilter::Present(ScimUserAttribute::Enterprise(
+            ScimEnterpriseAttribute::Department,
+        )),
+        ScimUserFilter::Present(ScimUserAttribute::ExternalId),
+    ] {
+        let (total, page) = repo
+            .list_filtered_scim_users(&realm, &filter, 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(total, 2, "{filter:?}");
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].id, format!("{suffix}-user-b"));
+    }
     let (total, page) = repo
         .list_filtered_scim_users(
             &realm,
@@ -1175,18 +1179,18 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     assert_eq!(total, 1);
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].id, format!("{suffix}-group-a"));
-    let (total, page) = repo
-        .list_filtered_scim_groups(
-            &realm,
-            &ScimGroupFilter::ExternalId(external_id.clone()),
-            1,
-            1,
-        )
-        .await
-        .unwrap();
-    assert_eq!(total, 2);
-    assert_eq!(page.len(), 1);
-    assert_eq!(page[0].id, format!("{suffix}-group-b"));
+    for filter in [
+        ScimGroupFilter::ExternalId(external_id.clone()),
+        ScimGroupFilter::Present(ScimGroupAttribute::ExternalId),
+    ] {
+        let (total, page) = repo
+            .list_filtered_scim_groups(&realm, &filter, 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(total, 2, "{filter:?}");
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].id, format!("{suffix}-group-b"));
+    }
 
     // Typed externalId predicates keep realm isolation and exact semantics
     // with duplicate values: two realm rows share external_id, the foreign

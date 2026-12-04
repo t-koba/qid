@@ -3547,6 +3547,8 @@ async fn scim_patch_value_path_rejects_invalid_or_missing_email_targets_atomical
             r#"emails[type eq "work"][primary eq false]"#,
             r#"emails[type eq "work" and value eq "keep@example.test"]"#,
             r#"emails[type ne "home"]"#,
+            r#"emails[value sw "keep"]"#,
+            r#"emails[value ew "example.test"]"#,
             r#"emails[unknown eq "work"]"#,
             r#"emails[type eq "work"].unknown"#,
             r#"emails[primary eq "true"]"#,
@@ -5186,13 +5188,21 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
         } else {
             r#"displayName co "oup-a" or displayName co "東京 and" or externalId co false"#
         };
+        let prefix_or_suffix = if resource == "Users" {
+            r#"userName EW "-a" or enterprise.department sw "Research and Development" or externalId ew false"#
+        } else {
+            r#"displayName ew "-a" or displayName SW "東京 and" or externalId sw false"#
+        };
         for (filter, first_id, second_id, foreign_id) in [
             (r#"externalId eq """#, "a", "d", "b"),
             ("externalId pr", "e", "f", "g"),
             (compound, "a", "d", "b"),
             (&disjunction, "a", "d", "b"),
             (contains, "a", "d", "b"),
+            (prefix_or_suffix, "a", "d", "b"),
             (r#"externalId co """#, "e", "f", "g"),
+            (r#"externalId sw """#, "e", "f", "g"),
+            (r#"externalId ew """#, "e", "f", "g"),
         ] {
             let query = url::form_urlencoded::Serializer::new(String::new())
                 .append_pair("realm", "corp")
@@ -5263,6 +5273,43 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
         ("Groups", r#"displayName co "design""#, &[]),
         ("Groups", r#"externalId co "\u0000""#, &["f"]),
         ("Groups", r#"displayName co true and externalId pr"#, &[]),
+        (
+            "Users",
+            r#"userName sw "User-" and externalId ew "ef""#,
+            &["e"],
+        ),
+        ("Users", r#"userName ew "User-""#, &[]),
+        ("Users", r#"enterprise.department sw "search""#, &[]),
+        ("Users", r#"enterprise.department ew "Café_% '""#, &["d"]),
+        ("Users", r#"enterprise.department ew "Cafe\u0301_% '""#, &[]),
+        ("Users", r#"enterprise.department ew "CAFÉ_% '""#, &[]),
+        ("Users", r#"enterprise.department ew "%""#, &[]),
+        ("Users", r#"enterprise.department sw """#, &["d", "f"]),
+        ("Users", r#"enterprise.department ew "42""#, &[]),
+        ("Users", r#"enterprise.organization ew """#, &[]),
+        (
+            "Users",
+            r#"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:department sw "Research and Development \\\u0000\u0001 東""#,
+            &["d"],
+        ),
+        (
+            "Users",
+            r#"enterprise.department ew "\\\u0000\u0001 東京 Café_% '""#,
+            &["d"],
+        ),
+        (
+            "Users",
+            r#"userName pr and enterprise.department ew false"#,
+            &[],
+        ),
+        ("Groups", r#"displayName sw "Design""#, &[]),
+        ("Groups", r#"displayName ew "design""#, &[]),
+        ("Groups", r#"externalId ew "\u0000""#, &["f"]),
+        (
+            "Groups",
+            r#"displayName sw "Group-" and externalId sw "\u0000""#,
+            &["f"],
+        ),
     ] {
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("realm", "corp")
@@ -5496,6 +5543,8 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
         "userName ne \"a\" and",
         "unknownAttr ne \"a\"",
         "active co \"a\"",
+        "active sw \"a\"",
+        "active ew true",
         "emails[value ne \"work\"]",
     ] {
         for resource in ["Users", "Groups"] {

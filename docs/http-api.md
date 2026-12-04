@@ -596,15 +596,17 @@ Profile.
 `GET <base>/Users` and `GET <base>/Groups` accept one predicate or a flat
 sequence joined entirely by `and` (every predicate must match) or entirely by
 `or` (any predicate may match), with spaces on both sides of each connector.
-Attribute names and the `eq`, `ne`, `co`, `pr`, `and`, and `or` tokens are
-case-insensitive; inside a quoted value, `and` and `or` are literal text. For example,
+Attribute names and the `eq`, `ne`, `co`, `sw`, `ew`, `pr`, `and`, and `or`
+tokens are case-insensitive; inside a quoted value, `and` and `or` are literal
+text. For example,
 `ACTIVE EQ true AND externalId PR` matches active Users with a non-empty
 external ID, and `displayName eq "Engineering" or externalId pr` matches Groups
 named Engineering or with a non-empty external ID. The entire filter is
 limited to 2048 bytes. URL-encode the `filter` parameter.
 
 The built-in scalar attributes below support `eq`, `ne`, and `pr`. The
-contains operator `co` is supported only on their string attributes, not `active`:
+substring operators `co`, `sw`, and `ew` apply only to their string attributes,
+not `active`:
 
 | List | Built-in filter attributes |
 | --- | --- |
@@ -619,13 +621,15 @@ With `ne`, a stored built-in string must be non-empty and differ from the
 literal; missing and null strings never match. `active ne true` matches
 `active false` (and vice versa).
 
-With `co` (RFC 7644 Table 3), the decoded JSON string literal must occur as
-an exact, case-sensitive Unicode substring, without normalization or
-wildcards. For example, `displayName co "Café"` matches `Team Café`, not
-`Team CAFÉ`. Missing, null, and empty stored strings never match; `co ""`
-matches only non-empty stored strings.
+The decoded JSON string literal must occur anywhere with `co` (contains), at
+the start with `sw` (starts with), or at the end with `ew` (ends with), as in
+RFC 7644 Table 3. These comparisons are exact and case-sensitive, without
+Unicode normalization or wildcards. For example, `displayName ew "Café"`
+matches `Team Café`, but not `Café Team` or `Team CAFÉ`. Missing, null, and
+empty stored strings never match; an empty search literal matches only
+non-empty stored strings.
 
-`GET <base>/Users` also supports `eq` and `pr` (but not `ne` or `co`) on flat
+`GET <base>/Users` also supports only `eq` and `pr` on flat
 custom attributes, for example `urn:example:scim:schemas:Profile:staffCode pr`.
 Custom predicates can be combined with built-in predicates or with one another.
 The schema URN and flat attribute name are resolved case-insensitively in the
@@ -647,12 +651,11 @@ matches if any element is present. Missing values, nulls, empty strings, and
 arrays with no present elements do not match. Each matching resource is
 returned at most once, even if multiple predicates match. A valid built-in
 literal of the wrong type makes that predicate false for supported attributes
-with `eq`, `ne`, or `co`: it prevents an `and` filter from matching but does
-not prevent another `or` term from matching. If all terms are false, there are no matches. Every term
-is validated. Malformed literals, wrong-typed custom literals, unsupported
-operators (including `co` on `active` and `ne` or `co` on custom attributes),
-unknown attributes, mixed `and`/`or`, `not`, parentheses for grouping, and
-list value paths return HTTP 400.
+with `eq`, `ne`, `co`, `sw`, or `ew`: it prevents an `and` filter from matching
+but does not prevent another `or` term from matching. If all terms are false,
+there are no matches. Every term is validated. Malformed literals, wrong-typed
+custom literals, unsupported operators, unknown attributes, mixed `and`/`or`,
+`not`, parentheses for grouping, and list value paths return HTTP 400.
 Filtering does not change response projection. A cursor can only continue a list
 for the original collection (`Users` or `Groups`), resolved realm, and filter.
 Older, unscoped cursors return HTTP 400; restart pagination without a cursor.

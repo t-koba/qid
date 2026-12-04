@@ -871,7 +871,9 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     use qid_storage::{
         ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimDeviceRecord,
         ScimEnterpriseAttribute, ScimEventSubscriptionRecord, ScimGroupAttribute, ScimGroupFilter,
-        ScimListFilter, ScimUserAttribute, ScimUserFilter,
+        ScimListFilter,
+        ScimSubstring::{Contains, EndsWith, StartsWith},
+        ScimUserAttribute, ScimUserFilter,
     };
     use sqlx::AssertSqlSafe;
 
@@ -1106,11 +1108,32 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
             ScimEnterpriseAttribute::Department,
         )),
         ScimUserFilter::Present(ScimUserAttribute::ExternalId),
-        ScimUserFilter::ExternalIdContains("ternal-".into()),
-        ScimUserFilter::EnterpriseContains(ScimEnterpriseAttribute::Department, "".into()),
-        ScimUserFilter::EnterpriseContains(
+        ScimUserFilter::ExternalIdSubstring(Contains, "ternal-".into()),
+        ScimUserFilter::EnterpriseSubstring(
             ScimEnterpriseAttribute::Department,
+            Contains,
+            "".into(),
+        ),
+        ScimUserFilter::EnterpriseSubstring(
+            ScimEnterpriseAttribute::Department,
+            Contains,
             department.strip_prefix("R&D ").unwrap().to_owned(),
+        ),
+        ScimUserFilter::ExternalIdSubstring(StartsWith, "external-".into()),
+        ScimUserFilter::EnterpriseSubstring(
+            ScimEnterpriseAttribute::Department,
+            StartsWith,
+            department.strip_suffix(" Café_%").unwrap().into(),
+        ),
+        ScimUserFilter::EnterpriseSubstring(
+            ScimEnterpriseAttribute::Department,
+            EndsWith,
+            department.strip_prefix("R&D 'and' ").unwrap().into(),
+        ),
+        ScimUserFilter::EnterpriseSubstring(
+            ScimEnterpriseAttribute::Department,
+            EndsWith,
+            "".into(),
         ),
     ] {
         let filter = ScimListFilter::All(vec![filter]);
@@ -1124,16 +1147,59 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     }
     for filter in [
         ScimUserFilter::Enterprise(ScimEnterpriseAttribute::Department, truncated_department),
-        ScimUserFilter::ExternalIdContains("\0".into()),
-        ScimUserFilter::EnterpriseContains(
+        ScimUserFilter::ExternalIdSubstring(Contains, "\0".into()),
+        ScimUserFilter::EnterpriseSubstring(
             ScimEnterpriseAttribute::Department,
+            Contains,
             "Cafe\u{301}".into(),
         ),
-        ScimUserFilter::EnterpriseContains(ScimEnterpriseAttribute::Department, "\u{1}0".into()),
-        ScimUserFilter::EnterpriseContains(ScimEnterpriseAttribute::Department, "%東京".into()),
-        ScimUserFilter::EnterpriseContains(ScimEnterpriseAttribute::CostCenter, "42".into()),
-        ScimUserFilter::EnterpriseContains(ScimEnterpriseAttribute::Division, "".into()),
-        ScimUserFilter::EnterpriseContains(ScimEnterpriseAttribute::Organization, "".into()),
+        ScimUserFilter::EnterpriseSubstring(
+            ScimEnterpriseAttribute::Department,
+            Contains,
+            "\u{1}0".into(),
+        ),
+        ScimUserFilter::EnterpriseSubstring(
+            ScimEnterpriseAttribute::Department,
+            Contains,
+            "%東京".into(),
+        ),
+        ScimUserFilter::EnterpriseSubstring(
+            ScimEnterpriseAttribute::CostCenter,
+            Contains,
+            "42".into(),
+        ),
+        ScimUserFilter::EnterpriseSubstring(ScimEnterpriseAttribute::Division, Contains, "".into()),
+        ScimUserFilter::EnterpriseSubstring(
+            ScimEnterpriseAttribute::Organization,
+            Contains,
+            "".into(),
+        ),
+        ScimUserFilter::ExternalIdSubstring(EndsWith, "\0".into()),
+        ScimUserFilter::EnterpriseSubstring(
+            ScimEnterpriseAttribute::Department,
+            StartsWith,
+            department.replace('\0', "\u{1}0"),
+        ),
+        ScimUserFilter::EnterpriseSubstring(
+            ScimEnterpriseAttribute::Department,
+            EndsWith,
+            department.replace('\0', "\u{1}0"),
+        ),
+        ScimUserFilter::EnterpriseSubstring(
+            ScimEnterpriseAttribute::Department,
+            EndsWith,
+            "Cafe\u{301}_%".into(),
+        ),
+        ScimUserFilter::EnterpriseSubstring(
+            ScimEnterpriseAttribute::Department,
+            EndsWith,
+            "Caf%".into(),
+        ),
+        ScimUserFilter::EnterpriseSubstring(
+            ScimEnterpriseAttribute::Division,
+            StartsWith,
+            "".into(),
+        ),
     ] {
         let filter = ScimListFilter::All(vec![filter]);
         let (total, page) = repo
@@ -1280,8 +1346,14 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     for filter in [
         ScimGroupFilter::ExternalId(external_id.clone()),
         ScimGroupFilter::Present(ScimGroupAttribute::ExternalId),
-        ScimGroupFilter::Contains(ScimGroupAttribute::DisplayName, "search-".into()),
-        ScimGroupFilter::Contains(ScimGroupAttribute::ExternalId, "ternal-".into()),
+        ScimGroupFilter::Substring(ScimGroupAttribute::DisplayName, Contains, "search-".into()),
+        ScimGroupFilter::Substring(ScimGroupAttribute::ExternalId, Contains, "ternal-".into()),
+        ScimGroupFilter::Substring(
+            ScimGroupAttribute::DisplayName,
+            StartsWith,
+            "Research-".into(),
+        ),
+        ScimGroupFilter::Substring(ScimGroupAttribute::ExternalId, EndsWith, suffix.clone()),
     ] {
         let filter = ScimListFilter::All(vec![filter]);
         let (total, page) = repo
@@ -1327,7 +1399,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         .list_filtered_scim_users(
             &realm,
             &ScimListFilter::Any(vec![
-                ScimUserFilter::UserNameContains("-user-a".into()),
+                ScimUserFilter::UserNameSubstring(EndsWith, "-user-a".into()),
                 ScimUserFilter::Custom {
                     schema: CUSTOM_SCHEMA.into(),
                     attribute: "ranks".into(),
@@ -1347,8 +1419,16 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         .list_filtered_scim_groups(
             &realm,
             &ScimListFilter::Any(vec![
-                ScimGroupFilter::Contains(ScimGroupAttribute::DisplayName, "research".into()),
-                ScimGroupFilter::Contains(ScimGroupAttribute::ExternalId, "ternal-".into()),
+                ScimGroupFilter::Substring(
+                    ScimGroupAttribute::DisplayName,
+                    Contains,
+                    "research".into(),
+                ),
+                ScimGroupFilter::Substring(
+                    ScimGroupAttribute::ExternalId,
+                    Contains,
+                    "ternal-".into(),
+                ),
                 ScimGroupFilter::DisplayName("Research-A".into()),
             ]),
             1,

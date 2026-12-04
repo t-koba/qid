@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use super::*;
 use crate::{
     ScimGroupAttribute, ScimGroupFilter, ScimListFilter, ScimMutation, ScimMutationResult,
-    ScimMutator, ScimUserAttribute, ScimUserFilter,
+    ScimMutator, ScimSubstring, ScimUserAttribute, ScimUserFilter,
 };
 
 /// The input is already ordered by ID. Count every match, cloning only the page.
@@ -23,8 +23,14 @@ fn filtered_page<'a, T: Clone + 'a>(
     (total, page)
 }
 
-fn contains(stored: Option<&str>, value: &str) -> bool {
-    stored.is_some_and(|stored| !stored.is_empty() && stored.contains(value))
+fn matches_substring(stored: Option<&str>, op: ScimSubstring, value: &str) -> bool {
+    stored
+        .filter(|stored| !stored.is_empty())
+        .is_some_and(|stored| match op {
+            ScimSubstring::Contains => stored.contains(value),
+            ScimSubstring::StartsWith => stored.starts_with(value),
+            ScimSubstring::EndsWith => stored.ends_with(value),
+        })
 }
 
 #[async_trait]
@@ -101,12 +107,14 @@ impl ScimRepository for FileRepository {
                     ScimUserFilter::ActiveNotEqual(value) => u.active != *value,
                     ScimUserFilter::EnterpriseNotEqual(attribute, value) => enterprise(attribute)
                         .is_some_and(|stored| !stored.is_empty() && stored != value),
-                    ScimUserFilter::UserNameContains(value) => contains(Some(&u.user_name), value),
-                    ScimUserFilter::ExternalIdContains(value) => {
-                        contains(u.external_id.as_deref(), value)
+                    ScimUserFilter::UserNameSubstring(op, value) => {
+                        matches_substring(Some(&u.user_name), *op, value)
                     }
-                    ScimUserFilter::EnterpriseContains(attribute, value) => {
-                        contains(enterprise(attribute), value)
+                    ScimUserFilter::ExternalIdSubstring(op, value) => {
+                        matches_substring(u.external_id.as_deref(), *op, value)
+                    }
+                    ScimUserFilter::EnterpriseSubstring(attribute, op, value) => {
+                        matches_substring(enterprise(attribute), *op, value)
                     }
                     ScimUserFilter::Present(attribute) => match attribute {
                         ScimUserAttribute::UserName => !u.user_name.is_empty(),
@@ -205,11 +213,12 @@ impl ScimRepository for FileRepository {
                         .external_id
                         .as_ref()
                         .is_some_and(|id| !id.is_empty() && id != value),
-                    ScimGroupFilter::Contains(attribute, value) => contains(
+                    ScimGroupFilter::Substring(attribute, op, value) => matches_substring(
                         match attribute {
                             ScimGroupAttribute::DisplayName => Some(&g.display_name),
                             ScimGroupAttribute::ExternalId => g.external_id.as_deref(),
                         },
+                        *op,
                         value,
                     ),
                     ScimGroupFilter::Present(ScimGroupAttribute::DisplayName) => {

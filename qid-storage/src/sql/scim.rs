@@ -5,7 +5,8 @@ use std::fmt::Write;
 use super::*;
 use crate::{
     ScimEnterpriseAttribute, ScimGroupAttribute, ScimGroupFilter, ScimListFilter, ScimMutation,
-    ScimMutationResult, ScimMutator, ScimUserAttribute, ScimUserFilter, scim_filter::filter_keys,
+    ScimMutationResult, ScimMutator, ScimSubstring, ScimUserAttribute, ScimUserFilter,
+    scim_filter::filter_keys,
 };
 
 enum FilterValue {
@@ -213,22 +214,49 @@ impl SqlRepository {
         }
     }
 
-    fn scim_contains_predicate(
+    fn scim_substring_predicate(
         &self,
         text: &str,
+        op: ScimSubstring,
         value: &str,
         args: &mut FilterArguments,
     ) -> String {
         if value.is_empty() {
             return format!("octet_length({text}) > 0");
         }
-        match self.database_kind {
-            SqlDatabaseKind::Sqlite => format!("instr({text}, ${}) > 0", args.text(value)),
-            SqlDatabaseKind::Postgres => {
-                // Bytea search is independent of collation and can bind NUL.
-                // Valid UTF-8 needles cannot match inside a code point.
-                let param = args.push(FilterValue::Bytes(value.as_bytes().to_vec()));
-                format!("position(${param} IN {text}) > 0")
+        let param = match self.database_kind {
+            SqlDatabaseKind::Sqlite => args.text(value),
+            // Bytea is independent of collation and can bind NUL.
+            SqlDatabaseKind::Postgres => args.push(FilterValue::Bytes(value.as_bytes().to_vec())),
+        };
+        match op {
+            ScimSubstring::Contains => match self.database_kind {
+                SqlDatabaseKind::Sqlite => format!("instr({text}, ${param}) > 0"),
+                SqlDatabaseKind::Postgres => format!("position(${param} IN {text}) > 0"),
+            },
+            ScimSubstring::StartsWith | ScimSubstring::EndsWith => {
+                // Slice and compare bytes so embedded NULs are not truncated
+                // and no collation or wildcard rules apply.
+                let (bytes, literal) = match self.database_kind {
+                    SqlDatabaseKind::Sqlite => (
+                        format!("CAST({text} AS BLOB)"),
+                        format!("CAST(${param} AS BLOB)"),
+                    ),
+                    SqlDatabaseKind::Postgres => (text.into(), format!("CAST(${param} AS bytea)")),
+                };
+                let len = format!("length({literal})");
+                let slice = if op == ScimSubstring::StartsWith {
+                    format!("substr({bytes}, 1, {len})")
+                } else {
+                    match self.database_kind {
+                        SqlDatabaseKind::Sqlite => format!("substr({bytes}, -{len})"),
+                        SqlDatabaseKind::Postgres => {
+                            format!("substr({bytes}, length({bytes}) - {len} + 1)")
+                        }
+                    }
+                };
+                // A slice of a shorter stored string cannot equal the literal.
+                format!("{slice} = {literal}")
             }
         }
     }
@@ -310,17 +338,25 @@ impl SqlRepository {
             ScimUserFilter::EnterpriseNotEqual(attribute, value) => {
                 self.scim_enterprise_not_equal_predicate(*attribute, value, args)
             }
-            ScimUserFilter::UserNameContains(value) => {
-                self.scim_contains_predicate(&self.scim_substring_text("user_name"), value, args)
-            }
-            ScimUserFilter::ExternalIdContains(value) => {
-                self.scim_contains_predicate(&self.scim_substring_text("external_id"), value, args)
-            }
-            ScimUserFilter::EnterpriseContains(attribute, value) => self.scim_contains_predicate(
-                &self.scim_enterprise_substring_text(*attribute),
+            ScimUserFilter::UserNameSubstring(op, value) => self.scim_substring_predicate(
+                &self.scim_substring_text("user_name"),
+                *op,
                 value,
                 args,
             ),
+            ScimUserFilter::ExternalIdSubstring(op, value) => self.scim_substring_predicate(
+                &self.scim_substring_text("external_id"),
+                *op,
+                value,
+                args,
+            ),
+            ScimUserFilter::EnterpriseSubstring(attribute, op, value) => self
+                .scim_substring_predicate(
+                    &self.scim_enterprise_substring_text(*attribute),
+                    *op,
+                    value,
+                    args,
+                ),
             ScimUserFilter::Present(attribute) => match attribute {
                 ScimUserAttribute::UserName => "octet_length(user_name) > 0".into(),
                 ScimUserAttribute::ExternalId => "octet_length(external_id) > 0".into(),
@@ -401,12 +437,12 @@ impl SqlRepository {
             ScimGroupFilter::ExternalIdNotEqual(value) => {
                 self.scim_text_not_equal_predicate("external_id", value, args)
             }
-            ScimGroupFilter::Contains(attribute, value) => {
+            ScimGroupFilter::Substring(attribute, op, value) => {
                 let column = match attribute {
                     ScimGroupAttribute::DisplayName => "display_name",
                     ScimGroupAttribute::ExternalId => "external_id",
                 };
-                self.scim_contains_predicate(&self.scim_substring_text(column), value, args)
+                self.scim_substring_predicate(&self.scim_substring_text(column), *op, value, args)
             }
             ScimGroupFilter::Present(ScimGroupAttribute::DisplayName) => {
                 "octet_length(display_name) > 0".into()

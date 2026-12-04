@@ -1,7 +1,9 @@
 use crate::filter::{
     EqFilterValue, parse_eq_filter, parse_group_filter, parse_user_filter, parse_value_path,
 };
-use qid_storage::{ScimEnterpriseAttribute, ScimGroupFilter, ScimListFilter, ScimUserFilter};
+use qid_storage::{
+    ScimEnterpriseAttribute, ScimGroupFilter, ScimListFilter, ScimSubstring, ScimUserFilter,
+};
 
 #[test]
 fn a_quoted_value_may_contain_operator_words() {
@@ -124,7 +126,7 @@ fn value_path_string_selectors_match_canonically_without_case() {
 }
 
 #[test]
-fn presence_and_contains_resolve_each_enterprise_attribute_in_both_forms() {
+fn presence_and_substring_operators_resolve_each_enterprise_attribute_in_both_forms() {
     use ScimEnterpriseAttribute::*;
     use qid_storage::ScimUserAttribute::Enterprise;
 
@@ -147,14 +149,24 @@ fn presence_and_contains_resolve_each_enterprise_attribute_in_both_forms() {
                     [ScimUserFilter::Present(Enterprise(parsed))] if parsed.key() == field.key()
                 )
             ));
-            let filter = format!(r#"{prefix}{} Co "東京 \" eq ne co and or""#, field.key());
-            assert!(matches!(
-                parse_user_filter(&filter, &[]).unwrap(),
-                Some(ScimListFilter::All(terms)) if matches!(terms.as_slice(),
-                    [ScimUserFilter::EnterpriseContains(parsed, value)]
-                        if parsed.key() == field.key() && value == r#"東京 " eq ne co and or"#
-                )
-            ));
+            for (token, op) in [
+                ("Co", ScimSubstring::Contains),
+                ("sW", ScimSubstring::StartsWith),
+                ("EW", ScimSubstring::EndsWith),
+            ] {
+                let filter = format!(
+                    r#"{prefix}{} {token} "東京 \" eq ne co sw ew and or""#,
+                    field.key()
+                );
+                assert!(matches!(
+                    parse_user_filter(&filter, &[]).unwrap(),
+                    Some(ScimListFilter::All(terms)) if matches!(terms.as_slice(),
+                        [ScimUserFilter::EnterpriseSubstring(parsed, actual, value)]
+                            if parsed.key() == field.key() && *actual == op
+                                && value == r#"東京 " eq ne co sw ew and or"#
+                    )
+                ));
+            }
         }
     }
 }
@@ -394,7 +406,7 @@ fn builtin_ne_parses_built_ins_with_eq_typing() {
 }
 
 #[test]
-fn custom_ne_and_co_stay_unsupported() {
+fn custom_ne_and_substring_operators_stay_unsupported() {
     use serde_json::json;
     let schema = serde_json::from_value(json!({
         "id": "urn:example:Profile", "name": "Profile", "description": "",
@@ -402,34 +414,39 @@ fn custom_ne_and_co_stay_unsupported() {
     }))
     .unwrap();
     let schemas = [schema];
-    for filter in [
-        r#"urn:example:Profile:staffCode co "Ops""#,
-        r#"userName co false or urn:example:Profile:staffCode CO "Ops""#,
-        "urn:example:Profile:staffCode ne \"Ops\"",
-        "URN:EXAMPLE:PROFILE:STAFFCODE NE \"Ops\"",
-    ] {
-        assert!(parse_user_filter(filter, &schemas).is_err(), "{filter}");
+    for op in ["NE", "CO", "SW", "EW"] {
+        let filter = format!(r#"urn:example:Profile:staffCode {op} "Ops""#);
+        assert!(parse_user_filter(&filter, &schemas).is_err(), "{filter}");
+        let filter = format!("userName sw false or {filter}");
+        assert!(parse_user_filter(&filter, &schemas).is_err(), "{filter}");
     }
     assert!(parse_user_filter("urn:example:Profile:staffCode eq \"Ops\"", &schemas).is_ok());
 }
 
 #[test]
-fn contains_rejects_unsupported_terms_and_equality_selectors() {
-    for filter in [
-        r#"(externalId co "a")"#,
-        r#"not externalId co "a""#,
-        r#"externalId co "a" and externalId pr or externalId eq "b""#,
-        r#"externalId co eq "a""#,
-        r#"externalId co "unterminated"#,
-        r#"emails[value co "a"]"#,
-        r#"externalId co true and unknown co "a""#,
-    ] {
-        assert!(parse_user_filter(filter, &[]).is_err(), "{filter}");
-        assert!(parse_group_filter(filter).is_err(), "{filter}");
+fn substring_operators_reject_unsupported_terms_and_equality_selectors() {
+    for op in ["co", "sw", "ew"] {
+        let term = format!(r#"externalId {op} "a""#);
+        let selector = format!(r#"emails[value {op} "a"]"#);
+        for filter in [
+            format!("({term})"),
+            format!("not {term}"),
+            format!(r#"{term} and externalId pr or externalId eq "b""#),
+            format!(r#"externalId {op} eq "a""#),
+            format!(r#"externalId {op} "unterminated"#),
+            selector.clone(),
+            format!(r#"externalId {op} true and unknown {op} "a""#),
+        ] {
+            assert!(parse_user_filter(&filter, &[]).is_err(), "{filter}");
+            assert!(parse_group_filter(&filter).is_err(), "{filter}");
+        }
+        for filter in [
+            format!(r#"active {op} "true""#),
+            format!("userName {op} false or active {op} true"),
+        ] {
+            assert!(parse_user_filter(&filter, &[]).is_err(), "{filter}");
+        }
+        assert!(parse_eq_filter(&term, &["externalId"]).is_err());
+        assert!(parse_value_path(&selector, "emails", &[("value", "string")]).is_err());
     }
-    for filter in [r#"active co "true""#, "userName co false or active co true"] {
-        assert!(parse_user_filter(filter, &[]).is_err(), "{filter}");
-    }
-    assert!(parse_eq_filter(r#"externalId co "a""#, &["externalId"]).is_err());
-    assert!(parse_value_path(r#"emails[value co "a"]"#, "emails", &[("value", "string")]).is_err());
 }

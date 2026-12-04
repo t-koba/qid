@@ -8,7 +8,8 @@ use qid_core::{
 };
 use qid_storage::{
     ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimEnterpriseAttribute,
-    ScimGroupAttribute, ScimGroupFilter, ScimListFilter, ScimUserAttribute, ScimUserFilter,
+    ScimGroupAttribute, ScimGroupFilter, ScimListFilter, ScimSubstring, ScimUserAttribute,
+    ScimUserFilter,
 };
 
 #[derive(Debug)]
@@ -27,17 +28,25 @@ pub enum EqFilterValue {
 enum Comparison {
     Eq,
     Ne,
-    Co,
+    Substring(ScimSubstring),
 }
 
 impl Comparison {
-    const ALL: [Self; 3] = [Self::Eq, Self::Ne, Self::Co];
+    const ALL: [Self; 5] = [
+        Self::Eq,
+        Self::Ne,
+        Self::Substring(ScimSubstring::Contains),
+        Self::Substring(ScimSubstring::StartsWith),
+        Self::Substring(ScimSubstring::EndsWith),
+    ];
 
     fn token(self) -> &'static str {
         match self {
             Self::Eq => " eq ",
             Self::Ne => " ne ",
-            Self::Co => " co ",
+            Self::Substring(ScimSubstring::Contains) => " co ",
+            Self::Substring(ScimSubstring::StartsWith) => " sw ",
+            Self::Substring(ScimSubstring::EndsWith) => " ew ",
         }
     }
 
@@ -415,7 +424,7 @@ fn parse_user_predicate(filter: &str, schemas: &Schemas) -> QidResult<Option<Sci
     let Some((comparison, literal)) = comparison else {
         return Ok(Some(ScimUserFilter::Present(field)));
     };
-    if matches!(field, Active) && comparison == Comparison::Co {
+    if matches!(field, Active) && matches!(comparison, Comparison::Substring(_)) {
         return Err(comparison.unsupported());
     }
     Ok(match (field, comparison, parse_eq_filter_value(literal)?) {
@@ -433,12 +442,14 @@ fn parse_user_predicate(filter: &str, schemas: &Schemas) -> QidResult<Option<Sci
         (Enterprise(field), Comparison::Ne, String(value)) => {
             Some(ScimUserFilter::EnterpriseNotEqual(field, value))
         }
-        (UserName, Comparison::Co, String(value)) => Some(ScimUserFilter::UserNameContains(value)),
-        (ExternalId, Comparison::Co, String(value)) => {
-            Some(ScimUserFilter::ExternalIdContains(value))
+        (UserName, Comparison::Substring(op), String(value)) => {
+            Some(ScimUserFilter::UserNameSubstring(op, value))
         }
-        (Enterprise(field), Comparison::Co, String(value)) => {
-            Some(ScimUserFilter::EnterpriseContains(field, value))
+        (ExternalId, Comparison::Substring(op), String(value)) => {
+            Some(ScimUserFilter::ExternalIdSubstring(op, value))
+        }
+        (Enterprise(field), Comparison::Substring(op), String(value)) => {
+            Some(ScimUserFilter::EnterpriseSubstring(field, op, value))
         }
         _ => None,
     })
@@ -479,8 +490,8 @@ fn parse_group_predicate(filter: &str) -> QidResult<Option<ScimGroupFilter>> {
         (ExternalId, Comparison::Ne, EqFilterValue::String(value)) => {
             Some(ScimGroupFilter::ExternalIdNotEqual(value))
         }
-        (field, Comparison::Co, EqFilterValue::String(value)) => {
-            Some(ScimGroupFilter::Contains(field, value))
+        (field, Comparison::Substring(op), EqFilterValue::String(value)) => {
+            Some(ScimGroupFilter::Substring(field, op, value))
         }
         (_, _, EqFilterValue::Bool(_)) => None,
     })

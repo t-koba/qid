@@ -498,9 +498,9 @@ pub enum ScimUserFilter {
     ExternalIdNotEqual(String),
     ActiveNotEqual(bool),
     EnterpriseNotEqual(ScimEnterpriseAttribute, String),
-    UserNameContains(String),
-    ExternalIdContains(String),
-    EnterpriseContains(ScimEnterpriseAttribute, String),
+    UserNameSubstring(ScimSubstring, String),
+    ExternalIdSubstring(ScimSubstring, String),
+    EnterpriseSubstring(ScimEnterpriseAttribute, ScimSubstring, String),
     Present(ScimUserAttribute),
     /// Schema and attribute use the canonical lowercase storage keys.
     Custom {
@@ -540,6 +540,14 @@ impl ScimEnterpriseAttribute {
     }
 }
 
+/// Exact substring tests on non-empty stored SCIM strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScimSubstring {
+    Contains,
+    StartsWith,
+    EndsWith,
+}
+
 /// List predicates on stored SCIM group fields.
 #[derive(Debug)]
 pub enum ScimGroupFilter {
@@ -547,7 +555,7 @@ pub enum ScimGroupFilter {
     ExternalId(String),
     DisplayNameNotEqual(String),
     ExternalIdNotEqual(String),
-    Contains(ScimGroupAttribute, String),
+    Substring(ScimGroupAttribute, ScimSubstring, String),
     Present(ScimGroupAttribute),
 }
 

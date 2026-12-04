@@ -129,13 +129,15 @@ pub(crate) async fn create_user_record<R: Repository>(
     let mut custom_attributes = Default::default();
     req.custom
         .write(custom::configured(state, &realm_id), &mut custom_attributes)?;
+    let mut emails_json = req.emails.unwrap_or_else(|| serde_json::json!([]));
+    normalize_duplicate_email_primary(&mut emails_json);
     let user = ScimUser {
         id: ulid::Ulid::new().to_string(),
         realm_id,
         external_id: req.external_id,
         user_name: req.user_name,
         name_json: req.name.unwrap_or_else(|| serde_json::json!({})),
-        emails_json: req.emails.unwrap_or_else(|| serde_json::json!([])),
+        emails_json,
         enterprise_json,
         custom_attributes,
         // Server-owned: SCIM clients can neither set nor clear ownership.
@@ -219,6 +221,8 @@ fn replace_user_value<R: Repository>(
     };
     super::complex::validate_user_complex(req.name.as_ref(), req.emails.as_ref())?;
     super::complex::validate_enterprise(req.enterprise.as_ref())?;
+    let mut emails_json = req.emails.unwrap_or(existing.emails_json);
+    normalize_duplicate_email_primary(&mut emails_json);
     let mut enterprise_json = req.enterprise.unwrap_or(existing.enterprise_json);
     // Preserve the authoritative lifecycle timestamp, stripping any client-supplied marker.
     crate::response::strip_stored_enterprise_marker(&mut enterprise_json);
@@ -233,7 +237,7 @@ fn replace_user_value<R: Repository>(
         external_id,
         user_name: req.user_name,
         name_json: req.name.unwrap_or(existing.name_json),
-        emails_json: req.emails.unwrap_or(existing.emails_json),
+        emails_json,
         enterprise_json,
         custom_attributes,
         // PUT cannot forge or clear directory ownership.
@@ -573,7 +577,23 @@ fn patch_sets_primary(value: Option<&serde_json::Value>) -> bool {
         .is_some_and(|items| items.iter().any(email_is_primary))
 }
 
-/// RFC 7644 §3.5.2 makes the last supplied primary email the only primary.
+/// Repair duplicate primary flags on create/PUT; leave valid arrays unchanged.
+fn normalize_duplicate_email_primary(emails: &mut serde_json::Value) {
+    let Some(items) = emails.as_array() else {
+        return;
+    };
+    if items
+        .iter()
+        .filter(|item| email_is_primary(item))
+        .take(2)
+        .count()
+        == 2
+    {
+        enforce_email_primary(emails);
+    }
+}
+
+/// Keep at most one primary email; the last `true` entry in array order wins.
 fn enforce_email_primary(emails: &mut serde_json::Value) {
     let Some(items) = emails.as_array_mut() else {
         return;

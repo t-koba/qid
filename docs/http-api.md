@@ -497,6 +497,12 @@ the entire request with HTTP 413 and a SCIM Error naming the limit and its value
 
 ### User extensions and write validation
 
+On User POST and PUT, qid keeps at most one primary email: if the supplied or
+preserved `emails` array contains multiple `primary:true` entries, the last in
+array order remains primary and the others are set to `primary:false`. Arrays
+with zero or one primary entry retain their other values. Bulk User create and
+PUT use the same rule; qid assigns no primary when none is marked.
+
 `/Schemas` and the User entry in `/ResourceTypes` include Enterprise User and
 any [custom User extensions configured for the authenticated realm](configuration.md#scim-custom-user-schemas).
 Send each custom extension as an object under its schema URN. A multi-valued
@@ -525,11 +531,11 @@ pathless `replace`. Replacing the whole `name` object or Enterprise extension
 also updates only supplied subattributes and preserves omitted ones, whether the
 whole complex attribute is named explicitly or included in a pathless value.
 Explicit whole custom-extension replacement still clears omitted configured
-attributes. When an `emails` add/replace supplies a `primary:true` entry, the
-last such entry in that operation's array order remains primary and every other
-email is set to `primary:false`; an operation with no `primary:true` leaves
-existing primary flags alone. The PATCH is atomic, and required attributes are
-checked on the final result.
+attributes. PATCH `emails` add/replace uses the same last-primary rule: when an
+operation supplies a `primary:true` entry, the last such entry in array order
+remains primary and every other email is set to `primary:false`; an operation
+with no `primary:true` does not trigger that normalization. The PATCH is atomic,
+and required attributes are checked on the final result.
 
 ### PATCH value paths
 

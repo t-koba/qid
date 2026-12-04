@@ -1953,6 +1953,17 @@ async fn post_user(app: &Router, body: &str) -> (StatusCode, serde_json::Value) 
     (status, json)
 }
 
+async fn get_user_resource(app: &Router, id: &str) -> serde_json::Value {
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/scim/v2/Users/{id}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response_json(response).await
+}
+
 #[test]
 fn scim_custom_schema_config_rejects_ambiguous_or_unsupported_definitions() {
     let mut config = scim_test_config();
@@ -3947,6 +3958,130 @@ async fn scim_user_patch_add_merges_complex_attributes() {
         before[ENTERPRISE_USER_SCHEMA]
     );
     assert_eq!(after["meta"]["version"], before_version);
+}
+
+#[tokio::test]
+async fn scim_user_create_and_put_keep_only_last_primary_email() {
+    let app = setup().await;
+    let assert_last_primary = |user: &serde_json::Value| {
+        let flags = user["emails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|email| email["primary"].as_bool().unwrap_or(false))
+            .collect::<Vec<_>>();
+        assert_eq!(flags, vec![false, true]);
+    };
+
+    let (status, created) = post_user(
+        &app,
+        r#"{"realm":"corp","userName":"primary@example.test","emails":[{"value":"first@example.test","primary":true},{"value":"last@example.test","primary":true}]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_last_primary(&created);
+    let id = created["id"].as_str().unwrap();
+    let version = created["meta"]["version"].as_str().unwrap();
+
+    assert_last_primary(&get_user_resource(&app, id).await);
+
+    let put = Request::builder()
+        .method(Method::PUT)
+        .uri(format!("/scim/v2/Users/{id}"))
+        .header("Content-Type", "application/json")
+        .header(IF_MATCH, version)
+        .body(Body::from(
+            r#"{"realm":"corp","userName":"primary@example.test","emails":[{"value":"put-first@example.test","primary":true},{"value":"put-last@example.test","primary":true}]}"#,
+        ))
+        .unwrap();
+    let response = app.clone().oneshot(put).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let replaced = response_json(response).await;
+    assert_last_primary(&replaced);
+    let persisted = get_user_resource(&app, id).await;
+    assert_eq!(persisted["emails"][0]["value"], "put-first@example.test");
+    assert_eq!(persisted["emails"][1]["value"], "put-last@example.test");
+    assert_last_primary(&persisted);
+
+    let preserved_version = replaced["meta"]["version"].as_str().unwrap();
+    let put = Request::builder()
+        .method(Method::PUT)
+        .uri(format!("/scim/v2/Users/{id}"))
+        .header("Content-Type", "application/json")
+        .header(IF_MATCH, preserved_version)
+        .body(Body::from(
+            r#"{"realm":"corp","userName":"primary@example.test"}"#,
+        ))
+        .unwrap();
+    let response = app.clone().oneshot(put).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let preserved = response_json(response).await;
+    assert_eq!(preserved["emails"][0]["value"], "put-first@example.test");
+    assert_eq!(preserved["emails"][1]["value"], "put-last@example.test");
+    assert_last_primary(&preserved);
+    let persisted = get_user_resource(&app, id).await;
+    assert_eq!(persisted["emails"][0]["value"], "put-first@example.test");
+    assert_eq!(persisted["emails"][1]["value"], "put-last@example.test");
+    assert_last_primary(&persisted);
+
+    let bulk_post = serde_json::json!({
+        "Operations": [{
+            "method": "POST",
+            "path": "/Users",
+            "bulkId": "primary-create",
+            "data": {
+                "realm": "corp",
+                "userName": "bulk-primary@example.test",
+                "emails": [
+                    {"value": "bulk-first@example.test", "primary": true},
+                    {"value": "bulk-last@example.test", "primary": true}
+                ]
+            }
+        }]
+    });
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/scim/v2/Bulk")
+        .header("Content-Type", "application/json")
+        .body(Body::from(bulk_post.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let result = response_json(response).await;
+    assert_eq!(result["Operations"][0]["status"], "201");
+    let bulk_created = &result["Operations"][0]["response"];
+    assert_last_primary(bulk_created);
+    let bulk_id = bulk_created["id"].as_str().unwrap();
+    let bulk_version = bulk_created["meta"]["version"].as_str().unwrap();
+    assert_last_primary(&get_user_resource(&app, bulk_id).await);
+
+    let bulk_put = serde_json::json!({
+        "Operations": [{
+            "method": "PUT",
+            "path": format!("/Users/{bulk_id}"),
+            "version": bulk_version,
+            "data": {
+                "realm": "corp",
+                "userName": "bulk-primary@example.test",
+                "emails": [
+                    {"value": "bulk-put-first@example.test", "primary": true},
+                    {"value": "bulk-put-last@example.test", "primary": true}
+                ]
+            }
+        }]
+    });
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/scim/v2/Bulk")
+        .header("Content-Type", "application/json")
+        .body(Body::from(bulk_put.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let result = response_json(response).await;
+    assert_eq!(result["Operations"][0]["status"], "200");
+    assert_last_primary(&result["Operations"][0]["response"]);
+    assert_last_primary(&get_user_resource(&app, bulk_id).await);
 }
 
 #[tokio::test]

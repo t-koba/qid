@@ -2,7 +2,7 @@
 """Fail if a workflow uses a remote GitHub action not pinned to a full SHA.
 
 CI must not silently run code selected by a mutable ref: every remote
-``uses: owner/repo@<40-hex SHA>`` is allowed, and anything else is reported.
+``uses: owner/repo[/path]@<40-hex SHA>`` is allowed, and anything else is reported.
 This is a dependency-free line scanner so it can run in the CI Structure job
 locally as well as in CI.
 
@@ -16,10 +16,10 @@ Choices made explicit here (and covered by the tests):
   ignored because they cannot select a remote action.
 * Local (``./...``) and docker (``docker://...``) uses entries are ignored.
 * Values that cannot be classified as one of the above -- blank values,
-  aliases, flow mappings, block scalars, owner/repo paths, wrong-length hex,
-  mutable tags, extra text -- fail closed with a diagnostic. The scanner is
-  line-oriented, so a ``uses:``-shaped line inside a block scalar is also
-  treated as a uses entry rather than guessed away.
+  aliases, flow mappings, block scalars, malformed or traversal subpaths,
+  wrong-length hex, mutable tags, extra text -- fail closed with a diagnostic.
+  The scanner is line-oriented, so a ``uses:``-shaped line inside a block
+  scalar is also treated as a uses entry rather than guessed away.
 """
 
 import re
@@ -32,7 +32,10 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 COMMENT_RE = re.compile(r"(?:^|\s)#.*$")
 USES_KEY_RE = re.compile(r"^(?:-\s+)?['\"]?uses['\"]?\s*:(?P<value>.*)$")
 FLOW_USES_RE = re.compile(r"\{\s*['\"]?uses['\"]?\s*:")
-REMOTE_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-fA-F]{40}\Z")
+REF_COMPONENT = r"(?!\.{1,2}(?:/|@))[A-Za-z0-9_.-]+"
+REMOTE_RE = re.compile(
+    rf"{REF_COMPONENT}/{REF_COMPONENT}(?:/{REF_COMPONENT})*@[0-9a-fA-F]{{40}}\Z"
+)
 
 
 def meaningful(line):
@@ -52,7 +55,7 @@ def ref_problem(value):
     if quoted:
         return f"quoted action ref cannot be verified: {value}"
     if not REMOTE_RE.fullmatch(value):
-        return f"action ref is not owner/repo@<40-hex SHA>: {value!r}"
+        return f"action ref is not owner/repo[/path]@<40-hex SHA>: {value!r}"
     return None
 
 

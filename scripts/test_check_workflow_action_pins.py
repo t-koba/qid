@@ -58,6 +58,7 @@ class WorkflowActionPinGuardTests(unittest.TestCase):
     def test_mutable_tag_rejected(self):
         self.assert_rejected("uses: actions/checkout@v7")
         self.assert_rejected("uses: actions/checkout@v7 # pinned?")
+        self.assert_rejected("uses: actions/cache/restore@v5")
 
     def test_short_sha_rejected(self):
         self.assert_rejected(f"uses: actions/checkout@{SHA[:-1]}")
@@ -65,9 +66,17 @@ class WorkflowActionPinGuardTests(unittest.TestCase):
     def test_long_sha_rejected(self):
         self.assert_rejected(f"uses: actions/checkout@{SHA}0")
 
-    def test_missing_owner_or_extra_path_rejected(self):
+    def test_missing_owner_and_path_traversal_rejected(self):
         self.assert_rejected(f"uses: checkout@{SHA}")
-        self.assert_rejected(f"uses: actions/checkout/.github/workflows/ci.yml@{SHA}")
+        self.assert_rejected(f"uses: actions/cache/../restore@{SHA}")
+        self.assert_rejected(f"uses: actions/cache/./restore@{SHA}")
+        self.assert_rejected(f"uses: actions/cache//restore@{SHA}")
+        self.assert_rejected(f"uses: actions/cache/restore@{SHA[:-1]}")
+
+    def test_pinned_action_subpaths_allowed(self):
+        self.assert_allowed(f"uses: actions/cache/restore@{SHA}")
+        self.assert_allowed(f"uses: actions/cache/save@{SHA}")
+        self.assert_allowed(f"uses: actions/checkout/.github/actions/setup@{SHA}")
 
     def test_malformed_values_rejected(self):
         for value in ("", "# v7", "*pinned_ref", "|\n        " + SHA, f"{SHA} {SHA}"):

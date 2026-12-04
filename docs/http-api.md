@@ -596,15 +596,15 @@ Profile.
 `GET <base>/Users` and `GET <base>/Groups` accept one predicate or a flat
 sequence joined entirely by `and` (every predicate must match) or entirely by
 `or` (any predicate may match), with spaces on both sides of each connector.
-Attribute names and the `eq`, `ne`, `pr`, `and`, and `or` tokens are
+Attribute names and the `eq`, `ne`, `co`, `pr`, `and`, and `or` tokens are
 case-insensitive; inside a quoted value, `and` and `or` are literal text. For example,
 `ACTIVE EQ true AND externalId PR` matches active Users with a non-empty
 external ID, and `displayName eq "Engineering" or externalId pr` matches Groups
 named Engineering or with a non-empty external ID. The entire filter is
 limited to 2048 bytes. URL-encode the `filter` parameter.
 
-Built-in attributes support `eq`, `ne` on the same scalar list attributes, and
-the presence operator `pr`, which takes no value:
+The built-in scalar attributes below support `eq`, `ne`, and `pr`. The
+contains operator `co` is supported only on their string attributes, not `active`:
 
 | List | Built-in filter attributes |
 | --- | --- |
@@ -615,17 +615,21 @@ With `pr`, a string is present only if it is non-empty; missing and null
 optional strings do not match. The required `userName` and `displayName` are
 present, and `active` is present for both `true` and `false`.
 
-With `ne`, only the built-in scalar list attributes above are supported, with
-the same stored-value semantics as `eq`: a missing, null, or empty optional
-string never matches, a valid built-in literal of the wrong type stays false,
-and `active ne true` matches `active false` (and vice versa). `ne` on custom
-attributes is unsupported.
+With `ne`, a stored built-in string must be non-empty and differ from the
+literal; missing and null strings never match. `active ne true` matches
+`active false` (and vice versa).
 
-`GET <base>/Users` also supports `eq` and `pr` (but not `ne`) on flat custom
-attributes, for example `urn:example:scim:schemas:Profile:staffCode pr`. Custom predicates can be
-combined with built-in predicates or with one another. The schema URN and flat
-attribute name are resolved case-insensitively in the authenticated realm. Only
-configured primitive attributes are eligible; `returned: never`,
+With `co` (RFC 7644 Table 3), the decoded JSON string literal must occur as
+an exact, case-sensitive Unicode substring, without normalization or
+wildcards. For example, `displayName co "Café"` matches `Team Café`, not
+`Team CAFÉ`. Missing, null, and empty stored strings never match; `co ""`
+matches only non-empty stored strings.
+
+`GET <base>/Users` also supports `eq` and `pr` (but not `ne` or `co`) on flat
+custom attributes, for example `urn:example:scim:schemas:Profile:staffCode pr`.
+Custom predicates can be combined with built-in predicates or with one another.
+The schema URN and flat attribute name are resolved case-insensitively in the
+authenticated realm. Only configured primitive attributes are eligible; `returned: never`,
 `mutability: writeOnly`, and complex attributes are not supported.
 
 | Attribute type | Filter literal and equality |
@@ -642,12 +646,13 @@ primitive value (including `false` and `0`) is present. A multi-valued attribute
 matches if any element is present. Missing values, nulls, empty strings, and
 arrays with no present elements do not match. Each matching resource is
 returned at most once, even if multiple predicates match. A valid built-in
-literal of the wrong type makes that predicate false, for both `eq` and `ne`:
-it prevents an `and` filter from matching but does not prevent another `or`
-term from matching. If all terms are false, there are no matches. Every term
-is validated. Malformed or wrong-typed custom literals (including any custom
-`ne`), unknown attributes, mixed `and`/`or`, `not` and other unsupported
-operators, parentheses for grouping, and list value paths return HTTP 400.
+literal of the wrong type makes that predicate false for supported attributes
+with `eq`, `ne`, or `co`: it prevents an `and` filter from matching but does
+not prevent another `or` term from matching. If all terms are false, there are no matches. Every term
+is validated. Malformed literals, wrong-typed custom literals, unsupported
+operators (including `co` on `active` and `ne` or `co` on custom attributes),
+unknown attributes, mixed `and`/`or`, `not`, parentheses for grouping, and
+list value paths return HTTP 400.
 Filtering does not change response projection. A cursor can only continue a list
 for the original collection (`Users` or `Groups`), resolved realm, and filter.
 Older, unscoped cursors return HTTP 400; restart pagination without a cursor.

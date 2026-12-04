@@ -5119,7 +5119,7 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
         .await
         .unwrap();
     }
-    let department = "Research and Development \\\0\u{1} 東京";
+    let department = "Research and Development \\\0\u{1} 東京 Café_% '";
     // Out-of-order IDs with local NULL/empty values and foreign matches.
     for (id, realm, external_id, enterprise) in [
         (
@@ -5181,11 +5181,18 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
             r#"displayName eq "Group-a" oR displayName eq "東京 and Design" OR externalId eq true"#
                 .into()
         };
+        let contains = if resource == "Users" {
+            r#"userName co "er-a" or enterprise.department Co "and Development" or externalId co false"#
+        } else {
+            r#"displayName co "oup-a" or displayName co "東京 and" or externalId co false"#
+        };
         for (filter, first_id, second_id, foreign_id) in [
             (r#"externalId eq """#, "a", "d", "b"),
             ("externalId pr", "e", "f", "g"),
             (compound, "a", "d", "b"),
             (&disjunction, "a", "d", "b"),
+            (contains, "a", "d", "b"),
+            (r#"externalId co """#, "e", "f", "g"),
         ] {
             let query = url::form_urlencoded::Serializer::new(String::new())
                 .append_pair("realm", "corp")
@@ -5227,18 +5234,41 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
         }
     }
     for (resource, filter, expected_ids) in [
-        ("Users", "userName%20pr", &["a", "c", "d", "e", "f"][..]),
-        ("Users", "active%20pr", &["a", "c", "d", "e", "f"]),
-        ("Users", "enterprise.department%20pr", &["d", "f"]),
-        ("Users", "enterprise.organization%20pr", &[]),
-        ("Groups", "displayName%20pr", &["a", "c", "d", "e", "f"]),
+        ("Users", "userName pr", &["a", "c", "d", "e", "f"][..]),
+        ("Users", "active pr", &["a", "c", "d", "e", "f"]),
+        ("Users", "enterprise.department pr", &["d", "f"]),
+        ("Users", "enterprise.organization pr", &[]),
+        ("Groups", "displayName pr", &["a", "c", "d", "e", "f"]),
+        ("Users", r#"userName co "SER""#, &[]),
+        ("Users", r#"active eq true and userName co "er-d""#, &["d"]),
+        ("Users", r#"enterprise.department co "Café_% '""#, &["d"]),
+        ("Users", r#"enterprise.department co "café""#, &[]),
+        ("Users", r#"enterprise.department co "Cafe\u0301""#, &[]),
+        ("Users", r#"enterprise.department co "%東京""#, &[]),
+        ("Users", r#"enterprise.department co "C_af""#, &[]),
+        ("Users", r#"enterprise.department co """#, &["d", "f"]),
+        ("Users", r#"enterprise.department co "42""#, &[]),
+        ("Users", r#"enterprise.organization co """#, &[]),
+        (
+            "Users",
+            r#"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:department co "\\\u0000\u0001 東京""#,
+            &["d"],
+        ),
+        ("Users", r#"userName co true"#, &[]),
+        (
+            "Users",
+            r#"userName pr and enterprise.department co false"#,
+            &[],
+        ),
+        ("Groups", r#"displayName co "design""#, &[]),
+        ("Groups", r#"externalId co "\u0000""#, &["f"]),
+        ("Groups", r#"displayName co true and externalId pr"#, &[]),
     ] {
-        let list = get_json(
-            &app,
-            &format!("/scim/v2/{resource}?realm=corp&filter={filter}"),
-            None,
-        )
-        .await;
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("realm", "corp")
+            .append_pair("filter", filter)
+            .finish();
+        let list = get_json(&app, &format!("/scim/v2/{resource}?{query}"), None).await;
         assert_eq!(list["totalResults"], expected_ids.len(), "{filter}");
         let ids: Vec<_> = list["Resources"]
             .as_array()
@@ -5465,7 +5495,7 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
         "not userName ne \"a\"",
         "userName ne \"a\" and",
         "unknownAttr ne \"a\"",
-        "userName co \"a\"",
+        "active co \"a\"",
         "emails[value ne \"work\"]",
     ] {
         for resource in ["Users", "Groups"] {

@@ -124,7 +124,7 @@ fn value_path_string_selectors_match_canonically_without_case() {
 }
 
 #[test]
-fn presence_resolves_each_enterprise_attribute_in_both_forms() {
+fn presence_and_contains_resolve_each_enterprise_attribute_in_both_forms() {
     use ScimEnterpriseAttribute::*;
     use qid_storage::ScimUserAttribute::Enterprise;
 
@@ -145,6 +145,14 @@ fn presence_resolves_each_enterprise_attribute_in_both_forms() {
                 parse_user_filter(&filter, &[]).unwrap(),
                 Some(ScimListFilter::All(terms)) if matches!(terms.as_slice(),
                     [ScimUserFilter::Present(Enterprise(parsed))] if parsed.key() == field.key()
+                )
+            ));
+            let filter = format!(r#"{prefix}{} Co "東京 \" eq ne co and or""#, field.key());
+            assert!(matches!(
+                parse_user_filter(&filter, &[]).unwrap(),
+                Some(ScimListFilter::All(terms)) if matches!(terms.as_slice(),
+                    [ScimUserFilter::EnterpriseContains(parsed, value)]
+                        if parsed.key() == field.key() && value == r#"東京 " eq ne co and or"#
                 )
             ));
         }
@@ -192,7 +200,6 @@ fn presence_does_not_expand_the_filter_grammar() {
         r#"externalId pr "value""#,
         "(externalId pr)",
         "not externalId pr",
-        r#"externalId co "value""#,
         "id pr",
     ] {
         assert!(parse_user_filter(filter, &[]).is_err(), "{filter}");
@@ -363,7 +370,7 @@ fn builtin_ne_parses_built_ins_with_eq_typing() {
         r#"(userName ne "a")"#,
         r#"not userName ne "a""#,
         r#"userName ne "a" and"#,
-        r#"enterprise.department ne "a" or enterprise.department co "b""#,
+        r#"enterprise.department ne "a" or enterprise.manager co "b""#,
     ] {
         assert!(parse_user_filter(filter, &[]).is_err(), "{filter}");
         assert!(
@@ -387,7 +394,7 @@ fn builtin_ne_parses_built_ins_with_eq_typing() {
 }
 
 #[test]
-fn custom_ne_stays_unsupported() {
+fn custom_ne_and_co_stay_unsupported() {
     use serde_json::json;
     let schema = serde_json::from_value(json!({
         "id": "urn:example:Profile", "name": "Profile", "description": "",
@@ -396,10 +403,33 @@ fn custom_ne_stays_unsupported() {
     .unwrap();
     let schemas = [schema];
     for filter in [
+        r#"urn:example:Profile:staffCode co "Ops""#,
+        r#"userName co false or urn:example:Profile:staffCode CO "Ops""#,
         "urn:example:Profile:staffCode ne \"Ops\"",
         "URN:EXAMPLE:PROFILE:STAFFCODE NE \"Ops\"",
     ] {
         assert!(parse_user_filter(filter, &schemas).is_err(), "{filter}");
     }
     assert!(parse_user_filter("urn:example:Profile:staffCode eq \"Ops\"", &schemas).is_ok());
+}
+
+#[test]
+fn contains_rejects_unsupported_terms_and_equality_selectors() {
+    for filter in [
+        r#"(externalId co "a")"#,
+        r#"not externalId co "a""#,
+        r#"externalId co "a" and externalId pr or externalId eq "b""#,
+        r#"externalId co eq "a""#,
+        r#"externalId co "unterminated"#,
+        r#"emails[value co "a"]"#,
+        r#"externalId co true and unknown co "a""#,
+    ] {
+        assert!(parse_user_filter(filter, &[]).is_err(), "{filter}");
+        assert!(parse_group_filter(filter).is_err(), "{filter}");
+    }
+    for filter in [r#"active co "true""#, "userName co false or active co true"] {
+        assert!(parse_user_filter(filter, &[]).is_err(), "{filter}");
+    }
+    assert!(parse_eq_filter(r#"externalId co "a""#, &["externalId"]).is_err());
+    assert!(parse_value_path(r#"emails[value co "a"]"#, "emails", &[("value", "string")]).is_err());
 }

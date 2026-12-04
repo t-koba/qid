@@ -27,6 +27,25 @@ pub enum EqFilterValue {
 enum Comparison {
     Eq,
     Ne,
+    Co,
+}
+
+impl Comparison {
+    const ALL: [Self; 3] = [Self::Eq, Self::Ne, Self::Co];
+
+    fn token(self) -> &'static str {
+        match self {
+            Self::Eq => " eq ",
+            Self::Ne => " ne ",
+            Self::Co => " co ",
+        }
+    }
+
+    fn unsupported(self) -> QidError {
+        QidError::BadRequest {
+            message: format!("unsupported SCIM filter operator: {}", self.token().trim()),
+        }
+    }
 }
 
 const ENTERPRISE_USER_SCHEMA_FILTER_PREFIX: &str =
@@ -158,9 +177,7 @@ fn split_eq_filter<'a, A>(
 ) -> QidResult<(A, &'a str)> {
     let (field, comparison, value) = split_comparison_filter(filter, field)?;
     if comparison != Comparison::Eq {
-        return Err(QidError::BadRequest {
-            message: "unsupported SCIM filter operator: ne".to_string(),
-        });
+        return Err(comparison.unsupported());
     }
     Ok((field, value))
 }
@@ -179,24 +196,19 @@ fn split_comparison_filter<'a, A>(
             });
         }
     }
-    let eq = find_ascii_case_insensitive(&unquoted, " eq ");
-    let ne = find_ascii_case_insensitive(&unquoted, " ne ");
-    let (index, comparison) = match (eq, ne) {
-        (Some(eq), None) => (eq, Comparison::Eq),
-        (None, Some(ne)) => (ne, Comparison::Ne),
-        (None, None) => {
-            return Err(QidError::BadRequest {
-                message: "unsupported SCIM filter".to_string(),
-            });
-        }
-        (Some(_), Some(_)) => {
-            return Err(QidError::BadRequest {
-                message: "unsupported SCIM filter".to_string(),
-            });
-        }
+    let mut operators = Comparison::ALL.into_iter().filter_map(|op| {
+        let token = op.token();
+        find_ascii_case_insensitive(&unquoted, token).map(|index| (index, token.len(), op))
+    });
+    let unsupported = || QidError::BadRequest {
+        message: "unsupported SCIM filter".into(),
     };
+    let (index, len, comparison) = operators.next().ok_or_else(unsupported)?;
+    if operators.next().is_some() {
+        return Err(unsupported());
+    }
     let attribute = filter[..index].trim();
-    let value = filter[index + 4..].trim();
+    let value = filter[index + len..].trim();
     let field = field(attribute).ok_or_else(|| unsupported_attribute(attribute))?;
     Ok((field, comparison, value))
 }
@@ -377,9 +389,7 @@ fn parse_user_predicate(filter: &str, schemas: &Schemas) -> QidResult<Option<Sci
                 }));
             };
             if comparison != Comparison::Eq {
-                return Err(QidError::BadRequest {
-                    message: "unsupported SCIM filter operator: ne".to_string(),
-                });
+                return Err(comparison.unsupported());
             }
             let invalid = || QidError::BadRequest {
                 message: format!(
@@ -405,6 +415,9 @@ fn parse_user_predicate(filter: &str, schemas: &Schemas) -> QidResult<Option<Sci
     let Some((comparison, literal)) = comparison else {
         return Ok(Some(ScimUserFilter::Present(field)));
     };
+    if matches!(field, Active) && comparison == Comparison::Co {
+        return Err(comparison.unsupported());
+    }
     Ok(match (field, comparison, parse_eq_filter_value(literal)?) {
         (UserName, Comparison::Eq, String(value)) => Some(ScimUserFilter::UserName(value)),
         (UserName, Comparison::Ne, String(value)) => Some(ScimUserFilter::UserNameNotEqual(value)),
@@ -419,6 +432,13 @@ fn parse_user_predicate(filter: &str, schemas: &Schemas) -> QidResult<Option<Sci
         }
         (Enterprise(field), Comparison::Ne, String(value)) => {
             Some(ScimUserFilter::EnterpriseNotEqual(field, value))
+        }
+        (UserName, Comparison::Co, String(value)) => Some(ScimUserFilter::UserNameContains(value)),
+        (ExternalId, Comparison::Co, String(value)) => {
+            Some(ScimUserFilter::ExternalIdContains(value))
+        }
+        (Enterprise(field), Comparison::Co, String(value)) => {
+            Some(ScimUserFilter::EnterpriseContains(field, value))
         }
         _ => None,
     })
@@ -458,6 +478,9 @@ fn parse_group_predicate(filter: &str) -> QidResult<Option<ScimGroupFilter>> {
         }
         (ExternalId, Comparison::Ne, EqFilterValue::String(value)) => {
             Some(ScimGroupFilter::ExternalIdNotEqual(value))
+        }
+        (field, Comparison::Co, EqFilterValue::String(value)) => {
+            Some(ScimGroupFilter::Contains(field, value))
         }
         (_, _, EqFilterValue::Bool(_)) => None,
     })

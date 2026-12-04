@@ -10,6 +10,7 @@ use crate::{
 
 enum FilterValue {
     Text(String),
+    Bytes(Vec<u8>),
     Bool(bool),
 }
 
@@ -34,6 +35,7 @@ impl FilterArguments {
         for value in &self.0 {
             match value {
                 FilterValue::Text(text) => args.add(text.as_str()),
+                FilterValue::Bytes(bytes) => args.add(bytes.as_slice()),
                 FilterValue::Bool(value) => args.add(*value),
             }
             .map_err(encode_error)?;
@@ -204,6 +206,56 @@ impl SqlRepository {
         format!("octet_length({column}) > 0 AND {column} COLLATE {collation} <> ${param}")
     }
 
+    fn scim_substring_text(&self, text: &str) -> String {
+        match self.database_kind {
+            SqlDatabaseKind::Sqlite => text.into(),
+            SqlDatabaseKind::Postgres => format!("convert_to({text}, 'UTF8')"),
+        }
+    }
+
+    fn scim_contains_predicate(
+        &self,
+        text: &str,
+        value: &str,
+        args: &mut FilterArguments,
+    ) -> String {
+        if value.is_empty() {
+            return format!("octet_length({text}) > 0");
+        }
+        match self.database_kind {
+            SqlDatabaseKind::Sqlite => format!("instr({text}, ${}) > 0", args.text(value)),
+            SqlDatabaseKind::Postgres => {
+                // Bytea search is independent of collation and can bind NUL.
+                // Valid UTF-8 needles cannot match inside a code point.
+                let param = args.push(FilterValue::Bytes(value.as_bytes().to_vec()));
+                format!("position(${param} IN {text}) > 0")
+            }
+        }
+    }
+
+    fn scim_enterprise_substring_text(&self, attribute: ScimEnterpriseAttribute) -> String {
+        let json = self.scim_enterprise_json_value(attribute);
+        let (is_string, text) = match self.database_kind {
+            SqlDatabaseKind::Sqlite => (
+                format!("json_type({json}) = 'text'"),
+                format!("({json} ->> '$')"),
+            ),
+            SqlDatabaseKind::Postgres => {
+                let text = self.scim_substring_text(&format!("({json} #>> '{{}}')"));
+                // Undo the jsonb sentinel mapping in bytea, which can hold NUL.
+                // The escape encoding protects original backslashes before
+                // inserting any octal escapes for the sentinels.
+                (
+                    format!("jsonb_typeof({json}) = 'string'"),
+                    format!(
+                        "decode(replace(replace(encode({text}, 'escape'), chr(1) || '0', chr(92) || '000'), chr(1) || '1', chr(92) || '001'), 'escape')"
+                    ),
+                )
+            }
+        };
+        format!("CASE WHEN {is_string} THEN {text} END")
+    }
+
     fn scim_enterprise_not_equal_predicate(
         &self,
         attribute: ScimEnterpriseAttribute,
@@ -258,6 +310,17 @@ impl SqlRepository {
             ScimUserFilter::EnterpriseNotEqual(attribute, value) => {
                 self.scim_enterprise_not_equal_predicate(*attribute, value, args)
             }
+            ScimUserFilter::UserNameContains(value) => {
+                self.scim_contains_predicate(&self.scim_substring_text("user_name"), value, args)
+            }
+            ScimUserFilter::ExternalIdContains(value) => {
+                self.scim_contains_predicate(&self.scim_substring_text("external_id"), value, args)
+            }
+            ScimUserFilter::EnterpriseContains(attribute, value) => self.scim_contains_predicate(
+                &self.scim_enterprise_substring_text(*attribute),
+                value,
+                args,
+            ),
             ScimUserFilter::Present(attribute) => match attribute {
                 ScimUserAttribute::UserName => "octet_length(user_name) > 0".into(),
                 ScimUserAttribute::ExternalId => "octet_length(external_id) > 0".into(),
@@ -337,6 +400,13 @@ impl SqlRepository {
             }
             ScimGroupFilter::ExternalIdNotEqual(value) => {
                 self.scim_text_not_equal_predicate("external_id", value, args)
+            }
+            ScimGroupFilter::Contains(attribute, value) => {
+                let column = match attribute {
+                    ScimGroupAttribute::DisplayName => "display_name",
+                    ScimGroupAttribute::ExternalId => "external_id",
+                };
+                self.scim_contains_predicate(&self.scim_substring_text(column), value, args)
             }
             ScimGroupFilter::Present(ScimGroupAttribute::DisplayName) => {
                 "octet_length(display_name) > 0".into()

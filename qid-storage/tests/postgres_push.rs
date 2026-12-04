@@ -911,7 +911,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
 
     let external_id = format!("external-{suffix}");
     let department = format!(
-        "R&D 'and' {}{}{} 東京",
+        "R&D 'and' {}{}{} 東京 Café_%",
         char::from(92).to_string().repeat(2),
         '\0',
         '\u{1}'
@@ -959,7 +959,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
             })
         };
         let enterprise = value
-            .map(|value| serde_json::json!({"department": value}))
+            .map(|value| serde_json::json!({"department": value, "division": null, "costCenter": 42}))
             .unwrap_or_else(|| serde_json::json!({}));
         repo.create_scim_user(&ScimUser {
             id: id.clone(),
@@ -1106,6 +1106,12 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
             ScimEnterpriseAttribute::Department,
         )),
         ScimUserFilter::Present(ScimUserAttribute::ExternalId),
+        ScimUserFilter::ExternalIdContains("ternal-".into()),
+        ScimUserFilter::EnterpriseContains(ScimEnterpriseAttribute::Department, "".into()),
+        ScimUserFilter::EnterpriseContains(
+            ScimEnterpriseAttribute::Department,
+            department.strip_prefix("R&D ").unwrap().to_owned(),
+        ),
     ] {
         let filter = ScimListFilter::All(vec![filter]);
         let (total, page) = repo
@@ -1116,20 +1122,27 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].id, format!("{suffix}-user-b"));
     }
-    let (total, page) = repo
-        .list_filtered_scim_users(
-            &realm,
-            &ScimListFilter::All(vec![ScimUserFilter::Enterprise(
-                ScimEnterpriseAttribute::Department,
-                truncated_department,
-            )]),
-            0,
-            10,
-        )
-        .await
-        .unwrap();
-    assert_eq!(total, 0);
-    assert!(page.is_empty());
+    for filter in [
+        ScimUserFilter::Enterprise(ScimEnterpriseAttribute::Department, truncated_department),
+        ScimUserFilter::ExternalIdContains("\0".into()),
+        ScimUserFilter::EnterpriseContains(
+            ScimEnterpriseAttribute::Department,
+            "Cafe\u{301}".into(),
+        ),
+        ScimUserFilter::EnterpriseContains(ScimEnterpriseAttribute::Department, "\u{1}0".into()),
+        ScimUserFilter::EnterpriseContains(ScimEnterpriseAttribute::Department, "%東京".into()),
+        ScimUserFilter::EnterpriseContains(ScimEnterpriseAttribute::CostCenter, "42".into()),
+        ScimUserFilter::EnterpriseContains(ScimEnterpriseAttribute::Division, "".into()),
+        ScimUserFilter::EnterpriseContains(ScimEnterpriseAttribute::Organization, "".into()),
+    ] {
+        let filter = ScimListFilter::All(vec![filter]);
+        let (total, page) = repo
+            .list_filtered_scim_users(&realm, &filter, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(total, 0, "{filter:?}");
+        assert!(page.is_empty());
+    }
     // `ne` reuses the `eq` stored-value semantics: only present non-empty
     // values that differ match, and `active ne` is the opposite boolean.
     for (filter, expected) in [
@@ -1267,6 +1280,8 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     for filter in [
         ScimGroupFilter::ExternalId(external_id.clone()),
         ScimGroupFilter::Present(ScimGroupAttribute::ExternalId),
+        ScimGroupFilter::Contains(ScimGroupAttribute::DisplayName, "search-".into()),
+        ScimGroupFilter::Contains(ScimGroupAttribute::ExternalId, "ternal-".into()),
     ] {
         let filter = ScimListFilter::All(vec![filter]);
         let (total, page) = repo
@@ -1307,13 +1322,12 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         assert_eq!(ids, expected, "{description}");
     }
 
-    // The second branch matches a foreign row in both disjunctions. Only
-    // local rows may contribute to the total or page, even if both terms match.
+    // Both disjunctions match a foreign row. Only local rows may contribute to the total or page, even if both terms match.
     let (total, page) = repo
         .list_filtered_scim_users(
             &realm,
             &ScimListFilter::Any(vec![
-                ScimUserFilter::Active(false),
+                ScimUserFilter::UserNameContains("-user-a".into()),
                 ScimUserFilter::Custom {
                     schema: CUSTOM_SCHEMA.into(),
                     attribute: "ranks".into(),
@@ -1333,8 +1347,8 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         .list_filtered_scim_groups(
             &realm,
             &ScimListFilter::Any(vec![
-                ScimGroupFilter::DisplayName("research".into()),
-                ScimGroupFilter::ExternalId(external_id.clone()),
+                ScimGroupFilter::Contains(ScimGroupAttribute::DisplayName, "research".into()),
+                ScimGroupFilter::Contains(ScimGroupAttribute::ExternalId, "ternal-".into()),
                 ScimGroupFilter::DisplayName("Research-A".into()),
             ]),
             1,

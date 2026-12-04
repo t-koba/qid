@@ -23,6 +23,10 @@ fn filtered_page<'a, T: Clone + 'a>(
     (total, page)
 }
 
+fn contains(stored: Option<&str>, value: &str) -> bool {
+    stored.is_some_and(|stored| !stored.is_empty() && stored.contains(value))
+}
+
 #[async_trait]
 impl ScimRepository for FileRepository {
     async fn get_hr_receipt(
@@ -74,16 +78,18 @@ impl ScimRepository for FileRepository {
     ) -> QidResult<(usize, Vec<ScimUser>)> {
         let store = self.store.read().await;
         let matches = store.scim_users.values().filter(|u| {
+            let enterprise = |attribute: &crate::ScimEnterpriseAttribute| {
+                u.enterprise_json
+                    .get(attribute.key())
+                    .and_then(serde_json::Value::as_str)
+            };
             u.realm_id == realm_id.0
                 && filters.matches(|filter| match filter {
                     ScimUserFilter::UserName(value) => &u.user_name == value,
                     ScimUserFilter::ExternalId(value) => u.external_id.as_ref() == Some(value),
                     ScimUserFilter::Active(value) => u.active == *value,
                     ScimUserFilter::Enterprise(attribute, value) => {
-                        u.enterprise_json
-                            .get(attribute.key())
-                            .and_then(serde_json::Value::as_str)
-                            == Some(value.as_str())
+                        enterprise(attribute) == Some(value.as_str())
                     }
                     ScimUserFilter::UserNameNotEqual(value) => {
                         !u.user_name.is_empty() && &u.user_name != value
@@ -93,22 +99,24 @@ impl ScimRepository for FileRepository {
                         .as_ref()
                         .is_some_and(|id| !id.is_empty() && id != value),
                     ScimUserFilter::ActiveNotEqual(value) => u.active != *value,
-                    ScimUserFilter::EnterpriseNotEqual(attribute, value) => u
-                        .enterprise_json
-                        .get(attribute.key())
-                        .and_then(serde_json::Value::as_str)
+                    ScimUserFilter::EnterpriseNotEqual(attribute, value) => enterprise(attribute)
                         .is_some_and(|stored| !stored.is_empty() && stored != value),
+                    ScimUserFilter::UserNameContains(value) => contains(Some(&u.user_name), value),
+                    ScimUserFilter::ExternalIdContains(value) => {
+                        contains(u.external_id.as_deref(), value)
+                    }
+                    ScimUserFilter::EnterpriseContains(attribute, value) => {
+                        contains(enterprise(attribute), value)
+                    }
                     ScimUserFilter::Present(attribute) => match attribute {
                         ScimUserAttribute::UserName => !u.user_name.is_empty(),
                         ScimUserAttribute::ExternalId => {
                             u.external_id.as_ref().is_some_and(|id| !id.is_empty())
                         }
                         ScimUserAttribute::Active => true,
-                        ScimUserAttribute::Enterprise(attribute) => u
-                            .enterprise_json
-                            .get(attribute.key())
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|value| !value.is_empty()),
+                        ScimUserAttribute::Enterprise(attribute) => {
+                            enterprise(attribute).is_some_and(|value| !value.is_empty())
+                        }
                     },
                     ScimUserFilter::Custom {
                         schema,
@@ -197,6 +205,13 @@ impl ScimRepository for FileRepository {
                         .external_id
                         .as_ref()
                         .is_some_and(|id| !id.is_empty() && id != value),
+                    ScimGroupFilter::Contains(attribute, value) => contains(
+                        match attribute {
+                            ScimGroupAttribute::DisplayName => Some(&g.display_name),
+                            ScimGroupAttribute::ExternalId => g.external_id.as_deref(),
+                        },
+                        value,
+                    ),
                     ScimGroupFilter::Present(ScimGroupAttribute::DisplayName) => {
                         !g.display_name.is_empty()
                     }

@@ -594,13 +594,14 @@ Profile.
 ### List filtering
 
 `GET <base>/Users` and `GET <base>/Groups` accept one predicate or a flat
-sequence joined by `and` with spaces on both sides. Attribute names and the
-supported `eq`, `pr`, and `and` tokens are case-insensitive; quoted values are
-left unchanged. The entire filter is limited to 2048 bytes, and every predicate
-must match. For example, `ACTIVE EQ true AND externalId PR` matches active Users
-with a non-empty external ID. Inside a quoted value such as
-`"Research and Development"`, `and` is literal text. URL-encode the `filter`
-parameter.
+sequence joined entirely by `and` (every predicate must match) or entirely by
+`or` (any predicate may match), with spaces on both sides of each connector.
+Attribute names and the `eq`, `pr`, `and`, and `or` tokens are case-insensitive;
+inside a quoted value, `and` and `or` are literal text. For example,
+`ACTIVE EQ true AND externalId PR` matches active Users with a non-empty
+external ID, and `displayName eq "Engineering" or externalId pr` matches Groups
+named Engineering or with a non-empty external ID. The entire filter is
+limited to 2048 bytes. URL-encode the `filter` parameter.
 
 Built-in attributes support case-insensitive `eq` and the presence operator
 `pr`, which takes no value:
@@ -633,13 +634,16 @@ For `eq`, a multi-valued attribute takes the same scalar literal and matches if
 any element equals it. For `pr`, a non-empty string or any other non-null
 primitive value (including `false` and `0`) is present. A multi-valued attribute
 matches if any element is present. Missing values, nulls, empty strings, and
-arrays with no present elements do not match. Either operator qualifies a user
-at most once per predicate. Malformed or wrong-typed custom literals return
-HTTP 400. A valid built-in literal of the wrong type instead matches no
-resources. Unknown attributes, unsupported operators (including `or` and `not`),
-parenthesized expressions, and list value paths return HTTP 400. Filtering does
-not change response projection, and cursors remain bound to the original filter.
-This is a limited subset, not general SCIM filter conformance.
+arrays with no present elements do not match. Each matching resource is
+returned at most once, even if multiple predicates match. A valid built-in
+literal of the wrong type makes that predicate false: it prevents an `and`
+filter from matching but does not prevent another `or` term from matching. If
+all terms are false, there are no matches. Every term is validated. Malformed
+or wrong-typed custom literals, unknown attributes, mixed `and`/`or`, `not` and
+other unsupported operators, parentheses for grouping, and list value paths
+return HTTP 400. Filtering does not change response projection, and cursors
+remain bound to the original filter. This is a limited subset, not general SCIM
+filter conformance.
 
 On User GET and list, `attributes` and `excludedAttributes` select custom
 attributes by qualified name or whole extension URN; they do not change the

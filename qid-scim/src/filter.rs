@@ -8,7 +8,7 @@ use qid_core::{
 };
 use qid_storage::{
     ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimEnterpriseAttribute,
-    ScimGroupAttribute, ScimGroupFilter, ScimUserAttribute, ScimUserFilter,
+    ScimGroupAttribute, ScimGroupFilter, ScimListFilter, ScimUserAttribute, ScimUserFilter,
 };
 
 #[derive(Debug)]
@@ -269,37 +269,44 @@ fn strip_prefix_ascii_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> 
         .map(|_| &value[prefix.len()..])
 }
 
-/// Validate the entire conjunction even if a wrong-typed built-in value means
-/// that it cannot match. An invalid later predicate must still fail the request.
+/// A wrong-typed built-in literal is always false, but never skips validation
+/// of a later term. Only a disjunction can still match after a false term.
 fn parse_list_filter<T>(
     filter: &str,
     parse_atom: impl Fn(&str) -> QidResult<Option<T>>,
-) -> QidResult<Option<Vec<T>>> {
+) -> QidResult<Option<ScimListFilter<T>>> {
     check_filter_length(filter)?;
-    let unquoted = without_quoted_values(filter);
-    const SEPARATOR: &str = " and ";
+    let mut unquoted = without_quoted_values(filter);
+    unquoted.make_ascii_lowercase();
+    let any = unquoted.contains(" or ");
+    if any && unquoted.contains(" and ") {
+        return Err(QidError::BadRequest {
+            message: "SCIM list filters cannot mix 'and' and 'or'".into(),
+        });
+    }
+    let separator = if any { " or " } else { " and " };
     let mut start = 0;
     let mut predicates = Vec::new();
-    let mut can_match = true;
-    while let Some(relative) = find_ascii_case_insensitive(&unquoted[start..], SEPARATOR) {
-        let end = start + relative;
+    let mut has_false = false;
+    for atom in unquoted.split(separator) {
+        let end = start + atom.len();
         match parse_atom(&filter[start..end])? {
             Some(predicate) => predicates.push(predicate),
-            None => can_match = false,
+            None => has_false = true,
         }
-        start = end + SEPARATOR.len();
+        start = end + separator.len();
     }
-    match parse_atom(&filter[start..])? {
-        Some(predicate) => predicates.push(predicate),
-        None => can_match = false,
-    }
-    Ok(can_match.then_some(predicates))
+    Ok(if any {
+        (!predicates.is_empty()).then_some(ScimListFilter::Any(predicates))
+    } else {
+        (!has_false).then_some(ScimListFilter::All(predicates))
+    })
 }
 
 pub(crate) fn parse_user_filter(
     filter: &str,
     schemas: &Schemas,
-) -> QidResult<Option<Vec<ScimUserFilter>>> {
+) -> QidResult<Option<ScimListFilter<ScimUserFilter>>> {
     parse_list_filter(filter, |atom| parse_user_predicate(atom, schemas))
 }
 
@@ -369,7 +376,9 @@ fn parse_user_predicate(filter: &str, schemas: &Schemas) -> QidResult<Option<Sci
     })
 }
 
-pub(crate) fn parse_group_filter(filter: &str) -> QidResult<Option<Vec<ScimGroupFilter>>> {
+pub(crate) fn parse_group_filter(
+    filter: &str,
+) -> QidResult<Option<ScimListFilter<ScimGroupFilter>>> {
     parse_list_filter(filter, parse_group_predicate)
 }
 

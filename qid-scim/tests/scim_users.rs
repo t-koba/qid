@@ -5098,10 +5098,20 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
         } else {
             r#"displayName pr and externalId eq """#
         };
+        let disjunction = if resource == "Users" {
+            format!(
+                r#"userName eq "User-a" oR enterprise.department eq {} Or active eq "false""#,
+                json!(department)
+            )
+        } else {
+            r#"displayName eq "Group-a" oR displayName eq "東京 and Design" OR externalId eq true"#
+                .into()
+        };
         for (filter, first_id, second_id, foreign_id) in [
             (r#"externalId eq """#, "a", "d", "b"),
             ("externalId pr", "e", "f", "g"),
             (compound, "a", "d", "b"),
+            (&disjunction, "a", "d", "b"),
         ] {
             let query = url::form_urlencoded::Serializer::new(String::new())
                 .append_pair("realm", "corp")
@@ -5179,6 +5189,11 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
         ("Users", r#"active eq "false" and userName pr"#.into(), None),
         (
             "Users",
+            r#"active eq "false" or userName eq true"#.into(),
+            None,
+        ),
+        (
+            "Users",
             format!(
                 r#"active eq true and {ENTERPRISE_USER_SCHEMA}:department eq {} and externalId eq """#,
                 json!(department)
@@ -5211,6 +5226,11 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
             None,
         ),
         ("Groups", r#"externalId eq "ref""#.into(), None),
+        (
+            "Groups",
+            "externalId eq false or displayName eq true".into(),
+            None,
+        ),
         (
             "Groups",
             "externalId eq false and displayName pr".into(),
@@ -5509,7 +5529,8 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         "ACTIVE PR AND {}:fOlDeD pR and {SCHEMA}:EnabledMany PR and {scalar}",
         SCHEMA.to_ascii_uppercase()
     );
-    for filter in [&multi, &presence] {
+    let disjunction = format!(r#"userName eq "a" or {SCHEMA}:Folded pr or {scalar}"#);
+    for filter in [&multi, &presence, &disjunction] {
         let params = [("count", "1"), ("excludedAttributes", SCHEMA)];
         let first = request(&app, "corp", filter, &params, StatusCode::OK).await;
         assert_eq!(first["totalResults"], 2);
@@ -5582,13 +5603,13 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         format!("{SCHEMA}:Unknown pr"),
         "urn:example:unknown:StaffCode pr".into(),
         "StaffCode pr".into(),
-        format!("{SCHEMA}:StaffCode pr or active pr"),
+        format!("active pr or {SCHEMA}:Hidden pr"),
         format!("({SCHEMA}:StaffCode pr)"),
         format!("{SCHEMA}:Badges[value pr]"),
         format!("{SCHEMA}:Badges.value pr"),
         format!(r#"active eq "true" and {SCHEMA}:Hidden pr"#),
         format!(r#"active eq "true" and {SCHEMA}:StaffCode eq true"#),
-        format!(r#"{SCHEMA}:StaffCode eq "x" or active eq true"#),
+        format!("active eq true or {SCHEMA}:StaffCode eq true"),
         format!(r#"{SCHEMA}:Badges[value eq "x"]"#),
         format!(r#"{SCHEMA}:Badges.value eq "x""#),
     ] {

@@ -184,8 +184,8 @@ async fn scim_external_id_index_migration_preserves_rows_and_serves_filtered_pag
 #[tokio::test]
 async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
     use crate::{
-        ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimRepository,
-        ScimUserFilter,
+        ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimListFilter,
+        ScimRepository, ScimUserFilter,
     };
     use serde_json::json;
 
@@ -228,12 +228,12 @@ async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
             let (total, page) = repo
                 .list_filtered_scim_users(
                     &"realm".into(),
-                    &[ScimUserFilter::Custom {
+                    &ScimListFilter::All(vec![ScimUserFilter::Custom {
                         schema: "urn:example:profile".into(),
                         attribute: "names".into(),
                         multi_valued: true,
                         predicate,
-                    }],
+                    }]),
                     128,
                     1,
                 )

@@ -4,8 +4,8 @@ use std::fmt::Write;
 
 use super::*;
 use crate::{
-    ScimEnterpriseAttribute, ScimGroupAttribute, ScimGroupFilter, ScimMutation, ScimMutationResult,
-    ScimMutator, ScimUserAttribute, ScimUserFilter, scim_filter::filter_keys,
+    ScimEnterpriseAttribute, ScimGroupAttribute, ScimGroupFilter, ScimListFilter, ScimMutation,
+    ScimMutationResult, ScimMutator, ScimUserAttribute, ScimUserFilter, scim_filter::filter_keys,
 };
 
 enum FilterValue {
@@ -78,7 +78,7 @@ impl SqlRepository {
     async fn filtered_scim_page<Row, T, F>(
         &self,
         source: &str,
-        filters: &[F],
+        filters: &ScimListFilter<F>,
         predicate: impl Fn(&F, &mut FilterArguments) -> String,
         realm: &RealmId,
         offset: usize,
@@ -89,11 +89,23 @@ impl SqlRepository {
     {
         // The source and predicates come only from backend constants and typed
         // fields. All request values are bound separately.
+        let (terms, separator) = match filters {
+            ScimListFilter::All(terms) => (terms, " AND "),
+            ScimListFilter::Any(terms) if terms.is_empty() => return Ok((0, Vec::new())),
+            ScimListFilter::Any(terms) => (terms, " OR "),
+        };
         let mut scope = format!("FROM {source} WHERE realm_id = $1");
         let mut args = FilterArguments::default();
-        for filter in filters {
-            let predicate = predicate(filter, &mut args);
-            let _ = write!(scope, " AND ({predicate})");
+        if !terms.is_empty() {
+            scope.push_str(" AND (");
+            for (i, term) in terms.iter().enumerate() {
+                if i != 0 {
+                    scope.push_str(separator);
+                }
+                let predicate = predicate(term, &mut args);
+                let _ = write!(scope, "({predicate})");
+            }
+            scope.push(')');
         }
         // Both queries must see the same snapshot, as when paging one list in memory.
         let mut tx = self
@@ -440,7 +452,7 @@ impl ScimRepository for SqlRepository {
     async fn list_filtered_scim_users(
         &self,
         realm_id: &RealmId,
-        filters: &[ScimUserFilter],
+        filters: &ScimListFilter<ScimUserFilter>,
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimUser>)> {
@@ -576,7 +588,7 @@ impl ScimRepository for SqlRepository {
     async fn list_filtered_scim_groups(
         &self,
         realm_id: &RealmId,
-        filters: &[ScimGroupFilter],
+        filters: &ScimListFilter<ScimGroupFilter>,
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimGroup>)> {

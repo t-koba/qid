@@ -470,6 +470,23 @@ pub trait DeviceRepository: Send + Sync + 'static {
     async fn update_device_last_seen(&self, device: &Device) -> QidResult<()>;
 }
 
+/// A flat SCIM list filter. Empty `All` matches every row in the realm;
+/// empty `Any` matches none.
+#[derive(Debug)]
+pub enum ScimListFilter<T> {
+    All(Vec<T>),
+    Any(Vec<T>),
+}
+
+impl<T> ScimListFilter<T> {
+    pub(crate) fn matches(&self, predicate: impl FnMut(&T) -> bool) -> bool {
+        match self {
+            Self::All(terms) => terms.iter().all(predicate),
+            Self::Any(terms) => terms.iter().any(predicate),
+        }
+    }
+}
+
 /// List predicates on stored SCIM user fields.
 #[derive(Debug)]
 pub enum ScimUserFilter {
@@ -579,11 +596,11 @@ pub trait ScimRepository: Send + Sync + 'static {
         offset: usize,
         limit: usize,
     ) -> QidResult<Vec<ScimUser>>;
-    /// Return the realm's total and slice in ID order for rows matching all predicates.
+    /// Return the realm's total and slice in ID order for rows matching the filter.
     async fn list_filtered_scim_users(
         &self,
         realm_id: &RealmId,
-        filters: &[ScimUserFilter],
+        filters: &ScimListFilter<ScimUserFilter>,
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimUser>)>;
@@ -633,11 +650,11 @@ pub trait ScimRepository: Send + Sync + 'static {
         offset: usize,
         limit: usize,
     ) -> QidResult<Vec<ScimGroup>>;
-    /// Return the realm's total and slice in ID order for rows matching all predicates.
+    /// Return the realm's total and slice in ID order for rows matching the filter.
     async fn list_filtered_scim_groups(
         &self,
         realm_id: &RealmId,
-        filters: &[ScimGroupFilter],
+        filters: &ScimListFilter<ScimGroupFilter>,
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimGroup>)>;

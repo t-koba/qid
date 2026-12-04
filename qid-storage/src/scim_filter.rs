@@ -40,6 +40,28 @@ impl ScimSubstring {
     }
 }
 
+/// Root Unicode collation, ignoring case but retaining accent distinctions.
+/// Keep this projection separate from matching and account identity.
+pub(crate) fn user_name_sort_key(value: &str) -> Vec<u8> {
+    use icu_collator::{
+        Collator, CollatorBorrowed,
+        options::{CollatorOptions, Strength},
+    };
+    #[expect(
+        clippy::expect_used,
+        reason = "the compiled data contains the fixed root locale"
+    )]
+    static COLLATOR: std::sync::LazyLock<CollatorBorrowed<'static>> =
+        std::sync::LazyLock::new(|| {
+            let mut options = CollatorOptions::default();
+            options.strength = Some(Strength::Secondary);
+            Collator::try_new(Default::default(), options).expect("compiled-in root collation data")
+        });
+    let mut key = Vec::new();
+    let Ok(()) = COLLATOR.write_sort_key_to(&string_key(false, value), &mut key);
+    key
+}
+
 pub(crate) fn matches_caseless(stored: Option<&str>, literal: &str, equal: bool) -> bool {
     stored.is_some_and(|stored| {
         (equal || !stored.is_empty())

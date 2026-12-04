@@ -492,6 +492,14 @@ impl<T> ScimListFilter<T> {
     }
 }
 
+/// Ordering for SCIM User pages. Equal usernames are always ordered by ID ascending.
+#[derive(Clone, Copy)]
+pub enum ScimUserSort {
+    Id,
+    UserNameAscending,
+    UserNameDescending,
+}
+
 /// List predicates on stored SCIM user fields.
 #[derive(Debug)]
 pub enum ScimUserFilter {
@@ -624,6 +632,18 @@ pub trait ScimRepository: Send + Sync + 'static {
         &self,
         realm_id: &RealmId,
         filters: &ScimListFilter<ScimUserFilter>,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimUser>)> {
+        self.query_scim_users(realm_id, Some(filters), ScimUserSort::Id, offset, limit)
+            .await
+    }
+    /// Return the exact match count and one sorted page from the same view.
+    async fn query_scim_users(
+        &self,
+        realm_id: &RealmId,
+        filter: Option<&ScimListFilter<ScimUserFilter>>,
+        sort: ScimUserSort,
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimUser>)>;

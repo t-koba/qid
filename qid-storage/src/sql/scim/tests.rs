@@ -187,6 +187,7 @@ async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
         ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimCustomSubstringFilter,
         ScimEnterpriseAttribute, ScimGroupFilter, ScimListFilter, ScimNumericComparison,
         ScimNumericFilter, ScimNumericKind, ScimRepository, ScimSubstring, ScimUserFilter,
+        ScimUserSort,
     };
     use serde_json::json;
 
@@ -246,8 +247,20 @@ async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
         assert_eq!(pending, [("u99".into(),)]);
     }
     assert_eq!(repo.backfill_user_string_keys_batch().await.unwrap(), 128);
+    // A database upgraded from built-in string filtering already has these
+    // filter keys; the new sort projection must be backfilled independently.
+    sqlx::query("UPDATE scim_users SET user_name_sort_key = NULL WHERE id = 'u10'")
+        .execute(&repo.pool)
+        .await
+        .unwrap();
     for _ in 0..2 {
         repo.migrate().await.unwrap();
+        let (total, page) = repo
+            .query_scim_users(&"realm".into(), None, ScimUserSort::UserNameAscending, 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(total, 129);
+        assert_eq!(page[0].id, "u10");
         let (total, page) = repo
             .list_filtered_scim_users(
                 &"realm".into(),

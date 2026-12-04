@@ -16,6 +16,8 @@ async-trait = { workspace = true }
 base64 = { workspace = true }
 caseless = { workspace = true }
 hex = { workspace = true }
+# Review stored SCIM sort keys when updating the algorithm or ICU data.
+icu_collator = "=2.4.1"
 num-bigint = "0.4"
 qid-core = { workspace = true }
 rustix = { version = "1.1.6", features = ["fs"] }

@@ -228,8 +228,8 @@ struct Store {
     par_requests: HashMap<String, ParRequest>,
     device_authorization_grants: HashMap<String, DeviceAuthorizationGrant>,
     backchannel_authentication_grants: HashMap<String, BackchannelAuthenticationGrant>,
-    // Keep SCIM resources in ID order so paging needs no intermediate sort.
-    scim_users: BTreeMap<String, ScimUser>,
+    // Keep ID order plus a derived per-realm username-order index for paging.
+    scim_users: scim::ScimUsers,
     #[serde(default)]
     hr_receipts: HashMap<String, HashMap<String, crate::HrReceipt>>,
     scim_groups: BTreeMap<String, ScimGroup>,

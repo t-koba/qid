@@ -1,4 +1,4 @@
-use super::*;
+use super::{insert::InsertMap, *};
 use crate::{
     HrBatch, HrBatchResult, HrReceipt,
     hr::{hr_order, validate_hr_changes},
@@ -56,7 +56,7 @@ impl FileRepository {
                 .as_ref()
                 .map(|current| current.custom_attributes.clone())
                 .unwrap_or_default();
-            candidate.scim_users.insert(user.id.clone(), user);
+            candidate.scim_users.insert_record(user.id.clone(), user);
         }
         candidate
             .hr_receipts

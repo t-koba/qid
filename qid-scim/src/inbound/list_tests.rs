@@ -29,19 +29,19 @@ async fn response_omits_next_cursor_for_overflow_zero_count_and_past_end() {
 #[test]
 fn cursor_scope_keeps_field_boundaries() {
     assert_ne!(
-        cursor_scope_fingerprint("Users", "corp:", Some("externalId pr")),
-        cursor_scope_fingerprint("Users", "corp", Some(":externalId pr")),
+        cursor_scope_fingerprint("Users", "corp:", Some("externalId pr"), None),
+        cursor_scope_fingerprint("Users", "corp", Some(":externalId pr"), None),
     );
     assert_ne!(
-        cursor_scope_fingerprint("Users", "corp", None),
-        cursor_scope_fingerprint("Users", "corp", Some("")),
+        cursor_scope_fingerprint("Users", "corp", None, None),
+        cursor_scope_fingerprint("Users", "corp", Some(""), None),
     );
 }
 
 #[test]
 fn cursor_rejects_offset_without_representable_start_index() {
     let secret = b"test-secret";
-    let scope = cursor_scope_fingerprint("Users", "corp", None);
+    let scope = cursor_scope_fingerprint("Users", "corp", None, None);
     let cursor = encode_cursor(secret, usize::MAX, 1, &scope).expect("encode cursor");
     assert!(decode_cursor(secret, &cursor, &scope).is_none());
 }

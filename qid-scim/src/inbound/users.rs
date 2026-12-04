@@ -1,5 +1,5 @@
 use super::custom::{self, Projection};
-use super::list::{Pagination, SearchQuery, SearchRequest};
+use super::list::{Pagination, SearchQuery, SearchRequest, SortQuery};
 use super::write::{self, Condition, WriteError, WriteResult};
 use axum::{
     extract::{Extension, Path, Query, State},
@@ -30,9 +30,10 @@ pub(crate) async fn list_users<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
     Query(query): Query<ListQuery>,
+    Query(sort): Query<SortQuery>,
     Query(projection): Query<Projection>,
 ) -> impl IntoResponse {
-    users(&state, context, query, projection).await
+    users(&state, context, query, sort, projection).await
 }
 
 pub(crate) async fn search_users<R: Repository>(
@@ -41,20 +42,25 @@ pub(crate) async fn search_users<R: Repository>(
     Query(query): Query<SearchQuery>,
     JsonObject(body): JsonObject<SearchRequest>,
 ) -> Response {
-    let (query, projection) = match body.into_list(query) {
+    let (query, sort, projection) = match body.into_list(query) {
         Ok(query) => query,
         Err(error) => return qid_http::error_response(error),
     };
-    users(&state, context, query, projection).await
+    users(&state, context, query, sort, projection).await
 }
 
 async fn users<R: Repository>(
     state: &SharedState<R>,
     context: Option<Extension<ScimRequestContext>>,
     query: ListQuery,
+    sort: SortQuery,
     projection: Projection,
 ) -> Response {
     metrics::counter!("qid_scim_operations_total", "operation" => "list_users").increment(1);
+    let sort = match sort.user_sort() {
+        Ok(sort) => sort,
+        Err(error) => return qid_http::error_response(error),
+    };
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
     let realm_id = RealmId(realm.clone());
     let protocol = custom::protocol(state, &realm_id.0);
@@ -62,39 +68,33 @@ async fn users<R: Repository>(
     if let Err(error) = projection.validate_selection(schemas) {
         return qid_http::error_response(error);
     }
-    let pagination = match Pagination::new(state, "Users", &realm, &query) {
+    let pagination = match Pagination::new(state, "Users", &realm, &query, sort) {
         Ok(value) => value,
         Err(error) => return qid_http::error_response(error),
     };
-    let (start, count) = (pagination.start, pagination.count);
-    let (total, page) = if let Some(filter) = query.filter.as_deref() {
-        let filter = match filter::parse_user_filter(filter, schemas) {
-            Ok(qid_storage::ScimListFilter::False) => return pagination.response(0, Vec::new()),
-            Ok(filter) => filter,
-            Err(e) => return qid_http::error_response(e),
-        };
-        match state
-            .repo
-            .list_filtered_scim_users(&realm_id, &filter, start, count)
-            .await
-        {
-            Ok(result) => result,
-            Err(e) => return qid_http::error_response(e),
-        }
-    } else {
-        let total = match state.repo.count_scim_users(&realm_id).await {
-            Ok(total) => total,
-            Err(e) => return qid_http::error_response(e),
-        };
-        let page = match state
-            .repo
-            .list_scim_users_page(&realm_id, start, count)
-            .await
-        {
-            Ok(users) => users,
-            Err(e) => return qid_http::error_response(e),
-        };
-        (total, page)
+    let filter = match query
+        .filter
+        .as_deref()
+        .map(|filter| filter::parse_user_filter(filter, schemas))
+        .transpose()
+    {
+        Ok(Some(qid_storage::ScimListFilter::False)) => return pagination.response(0, Vec::new()),
+        Ok(filter) => filter,
+        Err(error) => return qid_http::error_response(error),
+    };
+    let (total, page) = match state
+        .repo
+        .query_scim_users(
+            &realm_id,
+            filter.as_ref(),
+            sort,
+            pagination.start,
+            pagination.count,
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => return qid_http::error_response(error),
     };
     let resources = page
         .into_iter()

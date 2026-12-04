@@ -1,12 +1,135 @@
 use async_trait::async_trait;
 
-use super::*;
+use super::{
+    insert::{InsertIdentity, InsertMap},
+    *,
+};
 use crate::{
     ScimGroupAttribute, ScimGroupFilter, ScimListFilter, ScimMutation, ScimMutationResult,
-    ScimMutator, ScimUserAttribute, ScimUserFilter, scim_filter::matches_caseless,
+    ScimMutator, ScimUserAttribute, ScimUserFilter, ScimUserSort,
+    scim_filter::{matches_caseless, user_name_sort_key},
 };
 
-/// The input is already ordered by ID. Count every match, cloning only the page.
+type Names = BTreeMap<Vec<u8>, BTreeSet<String>>;
+
+/// Keep both traversal orders under the store lock. Persist only the rows;
+/// the per-realm sort index is derived on load and updated with each write.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(transparent)]
+pub(super) struct ScimUsers {
+    rows: BTreeMap<String, ScimUser>,
+    #[serde(skip)]
+    by_name: BTreeMap<String, Names>,
+}
+
+impl<'de> Deserialize<'de> for ScimUsers {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let rows = BTreeMap::<String, ScimUser>::deserialize(deserializer)?;
+        let mut by_name = BTreeMap::new();
+        for (id, row) in &rows {
+            Self::index(&mut by_name, id, row);
+        }
+        Ok(Self { rows, by_name })
+    }
+}
+
+impl Deref for ScimUsers {
+    type Target = BTreeMap<String, ScimUser>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl ScimUsers {
+    fn index(by_name: &mut BTreeMap<String, Names>, id: &str, row: &ScimUser) {
+        by_name
+            .entry(row.realm_id.clone())
+            .or_default()
+            .entry(user_name_sort_key(&row.user_name))
+            .or_default()
+            .insert(id.to_owned());
+    }
+
+    pub(super) fn delete_realm(&mut self, realm: &str) {
+        self.rows.retain(|_, row| row.realm_id != realm);
+        self.by_name.remove(realm);
+    }
+
+    fn sorted(&self, realm: &str, descending: bool) -> impl Iterator<Item = &ScimUser> {
+        let mut names = self
+            .by_name
+            .get(realm)
+            .into_iter()
+            .flat_map(BTreeMap::values);
+        // Only reverse the primary key; ties always use ID ascending.
+        std::iter::from_fn(move || {
+            if descending {
+                names.next_back()
+            } else {
+                names.next()
+            }
+        })
+        .flatten()
+        .map(|id| &self.rows[id])
+    }
+}
+
+impl InsertMap<ScimUser> for ScimUsers {
+    fn contains_id(&self, id: &str) -> bool {
+        self.rows.contains_id(id)
+    }
+
+    fn has_identity(&self, identity: (&str, &str)) -> bool {
+        self.rows.has_identity(identity)
+    }
+
+    fn insert_record(&mut self, id: String, row: ScimUser) {
+        self.remove(&id);
+        Self::index(&mut self.by_name, &id, &row);
+        self.rows.insert(id, row);
+    }
+}
+
+trait ScimRows<T>: InsertMap<T> {
+    fn rows(&self) -> &BTreeMap<String, T>;
+    fn remove(&mut self, id: &str) -> Option<T>;
+}
+
+impl ScimRows<ScimUser> for ScimUsers {
+    fn rows(&self) -> &BTreeMap<String, ScimUser> {
+        &self.rows
+    }
+
+    fn remove(&mut self, id: &str) -> Option<ScimUser> {
+        let row = self.rows.remove(id)?;
+        if let Some(realm) = self.by_name.get_mut(&row.realm_id) {
+            let key = user_name_sort_key(&row.user_name);
+            if let Some(ids) = realm.get_mut(&key) {
+                ids.remove(id);
+                if ids.is_empty() {
+                    realm.remove(&key);
+                }
+            }
+            if realm.is_empty() {
+                self.by_name.remove(&row.realm_id);
+            }
+        }
+        Some(row)
+    }
+}
+
+impl ScimRows<ScimGroup> for BTreeMap<String, ScimGroup> {
+    fn rows(&self) -> &Self {
+        self
+    }
+
+    fn remove(&mut self, id: &str) -> Option<ScimGroup> {
+        BTreeMap::remove(self, id)
+    }
+}
+
+/// The input is already in the requested order. Count every match, cloning only the page.
 fn filtered_page<'a, T: Clone + 'a>(
     matches: impl Iterator<Item = &'a T>,
     offset: usize,
@@ -65,73 +188,92 @@ impl ScimRepository for FileRepository {
             .collect())
     }
 
-    async fn list_filtered_scim_users(
+    async fn query_scim_users(
         &self,
         realm_id: &RealmId,
-        filters: &ScimListFilter<ScimUserFilter>,
+        filter: Option<&ScimListFilter<ScimUserFilter>>,
+        sort: ScimUserSort,
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimUser>)> {
         let store = self.store.read().await;
-        let matches = store.scim_users.values().filter(|u| {
+        let matches = |u: &&ScimUser| {
+            if u.realm_id != realm_id.0 {
+                return false;
+            }
+            let Some(filter) = filter else {
+                return true;
+            };
             let enterprise = |attribute: &crate::ScimEnterpriseAttribute| {
                 u.enterprise_json
                     .get(attribute.key())
                     .and_then(serde_json::Value::as_str)
             };
-            u.realm_id == realm_id.0
-                && filters.matches(&|filter| match filter {
-                    ScimUserFilter::UserName(value) => {
-                        matches_caseless(Some(&u.user_name), value, true)
+            filter.matches(&|filter| match filter {
+                ScimUserFilter::UserName(value) => {
+                    matches_caseless(Some(&u.user_name), value, true)
+                }
+                ScimUserFilter::ExternalId(value) => u.external_id.as_ref() == Some(value),
+                ScimUserFilter::Active(value) => u.active == *value,
+                ScimUserFilter::Enterprise(attribute, value) => {
+                    matches_caseless(enterprise(attribute), value, true)
+                }
+                ScimUserFilter::UserNameNotEqual(value) => {
+                    matches_caseless(Some(&u.user_name), value, false)
+                }
+                ScimUserFilter::ExternalIdNotEqual(value) => u
+                    .external_id
+                    .as_ref()
+                    .is_some_and(|id| !id.is_empty() && id != value),
+                ScimUserFilter::ActiveNotEqual(value) => u.active != *value,
+                ScimUserFilter::EnterpriseNotEqual(attribute, value) => {
+                    matches_caseless(enterprise(attribute), value, false)
+                }
+                ScimUserFilter::UserNameSubstring(op, value) => {
+                    op.matches(Some(&u.user_name), false, value)
+                }
+                ScimUserFilter::ExternalIdSubstring(op, value) => {
+                    op.matches(u.external_id.as_deref(), true, value)
+                }
+                ScimUserFilter::EnterpriseSubstring(attribute, op, value) => {
+                    op.matches(enterprise(attribute), false, value)
+                }
+                ScimUserFilter::Present(attribute) => match attribute {
+                    ScimUserAttribute::UserName => !u.user_name.is_empty(),
+                    ScimUserAttribute::ExternalId => {
+                        u.external_id.as_ref().is_some_and(|id| !id.is_empty())
                     }
-                    ScimUserFilter::ExternalId(value) => u.external_id.as_ref() == Some(value),
-                    ScimUserFilter::Active(value) => u.active == *value,
-                    ScimUserFilter::Enterprise(attribute, value) => {
-                        matches_caseless(enterprise(attribute), value, true)
+                    ScimUserAttribute::Active => true,
+                    ScimUserAttribute::Enterprise(attribute) => {
+                        enterprise(attribute).is_some_and(|value| !value.is_empty())
                     }
-                    ScimUserFilter::UserNameNotEqual(value) => {
-                        matches_caseless(Some(&u.user_name), value, false)
-                    }
-                    ScimUserFilter::ExternalIdNotEqual(value) => u
-                        .external_id
-                        .as_ref()
-                        .is_some_and(|id| !id.is_empty() && id != value),
-                    ScimUserFilter::ActiveNotEqual(value) => u.active != *value,
-                    ScimUserFilter::EnterpriseNotEqual(attribute, value) => {
-                        matches_caseless(enterprise(attribute), value, false)
-                    }
-                    ScimUserFilter::UserNameSubstring(op, value) => {
-                        op.matches(Some(&u.user_name), false, value)
-                    }
-                    ScimUserFilter::ExternalIdSubstring(op, value) => {
-                        op.matches(u.external_id.as_deref(), true, value)
-                    }
-                    ScimUserFilter::EnterpriseSubstring(attribute, op, value) => {
-                        op.matches(enterprise(attribute), false, value)
-                    }
-                    ScimUserFilter::Present(attribute) => match attribute {
-                        ScimUserAttribute::UserName => !u.user_name.is_empty(),
-                        ScimUserAttribute::ExternalId => {
-                            u.external_id.as_ref().is_some_and(|id| !id.is_empty())
-                        }
-                        ScimUserAttribute::Active => true,
-                        ScimUserAttribute::Enterprise(attribute) => {
-                            enterprise(attribute).is_some_and(|value| !value.is_empty())
-                        }
-                    },
-                    ScimUserFilter::Custom {
-                        schema,
-                        attribute,
-                        multi_valued,
-                        predicate,
-                    } => u
-                        .custom_attributes
-                        .get(schema)
-                        .and_then(|attrs| attrs.get(attribute))
-                        .is_some_and(|stored| predicate.matches(stored, *multi_valued)),
-                })
-        });
-        Ok(filtered_page(matches, offset, limit))
+                },
+                ScimUserFilter::Custom {
+                    schema,
+                    attribute,
+                    multi_valued,
+                    predicate,
+                } => u
+                    .custom_attributes
+                    .get(schema)
+                    .and_then(|attrs| attrs.get(attribute))
+                    .is_some_and(|stored| predicate.matches(stored, *multi_valued)),
+            })
+        };
+        let users = &store.scim_users;
+        Ok(match sort {
+            ScimUserSort::Id => filtered_page(users.values().filter(matches), offset, limit),
+            ScimUserSort::UserNameAscending | ScimUserSort::UserNameDescending => filtered_page(
+                users
+                    .sorted(
+                        realm_id.as_str(),
+                        matches!(sort, ScimUserSort::UserNameDescending),
+                    )
+                    .filter(matches),
+                offset,
+                limit,
+            ),
+        })
     }
 
     async fn count_scim_users(&self, realm_id: &RealmId) -> QidResult<usize> {
@@ -363,49 +505,49 @@ impl ScimRepository for FileRepository {
 
 impl FileRepository {
     /// Apply the callback under the exclusive store lock and flush applied writes.
-    async fn mutate_resource<T: super::insert::InsertIdentity>(
+    async fn mutate_resource<T: InsertIdentity, M: ScimRows<T>>(
         &self,
         id: &str,
         mutation: ScimMutator<'_, T>,
-        resources: fn(&mut Store) -> &mut BTreeMap<String, T>,
+        resources: fn(&mut Store) -> &mut M,
     ) -> QidResult<Option<ScimMutationResult<T>>> {
         let mut store = self.store.write().await;
         let resources = resources(&mut store);
-        let Some(current) = resources.get(id) else {
+        let Some(current) = resources.rows().get(id) else {
             return Ok(None);
         };
-        let resource = match mutation(current)? {
-            ScimMutation::Reject => return Ok(None),
-            ScimMutation::Unchanged => {
-                return Ok(Some(ScimMutationResult {
-                    resource: current.clone(),
-                    changed: false,
-                }));
-            }
-            ScimMutation::Replace(replacement) => {
-                if current.id() != replacement.id()
-                    || current.identity().map(|(realm, _)| realm)
-                        != replacement.identity().map(|(realm, _)| realm)
-                {
-                    return Err(QidError::BadRequest {
-                        message: "serialized mutation cannot change resource identity".into(),
-                    });
+        let resource =
+            match mutation(current)? {
+                ScimMutation::Reject => return Ok(None),
+                ScimMutation::Unchanged => {
+                    return Ok(Some(ScimMutationResult {
+                        resource: current.clone(),
+                        changed: false,
+                    }));
                 }
-                if resources
-                    .iter()
-                    .any(|(key, stored)| key != id && stored.identity() == replacement.identity())
-                {
-                    return Err(QidError::Storage {
-                        message: format!("{} already exists in realm", T::IDENTITY),
-                    });
+                ScimMutation::Replace(replacement) => {
+                    if current.id() != replacement.id()
+                        || current.identity().map(|(realm, _)| realm)
+                            != replacement.identity().map(|(realm, _)| realm)
+                    {
+                        return Err(QidError::BadRequest {
+                            message: "serialized mutation cannot change resource identity".into(),
+                        });
+                    }
+                    if resources.rows().iter().any(|(key, stored)| {
+                        key != id && stored.identity() == replacement.identity()
+                    }) {
+                        return Err(QidError::Storage {
+                            message: format!("{} already exists in realm", T::IDENTITY),
+                        });
+                    }
+                    resources.insert_record(id.to_string(), replacement.clone());
+                    replacement
                 }
-                resources.insert(id.to_string(), replacement.clone());
-                replacement
-            }
-            ScimMutation::Delete => resources.remove(id).ok_or_else(|| QidError::Internal {
-                message: "SCIM row disappeared".into(),
-            })?,
-        };
+                ScimMutation::Delete => resources.remove(id).ok_or_else(|| QidError::Internal {
+                    message: "SCIM row disappeared".into(),
+                })?,
+            };
         drop(store);
         self.save().await?;
         Ok(Some(ScimMutationResult {

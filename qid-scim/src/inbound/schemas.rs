@@ -89,7 +89,7 @@ pub(crate) async fn service_provider_config<R: Repository>(
         "bulk": { "supported": true, "maxOperations": max_operations, "maxPayloadSize": max_payload_size },
         "filter": { "supported": true, "maxResults": 200 },
         "changePassword": { "supported": false },
-        "sort": { "supported": false },
+        "sort": { "supported": true },
         "etag": { "supported": true },
         "authenticationSchemes": []
     }))

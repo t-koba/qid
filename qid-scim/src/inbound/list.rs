@@ -8,10 +8,23 @@ use qid_core::{
     error::{QidError, QidResult},
     state::SharedState,
 };
-use qid_storage::Repository;
-use serde::{Deserialize, Deserializer};
+use qid_storage::{Repository, ScimUserSort};
+use serde::{Deserialize, Deserializer, de::IgnoredAny};
+use std::collections::BTreeMap;
 
 const SEARCH_REQUEST_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:SearchRequest";
+
+#[derive(Deserialize)]
+pub(crate) struct SortQuery {
+    #[serde(rename = "sortBy")]
+    sort_by: Option<String>,
+    #[serde(rename = "sortOrder")]
+    sort_order: Option<String>,
+    // Preserve existing treatment of unrelated query parameters (including
+    // Group attribute selection) without silently accepting malformed sort keys.
+    #[serde(flatten)]
+    other: BTreeMap<String, IgnoredAny>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +45,10 @@ pub(crate) struct SearchRequest {
     #[serde(default, deserialize_with = "present")]
     excluded_attributes: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present")]
+    sort_by: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    sort_order: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     start_index: Option<usize>,
     #[serde(default, deserialize_with = "present")]
     count: Option<usize>,
@@ -45,7 +62,10 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 impl SearchRequest {
-    pub(super) fn into_list(self, query: SearchQuery) -> QidResult<(ListQuery, Projection)> {
+    pub(super) fn into_list(
+        self,
+        query: SearchQuery,
+    ) -> QidResult<(ListQuery, SortQuery, Projection)> {
         if self.schemas != [SEARCH_REQUEST_SCHEMA] {
             return Err(QidError::BadRequest {
                 message: format!("schemas must contain exactly {SEARCH_REQUEST_SCHEMA}"),
@@ -59,8 +79,55 @@ impl SearchRequest {
                 start_index: self.start_index,
                 count: self.count,
             },
+            SortQuery {
+                sort_by: self.sort_by,
+                sort_order: self.sort_order,
+                other: BTreeMap::new(),
+            },
             Projection::for_search(self.attributes, self.excluded_attributes),
         ))
+    }
+}
+
+impl SortQuery {
+    pub(super) fn has_sort(&self) -> bool {
+        self.sort_by.is_some() || self.sort_order.is_some() || self.has_malformed_sort_key()
+    }
+
+    fn has_malformed_sort_key(&self) -> bool {
+        self.other.keys().any(|key| {
+            let name = key.find(['[', '.']).map_or(key.as_str(), |end| &key[..end]);
+            ["sortBy", "sortOrder", "sort_by", "sort_order"]
+                .iter()
+                .any(|canonical| canonical.eq_ignore_ascii_case(name))
+        })
+    }
+
+    pub(super) fn user_sort(&self) -> QidResult<ScimUserSort> {
+        let bad_request = |message: &str| QidError::BadRequest {
+            message: message.into(),
+        };
+        if self.has_malformed_sort_key() {
+            return Err(bad_request(
+                "sortBy and sortOrder must be single query parameters",
+            ));
+        }
+        match self.sort_by.as_deref() {
+            None if self.sort_order.is_none() => return Ok(ScimUserSort::Id),
+            None => return Err(bad_request("sortOrder requires sortBy")),
+            Some(field) if field.eq_ignore_ascii_case("userName") => {}
+            Some(_) => return Err(bad_request("User sortBy must be userName")),
+        }
+        match self.sort_order.as_deref() {
+            None => Ok(ScimUserSort::UserNameAscending),
+            Some(order) if order.eq_ignore_ascii_case("ascending") => {
+                Ok(ScimUserSort::UserNameAscending)
+            }
+            Some(order) if order.eq_ignore_ascii_case("descending") => {
+                Ok(ScimUserSort::UserNameDescending)
+            }
+            Some(_) => Err(bad_request("sortOrder must be ascending or descending")),
+        }
     }
 }
 
@@ -77,9 +144,15 @@ impl Pagination {
         collection: &str,
         realm: &str,
         query: &ListQuery,
+        sort: ScimUserSort,
     ) -> QidResult<Self> {
         let secret = scim_cursor_secret(state, realm)?;
-        let scope = cursor_scope_fingerprint(collection, realm, query.filter.as_deref());
+        let sort = match sort {
+            ScimUserSort::Id => None,
+            ScimUserSort::UserNameAscending => Some(["userName", "ascending"]),
+            ScimUserSort::UserNameDescending => Some(["userName", "descending"]),
+        };
+        let scope = cursor_scope_fingerprint(collection, realm, query.filter.as_deref(), sort);
         // RFC 9865 §4.2: cursors take precedence over startIndex/count.
         let (start, count) = if let Some(cursor) = query.cursor.as_deref() {
             let cursor = decode_cursor(secret.as_bytes(), cursor, &scope).ok_or_else(|| {

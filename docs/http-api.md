@@ -594,6 +594,22 @@ is qid's supported subset. qid does not claim that RFC 7644 mandates its matchin
 algorithm or that it fully conforms to RFC 7644 or the SCIM Interoperability
 Profile.
 
+### User list sorting
+
+Use `sortBy=userName` on `GET <base>/Users` or `"sortBy": "userName"` in the
+JSON body of `POST <base>/Users/.search`. `sortOrder` is optional and accepts
+`ascending` (the default) or `descending`. Field and order values are
+case-insensitive. Sorting uses Unicode alphabetic order without locale tailoring
+and ignores case, not accents. Equal sort keys use ascending resource ID as the
+tie-breaker in either direction. Sorting applies after filtering and before
+pagination, independently of which attributes are returned. Omitting both sort
+parameters keeps the default ID order. Sorting does not change username write
+uniqueness, account lookup, or authentication.
+
+Either endpoint returns HTTP 400 for unsupported sort fields, malformed sort
+parameters, or `sortOrder` without `sortBy`. Both Group list endpoints reject
+all sorting. `ServiceProviderConfig` advertises sorting for this User subset.
+
 ### List filtering
 
 The Users and Groups collections accept the same filters on `GET <base>/Users`,
@@ -606,6 +622,7 @@ parameter. On POST, send a JSON object, for example:
   "schemas": ["urn:ietf:params:scim:api:messages:2.0:SearchRequest"],
   "filter": "externalId pr",
   "attributes": ["userName"],
+  "sortBy": "userName",
   "startIndex": 1,
   "count": 25
 }
@@ -613,7 +630,8 @@ parameter. On POST, send a JSON object, for example:
 
 The `schemas` array must contain exactly this one URN. The optional body
 fields are `filter` (string), `attributes` and `excludedAttributes` (arrays of
-attribute-path strings), and `startIndex` and `count` (non-negative integers).
+attribute-path strings), `startIndex` and `count` (non-negative integers), and
+`sortBy` and `sortOrder` (strings; Users only).
 For User Search, supported core attributes are `userName`, `externalId`,
 `active`, `name`, `emails`, `schemas`, and `meta`; `id` and the required,
 nonempty `schemas` array are always returned. `schemas` contains the core schema
@@ -627,12 +645,10 @@ selection and can be excluded; `never` and `writeOnly` attributes are not
 returned. Unknown
 attributes and unsupported subattribute paths return HTTP 400 rather than
 silently returning a different projection. Group Search rejects attribute
-selection. Sorting remains unsupported. Malformed bodies, invalid schemas,
-wrong field types, unknown body fields, unsupported Group selection, and query
-parameters other than `realm` and `cursor` return HTTP 400. `realm` remains a
-query parameter, with the authenticated realm taking precedence. Pass the
-response's `nextCursor` as `cursor` in the URL and repeat the same filter in the
-body to continue.
+selection. Malformed bodies, invalid schemas, wrong field types, unknown body
+fields, unsupported Group selection, and query parameters other than `realm`
+and `cursor` return HTTP 400. `realm` remains a query parameter, with the
+authenticated realm taking precedence.
 
 For `GET <base>/Users` and `GET <base>/Users/{id}`, `attributes` and
 `excludedAttributes` are comma-separated query parameters, for example
@@ -746,7 +762,8 @@ Filtering does not change response projection. Lists return `totalResults`
 before paging, with `startIndex` defaulting to 1 and `count` defaulting to 100
 and capped at 200. The cursor takes precedence over both values and can only
 continue a list for the original collection (`Users` or `Groups`), resolved
-realm, and filter.
+realm, filter, and normalized sort. Pass `nextCursor` as `cursor` in the URL
+and repeat the filter and sort on the next request.
 Older, unscoped cursors return HTTP 400; restart pagination without a cursor.
 This is a limited subset, not general SCIM filter conformance.
 

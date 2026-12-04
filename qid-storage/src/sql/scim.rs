@@ -6,8 +6,10 @@ use super::*;
 use crate::{
     ScimCustomFilter, ScimEnterpriseAttribute, ScimGroupAttribute, ScimGroupFilter, ScimListFilter,
     ScimMutation, ScimMutationResult, ScimMutator, ScimSubstring, ScimUserAttribute,
-    ScimUserFilter,
-    scim_filter::{filter_keys, numeric_bounds, string_key, substring_keys, value_shape},
+    ScimUserFilter, ScimUserSort,
+    scim_filter::{
+        filter_keys, numeric_bounds, string_key, substring_keys, user_name_sort_key, value_shape,
+    },
 };
 
 enum FilterValue {
@@ -120,6 +122,7 @@ impl SqlRepository {
         }
         while self.backfill_user_string_keys_batch().await? != 0 {}
         while self.backfill_group_string_keys_batch().await? != 0 {}
+        while self.backfill_user_sort_keys_batch().await? != 0 {}
         Ok(())
     }
 
@@ -176,7 +179,7 @@ impl SqlRepository {
         for (id, user_name, enterprise) in pending {
             // As on the normal read path, invalid legacy JSON supplies no Enterprise strings.
             let enterprise = serde_json::from_str(&enterprise).unwrap_or_default();
-            bind_scim_user_keys(sqlx::query("UPDATE scim_users SET user_name_filter_key = $1, department_filter_key = $2, employee_number_filter_key = $3, cost_center_filter_key = $4, organization_filter_key = $5, division_filter_key = $6 WHERE id = $7"), &user_name, &enterprise)
+            bind_scim_user_keys(sqlx::query("UPDATE scim_users SET user_name_filter_key = $1, department_filter_key = $2, employee_number_filter_key = $3, cost_center_filter_key = $4, organization_filter_key = $5, division_filter_key = $6, user_name_sort_key = $7 WHERE id = $8"), &user_name, &enterprise)
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
@@ -203,10 +206,28 @@ impl SqlRepository {
         Ok(count)
     }
 
+    async fn backfill_user_sort_keys_batch(&self) -> Result<usize, MigrateError> {
+        let (mut tx, pending): (_, Vec<(String, String)>) = self
+            .scim_backfill_batch(
+                "SELECT id, user_name FROM scim_users WHERE user_name_sort_key IS NULL",
+            )
+            .await?;
+        let count = pending.len();
+        for (id, user_name) in pending {
+            sqlx::query("UPDATE scim_users SET user_name_sort_key = $1 WHERE id = $2")
+                .bind(user_name_sort_key(&user_name))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(count)
+    }
+
     async fn filtered_scim_page<Row, T, F>(
         &self,
-        source: &str,
-        filters: &ScimListFilter<F>,
+        (source, order): (&str, &str),
+        filters: Option<&ScimListFilter<F>>,
         predicate: impl Fn(&F, &mut FilterArguments) -> String,
         realm: &RealmId,
         offset: usize,
@@ -217,9 +238,12 @@ impl SqlRepository {
     {
         // The source and predicates come only from backend constants and typed
         // fields. All request values are bound separately.
-        let mut scope = format!("FROM {source} WHERE realm_id = $1 AND ");
+        let mut scope = format!("FROM {source} WHERE realm_id = $1");
         let mut args = FilterArguments::default();
-        write_filter(&mut scope, filters, &mut |atom| predicate(atom, &mut args));
+        if let Some(filters) = filters {
+            scope.push_str(" AND ");
+            write_filter(&mut scope, filters, &mut |atom| predicate(atom, &mut args));
+        }
         // Both queries must see the same snapshot, as when paging one list in memory.
         let mut tx = self
             .pool
@@ -242,7 +266,7 @@ impl SqlRepository {
         } else {
             let rows: Vec<Row> = sqlx::query_as_with(
                 AssertSqlSafe(format!(
-                    "SELECT * {scope} ORDER BY id ASC LIMIT ${} OFFSET ${}",
+                    "SELECT * {scope} ORDER BY {order} LIMIT ${} OFFSET ${}",
                     args.0.len() + 2,
                     args.0.len() + 3,
                 )),
@@ -607,6 +631,7 @@ pub(super) fn bind_scim_user_keys<'q>(
             )
         },
     )
+    .bind(user_name_sort_key(user_name))
 }
 
 fn encode_custom_attributes(user: &ScimUser) -> QidResult<String> {
@@ -696,7 +721,7 @@ impl ScimRepository for SqlRepository {
         // conflict, every other storage error is preserved.
         let deprovisioned_at = sqlite_deprovisioned_at(user.deprovisioned_at)?;
         let insert = sqlx::query(
-            "INSERT INTO scim_users (id, realm_id, external_id, user_name, name_json, emails_json, enterprise_json, directory_provider_id, deprovisioned_at, active, custom_attributes_json, custom_filter_keys_json, custom_numeric_bounds_json, custom_substring_keys_json, user_name_filter_key, department_filter_key, employee_number_filter_key, cost_center_filter_key, organization_filter_key, division_filter_key) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",
+            "INSERT INTO scim_users (id, realm_id, external_id, user_name, name_json, emails_json, enterprise_json, directory_provider_id, deprovisioned_at, active, custom_attributes_json, custom_filter_keys_json, custom_numeric_bounds_json, custom_substring_keys_json, user_name_filter_key, department_filter_key, employee_number_filter_key, cost_center_filter_key, organization_filter_key, division_filter_key, user_name_sort_key) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)",
         )
         .bind(&user.id)
         .bind(&user.realm_id)
@@ -757,16 +782,32 @@ impl ScimRepository for SqlRepository {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
-    async fn list_filtered_scim_users(
+    async fn query_scim_users(
         &self,
         realm_id: &RealmId,
-        filters: &ScimListFilter<ScimUserFilter>,
+        filter: Option<&ScimListFilter<ScimUserFilter>>,
+        sort: ScimUserSort,
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimUser>)> {
+        let order = match (sort, self.database_kind) {
+            (ScimUserSort::Id, _) => "id ASC",
+            (ScimUserSort::UserNameAscending, SqlDatabaseKind::Sqlite) => {
+                "substr(user_name_sort_key, 1, 128) ASC, user_name_sort_key ASC, id COLLATE BINARY ASC"
+            }
+            (ScimUserSort::UserNameAscending, SqlDatabaseKind::Postgres) => {
+                "substr(user_name_sort_key, 1, 128) ASC, user_name_sort_key ASC, id COLLATE \"C\" ASC"
+            }
+            (ScimUserSort::UserNameDescending, SqlDatabaseKind::Sqlite) => {
+                "substr(user_name_sort_key, 1, 128) DESC, user_name_sort_key DESC, id COLLATE BINARY ASC"
+            }
+            (ScimUserSort::UserNameDescending, SqlDatabaseKind::Postgres) => {
+                "substr(user_name_sort_key, 1, 128) DESC, user_name_sort_key DESC, id COLLATE \"C\" ASC"
+            }
+        };
         self.filtered_scim_page::<ScimUserRow, _, _>(
-            "scim_users",
-            filters,
+            ("scim_users", order),
+            filter,
             |filter, args| self.scim_user_predicate(filter, args),
             realm_id,
             offset,
@@ -819,7 +860,7 @@ impl ScimRepository for SqlRepository {
                         message: "serialized mutation cannot change resource identity".into(),
                     });
                 }
-                let update = sqlx::query("UPDATE scim_users SET external_id = $1, user_name = $2, name_json = $3, emails_json = $4, enterprise_json = $5, directory_provider_id = $6, deprovisioned_at = $7, active = $8, updated_at = $9, custom_attributes_json = $10, custom_filter_keys_json = $11, custom_numeric_bounds_json = $12, custom_substring_keys_json = $13, user_name_filter_key = $14, department_filter_key = $15, employee_number_filter_key = $16, cost_center_filter_key = $17, organization_filter_key = $18, division_filter_key = $19 WHERE id = $20")
+                let update = sqlx::query("UPDATE scim_users SET external_id = $1, user_name = $2, name_json = $3, emails_json = $4, enterprise_json = $5, directory_provider_id = $6, deprovisioned_at = $7, active = $8, updated_at = $9, custom_attributes_json = $10, custom_filter_keys_json = $11, custom_numeric_bounds_json = $12, custom_substring_keys_json = $13, user_name_filter_key = $14, department_filter_key = $15, employee_number_filter_key = $16, cost_center_filter_key = $17, organization_filter_key = $18, division_filter_key = $19, user_name_sort_key = $20 WHERE id = $21")
                     .bind(&replacement.external_id)
                     .bind(&replacement.user_name)
                     .bind(replacement.name_json.to_string())
@@ -907,8 +948,8 @@ impl ScimRepository for SqlRepository {
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimGroup>)> {
         self.filtered_scim_page::<ScimGroupRow, _, _>(
-            "scim_groups",
-            filters,
+            ("scim_groups", "id ASC"),
+            Some(filters),
             |filter, args| self.scim_group_predicate(filter, args),
             realm_id,
             offset,

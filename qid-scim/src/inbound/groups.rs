@@ -1,4 +1,4 @@
-use super::list::{Pagination, SearchQuery, SearchRequest};
+use super::list::{Pagination, SearchQuery, SearchRequest, SortQuery};
 use super::write::{self, Condition, WriteError, WriteResult};
 use axum::{
     extract::{Extension, Path, Query, State},
@@ -8,7 +8,7 @@ use axum::{
 use qid_core::{
     error::QidResult, models::ScimGroup, state::SharedState, tenant::RealmId, web::JsonObject,
 };
-use qid_storage::{ScimMutation, ScimMutationResult, prelude::*};
+use qid_storage::{ScimMutation, ScimMutationResult, ScimUserSort, prelude::*};
 use std::sync::Arc;
 
 use crate::{ScimRequestContext, filter, scoped_realm};
@@ -21,8 +21,9 @@ pub(crate) async fn list_groups<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
     Query(query): Query<ListQuery>,
+    Query(sort): Query<SortQuery>,
 ) -> impl IntoResponse {
-    groups(&state, context, query).await
+    groups(&state, context, query, sort, false).await
 }
 
 pub(crate) async fn search_groups<R: Repository>(
@@ -31,26 +32,33 @@ pub(crate) async fn search_groups<R: Repository>(
     Query(query): Query<SearchQuery>,
     JsonObject(body): JsonObject<SearchRequest>,
 ) -> Response {
-    let (query, projection) = match body.into_list(query) {
+    let (query, sort, projection) = match body.into_list(query) {
         Ok(query) => query,
         Err(error) => return qid_http::error_response(error),
     };
-    if projection.has_selection() {
-        return qid_http::error_response(qid_core::error::QidError::BadRequest {
-            message: "attribute selection is not supported for Group search".to_string(),
-        });
-    }
-    groups(&state, context, query).await
+    groups(&state, context, query, sort, projection.has_selection()).await
 }
 
 async fn groups<R: Repository>(
     state: &SharedState<R>,
     context: Option<Extension<ScimRequestContext>>,
     query: ListQuery,
+    sort: SortQuery,
+    has_search_selection: bool,
 ) -> Response {
     metrics::counter!("qid_scim_operations_total", "operation" => "list_groups").increment(1);
+    if sort.has_sort() {
+        return qid_http::error_response(qid_core::error::QidError::BadRequest {
+            message: "sorting is not supported for Groups".into(),
+        });
+    }
+    if has_search_selection {
+        return qid_http::error_response(qid_core::error::QidError::BadRequest {
+            message: "attribute selection is not supported for Group search".into(),
+        });
+    }
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
-    let pagination = match Pagination::new(state, "Groups", &realm, &query) {
+    let pagination = match Pagination::new(state, "Groups", &realm, &query, ScimUserSort::Id) {
         Ok(value) => value,
         Err(error) => return qid_http::error_response(error),
     };

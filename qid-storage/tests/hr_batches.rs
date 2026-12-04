@@ -3,7 +3,7 @@
 use qid_core::{error::QidError, models::ScimUser};
 use qid_storage::{
     AnyRepository, HrBatch, HrReceipt, HrSummary, HrUserChange, RealmRepository,
-    ScimEnterpriseAttribute, ScimListFilter, ScimRepository, ScimUserFilter,
+    ScimEnterpriseAttribute, ScimListFilter, ScimRepository, ScimUserFilter, ScimUserSort,
 };
 
 fn user(id: &str) -> ScimUser {
@@ -124,6 +124,12 @@ async fn exercise(repo: &AnyRepository) {
         ..Default::default()
     };
     repo.apply_hr_batch(&leaver).await.unwrap();
+    let (total, page) = repo
+        .query_scim_users(&"corp".into(), None, ScimUserSort::UserNameAscending, 1, 1)
+        .await
+        .unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(page[0].user_name, "Former-A");
     for (filter, expected) in [(prior, 0), (list("FORMER-A", "ALUMNI"), 1)] {
         assert_eq!(
             repo.list_filtered_scim_users(&"corp".into(), &filter, 0, 1)

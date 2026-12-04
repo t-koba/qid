@@ -483,7 +483,7 @@ pub enum ScimUserFilter {
         schema: String,
         attribute: String,
         multi_valued: bool,
-        value: crate::ScimCustomFilterValue,
+        predicate: crate::ScimCustomFilter,
     },
 }
 

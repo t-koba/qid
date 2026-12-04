@@ -101,21 +101,12 @@ impl ScimRepository for FileRepository {
                         schema,
                         attribute,
                         multi_valued,
-                        value,
+                        predicate,
                     } => u
                         .custom_attributes
                         .get(schema)
                         .and_then(|attrs| attrs.get(attribute))
-                        .is_some_and(|stored| {
-                            let matches = |v: &serde_json::Value| value.matches(v);
-                            if *multi_valued {
-                                stored
-                                    .as_array()
-                                    .is_some_and(|items| items.iter().any(matches))
-                            } else {
-                                matches(stored)
-                            }
-                        }),
+                        .is_some_and(|stored| predicate.matches(stored, *multi_valued)),
                 })
         });
         Ok(filtered_page(matches, offset, limit))

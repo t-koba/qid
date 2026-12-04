@@ -7,8 +7,8 @@ use qid_core::{
     error::{QidError, QidResult},
 };
 use qid_storage::{
-    ScimCustomFilterKind, ScimCustomFilterValue, ScimEnterpriseAttribute, ScimGroupAttribute,
-    ScimGroupFilter, ScimUserAttribute, ScimUserFilter,
+    ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimEnterpriseAttribute,
+    ScimGroupAttribute, ScimGroupFilter, ScimUserAttribute, ScimUserFilter,
 };
 
 #[derive(Debug)]
@@ -131,8 +131,8 @@ fn unsupported_attribute(attribute: &str) -> QidError {
     }
 }
 
-// Only list filters call this, with built-in attribute resolvers. Equality-only
-// callers (including PATCH selectors) still reject the operator.
+// Only list filters call this. Equality-only callers (including PATCH
+// selectors) still reject the operator.
 fn parse_presence<A>(filter: &str, field: impl FnOnce(&str) -> Option<A>) -> QidResult<Option<A>> {
     let mut tokens = filter.trim().split_ascii_whitespace();
     let (Some(attribute), Some(operator)) = (tokens.next(), tokens.next()) else {
@@ -231,7 +231,11 @@ fn unescape_filter_value(value: &str) -> QidResult<String> {
 
 enum UserField<'a> {
     BuiltIn(ScimUserAttribute),
-    Custom(&'a CustomScimSchemaConfig, &'a CustomScimAttributeConfig),
+    Custom(
+        &'a CustomScimSchemaConfig,
+        &'a CustomScimAttributeConfig,
+        ScimCustomFilterKind,
+    ),
 }
 
 fn user_attribute(attribute: &str) -> Option<ScimUserAttribute> {
@@ -299,55 +303,68 @@ pub(crate) fn parse_user_filter(
     parse_list_filter(filter, |atom| parse_user_predicate(atom, schemas))
 }
 
+fn user_field<'a>(schemas: &'a Schemas, path: &str) -> Option<UserField<'a>> {
+    use ScimCustomFilterKind::*;
+    if let Some(field) = user_attribute(path) {
+        return Some(UserField::BuiltIn(field));
+    }
+    let (schema, attr) = filter_attribute(schemas, path)?;
+    let kind = match attr.r#type.as_str() {
+        "string" if !attr.case_exact => CaselessString,
+        "string" | "dateTime" | "binary" | "reference" => ExactString,
+        "boolean" => Boolean,
+        "integer" => Integer,
+        "decimal" => Decimal,
+        _ => return None,
+    };
+    Some(UserField::Custom(schema, attr, kind))
+}
+
 fn parse_user_predicate(filter: &str, schemas: &Schemas) -> QidResult<Option<ScimUserFilter>> {
     use EqFilterValue::{Bool, String};
     use ScimUserAttribute::*;
-    if let Some(attribute) = parse_presence(filter, user_attribute)? {
-        return Ok(Some(ScimUserFilter::Present(attribute)));
-    }
-    let (field, literal) = split_eq_filter(filter, |path| {
-        user_attribute(path).map(UserField::BuiltIn).or_else(|| {
-            let (schema, attr) = filter_attribute(schemas, path)?;
-            Some(UserField::Custom(schema, attr))
-        })
-    })?;
-    if let UserField::Custom(schema, attr) = field {
-        use ScimCustomFilterKind::*;
-        let invalid = || QidError::BadRequest {
-            message: format!(
-                "SCIM custom attribute filter requires a valid {} literal",
-                attr.r#type
-            ),
-        };
-        let raw =
-            qid_core::web::parse_strict_json_value(literal.as_bytes()).map_err(|_| invalid())?;
-        if !valid_scalar(&attr.r#type, &raw) {
-            return Err(invalid());
+    let resolve = |path: &str| user_field(schemas, path);
+    let (field, literal) = if let Some(field) = parse_presence(filter, resolve)? {
+        (field, None)
+    } else {
+        let (field, literal) = split_eq_filter(filter, resolve)?;
+        (field, Some(literal))
+    };
+    let field = match field {
+        UserField::BuiltIn(field) => field,
+        UserField::Custom(schema, attr, kind) => {
+            let predicate = if let Some(literal) = literal {
+                let invalid = || QidError::BadRequest {
+                    message: format!(
+                        "SCIM custom attribute filter requires a valid {} literal",
+                        attr.r#type
+                    ),
+                };
+                let raw = qid_core::web::parse_strict_json_value(literal.as_bytes())
+                    .map_err(|_| invalid())?;
+                if !valid_scalar(&attr.r#type, &raw) {
+                    return Err(invalid());
+                }
+                ScimCustomFilter::Eq(ScimCustomFilterValue::new(kind, &raw).ok_or_else(invalid)?)
+            } else {
+                ScimCustomFilter::Present
+            };
+            return Ok(Some(ScimUserFilter::Custom {
+                schema: schema.id.to_ascii_lowercase(),
+                attribute: attr.name.to_ascii_lowercase(),
+                multi_valued: attr.multi_valued,
+                predicate,
+            }));
         }
-        let kind = match attr.r#type.as_str() {
-            "string" if !attr.case_exact => CaselessString,
-            "string" | "dateTime" | "binary" | "reference" => ExactString,
-            "boolean" => Boolean,
-            "integer" => Integer,
-            "decimal" => Decimal,
-            _ => return Err(invalid()),
-        };
-        let value = ScimCustomFilterValue::new(kind, &raw).ok_or_else(invalid)?;
-        return Ok(Some(ScimUserFilter::Custom {
-            schema: schema.id.to_ascii_lowercase(),
-            attribute: attr.name.to_ascii_lowercase(),
-            multi_valued: attr.multi_valued,
-            value,
-        }));
-    }
-    let value = parse_eq_filter_value(literal)?;
-    Ok(match (field, value) {
-        (UserField::BuiltIn(UserName), String(value)) => Some(ScimUserFilter::UserName(value)),
-        (UserField::BuiltIn(ExternalId), String(value)) => Some(ScimUserFilter::ExternalId(value)),
-        (UserField::BuiltIn(Active), Bool(value)) => Some(ScimUserFilter::Active(value)),
-        (UserField::BuiltIn(Enterprise(field)), String(value)) => {
-            Some(ScimUserFilter::Enterprise(field, value))
-        }
+    };
+    let Some(literal) = literal else {
+        return Ok(Some(ScimUserFilter::Present(field)));
+    };
+    Ok(match (field, parse_eq_filter_value(literal)?) {
+        (UserName, String(value)) => Some(ScimUserFilter::UserName(value)),
+        (ExternalId, String(value)) => Some(ScimUserFilter::ExternalId(value)),
+        (Active, Bool(value)) => Some(ScimUserFilter::Active(value)),
+        (Enterprise(field), String(value)) => Some(ScimUserFilter::Enterprise(field, value)),
         _ => None,
     })
 }

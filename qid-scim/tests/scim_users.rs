@@ -5307,6 +5307,14 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
             r#""/users/alice""#,
             r#""/Users/%x""#,
         ),
+        (
+            "boolean",
+            "Disabled",
+            "false",
+            "false",
+            "true",
+            r#""false""#,
+        ),
     ];
     for (ty, name, ..) in primitives {
         for multi_valued in [false, true] {
@@ -5381,6 +5389,13 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
             attrs[format!("{name}many")] = many;
             attrs[name] = scalar;
         }
+        if id == "f" {
+            attrs["rank"] = json!(0);
+            attrs["rankmany"] = json!([null, 0]);
+            attrs["folded"] = json!("");
+            attrs["foldedmany"] = json!(["", "", null]);
+            attrs["amountmany"] = json!([]);
+        }
         repo.create_scim_user(&ScimUser {
             id: id.into(),
             realm_id: realm.into(),
@@ -5449,6 +5464,24 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
             assert_eq!(list["totalResults"], 0, "{filter}");
             let filter = format!("{SCHEMA}:{name} eq {invalid}");
             request(&app, "corp", &filter, &[], StatusCode::BAD_REQUEST).await;
+            let filter = format!("{SCHEMA}:{name} pr");
+            let list = request(&app, "corp", &filter, &[], StatusCode::OK).await;
+            let expected: &[&str] = if name.starts_with("Rank") {
+                &["a", "d", "f"] // zero is present, even in an array
+            } else {
+                &["a", "d"]
+            };
+            assert_eq!(list["totalResults"], expected.len(), "{filter}");
+            assert_eq!(
+                list["Resources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|user| user["id"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{filter}"
+            );
         }
     }
     let unprojected = request(&app, "corp", "ACTIVE PR", &[], StatusCode::OK).await;
@@ -5472,51 +5505,57 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         "ACTIVE EQ true AnD {SCHEMA}:FoldedMany EQ {} AND {scalar}",
         primitives[0].3
     );
-    let params = [("count", "1"), ("excludedAttributes", SCHEMA)];
-    let first = request(&app, "corp", &multi, &params, StatusCode::OK).await;
-    assert_eq!(first["totalResults"], 2);
-    assert_eq!(first["itemsPerPage"], 1);
-    assert_eq!(first["Resources"][0]["id"], "a");
-    assert!(first["Resources"][0].get(SCHEMA).is_none());
-    let cursor = first["nextCursor"].as_str().unwrap();
-    let second = request(
-        &app,
-        "corp",
-        &multi,
-        &[("count", "1"), ("startIndex", "2")],
-        StatusCode::OK,
-    )
-    .await;
-    assert_eq!(second["totalResults"], 2);
-    assert_eq!(second["Resources"][0]["id"], "d");
-    assert!(second.get("nextCursor").is_none());
-    assert_eq!(
+    let presence = format!(
+        "ACTIVE PR AND {}:fOlDeD pR and {SCHEMA}:EnabledMany PR and {scalar}",
+        SCHEMA.to_ascii_uppercase()
+    );
+    for filter in [&multi, &presence] {
+        let params = [("count", "1"), ("excludedAttributes", SCHEMA)];
+        let first = request(&app, "corp", filter, &params, StatusCode::OK).await;
+        assert_eq!(first["totalResults"], 2);
+        assert_eq!(first["itemsPerPage"], 1);
+        assert_eq!(first["Resources"][0]["id"], "a");
+        assert!(first["Resources"][0].get(SCHEMA).is_none());
+        let cursor = first["nextCursor"].as_str().unwrap();
+        let second = request(
+            &app,
+            "corp",
+            filter,
+            &[("count", "1"), ("startIndex", "2")],
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(second["totalResults"], 2);
+        assert_eq!(second["Resources"][0]["id"], "d");
+        assert!(second.get("nextCursor").is_none());
+        assert_eq!(
+            request(
+                &app,
+                "corp",
+                filter,
+                &[("cursor", cursor), ("count", "0")],
+                StatusCode::OK
+            )
+            .await,
+            second
+        );
         request(
             &app,
             "corp",
-            &multi,
-            &[("cursor", cursor), ("count", "0")],
-            StatusCode::OK
+            &scalar,
+            &[("cursor", cursor)],
+            StatusCode::BAD_REQUEST,
         )
-        .await,
-        second
-    );
-    request(
-        &app,
-        "corp",
-        &scalar,
-        &[("cursor", cursor)],
-        StatusCode::BAD_REQUEST,
-    )
-    .await;
-    request(
-        &app,
-        "other",
-        &multi,
-        &[("realm", "corp")],
-        StatusCode::BAD_REQUEST,
-    )
-    .await;
+        .await;
+        request(
+            &app,
+            "other",
+            filter,
+            &[("realm", "corp")],
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
 
     for attr in ["StaffCode", "Badges"] {
         for mismatch in ["42", exact.split('\0').next().unwrap(), "not present"] {
@@ -5537,7 +5576,17 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         format!("{SCHEMA}:StaffCode EQ true"),
         format!(r#"{SCHEMA}:StaffCode eq "\q""#),
         format!(r#"{SCHEMA}:StaffCode ne "x""#),
-        format!("active pr and {SCHEMA}:StaffCode pr"),
+        format!("{SCHEMA}:StaffCode pr true"),
+        format!("{SCHEMA}:Hidden pr"),
+        format!("{SCHEMA}:WriteOnly pr"),
+        format!("{SCHEMA}:Unknown pr"),
+        "urn:example:unknown:StaffCode pr".into(),
+        "StaffCode pr".into(),
+        format!("{SCHEMA}:StaffCode pr or active pr"),
+        format!("({SCHEMA}:StaffCode pr)"),
+        format!("{SCHEMA}:Badges[value pr]"),
+        format!("{SCHEMA}:Badges.value pr"),
+        format!(r#"active eq "true" and {SCHEMA}:Hidden pr"#),
         format!(r#"active eq "true" and {SCHEMA}:StaffCode eq true"#),
         format!(r#"{SCHEMA}:StaffCode eq "x" or active eq true"#),
         format!(r#"{SCHEMA}:Badges[value eq "x"]"#),
@@ -5553,8 +5602,11 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         Method::PATCH,
         "Users/d",
         "corp",
-        json!({"Operations": [{"op": "replace", "path": format!("{SCHEMA}:Amount"),
-            "value": serde_json::from_str::<Value>(distinct).unwrap()}]}),
+        json!({"Operations": [
+            {"op": "replace", "path": format!("{SCHEMA}:Amount"),
+             "value": serde_json::from_str::<Value>(distinct).unwrap()},
+            {"op": "remove", "path": format!("{SCHEMA}:WhenMany")}
+        ]}),
     )
     .await;
     assert_eq!(updated.status(), StatusCode::OK);
@@ -5568,6 +5620,10 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         assert_eq!(list["totalResults"], 1, "{filter}");
         assert_eq!(list["Resources"][0]["id"], id, "{filter}");
     }
+    let filter = format!("{SCHEMA}:WhenMany pr");
+    let list = request(&app, "corp", &filter, &[], StatusCode::OK).await;
+    assert_eq!(list["totalResults"], 1);
+    assert_eq!(list["Resources"][0]["id"], "a");
 }
 
 #[tokio::test]

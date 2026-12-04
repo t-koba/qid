@@ -73,12 +73,42 @@ impl ScimCustomFilterValue {
         })
     }
 
-    pub(crate) fn matches(&self, candidate: &Value) -> bool {
+    fn matches(&self, candidate: &Value) -> bool {
         self.kind.key(candidate).as_deref() == Some(&self.key)
     }
+}
 
-    pub(crate) fn sql_key(&self, multi_valued: bool) -> String {
-        with_shape(self.key.clone(), multi_valued)
+/// Predicate for a readable, flat primitive custom attribute.
+#[derive(Debug)]
+pub enum ScimCustomFilter {
+    Eq(ScimCustomFilterValue),
+    Present,
+}
+
+impl ScimCustomFilter {
+    pub(crate) fn matches(&self, stored: &Value, multi_valued: bool) -> bool {
+        let matches = |value: &Value| match self {
+            Self::Eq(expected) => expected.matches(value),
+            Self::Present => match value {
+                Value::String(text) => !text.is_empty(),
+                Value::Bool(_) | Value::Number(_) => true,
+                _ => false,
+            },
+        };
+        if multi_valued {
+            stored
+                .as_array()
+                .is_some_and(|items| items.iter().any(matches))
+        } else {
+            matches(stored)
+        }
+    }
+
+    pub(crate) fn sql_key(&self, multi_valued: bool) -> Option<String> {
+        match self {
+            Self::Eq(value) => Some(with_shape(value.key.clone(), multi_valued)),
+            Self::Present => None,
+        }
     }
 }
 

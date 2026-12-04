@@ -213,28 +213,49 @@ impl SqlRepository {
                 schema,
                 attribute,
                 multi_valued,
-                value,
+                predicate,
             } => {
-                let key = args.text(value.sql_key(*multi_valued));
-                match self.database_kind {
+                let key = predicate.sql_key(*multi_valued).map(|key| args.text(key));
+                let (items, collation) = match self.database_kind {
                     SqlDatabaseKind::Sqlite => {
                         let path = args.text(format!(
                             "$.{}.{}",
                             serde_json::json!(schema),
                             serde_json::json!(attribute)
                         ));
-                        format!(
-                            "EXISTS (SELECT 1 FROM json_each(custom_filter_keys_json, ${path}) AS item WHERE item.value COLLATE BINARY = ${key})"
+                        (
+                            format!("json_each(custom_filter_keys_json, ${path})"),
+                            "BINARY",
                         )
                     }
                     SqlDatabaseKind::Postgres => {
                         let schema = args.text(schema.as_str());
                         let attribute = args.text(attribute.as_str());
-                        format!(
-                            "(custom_filter_keys_json::jsonb -> CAST(${schema} AS text) -> CAST(${attribute} AS text)) @> jsonb_build_array(CAST(${key} AS text))"
-                        )
+                        let keys = format!(
+                            "(custom_filter_keys_json::jsonb -> CAST(${schema} AS text) -> CAST(${attribute} AS text))"
+                        );
+                        if let Some(key) = key {
+                            return format!("{keys} @> jsonb_build_array(CAST(${key} AS text))");
+                        }
+                        (format!("jsonb_array_elements_text({keys})"), r#""C""#)
                     }
-                }
+                };
+                let condition = if let Some(key) = key {
+                    format!("item.value COLLATE {collation} = ${key}")
+                } else {
+                    // The equality projection already encodes every primitive without
+                    // casting the raw JSON (which can contain NULs or huge numbers).
+                    // Require the configured shape and exclude both empty string tokens.
+                    let (shape, start) = if *multi_valued {
+                        ("LIKE", 2)
+                    } else {
+                        ("NOT LIKE", 1)
+                    };
+                    format!(
+                        r#"item.value COLLATE {collation} {shape} 'a%' AND substr(item.value, {start}) COLLATE {collation} NOT IN ('s""', 'c""')"#
+                    )
+                };
+                format!("EXISTS (SELECT 1 FROM {items} AS item WHERE {condition})")
             }
         }
     }

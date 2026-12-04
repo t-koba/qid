@@ -153,6 +153,42 @@ fn presence_resolves_each_enterprise_attribute_in_both_forms() {
 }
 
 #[test]
+fn custom_presence_uses_the_same_readable_primitive_vocabulary_as_equality() {
+    use qid_storage::ScimCustomFilter;
+    use serde_json::json;
+
+    let schema = serde_json::from_value(json!({
+        "id": "urn:example:Profile", "name": "Profile", "description": "",
+        "attributes": [
+            {"name": "Badges", "multi_valued": true, "returned": "request"},
+            {"name": "Secret", "returned": "never"},
+            {"name": "Unreturned", "mutability": "writeOnly", "returned": "request"},
+            {"name": "Complex", "type": "complex"},
+            {"name": "Unsupported", "type": "unknown"}
+        ]
+    }))
+    .unwrap();
+    let schemas = [schema];
+    assert!(matches!(
+        parse_user_filter("URN:EXAMPLE:PROFILE:bAdGeS Pr", &schemas)
+            .unwrap()
+            .as_deref(),
+        Some([ScimUserFilter::Custom {
+            schema,
+            attribute,
+            multi_valued: true,
+            predicate: ScimCustomFilter::Present
+        }]) if schema == "urn:example:profile" && attribute == "badges"
+    ));
+    for attribute in ["Secret", "Unreturned", "Complex", "Unsupported", "Unknown"] {
+        for op in ["pr", r#"eq "value""#] {
+            let filter = format!("urn:example:Profile:{attribute} {op}");
+            assert!(parse_user_filter(&filter, &schemas).is_err(), "{filter}");
+        }
+    }
+}
+
+#[test]
 fn presence_does_not_expand_the_filter_grammar() {
     for filter in [
         r#"externalId pr "value""#,

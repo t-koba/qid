@@ -183,7 +183,10 @@ async fn scim_external_id_index_migration_preserves_rows_and_serves_filtered_pag
 
 #[tokio::test]
 async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
-    use crate::{ScimCustomFilterKind, ScimCustomFilterValue, ScimRepository, ScimUserFilter};
+    use crate::{
+        ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimRepository,
+        ScimUserFilter,
+    };
     use serde_json::json;
 
     // SQLx's SQLite URL builder cannot represent a Windows drive-letter path.
@@ -212,26 +215,33 @@ async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
     MIGRATOR.run(&repo.pool).await.unwrap();
     for _ in 0..2 {
         repo.migrate().await.unwrap();
-        let (total, page) = repo
-            .list_filtered_scim_users(
-                &"realm".into(),
-                &[ScimUserFilter::Custom {
-                    schema: "urn:example:profile".into(),
-                    attribute: "names".into(),
-                    multi_valued: true,
-                    value: ScimCustomFilterValue::new(
-                        ScimCustomFilterKind::CaselessString,
-                        &json!("MASSE CAFE\u{301}"),
-                    )
-                    .unwrap(),
-                }],
-                128,
-                1,
-            )
-            .await
-            .unwrap();
-        assert_eq!(total, 129);
-        assert_eq!(page[0].id, "u99");
+        for predicate in [
+            ScimCustomFilter::Eq(
+                ScimCustomFilterValue::new(
+                    ScimCustomFilterKind::CaselessString,
+                    &json!("MASSE CAFE\u{301}"),
+                )
+                .unwrap(),
+            ),
+            ScimCustomFilter::Present,
+        ] {
+            let (total, page) = repo
+                .list_filtered_scim_users(
+                    &"realm".into(),
+                    &[ScimUserFilter::Custom {
+                        schema: "urn:example:profile".into(),
+                        attribute: "names".into(),
+                        multi_valued: true,
+                        predicate,
+                    }],
+                    128,
+                    1,
+                )
+                .await
+                .unwrap();
+            assert_eq!(total, 129);
+            assert_eq!(page[0].id, "u99");
+        }
     }
     let raw: Vec<(String, i64)> =
         sqlx::query_as("SELECT DISTINCT custom_attributes_json, updated_at FROM scim_users")

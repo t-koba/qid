@@ -869,9 +869,9 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         tenant::{RealmId, TenantId},
     };
     use qid_storage::{
-        ScimCustomFilterKind, ScimCustomFilterValue, ScimDeviceRecord, ScimEnterpriseAttribute,
-        ScimEventSubscriptionRecord, ScimGroupAttribute, ScimGroupFilter, ScimUserAttribute,
-        ScimUserFilter,
+        ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimDeviceRecord,
+        ScimEnterpriseAttribute, ScimEventSubscriptionRecord, ScimGroupAttribute, ScimGroupFilter,
+        ScimUserAttribute, ScimUserFilter,
     };
     use sqlx::AssertSqlSafe;
 
@@ -948,12 +948,14 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
             (value.as_deref() == Some(department.as_str())).then(|| external_id.clone());
         let custom_fields = if user_external_id.is_some() {
             serde_json::json!({"code": custom, "tags": ["other", custom, custom],
-                "folded": ["Maße Café ΟΣ\0Tail", "Maße Café ΟΣ\0Tail"], "amount": amount})
+                "folded": ["Maße Café ΟΣ\0Tail", "Maße Café ΟΣ\0Tail"], "amount": amount,
+                "enabled": false, "ranks": [null, 0], "label": "\0", "labels": ["", "\0"]})
         } else {
             serde_json::json!({
                 "code": [custom],
                 "tags": [[custom], custom_case_mismatch, custom_sentinel_mismatch, 7],
-                "folded": "Maße Café ΟΣ\0Tail", "amount": other_amount
+                "folded": "Maße Café ΟΣ\0Tail", "amount": other_amount,
+                "enabled": null, "ranks": [], "label": "", "labels": ["", null, ""]
             })
         };
         let enterprise = value
@@ -987,7 +989,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     use ScimCustomFilterKind::{CaselessString, Decimal, ExactString};
     use serde_json::json;
     let equivalent_amount = serde_json::from_str("10000000000000000001e-20").unwrap();
-    for (attribute, multi_valued, kind, value, expected_total) in [
+    let equality = [
         ("code", false, ExactString, json!(custom), 2),
         ("tags", true, ExactString, json!(custom), 2),
         (
@@ -1008,7 +1010,23 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         ("folded", true, CaselessString, json!("MASSE CAFÉ οσ"), 0),
         ("amount", false, Decimal, equivalent_amount, 2),
         ("amount", false, Decimal, other_amount, 1),
-    ] {
+    ]
+    .map(|(attribute, multi, kind, value, total)| {
+        let predicate = ScimCustomFilter::Eq(ScimCustomFilterValue::new(kind, &value).unwrap());
+        (attribute, multi, predicate, total)
+    });
+    let presence = [
+        ("code", false),
+        ("folded", true),
+        ("enabled", false),
+        ("ranks", true),
+        ("label", false),
+        ("labels", true),
+    ]
+    .map(|(attribute, multi)| (attribute, multi, ScimCustomFilter::Present, 2));
+    for (attribute, multi_valued, predicate, expected_total) in equality.into_iter().chain(presence)
+    {
+        let description = format!("{attribute}: {predicate:?}");
         let (total, page) = repo
             .list_filtered_scim_users(
                 &realm,
@@ -1018,7 +1036,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
                         schema: CUSTOM_SCHEMA.into(),
                         attribute: attribute.into(),
                         multi_valued,
-                        value: ScimCustomFilterValue::new(kind, &value).unwrap(),
+                        predicate,
                     },
                 ],
                 1,
@@ -1026,7 +1044,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
             )
             .await
             .unwrap();
-        assert_eq!(total, expected_total, "{attribute}: {value:?}");
+        assert_eq!(total, expected_total, "{description}");
         if total == 2 {
             assert_eq!(page.len(), 1);
             assert_eq!(page[0].id, format!("{suffix}-user-b"));

@@ -28,7 +28,7 @@ mod sql;
 pub mod traits;
 
 pub use file::{FileFlushMode, FileRepository};
-pub use scim_filter::{ScimCustomFilterKind, ScimCustomFilterValue};
+pub use scim_filter::{ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue};
 pub use sql::SqlRepository;
 pub use traits::*;
 

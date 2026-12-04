@@ -614,12 +614,12 @@ With `pr`, a string is present only if it is non-empty; missing and null
 optional strings do not match. The required `userName` and `displayName` are
 present, and `active` is present for both `true` and `false`.
 
-`GET <base>/Users` also supports `eq` on flat custom attributes, for example
-`urn:example:scim:schemas:Profile:staffCode eq "OPS"`. Custom `eq` predicates can
-be combined with built-in predicates or with one another. The schema URN and flat
-attribute name are resolved case-insensitively in the authenticated realm.
-Configured primitive attributes are eligible unless they use `returned: never`
-or `mutability: writeOnly`.
+`GET <base>/Users` also supports `eq` and `pr` on flat custom attributes, for
+example `urn:example:scim:schemas:Profile:staffCode pr`. Custom predicates can be
+combined with built-in predicates or with one another. The schema URN and flat
+attribute name are resolved case-insensitively in the authenticated realm. Only
+configured primitive attributes are eligible; `returned: never`,
+`mutability: writeOnly`, and complex attributes are not supported.
 
 | Attribute type | Filter literal and equality |
 | --- | --- |
@@ -629,10 +629,13 @@ or `mutability: writeOnly`.
 | `decimal` | Unquoted JSON number, compared by exact base-10 value; `1`, `1.0`, and `1e0` are equal. |
 | `dateTime`, `binary`, `reference` | Quoted JSON string valid for the configured type (RFC 3339, base64/base64url, or a URI reference, respectively). Equality compares the decoded JSON strings exactly, without normalizing timestamps, base64 encodings, or URIs. |
 
-A multi-valued attribute takes the same scalar literal: any matching element
-qualifies the user once. Missing or nonmatching values do not qualify. Custom
-attributes do not support `pr`, and malformed or wrong-typed custom literals
-return HTTP 400. A valid built-in literal of the wrong type instead matches no
+For `eq`, a multi-valued attribute takes the same scalar literal and matches if
+any element equals it. For `pr`, a non-empty string or any other non-null
+primitive value (including `false` and `0`) is present. A multi-valued attribute
+matches if any element is present. Missing values, nulls, empty strings, and
+arrays with no present elements do not match. Either operator qualifies a user
+at most once per predicate. Malformed or wrong-typed custom literals return
+HTTP 400. A valid built-in literal of the wrong type instead matches no
 resources. Unknown attributes, unsupported operators (including `or` and `not`),
 parenthesized expressions, and list value paths return HTTP 400. Filtering does
 not change response projection, and cursors remain bound to the original filter.

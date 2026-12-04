@@ -186,13 +186,15 @@ async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
     use crate::{ScimCustomFilterKind, ScimCustomFilterValue, ScimRepository, ScimUserFilter};
     use serde_json::json;
 
-    let file = tempfile::NamedTempFile::new().unwrap();
-    let url = sqlx::ConnectOptions::to_url_lossy(
-        &sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(file.path())
-            .create_if_missing(true),
-    )
-    .to_string();
+    // SQLx's SQLite URL builder cannot represent a Windows drive-letter path.
+    // Put the database in a temporary directory in the current working tree and
+    // connect through its safe relative filename instead.
+    let temp_dir = tempfile::Builder::new()
+        .prefix("qid-sqlite-")
+        .tempdir_in(".")
+        .unwrap();
+    let directory = temp_dir.path().file_name().unwrap().to_str().unwrap();
+    let url = format!("sqlite://{directory}/scim.db?mode=rwc");
     let repo = super::SqlRepository::connect(&url).await.unwrap();
     let mut legacy = sqlx::migrate!("./migrations");
     legacy

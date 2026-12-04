@@ -855,7 +855,7 @@ fn policy_bundles_accept_absolute_paths() {
 }
 
 #[test]
-fn scim_custom_schemas_are_reported_as_unsupported() {
+fn scim_custom_schemas_are_reported_as_supported_without_echoing_ids() {
     use qid_core::config::{CustomScimAttributeConfig, CustomScimSchemaConfig};
     fn custom(id: &str) -> CustomScimSchemaConfig {
         CustomScimSchemaConfig {
@@ -873,22 +873,36 @@ fn scim_custom_schemas_are_reported_as_unsupported() {
             }],
         }
     }
-    for enabled in [true, false] {
-        let mut config = minimal_config();
-        config.realms[0].protocols.scim.enabled = enabled;
-        config.realms[0].protocols.scim.custom_schemas = vec![custom("urn:example:Custom")];
-        let checks = check_scim_schemas(&config);
-        let error = checks
-            .iter()
-            .find(|c| c.name == "scim.schema.realm.corp")
-            .expect("unsupported declaration must be reported");
-        assert_eq!(error.status, CheckStatus::Error);
-        assert!(error.message.contains("unsupported"), "{error:?}");
-        assert!(
-            !error.message.contains("urn:example:Custom"),
-            "diagnostic must not echo values: {error:?}"
-        );
-    }
+
+    let schema_id = "urn:example:Custom";
+    let mut enabled = minimal_config();
+    enabled.realms[0].protocols.scim.enabled = true;
+    enabled.realms[0].protocols.scim.custom_schemas = vec![custom(schema_id)];
+    let checks = check_scim_schemas(&enabled);
+    let check = checks
+        .iter()
+        .find(|c| c.name == "scim.realm.corp")
+        .expect("enabled SCIM realm must be reported");
+    assert_eq!(check.status, CheckStatus::Ok, "{check:?}");
+    assert!(check.message.contains("custom User schemas"), "{check:?}");
+    assert!(
+        !checks.iter().any(|c| c.status == CheckStatus::Error),
+        "supported schemas must not be reported as an error: {checks:?}"
+    );
+    assert!(
+        checks.iter().all(|c| !c.message.contains(schema_id)),
+        "diagnostics must not echo configured schema IDs: {checks:?}"
+    );
+
+    let mut disabled = minimal_config();
+    disabled.realms[0].protocols.scim.custom_schemas = vec![custom(schema_id)];
+    let checks = check_scim_schemas(&disabled);
+    assert!(
+        checks.iter().all(|c| c.status != CheckStatus::Error),
+        "disabled SCIM configuration must remain inert: {checks:?}"
+    );
+    assert!(checks.iter().all(|c| !c.message.contains(schema_id)));
+
     let mut clean = minimal_config();
     clean.realms[0].protocols.scim.enabled = true;
     let checks = check_scim_schemas(&clean);

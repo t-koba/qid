@@ -605,20 +605,15 @@ fn decode_saml_certificate(
 pub(crate) fn check_scim_schemas(config: &QidConfig) -> Vec<CheckItem> {
     let mut checks = Vec::new();
     for realm in &config.realms {
-        if !realm.protocols.scim.custom_schemas.is_empty() {
-            checks.push(check_error(
-                format!("scim.schema.realm.{}", realm.id),
-                "SCIM custom schemas are unsupported; remove custom_schemas until custom User extensions are implemented",
-            ));
-            continue;
-        }
         if !realm.protocols.scim.enabled {
             continue;
         }
-        checks.push(check_ok(
-            format!("scim.realm.{}", realm.id),
-            "SCIM protocol enabled, base_path configured",
-        ));
+        let message = if realm.protocols.scim.custom_schemas.is_empty() {
+            "SCIM protocol enabled, base_path configured"
+        } else {
+            "SCIM protocol enabled with configured custom User schemas"
+        };
+        checks.push(check_ok(format!("scim.realm.{}", realm.id), message));
     }
     if checks.is_empty() {
         checks.push(check_ok("scim", "SCIM not configured"));

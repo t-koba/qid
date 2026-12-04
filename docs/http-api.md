@@ -562,7 +562,12 @@ Direct PATCH and Bulk PATCH accept one simple `eq` selector in these paths:
     primary.
 - **Groups:** `members[value eq "user-id"]` selects by a quoted JSON string.
   Only `remove` of whole matching member records is supported, without a
-  subattribute suffix. Member subattributes are immutable.
+  subattribute suffix. qid advertises only `members.value`, which is immutable;
+  a filtered `add` cannot add a member, and replacing that subattribute would
+  change an immutable value. Add members with collection-level `add` and a
+  complete member object. To change a member, remove the selected whole member
+  and add the replacement in the same PATCH; operations run in order and the
+  PATCH remains atomic.
 
 For these string selectors, qid uses Unicode canonical caseless matching (full
 Unicode default case folding with canonical normalization). For example, `ΟΣ`

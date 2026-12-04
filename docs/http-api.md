@@ -593,9 +593,15 @@ Profile.
 
 ### List filtering
 
-`GET <base>/Users` and `GET <base>/Groups` accept a single predicate (up to
-2048 bytes). Built-in attributes support `eq` and the presence operator `pr`,
-which takes no value (for example, `filter=externalId%20pr`):
+`GET <base>/Users` and `GET <base>/Groups` accept one predicate or a flat
+sequence of predicates joined by lowercase `and` with spaces on both sides.
+The entire filter is limited to 2048 bytes, and every predicate must match.
+For example, `active eq true and externalId pr` matches active Users with a
+non-empty external ID. Inside a quoted value such as `"Research and Development"`,
+`and` is literal text. URL-encode the `filter` parameter.
+
+Built-in attributes support `eq` and the presence operator `pr`, which takes no
+value:
 
 | List | Built-in filter attributes |
 | --- | --- |
@@ -606,11 +612,12 @@ With `pr`, a string is present only if it is non-empty; missing and null
 optional strings do not match. The required `userName` and `displayName` are
 present, and `active` is present for both `true` and `false`.
 
-`GET <base>/Users` also supports `eq` on a single custom attribute, for example
-`urn:example:scim:schemas:Profile:staffCode eq "OPS"` (URL-encode the `filter`
-parameter). The schema URN and flat attribute name are resolved case-insensitively
-in the authenticated realm. Configured primitive attributes are eligible unless
-they use `returned: never` or `mutability: writeOnly`.
+`GET <base>/Users` also supports `eq` on flat custom attributes, for example
+`urn:example:scim:schemas:Profile:staffCode eq "OPS"`. Custom `eq` predicates can
+be combined with built-in predicates or with one another. The schema URN and flat
+attribute name are resolved case-insensitively in the authenticated realm.
+Configured primitive attributes are eligible unless they use `returned: never`
+or `mutability: writeOnly`.
 
 | Attribute type | Filter literal and equality |
 | --- | --- |
@@ -623,10 +630,11 @@ they use `returned: never` or `mutability: writeOnly`.
 A multi-valued attribute takes the same scalar literal: any matching element
 qualifies the user once. Missing or nonmatching values do not qualify. Custom
 attributes do not support `pr`, and malformed or wrong-typed custom literals
-return HTTP 400. Unknown or unsupported attributes, other operators, compound
-filters and list value paths also return HTTP 400. Filtering does not change
-response projection, and cursors remain bound to the original filter. This is a
-limited subset, not general SCIM filter conformance.
+return HTTP 400. A valid built-in literal of the wrong type instead matches no
+resources. Unknown attributes, unsupported operators (including `or` and `not`),
+parenthesized expressions, and list value paths return HTTP 400. Filtering does
+not change response projection, and cursors remain bound to the original filter.
+This is a limited subset, not general SCIM filter conformance.
 
 On User GET and list, `attributes` and `excludedAttributes` select custom
 attributes by qualified name or whole extension URN; they do not change the

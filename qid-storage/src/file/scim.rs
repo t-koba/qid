@@ -68,14 +68,14 @@ impl ScimRepository for FileRepository {
     async fn list_filtered_scim_users(
         &self,
         realm_id: &RealmId,
-        filter: &ScimUserFilter,
+        filters: &[ScimUserFilter],
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimUser>)> {
         let store = self.store.read().await;
         let matches = store.scim_users.values().filter(|u| {
             u.realm_id == realm_id.0
-                && match filter {
+                && filters.iter().all(|filter| match filter {
                     ScimUserFilter::UserName(value) => &u.user_name == value,
                     ScimUserFilter::ExternalId(value) => u.external_id.as_ref() == Some(value),
                     ScimUserFilter::Active(value) => u.active == *value,
@@ -116,7 +116,7 @@ impl ScimRepository for FileRepository {
                                 matches(stored)
                             }
                         }),
-                }
+                })
         });
         Ok(filtered_page(matches, offset, limit))
     }
@@ -176,14 +176,14 @@ impl ScimRepository for FileRepository {
     async fn list_filtered_scim_groups(
         &self,
         realm_id: &RealmId,
-        filter: &ScimGroupFilter,
+        filters: &[ScimGroupFilter],
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimGroup>)> {
         let store = self.store.read().await;
         let matches = store.scim_groups.values().filter(|g| {
             g.realm_id == realm_id.0
-                && match filter {
+                && filters.iter().all(|filter| match filter {
                     ScimGroupFilter::DisplayName(value) => &g.display_name == value,
                     ScimGroupFilter::ExternalId(value) => g.external_id.as_ref() == Some(value),
                     ScimGroupFilter::Present(ScimGroupAttribute::DisplayName) => {
@@ -192,7 +192,7 @@ impl ScimRepository for FileRepository {
                     ScimGroupFilter::Present(ScimGroupAttribute::ExternalId) => {
                         g.external_id.as_ref().is_some_and(|id| !id.is_empty())
                     }
-                }
+                })
         });
         Ok(filtered_page(matches, offset, limit))
     }

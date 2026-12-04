@@ -1012,12 +1012,15 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         let (total, page) = repo
             .list_filtered_scim_users(
                 &realm,
-                &ScimUserFilter::Custom {
-                    schema: CUSTOM_SCHEMA.into(),
-                    attribute: attribute.into(),
-                    multi_valued,
-                    value: ScimCustomFilterValue::new(kind, &value).unwrap(),
-                },
+                &[
+                    ScimUserFilter::Active(true),
+                    ScimUserFilter::Custom {
+                        schema: CUSTOM_SCHEMA.into(),
+                        attribute: attribute.into(),
+                        multi_valued,
+                        value: ScimCustomFilterValue::new(kind, &value).unwrap(),
+                    },
+                ],
                 1,
                 1,
             )
@@ -1087,7 +1090,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         ScimUserFilter::Present(ScimUserAttribute::ExternalId),
     ] {
         let (total, page) = repo
-            .list_filtered_scim_users(&realm, &filter, 1, 1)
+            .list_filtered_scim_users(&realm, std::slice::from_ref(&filter), 1, 1)
             .await
             .unwrap();
         assert_eq!(total, 2, "{filter:?}");
@@ -1097,7 +1100,10 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     let (total, page) = repo
         .list_filtered_scim_users(
             &realm,
-            &ScimUserFilter::Enterprise(ScimEnterpriseAttribute::Department, truncated_department),
+            &[ScimUserFilter::Enterprise(
+                ScimEnterpriseAttribute::Department,
+                truncated_department,
+            )],
             0,
             10,
         )
@@ -1170,7 +1176,10 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     let (total, page) = repo
         .list_filtered_scim_groups(
             &realm,
-            &ScimGroupFilter::DisplayName("Research-A".to_owned()),
+            &[
+                ScimGroupFilter::DisplayName("Research-A".to_owned()),
+                ScimGroupFilter::ExternalId(external_id.clone()),
+            ],
             0,
             10,
         )
@@ -1184,7 +1193,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         ScimGroupFilter::Present(ScimGroupAttribute::ExternalId),
     ] {
         let (total, page) = repo
-            .list_filtered_scim_groups(&realm, &filter, 1, 1)
+            .list_filtered_scim_groups(&realm, std::slice::from_ref(&filter), 1, 1)
             .await
             .unwrap();
         assert_eq!(total, 2, "{filter:?}");
@@ -1198,7 +1207,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     let (total, page) = repo
         .list_filtered_scim_users(
             &realm,
-            &ScimUserFilter::ExternalId(external_id.clone()),
+            &[ScimUserFilter::ExternalId(external_id.clone())],
             0,
             10,
         )
@@ -1212,7 +1221,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     let (total, page) = repo
         .list_filtered_scim_groups(
             &realm,
-            &ScimGroupFilter::ExternalId(external_id.clone()),
+            &[ScimGroupFilter::ExternalId(external_id.clone())],
             0,
             10,
         )
@@ -1275,7 +1284,12 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         (collision_b.as_str(), format!("{suffix}-user-collide-b")),
     ] {
         let (total, page) = repo
-            .list_filtered_scim_users(&realm, &ScimUserFilter::ExternalId(value.to_owned()), 0, 10)
+            .list_filtered_scim_users(
+                &realm,
+                &[ScimUserFilter::ExternalId(value.to_owned())],
+                0,
+                10,
+            )
             .await
             .unwrap();
         assert_eq!(total, 1, "{value:?}");
@@ -1291,7 +1305,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         let (total, page) = repo
             .list_filtered_scim_groups(
                 &realm,
-                &ScimGroupFilter::ExternalId(value.to_owned()),
+                &[ScimGroupFilter::ExternalId(value.to_owned())],
                 0,
                 10,
             )

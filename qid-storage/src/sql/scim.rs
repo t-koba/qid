@@ -1,10 +1,46 @@
 use async_trait::async_trait;
+use sqlx::{Arguments, any::AnyArguments};
+use std::fmt::Write;
 
 use super::*;
 use crate::{
     ScimEnterpriseAttribute, ScimGroupAttribute, ScimGroupFilter, ScimMutation, ScimMutationResult,
     ScimMutator, ScimUserAttribute, ScimUserFilter, scim_filter::filter_keys,
 };
+
+enum FilterValue {
+    Text(String),
+    Bool(bool),
+}
+
+#[derive(Default)]
+struct FilterArguments(Vec<FilterValue>);
+
+impl FilterArguments {
+    fn push(&mut self, value: FilterValue) -> usize {
+        self.0.push(value);
+        // $1 always binds the realm.
+        self.0.len() + 1
+    }
+
+    fn text(&mut self, value: impl Into<String>) -> usize {
+        self.push(FilterValue::Text(value.into()))
+    }
+
+    fn bind(&self, realm: &RealmId) -> QidResult<AnyArguments> {
+        let encode_error = |error| storage_to_qid_error(sqlx::Error::Encode(error));
+        let mut args = AnyArguments::default();
+        args.add(realm.as_str()).map_err(encode_error)?;
+        for value in &self.0 {
+            match value {
+                FilterValue::Text(text) => args.add(text.as_str()),
+                FilterValue::Bool(value) => args.add(*value),
+            }
+            .map_err(encode_error)?;
+        }
+        Ok(args)
+    }
+}
 
 impl SqlRepository {
     pub(super) async fn backfill_scim_filter_keys(&self) -> Result<(), MigrateError> {
@@ -39,19 +75,26 @@ impl SqlRepository {
         }
     }
 
-    async fn filtered_scim_page<'q, Row, T, V>(
+    async fn filtered_scim_page<Row, T, F>(
         &self,
         source: &str,
-        predicate: &str,
-        realm: &'q RealmId,
-        values: &[V],
+        filters: &[F],
+        predicate: impl Fn(&F, &mut FilterArguments) -> String,
+        realm: &RealmId,
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<T>)>
     where
         Row: for<'r> sqlx::FromRow<'r, sqlx::any::AnyRow> + Send + Unpin + Into<T>,
-        V: sqlx::Encode<'q, sqlx::Any> + sqlx::Type<sqlx::Any> + Copy + Send + 'q,
     {
+        // The source and predicates come only from backend constants and typed
+        // fields. All request values are bound separately.
+        let mut scope = format!("FROM {source} WHERE realm_id = $1");
+        let mut args = FilterArguments::default();
+        for filter in filters {
+            let predicate = predicate(filter, &mut args);
+            let _ = write!(scope, " AND ({predicate})");
+        }
         // Both queries must see the same snapshot, as when paging one list in memory.
         let mut tx = self
             .pool
@@ -61,36 +104,30 @@ impl SqlRepository {
             })
             .await
             .map_err(storage_to_qid_error)?;
-        // The source and predicate come only from backend constants and typed fields.
-        let scope = format!("FROM {source} WHERE realm_id = $1 AND {predicate}");
-        let mut count =
-            sqlx::query_as(AssertSqlSafe(format!("SELECT COUNT(*) {scope}"))).bind(realm.as_str());
-        for &value in values {
-            count = count.bind(value);
-        }
-        let (total,): (i64,) = count
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(storage_to_qid_error)?;
+        let (total,): (i64,) = sqlx::query_as_with(
+            AssertSqlSafe(format!("SELECT COUNT(*) {scope}")),
+            args.bind(realm)?,
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage_to_qid_error)?;
         let total = total.max(0) as usize;
         let page = if limit == 0 || offset >= total {
             Vec::new()
         } else {
-            let mut query = sqlx::query_as(AssertSqlSafe(format!(
-                "SELECT * {scope} ORDER BY id ASC LIMIT ${} OFFSET ${}",
-                values.len() + 2,
-                values.len() + 3,
-            )))
-            .bind(realm.as_str());
-            for &value in values {
-                query = query.bind(value);
-            }
-            let rows: Vec<Row> = query
-                .bind(page_bound(limit))
-                .bind(page_bound(offset))
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?;
+            let rows: Vec<Row> = sqlx::query_as_with(
+                AssertSqlSafe(format!(
+                    "SELECT * {scope} ORDER BY id ASC LIMIT ${} OFFSET ${}",
+                    args.0.len() + 2,
+                    args.0.len() + 3,
+                )),
+                args.bind(realm)?,
+            )
+            .bind(page_bound(limit))
+            .bind(page_bound(offset))
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(storage_to_qid_error)?;
             rows.into_iter().map(Into::into).collect()
         };
         tx.commit().await.map_err(storage_to_qid_error)?;
@@ -111,70 +148,112 @@ impl SqlRepository {
         }
     }
 
-    async fn scim_text_page<Row, T>(
-        &self,
-        source: &str,
-        column: &str,
-        realm: &RealmId,
-        value: &str,
-        offset: usize,
-        limit: usize,
-    ) -> QidResult<(usize, Vec<T>)>
-    where
-        Row: for<'r> sqlx::FromRow<'r, sqlx::any::AnyRow> + Send + Unpin + Into<T>,
-    {
-        if column == "external_id" {
-            return self
-                .scim_external_id_page::<Row, T>(source, realm, value, offset, limit)
-                .await;
-        }
+    fn scim_text_predicate(&self, column: &str, value: &str, args: &mut FilterArguments) -> String {
         let collation = match self.database_kind {
             SqlDatabaseKind::Sqlite => "BINARY",
             SqlDatabaseKind::Postgres => {
                 // PostgreSQL text cannot store or bind an actual zero byte.
                 if value.contains('\0') {
-                    return Ok((0, Vec::new()));
+                    return "FALSE".into();
                 }
                 "\"C\""
             }
         };
-        let predicate = format!("{column} COLLATE {collation} = $2");
-        self.filtered_scim_page::<Row, T, _>(source, &predicate, realm, &[value], offset, limit)
-            .await
+        let param = args.text(value);
+        let equality = format!("{column} COLLATE {collation} = ${param}");
+        if column == "external_id" {
+            // Match the bounded prefix index expression for selectivity, then
+            // check exact equality (shared prefixes alone are not a match).
+            format!(
+                "substr(external_id, 1, 128) COLLATE {collation} = substr(${param}, 1, 128) AND {equality}"
+            )
+        } else {
+            equality
+        }
     }
 
-    async fn scim_external_id_page<Row, T>(
-        &self,
-        source: &str,
-        realm: &RealmId,
-        value: &str,
-        offset: usize,
-        limit: usize,
-    ) -> QidResult<(usize, Vec<T>)>
-    where
-        Row: for<'r> sqlx::FromRow<'r, sqlx::any::AnyRow> + Send + Unpin + Into<T>,
-    {
-        // Bounded prefix index on (realm_id, substr(external_id, 1, 128), id).
-        // The prefix equality is an index selectivity aid only: the exact
-        // external_id equality preserves precise, realm-isolated semantics for
-        // arbitrary-length values (including shared 128-character prefixes and
-        // NULLs, which never match). The expression and collation mirror the
-        // index so both planners can seek the prefix; page ordering remains an
-        // explicit SQL requirement and may need a sort after filtering.
-        let predicate = match self.database_kind {
-            SqlDatabaseKind::Sqlite => {
-                "substr(external_id, 1, 128) COLLATE BINARY = substr($2, 1, 128) AND external_id COLLATE BINARY = $2"
+    fn scim_user_predicate(&self, filter: &ScimUserFilter, args: &mut FilterArguments) -> String {
+        match filter {
+            ScimUserFilter::UserName(value) => self.scim_text_predicate("user_name", value, args),
+            ScimUserFilter::ExternalId(value) => {
+                self.scim_text_predicate("external_id", value, args)
             }
-            SqlDatabaseKind::Postgres => {
-                // PostgreSQL text cannot store or bind an actual zero byte.
-                if value.contains('\0') {
-                    return Ok((0, Vec::new()));
+            ScimUserFilter::Active(value) => {
+                format!("(active <> 0) = ${}", args.push(FilterValue::Bool(*value)))
+            }
+            ScimUserFilter::Enterprise(attribute, value) => {
+                let json = self.scim_enterprise_json_value(*attribute);
+                match self.database_kind {
+                    SqlDatabaseKind::Sqlite => {
+                        let param = args.text(serde_json::json!(value).to_string());
+                        format!("{json} COLLATE BINARY = ${param}")
+                    }
+                    SqlDatabaseKind::Postgres => {
+                        let param = args.text(postgres_scim_json_string(value));
+                        format!("{json} = CAST(${param} AS jsonb)")
+                    }
                 }
-                "substr(external_id, 1, 128) COLLATE \"C\" = substr($2, 1, 128) AND external_id COLLATE \"C\" = $2"
             }
-        };
-        self.filtered_scim_page::<Row, T, _>(source, predicate, realm, &[value], offset, limit)
-            .await
+            ScimUserFilter::Present(attribute) => match attribute {
+                ScimUserAttribute::UserName => "octet_length(user_name) > 0".into(),
+                ScimUserAttribute::ExternalId => "octet_length(external_id) > 0".into(),
+                ScimUserAttribute::Active => "active IS NOT NULL".into(),
+                ScimUserAttribute::Enterprise(attribute) => {
+                    let json = self.scim_enterprise_json_value(*attribute);
+                    let text = match self.database_kind {
+                        SqlDatabaseKind::Sqlite => json,
+                        SqlDatabaseKind::Postgres => format!(r#"{json}::text COLLATE "C""#),
+                    };
+                    // Only an encoded JSON string has quotes at both ends;
+                    // require at least one character between them.
+                    format!(r#"{text} LIKE '"_%"'"#)
+                }
+            },
+            ScimUserFilter::Custom {
+                schema,
+                attribute,
+                multi_valued,
+                value,
+            } => {
+                let key = args.text(value.sql_key(*multi_valued));
+                match self.database_kind {
+                    SqlDatabaseKind::Sqlite => {
+                        let path = args.text(format!(
+                            "$.{}.{}",
+                            serde_json::json!(schema),
+                            serde_json::json!(attribute)
+                        ));
+                        format!(
+                            "EXISTS (SELECT 1 FROM json_each(custom_filter_keys_json, ${path}) AS item WHERE item.value COLLATE BINARY = ${key})"
+                        )
+                    }
+                    SqlDatabaseKind::Postgres => {
+                        let schema = args.text(schema.as_str());
+                        let attribute = args.text(attribute.as_str());
+                        format!(
+                            "(custom_filter_keys_json::jsonb -> CAST(${schema} AS text) -> CAST(${attribute} AS text)) @> jsonb_build_array(CAST(${key} AS text))"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fn scim_group_predicate(&self, filter: &ScimGroupFilter, args: &mut FilterArguments) -> String {
+        match filter {
+            ScimGroupFilter::DisplayName(value) => {
+                self.scim_text_predicate("display_name", value, args)
+            }
+            ScimGroupFilter::ExternalId(value) => {
+                self.scim_text_predicate("external_id", value, args)
+            }
+            ScimGroupFilter::Present(ScimGroupAttribute::DisplayName) => {
+                "octet_length(display_name) > 0".into()
+            }
+            ScimGroupFilter::Present(ScimGroupAttribute::ExternalId) => {
+                "octet_length(external_id) > 0".into()
+            }
+        }
     }
 }
 
@@ -340,113 +419,19 @@ impl ScimRepository for SqlRepository {
     async fn list_filtered_scim_users(
         &self,
         realm_id: &RealmId,
-        filter: &ScimUserFilter,
+        filters: &[ScimUserFilter],
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimUser>)> {
-        const TABLE: &str = "scim_users";
-        match filter {
-            ScimUserFilter::UserName(value) | ScimUserFilter::ExternalId(value) => {
-                let column = if matches!(filter, ScimUserFilter::UserName(_)) {
-                    "user_name"
-                } else {
-                    "external_id"
-                };
-                self.scim_text_page::<ScimUserRow, _>(TABLE, column, realm_id, value, offset, limit)
-                    .await
-            }
-            ScimUserFilter::Active(value) => {
-                self.filtered_scim_page::<ScimUserRow, _, _>(
-                    TABLE,
-                    "(active <> 0) = $2",
-                    realm_id,
-                    &[*value],
-                    offset,
-                    limit,
-                )
-                .await
-            }
-            ScimUserFilter::Enterprise(attribute, value) => {
-                let json = self.scim_enterprise_json_value(*attribute);
-                let (predicate, value) = match self.database_kind {
-                    SqlDatabaseKind::Sqlite => (
-                        format!("{json} COLLATE BINARY = $2"),
-                        serde_json::Value::String(value.clone()).to_string(),
-                    ),
-                    SqlDatabaseKind::Postgres => (
-                        format!("{json} = CAST($2 AS jsonb)"),
-                        postgres_scim_json_string(value),
-                    ),
-                };
-                self.filtered_scim_page::<ScimUserRow, _, _>(
-                    TABLE,
-                    &predicate,
-                    realm_id,
-                    &[value.as_str()],
-                    offset,
-                    limit,
-                )
-                .await
-            }
-            ScimUserFilter::Present(attribute) => {
-                let predicate;
-                let presence = match attribute {
-                    ScimUserAttribute::UserName => "octet_length(user_name) > 0",
-                    ScimUserAttribute::ExternalId => "octet_length(external_id) > 0",
-                    ScimUserAttribute::Active => "active IS NOT NULL",
-                    ScimUserAttribute::Enterprise(attribute) => {
-                        let json = self.scim_enterprise_json_value(*attribute);
-                        let text = match self.database_kind {
-                            SqlDatabaseKind::Sqlite => json,
-                            SqlDatabaseKind::Postgres => format!(r#"{json}::text COLLATE "C""#),
-                        };
-                        // Only an encoded JSON string has quotes at both ends;
-                        // require at least one character between them.
-                        predicate = format!(r#"{text} LIKE '"_%"'"#);
-                        &predicate
-                    }
-                };
-                self.filtered_scim_page::<ScimUserRow, _, &str>(
-                    TABLE,
-                    presence,
-                    realm_id,
-                    &[],
-                    offset,
-                    limit,
-                )
-                .await
-            }
-            ScimUserFilter::Custom {
-                schema,
-                attribute,
-                multi_valued,
-                value,
-            } => {
-                let key = value.sql_key(*multi_valued);
-                let path;
-                let (predicate, values): (_, &[&str]) = match self.database_kind {
-                    SqlDatabaseKind::Sqlite => {
-                        path = format!(
-                            "$.{}.{}",
-                            serde_json::json!(schema),
-                            serde_json::json!(attribute)
-                        );
-                        (
-                            "EXISTS (SELECT 1 FROM json_each(custom_filter_keys_json, $3) AS item WHERE item.value COLLATE BINARY = $2)",
-                            &[key.as_str(), path.as_str()],
-                        )
-                    }
-                    SqlDatabaseKind::Postgres => (
-                        "(custom_filter_keys_json::jsonb -> CAST($3 AS text) -> CAST($4 AS text)) @> jsonb_build_array(CAST($2 AS text))",
-                        &[key.as_str(), schema.as_str(), attribute.as_str()],
-                    ),
-                };
-                self.filtered_scim_page::<ScimUserRow, _, _>(
-                    TABLE, predicate, realm_id, values, offset, limit,
-                )
-                .await
-            }
-        }
+        self.filtered_scim_page::<ScimUserRow, _, _>(
+            "scim_users",
+            filters,
+            |filter, args| self.scim_user_predicate(filter, args),
+            realm_id,
+            offset,
+            limit,
+        )
+        .await
     }
 
     async fn count_scim_users(&self, realm_id: &RealmId) -> QidResult<usize> {
@@ -570,33 +555,19 @@ impl ScimRepository for SqlRepository {
     async fn list_filtered_scim_groups(
         &self,
         realm_id: &RealmId,
-        filter: &ScimGroupFilter,
+        filters: &[ScimGroupFilter],
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimGroup>)> {
-        const TABLE: &str = "scim_groups";
-        let (column, value) = match filter {
-            ScimGroupFilter::DisplayName(value) => ("display_name", value),
-            ScimGroupFilter::ExternalId(value) => ("external_id", value),
-            ScimGroupFilter::Present(attribute) => {
-                let predicate = match attribute {
-                    ScimGroupAttribute::DisplayName => "octet_length(display_name) > 0",
-                    ScimGroupAttribute::ExternalId => "octet_length(external_id) > 0",
-                };
-                return self
-                    .filtered_scim_page::<ScimGroupRow, _, &str>(
-                        TABLE,
-                        predicate,
-                        realm_id,
-                        &[],
-                        offset,
-                        limit,
-                    )
-                    .await;
-            }
-        };
-        self.scim_text_page::<ScimGroupRow, _>(TABLE, column, realm_id, value, offset, limit)
-            .await
+        self.filtered_scim_page::<ScimGroupRow, _, _>(
+            "scim_groups",
+            filters,
+            |filter, args| self.scim_group_predicate(filter, args),
+            realm_id,
+            offset,
+            limit,
+        )
+        .await
     }
 
     async fn count_scim_groups(&self, realm_id: &RealmId) -> QidResult<usize> {

@@ -215,7 +215,7 @@ async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
         let (total, page) = repo
             .list_filtered_scim_users(
                 &"realm".into(),
-                &ScimUserFilter::Custom {
+                &[ScimUserFilter::Custom {
                     schema: "urn:example:profile".into(),
                     attribute: "names".into(),
                     multi_valued: true,
@@ -224,7 +224,7 @@ async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
                         &json!("MASSE CAFE\u{301}"),
                     )
                     .unwrap(),
-                },
+                }],
                 128,
                 1,
             )

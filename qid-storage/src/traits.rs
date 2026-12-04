@@ -579,11 +579,11 @@ pub trait ScimRepository: Send + Sync + 'static {
         offset: usize,
         limit: usize,
     ) -> QidResult<Vec<ScimUser>>;
-    /// Return the realm's matching total and the requested slice in ID order.
+    /// Return the realm's total and slice in ID order for rows matching all predicates.
     async fn list_filtered_scim_users(
         &self,
         realm_id: &RealmId,
-        filter: &ScimUserFilter,
+        filters: &[ScimUserFilter],
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimUser>)>;
@@ -633,11 +633,11 @@ pub trait ScimRepository: Send + Sync + 'static {
         offset: usize,
         limit: usize,
     ) -> QidResult<Vec<ScimGroup>>;
-    /// Return the realm's matching total and the requested slice in ID order.
+    /// Return the realm's total and slice in ID order for rows matching all predicates.
     async fn list_filtered_scim_groups(
         &self,
         realm_id: &RealmId,
-        filter: &ScimGroupFilter,
+        filters: &[ScimGroupFilter],
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimGroup>)>;

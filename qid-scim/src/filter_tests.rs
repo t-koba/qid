@@ -24,13 +24,21 @@ fn a_quoted_value_may_contain_a_prefix_operator_word() {
 }
 
 #[test]
-fn a_compound_filter_is_rejected() {
+fn equality_selectors_reject_compound_filters() {
     let error = parse_eq_filter(
         "displayName eq \"a\" and userName eq \"b\"",
         &["displayName", "userName"],
     )
     .expect_err("a compound filter is rejected");
     assert!(error.message().contains("unsupported SCIM filter operator"));
+    assert!(
+        parse_value_path(
+            r#"emails[value eq "a" and value eq "b"]"#,
+            "emails",
+            &[("value", "string")]
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -82,8 +90,8 @@ fn presence_resolves_each_enterprise_attribute_in_both_forms() {
         ] {
             let filter = format!(" {prefix}{} pr ", field.key());
             assert!(matches!(
-                parse_user_filter(&filter, &[]).unwrap(),
-                Some(ScimUserFilter::Present(Enterprise(parsed))) if parsed.key() == field.key()
+                parse_user_filter(&filter, &[]).unwrap().as_deref(),
+                Some([ScimUserFilter::Present(Enterprise(parsed))]) if parsed.key() == field.key()
             ));
         }
     }
@@ -93,7 +101,6 @@ fn presence_resolves_each_enterprise_attribute_in_both_forms() {
 fn presence_does_not_expand_the_filter_grammar() {
     for filter in [
         r#"externalId pr "value""#,
-        "externalId pr and externalId pr",
         r#"externalId eq "value" or externalId pr"#,
         "(externalId pr)",
         "not externalId pr",
@@ -110,7 +117,51 @@ fn presence_does_not_expand_the_filter_grammar() {
     assert!(parse_eq_filter("externalId pr", &["externalId"]).is_err());
     assert!(parse_group_filter(&format!("{}displayName pr", " ".repeat(2048))).is_err());
     assert!(matches!(
-        parse_group_filter(r#"displayName eq "team pr""#).unwrap(),
-        Some(ScimGroupFilter::DisplayName(value)) if value == "team pr"
+        parse_group_filter(r#"displayName eq "team pr""#).unwrap().as_deref(),
+        Some([ScimGroupFilter::DisplayName(value)]) if value == "team pr"
     ));
+}
+
+#[test]
+fn list_conjunction_splits_only_between_predicates() {
+    use qid_storage::ScimUserAttribute;
+
+    let filter = r#"externalId eq "東京 \" and or pr [x] (y)" and active eq false and userName pr"#;
+    assert!(matches!(
+        parse_user_filter(filter, &[]).unwrap().as_deref(),
+        Some([ScimUserFilter::ExternalId(value), ScimUserFilter::Active(false),
+            ScimUserFilter::Present(ScimUserAttribute::UserName)]) if value == "東京 \" and or pr [x] (y)"
+    ));
+    for filter in [
+        r#"externalId eq "x"and externalId pr"#,
+        r#"externalId pr and externalId eq "unterminated and externalId pr"#,
+        "externalId pr and ",
+        " and externalId pr",
+        "externalId pr and and externalId pr",
+        "externalId pr and (externalId pr)",
+        "externalId pr and not externalId pr",
+        "externalId pr and externalId pr or externalId pr",
+        r#"externalId pr and emails[value eq "work"]"#,
+        r#"externalId pr and externalId ne "work""#,
+        "externalId eq true and externalId eq",
+    ] {
+        assert!(parse_user_filter(filter, &[]).is_err(), "{filter}");
+        assert!(parse_group_filter(filter).is_err(), "{filter}");
+    }
+    let wrong_type = "externalId eq true and externalId pr";
+    assert!(parse_user_filter(wrong_type, &[]).unwrap().is_none());
+    assert!(parse_group_filter(wrong_type).unwrap().is_none());
+}
+
+#[test]
+fn length_limit_applies_to_the_whole_conjunction_in_bytes() {
+    let atom = format!(r#"externalId eq "{}""#, "é".repeat(600));
+    assert!(parse_user_filter(&atom, &[]).is_ok());
+    let filter = format!("{atom} and {atom}");
+    for error in [
+        parse_user_filter(&filter, &[]).unwrap_err(),
+        parse_group_filter(&filter).unwrap_err(),
+    ] {
+        assert!(error.message().contains("maximum length"));
+    }
 }

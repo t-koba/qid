@@ -131,7 +131,6 @@ fn unsupported_attribute(attribute: &str) -> QidError {
 // Only list filters call this, with built-in attribute resolvers. Equality-only
 // callers (including PATCH selectors) still reject the operator.
 fn parse_presence<A>(filter: &str, field: impl FnOnce(&str) -> Option<A>) -> QidResult<Option<A>> {
-    check_filter_length(filter)?;
     let Some((attribute, "pr")) = filter.trim().split_once(' ') else {
         return Ok(None);
     };
@@ -166,15 +165,15 @@ fn split_eq_filter<'a, A>(
     Ok((field, value.trim()))
 }
 
-/// The filter with the quoted values blanked out, so an operator word inside a
-/// quoted value is not read as an operator.
+/// Mask quoted values without changing byte offsets or introducing spaces
+/// that could be mistaken for operator delimiters.
 fn without_quoted_values(filter: &str) -> String {
     let mut out = String::with_capacity(filter.len());
     let mut quoted = false;
     let mut escaped = false;
     for ch in filter.chars() {
-        if quoted {
-            out.push(' ');
+        if quoted || ch == '"' {
+            out.extend(std::iter::repeat_n('\0', ch.len_utf8()));
         } else {
             out.push(ch);
         }
@@ -244,11 +243,37 @@ fn user_attribute(attribute: &str) -> Option<ScimUserAttribute> {
     })
 }
 
-/// Built-in filters treat a valid value of the wrong type as a non-match.
+/// Validate the entire conjunction even if a wrong-typed built-in value means
+/// that it cannot match. An invalid later predicate must still fail the request.
+fn parse_list_filter<T>(
+    filter: &str,
+    parse_atom: impl Fn(&str) -> QidResult<Option<T>>,
+) -> QidResult<Option<Vec<T>>> {
+    check_filter_length(filter)?;
+    let unquoted = without_quoted_values(filter);
+    const SEPARATOR: &str = " and ";
+    let mut start = 0;
+    let mut predicates = Vec::new();
+    let mut can_match = true;
+    for masked in unquoted.split(SEPARATOR) {
+        let end = start + masked.len();
+        match parse_atom(&filter[start..end])? {
+            Some(predicate) => predicates.push(predicate),
+            None => can_match = false,
+        }
+        start = end + SEPARATOR.len();
+    }
+    Ok(can_match.then_some(predicates))
+}
+
 pub(crate) fn parse_user_filter(
     filter: &str,
     schemas: &Schemas,
-) -> QidResult<Option<ScimUserFilter>> {
+) -> QidResult<Option<Vec<ScimUserFilter>>> {
+    parse_list_filter(filter, |atom| parse_user_predicate(atom, schemas))
+}
+
+fn parse_user_predicate(filter: &str, schemas: &Schemas) -> QidResult<Option<ScimUserFilter>> {
     use EqFilterValue::{Bool, String};
     use ScimUserAttribute::*;
     if let Some(attribute) = parse_presence(filter, user_attribute)? {
@@ -301,7 +326,11 @@ pub(crate) fn parse_user_filter(
     })
 }
 
-pub(crate) fn parse_group_filter(filter: &str) -> QidResult<Option<ScimGroupFilter>> {
+pub(crate) fn parse_group_filter(filter: &str) -> QidResult<Option<Vec<ScimGroupFilter>>> {
+    parse_list_filter(filter, parse_group_predicate)
+}
+
+fn parse_group_predicate(filter: &str) -> QidResult<Option<ScimGroupFilter>> {
     use ScimGroupAttribute::*;
     let group_attribute = |attribute: &str| match attribute {
         "displayName" => Some(DisplayName),

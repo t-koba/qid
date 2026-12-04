@@ -2699,6 +2699,7 @@ dependencies = [
  "async-trait",
  "base64",
  "caseless",
+ "hex",
  "libsqlite3-sys",
  "num-bigint",
  "qid-core",

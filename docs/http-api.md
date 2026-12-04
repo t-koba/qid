@@ -615,12 +615,16 @@ The `schemas` array must contain exactly this one URN. The optional body
 fields are `filter` (string), `attributes` and `excludedAttributes` (arrays of
 attribute-path strings), and `startIndex` and `count` (non-negative integers).
 For User Search, supported core attributes are `userName`, `externalId`,
-`active`, `name`, `emails`, `schemas`, and `meta`; the always-returned `id`
-remains present. A whole Enterprise User extension URN or a configured custom
-User extension URN or qualified attribute path is also supported. `attributes`
-selects the named fields plus `id` instead of the default set, while
-`excludedAttributes` removes named fields except `id` and custom attributes with
-`returned:always`. `never` and `writeOnly` attributes are not returned. Unknown
+`active`, `name`, `emails`, `schemas`, and `meta`; `id` and the required,
+nonempty `schemas` array are always returned. `schemas` contains the core schema
+and the schema URNs for extension objects present in the result. A whole
+Enterprise User extension URN or a configured custom User extension URN or
+qualified attribute path is also supported. `attributes` selects the named
+fields plus `id`, `schemas`, and custom `returned:always` attributes instead of
+the default set. `excludedAttributes` removes named fields except `id`,
+`schemas`, and custom attributes with `returned:always`. `meta` follows
+selection and can be excluded; `never` and `writeOnly` attributes are not
+returned. Unknown
 attributes and unsupported subattribute paths return HTTP 400 rather than
 silently returning a different projection. Group Search rejects attribute
 selection. Sorting remains unsupported. Malformed bodies, invalid schemas,
@@ -636,10 +640,12 @@ For `GET <base>/Users` and `GET <base>/Users/{id}`, `attributes` and
 are the User top-level attributes `userName`, `externalId`, `active`, `name`,
 `emails`, `schemas`, and `meta`, a whole Enterprise User extension URN, or a
 configured custom User extension URN or qualified attribute path. `id` is
-always returned; explicit `attributes` selects only the named fields plus `id`
-and custom `returned:always` attributes. `excludedAttributes` removes named
-fields except `id` and custom `returned:always` attributes. `schemas` and `meta`
-follow selection and may be excluded. Custom `returned:request` attributes are
+always returned; the required, nonempty `schemas` array contains the core
+schema and the schema URNs for extension objects present in the result.
+Explicit `attributes` selects only the named fields plus `id`, `schemas`, and
+custom `returned:always` attributes. `excludedAttributes` removes named fields
+except `id`, `schemas`, and custom `returned:always` attributes. `meta` follows
+selection and may be excluded. Custom `returned:request` attributes are
 included only when selected, and `never` and `writeOnly` attributes are never
 returned. Unknown attributes, malformed lists, and unsupported subattribute
 paths return HTTP 400 rather than silently returning a different projection.

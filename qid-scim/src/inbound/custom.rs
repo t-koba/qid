@@ -532,7 +532,7 @@ impl Projection {
         };
         if self.search_attributes.is_some() || self.attributes.is_some() {
             object.retain(|name, _| {
-                if name.eq_ignore_ascii_case("id") {
+                if name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("schemas") {
                     return true;
                 }
                 if name.eq_ignore_ascii_case(ENTERPRISE_USER_SCHEMA) {
@@ -550,21 +550,13 @@ impl Projection {
             if self.matches_attribute(ENTERPRISE_USER_SCHEMA, true) {
                 object.remove(ENTERPRISE_USER_SCHEMA);
             }
-            for name in [
-                "schemas",
-                "meta",
-                "userName",
-                "externalId",
-                "active",
-                "name",
-                "emails",
-            ] {
+            for name in ["meta", "userName", "externalId", "active", "name", "emails"] {
                 if self.matches_attribute(name, true) {
                     object.retain(|key, _| !key.eq_ignore_ascii_case(name));
                 }
             }
         }
-        if self.has_resource_selection() && object.contains_key("schemas") {
+        if self.has_resource_selection() {
             let extension_schemas = object
                 .get("schemas")
                 .and_then(Value::as_array)

@@ -2242,14 +2242,8 @@ async fn assert_custom_user_get_selection(app: &Router) {
     assert_eq!(selected["id"], id);
     assert_eq!(selected["userName"], "get-projection");
     assert_eq!(selected[CUSTOM_URN], json!({"enabled": false}));
-    for field in [
-        "active",
-        "name",
-        "emails",
-        "schemas",
-        "meta",
-        ENTERPRISE_USER_SCHEMA,
-    ] {
+    assert_eq!(selected["schemas"], json!([CORE_USER_SCHEMA, CUSTOM_URN]));
+    for field in ["active", "name", "emails", "meta", ENTERPRISE_USER_SCHEMA] {
         assert!(selected.get(field).is_none(), "{field} is not selected");
     }
 
@@ -2291,7 +2285,7 @@ async fn assert_custom_user_get_selection(app: &Router) {
         app,
         Method::GET,
         &format!(
-            "{uri}?excludedAttributes=userName,emails,meta,{CUSTOM_URN}:label,{CUSTOM_URN}:enabled"
+            "{uri}?excludedAttributes=userName,emails,meta,schemas,{CUSTOM_URN}:label,{CUSTOM_URN}:enabled"
         ),
         Value::Null,
         None,
@@ -2302,6 +2296,10 @@ async fn assert_custom_user_get_selection(app: &Router) {
         assert!(excluded.get(field).is_none(), "{field} is excluded");
     }
     assert!(excluded.get("id").is_some());
+    assert_eq!(
+        excluded["schemas"],
+        json!([CORE_USER_SCHEMA, ENTERPRISE_USER_SCHEMA, CUSTOM_URN])
+    );
     assert!(excluded.get("active").is_some());
     assert!(excluded.get("name").is_some());
     assert_eq!(excluded[CUSTOM_URN], json!({"enabled": false}));
@@ -2319,6 +2317,7 @@ async fn assert_custom_user_get_selection(app: &Router) {
     assert_eq!(listed["id"], id);
     assert_eq!(listed["userName"], "get-projection");
     assert!(listed.get("active").is_none());
+    assert_eq!(listed["schemas"], json!([CORE_USER_SCHEMA, CUSTOM_URN]));
     assert_eq!(listed[CUSTOM_URN], json!({"enabled": false}));
 
     for (suffix, target) in [
@@ -2396,7 +2395,10 @@ async fn assert_custom_search_selection(app: &Router) {
     assert!(first_resource[CUSTOM_URN].get("secret").is_none());
     assert!(first_resource[CUSTOM_URN].get("label").is_none());
     assert!(first_resource.get(ENTERPRISE_USER_SCHEMA).is_none());
-    assert!(first_resource.get("schemas").is_none());
+    assert_eq!(
+        first_resource["schemas"],
+        json!([CORE_USER_SCHEMA, CUSTOM_URN])
+    );
     assert!(first_resource.get("meta").is_none());
     for field in ["userName", "active", "name", "emails"] {
         assert!(
@@ -2451,7 +2453,7 @@ async fn assert_custom_search_selection(app: &Router) {
     assert!(resource.get("name").is_none());
     assert!(resource.get("emails").is_none());
     assert!(resource.get("id").is_some());
-    assert!(resource.get("schemas").is_none());
+    assert_eq!(resource["schemas"], json!([CORE_USER_SCHEMA, CUSTOM_URN]));
     assert!(resource.get("meta").is_none());
     assert_eq!(
         resource[CUSTOM_URN]["enabled"],
@@ -2485,6 +2487,13 @@ async fn assert_custom_search_selection(app: &Router) {
             .as_array()
             .unwrap()
             .iter()
+            .any(|schema| schema == CUSTOM_URN)
+    );
+    assert!(
+        resource["schemas"]
+            .as_array()
+            .unwrap()
+            .iter()
             .any(|schema| schema == ENTERPRISE_USER_SCHEMA)
     );
 
@@ -2503,7 +2512,10 @@ async fn assert_custom_search_selection(app: &Router) {
     .await;
     let resource = &excluded_core["Resources"][0];
     assert!(resource.get("emails").is_none());
-    assert!(resource.get("schemas").is_none());
+    assert_eq!(
+        resource["schemas"],
+        json!([CORE_USER_SCHEMA, ENTERPRISE_USER_SCHEMA, CUSTOM_URN])
+    );
     assert!(resource.get("meta").is_none());
     assert!(resource.get("id").is_some());
     assert!(resource.get("userName").is_some());

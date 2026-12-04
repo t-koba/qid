@@ -2698,7 +2698,9 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64",
+ "caseless",
  "libsqlite3-sys",
+ "num-bigint",
  "qid-core",
  "rustix",
  "serde",
@@ -2707,6 +2709,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "unicode-normalization",
 ]
 
 [[package]]

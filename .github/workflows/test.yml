@@ -276,6 +276,12 @@ jobs:
   all-features:
     name: All Features
     runs-on: ubuntu-latest
+    env:
+      # SHA-256 pins from Bouncy Castle's official 1.84 checksums.
+      BC_VERSION: "1.84"
+      BC_BCPROV_SHA256: "64d6c5a6121fcd927152dd182cbed39afe0fda641a970d9bcc0c9cb1858b2731"
+      BC_BCUTIL_SHA256: "b374e16963421fb9cfb01cc20d7ad8fd2f8b8188e3eef0ec0a8965e245f7619a"
+      BC_BCTLS_SHA256: "a0591da70ced0f637f1b7e2df431dd91c3cb7c8511e6f75267e7850b2e293ccc"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
@@ -326,46 +332,83 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - name: Verify RFC 6961 multi-staple with Bouncy Castle
+      - name: Restore pinned Bouncy Castle test artifacts
+        id: bctls-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/qid-bctls/jars
+          key: qid-bctls-${{ runner.os }}-${{ env.BC_VERSION }}-${{ env.BC_BCPROV_SHA256 }}-${{ env.BC_BCUTIL_SHA256 }}-${{ env.BC_BCTLS_SHA256 }}
+      - name: Prepare verified Bouncy Castle test artifacts
+        id: bctls-artifacts
         shell: bash
-        env:
-          BC_VERSION: "1.84"
-          RUSTFLAGS: "-D warnings"
         run: |
           set -euo pipefail
-          dir="$RUNNER_TEMP/qid-bctls"
-          mkdir -p "$dir/classes"
+          jar_dir="$RUNNER_TEMP/qid-bctls/jars"
+          mkdir -p "$jar_dir"
           bases=(
             "https://repo.maven.apache.org/maven2/org/bouncycastle"
             "https://repo1.maven.org/maven2/org/bouncycastle"
           )
           for artifact in bcprov-jdk18on bcutil-jdk18on bctls-jdk18on; do
+            case "$artifact" in
+              bcprov-jdk18on) expected="$BC_BCPROV_SHA256" ;;
+              bcutil-jdk18on) expected="$BC_BCUTIL_SHA256" ;;
+              bctls-jdk18on) expected="$BC_BCTLS_SHA256" ;;
+              *) echo "no SHA-256 pin for $artifact" >&2; exit 1 ;;
+            esac
+            jar="$jar_dir/$artifact.jar"
+            if [[ -s "$jar" ]] && printf '%s  %s\n' "$expected" "$jar" | sha256sum --check --status; then
+              continue
+            fi
+            rm -f "$jar"
             downloaded=false
             for base in "${bases[@]}"; do
-              rm -f "$dir/$artifact.jar"
-              if curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 \
+              if curl -fsSL --retry 5 --retry-all-errors --retry-max-time 60 \
                 "$base/$artifact/$BC_VERSION/$artifact-$BC_VERSION.jar" \
-                -o "$dir/$artifact.jar"; then
-                downloaded=true
-                break
+                -o "$jar"; then
+                if [[ -s "$jar" ]] && printf '%s  %s\n' "$expected" "$jar" | sha256sum --check --status; then
+                  downloaded=true
+                  break
+                fi
+                echo "checksum mismatch for $artifact-$BC_VERSION.jar from $base" >&2
+                rm -f "$jar"
               fi
             done
-            if [[ "$downloaded" != true || ! -s "$dir/$artifact.jar" ]]; then
-              echo "unable to download $artifact-$BC_VERSION.jar from Maven Central" >&2
+            if [[ "$downloaded" != true ]]; then
+              echo "unable to download verified $artifact-$BC_VERSION.jar from Maven Central" >&2
               exit 1
             fi
           done
-          cp="$dir/bcprov-jdk18on.jar:$dir/bcutil-jdk18on.jar:$dir/bctls-jdk18on.jar"
-          javac -cp "$cp" -d "$dir/classes" ci/bctls/V2Client.java
+      - name: Save verified Bouncy Castle test artifacts
+        if: ${{ !cancelled() && steps.bctls-artifacts.outcome == 'success' && steps.bctls-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/qid-bctls/jars
+          key: qid-bctls-${{ runner.os }}-${{ env.BC_VERSION }}-${{ env.BC_BCPROV_SHA256 }}-${{ env.BC_BCUTIL_SHA256 }}-${{ env.BC_BCTLS_SHA256 }}
+      - name: Verify RFC 6961 multi-staple with Bouncy Castle
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/qid-bctls"
+          jar_dir="$dir/jars"
+          classes="$dir/classes"
+          rm -rf "$classes"
+          mkdir -p "$classes"
+          cp="$jar_dir/bcprov-jdk18on.jar:$jar_dir/bcutil-jdk18on.jar:$jar_dir/bctls-jdk18on.jar"
+          javac -cp "$cp" -d "$classes" ci/bctls/V2Client.java
           bctls_test=bouncy_castle_v2_client_receives_two_distinct_staples
           bash ./scripts/check-rust-test-selection.sh "$bctls_test" \
             -p qid-tls --locked --test bctls_v2_interop "$bctls_test"
           backend_test=tls::qid_backend::tests::bctls_listener_receives_two_distinct_staples
           bash ./scripts/check-rust-test-selection.sh "$backend_test" \
             -p qidd --no-default-features --features tls-qid --locked --offline --bin qidd "$backend_test"
-          QID_BCTLS_JARS="$cp" QID_BCTLS_CLASSES="$dir/classes" \
+          QID_BCTLS_JARS="$cp" QID_BCTLS_CLASSES="$classes" \
             cargo test -p qid-tls --locked --test bctls_v2_interop "$bctls_test" -- --ignored --exact --nocapture
-          QID_BCTLS_JARS="$cp" QID_BCTLS_CLASSES="$dir/classes" \
+          QID_BCTLS_JARS="$cp" QID_BCTLS_CLASSES="$classes" \
             cargo test -p qidd --no-default-features --features tls-qid --locked --offline --bin qidd "$backend_test" -- --ignored --exact --nocapture
       - name: Test the qid TLS backend
         env:

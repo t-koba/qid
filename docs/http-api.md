@@ -605,8 +605,8 @@ named Engineering or with a non-empty external ID. The entire filter is
 limited to 2048 bytes. URL-encode the `filter` parameter.
 
 The built-in scalar attributes below support `eq`, `ne`, and `pr`. The
-substring operators `co`, `sw`, and `ew` apply only to their string attributes,
-not `active`:
+substring operators `co`, `sw`, and `ew` apply to the built-in string
+attributes, not `active`:
 
 | List | Built-in filter attributes |
 | --- | --- |
@@ -623,33 +623,40 @@ literal; missing and null strings never match. `active ne true` matches
 
 The decoded JSON string literal must occur anywhere with `co` (contains), at
 the start with `sw` (starts with), or at the end with `ew` (ends with), as in
-RFC 7644 Table 3. These comparisons are exact and case-sensitive, without
-Unicode normalization or wildcards. For example, `displayName ew "Café"`
-matches `Team Café`, but not `Café Team` or `Team CAFÉ`. Missing, null, and
+RFC 7644 Table 3. On built-in strings, comparisons are exact and
+case-sensitive, without Unicode normalization or wildcards. For example,
+`displayName ew "Café"` matches `Team Café`, but not `Café Team` or
+`Team CAFÉ`. Missing, null, and
 empty stored strings never match; an empty search literal matches only
 non-empty stored strings.
 
 `GET <base>/Users` also supports `eq` and `pr` on flat custom attributes,
-for example `urn:example:scim:schemas:Profile:staffCode pr`. Only custom
-`integer` and `decimal` attributes also support `gt`, `ge`, `lt`, and `le`,
+for example `urn:example:scim:schemas:Profile:staffCode pr`. Custom `string`
+attributes also support `co`, `sw`, and `ew`. Custom `integer` and `decimal`
+attributes also support `gt`, `ge`, `lt`, and `le`,
 for example `urn:example:scim:schemas:Profile:amount ge -1.25`. These numeric
 operators are not supported on built-ins, Groups, or PATCH value paths.
 Custom predicates can be combined with built-in predicates or with one another.
 The schema URN and flat attribute name are resolved case-insensitively in the
-authenticated realm. Only configured primitive attributes are eligible; `returned: never`,
-`mutability: writeOnly`, and complex attributes are not supported.
+authenticated realm. Only configured primitive attributes are eligible;
+`returned: never`, `mutability: writeOnly`, and complex attributes are not
+supported.
 
 | Attribute type | Filter literal and comparison |
 | --- | --- |
-| `string` | Quoted JSON string; exact with `caseExact: true` (`case_exact: true` in config), otherwise Unicode canonical caseless (canonical normalization and full default case folding). For example, `"Maße"` matches `"MASSE"` only in caseless mode. |
+| `string` | Quoted JSON string; exact with `caseExact: true` (`case_exact: true` in config), otherwise Unicode canonical caseless (canonical normalization and full default case folding). For both equality and substring operators, transform the stored string and the literal before comparing in caseless mode. For example, `sw "MASSE"` matches `Maße Café` only in caseless mode. |
 | `boolean` | Unquoted `true` or `false`. |
 | `integer` | Unquoted JSON integer, from −2⁶³ through 2⁶⁴−1, without a decimal point or exponent. |
 | `decimal` | Unquoted JSON number, compared by exact base-10 value; `1`, `1.0`, and `1e0` are equal. |
 | `dateTime`, `binary`, `reference` | Quoted JSON string valid for the configured type (RFC 3339, base64/base64url, or a URI reference, respectively). Equality compares the decoded JSON strings exactly, without normalizing timestamps, base64 encodings, or URIs. |
 
-Each `eq` or numeric range predicate on a multi-valued attribute takes a scalar
-literal and matches if any eligible element satisfies that predicate. Two range
-predicates joined by `and` can match different elements of the same array.
+Each equality, substring, or numeric range predicate on a multi-valued
+attribute takes a scalar literal and matches if any eligible array element
+satisfies that predicate. Predicates joined by `and` can match different elements
+of the same array. A custom substring predicate does not match a missing, null,
+empty, wrong-typed, or wrong-shape value, and an empty literal matches only
+non-empty strings. Substrings are literal text: `%` and `_` are not wildcards,
+and JSON escapes are decoded before comparison.
 Numeric comparisons do not round or coerce strings; missing values, nulls,
 and values of the wrong type or shape do not satisfy a range predicate.
 For `pr`, a non-empty string or any other non-null primitive value (including

@@ -7,7 +7,7 @@ use crate::{
     ScimCustomFilter, ScimEnterpriseAttribute, ScimGroupAttribute, ScimGroupFilter, ScimListFilter,
     ScimMutation, ScimMutationResult, ScimMutator, ScimSubstring, ScimUserAttribute,
     ScimUserFilter,
-    scim_filter::{filter_keys, numeric_bounds, numeric_shape},
+    scim_filter::{filter_keys, numeric_bounds, substring_keys, value_shape},
 };
 
 enum FilterValue {
@@ -50,6 +50,7 @@ impl FilterArguments {
 enum CustomProjection {
     Equality,
     NumericBounds,
+    SubstringKeys,
 }
 
 impl CustomProjection {
@@ -57,6 +58,7 @@ impl CustomProjection {
         match self {
             Self::Equality => "custom_filter_keys_json",
             Self::NumericBounds => "custom_numeric_bounds_json",
+            Self::SubstringKeys => "custom_substring_keys_json",
         }
     }
 
@@ -64,6 +66,7 @@ impl CustomProjection {
         match self {
             Self::Equality => filter_keys(attributes),
             Self::NumericBounds => numeric_bounds(attributes),
+            Self::SubstringKeys => substring_keys(attributes),
         }
     }
 }
@@ -72,7 +75,11 @@ impl SqlRepository {
     pub(super) async fn backfill_scim_projections(&self) -> Result<(), MigrateError> {
         // Each partial index contains only pending rows. Commit between batches
         // so restarts resume without scanning completed rows or holding all users.
-        for projection in [CustomProjection::Equality, CustomProjection::NumericBounds] {
+        for projection in [
+            CustomProjection::Equality,
+            CustomProjection::NumericBounds,
+            CustomProjection::SubstringKeys,
+        ] {
             while self.backfill_scim_projection_batch(projection).await? != 0 {}
         }
         Ok(())
@@ -237,69 +244,52 @@ impl SqlRepository {
         format!("octet_length({column}) > 0 AND {column} COLLATE {collation} <> ${param}")
     }
 
-    fn scim_substring_text(&self, text: &str) -> String {
+    fn scim_text_bytes(&self, text: &str) -> String {
         match self.database_kind {
-            SqlDatabaseKind::Sqlite => text.into(),
+            SqlDatabaseKind::Sqlite => format!("CAST({text} AS BLOB)"),
             SqlDatabaseKind::Postgres => format!("convert_to({text}, 'UTF8')"),
         }
     }
 
     fn scim_substring_predicate(
         &self,
-        text: &str,
+        bytes: &str,
         op: ScimSubstring,
         value: &str,
         args: &mut FilterArguments,
     ) -> String {
         if value.is_empty() {
-            return format!("octet_length({text}) > 0");
+            return format!("length({bytes}) > 0");
         }
-        let param = match self.database_kind {
-            SqlDatabaseKind::Sqlite => args.text(value),
-            // Bytea is independent of collation and can bind NUL.
-            SqlDatabaseKind::Postgres => args.push(FilterValue::Bytes(value.as_bytes().to_vec())),
-        };
-        match op {
-            ScimSubstring::Contains => match self.database_kind {
-                SqlDatabaseKind::Sqlite => format!("instr({text}, ${param}) > 0"),
-                SqlDatabaseKind::Postgres => format!("position(${param} IN {text}) > 0"),
-            },
-            ScimSubstring::StartsWith | ScimSubstring::EndsWith => {
-                // Slice and compare bytes so embedded NULs are not truncated
-                // and no collation or wildcard rules apply.
-                let (bytes, literal) = match self.database_kind {
-                    SqlDatabaseKind::Sqlite => (
-                        format!("CAST({text} AS BLOB)"),
-                        format!("CAST(${param} AS BLOB)"),
-                    ),
-                    SqlDatabaseKind::Postgres => (text.into(), format!("CAST(${param} AS bytea)")),
-                };
-                let len = format!("length({literal})");
-                let slice = if op == ScimSubstring::StartsWith {
-                    format!("substr({bytes}, 1, {len})")
-                } else {
-                    match self.database_kind {
-                        SqlDatabaseKind::Sqlite => format!("substr({bytes}, -{len})"),
-                        SqlDatabaseKind::Postgres => {
-                            format!("substr({bytes}, length({bytes}) - {len} + 1)")
-                        }
-                    }
-                };
-                // A slice of a shorter stored string cannot equal the literal.
-                format!("{slice} = {literal}")
+        // Both operands are bytes: no collation, wildcard, or NUL rules apply.
+        let param = args.push(FilterValue::Bytes(value.as_bytes().to_vec()));
+        if op == ScimSubstring::Contains {
+            return match self.database_kind {
+                SqlDatabaseKind::Sqlite => format!("instr({bytes}, ${param}) > 0"),
+                SqlDatabaseKind::Postgres => format!("position(${param} IN {bytes}) > 0"),
+            };
+        }
+        let len = format!("length(${param})");
+        let slice = match (op, self.database_kind) {
+            (ScimSubstring::StartsWith, _) => format!("substr({bytes}, 1, {len})"),
+            (_, SqlDatabaseKind::Sqlite) => format!("substr({bytes}, -{len})"),
+            (_, SqlDatabaseKind::Postgres) => {
+                format!("substr({bytes}, length({bytes}) - {len} + 1)")
             }
-        }
+        };
+        // A slice of a shorter stored string cannot equal the literal.
+        format!("{slice} = ${param}")
     }
 
-    fn scim_enterprise_substring_text(&self, attribute: ScimEnterpriseAttribute) -> String {
+    fn scim_enterprise_substring_bytes(&self, attribute: ScimEnterpriseAttribute) -> String {
         let json = self.scim_enterprise_json_value(attribute);
         let (is_string, text) = match self.database_kind {
             SqlDatabaseKind::Sqlite => (
                 format!("json_type({json}) = 'text'"),
-                format!("({json} ->> '$')"),
+                self.scim_text_bytes(&format!("({json} ->> '$')")),
             ),
             SqlDatabaseKind::Postgres => {
-                let text = self.scim_substring_text(&format!("({json} #>> '{{}}')"));
+                let text = self.scim_text_bytes(&format!("({json} #>> '{{}}')"));
                 // Undo the jsonb sentinel mapping in bytea, which can hold NUL.
                 // The escape encoding protects original backslashes before
                 // inserting any octal escapes for the sentinels.
@@ -368,21 +358,18 @@ impl SqlRepository {
             ScimUserFilter::EnterpriseNotEqual(attribute, value) => {
                 self.scim_enterprise_not_equal_predicate(*attribute, value, args)
             }
-            ScimUserFilter::UserNameSubstring(op, value) => self.scim_substring_predicate(
-                &self.scim_substring_text("user_name"),
-                *op,
-                value,
-                args,
-            ),
+            ScimUserFilter::UserNameSubstring(op, value) => {
+                self.scim_substring_predicate(&self.scim_text_bytes("user_name"), *op, value, args)
+            }
             ScimUserFilter::ExternalIdSubstring(op, value) => self.scim_substring_predicate(
-                &self.scim_substring_text("external_id"),
+                &self.scim_text_bytes("external_id"),
                 *op,
                 value,
                 args,
             ),
             ScimUserFilter::EnterpriseSubstring(attribute, op, value) => self
                 .scim_substring_predicate(
-                    &self.scim_enterprise_substring_text(*attribute),
+                    &self.scim_enterprise_substring_bytes(*attribute),
                     *op,
                     value,
                     args,
@@ -412,7 +399,7 @@ impl SqlRepository {
                     // ANY is equivalent to comparing the largest candidate for
                     // lower bounds, or the smallest candidate for upper bounds.
                     let kind = range.kind.name();
-                    let shape = numeric_shape(*multi_valued);
+                    let shape = value_shape(*multi_valued);
                     let bound = range.comparison.bound();
                     let (value, collation) = match self.database_kind {
                         SqlDatabaseKind::Sqlite => {
@@ -440,6 +427,36 @@ impl SqlRepository {
                     let op = range.comparison.sql_operator();
                     let key = args.text(range.key.as_str());
                     return format!("{value} COLLATE {collation} {op} ${key}");
+                }
+                if let ScimCustomFilter::Substring(filter) = predicate {
+                    let shape = value_shape(*multi_valued);
+                    let mode = filter.mode();
+                    let (items, bytes) = match self.database_kind {
+                        SqlDatabaseKind::Sqlite => {
+                            let path = args.text(format!(
+                                "$.{}.{}.{shape}.{mode}",
+                                serde_json::json!(schema),
+                                serde_json::json!(attribute),
+                            ));
+                            (
+                                format!("json_each(custom_substring_keys_json, ${path})"),
+                                "unhex(item.value)",
+                            )
+                        }
+                        SqlDatabaseKind::Postgres => {
+                            let schema = args.text(schema.as_str());
+                            let attribute = args.text(attribute.as_str());
+                            (
+                                format!(
+                                    "jsonb_array_elements_text(jsonb_extract_path(custom_substring_keys_json::jsonb, CAST(${schema} AS text), CAST(${attribute} AS text), '{shape}', '{mode}'))"
+                                ),
+                                "decode(item.value, 'hex')",
+                            )
+                        }
+                    };
+                    let condition =
+                        self.scim_substring_predicate(bytes, filter.comparison, &filter.key, args);
+                    return format!("EXISTS (SELECT 1 FROM {items} AS item WHERE {condition})");
                 }
                 let key = predicate.sql_key(*multi_valued).map(|key| args.text(key));
                 let (items, collation) = match self.database_kind {
@@ -505,7 +522,7 @@ impl SqlRepository {
                     ScimGroupAttribute::DisplayName => "display_name",
                     ScimGroupAttribute::ExternalId => "external_id",
                 };
-                self.scim_substring_predicate(&self.scim_substring_text(column), *op, value, args)
+                self.scim_substring_predicate(&self.scim_text_bytes(column), *op, value, args)
             }
             ScimGroupFilter::Present(ScimGroupAttribute::DisplayName) => {
                 "octet_length(display_name) > 0".into()
@@ -618,7 +635,7 @@ impl ScimRepository for SqlRepository {
         // conflict, every other storage error is preserved.
         let deprovisioned_at = sqlite_deprovisioned_at(user.deprovisioned_at)?;
         sqlx::query(
-            "INSERT INTO scim_users (id, realm_id, external_id, user_name, name_json, emails_json, enterprise_json, directory_provider_id, deprovisioned_at, active, custom_attributes_json, custom_filter_keys_json, custom_numeric_bounds_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+            "INSERT INTO scim_users (id, realm_id, external_id, user_name, name_json, emails_json, enterprise_json, directory_provider_id, deprovisioned_at, active, custom_attributes_json, custom_filter_keys_json, custom_numeric_bounds_json, custom_substring_keys_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(&user.id)
         .bind(&user.realm_id)
@@ -633,6 +650,7 @@ impl ScimRepository for SqlRepository {
         .bind(encode_custom_attributes(user)?)
         .bind(filter_keys(&user.custom_attributes))
         .bind(numeric_bounds(&user.custom_attributes))
+        .bind(substring_keys(&user.custom_attributes))
         .execute(&self.pool)
         .await
         .map_err(|error| {
@@ -739,7 +757,7 @@ impl ScimRepository for SqlRepository {
                         message: "serialized mutation cannot change resource identity".into(),
                     });
                 }
-                sqlx::query("UPDATE scim_users SET external_id = $1, user_name = $2, name_json = $3, emails_json = $4, enterprise_json = $5, directory_provider_id = $6, deprovisioned_at = $7, active = $8, updated_at = $9, custom_attributes_json = $10, custom_filter_keys_json = $11, custom_numeric_bounds_json = $12 WHERE id = $13")
+                sqlx::query("UPDATE scim_users SET external_id = $1, user_name = $2, name_json = $3, emails_json = $4, enterprise_json = $5, directory_provider_id = $6, deprovisioned_at = $7, active = $8, updated_at = $9, custom_attributes_json = $10, custom_filter_keys_json = $11, custom_numeric_bounds_json = $12, custom_substring_keys_json = $13 WHERE id = $14")
                     .bind(&replacement.external_id)
                     .bind(&replacement.user_name)
                     .bind(replacement.name_json.to_string())
@@ -752,6 +770,7 @@ impl ScimRepository for SqlRepository {
                     .bind(encode_custom_attributes(&replacement)?)
                     .bind(filter_keys(&replacement.custom_attributes))
                     .bind(numeric_bounds(&replacement.custom_attributes))
+                    .bind(substring_keys(&replacement.custom_attributes))
                     .bind(id)
                     .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
                 (replacement, true)

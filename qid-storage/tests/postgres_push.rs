@@ -869,9 +869,9 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         tenant::{RealmId, TenantId},
     };
     use qid_storage::{
-        ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimDeviceRecord,
-        ScimEnterpriseAttribute, ScimEventSubscriptionRecord, ScimGroupAttribute, ScimGroupFilter,
-        ScimListFilter,
+        ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimCustomSubstringFilter,
+        ScimDeviceRecord, ScimEnterpriseAttribute, ScimEventSubscriptionRecord, ScimGroupAttribute,
+        ScimGroupFilter, ScimListFilter,
         ScimNumericComparison::{Ge, Gt, Le, Lt},
         ScimNumericFilter, ScimNumericKind,
         ScimSubstring::{Contains, EndsWith, StartsWith},
@@ -1059,8 +1059,40 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
             2,
         ),
     ];
-    for (attribute, multi_valued, predicate, expected_total) in
-        equality.into_iter().chain(presence).chain(ranges)
+    let substring = |op, exact, literal: &str| {
+        ScimCustomFilter::Substring(ScimCustomSubstringFilter::new(op, exact, literal))
+    };
+    let substrings = [
+        (
+            "code",
+            false,
+            substring(Contains, true, "\" ' OR '1'='1 \0"),
+            2,
+        ),
+        ("code", false, substring(Contains, true, r"\u0000"), 0),
+        (
+            "tags",
+            true,
+            substring(StartsWith, true, "R&D 'and' \\\\\0"),
+            2,
+        ),
+        ("tags", true, substring(EndsWith, true, "OR '1'='1 \0"), 2),
+        (
+            "folded",
+            true,
+            substring(StartsWith, false, "MASSE CAFE\u{301}"),
+            2,
+        ),
+        ("folded", true, substring(EndsWith, false, "οσ\0TAIL"), 2),
+        ("folded", true, substring(Contains, true, "Cafe\u{301}"), 0),
+        ("label", false, substring(Contains, true, ""), 2),
+        ("labels", true, substring(EndsWith, false, ""), 2),
+    ];
+    for (attribute, multi_valued, predicate, expected_total) in equality
+        .into_iter()
+        .chain(presence)
+        .chain(ranges)
+        .chain(substrings)
     {
         let description = format!("{attribute}: {predicate:?}");
         let (total, page) = repo
@@ -1098,9 +1130,26 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         range_atom(Gt, "1e99999999999999999999999"),
         range_atom(Lt, "-1e99999999999999999999999"),
     ]);
-    // Restore the state of one legacy row whose source predates the projection.
+    let substring_atom = || ScimUserFilter::Custom {
+        schema: CUSTOM_SCHEMA.into(),
+        attribute: "folded".into(),
+        multi_valued: true,
+        predicate: substring(Contains, false, "CAFÉ ΟΣ\0"),
+    };
+    let either = ScimListFilter::Any(vec![
+        substring_atom(),
+        ScimUserFilter::UserName(format!("{suffix}-user-no-match")),
+    ]);
+    let (total, page) = repo
+        .list_filtered_scim_users(&realm, &either, 2, 1)
+        .await
+        .unwrap();
+    assert_eq!(total, 3);
+    assert_eq!(page[0].id, format!("{suffix}-user-no-match"));
+
+    // Restore the state of one legacy row whose source predates the projections.
     let pool = PgPool::connect(&url).await.unwrap();
-    sqlx::query("UPDATE scim_users SET custom_numeric_bounds_json = NULL WHERE id = $1")
+    sqlx::query("UPDATE scim_users SET custom_numeric_bounds_json = NULL, custom_substring_keys_json = NULL WHERE id = $1")
         .bind(&users[0].id)
         .execute(&pool)
         .await
@@ -1114,11 +1163,25 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     assert_eq!(total, 2);
     assert_eq!(page[0].id, users[0].id);
 
+    let folded = ScimListFilter::All(vec![substring_atom()]);
+    let (total, page) = repo
+        .list_filtered_scim_users(&realm, &folded, 0, 1)
+        .await
+        .unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(page[0].id, users[0].id);
+
     let mut updated = users[0].clone();
     updated.custom_attributes.clear();
     repo.update_scim_user(&updated).await.unwrap();
     let (total, page) = repo
         .list_filtered_scim_users(&realm, &split, 0, 1)
+        .await
+        .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(page[0].id, format!("{suffix}-user-b"));
+    let (total, page) = repo
+        .list_filtered_scim_users(&realm, &folded, 0, 1)
         .await
         .unwrap();
     assert_eq!(total, 1);

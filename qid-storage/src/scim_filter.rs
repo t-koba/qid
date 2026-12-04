@@ -1,10 +1,23 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use caseless::Caseless;
 use num_bigint::BigInt;
 use qid_core::models::ScimCustomAttributes;
 use serde_json::{Number, Value};
 use unicode_normalization::UnicodeNormalization;
+
+use crate::ScimSubstring;
+
+fn string_key(case_exact: bool, text: &str) -> Cow<'_, str> {
+    if case_exact {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.chars().nfd().default_case_fold().nfd().collect())
+    }
+}
 
 /// How a primitive SCIM literal is compared to a stored value. The caller
 /// validates schema-specific string formats (dateTime, binary and reference).
@@ -41,13 +54,7 @@ impl ScimCustomFilterKind {
         Some(match self {
             Self::ExactString => format!("s{}", serde_json::json!(value.as_str()?)),
             Self::CaselessString => {
-                let folded: String = value
-                    .as_str()?
-                    .chars()
-                    .nfd()
-                    .default_case_fold()
-                    .nfd()
-                    .collect();
+                let folded = string_key(false, value.as_str()?);
                 format!("c{}", serde_json::json!(folded))
             }
             Self::Boolean => format!("b{}", value.as_bool()?),
@@ -170,11 +177,52 @@ impl ScimNumericFilter {
     }
 }
 
+/// Substring atom with the same canonical caseless form as custom equality.
+#[derive(Debug)]
+pub struct ScimCustomSubstringFilter {
+    pub(crate) comparison: ScimSubstring,
+    case_exact: bool,
+    pub(crate) key: String,
+}
+
+impl ScimCustomSubstringFilter {
+    pub fn new(comparison: ScimSubstring, case_exact: bool, literal: &str) -> Self {
+        Self {
+            comparison,
+            case_exact,
+            key: string_key(case_exact, literal).into_owned(),
+        }
+    }
+
+    pub(crate) fn mode(&self) -> &'static str {
+        string_mode(self.case_exact)
+    }
+
+    fn matches(&self, value: &Value) -> bool {
+        value
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .is_some_and(|value| {
+                let value = string_key(self.case_exact, value);
+                match self.comparison {
+                    ScimSubstring::Contains => value.contains(&self.key),
+                    ScimSubstring::StartsWith => value.starts_with(&self.key),
+                    ScimSubstring::EndsWith => value.ends_with(&self.key),
+                }
+            })
+    }
+}
+
+fn string_mode(case_exact: bool) -> &'static str {
+    if case_exact { "exact" } else { "caseless" }
+}
+
 /// Predicate for a readable, flat primitive custom attribute.
 #[derive(Debug)]
 pub enum ScimCustomFilter {
     Eq(ScimCustomFilterValue),
     Range(ScimNumericFilter),
+    Substring(ScimCustomSubstringFilter),
     Present,
 }
 
@@ -183,6 +231,7 @@ impl ScimCustomFilter {
         let matches = |value: &Value| match self {
             Self::Eq(expected) => expected.matches(value),
             Self::Range(filter) => filter.matches(value),
+            Self::Substring(filter) => filter.matches(value),
             Self::Present => match value {
                 Value::String(text) => !text.is_empty(),
                 Value::Bool(_) | Value::Number(_) => true,
@@ -201,7 +250,7 @@ impl ScimCustomFilter {
     pub(crate) fn sql_key(&self, multi_valued: bool) -> Option<String> {
         match self {
             Self::Eq(value) => Some(with_shape(value.key.clone(), multi_valued)),
-            Self::Present | Self::Range(_) => None,
+            Self::Present | Self::Range(_) | Self::Substring(_) => None,
         }
     }
 }
@@ -286,7 +335,7 @@ fn candidates(value: &Value) -> &[Value] {
         .map_or(std::slice::from_ref(value), Vec::as_slice)
 }
 
-pub(crate) fn numeric_shape(multi: bool) -> &'static str {
+pub(crate) fn value_shape(multi: bool) -> &'static str {
     if multi { "multi" } else { "single" }
 }
 
@@ -298,7 +347,7 @@ pub(crate) fn numeric_bounds(attributes: &ScimCustomAttributes) -> String {
         let mut fields = serde_json::Map::new();
         for (attribute, value) in attributes {
             let mut kinds = serde_json::Map::new();
-            let shape = numeric_shape(value.is_array());
+            let shape = value_shape(value.is_array());
             for kind in ScimNumericKind::ALL {
                 let mut keys = candidates(value).iter().filter_map(|item| kind.key(item));
                 if let Some(first) = keys.next() {
@@ -318,6 +367,44 @@ pub(crate) fn numeric_bounds(attributes: &ScimCustomAttributes) -> String {
             if !kinds.is_empty() {
                 fields.insert(attribute.clone(), Value::Object(kinds));
             }
+        }
+        if !fields.is_empty() {
+            schemas.insert(schema.clone(), Value::Object(fields));
+        }
+    }
+    Value::Object(schemas).to_string()
+}
+
+/// Project only strings, in both case modes so schema changes need no rewrite.
+/// Hex preserves decoded bytes (including NUL) in JSON on both SQL engines;
+/// predicates decode it before comparing to avoid matching inside an escape.
+pub(crate) fn substring_keys(attributes: &ScimCustomAttributes) -> String {
+    let mut schemas = serde_json::Map::new();
+    for (schema, attributes) in attributes {
+        let mut fields = serde_json::Map::new();
+        for (attribute, value) in attributes {
+            let strings: BTreeSet<_> = candidates(value)
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .collect();
+            if strings.is_empty() {
+                continue;
+            }
+            let keys: BTreeMap<_, BTreeSet<_>> = [true, false]
+                .into_iter()
+                .map(|case_exact| {
+                    let keys = strings
+                        .iter()
+                        .map(|text| hex::encode(string_key(case_exact, text).as_bytes()))
+                        .collect();
+                    (string_mode(case_exact), keys)
+                })
+                .collect();
+            fields.insert(
+                attribute.clone(),
+                serde_json::json!({value_shape(value.is_array()): keys}),
+            );
         }
         if !fields.is_empty() {
             schemas.insert(schema.clone(), Value::Object(fields));

@@ -5693,7 +5693,7 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
     let mut config = scim_test_config();
     config.realms[0].protocols.scim.custom_schemas = vec![schema];
     let key = SCHEMA.to_ascii_lowercase();
-    let exact = "Ops ' OR '1'='1 \" \\\0tail 東京";
+    let exact = "Ops ' OR '1'='1 \" \\\0tail 東京 Café";
     for realm in ["corp", "other"] {
         repo.create_realm(
             &"tenant".into(),
@@ -5711,12 +5711,12 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         (
             "d",
             "corp",
-            json!({"staffcode": exact, "badges": [exact], "hidden": "x", "writeonly": "x"}),
+            json!({"staffcode": exact, "badges": [exact, "Witness", "Unique-D"], "hidden": "x", "writeonly": "x"}),
         ),
         (
             "a",
             "corp",
-            json!({"staffcode": exact, "badges": ["unrelated", exact, exact]}),
+            json!({"staffcode": exact, "badges": ["Witness", exact, exact]}),
         ),
         ("b", "other", json!({"staffcode": exact, "badges": [exact]})),
         ("c", "corp", json!({"staffcode": [exact], "badges": exact})),
@@ -5885,7 +5885,16 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         SCHEMA.to_ascii_uppercase()
     );
     let disjunction = format!(r#"userName eq "a" or {SCHEMA}:Folded pr or {scalar}"#);
-    for filter in [&multi, &presence, &disjunction] {
+    // Each substring atom must independently match an array element.
+    let substring_and = format!(r#"{SCHEMA}:Badges sw "Ops" and {SCHEMA}:Badges ew "Witness""#);
+    let substring_or = format!(r#"userName eq "a" or {SCHEMA}:Badges ew "Unique-D""#);
+    for filter in [
+        &multi,
+        &presence,
+        &disjunction,
+        &substring_and,
+        &substring_or,
+    ] {
         let params = [("count", "1"), ("excludedAttributes", SCHEMA)];
         let first = request(&app, "corp", filter, &params, StatusCode::OK).await;
         assert_eq!(first["totalResults"], 2);
@@ -5946,6 +5955,32 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
             "{filter}"
         );
     };
+    for (attribute, op, literal, expected) in [
+        (
+            "StaffCode",
+            "cO",
+            exact.strip_suffix("tail 東京 Café").unwrap(),
+            &["a", "d"][..],
+        ),
+        ("StaffCode", "sw", "ops", &["f"]),
+        ("Badges", "eW", "\0tail 東京 Café", &["a", "d"]),
+        ("Badges", "ew", "Cafe\u{301}", &[]),
+        ("Badges", "co", r"\u0000tail", &[]),
+        ("Badges", "co", "_%", &[]),
+        ("Folded", "co", "CAFE\u{301} ΟΣ\0T", &["a", "d"]),
+        ("Folded", "ew", "οσ\0tail", &["a", "d"]),
+        ("FoldedMany", "sw", "MASSE CAFÉ", &["a", "d"]),
+        ("FoldedMany", "co", "", &["a", "d"]),
+        ("Folded", "ew", "", &["a", "d"]),
+        ("Folded", "sw", "", &["a", "d"]),
+    ] {
+        let filter = format!("{SCHEMA}:{attribute} {op} {}", json!(literal));
+        assert_ids(
+            request(&app, "corp", &filter, &[], StatusCode::OK).await,
+            expected,
+            &filter,
+        );
+    }
     for (term, expected) in [
         ("RankMany GT 0".into(), &["a", "d"][..]),
         ("Rank GE 18446744073709551615".into(), &["a", "d"]),
@@ -6018,6 +6053,10 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         }
     }
     for filter in [
+        format!(r#"{SCHEMA}:Hidden co "x""#),
+        format!(r#"active eq false or {SCHEMA}:WriteOnly sw "x""#),
+        format!(r#"{SCHEMA}:When ew "Z""#),
+        format!(r#"{SCHEMA}:Badges co ["x"]"#),
         format!("{SCHEMA}:Enabled eq [true]"),
         format!("{SCHEMA}:Amount eq 1e"),
         format!("{SCHEMA}:Amount eq null"),
@@ -6059,6 +6098,7 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
             {"op": "replace", "path": format!("{SCHEMA}:Amount"),
              "value": serde_json::from_str::<Value>(distinct).unwrap()},
             {"op": "remove", "path": format!("{SCHEMA}:WhenMany")},
+            {"op": "replace", "path": format!("{SCHEMA}:Folded"), "value": "Neue Maße"},
             {"op": "remove", "path": format!("{SCHEMA}:MagnitudeMany")}
         ]}),
     )
@@ -6073,6 +6113,14 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         let list = request(&app, "corp", &filter, &[], StatusCode::OK).await;
         assert_eq!(list["totalResults"], 1, "{filter}");
         assert_eq!(list["Resources"][0]["id"], id, "{filter}");
+    }
+    for (literal, id) in [("MASSE CAFÉ", "a"), ("NEUE MASSE", "d")] {
+        let filter = format!("{SCHEMA}:Folded sw {}", json!(literal));
+        assert_ids(
+            request(&app, "corp", &filter, &[], StatusCode::OK).await,
+            &[id],
+            &filter,
+        );
     }
     let filter = format!("{SCHEMA}:WhenMany pr");
     let list = request(&app, "corp", &filter, &[], StatusCode::OK).await;

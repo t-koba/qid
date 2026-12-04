@@ -406,24 +406,6 @@ fn builtin_ne_parses_built_ins_with_eq_typing() {
 }
 
 #[test]
-fn custom_ne_and_substring_operators_stay_unsupported() {
-    use serde_json::json;
-    let schema = serde_json::from_value(json!({
-        "id": "urn:example:Profile", "name": "Profile", "description": "",
-        "attributes": [{"name": "StaffCode", "type": "string"}]
-    }))
-    .unwrap();
-    let schemas = [schema];
-    for op in ["NE", "CO", "SW", "EW"] {
-        let filter = format!(r#"urn:example:Profile:staffCode {op} "Ops""#);
-        assert!(parse_user_filter(&filter, &schemas).is_err(), "{filter}");
-        let filter = format!("userName sw false or {filter}");
-        assert!(parse_user_filter(&filter, &schemas).is_err(), "{filter}");
-    }
-    assert!(parse_user_filter("urn:example:Profile:staffCode eq \"Ops\"", &schemas).is_ok());
-}
-
-#[test]
 fn substring_operators_reject_unsupported_terms_and_equality_selectors() {
     for op in ["co", "sw", "ew"] {
         let term = format!(r#"externalId {op} "a""#);
@@ -537,9 +519,6 @@ fn numeric_ranges_are_limited_to_readable_custom_user_list_attributes() {
         ("Amount", "le [1]"),
         ("Amount", r#"ge "1""#),
         ("Amount", "ne 1"),
-        ("Amount", "co 1"),
-        ("Amount", "sw 1"),
-        ("Amount", "ew 1"),
         ("Amount", "between 1"),
         (
             "Amount",
@@ -554,5 +533,64 @@ fn numeric_ranges_are_limited_to_readable_custom_user_list_attributes() {
             ),
             "{filter}"
         );
+    }
+}
+
+#[test]
+fn substring_operators_require_readable_flat_custom_user_strings() {
+    let schema = serde_json::from_value(serde_json::json!({
+        "id": "urn:example:Profile", "name": "Profile", "description": "",
+        "attributes": [
+            {"name": "Label", "type": "string", "case_exact": true},
+            {"name": "Labels", "type": "string", "multi_valued": true},
+            {"name": "Hidden", "type": "string", "returned": "never"},
+            {"name": "WriteOnly", "type": "string", "mutability": "writeOnly"},
+            {"name": "Complex", "type": "complex"},
+            {"name": "Enabled", "type": "boolean"},
+            {"name": "Rank", "type": "integer"},
+            {"name": "Amount", "type": "decimal"},
+            {"name": "When", "type": "dateTime"},
+            {"name": "Blob", "type": "binary"},
+            {"name": "Link", "type": "reference"}
+        ]
+    }))
+    .unwrap();
+    let schemas = [schema];
+    for filter in [
+        r#"urn:example:Profile:Label ne "x""#,
+        r#"userName sw false or urn:example:Profile:Label ne "x""#,
+    ] {
+        assert!(parse_user_filter(filter, &schemas).is_err(), "{filter}");
+    }
+    for op in ["Co", "sW", "EW"] {
+        for (attribute, literal) in [("Label", r#""and \"or\" \u0000""#), ("Labels", r#""""#)] {
+            let filter = format!("urn:example:PROFILE:{attribute} {op} {literal}");
+            assert!(matches!(parse_user_filter(&filter, &schemas), Ok(Some(_))));
+            assert!(parse_user_filter(&filter, &[]).is_err());
+            assert!(parse_group_filter(&filter).is_err());
+        }
+        for (attribute, literal) in [
+            ("Hidden", r#""x""#),
+            ("WriteOnly", r#""x""#),
+            ("Unknown", r#""x""#),
+            ("Complex", r#""x""#),
+            ("Enabled", "true"),
+            ("Rank", "7"),
+            ("Amount", "7.5"),
+            ("When", r#""2026-12-01T00:00:00Z""#),
+            ("Blob", r#""YQ==""#),
+            ("Link", r#""/Users/alice""#),
+            ("Labels.value", r#""x""#),
+            ("Label", "null"),
+            ("Label", "true"),
+            ("Labels", r#"["x"]"#),
+            ("Label", r#""\q""#),
+            ("Label", r#""x" trailing"#),
+        ] {
+            let filter = format!("urn:example:profile:{attribute} {op} {literal}");
+            assert!(parse_user_filter(&filter, &schemas).is_err(), "{filter}");
+        }
+        let path = format!(r#"labels[value {op} "x"]"#);
+        assert!(parse_value_path(&path, "labels", &[("value", "string")]).is_err());
     }
 }

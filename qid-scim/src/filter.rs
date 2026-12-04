@@ -7,9 +7,9 @@ use qid_core::{
     error::{QidError, QidResult},
 };
 use qid_storage::{
-    ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimEnterpriseAttribute,
-    ScimGroupAttribute, ScimGroupFilter, ScimListFilter, ScimNumericComparison, ScimNumericFilter,
-    ScimSubstring, ScimUserAttribute, ScimUserFilter,
+    ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimCustomSubstringFilter,
+    ScimEnterpriseAttribute, ScimGroupAttribute, ScimGroupFilter, ScimListFilter,
+    ScimNumericComparison, ScimNumericFilter, ScimSubstring, ScimUserAttribute, ScimUserFilter,
 };
 
 #[derive(Debug)]
@@ -406,31 +406,38 @@ fn parse_user_predicate(filter: &str, schemas: &Schemas) -> QidResult<Option<Sci
                     predicate: ScimCustomFilter::Present,
                 }));
             };
-            let range = match comparison {
-                Comparison::Eq => None,
-                Comparison::Range(op) => {
-                    Some((kind.numeric().ok_or_else(|| comparison.unsupported())?, op))
-                }
-                _ => return Err(comparison.unsupported()),
-            };
             let invalid = || QidError::BadRequest {
                 message: format!(
                     "SCIM custom attribute filter requires a valid {} literal",
                     attr.r#type
                 ),
             };
-            let raw = qid_core::web::parse_strict_json_value(literal.as_bytes())
-                .map_err(|_| invalid())?;
-            if !valid_scalar(&attr.r#type, &raw) {
-                return Err(invalid());
-            }
-            let predicate = match range {
-                Some((kind, op)) => ScimCustomFilter::Range(
-                    ScimNumericFilter::new(kind, op, &raw).ok_or_else(invalid)?,
+            let parse_literal = || {
+                qid_core::web::parse_strict_json_value(literal.as_bytes())
+                    .ok()
+                    .filter(|raw| valid_scalar(&attr.r#type, raw))
+                    .ok_or_else(invalid)
+            };
+            let predicate = match comparison {
+                Comparison::Eq => ScimCustomFilter::Eq(
+                    ScimCustomFilterValue::new(kind, &parse_literal()?).ok_or_else(invalid)?,
                 ),
-                None => ScimCustomFilter::Eq(
-                    ScimCustomFilterValue::new(kind, &raw).ok_or_else(invalid)?,
+                Comparison::Range(op) => ScimCustomFilter::Range(
+                    ScimNumericFilter::new(
+                        kind.numeric().ok_or_else(|| comparison.unsupported())?,
+                        op,
+                        &parse_literal()?,
+                    )
+                    .ok_or_else(invalid)?,
                 ),
+                Comparison::Substring(op) if attr.r#type == "string" => {
+                    ScimCustomFilter::Substring(ScimCustomSubstringFilter::new(
+                        op,
+                        attr.case_exact,
+                        parse_literal()?.as_str().ok_or_else(invalid)?,
+                    ))
+                }
+                _ => return Err(comparison.unsupported()),
             };
             return Ok(Some(ScimUserFilter::Custom {
                 schema: schema.id.to_ascii_lowercase(),

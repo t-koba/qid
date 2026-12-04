@@ -184,8 +184,9 @@ async fn scim_external_id_index_migration_preserves_rows_and_serves_filtered_pag
 #[tokio::test]
 async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
     use crate::{
-        ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimListFilter,
-        ScimNumericComparison, ScimNumericFilter, ScimNumericKind, ScimRepository, ScimUserFilter,
+        ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimCustomSubstringFilter,
+        ScimListFilter, ScimNumericComparison, ScimNumericFilter, ScimNumericKind, ScimRepository,
+        ScimSubstring, ScimUserFilter,
     };
     use serde_json::json;
 
@@ -212,20 +213,27 @@ async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
     // More than one batch of rows predates the projection.
     sqlx::query("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM ids WHERE i < 129) INSERT INTO scim_users (id, realm_id, user_name, custom_attributes_json, updated_at) SELECT 'u' || i, 'realm', 'u' || i, CASE WHEN i = 99 THEN $1 ELSE $2 END, 42 FROM ids")
         .bind(&custom).bind(numeric).execute(&repo.pool).await.unwrap();
-    // Simulate an interruption after the first committed numeric batch.
+    // Simulate interruptions after the first committed batches.
     MIGRATOR.run(&repo.pool).await.unwrap();
-    assert_eq!(
-        repo.backfill_scim_projection_batch(super::CustomProjection::NumericBounds)
-            .await
-            .unwrap(),
-        128
-    );
-    let (pending,): (String,) =
-        sqlx::query_as("SELECT id FROM scim_users WHERE custom_numeric_bounds_json IS NULL")
-            .fetch_one(&repo.pool)
-            .await
-            .unwrap();
-    assert_eq!(pending, "u99");
+    for projection in [
+        super::CustomProjection::NumericBounds,
+        super::CustomProjection::SubstringKeys,
+    ] {
+        assert_eq!(
+            repo.backfill_scim_projection_batch(projection)
+                .await
+                .unwrap(),
+            128
+        );
+        let column = projection.column();
+        let pending: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM scim_users WHERE {column} IS NULL"
+        )))
+        .fetch_all(&repo.pool)
+        .await
+        .unwrap();
+        assert_eq!(pending, [("u99".into(),)]);
+    }
     for _ in 0..2 {
         repo.migrate().await.unwrap();
         for predicate in [
@@ -237,6 +245,11 @@ async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
                 .unwrap(),
             ),
             ScimCustomFilter::Present,
+            ScimCustomFilter::Substring(ScimCustomSubstringFilter::new(
+                ScimSubstring::Contains,
+                false,
+                "SSE CAFE\u{301}",
+            )),
         ] {
             let (total, page) = repo
                 .list_filtered_scim_users(

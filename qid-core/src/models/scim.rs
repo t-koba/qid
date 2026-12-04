@@ -36,7 +36,7 @@ pub struct ScimUser {
 }
 
 /// A SCIM group.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScimGroup {
     #[serde(default)]
     pub external_id: Option<String>,

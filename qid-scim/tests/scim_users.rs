@@ -3604,6 +3604,127 @@ async fn scim_patch_value_path_removes_only_whole_group_members() {
 }
 
 #[tokio::test]
+async fn file_scim_no_target_patch_skips_save() {
+    let (app, repo, path) = setup_with_store().await;
+    assert_no_target_patch(app, Some(path.with_extension("tmp"))).await;
+    drop(repo);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_scim_no_target_patch_preserves_resource_and_version() {
+    let fixture = SqliteTestDb::setup().await;
+    fixture
+        .repo
+        .create_realm(
+            &"tenant".into(),
+            &"corp".into(),
+            "https://corp.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_no_target_patch(test_app(fixture.repo.clone()), None).await;
+    fixture.cleanup().await;
+}
+
+async fn assert_no_target_patch(app: Router, file_tmp: Option<PathBuf>) {
+    use qid_core::event::{EventBus, EventKind, GLOBAL_EVENT_BUS};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    let foreign = app
+        .clone()
+        .layer(axum::Extension(qid_scim::ScimRequestContext {
+            realm_id: "other".into(),
+        }));
+    let app = app.layer(axum::Extension(qid_scim::ScimRequestContext {
+        realm_id: "corp".into(),
+    }));
+    for (collection, name, values, present) in [
+        ("Users", "userName", "emails", "keep@example.test"),
+        ("Groups", "displayName", "members", "keep"),
+    ] {
+        for bulk in [false, true] {
+            let initial = format!("initial-{bulk}");
+            let changed = format!("changed-{bulk}");
+            let (etag, before) = custom_user_request(
+                &app,
+                Method::POST,
+                &format!("/scim/v2/{collection}"),
+                json!({name: initial, values: [{"value": present}]}),
+                None,
+                StatusCode::CREATED,
+            )
+            .await;
+            let version = etag.as_deref().unwrap();
+            let id = before["id"].as_str().unwrap();
+            let path = format!("/{collection}/{id}");
+            let uri = format!("/scim/v2{path}");
+            let events = Arc::new(AtomicUsize::new(0));
+            if collection == "Users" {
+                let id = id.to_owned();
+                let events = Arc::downgrade(&events);
+                GLOBAL_EVENT_BUS.subscribe(move |event| {
+                    if event.kind == EventKind::ScimProvisioned
+                        && event.payload["scim_user_id"] == id
+                        && let Some(events) = events.upgrade()
+                    {
+                        events.fetch_add(1, Relaxed);
+                    }
+                });
+            }
+            let remove = json!({"op": "remove", "path": format!(r#"{values}[value eq "absent"]"#)});
+            let replace = json!({"op": "replace", "path": name, "value": changed});
+            let revert = json!({"op": "replace", "path": name, "value": initial});
+            let patch = async |app: &Router, operations: serde_json::Value, status: StatusCode| {
+                let data = json!({"Operations": operations});
+                if bulk {
+                    let mut result = version_test_bulk(
+                        app,
+                        json!({"Operations": [{
+                            "method": "PATCH", "path": path, "version": version, "data": data
+                        }]}),
+                    )
+                    .await;
+                    let op = &mut result["Operations"][0];
+                    assert_eq!(op["status"], status.as_str(), "{op}");
+                    op["response"].take()
+                } else {
+                    let (tag, body) =
+                        custom_user_request(app, Method::PATCH, &uri, data, Some(version), status)
+                            .await;
+                    if status == StatusCode::OK {
+                        assert_eq!(tag.as_deref(), body["meta"]["version"].as_str());
+                    }
+                    body
+                }
+            };
+
+            // If File tries to persist either net-zero PATCH, opening the temp file fails.
+            if let Some(tmp) = &file_tmp {
+                std::fs::create_dir(tmp).unwrap();
+            }
+            for ops in [json!([remove]), json!([remove, replace, revert])] {
+                assert_eq!(patch(&app, ops, StatusCode::OK).await, before);
+            }
+            if let Some(tmp) = &file_tmp {
+                std::fs::remove_dir(tmp).unwrap();
+            }
+            assert_eq!(events.load(Relaxed), 0);
+            patch(&foreign, json!([remove]), StatusCode::NOT_FOUND).await;
+            let after = patch(&app, json!([remove, replace]), StatusCode::OK).await;
+            assert_eq!(after[name], changed);
+            assert_eq!(after[values], before[values]);
+            assert_ne!(after["meta"]["version"], version);
+            patch(&app, json!([remove]), StatusCode::PRECONDITION_FAILED).await;
+            assert_eq!(version_test_get(&app, &uri).await, after);
+            assert_eq!(events.load(Relaxed), usize::from(collection == "Users"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn scim_bulk_checks_user_and_group_versions_before_mutating() {
     assert_conditional_user_and_group_routes(setup().await).await;
 }

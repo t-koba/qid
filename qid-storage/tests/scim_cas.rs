@@ -409,20 +409,20 @@ async fn cas_user(
         .mutate_scim_user(
             &expected.id,
             Box::new(move |current| {
-                Ok(
-                    if serde_json::to_value(current).unwrap()
-                        != serde_json::to_value(expected).unwrap()
-                    {
-                        ScimMutation::Reject
-                    } else {
-                        replacement
-                            .cloned()
-                            .map_or(ScimMutation::Delete, ScimMutation::Replace)
-                    },
-                )
+                Ok(if current != expected {
+                    ScimMutation::Reject
+                } else {
+                    replacement
+                        .cloned()
+                        .map_or(ScimMutation::Delete, ScimMutation::Replace)
+                })
             }),
         )
         .await?
+        .inspect(|result| {
+            assert!(result.changed);
+            assert_eq!(&result.resource, replacement.unwrap_or(expected));
+        })
         .is_some())
 }
 
@@ -437,20 +437,20 @@ async fn cas_group(
         .mutate_scim_group(
             &expected.id,
             Box::new(move |current| {
-                Ok(
-                    if serde_json::to_value(current).unwrap()
-                        != serde_json::to_value(expected).unwrap()
-                    {
-                        ScimMutation::Reject
-                    } else {
-                        replacement
-                            .cloned()
-                            .map_or(ScimMutation::Delete, ScimMutation::Replace)
-                    },
-                )
+                Ok(if current != expected {
+                    ScimMutation::Reject
+                } else {
+                    replacement
+                        .cloned()
+                        .map_or(ScimMutation::Delete, ScimMutation::Replace)
+                })
             }),
         )
         .await?
+        .inspect(|result| {
+            assert!(result.changed);
+            assert_eq!(&result.resource, replacement.unwrap_or(expected));
+        })
         .is_some())
 }
 

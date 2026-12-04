@@ -624,7 +624,11 @@ cross-realm replacement returns 404 for unconditional writes; conditional writes
 retain their ETag/realm checks and 412 result. Bulk writes with a realm context
 carry that validated context realm into the same callback. Hard deletes retain
 the existing realm-bound atomic deletion and idempotent no-op semantics.
-
+Both mutation methods return the resource and a `changed` flag for accepted
+outcomes. `Unchanged` returns the locked row with `changed: false`, skipping
+File persistence and SQL `UPDATE`. `Replace` and `Delete` return the new or
+removed row with `changed: true`. PATCH selects `Unchanged` only after all
+operations and final validation leave the stored resource unchanged.
 
 Model types: `ScimUser`, `ScimGroup`, `ScimDeviceRecord`,
 `ScimEventSubscriptionRecord`. Owner: realm (`realm_id`). The tables also

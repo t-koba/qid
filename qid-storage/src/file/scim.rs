@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 
 use super::*;
-use crate::{ScimGroupFilter, ScimMutation, ScimMutator, ScimUserFilter};
+use crate::{ScimGroupFilter, ScimMutation, ScimMutationResult, ScimMutator, ScimUserFilter};
 
 /// The input is already ordered by ID. Count every match, cloning only the page.
 fn filtered_page<'a, T: Clone + 'a>(
@@ -129,7 +129,7 @@ impl ScimRepository for FileRepository {
         &self,
         id: &str,
         mutation: ScimMutator<'_, ScimUser>,
-    ) -> QidResult<Option<ScimUser>> {
+    ) -> QidResult<Option<ScimMutationResult<ScimUser>>> {
         self.mutate_resource(id, mutation, |store| &mut store.scim_users)
             .await
     }
@@ -203,7 +203,7 @@ impl ScimRepository for FileRepository {
         &self,
         id: &str,
         mutation: ScimMutator<'_, ScimGroup>,
-    ) -> QidResult<Option<ScimGroup>> {
+    ) -> QidResult<Option<ScimMutationResult<ScimGroup>>> {
         self.mutate_resource(id, mutation, |store| &mut store.scim_groups)
             .await
     }
@@ -318,14 +318,20 @@ impl FileRepository {
         id: &str,
         mutation: ScimMutator<'_, T>,
         resources: fn(&mut Store) -> &mut BTreeMap<String, T>,
-    ) -> QidResult<Option<T>> {
+    ) -> QidResult<Option<ScimMutationResult<T>>> {
         let mut store = self.store.write().await;
         let resources = resources(&mut store);
         let Some(current) = resources.get(id) else {
             return Ok(None);
         };
-        let result = match mutation(current)? {
+        let resource = match mutation(current)? {
             ScimMutation::Reject => return Ok(None),
+            ScimMutation::Unchanged => {
+                return Ok(Some(ScimMutationResult {
+                    resource: current.clone(),
+                    changed: false,
+                }));
+            }
             ScimMutation::Replace(replacement) => {
                 if current.id() != replacement.id()
                     || current.identity().map(|(realm, _)| realm)
@@ -352,6 +358,9 @@ impl FileRepository {
         };
         drop(store);
         self.save().await?;
-        Ok(Some(result))
+        Ok(Some(ScimMutationResult {
+            resource,
+            changed: true,
+        }))
     }
 }

@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 
 use super::*;
-use crate::{ScimGroupFilter, ScimMutation, ScimMutator, ScimUserFilter};
+use crate::{ScimGroupFilter, ScimMutation, ScimMutationResult, ScimMutator, ScimUserFilter};
 
 impl SqlRepository {
     async fn filtered_scim_page<'q, Row, T, V>(
@@ -425,7 +425,7 @@ impl ScimRepository for SqlRepository {
         &self,
         id: &str,
         mutation: ScimMutator<'_, ScimUser>,
-    ) -> QidResult<Option<ScimUser>> {
+    ) -> QidResult<Option<ScimMutationResult<ScimUser>>> {
         let (mut tx, current) = self
             .lock_scim_row::<ScimUserRow>(
                 "SELECT * FROM scim_users WHERE id = $1",
@@ -437,8 +437,9 @@ impl ScimRepository for SqlRepository {
             return Ok(None);
         };
         let current: ScimUser = current.into();
-        let result = match mutation(&current)? {
+        let (resource, changed) = match mutation(&current)? {
             ScimMutation::Reject => return Ok(None),
+            ScimMutation::Unchanged => (current, false),
             ScimMutation::Replace(replacement) => {
                 if replacement.id != current.id || replacement.realm_id != current.realm_id {
                     return Err(QidError::BadRequest {
@@ -458,15 +459,15 @@ impl ScimRepository for SqlRepository {
                     .bind(encode_custom_attributes(&replacement)?)
                     .bind(id)
                     .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
-                replacement
+                (replacement, true)
             }
             ScimMutation::Delete => {
                 delete_scim_row(&mut *tx, "DELETE FROM scim_users WHERE id = $1", id).await?;
-                current
+                (current, true)
             }
         };
         tx.commit().await.map_err(storage_to_qid_error)?;
-        Ok(Some(result))
+        Ok(Some(ScimMutationResult { resource, changed }))
     }
 
     async fn create_scim_group(&self, group: &ScimGroup) -> QidResult<()> {
@@ -572,7 +573,7 @@ impl ScimRepository for SqlRepository {
         &self,
         id: &str,
         mutation: ScimMutator<'_, ScimGroup>,
-    ) -> QidResult<Option<ScimGroup>> {
+    ) -> QidResult<Option<ScimMutationResult<ScimGroup>>> {
         let (mut tx, current) = self
             .lock_scim_row::<ScimGroupRow>(
                 "SELECT * FROM scim_groups WHERE id = $1",
@@ -584,8 +585,9 @@ impl ScimRepository for SqlRepository {
             return Ok(None);
         };
         let current: ScimGroup = current.into();
-        let result = match mutation(&current)? {
+        let (resource, changed) = match mutation(&current)? {
             ScimMutation::Reject => return Ok(None),
+            ScimMutation::Unchanged => (current, false),
             ScimMutation::Replace(replacement) => {
                 if replacement.id != current.id || replacement.realm_id != current.realm_id {
                     return Err(QidError::BadRequest {
@@ -599,15 +601,15 @@ impl ScimRepository for SqlRepository {
                     .bind(&replacement.external_id)
                     .bind(id)
                     .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
-                replacement
+                (replacement, true)
             }
             ScimMutation::Delete => {
                 delete_scim_row(&mut *tx, "DELETE FROM scim_groups WHERE id = $1", id).await?;
-                current
+                (current, true)
             }
         };
         tx.commit().await.map_err(storage_to_qid_error)?;
-        Ok(Some(result))
+        Ok(Some(ScimMutationResult { resource, changed }))
     }
 
     async fn upsert_scim_device(&self, device: &ScimDeviceRecord) -> QidResult<()> {

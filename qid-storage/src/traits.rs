@@ -518,8 +518,17 @@ pub enum ScimGroupFilter {
 /// Storage deliberately knows nothing about ETags or SCIM match policy.
 pub enum ScimMutation<T> {
     Reject,
+    /// Accept the current row without persisting a write.
+    Unchanged,
     Replace(T),
     Delete,
+}
+
+/// The accepted resource (the removed row for Delete) and whether a write applied.
+#[derive(Debug)]
+pub struct ScimMutationResult<T> {
+    pub resource: T,
+    pub changed: bool,
 }
 
 pub type ScimMutator<'a, T> = Box<dyn FnOnce(&T) -> QidResult<ScimMutation<T>> + Send + 'a>;
@@ -578,16 +587,18 @@ pub trait ScimRepository: Send + Sync + 'static {
             }),
         )
         .await
+        .map(|result| result.map(|value| value.resource))
     }
     /// Evaluate against the current row under the storage lock/transaction.
-    /// Missing/rejected rows return None; replacement returns the new row,
-    /// deletion the removed row. Callbacks must not re-enter storage and must
-    /// preserve id and realm. SQL errors/cancellation roll back the transaction.
+    /// Missing/rejected rows return None. Unchanged returns the current row
+    /// without a write; Replace/Delete return the new/removed row with changed set.
+    /// Callbacks must not re-enter storage and must preserve id and realm.
+    /// SQL errors/cancellation roll back the transaction.
     async fn mutate_scim_user(
         &self,
         id: &str,
         mutation: ScimMutator<'_, ScimUser>,
-    ) -> QidResult<Option<ScimUser>>;
+    ) -> QidResult<Option<ScimMutationResult<ScimUser>>>;
     /// Create a SCIM group.
     ///
     /// Creation is create-only: the record `id` is globally unique and
@@ -635,13 +646,14 @@ pub trait ScimRepository: Send + Sync + 'static {
             }),
         )
         .await
+        .map(|result| result.map(|value| value.resource))
     }
     /// Group counterpart of `mutate_scim_user`.
     async fn mutate_scim_group(
         &self,
         id: &str,
         mutation: ScimMutator<'_, ScimGroup>,
-    ) -> QidResult<Option<ScimGroup>>;
+    ) -> QidResult<Option<ScimMutationResult<ScimGroup>>>;
     /// Insert or update within the owning realm. A globally colliding ID from another
     /// realm must atomically return `QidError::Conflict` without changing the record.
     async fn upsert_scim_device(&self, device: &ScimDeviceRecord) -> QidResult<()>;

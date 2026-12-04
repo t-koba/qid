@@ -18,6 +18,13 @@ fn patch(path: &str, value: &str) -> PatchRequest {
     .unwrap()
 }
 
+fn remove_missing(collection: &str) -> PatchRequest {
+    serde_json::from_value(serde_json::json!({"Operations": [{
+        "op": "remove", "path": format!(r#"{collection}[value eq "absent"]"#)
+    }]}))
+    .unwrap()
+}
+
 fn assert_stale<T: std::fmt::Debug>(result: Result<T, WriteError>) {
     let error = result.unwrap_err();
     assert_eq!(error.status_code(), 412);
@@ -145,7 +152,7 @@ async fn conditions_match_current_resources_on_both_backends() {
                 patch_user_record(
                     &state,
                     &user.id,
-                    patch("userName", "loser"),
+                    remove_missing("emails"),
                     checked_user.clone(),
                     None,
                 )
@@ -165,7 +172,7 @@ async fn conditions_match_current_resources_on_both_backends() {
                 patch_group_record(
                     &state,
                     &group.id,
-                    patch("displayName", "loser"),
+                    remove_missing("members"),
                     checked_group.clone(),
                     None,
                 )
@@ -624,7 +631,7 @@ async fn exercise_unconditional_realms(
     .await
     .unwrap();
     for same_realm in [false, true] {
-        for operation in ["put", "patch", "soft_delete", "hard_delete"] {
+        for operation in ["put", "patch", "noop", "soft_delete", "hard_delete"] {
             let headers = axum::http::HeaderMap::new();
             let checked_user = checked_resource(
                 repo.get_scim_user(&user.id).await,
@@ -678,6 +685,9 @@ async fn exercise_unconditional_realms(
                         .await
                         .map(|_| ())
                 }
+                "noop" => patch_user_record(state, &user.id, remove_missing("emails"), uc, realm)
+                    .await
+                    .map(|_| ()),
                 _ => {
                     delete_user_record(state, &user.id, operation == "hard_delete", uc, realm).await
                 }
@@ -705,6 +715,11 @@ async fn exercise_unconditional_realms(
                 )
                 .await
                 .map(|_| ()),
+                "noop" => {
+                    patch_group_record(state, &group.id, remove_missing("members"), gc, realm)
+                        .await
+                        .map(|_| ())
+                }
                 _ => delete_group_record(state, &group.id, gc, realm).await,
             };
             if same_realm {
@@ -717,15 +732,21 @@ async fn exercise_unconditional_realms(
                     let stored = stored.unwrap();
                     assert_eq!(stored.name_json, replacement_user.name_json);
                     assert_eq!(stored.active, operation != "soft_delete");
-                    if operation != "soft_delete" {
+                    if operation == "noop" {
+                        assert_eq!(stored, replacement_user);
+                    } else if operation != "soft_delete" {
                         assert_eq!(stored.user_name, "requested");
                     }
                 }
                 let stored = repo.get_scim_group(&group.id).await.unwrap();
-                if matches!(operation, "put" | "patch") {
+                if matches!(operation, "put" | "patch" | "noop") {
                     let stored = stored.unwrap();
-                    assert_eq!(stored.display_name, "requested");
-                    assert_eq!(stored.members_json, replacement_group.members_json);
+                    if operation == "noop" {
+                        assert_eq!(stored, replacement_group);
+                    } else {
+                        assert_eq!(stored.display_name, "requested");
+                        assert_eq!(stored.members_json, replacement_group.members_json);
+                    }
                 } else {
                     assert!(stored.is_none());
                 }
@@ -736,7 +757,7 @@ async fn exercise_unconditional_realms(
                 } else {
                     assert_eq!(ur.unwrap_err().status_code(), 404);
                 }
-                if matches!(operation, "put" | "patch") {
+                if matches!(operation, "put" | "patch" | "noop") {
                     assert_eq!(gr.unwrap_err().status_code(), 404);
                 } else {
                     gr.unwrap();

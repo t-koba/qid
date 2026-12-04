@@ -7,7 +7,7 @@ use axum::{
 use qid_core::{
     error::QidResult, models::ScimGroup, state::SharedState, tenant::RealmId, web::JsonObject,
 };
-use qid_storage::{ScimMutation, prelude::*};
+use qid_storage::{ScimMutation, ScimMutationResult, prelude::*};
 use std::sync::Arc;
 
 use crate::{ScimRequestContext, filter, scoped_realm};
@@ -165,9 +165,13 @@ pub(crate) async fn replace_group_record<R: Repository>(
         if conditional {
             req.realm.get_or_insert(current.realm_id.clone());
         }
-        replace_group_value(current, req).map_err(Into::into)
+        Ok(ScimMutation::Replace(replace_group_value(
+            current.clone(),
+            req,
+        )?))
     })
     .await
+    .map(|result| result.resource)
 }
 
 pub(crate) async fn patch_group<R: Repository>(
@@ -211,13 +215,14 @@ pub(crate) async fn patch_group_record<R: Repository>(
     realm: Option<&str>,
 ) -> WriteResult<ScimGroup> {
     write_group(state, id, expected, realm, move |current, _| {
-        let mut group = current;
+        let mut group = current.clone();
         for op in req.operations {
             apply_group_patch(&mut group, op)?;
         }
-        Ok(group)
+        Ok(write::patch_outcome(current, group))
     })
     .await
+    .map(|result| result.resource)
 }
 
 fn apply_group_patch(group: &mut ScimGroup, op: PatchOperation) -> WriteResult<()> {
@@ -357,8 +362,8 @@ async fn write_group<R: Repository>(
     id: &str,
     expected: Option<Condition>,
     realm: Option<&str>,
-    transform: impl FnOnce(ScimGroup, bool) -> WriteResult<ScimGroup> + Send,
-) -> WriteResult<ScimGroup> {
+    transform: impl FnOnce(&ScimGroup, bool) -> WriteResult<ScimMutation<ScimGroup>> + Send,
+) -> WriteResult<ScimMutationResult<ScimGroup>> {
     let conditional = expected.is_some();
     let mut rejected = None;
     let rejection = &mut rejected;
@@ -372,7 +377,7 @@ async fn write_group<R: Repository>(
                 {
                     return Ok(ScimMutation::Reject);
                 }
-                write::replace_or_reject(transform(current.clone(), conditional), rejection)
+                write::mutation_or_reject(transform(current, conditional), rejection)
             }),
         )
         .await?;

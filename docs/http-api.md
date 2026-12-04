@@ -575,8 +575,12 @@ Unicode default case folding with canonical normalization). For example, `ΟΣ`
 matches `οσ`, and `Maße` matches `MASSE`.
 
 With no match, filtered `remove` on supported email or Group paths succeeds
-without changing the resource. On supported User email paths, filtered `replace`
-and filtered `add` return `scimType: "noTarget"`; filtered `add` never creates
+without changing the resource. If the complete PATCH leaves the stored resource
+unchanged, it still checks the realm and any write precondition, returns the
+same resource version without a storage write, and emits no `ScimProvisioned`
+event. A later operation in the same PATCH can still change the resource.
+On supported User email paths, filtered `replace` and filtered `add` return
+`scimType: "noTarget"`; filtered `add` never creates
 an email record from its selector. Filtered `add` returns `invalidPath` for
 multiple matches or malformed or unsupported paths (including whole-record
 paths, Group paths, and compound filters), and `invalidValue` for a missing

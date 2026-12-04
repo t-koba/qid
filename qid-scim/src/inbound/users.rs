@@ -13,7 +13,7 @@ use qid_core::{
     tenant::RealmId,
     web::JsonObject,
 };
-use qid_storage::{ScimMutation, prelude::*};
+use qid_storage::{ScimMutation, ScimMutationResult, prelude::*};
 use serde_json::Value;
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -254,16 +254,20 @@ pub(crate) async fn replace_user_record<R: Repository>(
     expected: Option<Condition>,
     realm: Option<&str>,
 ) -> WriteResult<ScimUser> {
-    let user = write_user(state, id, expected, realm, move |current, conditional| {
+    let result = write_user(state, id, expected, realm, move |current, conditional| {
         let mut req = req;
         if conditional {
             req.realm.get_or_insert(current.realm_id.clone());
         }
-        Ok(replace_user_value(state, current, req)?)
+        Ok(ScimMutation::Replace(replace_user_value(
+            state,
+            current.clone(),
+            req,
+        )?))
     })
     .await?;
-    publish_user_write(&user, "replaced");
-    Ok(user)
+    publish_user_write(&result.resource, "replaced");
+    Ok(result.resource)
 }
 
 pub(crate) async fn patch_user<R: Repository>(
@@ -305,8 +309,8 @@ pub(crate) async fn patch_user_record<R: Repository>(
     realm: Option<&str>,
 ) -> WriteResult<ScimUser> {
     // PATCH preserves stored directory ownership; enterprise edits stay informational.
-    let user = write_user(state, id, expected, realm, move |current, _| {
-        let mut user = current;
+    let result = write_user(state, id, expected, realm, move |current, _| {
+        let mut user = current.clone();
         let trusted_deprovisioned_at = user.deprovisioned_at;
         let schemas = custom::configured(state, &user.realm_id);
         let mut written = BTreeSet::new();
@@ -317,11 +321,13 @@ pub(crate) async fn patch_user_record<R: Repository>(
         // SCIM PATCH keeps the authoritative timestamp while applying other attributes.
         user.deprovisioned_at = trusted_deprovisioned_at;
         crate::response::strip_stored_enterprise_marker(&mut user.enterprise_json);
-        Ok(user)
+        Ok(write::patch_outcome(current, user))
     })
     .await?;
-    publish_user_write(&user, "patched");
-    Ok(user)
+    if result.changed {
+        publish_user_write(&result.resource, "patched");
+    }
+    Ok(result.resource)
 }
 
 /// 409 when SCIM mutates the provider-owned raw-DN `external_id`; directory sync owns it.
@@ -792,17 +798,18 @@ pub(crate) async fn delete_user_record<R: Repository>(
             )
             .await?
             .ok_or(WriteError::PreconditionFailed)?;
-        Some(user.realm_id)
+        Some(user.resource.realm_id)
     } else if hard_delete {
         let user = state.repo.delete_scim_user(id, realm).await?;
         user.map(|u| u.realm_id)
     } else {
-        let user = write_user(state, id, None, realm, |mut user, _| {
+        let user = write_user(state, id, None, realm, |current, _| {
+            let mut user = current.clone();
             user.active = false;
-            Ok(user)
+            Ok(ScimMutation::Replace(user))
         })
         .await?;
-        Some(user.realm_id)
+        Some(user.resource.realm_id)
     };
     GLOBAL_EVENT_BUS.publish(Event {
         kind: EventKind::ScimProvisioned,
@@ -823,8 +830,8 @@ async fn write_user<R: Repository>(
     id: &str,
     expected: Option<Condition>,
     realm: Option<&str>,
-    transform: impl FnOnce(ScimUser, bool) -> WriteResult<ScimUser> + Send,
-) -> WriteResult<ScimUser> {
+    transform: impl FnOnce(&ScimUser, bool) -> WriteResult<ScimMutation<ScimUser>> + Send,
+) -> WriteResult<ScimMutationResult<ScimUser>> {
     let conditional = expected.is_some();
     let mut rejected = None;
     let rejection = &mut rejected;
@@ -840,7 +847,7 @@ async fn write_user<R: Repository>(
                 {
                     return Ok(ScimMutation::Reject);
                 }
-                write::replace_or_reject(transform(current.clone(), conditional), rejection)
+                write::mutation_or_reject(transform(current, conditional), rejection)
             }),
         )
         .await?;

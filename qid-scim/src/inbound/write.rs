@@ -76,13 +76,22 @@ impl IntoResponse for WriteError {
     }
 }
 
+/// Compare the final stored value, not individual operations or the wire projection.
+pub(super) fn patch_outcome<T: PartialEq>(current: &T, patched: T) -> ScimMutation<T> {
+    if *current == patched {
+        ScimMutation::Unchanged
+    } else {
+        ScimMutation::Replace(patched)
+    }
+}
+
 /// Retain protocol errors when rejecting a mutation under the storage lock.
-pub(super) fn replace_or_reject<T>(
-    value: WriteResult<T>,
+pub(super) fn mutation_or_reject<T>(
+    value: WriteResult<ScimMutation<T>>,
     rejection: &mut Option<WriteError>,
 ) -> QidResult<ScimMutation<T>> {
     match value {
-        Ok(value) => Ok(ScimMutation::Replace(value)),
+        Ok(value) => Ok(value),
         Err(WriteError::Other(error)) => Err(error),
         Err(error) => {
             *rejection = Some(error);

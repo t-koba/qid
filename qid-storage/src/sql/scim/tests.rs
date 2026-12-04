@@ -187,7 +187,12 @@ async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
     use serde_json::json;
 
     let file = tempfile::NamedTempFile::new().unwrap();
-    let url = format!("sqlite://{}", file.path().display());
+    let url = sqlx::ConnectOptions::to_url_lossy(
+        &sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(file.path())
+            .create_if_missing(true),
+    )
+    .to_string();
     let repo = super::SqlRepository::connect(&url).await.unwrap();
     let mut legacy = sqlx::migrate!("./migrations");
     legacy

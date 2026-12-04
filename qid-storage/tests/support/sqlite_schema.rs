@@ -3,20 +3,11 @@
 use qid_storage::SqlRepository;
 use std::path::{Path, PathBuf};
 
-static SCHEMA_TEMPLATE: tokio::sync::OnceCell<Vec<u8>> = tokio::sync::OnceCell::const_new();
+#[path = "sqlite_cleanup.rs"]
+mod sqlite_cleanup;
+pub use sqlite_cleanup::remove_sqlite_database_files;
 
-pub fn remove_sqlite_database_files(path: &Path) -> std::io::Result<()> {
-    for suffix in ["-wal", "-shm", "-journal", ""] {
-        let mut candidate = path.as_os_str().to_os_string();
-        candidate.push(suffix);
-        match std::fs::remove_file(PathBuf::from(candidate)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
+static SCHEMA_TEMPLATE: tokio::sync::OnceCell<Vec<u8>> = tokio::sync::OnceCell::const_new();
 
 /// Build one migrated schema in an owned temporary directory, then cache only its bytes.
 async fn schema_template_bytes() -> &'static [u8] {

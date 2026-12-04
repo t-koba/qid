@@ -18,20 +18,19 @@ use qid_core::{
 use crate::ENTERPRISE_USER_SCHEMA;
 
 /// RFC 9865 §4.2 opaque pagination cursor. The cursor encodes the
-/// index of the next page to return and a fingerprint of the filter so
-/// that cursors issued for one filter cannot be replayed against a
-/// different one. The cursor is HMAC-signed to prevent tampering.
+/// index of the next page and a fingerprint of the collection, resolved
+/// realm, and filter. The cursor is HMAC-signed to prevent tampering.
 /// Returns an internal error if the cursor MAC cannot be initialized.
 pub fn encode_cursor(
     secret: &[u8],
     start_index: usize,
     count: usize,
-    filter_fingerprint: &str,
+    scope_fingerprint: &str,
 ) -> QidResult<String> {
     let payload = serde_json::json!({
         "s": start_index,
         "c": count,
-        "f": filter_fingerprint,
+        "scope": scope_fingerprint,
         "v": SCIM_CURSOR_VERSION,
     });
     let body =
@@ -43,7 +42,7 @@ pub fn encode_cursor(
 pub fn decode_cursor(
     secret: &[u8],
     cursor: &str,
-    expected_filter_fingerprint: &str,
+    expected_scope_fingerprint: &str,
 ) -> Option<CursorState> {
     let body_and_tag = cursor.strip_prefix(SCIM_CURSOR_PREFIX)?;
     let (body, tag) = body_and_tag.split_once('.')?;
@@ -61,12 +60,12 @@ pub fn decode_cursor(
     if version != SCIM_CURSOR_VERSION {
         return None;
     }
-    let filter = value.get("f")?.as_str()?;
-    if filter != expected_filter_fingerprint {
+    if value.get("scope")?.as_str()? != expected_scope_fingerprint {
         return None;
     }
-    let start = value.get("s")?.as_u64()? as usize;
-    let count = value.get("c")?.as_u64()? as usize;
+    let start = usize::try_from(value.get("s")?.as_u64()?).ok()?;
+    start.checked_add(1)?; // The response presents this as a one-based startIndex.
+    let count = usize::try_from(value.get("c")?.as_u64()?).ok()?;
     Some(CursorState { start, count })
 }
 
@@ -75,8 +74,8 @@ pub struct CursorState {
     pub count: usize,
 }
 
-const SCIM_CURSOR_PREFIX: &str = "scim-cursor-v1-";
-const SCIM_CURSOR_VERSION: u64 = 1;
+const SCIM_CURSOR_PREFIX: &str = "scim-cursor-v2-";
+const SCIM_CURSOR_VERSION: u64 = 2;
 
 fn compute_scim_tag(secret: &[u8], domain: &[u8], body: &str) -> QidResult<String> {
     use hmac::{Hmac, Mac};
@@ -90,16 +89,16 @@ fn compute_scim_tag(secret: &[u8], domain: &[u8], body: &str) -> QidResult<Strin
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(result))
 }
 
-/// Produce a stable, collision-resistant fingerprint of the SCIM filter
-/// that was applied to a list query. The fingerprint is included in the
-/// pagination cursor so the server can reject a cursor that was issued
-/// for a different filter.
-pub fn filter_fingerprint(filter: Option<&str>) -> String {
+/// Fingerprint the cursor scope using byte lengths to separate its fields.
+pub fn cursor_scope_fingerprint(collection: &str, realm: &str, filter: Option<&str>) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
-    hasher.update(filter.unwrap_or("").as_bytes());
-    let digest = hasher.finalize();
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&digest[..16])
+    hasher.update([u8::from(filter.is_some())]);
+    for field in [collection, realm, filter.unwrap_or("")] {
+        hasher.update((field.len() as u64).to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hasher.finalize())
 }
 
 pub(crate) fn scim_user_response(

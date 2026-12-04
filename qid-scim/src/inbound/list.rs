@@ -1,6 +1,6 @@
 //! Shared cursor policy and list response shape for Users and Groups.
 use super::{ListQuery, MAX_LIST_RESULTS, users::scim_cursor_secret};
-use crate::response::{decode_cursor, encode_cursor, filter_fingerprint};
+use crate::response::{cursor_scope_fingerprint, decode_cursor, encode_cursor};
 use axum::Json;
 use axum::response::{IntoResponse, Response};
 use qid_core::{
@@ -13,25 +13,25 @@ pub(super) struct Pagination {
     pub start: usize,
     pub count: usize,
     secret: String,
-    fingerprint: String,
+    scope: String,
 }
 
 impl Pagination {
     pub fn new<R: Repository>(
         state: &SharedState<R>,
+        collection: &str,
         realm: &str,
         query: &ListQuery,
     ) -> QidResult<Self> {
         let secret = scim_cursor_secret(state, realm)?;
-        let fingerprint = filter_fingerprint(query.filter.as_deref());
+        let scope = cursor_scope_fingerprint(collection, realm, query.filter.as_deref());
         // RFC 9865 §4.2: cursors take precedence over startIndex/count.
         let (start, count) = if let Some(cursor) = query.cursor.as_deref() {
-            let cursor =
-                decode_cursor(secret.as_bytes(), cursor, &fingerprint).ok_or_else(|| {
-                    QidError::BadRequest {
-                        message: "invalid or expired SCIM pagination cursor".to_string(),
-                    }
-                })?;
+            let cursor = decode_cursor(secret.as_bytes(), cursor, &scope).ok_or_else(|| {
+                QidError::BadRequest {
+                    message: "invalid or expired SCIM pagination cursor".to_string(),
+                }
+            })?;
             (cursor.start, cursor.count.min(MAX_LIST_RESULTS))
         } else {
             (
@@ -43,7 +43,7 @@ impl Pagination {
             start,
             count,
             secret,
-            fingerprint,
+            scope,
         })
     }
 
@@ -60,11 +60,11 @@ impl Pagination {
             && let Some(next) = next
             && next < total
         {
-            let cursor =
-                match encode_cursor(self.secret.as_bytes(), next, self.count, &self.fingerprint) {
-                    Ok(cursor) => cursor,
-                    Err(error) => return qid_http::error_response(error),
-                };
+            let cursor = match encode_cursor(self.secret.as_bytes(), next, self.count, &self.scope)
+            {
+                Ok(cursor) => cursor,
+                Err(error) => return qid_http::error_response(error),
+            };
             body["nextCursor"] = serde_json::Value::String(cursor);
         }
         Json(body).into_response()

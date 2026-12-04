@@ -648,9 +648,10 @@ term from matching. If all terms are false, there are no matches. Every term
 is validated. Malformed or wrong-typed custom literals (including any custom
 `ne`), unknown attributes, mixed `and`/`or`, `not` and other unsupported
 operators, parentheses for grouping, and list value paths return HTTP 400.
-Filtering does not change response projection, and cursors remain bound to the
-original filter. This is a limited subset, not general SCIM
-filter conformance.
+Filtering does not change response projection. A cursor can only continue a list
+for the original collection (`Users` or `Groups`), resolved realm, and filter.
+Older, unscoped cursors return HTTP 400; restart pagination without a cursor.
+This is a limited subset, not general SCIM filter conformance.
 
 On User GET and list, `attributes` and `excludedAttributes` select custom
 attributes by qualified name or whole extension URN; they do not change the

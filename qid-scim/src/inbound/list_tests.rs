@@ -8,7 +8,7 @@ async fn response_omits_next_cursor_for_overflow_zero_count_and_past_end() {
             start,
             count,
             secret: "test-secret".to_string(),
-            fingerprint: "filter".to_string(),
+            scope: "scope".to_string(),
         }
         .response(total, Vec::new());
         let bytes = response
@@ -24,4 +24,24 @@ async fn response_omits_next_cursor_for_overflow_zero_count_and_past_end() {
             "unexpected cursor for start={start}, count={count}, total={total}"
         );
     }
+}
+
+#[test]
+fn cursor_scope_keeps_field_boundaries() {
+    assert_ne!(
+        cursor_scope_fingerprint("Users", "corp:", Some("externalId pr")),
+        cursor_scope_fingerprint("Users", "corp", Some(":externalId pr")),
+    );
+    assert_ne!(
+        cursor_scope_fingerprint("Users", "corp", None),
+        cursor_scope_fingerprint("Users", "corp", Some("")),
+    );
+}
+
+#[test]
+fn cursor_rejects_offset_without_representable_start_index() {
+    let secret = b"test-secret";
+    let scope = cursor_scope_fingerprint("Users", "corp", None);
+    let cursor = encode_cursor(secret, usize::MAX, 1, &scope).expect("encode cursor");
+    assert!(decode_cursor(secret, &cursor, &scope).is_none());
 }

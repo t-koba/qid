@@ -33,7 +33,7 @@ pub(crate) async fn list_users<R: Repository>(
 ) -> impl IntoResponse {
     metrics::counter!("qid_scim_operations_total", "operation" => "list_users").increment(1);
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
-    let pagination = match super::list::Pagination::new(&state, &realm, &query) {
+    let pagination = match super::list::Pagination::new(&state, "Users", &realm, &query) {
         Ok(value) => value,
         Err(error) => return qid_http::error_response(error),
     };

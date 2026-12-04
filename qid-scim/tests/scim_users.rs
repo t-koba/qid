@@ -122,6 +122,7 @@ fn scim_test_config() -> qid_core::config::QidConfig {
         Some("0123456789abcdef0123456789abcdef".to_string());
     config.realms[0].protocols.scim.event_callback_allowed_hosts =
         vec!["events.example.com".into()];
+    // Both realms intentionally use the same key to exercise cursor scope binding.
     let mut other = config.realms[0].clone();
     other.id = "other".into();
     config.realms.push(other);
@@ -356,6 +357,79 @@ async fn scim_users_support_external_id_filter_and_pagination() {
         .unwrap();
     let unsupported_response = app.oneshot(unsupported_request).await.unwrap();
     assert_eq!(unsupported_response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn scim_pagination_cursor_is_bound_to_collection_resolved_realm_and_filter() {
+    let (app, repo, path) = setup_with_store().await;
+    for (realm, name) in [("corp", "alice"), ("corp", "bob"), ("other", "carol")] {
+        let response = realm_request(
+            &app,
+            Method::POST,
+            "Users",
+            realm,
+            serde_json::json!({"userName": name, "externalId": name}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    let filter = "externalId%20pr"; // Valid for both Users and Groups.
+    let first = get_json(
+        &app,
+        &format!("/scim/v2/Users?realm=corp&filter={filter}&startIndex=1&count=1"),
+        Some("corp"),
+    )
+    .await;
+    assert_eq!(first["totalResults"], 2);
+    assert_eq!(first["startIndex"], 1);
+    assert_eq!(first["itemsPerPage"], 1);
+    let cursor = first["nextCursor"]
+        .as_str()
+        .expect("cursor for second page");
+
+    // The authenticated realm overrides the query realm. The cursor overrides both index parameters.
+    let next = get_json(
+        &app,
+        &format!("/scim/v2/Users?realm=other&filter={filter}&cursor={cursor}&startIndex=1&count=0"),
+        Some("corp"),
+    )
+    .await;
+    let indexed = get_json(
+        &app,
+        &format!("/scim/v2/Users?realm=corp&filter={filter}&startIndex=2&count=1"),
+        Some("corp"),
+    )
+    .await;
+    assert_eq!(next, indexed);
+    assert_eq!(next["startIndex"], 2);
+    assert_eq!(next["itemsPerPage"], 1);
+    assert_ne!(first["Resources"][0]["id"], next["Resources"][0]["id"]);
+    assert!(next.get("nextCursor").is_none());
+
+    let mut statuses = Vec::new();
+    for (resource, realm, filter) in [
+        ("Groups", "corp", filter),
+        ("Users", "other", filter),
+        ("Users", "corp", "externalId%20eq%20%22alice%22"),
+    ] {
+        let response = realm_request(
+            &app,
+            Method::GET,
+            &format!("{resource}?realm=corp&filter={filter}&cursor={cursor}&startIndex=2&count=1"),
+            realm,
+            serde_json::json!({}),
+        )
+        .await;
+        statuses.push(response.status());
+    }
+    drop((app, repo));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    assert_eq!(
+        statuses,
+        [StatusCode::BAD_REQUEST; 3],
+        "cursor replay must fail across collection, resolved realm (even with equal keys), and filter"
+    );
 }
 
 #[tokio::test]

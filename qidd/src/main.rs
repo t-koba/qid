@@ -924,6 +924,30 @@ fn merge_optional_protocol_routes(
     app
 }
 
+fn scim_scope_denial(
+    method: &axum::http::Method,
+    path: &str,
+    scopes: &HashSet<&str>,
+) -> Option<&'static str> {
+    let has_scim = scopes.contains("scim");
+    let path = path.trim_end_matches('/');
+    // SearchRequest uses POST for a read; all other POST operations mutate.
+    let is_search_post = method.as_str() == "POST"
+        && (path.ends_with("/Users/.search") || path.ends_with("/Groups/.search"));
+    let write_operation =
+        !is_search_post && matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
+
+    if !has_scim && !scopes.contains("scim.read") && !scopes.contains("scim.write") {
+        Some("SCIM requires scim scope")
+    } else if write_operation && !(has_scim || scopes.contains("scim.write")) {
+        Some("SCIM write requests require scim.write scope")
+    } else if !(write_operation || has_scim || scopes.contains("scim.read")) {
+        Some("SCIM read requests require scim.read scope")
+    } else {
+        None
+    }
+}
+
 async fn scim_resource_server_auth(
     State(state): State<AppState>,
     mut request: axum::http::Request<axum::body::Body>,
@@ -970,31 +994,10 @@ async fn scim_resource_server_auth(
         .scope
         .split_whitespace()
         .collect::<std::collections::HashSet<_>>();
-    if !scopes.contains("scim") && !scopes.contains("scim.read") && !scopes.contains("scim.write") {
+    if let Some(message) = scim_scope_denial(&method, request.uri().path(), &scopes) {
         return Err(qid_http::error_response(
             qid_core::error::QidError::Unauthorized {
-                message: "SCIM requires scim scope".to_string(),
-            },
-        ));
-    }
-    let write_method = matches!(
-        method,
-        axum::http::Method::POST
-            | axum::http::Method::PUT
-            | axum::http::Method::PATCH
-            | axum::http::Method::DELETE
-    );
-    if write_method && !(scopes.contains("scim") || scopes.contains("scim.write")) {
-        return Err(qid_http::error_response(
-            qid_core::error::QidError::Unauthorized {
-                message: "SCIM write requests require scim.write scope".to_string(),
-            },
-        ));
-    }
-    if !(write_method || scopes.contains("scim") || scopes.contains("scim.read")) {
-        return Err(qid_http::error_response(
-            qid_core::error::QidError::Unauthorized {
-                message: "SCIM read requests require scim.read scope".to_string(),
+                message: message.to_string(),
             },
         ));
     }
@@ -1873,6 +1876,42 @@ mod tests {
             .prefix(&format!("qid-qidd-{name}-"))
             .tempdir()
             .expect("temporary state directory")
+    }
+
+    #[test]
+    fn scim_search_post_uses_read_scope_while_create_post_uses_write_scope() {
+        let read = HashSet::from(["scim.read"]);
+        let write = HashSet::from(["scim.write"]);
+        let general = HashSet::from(["scim"]);
+
+        assert_eq!(
+            scim_scope_denial(&axum::http::Method::POST, "/scim/v2/Users/.search", &read,),
+            None
+        );
+        assert_eq!(
+            scim_scope_denial(&axum::http::Method::POST, "/scim/v2/Groups/.search", &read,),
+            None
+        );
+        assert_eq!(
+            scim_scope_denial(&axum::http::Method::POST, "/scim/v2/Users/.search", &write,),
+            Some("SCIM read requests require scim.read scope")
+        );
+        assert_eq!(
+            scim_scope_denial(&axum::http::Method::POST, "/scim/v2/Users", &read),
+            Some("SCIM write requests require scim.write scope")
+        );
+        assert_eq!(
+            scim_scope_denial(&axum::http::Method::POST, "/scim/v2/Users", &write),
+            None
+        );
+        assert_eq!(
+            scim_scope_denial(
+                &axum::http::Method::POST,
+                "/scim/v2/Users/.search",
+                &general,
+            ),
+            None
+        );
     }
 
     fn configure_policy_bundle(config: &mut QidConfig, state_dir: &Path, mode: &str) {

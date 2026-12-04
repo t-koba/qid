@@ -5107,6 +5107,130 @@ async fn scim_start_index_wire_name_pages_users_and_groups() {
     }
 }
 
+const SEARCH_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:SearchRequest";
+
+async fn post_search(app: &Router, path: &str, body: String) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::post(format!("/scim/v2/{path}"))
+                .header("Content-Type", "application/scim+json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn assert_search_pages(app: &Router, resource: &str, filter: &str) {
+    use serde_json::json;
+
+    let path = format!("{resource}/.search");
+    let unfiltered = json!({"schemas": [SEARCH_SCHEMA]});
+    let mut filtered = json!({"schemas": [SEARCH_SCHEMA], "filter": filter, "count": 1});
+    let unfiltered_page = post_search(app, &path, unfiltered.to_string()).await;
+    assert_eq!(unfiltered_page.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(unfiltered_page).await,
+        get_json(app, &format!("/scim/v2/{resource}"), None).await
+    );
+
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("filter", filter)
+        .append_pair("count", "1")
+        .finish();
+    let list_uri = format!("/scim/v2/{resource}?{query}");
+    let first = post_search(app, &path, filtered.to_string()).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first = response_json(first).await;
+    assert_eq!(first, get_json(app, &list_uri, None).await);
+    let cursor = first["nextCursor"].as_str().unwrap();
+    let next_page = format!("{path}?realm=corp&cursor={cursor}");
+    let second = get_json(app, &format!("{list_uri}&startIndex=2"), None).await;
+    filtered["startIndex"] = json!(2);
+    let indexed = post_search(app, &path, filtered.to_string()).await;
+    assert_eq!(indexed.status(), StatusCode::OK);
+    assert_eq!(response_json(indexed).await, second);
+    // The cursor's index and count take precedence over those in the body.
+    filtered["startIndex"] = json!(1);
+    filtered["count"] = json!(0);
+    let continued = post_search(app, &next_page, filtered.to_string()).await;
+    assert_eq!(continued.status(), StatusCode::OK);
+    assert_eq!(response_json(continued).await, second);
+
+    let other_collection = if resource == "Users" {
+        "Groups"
+    } else {
+        "Users"
+    };
+    for (path, body) in [
+        (next_page, &unfiltered),
+        (format!("{path}?realm=other&cursor={cursor}"), &filtered),
+        (
+            format!("{other_collection}/.search?cursor={cursor}"),
+            &filtered,
+        ),
+    ] {
+        let rejected = post_search(app, &path, body.to_string()).await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST, "{path}");
+    }
+    let foreign = format!("{path}?realm=other");
+    filtered["count"] = json!(1);
+    let by_query = post_search(app, &foreign, filtered.to_string()).await;
+    assert_eq!(by_query.status(), StatusCode::OK);
+    let by_query = response_json(by_query).await;
+    assert_eq!(by_query["totalResults"], 1);
+    assert_eq!(by_query["Resources"][0]["id"], "b");
+    let by_context = realm_request(app, Method::POST, &foreign, "corp", filtered).await;
+    assert_eq!(by_context.status(), StatusCode::OK);
+    assert_eq!(response_json(by_context).await, first);
+
+    let mut invalid = vec![
+        "{".into(),
+        json!([[SEARCH_SCHEMA], filter, 1, 1]).to_string(),
+        "{}".into(),
+        json!({"schemas": "wrong"}).to_string(),
+        json!({"schemas": [SEARCH_SCHEMA.to_ascii_lowercase()]}).to_string(),
+        json!({"schemas": [SEARCH_SCHEMA, "urn:example:extra"]}).to_string(),
+        format!(r#"{{"schemas":["{SEARCH_SCHEMA}"],"count":1,"count":2}}"#),
+    ];
+    for (field, value) in [
+        ("realm", json!("corp")),
+        ("cursor", json!(cursor)),
+        ("sortBy", json!("id")),
+        ("attributes", json!(["id"])),
+        ("excludedAttributes", json!(["id"])),
+        ("start_index", json!(2)),
+        ("startIndex", json!("2")),
+        ("count", json!(-1)),
+        ("filter", json!(null)),
+        (
+            "filter",
+            json!(format!("{filter}{}", " ".repeat(2049 - filter.len()))),
+        ),
+    ] {
+        let mut body = unfiltered.clone();
+        body[field] = value;
+        invalid.push(body.to_string());
+    }
+    for body in invalid {
+        let rejected = post_search(app, &path, body.clone()).await;
+        assert_eq!(
+            rejected.status(),
+            StatusCode::BAD_REQUEST,
+            "{resource}: {body}"
+        );
+    }
+    for parameter in ["sortBy=id", "attributes=id", "filter=userName%20pr"] {
+        let rejected =
+            post_search(app, &format!("{path}?{parameter}"), unfiltered.to_string()).await;
+        assert_eq!(
+            rejected.status(),
+            StatusCode::BAD_REQUEST,
+            "{resource}: {parameter}"
+        );
+    }
+}
+
 async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
     use qid_core::models::{ScimGroup, ScimUser};
     use serde_json::json;
@@ -5188,6 +5312,7 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
         } else {
             r#"displayName eq "Group-a" or (externalId eq "" and not (externalId eq true or displayName eq "Group-c"))"#
         };
+        assert_search_pages(&app, resource, grouped).await;
         let contains = if resource == "Users" {
             r#"userName co "er-a" or enterprise.department Co "and Development" or externalId co false"#
         } else {
@@ -5848,6 +5973,21 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         json!(exact)
     );
     let multi = format!("{SCHEMA}:Badges eQ {}", json!(exact));
+    let search_filter = format!("({scalar}) and {SCHEMA}:Rank ge 18446744073709551615");
+    let found = post_search(
+        &app,
+        "Users/.search",
+        json!({"schemas": [SEARCH_SCHEMA], "filter": search_filter}).to_string(),
+    )
+    .await;
+    assert_eq!(found.status(), StatusCode::OK);
+    let found = response_json(found).await;
+    assert_eq!(found["totalResults"], 2);
+    assert_eq!(
+        found,
+        request(&app, "corp", &search_filter, &[], StatusCode::OK).await
+    );
+
     for filter in [&scalar, &multi] {
         let list = request(&app, "corp", filter, &[("realm", "other")], StatusCode::OK).await;
         assert_eq!(list["totalResults"], 2);

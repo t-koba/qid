@@ -250,7 +250,9 @@ For policy bundles:
 
 SCIM routes require bearer tokens with `scim`, `scim.read`, or `scim.write`.
 
-Write methods require `scim` or `scim.write`. Read methods require `scim` or `scim.read`.
+Write operations require `scim` or `scim.write`; read operations require `scim`
+or `scim.read`. The Users and Groups `/.search` endpoints use POST but remain
+read-only, so they require the read scope.
 
 The token must be bound to a configured OAuth resource server that allows SCIM scopes through audience or resource indicators.
 

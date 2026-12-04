@@ -90,6 +90,10 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
             get(inbound::list_users::<R>).post(inbound::create_user::<R>),
         )
         .route(
+            &scim_path(&base_path, "/Users/.search"),
+            post(inbound::search_users::<R>),
+        )
+        .route(
             &scim_path(&base_path, "/Users/:id"),
             get(inbound::get_user::<R>)
                 .put(inbound::replace_user::<R>)
@@ -99,6 +103,10 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
         .route(
             &scim_path(&base_path, "/Groups"),
             get(inbound::list_groups::<R>).post(inbound::create_group::<R>),
+        )
+        .route(
+            &scim_path(&base_path, "/Groups/.search"),
+            post(inbound::search_groups::<R>),
         )
         .route(
             &scim_path(&base_path, "/Groups/:id"),
@@ -131,8 +139,8 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
 
 // JsonObject rejects duplicate members but intentionally reads the body bytes
 // itself, so the media-type check formerly supplied by axum's Json extractor
-// must be restored at the SCIM boundary. Only state-changing methods carry a
-// JSON body here.
+// must be restored at the SCIM boundary. All POST/PUT/PATCH endpoints carry
+// JSON bodies, including the read-only SearchRequest endpoints.
 async fn require_json_media_type(request: Request, next: Next) -> Response {
     if matches!(
         *request.method(),

@@ -465,8 +465,10 @@ SCIM base path defaults to `/scim/v2` and can be configured per realm.
 | `GET` | `<base>/ResourceTypes` | List resource type definitions for the authenticated realm. |
 | `GET` | `<base>/ResourceTypes/{id}` | Get one resource type by its advertised ID, such as `User`. |
 | `GET, POST` | `<base>/Users` | List/create users. |
+| `POST` | `<base>/Users/.search` | List users with a JSON SearchRequest. |
 | `GET, PUT, PATCH, DELETE` | `<base>/Users/:id` | User resource. |
 | `GET, POST` | `<base>/Groups` | List/create groups. |
+| `POST` | `<base>/Groups/.search` | List groups with a JSON SearchRequest. |
 | `GET, PUT, PATCH, DELETE` | `<base>/Groups/:id` | Group resource. |
 | `POST` | `<base>/Bulk` | Bulk operation. |
 | `GET, POST` | `<base>/Devices` | SCIM Device resource. |
@@ -477,7 +479,8 @@ SCIM base path defaults to `/scim/v2` and can be configured per realm.
 Groups accept optional string `externalId` on create, Bulk create, PUT and PATCH add/replace/remove, return it when assigned, and include it in ETags. PUT omission clears it. Group lists support realm-scoped `externalId eq` and `displayName eq` filters. `externalId` is not unique; outbound lookup rejects ambiguous matches rather than falling back to a name. qid-to-qid group sync uses the source group ID as the target externalId, so repeat syncs reconcile the same target group. Legacy groups without it remain valid.
 
 SCIM routes require a bearer token. Reads require `scim` or `scim.read`; writes
-require `scim` or `scim.write`.
+require `scim` or `scim.write`. Users and Groups `/.search` endpoints are
+read-only POST operations and require the read scope.
 
 Discovery lookups return the same object as the corresponding collection entry.
 Use the schema URI exactly as advertised, encoded as one path segment (for
@@ -593,16 +596,39 @@ Profile.
 
 ### List filtering
 
-`GET <base>/Users` and `GET <base>/Groups` accept Boolean expressions over
-the supported predicates. Combine predicates with `and` and `or` (with spaces
-on both sides), group expressions with parentheses, and negate a parenthesized
-expression with `not (FILTER)`. Mixed `and` and `or` use precedence `not` >
+The Users and Groups collections accept the same filters on `GET <base>/Users`,
+`GET <base>/Groups`, and the corresponding `POST <base>/Users/.search` and
+`POST <base>/Groups/.search` endpoints. On GET, URL-encode the `filter` query
+parameter. On POST, send a JSON object, for example:
+
+```json
+{
+  "schemas": ["urn:ietf:params:scim:api:messages:2.0:SearchRequest"],
+  "filter": "externalId pr",
+  "startIndex": 1,
+  "count": 25
+}
+```
+
+The `schemas` array must contain exactly this one URN. The only optional body
+fields are `filter` (string), `startIndex` and `count` (non-negative integers).
+Malformed bodies, invalid schemas, unknown body fields, and query parameters
+other than `realm` and `cursor` return HTTP 400. Sorting and attribute selection
+are not supported on `.search`; it uses the default list projection. `realm`
+remains a query parameter, with the authenticated realm taking precedence. Pass
+the response's `nextCursor` as `cursor` in the URL and repeat the same filter in
+the body to continue.
+
+List filters accept Boolean expressions over the supported predicates. Combine
+predicates with `and` and `or` (with spaces on both sides), group expressions
+with parentheses, and negate a parenthesized expression with `not (FILTER)`.
+Mixed `and` and `or` use precedence `not` >
 `and` > `or`. Attribute names, comparison operators, and logical tokens are
 case-insensitive. For example,
 `active eq true and (externalId pr or userName sw "ops-")` matches active Users
 that have a non-empty external ID or a user name starting with `ops-`.
 Operator words and parentheses inside quoted values are literal text. The
-entire filter is limited to 2048 bytes. URL-encode the `filter` parameter.
+entire decoded filter string is limited to 2048 bytes.
 
 The built-in scalar attributes below support `eq`, `ne`, and `pr`. The
 substring operators `co`, `sw`, and `ew` apply to the built-in string
@@ -630,7 +656,7 @@ case-sensitive, without Unicode normalization or wildcards. For example,
 empty stored strings never match; an empty search literal matches only
 non-empty stored strings.
 
-`GET <base>/Users` also supports `eq`, `ne`, and `pr` on flat custom attributes,
+User lists also support `eq`, `ne`, and `pr` on flat custom attributes,
 for example `urn:example:scim:schemas:Profile:staffCode pr`. Custom `string`
 attributes also support `co`, `sw`, and `ew`. Custom `integer` and `decimal`
 attributes also support `gt`, `ge`, `lt`, and `le`,
@@ -681,14 +707,17 @@ Every predicate is validated even if it cannot affect the result. Malformed
 expressions or literals, wrong-typed custom literals, unsupported operators,
 unknown attributes, complex attributes, and list value paths return HTTP 400.
 The grouping syntax applies only to list filters, not PATCH selectors.
-Filtering does not change response projection. A cursor can only continue a list
-for the original collection (`Users` or `Groups`), resolved realm, and filter.
+Filtering does not change response projection. Lists return `totalResults`
+before paging, with `startIndex` defaulting to 1 and `count` defaulting to 100
+and capped at 200. The cursor takes precedence over both values and can only
+continue a list for the original collection (`Users` or `Groups`), resolved
+realm, and filter.
 Older, unscoped cursors return HTTP 400; restart pagination without a cursor.
 This is a limited subset, not general SCIM filter conformance.
 
-On User GET and list, `attributes` and `excludedAttributes` select custom
-attributes by qualified name or whole extension URN; they do not change the
-built-in User fields. `always` is returned regardless of selection, `never`
+On User GET (single resource or list), `attributes` and `excludedAttributes`
+select custom attributes by qualified name or whole extension URN; they do not
+change the built-in User fields. `always` is returned regardless of selection, `never`
 and `writeOnly` are not returned, and `request` requires selection on reads or
 an explicit write of that attribute. Returned extensions appear under their
 URNs and in `schemas`. An opaque resource version covers all stored custom

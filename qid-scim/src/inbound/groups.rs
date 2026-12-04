@@ -1,8 +1,9 @@
+use super::list::{Pagination, SearchQuery, SearchRequest};
 use super::write::{self, Condition, WriteError, WriteResult};
 use axum::{
     extract::{Extension, Path, Query, State},
     http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use qid_core::{
     error::QidResult, models::ScimGroup, state::SharedState, tenant::RealmId, web::JsonObject,
@@ -21,9 +22,30 @@ pub(crate) async fn list_groups<R: Repository>(
     context: Option<Extension<ScimRequestContext>>,
     Query(query): Query<ListQuery>,
 ) -> impl IntoResponse {
+    groups(&state, context, query).await
+}
+
+pub(crate) async fn search_groups<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+    context: Option<Extension<ScimRequestContext>>,
+    Query(query): Query<SearchQuery>,
+    JsonObject(body): JsonObject<SearchRequest>,
+) -> Response {
+    let query = match body.into_list(query) {
+        Ok(query) => query,
+        Err(error) => return qid_http::error_response(error),
+    };
+    groups(&state, context, query).await
+}
+
+async fn groups<R: Repository>(
+    state: &SharedState<R>,
+    context: Option<Extension<ScimRequestContext>>,
+    query: ListQuery,
+) -> Response {
     metrics::counter!("qid_scim_operations_total", "operation" => "list_groups").increment(1);
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
-    let pagination = match super::list::Pagination::new(&state, "Groups", &realm, &query) {
+    let pagination = match Pagination::new(state, "Groups", &realm, &query) {
         Ok(value) => value,
         Err(error) => return qid_http::error_response(error),
     };

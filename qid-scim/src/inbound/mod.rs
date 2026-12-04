@@ -22,12 +22,14 @@ mod write;
 
 pub(crate) use bulk::bulk;
 pub(crate) use groups::{
-    create_group, delete_group, get_group, list_groups, patch_group, replace_group,
+    create_group, delete_group, get_group, list_groups, patch_group, replace_group, search_groups,
 };
 pub(crate) use schemas::{
     get_resource_type, get_schema, resource_types, schemas, service_provider_config,
 };
-pub(crate) use users::{create_user, delete_user, get_user, list_users, patch_user, replace_user};
+pub(crate) use users::{
+    create_user, delete_user, get_user, list_users, patch_user, replace_user, search_users,
+};
 
 use qid_core::error::QidError;
 use serde::Deserialize;

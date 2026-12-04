@@ -1,9 +1,10 @@
 use super::custom::{self, Projection};
+use super::list::{Pagination, SearchQuery, SearchRequest};
 use super::write::{self, Condition, WriteError, WriteResult};
 use axum::{
     extract::{Extension, Path, Query, State},
     http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use qid_core::{
     error::{QidError, QidResult},
@@ -31,15 +32,37 @@ pub(crate) async fn list_users<R: Repository>(
     Query(query): Query<ListQuery>,
     Query(projection): Query<Projection>,
 ) -> impl IntoResponse {
+    users(&state, context, query, projection).await
+}
+
+pub(crate) async fn search_users<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+    context: Option<Extension<ScimRequestContext>>,
+    Query(query): Query<SearchQuery>,
+    JsonObject(body): JsonObject<SearchRequest>,
+) -> Response {
+    let query = match body.into_list(query) {
+        Ok(query) => query,
+        Err(error) => return qid_http::error_response(error),
+    };
+    users(&state, context, query, Projection::default()).await
+}
+
+async fn users<R: Repository>(
+    state: &SharedState<R>,
+    context: Option<Extension<ScimRequestContext>>,
+    query: ListQuery,
+    projection: Projection,
+) -> Response {
     metrics::counter!("qid_scim_operations_total", "operation" => "list_users").increment(1);
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
-    let pagination = match super::list::Pagination::new(&state, "Users", &realm, &query) {
+    let pagination = match Pagination::new(state, "Users", &realm, &query) {
         Ok(value) => value,
         Err(error) => return qid_http::error_response(error),
     };
     let (start, count) = (pagination.start, pagination.count);
     let realm_id = RealmId(realm);
-    let protocol = custom::protocol(&state, &realm_id.0);
+    let protocol = custom::protocol(state, &realm_id.0);
     let (total, page) = if let Some(filter) = query.filter.as_deref() {
         let schemas = protocol.map_or(&[][..], |scim| scim.custom_schemas.as_slice());
         let filter = match filter::parse_user_filter(filter, schemas) {

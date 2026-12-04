@@ -1,5 +1,5 @@
-//! Shared cursor policy and list response shape for Users and Groups.
-use super::{ListQuery, MAX_LIST_RESULTS, users::scim_cursor_secret};
+//! Shared SearchRequest, pagination, and list responses for Users and Groups.
+use super::{ListQuery, MAX_LIST_RESULTS, default_realm, users::scim_cursor_secret};
 use crate::response::{cursor_scope_fingerprint, decode_cursor, encode_cursor};
 use axum::Json;
 use axum::response::{IntoResponse, Response};
@@ -8,6 +8,53 @@ use qid_core::{
     state::SharedState,
 };
 use qid_storage::Repository;
+use serde::{Deserialize, Deserializer};
+
+const SEARCH_REQUEST_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:SearchRequest";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SearchQuery {
+    #[serde(default = "default_realm")]
+    realm: String,
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct SearchRequest {
+    schemas: Vec<String>,
+    #[serde(default, deserialize_with = "present")]
+    filter: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    start_index: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    count: Option<usize>,
+}
+
+// Optional fields may be omitted, but a supplied value must have the declared type.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    value: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(value).map(Some)
+}
+
+impl SearchRequest {
+    pub(super) fn into_list(self, query: SearchQuery) -> QidResult<ListQuery> {
+        if self.schemas != [SEARCH_REQUEST_SCHEMA] {
+            return Err(QidError::BadRequest {
+                message: format!("schemas must contain exactly {SEARCH_REQUEST_SCHEMA}"),
+            });
+        }
+        Ok(ListQuery {
+            realm: query.realm,
+            cursor: query.cursor,
+            filter: self.filter,
+            start_index: self.start_index,
+            count: self.count,
+        })
+    }
+}
 
 pub(super) struct Pagination {
     pub start: usize,

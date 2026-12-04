@@ -33,7 +33,10 @@ pub fn parse_eq_filter<'a>(
     allowed_attributes: &[&str],
 ) -> QidResult<EqFilter<'a>> {
     let (attribute, value) = parse_eq_filter_with(filter, |attribute| {
-        allowed_attributes.contains(&attribute).then_some(attribute)
+        allowed_attributes
+            .iter()
+            .any(|allowed| attribute.eq_ignore_ascii_case(allowed))
+            .then_some(attribute)
     })?;
     Ok(EqFilter { attribute, value })
 }
@@ -131,9 +134,13 @@ fn unsupported_attribute(attribute: &str) -> QidError {
 // Only list filters call this, with built-in attribute resolvers. Equality-only
 // callers (including PATCH selectors) still reject the operator.
 fn parse_presence<A>(filter: &str, field: impl FnOnce(&str) -> Option<A>) -> QidResult<Option<A>> {
-    let Some((attribute, "pr")) = filter.trim().split_once(' ') else {
+    let mut tokens = filter.trim().split_ascii_whitespace();
+    let (Some(attribute), Some(operator)) = (tokens.next(), tokens.next()) else {
         return Ok(None);
     };
+    if !operator.eq_ignore_ascii_case("pr") || tokens.next().is_some() {
+        return Ok(None);
+    }
     field(attribute)
         .map(Some)
         .ok_or_else(|| unsupported_attribute(attribute))
@@ -144,25 +151,33 @@ fn split_eq_filter<'a, A>(
     field: impl FnOnce(&'a str) -> Option<A>,
 ) -> QidResult<(A, &'a str)> {
     check_filter_length(filter)?;
+    let filter = filter.trim();
     let unquoted = without_quoted_values(filter);
     for op in &[
         " and ", " or ", " pr", " lt ", " gt ", " le ", " ge ", " ne ",
     ] {
-        if unquoted.contains(op) {
+        if find_ascii_case_insensitive(&unquoted, op).is_some() {
             return Err(QidError::BadRequest {
                 message: format!("unsupported SCIM filter operator: {op}"),
             });
         }
     }
-    let (attribute, value) =
-        filter
-            .trim()
-            .split_once(" eq ")
-            .ok_or_else(|| QidError::BadRequest {
-                message: "unsupported SCIM filter".to_string(),
-            })?;
+    let separator = " eq ";
+    let index =
+        find_ascii_case_insensitive(&unquoted, separator).ok_or_else(|| QidError::BadRequest {
+            message: "unsupported SCIM filter".to_string(),
+        })?;
+    let attribute = filter[..index].trim();
+    let value = filter[index + separator.len()..].trim();
     let field = field(attribute).ok_or_else(|| unsupported_attribute(attribute))?;
-    Ok((field, value.trim()))
+    Ok((field, value))
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 /// Mask quoted values without changing byte offsets or introducing spaces
@@ -221,26 +236,33 @@ enum UserField<'a> {
 
 fn user_attribute(attribute: &str) -> Option<ScimUserAttribute> {
     use ScimEnterpriseAttribute::*;
-    Some(match attribute {
-        "userName" => ScimUserAttribute::UserName,
-        "externalId" => ScimUserAttribute::ExternalId,
-        "active" => ScimUserAttribute::Active,
-        _ => {
-            let key = attribute
-                .strip_prefix("enterprise.")
-                .or_else(|| attribute.strip_prefix(ENTERPRISE_USER_SCHEMA_FILTER_PREFIX))?;
-            let field = [
-                Department,
-                EmployeeNumber,
-                CostCenter,
-                Organization,
-                Division,
-            ]
-            .into_iter()
-            .find(|field| field.key() == key)?;
-            ScimUserAttribute::Enterprise(field)
-        }
+    Some(if attribute.eq_ignore_ascii_case("userName") {
+        ScimUserAttribute::UserName
+    } else if attribute.eq_ignore_ascii_case("externalId") {
+        ScimUserAttribute::ExternalId
+    } else if attribute.eq_ignore_ascii_case("active") {
+        ScimUserAttribute::Active
+    } else {
+        let key = strip_prefix_ascii_case(attribute, "enterprise.")
+            .or_else(|| strip_prefix_ascii_case(attribute, ENTERPRISE_USER_SCHEMA_FILTER_PREFIX))?;
+        let field = [
+            Department,
+            EmployeeNumber,
+            CostCenter,
+            Organization,
+            Division,
+        ]
+        .into_iter()
+        .find(|field| field.key().eq_ignore_ascii_case(key))?;
+        ScimUserAttribute::Enterprise(field)
     })
+}
+
+fn strip_prefix_ascii_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    value
+        .get(..prefix.len())
+        .filter(|candidate| candidate.eq_ignore_ascii_case(prefix))
+        .map(|_| &value[prefix.len()..])
 }
 
 /// Validate the entire conjunction even if a wrong-typed built-in value means
@@ -255,13 +277,17 @@ fn parse_list_filter<T>(
     let mut start = 0;
     let mut predicates = Vec::new();
     let mut can_match = true;
-    for masked in unquoted.split(SEPARATOR) {
-        let end = start + masked.len();
+    while let Some(relative) = find_ascii_case_insensitive(&unquoted[start..], SEPARATOR) {
+        let end = start + relative;
         match parse_atom(&filter[start..end])? {
             Some(predicate) => predicates.push(predicate),
             None => can_match = false,
         }
         start = end + SEPARATOR.len();
+    }
+    match parse_atom(&filter[start..])? {
+        Some(predicate) => predicates.push(predicate),
+        None => can_match = false,
     }
     Ok(can_match.then_some(predicates))
 }
@@ -332,10 +358,14 @@ pub(crate) fn parse_group_filter(filter: &str) -> QidResult<Option<Vec<ScimGroup
 
 fn parse_group_predicate(filter: &str) -> QidResult<Option<ScimGroupFilter>> {
     use ScimGroupAttribute::*;
-    let group_attribute = |attribute: &str| match attribute {
-        "displayName" => Some(DisplayName),
-        "externalId" => Some(ExternalId),
-        _ => None,
+    let group_attribute = |attribute: &str| {
+        if attribute.eq_ignore_ascii_case("displayName") {
+            Some(DisplayName)
+        } else if attribute.eq_ignore_ascii_case("externalId") {
+            Some(ExternalId)
+        } else {
+            None
+        }
     };
     if let Some(attribute) = parse_presence(filter, group_attribute)? {
         return Ok(Some(ScimGroupFilter::Present(attribute)));

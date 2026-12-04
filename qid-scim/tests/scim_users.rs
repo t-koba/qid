@@ -282,7 +282,7 @@ async fn scim_users_support_external_id_filter_and_pagination() {
 
     let user_name_request = Request::builder()
         .method(Method::GET)
-        .uri("/scim/v2/Users?realm=corp&filter=userName%20eq%20%22user0%40example.com%22")
+        .uri("/scim/v2/Users?realm=corp&filter=USERName%20EQ%20%22user0%40example.com%22")
         .body(Body::empty())
         .unwrap();
     let user_name_response = app.clone().oneshot(user_name_request).await.unwrap();
@@ -306,9 +306,18 @@ async fn scim_users_support_external_id_filter_and_pagination() {
     assert_eq!(active_filtered["Resources"][0]["active"], false);
     assert_eq!(active_filtered["Resources"][0]["externalId"], "hr-2");
 
+    let wrong_type_request = Request::builder()
+        .method(Method::GET)
+        .uri("/scim/v2/Users?realm=corp&filter=ACTIVE%20EQ%20%22false%22")
+        .body(Body::empty())
+        .unwrap();
+    let wrong_type_response = app.clone().oneshot(wrong_type_request).await.unwrap();
+    assert_eq!(wrong_type_response.status(), StatusCode::OK);
+    assert_eq!(response_json(wrong_type_response).await["totalResults"], 0);
+
     let enterprise_request = Request::builder()
         .method(Method::GET)
-        .uri("/scim/v2/Users?realm=corp&filter=urn%3Aietf%3Aparams%3Ascim%3Aschemas%3Aextension%3Aenterprise%3A2.0%3AUser%3Adepartment%20eq%20%22Engineering%22")
+        .uri("/scim/v2/Users?realm=corp&filter=URN%3AIETF%3APARAMS%3ASCIM%3ASCHEMAS%3AEXTENSION%3AENTERPRISE%3A2.0%3AUSER%3ADEPARTMENT%20EQ%20%22Engineering%22")
         .body(Body::empty())
         .unwrap();
     let enterprise_response = app.clone().oneshot(enterprise_request).await.unwrap();
@@ -399,7 +408,7 @@ async fn scim_group_can_be_created_patched_filtered_and_deleted() {
 
     let list_request = Request::builder()
         .method(Method::GET)
-        .uri("/scim/v2/Groups?realm=corp&filter=displayName%20eq%20%22platform%22")
+        .uri("/scim/v2/Groups?realm=corp&filter=DISPLAYNAME%20EQ%20%22platform%22")
         .body(Body::empty())
         .unwrap();
     let list_response = app.clone().oneshot(list_request).await.unwrap();
@@ -3165,7 +3174,7 @@ async fn scim_patch_value_path_edits_selected_emails_in_order() {
     let created = response_json(response).await;
     let path = format!("Users/{}", created["id"].as_str().unwrap());
     let response = realm_request(&app, Method::PATCH, &path, "corp", json!({"Operations": [
-        {"op": "replace", "path": r#"emails[type eq "WoRk"].display"#, "value": "Équipe ] and \"Team\""},
+        {"op": "replace", "path": r#"emails[TYPE EQ "WoRk"].display"#, "value": "Équipe ] and \"Team\""},
         {"op": "remove", "path": "emails[primary eq false]"},
         {"op": "replace", "path": r#"emails[display eq "équipe ] AND \"team\""].primary"#, "value": true},
         {"op": "remove", "path": "emails[primary eq true].display"},
@@ -3439,7 +3448,7 @@ async fn scim_patch_value_path_rejects_invalid_or_missing_email_targets_atomical
     let id = created["id"].as_str().unwrap();
     let path = format!("/scim/v2/Users/{id}");
     let version = &created["meta"]["version"];
-    let remove = json!({"op": "remove", "path": r#"emails[value eq "keep@example.test"]"#});
+    let remove = json!({"op": "remove", "path": r#"emails[VALUE EQ "keep@example.test"]"#});
     let mut rejected = vec![
         (
             json!({"op": "replace", "path": r#"emails[type eq "work"].primary"#, "value": "true"}),
@@ -3477,7 +3486,7 @@ async fn scim_patch_value_path_rejects_invalid_or_missing_email_targets_atomical
         let first_op = if no_target {
             remove.clone()
         } else {
-            json!({"op": "replace", "path": "userName", "value": "must-not-persist"})
+            json!({"op": "replace", "path": r#"emails[TYPE EQ "work"].display"#, "value": "must-not-persist"})
         };
         let response = app
             .clone()
@@ -5416,11 +5425,11 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         body
     }
     let scalar = format!(
-        "{}:sTaFfCoDe eq {}",
+        "{}:sTaFfCoDe EQ {}",
         SCHEMA.to_ascii_uppercase(),
         json!(exact)
     );
-    let multi = format!("{SCHEMA}:Badges eq {}", json!(exact));
+    let multi = format!("{SCHEMA}:Badges eQ {}", json!(exact));
     for filter in [&scalar, &multi] {
         let list = request(&app, "corp", filter, &[("realm", "other")], StatusCode::OK).await;
         assert_eq!(list["totalResults"], 2);
@@ -5442,11 +5451,11 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
             request(&app, "corp", &filter, &[], StatusCode::BAD_REQUEST).await;
         }
     }
-    let unprojected = request(&app, "corp", "active pr", &[], StatusCode::OK).await;
+    let unprojected = request(&app, "corp", "ACTIVE PR", &[], StatusCode::OK).await;
     let projected = request(
         &app,
         "corp",
-        "active pr",
+        "ACTIVE PR",
         &[("excludedAttributes", SCHEMA)],
         StatusCode::OK,
     )
@@ -5460,7 +5469,7 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
     assert_eq!(unprojected["Resources"][0][SCHEMA]["StaffCode"], exact);
     assert!(projected["Resources"][0].get(SCHEMA).is_none());
     let multi = format!(
-        "active eq true and {SCHEMA}:FoldedMany eq {} and {scalar}",
+        "ACTIVE EQ true AnD {SCHEMA}:FoldedMany EQ {} AND {scalar}",
         primitives[0].3
     );
     let params = [("count", "1"), ("excludedAttributes", SCHEMA)];
@@ -5525,7 +5534,7 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         format!(r#"{SCHEMA}:Unknown eq "x""#),
         r#"urn:example:unknown:StaffCode eq "x""#.into(),
         r#"StaffCode eq "x""#.into(),
-        format!("{SCHEMA}:StaffCode eq true"),
+        format!("{SCHEMA}:StaffCode EQ true"),
         format!(r#"{SCHEMA}:StaffCode eq "\q""#),
         format!(r#"{SCHEMA}:StaffCode ne "x""#),
         format!("active pr and {SCHEMA}:StaffCode pr"),

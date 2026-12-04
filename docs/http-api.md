@@ -594,14 +594,16 @@ Profile.
 ### List filtering
 
 `GET <base>/Users` and `GET <base>/Groups` accept one predicate or a flat
-sequence of predicates joined by lowercase `and` with spaces on both sides.
-The entire filter is limited to 2048 bytes, and every predicate must match.
-For example, `active eq true and externalId pr` matches active Users with a
-non-empty external ID. Inside a quoted value such as `"Research and Development"`,
-`and` is literal text. URL-encode the `filter` parameter.
+sequence joined by `and` with spaces on both sides. Attribute names and the
+supported `eq`, `pr`, and `and` tokens are case-insensitive; quoted values are
+left unchanged. The entire filter is limited to 2048 bytes, and every predicate
+must match. For example, `ACTIVE EQ true AND externalId PR` matches active Users
+with a non-empty external ID. Inside a quoted value such as
+`"Research and Development"`, `and` is literal text. URL-encode the `filter`
+parameter.
 
-Built-in attributes support `eq` and the presence operator `pr`, which takes no
-value:
+Built-in attributes support case-insensitive `eq` and the presence operator
+`pr`, which takes no value:
 
 | List | Built-in filter attributes |
 | --- | --- |

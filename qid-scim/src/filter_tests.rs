@@ -24,6 +24,61 @@ fn a_quoted_value_may_contain_a_prefix_operator_word() {
 }
 
 #[test]
+fn supported_filter_tokens_are_case_insensitive() {
+    let generic = parse_eq_filter(
+        r#"DiSpLaYnAmE EQ "Research AND Development""#,
+        &["displayName"],
+    )
+    .unwrap();
+    assert_eq!(generic.attribute, "DiSpLaYnAmE");
+    assert!(matches!(
+        generic.value,
+        EqFilterValue::String(value) if value == "Research AND Development"
+    ));
+
+    use qid_storage::ScimUserAttribute;
+    assert!(matches!(
+        parse_user_filter(r#"UsErNaMe eQ "Research AND Development" aNd AcTiVe pR"#, &[])
+            .unwrap()
+            .as_deref(),
+        Some([
+            ScimUserFilter::UserName(value),
+            ScimUserFilter::Present(ScimUserAttribute::Active)
+        ]) if value == "Research AND Development"
+    ));
+    assert!(
+        parse_user_filter(r#"ACTIVE EQ "false""#, &[])
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        parse_group_filter("DISPLAYNAME Pr").unwrap().as_deref(),
+        Some([ScimGroupFilter::Present(
+            qid_storage::ScimGroupAttribute::DisplayName
+        )])
+    ));
+    assert!(matches!(
+        parse_user_filter(
+            "URN:IETF:PARAMS:SCIM:SCHEMAS:EXTENSION:ENTERPRISE:2.0:USER:DEPARTMENT Pr",
+            &[]
+        )
+        .unwrap()
+        .as_deref(),
+        Some([ScimUserFilter::Present(ScimUserAttribute::Enterprise(
+            ScimEnterpriseAttribute::Department
+        ))])
+    ));
+
+    let selector = parse_value_path(
+        r#"EMAILS[TYPE EQ "work"].DISPLAY"#,
+        "emails",
+        &[("type", "string"), ("display", "string")],
+    )
+    .unwrap();
+    assert!(selector.matches(&serde_json::json!({"type": "work"})));
+}
+
+#[test]
 fn equality_selectors_reject_compound_filters() {
     let error = parse_eq_filter(
         "displayName eq \"a\" and userName eq \"b\"",
@@ -102,6 +157,8 @@ fn presence_does_not_expand_the_filter_grammar() {
     for filter in [
         r#"externalId pr "value""#,
         r#"externalId eq "value" or externalId pr"#,
+        r#"EXTERNALID EQ "value" OR externalId PR"#,
+        r#"externalId NE "value""#,
         "(externalId pr)",
         "not externalId pr",
         r#"externalId co "value""#,

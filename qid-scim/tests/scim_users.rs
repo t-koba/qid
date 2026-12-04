@@ -2213,7 +2213,8 @@ async fn assert_custom_search_selection(app: &Router) {
             "/scim/v2/Users",
             json!({
                 "userName": user_name,
-                "schemas": [CORE_USER_SCHEMA, CUSTOM_URN],
+                "schemas": [CORE_USER_SCHEMA, ENTERPRISE_USER_SCHEMA, CUSTOM_URN],
+                (ENTERPRISE_USER_SCHEMA): {"department": "Search Team"},
                 (CUSTOM_URN): {
                     "label": "Projection",
                     "memo": memo,
@@ -2231,8 +2232,8 @@ async fn assert_custom_search_selection(app: &Router) {
         "schemas": [SEARCH_SCHEMA],
         "filter": r#"userName sw "projection-""#,
         "count": 1,
-        "attributes": format!("{CUSTOM_URN}:memo,{CUSTOM_URN}:secret"),
-        "excludedAttributes": format!("{CUSTOM_URN}:enabled")
+        "attributes": [format!("{CUSTOM_URN}:memo"), format!("{CUSTOM_URN}:secret")],
+        "excludedAttributes": [format!("{CUSTOM_URN}:enabled")]
     });
     let (_, first) = custom_user_request(
         app,
@@ -2253,6 +2254,15 @@ async fn assert_custom_search_selection(app: &Router) {
     );
     assert!(first_resource[CUSTOM_URN].get("secret").is_none());
     assert!(first_resource[CUSTOM_URN].get("label").is_none());
+    assert!(first_resource.get(ENTERPRISE_USER_SCHEMA).is_none());
+    assert!(first_resource.get("schemas").is_none());
+    assert!(first_resource.get("meta").is_none());
+    for field in ["userName", "active", "name", "emails"] {
+        assert!(
+            first_resource.get(field).is_none(),
+            "{field} is not selected"
+        );
+    }
     let first_memo = first_resource[CUSTOM_URN]["memo"].as_str().unwrap();
 
     let cursor = first["nextCursor"].as_str().unwrap();
@@ -2270,13 +2280,132 @@ async fn assert_custom_search_selection(app: &Router) {
     assert_eq!(second["itemsPerPage"], 1);
     assert!(second.get("nextCursor").is_none());
     let second_resource = &second["Resources"][0];
-    assert_eq!(second_resource[CUSTOM_URN]["enabled"], false);
+    assert_eq!(
+        second_resource[CUSTOM_URN]["enabled"],
+        serde_json::Value::Bool(false)
+    );
     assert!(second_resource[CUSTOM_URN].get("secret").is_none());
     assert!(second_resource[CUSTOM_URN].get("label").is_none());
     let second_memo = second_resource[CUSTOM_URN]["memo"].as_str().unwrap();
     let mut memos = [first_memo, second_memo];
     memos.sort_unstable();
     assert_eq!(memos, ["by request", "second"]);
+
+    let (_, selected_core) = custom_user_request(
+        app,
+        Method::POST,
+        "/scim/v2/Users/.search",
+        json!({
+            "schemas": [SEARCH_SCHEMA],
+            "filter": r#"userName eq "projection-a""#,
+            "attributes": ["userName"]
+        }),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let resource = &selected_core["Resources"][0];
+    assert_eq!(resource["userName"], "projection-a");
+    assert!(resource.get("active").is_none());
+    assert!(resource.get("name").is_none());
+    assert!(resource.get("emails").is_none());
+    assert!(resource.get("id").is_some());
+    assert!(resource.get("schemas").is_none());
+    assert!(resource.get("meta").is_none());
+    assert_eq!(
+        resource[CUSTOM_URN]["enabled"],
+        serde_json::Value::Bool(false)
+    );
+    assert!(resource[CUSTOM_URN].get("label").is_none());
+    assert!(resource.get(ENTERPRISE_USER_SCHEMA).is_none());
+
+    let (_, enterprise_selected) = custom_user_request(
+        app,
+        Method::POST,
+        "/scim/v2/Users/.search",
+        json!({
+            "schemas": [SEARCH_SCHEMA],
+            "filter": r#"userName eq "projection-a""#,
+            "attributes": [ENTERPRISE_USER_SCHEMA, "schemas"]
+        }),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let resource = &enterprise_selected["Resources"][0];
+    assert_eq!(
+        resource[ENTERPRISE_USER_SCHEMA]["department"],
+        "Search Team"
+    );
+    assert!(resource.get("userName").is_none());
+    assert!(resource[CUSTOM_URN].get("enabled").is_some());
+    assert!(
+        resource["schemas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|schema| schema == ENTERPRISE_USER_SCHEMA)
+    );
+
+    let (_, excluded_core) = custom_user_request(
+        app,
+        Method::POST,
+        "/scim/v2/Users/.search",
+        json!({
+            "schemas": [SEARCH_SCHEMA],
+            "filter": r#"userName eq "projection-a""#,
+            "excludedAttributes": ["emails", "schemas", "meta", "id"]
+        }),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let resource = &excluded_core["Resources"][0];
+    assert!(resource.get("emails").is_none());
+    assert!(resource.get("schemas").is_none());
+    assert!(resource.get("meta").is_none());
+    assert!(resource.get("id").is_some());
+    assert!(resource.get("userName").is_some());
+    assert!(resource.get("active").is_some());
+    assert!(resource.get(ENTERPRISE_USER_SCHEMA).is_some());
+
+    let (_, enterprise_excluded) = custom_user_request(
+        app,
+        Method::POST,
+        "/scim/v2/Users/.search",
+        json!({
+            "schemas": [SEARCH_SCHEMA],
+            "filter": r#"userName eq "projection-a""#,
+            "excludedAttributes": [ENTERPRISE_USER_SCHEMA]
+        }),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let resource = &enterprise_excluded["Resources"][0];
+    assert!(resource.get(ENTERPRISE_USER_SCHEMA).is_none());
+    assert!(
+        !resource["schemas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|schema| schema == ENTERPRISE_USER_SCHEMA)
+    );
+
+    for path in ["name.givenName", "notSupported"] {
+        custom_user_request(
+            app,
+            Method::POST,
+            "/scim/v2/Users/.search",
+            json!({
+                "schemas": [SEARCH_SCHEMA],
+                "attributes": [path]
+            }),
+            None,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
 }
 
 fn custom_user_app<R: Repository>(
@@ -5358,8 +5487,10 @@ async fn assert_search_pages(app: &Router, resource: &str, filter: &str) {
         ("realm", json!("corp")),
         ("cursor", json!(cursor)),
         ("sortBy", json!("id")),
-        ("attributes", json!(["id"])),
-        ("excludedAttributes", json!(["id"])),
+        ("attributes", json!("id")),
+        ("excludedAttributes", json!("id")),
+        ("attributes", json!([1])),
+        ("excludedAttributes", json!([null])),
         ("start_index", json!(2)),
         ("startIndex", json!("2")),
         ("count", json!(-1)),
@@ -5384,7 +5515,7 @@ async fn assert_search_pages(app: &Router, resource: &str, filter: &str) {
     if resource == "Groups" {
         for field in ["attributes", "excludedAttributes"] {
             let mut body = unfiltered.clone();
-            body[field] = json!("displayName");
+            body[field] = json!(["displayName"]);
             let rejected = post_search(app, &path, body.to_string()).await;
             assert_eq!(rejected.status(), StatusCode::BAD_REQUEST, "{field}");
         }

@@ -28,9 +28,9 @@ pub(crate) struct SearchRequest {
     #[serde(default, deserialize_with = "present")]
     filter: Option<String>,
     #[serde(default, deserialize_with = "present")]
-    attributes: Option<String>,
+    attributes: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present")]
-    excluded_attributes: Option<String>,
+    excluded_attributes: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present")]
     start_index: Option<usize>,
     #[serde(default, deserialize_with = "present")]

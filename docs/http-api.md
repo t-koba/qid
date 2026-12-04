@@ -605,22 +605,30 @@ parameter. On POST, send a JSON object, for example:
 {
   "schemas": ["urn:ietf:params:scim:api:messages:2.0:SearchRequest"],
   "filter": "externalId pr",
+  "attributes": ["userName"],
   "startIndex": 1,
   "count": 25
 }
 ```
 
 The `schemas` array must contain exactly this one URN. The optional body
-fields are `filter` (string), `startIndex` and `count` (non-negative integers).
-User Search also accepts `attributes` and `excludedAttributes` as comma-separated
-strings for configured custom User attributes, with the same selection rules as
-User GET; these fields do not change built-in User fields. Group Search rejects
-attribute selection. Sorting remains unsupported. Malformed bodies, invalid
-schemas, wrong field types, unknown body fields, unsupported Group selection,
-and query parameters other than `realm` and `cursor` return HTTP 400. `realm`
-remains a query parameter, with the authenticated realm taking precedence. Pass
-the response's `nextCursor` as `cursor` in the URL and repeat the same filter in
-the body to continue.
+fields are `filter` (string), `attributes` and `excludedAttributes` (arrays of
+attribute-path strings), and `startIndex` and `count` (non-negative integers).
+For User Search, supported core attributes are `userName`, `externalId`,
+`active`, `name`, `emails`, `schemas`, and `meta`; the always-returned `id`
+remains present. A whole Enterprise User extension URN or a configured custom
+User extension URN or qualified attribute path is also supported. `attributes`
+selects the named fields plus `id` instead of the default set, while
+`excludedAttributes` removes named fields except `id` and custom attributes with
+`returned:always`. `never` and `writeOnly` attributes are not returned. Unknown
+attributes and unsupported subattribute paths return HTTP 400 rather than
+silently returning a different projection. Group Search rejects attribute
+selection. Sorting remains unsupported. Malformed bodies, invalid schemas,
+wrong field types, unknown body fields, unsupported Group selection, and query
+parameters other than `realm` and `cursor` return HTTP 400. `realm` remains a
+query parameter, with the authenticated realm taking precedence. Pass the
+response's `nextCursor` as `cursor` in the URL and repeat the same filter in the
+body to continue.
 
 List filters accept Boolean expressions over the supported predicates. Combine
 predicates with `and` and `or` (with spaces on both sides), group expressions
@@ -722,14 +730,16 @@ realm, and filter.
 Older, unscoped cursors return HTTP 400; restart pagination without a cursor.
 This is a limited subset, not general SCIM filter conformance.
 
-On User GET (single resource or list), `attributes` and `excludedAttributes`
-select custom attributes by qualified name or whole extension URN; they do not
-change the built-in User fields. `always` is returned regardless of selection, `never`
-and `writeOnly` are not returned, and `request` requires selection on reads or
-an explicit write of that attribute. Returned extensions appear under their
-URNs and in `schemas`. An opaque resource version covers all stored custom
-values, so even a change to a non-returned value invalidates an earlier ETag. Directory
-and HR updates preserve client-owned custom attributes.
+On User GET (single resource or list), URL query parameters `attributes` and
+`excludedAttributes` select custom attributes by qualified name or whole
+extension URN; they do not change the built-in User fields. For SearchRequest
+POST selection, see the supported attribute list above. `always` is returned
+regardless of selection, `never` and `writeOnly` are not returned, and `request`
+requires selection on reads or an explicit write of that attribute. Returned
+extensions appear under their URNs and in `schemas`. An opaque resource version
+covers all stored custom values, so even a change to a non-returned value
+invalidates an earlier ETag. Directory and HR updates preserve client-owned
+custom attributes.
 
 Every SCIM write body must be a JSON object; malformed or unknown fields in
 schema-validated complex containers cause HTTP 400 without applying the write.

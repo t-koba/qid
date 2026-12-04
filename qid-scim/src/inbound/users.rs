@@ -56,15 +56,18 @@ async fn users<R: Repository>(
 ) -> Response {
     metrics::counter!("qid_scim_operations_total", "operation" => "list_users").increment(1);
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
+    let realm_id = RealmId(realm.clone());
+    let protocol = custom::protocol(state, &realm_id.0);
+    let schemas = protocol.map_or(&[][..], |scim| scim.custom_schemas.as_slice());
+    if let Err(error) = projection.validate_search(schemas) {
+        return qid_http::error_response(error);
+    }
     let pagination = match Pagination::new(state, "Users", &realm, &query) {
         Ok(value) => value,
         Err(error) => return qid_http::error_response(error),
     };
     let (start, count) = (pagination.start, pagination.count);
-    let realm_id = RealmId(realm);
-    let protocol = custom::protocol(state, &realm_id.0);
     let (total, page) = if let Some(filter) = query.filter.as_deref() {
-        let schemas = protocol.map_or(&[][..], |scim| scim.custom_schemas.as_slice());
         let filter = match filter::parse_user_filter(filter, schemas) {
             Ok(qid_storage::ScimListFilter::False) => return pagination.response(0, Vec::new()),
             Ok(filter) => filter,
@@ -95,7 +98,10 @@ async fn users<R: Repository>(
     };
     let resources = page
         .into_iter()
-        .map(|user| crate::response::scim_user(user, protocol, &projection))
+        .map(|user| {
+            let resource = crate::response::scim_user(user, protocol, &projection);
+            projection.project_search_resource(resource, schemas)
+        })
         .collect();
     pagination.response(total, resources)
 }

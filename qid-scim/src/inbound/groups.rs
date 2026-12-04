@@ -31,10 +31,15 @@ pub(crate) async fn search_groups<R: Repository>(
     Query(query): Query<SearchQuery>,
     JsonObject(body): JsonObject<SearchRequest>,
 ) -> Response {
-    let query = match body.into_list(query) {
+    let (query, projection) = match body.into_list(query) {
         Ok(query) => query,
         Err(error) => return qid_http::error_response(error),
     };
+    if projection.has_selection() {
+        return qid_http::error_response(qid_core::error::QidError::BadRequest {
+            message: "attribute selection is not supported for Group search".to_string(),
+        });
+    }
     groups(&state, context, query).await
 }
 

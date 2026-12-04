@@ -610,11 +610,14 @@ parameter. On POST, send a JSON object, for example:
 }
 ```
 
-The `schemas` array must contain exactly this one URN. The only optional body
+The `schemas` array must contain exactly this one URN. The optional body
 fields are `filter` (string), `startIndex` and `count` (non-negative integers).
-Malformed bodies, invalid schemas, unknown body fields, and query parameters
-other than `realm` and `cursor` return HTTP 400. Sorting and attribute selection
-are not supported on `.search`; it uses the default list projection. `realm`
+User Search also accepts `attributes` and `excludedAttributes` as comma-separated
+strings for configured custom User attributes, with the same selection rules as
+User GET; these fields do not change built-in User fields. Group Search rejects
+attribute selection. Sorting remains unsupported. Malformed bodies, invalid
+schemas, wrong field types, unknown body fields, unsupported Group selection,
+and query parameters other than `realm` and `cursor` return HTTP 400. `realm`
 remains a query parameter, with the authenticated realm taking precedence. Pass
 the response's `nextCursor` as `cursor` in the URL and repeat the same filter in
 the body to continue.

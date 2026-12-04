@@ -115,6 +115,29 @@ fn custom_schema(
     }
 }
 
+fn search_projection_schema() -> qid_core::config::CustomScimSchemaConfig {
+    let mut schema = custom_schema(CUSTOM_URN, "Profile", "label");
+    schema.attributes[0].required = true;
+    for (name, ty, mutability, returned) in [
+        ("enabled", "boolean", "", "always"),
+        ("memo", "string", "", "request"),
+        ("secret", "string", "writeOnly", ""),
+    ] {
+        schema
+            .attributes
+            .push(qid_core::config::CustomScimAttributeConfig {
+                name: name.into(),
+                r#type: ty.into(),
+                multi_valued: false,
+                required: false,
+                case_exact: false,
+                mutability: mutability.into(),
+                returned: returned.into(),
+            });
+    }
+    schema
+}
+
 fn scim_test_config() -> qid_core::config::QidConfig {
     let mut config = test_helpers::test_config();
     config.realms[0].id = "corp".to_string();
@@ -2180,6 +2203,94 @@ async fn custom_user_request(
     (etag, body)
 }
 
+async fn assert_custom_search_selection(app: &Router) {
+    use serde_json::json;
+
+    for (user_name, memo) in [("projection-a", "by request"), ("projection-b", "second")] {
+        custom_user_request(
+            app,
+            Method::POST,
+            "/scim/v2/Users",
+            json!({
+                "userName": user_name,
+                "schemas": [CORE_USER_SCHEMA, CUSTOM_URN],
+                (CUSTOM_URN): {
+                    "label": "Projection",
+                    "memo": memo,
+                    "secret": "hidden",
+                    "enabled": false
+                }
+            }),
+            None,
+            StatusCode::CREATED,
+        )
+        .await;
+    }
+
+    let body = json!({
+        "schemas": [SEARCH_SCHEMA],
+        "filter": r#"userName sw "projection-""#,
+        "count": 1,
+        "attributes": format!("{CUSTOM_URN}:memo,{CUSTOM_URN}:secret"),
+        "excludedAttributes": format!("{CUSTOM_URN}:enabled")
+    });
+    let (_, first) = custom_user_request(
+        app,
+        Method::POST,
+        "/scim/v2/Users/.search",
+        body.clone(),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(first["totalResults"], 2);
+    assert_eq!(first["itemsPerPage"], 1);
+    let first_resource = &first["Resources"][0];
+    assert_eq!(
+        first_resource[CUSTOM_URN]["enabled"],
+        serde_json::Value::Bool(false),
+        "always-returned attributes are not removed by excludedAttributes"
+    );
+    assert!(first_resource[CUSTOM_URN].get("secret").is_none());
+    assert!(first_resource[CUSTOM_URN].get("label").is_none());
+    let first_memo = first_resource[CUSTOM_URN]["memo"].as_str().unwrap();
+
+    let cursor = first["nextCursor"].as_str().unwrap();
+    let (_, second) = custom_user_request(
+        app,
+        Method::POST,
+        &format!("/scim/v2/Users/.search?cursor={cursor}"),
+        body,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(second["totalResults"], 2);
+    assert_eq!(second["startIndex"], 2);
+    assert_eq!(second["itemsPerPage"], 1);
+    assert!(second.get("nextCursor").is_none());
+    let second_resource = &second["Resources"][0];
+    assert_eq!(second_resource[CUSTOM_URN]["enabled"], false);
+    assert!(second_resource[CUSTOM_URN].get("secret").is_none());
+    assert!(second_resource[CUSTOM_URN].get("label").is_none());
+    let second_memo = second_resource[CUSTOM_URN]["memo"].as_str().unwrap();
+    let mut memos = [first_memo, second_memo];
+    memos.sort_unstable();
+    assert_eq!(memos, ["by request", "second"]);
+}
+
+fn custom_user_app<R: Repository>(
+    repo: Arc<R>,
+    schema: qid_core::config::CustomScimSchemaConfig,
+) -> Router {
+    let mut config = scim_test_config();
+    config.realms[0].protocols.scim.custom_schemas = vec![schema];
+    let signer = Arc::new(LocalSigner::from_secret("test", b"test-secret-for-tests"));
+    qid_scim::scim_routes().with_state(Arc::new(
+        SharedState::new(config, repo, signer, serde_json::json!({})).unwrap(),
+    ))
+}
+
 async fn setup_custom_users(
     schema: qid_core::config::CustomScimSchemaConfig,
 ) -> (Router, Arc<FileRepository>, PathBuf) {
@@ -2190,13 +2301,28 @@ async fn setup_custom_users(
             .unwrap(),
     );
     repo.migrate().await.unwrap();
-    let mut config = scim_test_config();
-    config.realms[0].protocols.scim.custom_schemas = vec![schema];
-    let signer = Arc::new(LocalSigner::from_secret("test", b"test-secret-for-tests"));
-    let app = qid_scim::scim_routes().with_state(Arc::new(
-        SharedState::new(config, repo.clone(), signer, serde_json::json!({})).unwrap(),
-    ));
+    let app = custom_user_app(repo.clone(), schema);
     (app, repo, dir)
+}
+
+async fn setup_custom_sql_users(
+    schema: qid_core::config::CustomScimSchemaConfig,
+) -> (Router, SqliteTestDb) {
+    let fixture = SqliteTestDb::setup().await;
+    for realm in ["corp", "other"] {
+        fixture
+            .repo
+            .create_realm(
+                &"tenant".into(),
+                &realm.into(),
+                &format!("https://{realm}.example.com"),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let app = custom_user_app(fixture.repo.clone(), schema);
+    (app, fixture)
 }
 
 #[tokio::test]
@@ -2465,6 +2591,8 @@ async fn configured_custom_user_extensions_round_trip_and_obey_metadata() {
         json!({"memo": "by request", "enabled": false})
     );
 
+    assert_custom_search_selection(&app).await;
+
     let (_, list) = custom_user_request(
         &app,
         Method::GET,
@@ -2570,6 +2698,14 @@ async fn configured_custom_user_extensions_round_trip_and_obey_metadata() {
     assert_eq!(reopened.get_scim_user(id).await.unwrap(), Some(stored));
     drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn configured_custom_user_search_projection_works_on_sqlite() {
+    let (app, fixture) = setup_custom_sql_users(search_projection_schema()).await;
+    assert_custom_search_selection(&app).await;
+    drop(app);
+    fixture.cleanup().await;
 }
 
 async fn assert_complex_replace_preserves_omitted(app: &Router) {
@@ -5244,6 +5380,14 @@ async fn assert_search_pages(app: &Router, resource: &str, filter: &str) {
             StatusCode::BAD_REQUEST,
             "{resource}: {body}"
         );
+    }
+    if resource == "Groups" {
+        for field in ["attributes", "excludedAttributes"] {
+            let mut body = unfiltered.clone();
+            body[field] = json!("displayName");
+            let rejected = post_search(app, &path, body.to_string()).await;
+            assert_eq!(rejected.status(), StatusCode::BAD_REQUEST, "{field}");
+        }
     }
     for parameter in ["sortBy=id", "attributes=id", "filter=userName%20pr"] {
         let rejected =

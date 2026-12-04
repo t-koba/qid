@@ -401,6 +401,18 @@ pub(crate) struct Projection {
 }
 
 impl Projection {
+    pub(super) fn for_search(attributes: Option<String>, excluded: Option<String>) -> Self {
+        Self {
+            attributes,
+            excluded,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn has_selection(&self) -> bool {
+        self.attributes.is_some() || self.excluded.is_some()
+    }
+
     pub(super) fn for_write(input: &Input) -> Self {
         let mut result = Self::default();
         for (id, object) in &input.objects {

@@ -1,4 +1,5 @@
 //! Shared SearchRequest, pagination, and list responses for Users and Groups.
+use super::custom::Projection;
 use super::{ListQuery, MAX_LIST_RESULTS, default_realm, users::scim_cursor_secret};
 use crate::response::{cursor_scope_fingerprint, decode_cursor, encode_cursor};
 use axum::Json;
@@ -27,6 +28,10 @@ pub(crate) struct SearchRequest {
     #[serde(default, deserialize_with = "present")]
     filter: Option<String>,
     #[serde(default, deserialize_with = "present")]
+    attributes: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    excluded_attributes: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     start_index: Option<usize>,
     #[serde(default, deserialize_with = "present")]
     count: Option<usize>,
@@ -40,19 +45,22 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 impl SearchRequest {
-    pub(super) fn into_list(self, query: SearchQuery) -> QidResult<ListQuery> {
+    pub(super) fn into_list(self, query: SearchQuery) -> QidResult<(ListQuery, Projection)> {
         if self.schemas != [SEARCH_REQUEST_SCHEMA] {
             return Err(QidError::BadRequest {
                 message: format!("schemas must contain exactly {SEARCH_REQUEST_SCHEMA}"),
             });
         }
-        Ok(ListQuery {
-            realm: query.realm,
-            cursor: query.cursor,
-            filter: self.filter,
-            start_index: self.start_index,
-            count: self.count,
-        })
+        Ok((
+            ListQuery {
+                realm: query.realm,
+                cursor: query.cursor,
+                filter: self.filter,
+                start_index: self.start_index,
+                count: self.count,
+            },
+            Projection::for_search(self.attributes, self.excluded_attributes),
+        ))
     }
 }
 

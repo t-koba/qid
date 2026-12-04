@@ -19,7 +19,7 @@ use super::groups::{
 use super::users::{
     create_user_record, delete_user_record, patch_user_record, replace_user_record, user_version,
 };
-use super::{CreateGroup, PatchRequest, write::WriteError};
+use super::write::WriteError;
 use crate::{
     ScimRequestContext,
     response::{scim_error, scim_error_body},
@@ -48,8 +48,6 @@ pub(crate) struct BulkRequest {
         rename = "failOnErrors"
     )]
     fail_on_errors: usize,
-    #[serde(default, rename = "Operations")]
-    operations: Vec<BulkOperation>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -91,7 +89,7 @@ pub(crate) async fn bulk<R: Repository>(
             });
         }
     };
-    let raw = parse_body!(&bytes, parse_json_object);
+    let mut raw = parse_body!(&bytes, parse_json_object);
     metrics::counter!("qid_scim_operations_total", "operation" => "bulk").increment(1);
     if raw["Operations"]
         .as_array()
@@ -102,13 +100,18 @@ pub(crate) async fn bulk<R: Repository>(
             &format!("SCIM Bulk exceeds maxOperations ({max_operations})"),
         );
     }
-    let req = parse_body!(raw, |body| super::parse_object::<BulkRequest>(
-        body,
-        "bulk request"
-    ));
+    let request_operations = parse_body!(&mut raw, |raw| {
+        super::parse_operations(raw, "bulk request", |mut operation| {
+            let data = super::take_member(&mut operation, "data", 3);
+            let mut operation: BulkOperation = super::decode(operation, "bulk request")?;
+            operation.data = data.filter(|value| !value.is_null());
+            Ok(operation)
+        })
+    });
+    let req: BulkRequest = parse_body!(raw, |body| super::decode(body, "bulk request"));
     let mut failures = 0usize;
     let mut operations = Vec::new();
-    for op in req.operations {
+    for op in request_operations {
         let result = apply_bulk_operation(&state, context_realm, op).await;
         // Every failed operation counts toward failOnErrors, including server
         // errors: a batch must stop after a repository failure, not just
@@ -265,7 +268,7 @@ async fn apply_bulk_operation<R: Repository>(
             let Some(data) = op.data else {
                 return bulk_error(op.bulk_id, "400", "data required");
             };
-            let mut req = match super::parse_object::<CreateGroup>(data, "group") {
+            let mut req = match super::parse_create_group(data) {
                 Ok(req) => req,
                 Err(e) => {
                     return bulk_error(op.bulk_id, &e.status_code().to_string(), &e.message());
@@ -307,7 +310,7 @@ async fn apply_bulk_operation<R: Repository>(
             let Some(data) = op.data else {
                 return bulk_error(op.bulk_id, "400", "data required");
             };
-            let req = match super::parse_object::<PatchRequest>(data, "group patch") {
+            let req = match super::parse_patch(data, "group patch") {
                 Ok(req) => req,
                 Err(e) => {
                     return bulk_error(op.bulk_id, &e.status_code().to_string(), &e.message());

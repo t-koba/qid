@@ -38,7 +38,10 @@ pub struct PresentationVerificationRequest {
     /// Issuer-signed JWT (compact serialization) containing the credential payload
     /// in the `vc` claim.
     pub credential: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "qid_core::web::deserialize_preserved_btree_map"
+    )]
     pub disclosed_claims: BTreeMap<String, Value>,
     #[serde(default)]
     pub required_claims: Vec<String>,

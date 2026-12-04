@@ -680,7 +680,10 @@ pub(super) struct JitPrivilegeRequest {
     entitlement: String,
     reason: String,
     duration_seconds: u64,
-    #[serde(default = "default_jit_constraints")]
+    #[serde(
+        default = "default_jit_constraints",
+        deserialize_with = "qid_core::web::deserialize_preserved_value"
+    )]
     constraints_json: serde_json::Value,
 }
 

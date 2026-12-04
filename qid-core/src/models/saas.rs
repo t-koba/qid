@@ -212,6 +212,7 @@ pub struct MarketplaceConnector {
     pub tenant_id: String,
     pub provider: String,
     pub connector_type: MarketplaceConnectorType,
+    #[serde(deserialize_with = "crate::web::deserialize_preserved_value")]
     pub config_json: serde_json::Value,
     pub enabled: bool,
 }

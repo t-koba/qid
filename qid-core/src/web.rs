@@ -3,10 +3,13 @@
 use axum::body::Bytes;
 use axum::extract::FromRequest;
 use axum::http::{HeaderMap, Request, header::AsHeaderName};
-use serde::Deserialize;
 use serde::de::{DeserializeOwned, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-use std::fmt;
-use std::fmt::Display;
+use serde::{Deserialize, Serialize};
+use std::{
+    any::{Any, TypeId},
+    collections::{BTreeMap, HashMap},
+    fmt::{self, Display},
+};
 
 use crate::error::{QidError, QidResult};
 
@@ -87,12 +90,45 @@ impl<'de> Visitor<'de> for StrictValueVisitor {
         Ok(serde_json::Value::Number(value.into()))
     }
 
+    fn visit_i128<E: serde::de::Error>(self, value: i128) -> Result<Self::Value, E> {
+        value
+            .to_string()
+            .parse()
+            .map(serde_json::Value::Number)
+            .map_err(serde::de::Error::custom)
+    }
+
+    fn visit_u128<E: serde::de::Error>(self, value: u128) -> Result<Self::Value, E> {
+        value
+            .to_string()
+            .parse()
+            .map(serde_json::Value::Number)
+            .map_err(serde::de::Error::custom)
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        serde_json::Number::from_f64(value)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| E::custom("non-finite number is not valid JSON"))
+    }
+
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(value.to_owned()))
+    }
+
+    fn visit_borrowed_str<E: serde::de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
         Ok(serde_json::Value::String(value.to_owned()))
     }
 
     fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
         Ok(serde_json::Value::String(value))
+    }
+
+    fn visit_borrowed_bytes<E: serde::de::Error>(self, value: &'de [u8]) -> Result<Self::Value, E> {
+        Err(serde::de::Error::invalid_type(
+            serde::de::Unexpected::Bytes(value),
+            &self,
+        ))
     }
 
     fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
@@ -102,13 +138,16 @@ impl<'de> Visitor<'de> for StrictValueVisitor {
     fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
         Ok(serde_json::Value::Null)
     }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        StrictValueVisitor.deserialize(deserializer)
+    }
 }
 
 // serde_json with arbitrary_precision delivers numbers outside the native
 // integer range (and decimals) as synthetic one-entry maps. An actual JSON
 // key visits the newtype; the synthetic key forwards to visit_borrowed_str.
-// Never let an input object impersonate a number, including on conversion
-// from this Value to a request type.
+// This distinction must be preserved when handing off the parsed Value.
 struct JsonMapKey;
 
 impl<'de> DeserializeSeed<'de> for JsonMapKey {
@@ -137,6 +176,111 @@ impl<'de> Visitor<'de> for JsonMapKey {
         }
         Ok(None)
     }
+
+    fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Self::Value, E> {
+        if key != "$serde_json::private::Number" {
+            return Err(E::custom("invalid serde_json number marker"));
+        }
+        Ok(None)
+    }
+
+    fn visit_string<E: serde::de::Error>(self, key: String) -> Result<Self::Value, E> {
+        if key != "$serde_json::private::Number" {
+            return Err(E::custom("invalid serde_json number marker"));
+        }
+        Ok(None)
+    }
+}
+
+/// A JSON value that preserves marker-shaped objects.
+///
+/// `serde_json::Value` with `arbitrary_precision` interprets a single-entry
+/// map named `$serde_json::private::Number` as a number, even when the input
+/// contained a real object. Deserializing user-controlled `Value` fields
+/// through that path would turn `{"$serde_json::private::Number":"1.0"}` into
+/// `1.0`. This wrapper reuses the strict duplicate-rejecting visitor, which
+/// distinguishes a real object key (newtype) from the synthetic number marker
+/// (borrowed string), so actual objects survive at any depth without
+/// disabling `arbitrary_precision`, renaming keys, or normalizing numbers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreservedValue(pub serde_json::Value);
+
+impl Serialize for PreservedValue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PreservedValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        StrictValueVisitor
+            .deserialize(deserializer)
+            .map(PreservedValue)
+    }
+}
+
+impl From<PreservedValue> for serde_json::Value {
+    fn from(value: PreservedValue) -> Self {
+        value.0
+    }
+}
+
+impl From<serde_json::Value> for PreservedValue {
+    fn from(value: serde_json::Value) -> Self {
+        Self(value)
+    }
+}
+
+/// Deserialize a user-controlled `serde_json::Value` field while preserving
+/// real `$serde_json::private::Number` objects and exact numbers.
+pub fn deserialize_preserved_value<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<serde_json::Value, D::Error> {
+    PreservedValue::deserialize(deserializer).map(|value| value.0)
+}
+
+/// Deserialize an optional user-controlled `serde_json::Value` field while
+/// preserving real marker-shaped objects.
+pub fn deserialize_optional_preserved_value<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    Option::<PreservedValue>::deserialize(deserializer).map(|value| value.map(|value| value.0))
+}
+
+/// Deserialize a `HashMap<String, Value>` field while preserving real
+/// marker-shaped objects at any depth.
+pub fn deserialize_preserved_string_map<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<String, serde_json::Value>, D::Error> {
+    HashMap::<String, PreservedValue>::deserialize(deserializer)
+        .map(|map| map.into_iter().map(|(key, value)| (key, value.0)).collect())
+}
+
+/// Deserialize a `BTreeMap<String, Value>` field while preserving real
+/// marker-shaped objects at any depth.
+pub fn deserialize_preserved_btree_map<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, serde_json::Value>, D::Error> {
+    BTreeMap::<String, PreservedValue>::deserialize(deserializer)
+        .map(|map| map.into_iter().map(|(key, value)| (key, value.0)).collect())
+}
+
+/// Deserialize an optional `HashMap<String, Value>` field while preserving
+/// real marker-shaped objects.
+pub fn deserialize_optional_preserved_string_map<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<HashMap<String, serde_json::Value>>, D::Error> {
+    Option::<HashMap<String, PreservedValue>>::deserialize(deserializer)
+        .map(|map| map.map(|map| map.into_iter().map(|(key, value)| (key, value.0)).collect()))
+}
+
+/// Deserialize an optional `BTreeMap<String, Value>` field while preserving
+/// real marker-shaped objects.
+pub fn deserialize_optional_preserved_btree_map<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, serde_json::Value>>, D::Error> {
+    Option::<BTreeMap<String, PreservedValue>>::deserialize(deserializer)
+        .map(|map| map.map(|map| map.into_iter().map(|(key, value)| (key, value.0)).collect()))
 }
 
 /// Return the sole value of a request header, failing closed when the field
@@ -190,6 +334,14 @@ pub fn require_json_object(raw: &serde_json::Value, description: &str) -> Result
 /// A JSON array is deserialized positionally onto the fields of a derived
 /// struct, so a body like `["chosen-id", "value"]` would fill a client-chosen
 /// identifier. Only an object is accepted here.
+/// `JsonObject<serde_json::Value>` returns the strictly parsed tree directly
+/// rather than deserializing it again. Typed bodies are validated strictly
+/// (duplicate members rejected at every depth, object root required) and then
+/// deserialized from the original bytes so exact numbers survive. Any
+/// user-controlled `serde_json::Value` field in a typed request must use one
+/// of the `deserialize_preserved_*` adapters (or `PreservedValue`) so a real
+/// `{"$serde_json::private::Number": ...}` object is not mistaken for
+/// serde_json's internal number representation.
 #[derive(Debug)]
 pub struct JsonObject<T>(pub T);
 
@@ -204,7 +356,7 @@ impl<T> std::ops::Deref for JsonObject<T> {
 #[axum::async_trait]
 impl<T, S> FromRequest<S> for JsonObject<T>
 where
-    T: DeserializeOwned,
+    T: DeserializeOwned + 'static,
     S: Send + Sync,
 {
     type Rejection = QidError;
@@ -231,10 +383,24 @@ where
                 .map_err(|error| QidError::BadRequest {
                     message: format!("the request body could not be read: {error}"),
                 })?;
-        let body = serde_json::from_value(parse_json_object(&bytes)?).map_err(|error| {
-            QidError::BadRequest {
-                message: format!("the request body does not match the expected shape: {error}"),
-            }
+        let value = parse_json_object(&bytes)?;
+        // Deserializing a Value back into Value can interpret an actual map
+        // as serde_json's private number representation. Return the parsed
+        // tree as-is for untyped bodies. Typed bodies are deserialized from
+        // the original bytes after strict validation so exact numbers survive;
+        // their `Value` fields still need `deserialize_preserved_*` adapters to
+        // keep real marker-shaped objects.
+        if TypeId::of::<T>() == TypeId::of::<serde_json::Value>() {
+            let value: Box<dyn Any> = Box::new(value);
+            return value
+                .downcast::<T>()
+                .map(|value| JsonObject(*value))
+                .map_err(|_| QidError::Internal {
+                    message: "JSON object extractor type mismatch".to_string(),
+                });
+        }
+        let body = serde_json::from_slice::<T>(&bytes).map_err(|error| QidError::BadRequest {
+            message: format!("the request body does not match the expected shape: {error}"),
         })?;
         Ok(JsonObject(body))
     }
@@ -265,6 +431,146 @@ mod tests {
             parse_strict_json_value(br#"{"value":{"$serde_json::private::Number":"1.0"}}"#)
                 .unwrap();
         assert_eq!(object["value"]["$serde_json::private::Number"], "1.0");
+    }
+
+    #[tokio::test]
+    async fn json_object_extractor_preserves_nested_objects_and_exact_numbers() {
+        use super::JsonObject;
+        use axum::{body::Body, extract::FromRequest, http::Request};
+
+        let number = "9007199254740992.000000000000000001";
+        let request = Request::builder()
+            .header("content-type", "application/json")
+            .body(Body::from(format!(
+                r#"{{"values":[{{"$serde_json::private::Number":"1.0"}},{number}]}}"#
+            )))
+            .unwrap();
+        let JsonObject(value) = JsonObject::<serde_json::Value>::from_request(request, &())
+            .await
+            .unwrap();
+        assert_eq!(value["values"][0]["$serde_json::private::Number"], "1.0");
+        assert_eq!(value["values"][1].as_number().unwrap().as_str(), number);
+    }
+
+    #[tokio::test]
+    async fn typed_value_fields_preserve_marker_shaped_objects() {
+        use super::JsonObject;
+        use axum::{body::Body, extract::FromRequest, http::Request};
+        use std::collections::{BTreeMap, HashMap};
+
+        #[derive(Debug, serde::Deserialize)]
+        struct TypedProbe {
+            #[serde(deserialize_with = "crate::web::deserialize_preserved_value")]
+            raw: serde_json::Value,
+            #[serde(
+                default,
+                deserialize_with = "crate::web::deserialize_preserved_string_map"
+            )]
+            context: HashMap<String, serde_json::Value>,
+            #[serde(
+                default,
+                deserialize_with = "crate::web::deserialize_preserved_btree_map"
+            )]
+            profile: BTreeMap<String, serde_json::Value>,
+            #[serde(
+                default,
+                deserialize_with = "crate::web::deserialize_optional_preserved_value"
+            )]
+            maybe: Option<serde_json::Value>,
+            #[serde(default, deserialize_with = "crate::web::deserialize_preserved_value")]
+            exact: serde_json::Value,
+        }
+
+        let exact = "9007199254740992.000000000000000001";
+        let body = format!(
+            r#"{{"raw":{{"$serde_json::private::Number":"1.0"}},"context":{{"k":{{"$serde_json::private::Number":"1.0"}}}},"profile":{{"p":{{"$serde_json::private::Number":"1.0"}}}},"maybe":{{"$serde_json::private::Number":"1.0"}},"exact":{exact}}}"#
+        );
+        let request = Request::builder()
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let JsonObject(probe) = JsonObject::<TypedProbe>::from_request(request, &())
+            .await
+            .expect("typed body with marker objects is accepted");
+        for value in [
+            &probe.raw,
+            &probe.context["k"],
+            &probe.profile["p"],
+            probe.maybe.as_ref().expect("optional marker survives"),
+        ] {
+            assert!(
+                value.is_object(),
+                "marker-shaped object must survive as object, got {value}"
+            );
+            assert_eq!(value["$serde_json::private::Number"], "1.0");
+        }
+        assert_eq!(
+            probe.exact.as_number().unwrap().as_str(),
+            exact,
+            "exact decimal literal must survive without normalization"
+        );
+    }
+
+    #[test]
+    fn preserved_value_survives_marker_from_bytes_and_from_value() {
+        use super::PreservedValue;
+
+        let marker = br#"{"$serde_json::private::Number":"1.0"}"#;
+        let from_bytes: PreservedValue =
+            serde_json::from_slice(marker).expect("marker object from bytes");
+        assert!(from_bytes.0.is_object());
+        assert_eq!(from_bytes.0["$serde_json::private::Number"], "1.0");
+
+        let strict = super::parse_strict_json_value(marker).unwrap();
+        assert!(strict.is_object());
+        let from_value: PreservedValue =
+            serde_json::from_value(strict).expect("marker object from Value");
+        assert!(from_value.0.is_object());
+        assert_eq!(from_value.0["$serde_json::private::Number"], "1.0");
+
+        let exact = b"9007199254740992.000000000000000001";
+        let number: PreservedValue = serde_json::from_slice(exact).unwrap();
+        assert_eq!(
+            number.0.as_number().unwrap().as_str(),
+            "9007199254740992.000000000000000001"
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_extractor_rejects_duplicates_and_array_roots() {
+        use super::JsonObject;
+        use axum::{body::Body, extract::FromRequest, http::Request};
+        use serde::Deserialize;
+
+        #[derive(Debug, Deserialize)]
+        struct Probe {
+            #[allow(dead_code)]
+            email: String,
+        }
+
+        let duplicate = Request::builder()
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"email":"a","email":"b"}"#))
+            .unwrap();
+        let error = JsonObject::<Probe>::from_request(duplicate, &())
+            .await
+            .expect_err("duplicate member must be rejected");
+        assert!(
+            error.to_string().contains("duplicate JSON member name"),
+            "unexpected error: {error}"
+        );
+
+        let array = Request::builder()
+            .header("content-type", "application/json")
+            .body(Body::from(r#"["chosen-id","a@example.com"]"#))
+            .unwrap();
+        let error = JsonObject::<Probe>::from_request(array, &())
+            .await
+            .expect_err("array root must be rejected");
+        assert!(
+            error.to_string().contains("must be a JSON object"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

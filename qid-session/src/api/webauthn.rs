@@ -34,6 +34,7 @@ pub struct WebAuthnStartResponse {
 #[derive(Debug, Deserialize)]
 pub struct WebAuthnFinishRequest {
     user_id: String,
+    #[serde(deserialize_with = "qid_core::web::deserialize_preserved_value")]
     response: serde_json::Value,
 }
 
@@ -45,6 +46,7 @@ pub struct WebAuthnAuthStartRequest {
 #[derive(Debug, Deserialize)]
 pub struct WebAuthnAuthFinishRequest {
     email: String,
+    #[serde(deserialize_with = "qid_core::web::deserialize_preserved_value")]
     response: serde_json::Value,
 }
 
@@ -57,6 +59,7 @@ pub struct WebAuthnDiscoverableStartResponse {
 #[derive(Debug, Deserialize)]
 pub struct WebAuthnDiscoverableFinishRequest {
     ceremony_id: String,
+    #[serde(deserialize_with = "qid_core::web::deserialize_preserved_value")]
     response: serde_json::Value,
 }
 

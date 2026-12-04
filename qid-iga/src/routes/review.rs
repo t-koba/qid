@@ -262,7 +262,10 @@ pub(super) struct CertificationRequest {
     decision: AccessReviewDecision,
     #[serde(default)]
     reason: Option<String>,
-    #[serde(default = "default_certification_evidence")]
+    #[serde(
+        default = "default_certification_evidence",
+        deserialize_with = "qid_core::web::deserialize_preserved_value"
+    )]
     evidence_json: serde_json::Value,
 }
 

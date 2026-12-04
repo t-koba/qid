@@ -22,7 +22,10 @@ use super::VerificationChannel;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProgressiveProfileRequest {
     pub user_id: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "qid_core::web::deserialize_preserved_btree_map"
+    )]
     pub profile: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub required_fields: Vec<String>,
@@ -70,7 +73,10 @@ pub struct ConsentEvaluation {
 #[derive(Debug, Deserialize)]
 pub struct ProgressiveProfileSubmit {
     pub user_id: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "qid_core::web::deserialize_preserved_btree_map"
+    )]
     pub profile: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub accepted_terms_version: Option<String>,

@@ -34,7 +34,10 @@ pub struct DynamicClientRegistrationRequest {
     pub introspection_signed_response_alg: Option<String>,
     #[serde(default)]
     pub mtls_certificate_thumbprints: Vec<String>,
-    #[serde(default = "qid_core::models::default_client_jwks")]
+    #[serde(
+        default = "qid_core::models::default_client_jwks",
+        deserialize_with = "qid_core::web::deserialize_preserved_value"
+    )]
     pub jwks: serde_json::Value,
     #[serde(default)]
     pub client_name: Option<String>,

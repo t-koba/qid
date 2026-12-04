@@ -182,10 +182,7 @@ pub(crate) async fn patch_group<R: Repository>(
     JsonObject(raw): JsonObject<serde_json::Value>,
 ) -> impl IntoResponse {
     metrics::counter!("qid_scim_operations_total", "operation" => "patch_group").increment(1);
-    let req = parse_body!(raw, |body| super::parse_object::<PatchRequest>(
-        body,
-        "patch request"
-    ));
+    let req = parse_body!(raw, |body| super::parse_patch(body, "patch request"));
     let group = match super::write::checked_resource(
         state.repo.get_scim_group(&id).await,
         context.as_ref().map(|ctx| ctx.realm_id.as_str()),

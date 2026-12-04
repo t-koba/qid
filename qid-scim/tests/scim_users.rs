@@ -2142,6 +2142,105 @@ async fn scim_discovery_custom_lookup_decodes_one_segment_in_the_authenticated_r
 }
 
 #[tokio::test]
+async fn scim_decimal_attributes_distinguish_objects_from_numbers() {
+    use serde_json::{Value, json};
+
+    let mut schema = custom_schema(CUSTOM_URN, "Custom", "score");
+    schema.attributes[0].r#type = "decimal".into();
+    let (app, _, dir) = setup_custom_users(schema).await;
+    let marker = json!({"$serde_json::private::Number": "1.0"});
+    let exact_decimal = |digit| {
+        format!("9007199254740992.00000000000000000{digit}")
+            .parse::<serde_json::Number>()
+            .unwrap()
+    };
+    let user = |score| json!({"userName": "decimals", (CUSTOM_URN): {"score": score}});
+    let patch = |score| {
+        json!({"Operations": [{
+            "op": "replace", "path": format!("{CUSTOM_URN}:score"), "value": score
+        }]})
+    };
+    let mut uri = "/scim/v2/Users".to_owned();
+    for (index, method) in [Method::POST, Method::PUT, Method::PATCH]
+        .into_iter()
+        .enumerate()
+    {
+        let number = exact_decimal(index + 1);
+        let payload = |score| {
+            if method == Method::PATCH {
+                patch(score)
+            } else {
+                user(score)
+            }
+        };
+        let (_, rejected) = custom_user_request(
+            &app,
+            method.clone(),
+            &uri,
+            payload(marker.clone()),
+            None,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert!(
+            rejected
+                .to_string()
+                .contains("invalid SCIM custom attribute value"),
+            "{rejected}"
+        );
+        let expected = if method == Method::POST {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        };
+        let (_, accepted) = custom_user_request(
+            &app,
+            method.clone(),
+            &uri,
+            payload(Value::Number(number.clone())),
+            None,
+            expected,
+        )
+        .await;
+        assert_eq!(accepted[CUSTOM_URN]["score"].as_number(), Some(&number));
+        if method == Method::POST {
+            uri.push('/');
+            uri.push_str(accepted["id"].as_str().unwrap());
+        }
+    }
+
+    let number = exact_decimal(4);
+    let path = uri.strip_prefix("/scim/v2").unwrap();
+    let bulk = version_test_bulk(
+        &app,
+        json!({"failOnErrors": 0, "Operations": [
+            {"method": "POST", "path": "/Users", "bulkId": "bad", "data": user(marker.clone())},
+            {"method": "PUT", "path": path, "data": user(marker.clone())},
+            {"method": "PATCH", "path": path, "data": patch(marker)},
+            {"method": "PATCH", "path": path, "data": patch(Value::Number(number.clone()))}
+        ]}),
+    )
+    .await;
+    let results = bulk["Operations"].as_array().unwrap();
+    assert_eq!(results.len(), 4);
+    for result in &results[..3] {
+        assert_eq!(result["status"], "400", "{result}");
+        assert!(
+            result["response"]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("invalid SCIM custom attribute value"),
+            "{result}"
+        );
+    }
+    assert_eq!(results[3]["status"], "200", "{bulk}");
+    let stored = version_test_get(&app, &uri).await;
+    assert_eq!(stored[CUSTOM_URN]["score"].as_number(), Some(&number));
+    drop(app);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn configured_custom_user_extensions_round_trip_and_obey_metadata() {
     use serde_json::{Value, json};
     const USERS: &str = "/scim/v2/Users";

@@ -45,7 +45,10 @@ pub struct AuthZenEvaluationRequest {
     pub subject: AuthZenEntity,
     pub action: AuthZenAction,
     pub resource: AuthZenEntity,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "qid_core::web::deserialize_preserved_string_map"
+    )]
     pub context: HashMap<String, serde_json::Value>,
 }
 
@@ -54,7 +57,10 @@ pub struct AuthZenEvaluationRequest {
 pub struct AuthZenEntity {
     pub r#type: String,
     pub id: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "qid_core::web::deserialize_preserved_string_map"
+    )]
     pub properties: HashMap<String, serde_json::Value>,
 }
 
@@ -62,7 +68,10 @@ pub struct AuthZenEntity {
 #[derive(Debug, Deserialize)]
 pub struct AuthZenAction {
     pub name: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "qid_core::web::deserialize_preserved_string_map"
+    )]
     pub properties: HashMap<String, serde_json::Value>,
 }
 
@@ -142,9 +151,15 @@ struct WirePepDecisionRequest {
     pep: DecisionPep,
     #[serde(default)]
     risk: Option<DecisionRisk>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "qid_core::web::deserialize_preserved_string_map"
+    )]
     context: HashMap<String, serde_json::Value>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "qid_core::web::deserialize_preserved_string_map"
+    )]
     extensions: HashMap<String, serde_json::Value>,
     #[serde(default)]
     auth_assertions: Option<PepAuthAssertions>,

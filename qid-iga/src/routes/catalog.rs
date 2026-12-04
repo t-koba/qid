@@ -132,7 +132,10 @@ pub(super) struct AccessPackageRequest {
     display_name: String,
     owner: String,
     entitlement_ids: Vec<String>,
-    #[serde(default = "default_access_package_approval_policy")]
+    #[serde(
+        default = "default_access_package_approval_policy",
+        deserialize_with = "qid_core::web::deserialize_preserved_value"
+    )]
     approval_policy_json: serde_json::Value,
     #[serde(default)]
     max_duration_seconds: Option<u64>,

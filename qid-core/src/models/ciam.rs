@@ -100,7 +100,7 @@ pub struct CiamIdentityLink {
     pub external_subject: String,
     #[serde(default)]
     pub external_email: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::web::deserialize_preserved_value")]
     pub profile_json: serde_json::Value,
     pub linked_at_epoch_seconds: u64,
     pub verified: bool,

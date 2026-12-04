@@ -1,7 +1,7 @@
 //! Deterministic interleaving: capture the client condition at V1, commit V2,
 //! then evaluate each mutation against the current resource.
 use super::*;
-use crate::inbound::{groups::delete_group_record, write::WriteError};
+use crate::inbound::{PatchRequest, groups::delete_group_record, write::WriteError};
 use axum::{http::StatusCode, response::IntoResponse};
 use qid_core::{
     models::{ScimGroup, ScimUser},

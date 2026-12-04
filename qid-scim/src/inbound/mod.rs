@@ -31,6 +31,7 @@ pub(crate) use users::{create_user, delete_user, get_user, list_users, patch_use
 
 use qid_core::error::QidError;
 use serde::Deserialize;
+use serde_json::Value;
 
 pub(crate) const MAX_LIST_RESULTS: usize = 200;
 
@@ -91,7 +92,7 @@ impl<'de> Deserialize<'de> for PatchValue {
     where
         D: serde::Deserializer<'de>,
     {
-        serde_json::Value::deserialize(deserializer).map(Self::Present)
+        qid_core::web::PreservedValue::deserialize(deserializer).map(|value| Self::Present(value.0))
     }
 }
 
@@ -146,13 +147,20 @@ pub(crate) struct CreateUser {
     pub(crate) external_id: Option<String>,
     #[serde(rename = "userName")]
     pub(crate) user_name: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "qid_core::web::deserialize_optional_preserved_value"
+    )]
     pub(crate) name: Option<serde_json::Value>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "qid_core::web::deserialize_optional_preserved_value"
+    )]
     pub(crate) emails: Option<serde_json::Value>,
     #[serde(
         default,
-        rename = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"
+        rename = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User",
+        deserialize_with = "qid_core::web::deserialize_optional_preserved_value"
     )]
     pub(crate) enterprise: Option<serde_json::Value>,
     #[serde(default)]
@@ -169,7 +177,10 @@ pub(crate) struct CreateGroup {
     pub(crate) realm: Option<String>,
     #[serde(rename = "displayName")]
     pub(crate) display_name: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "qid_core::web::deserialize_optional_preserved_value"
+    )]
     pub(crate) members: Option<serde_json::Value>,
 }
 
@@ -243,9 +254,54 @@ pub(crate) fn parse_object<T: serde::de::DeserializeOwned>(
     raw: serde_json::Value,
     description: &str,
 ) -> Result<T, QidError> {
-    let bad = |message: String| QidError::BadRequest { message };
     qid_core::web::require_json_object(&raw, description)?;
-    serde_json::from_value(raw).map_err(|e| bad(format!("invalid {description} data: {e}")))
+    decode(raw, description)
+}
+
+fn decode<T: serde::de::DeserializeOwned>(raw: Value, description: &str) -> Result<T, QidError> {
+    serde_json::from_value(raw).map_err(|error| QidError::BadRequest {
+        message: format!("invalid {description} data: {error}"),
+    })
+}
+
+// Move untyped fields out before decoding the typed metadata. Sending an
+// arbitrary subtree back through serde_json's Value visitor can mistake a
+// real object for its internal arbitrary-precision number representation.
+fn take_member(raw: &mut Value, name: &str, position: usize) -> Option<Value> {
+    match raw {
+        Value::Object(object) => object.remove(name),
+        // Derived operation structs also accept positional fields.
+        Value::Array(values) => values.get_mut(position).map(std::mem::take),
+        _ => None,
+    }
+}
+
+fn parse_operations<T>(
+    raw: &mut Value,
+    description: &str,
+    parse: impl FnMut(Value) -> Result<T, QidError>,
+) -> Result<Vec<T>, QidError> {
+    qid_core::web::require_json_object(raw, description)?;
+    match raw
+        .as_object_mut()
+        .and_then(|object| object.remove("Operations"))
+    {
+        None => Ok(Vec::new()),
+        Some(Value::Array(operations)) => operations.into_iter().map(parse).collect(),
+        Some(_) => Err(QidError::BadRequest {
+            message: format!("invalid {description} data: Operations must be an array"),
+        }),
+    }
+}
+
+fn parse_patch(mut raw: Value, description: &str) -> Result<PatchRequest, QidError> {
+    let operations = parse_operations(&mut raw, description, |mut operation| {
+        let value = take_member(&mut operation, "value", 2);
+        let mut operation: PatchOperation = decode(operation, description)?;
+        operation.value = value.map_or(PatchValue::Missing, PatchValue::Present);
+        Ok(operation)
+    })?;
+    Ok(PatchRequest { operations })
 }
 
 pub(crate) fn string_value(
@@ -323,7 +379,14 @@ pub(crate) fn parse_create_user(mut raw: serde_json::Value) -> Result<CreateUser
         .map(custom::Input::take)
         .transpose()?
         .unwrap_or_default();
-    let mut req: CreateUser = parse_object(raw, "user")?;
+    qid_core::web::require_json_object(&raw, "user")?;
+    let name = take_member(&mut raw, "name", 3);
+    let emails = take_member(&mut raw, "emails", 4);
+    let enterprise = take_member(&mut raw, crate::ENTERPRISE_USER_SCHEMA, 5);
+    let mut req: CreateUser = decode(raw, "user")?;
+    req.name = name.filter(|value| !value.is_null());
+    req.emails = emails.filter(|value| !value.is_null());
+    req.enterprise = enterprise.filter(|value| !value.is_null());
     req.custom = custom;
     Ok(req)
 }
@@ -343,7 +406,7 @@ pub(crate) fn parse_user_patch(raw: serde_json::Value) -> Result<PatchRequest, Q
             return Err(unsupported_schema_error());
         }
     }
-    parse_object(raw, "user patch")
+    parse_patch(raw, "user patch")
 }
 
 /// Reject a `schemas` array that names a schema the endpoint does not
@@ -364,8 +427,12 @@ pub(crate) fn reject_unsupported_schemas(
 }
 
 /// Validate the raw Group payload and deserialize it.
-pub(crate) fn parse_create_group(raw: serde_json::Value) -> Result<CreateGroup, QidError> {
-    parse_object(raw, "group")
+pub(crate) fn parse_create_group(mut raw: serde_json::Value) -> Result<CreateGroup, QidError> {
+    qid_core::web::require_json_object(&raw, "group")?;
+    let members = take_member(&mut raw, "members", 3);
+    let mut group: CreateGroup = decode(raw, "group")?;
+    group.members = members.filter(|value| !value.is_null());
+    Ok(group)
 }
 
 /// Validate the raw Device payload and deserialize it. The advertised

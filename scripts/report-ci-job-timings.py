@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import sys
 import unicodedata
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
@@ -144,12 +145,21 @@ def main():
                           run["id"], run["run_attempt"], os.environ["GITHUB_TOKEN"])
         write_report(jobs, args.output, args.summary, run["id"], run["run_attempt"],
                      run["name"], run["head_sha"])
-    except Exception:
-        # Do not render exceptions, response bodies, request headers or tokens.
-        print("CI job timing report failed; API access, complete pagination and valid event data are required.",
-              file=sys.stderr)
-        return 1
-    return 0
+    except HTTPError as error:
+        # Status codes help distinguish API failures without exposing response data.
+        detail = f"GitHub Actions API returned HTTP {error.code}"
+    except URLError:
+        # The reason may contain arbitrary transport details; keep it private.
+        detail = "GitHub Actions API transport failed"
+    except (KeyError, TypeError, ValueError, AttributeError):
+        detail = "invalid event or Jobs API data, including incomplete pagination"
+    except Exception as error:
+        # Exception text may contain response data or secrets; only its type is safe.
+        detail = f"unexpected {type(error).__name__}"
+    else:
+        return 0
+    print(f"CI job timing report failed: {detail}.", file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":

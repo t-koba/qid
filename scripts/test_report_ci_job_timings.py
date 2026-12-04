@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from urllib.error import HTTPError, URLError
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location(
@@ -123,10 +124,30 @@ class JobTimingsTests(unittest.TestCase):
                     timings.sys, "stderr", new_callable=io.StringIO) as errors:
                 self.assertEqual(timings.main(), 1)
                 fetch.assert_not_called()
+                self.assertIn("invalid event or Jobs API data", errors.getvalue())
                 run["head_repository"]["full_name"] = "owner/repo"
                 event.write_text(json.dumps({"workflow_run": run}))
                 fetch.side_effect = RuntimeError("dummy-sensitive-value")
                 self.assertEqual(timings.main(), 1)
+                self.assertIn("unexpected RuntimeError", errors.getvalue())
+                self.assertNotIn("dummy-sensitive-value", errors.getvalue())
+
+                errors.seek(0)
+                errors.truncate()
+                fetch.side_effect = HTTPError(
+                    "https://api.github.com/private", 429, "private response", {},
+                    io.BytesIO(b"dummy-sensitive-value"),
+                )
+                self.assertEqual(timings.main(), 1)
+                self.assertIn("HTTP 429", errors.getvalue())
+                self.assertNotIn("private response", errors.getvalue())
+                self.assertNotIn("dummy-sensitive-value", errors.getvalue())
+
+                errors.seek(0)
+                errors.truncate()
+                fetch.side_effect = URLError("dummy-sensitive-value")
+                self.assertEqual(timings.main(), 1)
+                self.assertIn("transport failed", errors.getvalue())
                 self.assertNotIn("dummy-sensitive-value", errors.getvalue())
 
 

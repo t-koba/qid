@@ -14,6 +14,8 @@ rust-version.workspace = true
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
+caseless = { workspace = true }
+num-bigint = "0.4"
 qid-core = { workspace = true }
 rustix = { version = "1.1.6", features = ["fs"] }
 serde = { workspace = true }
@@ -23,6 +25,7 @@ libsqlite3-sys = { workspace = true }
 thiserror = "1"
 tokio = { workspace = true }
 tracing = { workspace = true }
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 tokio = { workspace = true }

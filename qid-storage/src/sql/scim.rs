@@ -1,9 +1,44 @@
 use async_trait::async_trait;
 
 use super::*;
-use crate::{ScimGroupFilter, ScimMutation, ScimMutationResult, ScimMutator, ScimUserFilter};
+use crate::{
+    ScimGroupFilter, ScimMutation, ScimMutationResult, ScimMutator, ScimUserFilter,
+    scim_filter::filter_keys,
+};
 
 impl SqlRepository {
+    pub(super) async fn backfill_scim_filter_keys(&self) -> Result<(), MigrateError> {
+        // The partial index contains only pending rows. Commit between batches
+        // so restarts resume without scanning completed rows or holding all users.
+        loop {
+            let mut tx = self
+                .pool
+                .begin_with(match self.database_kind {
+                    SqlDatabaseKind::Sqlite => "BEGIN IMMEDIATE",
+                    SqlDatabaseKind::Postgres => "BEGIN",
+                })
+                .await?;
+            let pending: Vec<(String, String)> = sqlx::query_as(match self.database_kind {
+                SqlDatabaseKind::Sqlite => "SELECT id, custom_attributes_json FROM scim_users WHERE custom_filter_keys_json IS NULL AND custom_attributes_json <> '{}' ORDER BY id LIMIT 128",
+                SqlDatabaseKind::Postgres => "SELECT id, custom_attributes_json FROM scim_users WHERE custom_filter_keys_json IS NULL AND custom_attributes_json <> '{}' ORDER BY id LIMIT 128 FOR UPDATE",
+            }).fetch_all(&mut *tx).await?;
+            if pending.is_empty() {
+                tx.commit().await?;
+                return Ok(());
+            }
+            for (id, json) in pending {
+                let attrs = serde_json::from_str(&json)
+                    .map_err(|error| MigrateError::Source(Box::new(error)))?;
+                sqlx::query("UPDATE scim_users SET custom_filter_keys_json = $1 WHERE id = $2")
+                    .bind(filter_keys(&attrs))
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+        }
+    }
+
     async fn filtered_scim_page<'q, Row, T, V>(
         &self,
         source: &str,
@@ -230,7 +265,7 @@ impl ScimRepository for SqlRepository {
         // conflict, every other storage error is preserved.
         let deprovisioned_at = sqlite_deprovisioned_at(user.deprovisioned_at)?;
         sqlx::query(
-            "INSERT INTO scim_users (id, realm_id, external_id, user_name, name_json, emails_json, enterprise_json, directory_provider_id, deprovisioned_at, active, custom_attributes_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            "INSERT INTO scim_users (id, realm_id, external_id, user_name, name_json, emails_json, enterprise_json, directory_provider_id, deprovisioned_at, active, custom_attributes_json, custom_filter_keys_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(&user.id)
         .bind(&user.realm_id)
@@ -243,6 +278,7 @@ impl ScimRepository for SqlRepository {
         .bind(deprovisioned_at)
         .bind(user.active as i64)
         .bind(encode_custom_attributes(user)?)
+        .bind(filter_keys(&user.custom_attributes))
         .execute(&self.pool)
         .await
         .map_err(|error| {
@@ -345,59 +381,35 @@ impl ScimRepository for SqlRepository {
                 )
                 .await
             }
-            ScimUserFilter::CustomString {
+            ScimUserFilter::Custom {
                 schema,
                 attribute,
                 multi_valued,
                 value,
             } => {
-                match self.database_kind {
+                let key = value.sql_key(*multi_valued);
+                let path;
+                let (predicate, values): (_, &[&str]) = match self.database_kind {
                     SqlDatabaseKind::Sqlite => {
-                        let path = format!(
+                        path = format!(
                             "$.{}.{}",
                             serde_json::json!(schema),
                             serde_json::json!(attribute)
                         );
-                        let value = serde_json::json!(value).to_string();
-                        // The writer uses canonical JSON. Compare encoded strings with `->`:
-                        // SQLite's decoded text (including json_each.value) can truncate NUL.
-                        let predicate = if *multi_valued {
-                            "EXISTS (SELECT 1 FROM json_each(custom_attributes_json, $3) AS item
-                             WHERE typeof(item.key) = 'integer' AND item.type = 'text'
-                             AND (custom_attributes_json -> item.fullkey) COLLATE BINARY = $2)"
-                        } else {
-                            "(custom_attributes_json -> $3) COLLATE BINARY = $2"
-                        };
-                        self.filtered_scim_page::<ScimUserRow, _, _>(
-                            TABLE,
-                            predicate,
-                            realm_id,
-                            &[value.as_str(), path.as_str()],
-                            offset,
-                            limit,
+                        (
+                            "EXISTS (SELECT 1 FROM json_each(custom_filter_keys_json, $3) AS item WHERE item.value COLLATE BINARY = $2)",
+                            &[key.as_str(), path.as_str()],
                         )
-                        .await
                     }
-                    SqlDatabaseKind::Postgres => {
-                        let json = postgres_scim_json("custom_attributes_json");
-                        let field = format!("({json} -> CAST($3 AS text) -> CAST($4 AS text))");
-                        let predicate = if *multi_valued {
-                            format!("{field} @> jsonb_build_array(CAST($2 AS jsonb))")
-                        } else {
-                            format!("{field} = CAST($2 AS jsonb)")
-                        };
-                        let value = postgres_scim_json_string(value);
-                        self.filtered_scim_page::<ScimUserRow, _, _>(
-                            TABLE,
-                            &predicate,
-                            realm_id,
-                            &[value.as_str(), schema.as_str(), attribute.as_str()],
-                            offset,
-                            limit,
-                        )
-                        .await
-                    }
-                }
+                    SqlDatabaseKind::Postgres => (
+                        "(custom_filter_keys_json::jsonb -> CAST($3 AS text) -> CAST($4 AS text)) @> jsonb_build_array(CAST($2 AS text))",
+                        &[key.as_str(), schema.as_str(), attribute.as_str()],
+                    ),
+                };
+                self.filtered_scim_page::<ScimUserRow, _, _>(
+                    TABLE, predicate, realm_id, values, offset, limit,
+                )
+                .await
             }
         }
     }
@@ -446,7 +458,7 @@ impl ScimRepository for SqlRepository {
                         message: "serialized mutation cannot change resource identity".into(),
                     });
                 }
-                sqlx::query("UPDATE scim_users SET external_id = $1, user_name = $2, name_json = $3, emails_json = $4, enterprise_json = $5, directory_provider_id = $6, deprovisioned_at = $7, active = $8, updated_at = $9, custom_attributes_json = $10 WHERE id = $11")
+                sqlx::query("UPDATE scim_users SET external_id = $1, user_name = $2, name_json = $3, emails_json = $4, enterprise_json = $5, directory_provider_id = $6, deprovisioned_at = $7, active = $8, updated_at = $9, custom_attributes_json = $10, custom_filter_keys_json = $11 WHERE id = $12")
                     .bind(&replacement.external_id)
                     .bind(&replacement.user_name)
                     .bind(replacement.name_json.to_string())
@@ -457,6 +469,7 @@ impl ScimRepository for SqlRepository {
                     .bind(replacement.active as i64)
                     .bind(qid_core::util::now_seconds() as i64)
                     .bind(encode_custom_attributes(&replacement)?)
+                    .bind(filter_keys(&replacement.custom_attributes))
                     .bind(id)
                     .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
                 (replacement, true)

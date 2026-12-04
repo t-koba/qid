@@ -82,7 +82,7 @@ impl ScimRepository for FileRepository {
                             .and_then(serde_json::Value::as_str)
                             == Some(value.as_str())
                     }
-                    ScimUserFilter::CustomString {
+                    ScimUserFilter::Custom {
                         schema,
                         attribute,
                         multi_valued,
@@ -92,8 +92,7 @@ impl ScimRepository for FileRepository {
                         .get(schema)
                         .and_then(|attrs| attrs.get(attribute))
                         .is_some_and(|stored| {
-                            let matches =
-                                |v: &serde_json::Value| v.as_str() == Some(value.as_str());
+                            let matches = |v: &serde_json::Value| value.matches(v);
                             if *multi_valued {
                                 stored
                                     .as_array()

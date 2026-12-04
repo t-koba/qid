@@ -1,12 +1,15 @@
 //! SCIM 2.0 filter parsing and helpers.
 
-use crate::inbound::custom::{Schemas, filter_attribute};
+use crate::inbound::custom::{Schemas, filter_attribute, valid_scalar};
 use caseless::Caseless;
 use qid_core::{
     config::{CustomScimAttributeConfig, CustomScimSchemaConfig},
     error::{QidError, QidResult},
 };
-use qid_storage::{ScimEnterpriseAttribute, ScimGroupFilter, ScimUserFilter};
+use qid_storage::{
+    ScimCustomFilterKind, ScimCustomFilterValue, ScimEnterpriseAttribute, ScimGroupFilter,
+    ScimUserFilter,
+};
 
 #[derive(Debug)]
 pub struct EqFilter<'a> {
@@ -106,6 +109,14 @@ fn parse_eq_filter_with<'a, A>(
     filter: &'a str,
     field: impl FnOnce(&'a str) -> Option<A>,
 ) -> QidResult<(A, EqFilterValue)> {
+    let (field, literal) = split_eq_filter(filter, field)?;
+    Ok((field, parse_eq_filter_value(literal)?))
+}
+
+fn split_eq_filter<'a, A>(
+    filter: &'a str,
+    field: impl FnOnce(&'a str) -> Option<A>,
+) -> QidResult<(A, &'a str)> {
     if filter.len() > MAX_FILTER_LENGTH {
         return Err(QidError::BadRequest {
             message: format!("SCIM filter exceeds maximum length of {MAX_FILTER_LENGTH}"),
@@ -131,7 +142,7 @@ fn parse_eq_filter_with<'a, A>(
     let field = field(attribute).ok_or_else(|| QidError::BadRequest {
         message: format!("unsupported SCIM filter attribute {attribute}"),
     })?;
-    Ok((field, parse_eq_filter_value(value.trim())?))
+    Ok((field, value.trim()))
 }
 
 /// The filter with the quoted values blanked out, so an operator word inside a
@@ -221,29 +232,48 @@ pub(crate) fn parse_user_filter(
     schemas: &Schemas,
 ) -> QidResult<Option<ScimUserFilter>> {
     use EqFilterValue::{Bool, String};
-    let (field, value) = parse_eq_filter_with(filter, |path| {
+    let (field, literal) = split_eq_filter(filter, |path| {
         user_field(path).or_else(|| {
             let (schema, attr) = filter_attribute(schemas, path)?;
             Some(UserField::Custom(schema, attr))
         })
     })?;
+    if let UserField::Custom(schema, attr) = field {
+        use ScimCustomFilterKind::*;
+        let invalid = || QidError::BadRequest {
+            message: format!(
+                "SCIM custom attribute filter requires a valid {} literal",
+                attr.r#type
+            ),
+        };
+        let raw =
+            qid_core::web::parse_strict_json_value(literal.as_bytes()).map_err(|_| invalid())?;
+        if !valid_scalar(&attr.r#type, &raw) {
+            return Err(invalid());
+        }
+        let kind = match attr.r#type.as_str() {
+            "string" if !attr.case_exact => CaselessString,
+            "string" | "dateTime" | "binary" | "reference" => ExactString,
+            "boolean" => Boolean,
+            "integer" => Integer,
+            "decimal" => Decimal,
+            _ => return Err(invalid()),
+        };
+        let value = ScimCustomFilterValue::new(kind, &raw).ok_or_else(invalid)?;
+        return Ok(Some(ScimUserFilter::Custom {
+            schema: schema.id.to_ascii_lowercase(),
+            attribute: attr.name.to_ascii_lowercase(),
+            multi_valued: attr.multi_valued,
+            value,
+        }));
+    }
+    let value = parse_eq_filter_value(literal)?;
     Ok(match (field, value) {
         (UserField::UserName, String(value)) => Some(ScimUserFilter::UserName(value)),
         (UserField::ExternalId, String(value)) => Some(ScimUserFilter::ExternalId(value)),
         (UserField::Active, Bool(value)) => Some(ScimUserFilter::Active(value)),
         (UserField::Enterprise(field), String(value)) => {
             Some(ScimUserFilter::Enterprise(field, value))
-        }
-        (UserField::Custom(schema, attr), String(value)) => Some(ScimUserFilter::CustomString {
-            schema: schema.id.to_ascii_lowercase(),
-            attribute: attr.name.to_ascii_lowercase(),
-            multi_valued: attr.multi_valued,
-            value,
-        }),
-        (UserField::Custom(..), Bool(_)) => {
-            return Err(QidError::BadRequest {
-                message: "SCIM custom attribute filter requires a quoted string".into(),
-            });
         }
         _ => None,
     })

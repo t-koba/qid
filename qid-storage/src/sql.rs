@@ -95,7 +95,8 @@ impl SqlRepository {
         match self.database_kind {
             SqlDatabaseKind::Sqlite => self.migrate_sqlite().await,
             SqlDatabaseKind::Postgres => self.migrate_postgres().await,
-        }
+        }?;
+        self.backfill_scim_filter_keys().await
     }
 
     async fn migrate_sqlite(&self) -> Result<(), MigrateError> {

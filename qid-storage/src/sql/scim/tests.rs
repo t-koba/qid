@@ -180,3 +180,57 @@ async fn scim_external_id_index_migration_preserves_rows_and_serves_filtered_pag
         }
     }
 }
+
+#[tokio::test]
+async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
+    use crate::{ScimCustomFilterKind, ScimCustomFilterValue, ScimRepository, ScimUserFilter};
+    use serde_json::json;
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let url = format!("sqlite://{}", file.path().display());
+    let repo = super::SqlRepository::connect(&url).await.unwrap();
+    let mut legacy = sqlx::migrate!("./migrations");
+    legacy
+        .migrations
+        .to_mut()
+        .retain(|migration| migration.version < 20261206000003);
+    legacy.run(&repo.pool).await.unwrap();
+    sqlx::query("INSERT INTO realms (id, tenant_id, issuer) VALUES ('realm', 'tenant', 'https://example.com')")
+        .execute(&repo.pool).await.unwrap();
+    let custom = json!({"urn:example:profile":{"names":["Maße Café"]}}).to_string();
+    // More than one batch of rows predates the projection.
+    sqlx::query("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM ids WHERE i < 129) INSERT INTO scim_users (id, realm_id, user_name, custom_attributes_json, updated_at) SELECT 'u' || i, 'realm', 'u' || i, $1, 42 FROM ids")
+        .bind(&custom).execute(&repo.pool).await.unwrap();
+    // Simulate an interruption after the DDL was applied but before backfill.
+    MIGRATOR.run(&repo.pool).await.unwrap();
+    for _ in 0..2 {
+        repo.migrate().await.unwrap();
+        let (total, page) = repo
+            .list_filtered_scim_users(
+                &"realm".into(),
+                &ScimUserFilter::Custom {
+                    schema: "urn:example:profile".into(),
+                    attribute: "names".into(),
+                    multi_valued: true,
+                    value: ScimCustomFilterValue::new(
+                        ScimCustomFilterKind::CaselessString,
+                        &json!("MASSE CAFE\u{301}"),
+                    )
+                    .unwrap(),
+                },
+                128,
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(total, 129);
+        assert_eq!(page[0].id, "u99");
+    }
+    let raw: Vec<(String, i64)> =
+        sqlx::query_as("SELECT DISTINCT custom_attributes_json, updated_at FROM scim_users")
+            .fetch_all(&repo.pool)
+            .await
+            .unwrap();
+    assert_eq!(raw, [(custom, 42)]);
+    repo.close().await;
+}

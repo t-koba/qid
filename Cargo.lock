@@ -4552,7 +4552,9 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "caseless",
  "libsqlite3-sys",
+ "num-bigint",
  "qid-core",
  "rustix",
  "serde",
@@ -4563,6 +4565,7 @@ dependencies = [
  "tokio",
  "tracing",
  "ulid",
+ "unicode-normalization",
 ]
 
 [[package]]

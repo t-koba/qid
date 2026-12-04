@@ -593,19 +593,26 @@ Profile.
 
 ### List filtering
 
-`GET <base>/Users` supports one custom attribute filter of the form
-`<schema-URN>:<attribute> eq "value"`, for example
+`GET <base>/Users` supports one custom attribute filter, for example
 `urn:example:scim:schemas:Profile:staffCode eq "OPS"` (URL-encode the `filter`
 parameter). The schema URN and flat attribute name are resolved case-insensitively
-in the authenticated realm. Only readable configured `string` attributes with
-`caseExact: true` (`case_exact: true` in config) are eligible: attributes with
-`returned: never` or `mutability: writeOnly` are not filterable. Values are quoted
-JSON strings and compared exactly, with no case folding. For a multi-valued
-attribute, any matching string element qualifies the user once. Missing or
-nonmatching values do not qualify. Unknown or unsupported attributes, malformed
-filters, other operators, and value paths return HTTP 400. Filtering does not
-change response projection, and cursors remain bound to the original filter.
-This is a limited subset, not general SCIM filter conformance.
+in the authenticated realm. Configured primitive attributes are eligible unless
+they use `returned: never` or `mutability: writeOnly`.
+
+| Attribute type | Filter literal and equality |
+| --- | --- |
+| `string` | Quoted JSON string; exact with `caseExact: true` (`case_exact: true` in config), otherwise Unicode canonical caseless (canonical normalization and full default case folding). For example, `"Maße"` matches `"MASSE"` only in caseless mode. |
+| `boolean` | Unquoted `true` or `false`. |
+| `integer` | Unquoted JSON integer, from −2⁶³ through 2⁶⁴−1, without a decimal point or exponent. |
+| `decimal` | Unquoted JSON number, compared by exact base-10 value; `1`, `1.0`, and `1e0` are equal. |
+| `dateTime`, `binary`, `reference` | Quoted JSON string valid for the configured type (RFC 3339, base64/base64url, or a URI reference, respectively). Equality compares the decoded JSON strings exactly, without normalizing timestamps, base64 encodings, or URIs. |
+
+A multi-valued attribute takes the same scalar literal: any matching element
+qualifies the user once. Missing or nonmatching values do not qualify. Unknown
+or unsupported attributes, malformed or wrong-typed literals, other operators,
+and value paths return HTTP 400. Filtering does not change response projection,
+and cursors remain bound to the original filter. This is a limited subset, not
+general SCIM filter conformance.
 
 On User GET and list, `attributes` and `excludedAttributes` select custom
 attributes by qualified name or whole extension URN; they do not change the

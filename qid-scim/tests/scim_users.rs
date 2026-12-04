@@ -5078,12 +5078,72 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
     let mut tags = schema.attributes[0].clone();
     tags.name = "Badges".into();
     tags.multi_valued = true;
-    let mut folded = schema.attributes[0].clone();
-    folded.name = "Folded".into();
-    folded.case_exact = false;
-    let mut flag = folded.clone();
-    flag.name = "Enabled".into();
-    flag.r#type = "boolean".into();
+    // (type, name, stored value, matching literal, valid nonmatch, invalid literal)
+    let primitives = [
+        (
+            "string",
+            "Folded",
+            r#""Maße Café ΟΣ\u0000Tail""#,
+            r#""MASSE CAFE\u0301 οσ\u0000tail""#,
+            r#""MASSE CAFÉ οσ""#,
+            "true",
+        ),
+        ("boolean", "Enabled", "true", "true", "false", r#""true""#),
+        (
+            "integer",
+            "Rank",
+            "18446744073709551615",
+            "18446744073709551615",
+            "18446744073709551614",
+            "1.0",
+        ),
+        (
+            "decimal",
+            "Amount",
+            "9007199254740992.000000000000000001",
+            "9007199254740992000000000000000001e-18",
+            "9007199254740992.000000000000000002",
+            r#""1.0""#,
+        ),
+        (
+            "dateTime",
+            "When",
+            r#""2026-12-01T00:00:00Z""#,
+            r#""2026-12-01T00:00:00Z""#,
+            r#""2026-12-01T00:00:00+00:00""#,
+            r#""2026-02-30T00:00:00Z""#,
+        ),
+        (
+            "binary",
+            "Blob",
+            r#""YQ==""#,
+            r#""YQ==""#,
+            r#""YQ""#,
+            r#""?""#,
+        ),
+        (
+            "reference",
+            "Link",
+            r#""/Users/alice""#,
+            r#""/Users/alice""#,
+            r#""/users/alice""#,
+            r#""/Users/%x""#,
+        ),
+    ];
+    for (ty, name, ..) in primitives {
+        for multi_valued in [false, true] {
+            let mut attr = schema.attributes[0].clone();
+            attr.name = if multi_valued {
+                format!("{name}Many")
+            } else {
+                name.into()
+            };
+            attr.r#type = ty.into();
+            attr.multi_valued = multi_valued;
+            attr.case_exact = false;
+            schema.attributes.push(attr);
+        }
+    }
     let mut hidden = schema.attributes[0].clone();
     hidden.name = "Hidden".into();
     hidden.returned = "never".into();
@@ -5091,9 +5151,7 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
     write_only.name = "WriteOnly".into();
     write_only.mutability = "writeOnly".into();
     write_only.returned.clear();
-    schema
-        .attributes
-        .extend([tags, folded, flag, hidden, write_only]);
+    schema.attributes.extend([tags, hidden, write_only]);
     let mut config = scim_test_config();
     config.realms[0].protocols.scim.custom_schemas = vec![schema];
     let key = SCHEMA.to_ascii_lowercase();
@@ -5108,7 +5166,7 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         .await
         .unwrap();
     }
-    for (id, realm, attrs) in [
+    for (id, realm, mut attrs) in [
         (
             "d",
             "corp",
@@ -5133,6 +5191,18 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         ),
         ("g", "corp", json!({})),
     ] {
+        for (_, name, stored, ..) in primitives {
+            let name = name.to_ascii_lowercase();
+            let value: Value = serde_json::from_str(stored).unwrap();
+            let (scalar, many) = match id {
+                "a" | "b" | "d" => (value.clone(), json!([value, value])),
+                "c" => (json!([value]), value), // correct type, wrong shape
+                "e" => (Value::Null, json!([[value]])), // nested arrays do not match
+                _ => continue,
+            };
+            attrs[format!("{name}many")] = many;
+            attrs[name] = scalar;
+        }
         repo.create_scim_user(&ScimUser {
             id: id.into(),
             realm_id: realm.into(),
@@ -5189,6 +5259,21 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         assert_eq!(list["Resources"][1]["id"], "d");
         assert_eq!(list["Resources"][0][SCHEMA]["StaffCode"], exact);
     }
+    for (_, name, _, yes, no, invalid) in primitives {
+        for name in [name.to_owned(), format!("{name}Many")] {
+            let filter = format!("{SCHEMA}:{name} eq {yes}");
+            let list = request(&app, "corp", &filter, &[], StatusCode::OK).await;
+            assert_eq!(list["totalResults"], 2, "{filter}");
+            assert_eq!(list["Resources"][0]["id"], "a", "{filter}");
+            assert_eq!(list["Resources"][1]["id"], "d", "{filter}");
+            let filter = format!("{SCHEMA}:{name} eq {no}");
+            let list = request(&app, "corp", &filter, &[], StatusCode::OK).await;
+            assert_eq!(list["totalResults"], 0, "{filter}");
+            let filter = format!("{SCHEMA}:{name} eq {invalid}");
+            request(&app, "corp", &filter, &[], StatusCode::BAD_REQUEST).await;
+        }
+    }
+    let multi = format!("{SCHEMA}:FoldedMany eq {}", primitives[0].3);
     let params = [("count", "1"), ("excludedAttributes", SCHEMA)];
     let first = request(&app, "corp", &multi, &params, StatusCode::OK).await;
     assert_eq!(first["totalResults"], 2);
@@ -5243,8 +5328,9 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         }
     }
     for filter in [
-        format!(r#"{SCHEMA}:Folded eq "x""#),
-        format!(r#"{SCHEMA}:Enabled eq "true""#),
+        format!("{SCHEMA}:Enabled eq [true]"),
+        format!("{SCHEMA}:Amount eq 1e"),
+        format!("{SCHEMA}:Amount eq null"),
         format!(r#"{SCHEMA}:Hidden eq "x""#),
         format!(r#"{SCHEMA}:WriteOnly eq "x""#),
         format!(r#"{SCHEMA}:Unknown eq "x""#),
@@ -5258,6 +5344,29 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         format!(r#"{SCHEMA}:Badges.value eq "x""#),
     ] {
         request(&app, "corp", &filter, &[], StatusCode::BAD_REQUEST).await;
+    }
+
+    // Exercise JSON ingestion and filter-key replacement through an HTTP write.
+    let (_, _, original, _, distinct, _) = primitives[3];
+    let updated = realm_request(
+        &app,
+        Method::PATCH,
+        "Users/d",
+        "corp",
+        json!({"Operations": [{"op": "replace", "path": format!("{SCHEMA}:Amount"),
+            "value": serde_json::from_str::<Value>(distinct).unwrap()}]}),
+    )
+    .await;
+    assert_eq!(updated.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(updated).await[SCHEMA]["Amount"].to_string(),
+        distinct
+    );
+    for (value, id) in [(original, "a"), (distinct, "d")] {
+        let filter = format!("{SCHEMA}:Amount eq {value}");
+        let list = request(&app, "corp", &filter, &[], StatusCode::OK).await;
+        assert_eq!(list["totalResults"], 1, "{filter}");
+        assert_eq!(list["Resources"][0]["id"], id, "{filter}");
     }
 }
 

@@ -3,6 +3,7 @@
 use axum::body::Bytes;
 use axum::extract::FromRequest;
 use axum::http::{HeaderMap, Request, header::AsHeaderName};
+use serde::Deserialize;
 use serde::de::{DeserializeOwned, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::fmt;
 use std::fmt::Display;
@@ -45,7 +46,14 @@ impl<'de> Visitor<'de> for StrictValueVisitor {
         A: MapAccess<'de>,
     {
         let mut object = serde_json::Map::new();
-        while let Some(key) = map.next_key::<String>()? {
+        while let Some(key) = map.next_key_seed(JsonMapKey)? {
+            let Some(key) = key else {
+                let number = map.next_value::<String>()?;
+                return number
+                    .parse()
+                    .map(serde_json::Value::Number)
+                    .map_err(serde::de::Error::custom);
+            };
             if object.contains_key(&key) {
                 return Err(serde::de::Error::custom(format!(
                     "duplicate JSON member name: {key}"
@@ -79,12 +87,6 @@ impl<'de> Visitor<'de> for StrictValueVisitor {
         Ok(serde_json::Value::Number(value.into()))
     }
 
-    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
-        serde_json::Number::from_f64(value)
-            .map(serde_json::Value::Number)
-            .ok_or_else(|| E::custom("non-finite JSON number"))
-    }
-
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
         Ok(serde_json::Value::String(value.to_owned()))
     }
@@ -99,6 +101,41 @@ impl<'de> Visitor<'de> for StrictValueVisitor {
 
     fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
         Ok(serde_json::Value::Null)
+    }
+}
+
+// serde_json with arbitrary_precision delivers numbers outside the native
+// integer range (and decimals) as synthetic one-entry maps. An actual JSON
+// key visits the newtype; the synthetic key forwards to visit_borrowed_str.
+// Never let an input object impersonate a number, including on conversion
+// from this Value to a request type.
+struct JsonMapKey;
+
+impl<'de> DeserializeSeed<'de> for JsonMapKey {
+    type Value = Option<String>;
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        de.deserialize_newtype_struct("JsonMapKey", self)
+    }
+}
+
+impl<'de> Visitor<'de> for JsonMapKey {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON member name or serde_json number marker")
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        let key = String::deserialize(de)?;
+        Ok(Some(key))
+    }
+
+    fn visit_borrowed_str<E: serde::de::Error>(self, key: &'de str) -> Result<Self::Value, E> {
+        if key != "$serde_json::private::Number" {
+            return Err(E::custom("invalid serde_json number marker"));
+        }
+        Ok(None)
     }
 }
 
@@ -216,6 +253,19 @@ pub fn parse_json_object(bytes: &[u8]) -> Result<serde_json::Value, QidError> {
 #[cfg(test)]
 mod tests {
     use super::parse_strict_json_value;
+
+    #[test]
+    fn exact_numbers_preserve_arbitrary_json_objects() {
+        let number = "9007199254740992.000000000000000001";
+        let nested = format!(r#"{{"values":[{number}]}}"#);
+        let parsed = parse_strict_json_value(nested.as_bytes()).unwrap();
+        assert_eq!(parsed["values"][0].as_number().unwrap().as_str(), number);
+
+        let object =
+            parse_strict_json_value(br#"{"value":{"$serde_json::private::Number":"1.0"}}"#)
+                .unwrap();
+        assert_eq!(object["value"]["$serde_json::private::Number"], "1.0");
+    }
 
     #[test]
     fn rejects_duplicate_root_member() {

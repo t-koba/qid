@@ -470,7 +470,7 @@ pub trait DeviceRepository: Send + Sync + 'static {
     async fn update_device_last_seen(&self, device: &Device) -> QidResult<()>;
 }
 
-/// Exact equality predicates on stored SCIM user fields.
+/// Equality predicates on stored SCIM user fields.
 #[derive(Debug)]
 pub enum ScimUserFilter {
     UserName(String),
@@ -478,11 +478,11 @@ pub enum ScimUserFilter {
     Active(bool),
     Enterprise(ScimEnterpriseAttribute, String),
     /// Schema and attribute use the canonical lowercase storage keys.
-    CustomString {
+    Custom {
         schema: String,
         attribute: String,
         multi_valued: bool,
-        value: String,
+        value: crate::ScimCustomFilterValue,
     },
 }
 

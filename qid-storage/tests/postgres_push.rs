@@ -869,8 +869,8 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         tenant::{RealmId, TenantId},
     };
     use qid_storage::{
-        ScimDeviceRecord, ScimEnterpriseAttribute, ScimEventSubscriptionRecord, ScimGroupFilter,
-        ScimUserFilter,
+        ScimCustomFilterKind, ScimCustomFilterValue, ScimDeviceRecord, ScimEnterpriseAttribute,
+        ScimEventSubscriptionRecord, ScimGroupFilter, ScimUserFilter,
     };
     use sqlx::AssertSqlSafe;
 
@@ -919,6 +919,8 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     let custom = format!("{department} \" ' OR '1'='1 \0");
     let custom_case_mismatch = custom.to_ascii_lowercase();
     let custom_sentinel_mismatch = custom.replace('\0', "\u{1}0");
+    let amount: serde_json::Value = serde_json::from_str("0.10000000000000000001").unwrap();
+    let other_amount: serde_json::Value = serde_json::from_str("0.10000000000000000002").unwrap();
     for (id, owner, value) in [
         (
             format!("{suffix}-user-b"),
@@ -944,11 +946,13 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         let user_external_id =
             (value.as_deref() == Some(department.as_str())).then(|| external_id.clone());
         let custom_fields = if user_external_id.is_some() {
-            serde_json::json!({"code": custom, "tags": ["other", custom, custom]})
+            serde_json::json!({"code": custom, "tags": ["other", custom, custom],
+                "folded": ["Maße Café ΟΣ\0Tail", "Maße Café ΟΣ\0Tail"], "amount": amount})
         } else {
             serde_json::json!({
                 "code": [custom],
-                "tags": [[custom], custom_case_mismatch, custom_sentinel_mismatch, 7]
+                "tags": [[custom], custom_case_mismatch, custom_sentinel_mismatch, 7],
+                "folded": "Maße Café ΟΣ\0Tail", "amount": other_amount
             })
         };
         let enterprise = value
@@ -979,33 +983,51 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         users[0].custom_attributes["urn:example:profile"]["badge"],
         7
     );
-    for (attribute, multi_valued) in [("code", false), ("tags", true)] {
-        for (value, expected_total) in [
-            (custom.as_str(), 2),
-            (custom.split('\0').next().unwrap(), 0),
-            ("7", 0),
-        ] {
-            let (total, page) = repo
-                .list_filtered_scim_users(
-                    &realm,
-                    &ScimUserFilter::CustomString {
-                        schema: CUSTOM_SCHEMA.into(),
-                        attribute: attribute.into(),
-                        multi_valued,
-                        value: value.into(),
-                    },
-                    1,
-                    1,
-                )
-                .await
-                .unwrap();
-            assert_eq!(total, expected_total, "{attribute}: {value:?}");
-            if total == 2 {
-                assert_eq!(page.len(), 1);
-                assert_eq!(page[0].id, format!("{suffix}-user-b"));
-            } else {
-                assert!(page.is_empty());
-            }
+    use ScimCustomFilterKind::{CaselessString, Decimal, ExactString};
+    use serde_json::json;
+    let equivalent_amount = serde_json::from_str("10000000000000000001e-20").unwrap();
+    for (attribute, multi_valued, kind, value, expected_total) in [
+        ("code", false, ExactString, json!(custom), 2),
+        ("tags", true, ExactString, json!(custom), 2),
+        (
+            "tags",
+            true,
+            ExactString,
+            json!(custom.split('\0').next().unwrap()),
+            0,
+        ),
+        ("tags", true, ExactString, json!("7"), 0),
+        (
+            "folded",
+            true,
+            CaselessString,
+            json!("MASSE CAFE\u{301} οσ\0tail"),
+            2,
+        ),
+        ("folded", true, CaselessString, json!("MASSE CAFÉ οσ"), 0),
+        ("amount", false, Decimal, equivalent_amount, 2),
+        ("amount", false, Decimal, other_amount, 1),
+    ] {
+        let (total, page) = repo
+            .list_filtered_scim_users(
+                &realm,
+                &ScimUserFilter::Custom {
+                    schema: CUSTOM_SCHEMA.into(),
+                    attribute: attribute.into(),
+                    multi_valued,
+                    value: ScimCustomFilterValue::new(kind, &value).unwrap(),
+                },
+                1,
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(total, expected_total, "{attribute}: {value:?}");
+        if total == 2 {
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].id, format!("{suffix}-user-b"));
+        } else {
+            assert!(page.is_empty());
         }
     }
     let mut updated = users[0].clone();

@@ -62,11 +62,7 @@ pub(crate) fn filter_attribute<'a>(
     let (id, name) = path.rsplit_once(':')?;
     let schema = schema_for(schemas, id)?;
     let attr = attribute_for(schema, name).ok()?;
-    (attr.case_exact
-        && attr.r#type == "string"
-        && attr.returned() != "never"
-        && attr.mutability() != "writeOnly")
-        .then_some((schema, attr))
+    (attr.returned() != "never" && attr.mutability() != "writeOnly").then_some((schema, attr))
 }
 
 fn invalid(message: &str) -> QidError {
@@ -334,8 +330,8 @@ fn assigned(value: &Value) -> bool {
     !value.is_null() && !value.as_array().is_some_and(Vec::is_empty)
 }
 
-fn valid_value(attr: &CustomScimAttributeConfig, value: &Value) -> bool {
-    let scalar = |value: &Value| match attr.r#type.as_str() {
+pub(crate) fn valid_scalar(ty: &str, value: &Value) -> bool {
+    match ty {
         "string" => value.is_string(),
         "boolean" => value.is_boolean(),
         "integer" => value.is_i64() || value.is_u64(),
@@ -355,7 +351,11 @@ fn valid_value(attr: &CustomScimAttributeConfig, value: &Value) -> bool {
         }),
         "reference" => value.as_str().is_some_and(valid_reference),
         _ => false,
-    };
+    }
+}
+
+fn valid_value(attr: &CustomScimAttributeConfig, value: &Value) -> bool {
+    let scalar = |value: &Value| valid_scalar(&attr.r#type, value);
     if attr.multi_valued {
         value
             .as_array()

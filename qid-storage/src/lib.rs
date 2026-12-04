@@ -23,10 +23,12 @@ mod push;
 #[cfg(test)]
 mod push_tests;
 mod saml;
+mod scim_filter;
 mod sql;
 pub mod traits;
 
 pub use file::{FileFlushMode, FileRepository};
+pub use scim_filter::{ScimCustomFilterKind, ScimCustomFilterValue};
 pub use sql::SqlRepository;
 pub use traits::*;
 

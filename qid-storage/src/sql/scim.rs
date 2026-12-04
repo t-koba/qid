@@ -46,6 +46,42 @@ impl FilterArguments {
     }
 }
 
+fn write_filter<F>(
+    sql: &mut String,
+    filter: &ScimListFilter<F>,
+    predicate: &mut impl FnMut(&F) -> String,
+) {
+    use ScimListFilter::*;
+    match filter {
+        False => sql.push_str("FALSE"),
+        Atom(atom) => {
+            let _ = write!(sql, "({})", predicate(atom));
+        }
+        Not(child) => {
+            // A missing value can yield SQL NULL. It did not match the child,
+            // so negating the completed filter must include that row.
+            sql.push_str("(NOT COALESCE(");
+            write_filter(sql, child, predicate);
+            sql.push_str(", FALSE))");
+        }
+        All(terms) | Any(terms) => {
+            let all = matches!(filter, All(_));
+            if terms.is_empty() {
+                sql.push_str(if all { "TRUE" } else { "FALSE" });
+                return;
+            }
+            sql.push('(');
+            for (index, term) in terms.iter().enumerate() {
+                if index != 0 {
+                    sql.push_str(if all { " AND " } else { " OR " });
+                }
+                write_filter(sql, term, predicate);
+            }
+            sql.push(')');
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum CustomProjection {
     Equality,
@@ -129,24 +165,9 @@ impl SqlRepository {
     {
         // The source and predicates come only from backend constants and typed
         // fields. All request values are bound separately.
-        let (terms, separator) = match filters {
-            ScimListFilter::All(terms) => (terms, " AND "),
-            ScimListFilter::Any(terms) if terms.is_empty() => return Ok((0, Vec::new())),
-            ScimListFilter::Any(terms) => (terms, " OR "),
-        };
-        let mut scope = format!("FROM {source} WHERE realm_id = $1");
+        let mut scope = format!("FROM {source} WHERE realm_id = $1 AND ");
         let mut args = FilterArguments::default();
-        if !terms.is_empty() {
-            scope.push_str(" AND (");
-            for (i, term) in terms.iter().enumerate() {
-                if i != 0 {
-                    scope.push_str(separator);
-                }
-                let predicate = predicate(term, &mut args);
-                let _ = write!(scope, "({predicate})");
-            }
-            scope.push(')');
-        }
+        write_filter(&mut scope, filters, &mut |atom| predicate(atom, &mut args));
         // Both queries must see the same snapshot, as when paging one list in memory.
         let mut tx = self
             .pool

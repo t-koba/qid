@@ -327,44 +327,149 @@ fn strip_prefix_ascii_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> 
         .map(|_| &value[prefix.len()..])
 }
 
-/// A wrong-typed built-in literal is always false, but never skips validation
-/// of a later term. Only a disjunction can still match after a false term.
+// Each parenthesized level collects conjunctions before joining them with OR.
+// Keep the parse stack on the heap: redundant parentheses can consume almost
+// the entire byte budget without contributing anything to the expression tree.
+struct ListGroup<T> {
+    and: Vec<ScimListFilter<T>>,
+    or: Vec<ScimListFilter<T>>,
+    negated: bool,
+}
+
+impl<T> ListGroup<T> {
+    fn new(negated: bool) -> Self {
+        Self {
+            and: Vec::new(),
+            or: Vec::new(),
+            negated,
+        }
+    }
+
+    fn end_conjunction(&mut self, last: ScimListFilter<T>) {
+        self.or
+            .push(join_filter(std::mem::take(&mut self.and), last, true));
+    }
+
+    fn finish(self, last: ScimListFilter<T>) -> ScimListFilter<T> {
+        use ScimListFilter::Not;
+        let conjunction = join_filter(self.and, last, true);
+        let child = join_filter(self.or, conjunction, false);
+        match (self.negated, child) {
+            (true, Not(inner)) => *inner,
+            (true, child) => Not(Box::new(child)),
+            (false, child) => child,
+        }
+    }
+}
+
+fn join_filter<T>(
+    mut terms: Vec<ScimListFilter<T>>,
+    last: ScimListFilter<T>,
+    all: bool,
+) -> ScimListFilter<T> {
+    if terms.is_empty() {
+        return last;
+    }
+    use ScimListFilter::{All, Any, False};
+    terms.push(last);
+    // The terms are already validated; constant false can now be folded.
+    let is_false = |term: &ScimListFilter<T>| matches!(term, False);
+    if all {
+        if terms.iter().any(is_false) {
+            False
+        } else {
+            All(terms)
+        }
+    } else {
+        terms.retain(|term| !is_false(term));
+        if terms.is_empty() { False } else { Any(terms) }
+    }
+}
+
+// Find only structural tokens, retaining the original byte spans for atoms.
+fn filter_controls(mask: &str) -> impl Iterator<Item = (usize, usize, &'static str)> + '_ {
+    let mut rest = mask;
+    std::iter::from_fn(move || {
+        loop {
+            rest = rest.trim_ascii_start();
+            let start = mask.len() - rest.len();
+            let len = match rest.as_bytes().first()? {
+                b'(' | b')' => 1,
+                _ => rest
+                    .find(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '(' | ')'))
+                    .unwrap_or(rest.len()),
+            };
+            let (word, tail) = rest.split_at(len);
+            rest = tail;
+            if let Some(token) = ["(", ")", "not", "and", "or"]
+                .into_iter()
+                .find(|token| word.eq_ignore_ascii_case(token))
+            {
+                return Some((start, start + len, token));
+            }
+        }
+    })
+}
+
 fn parse_list_filter<T>(
     filter: &str,
     parse_atom: impl Fn(&str) -> QidResult<Option<T>>,
-) -> QidResult<Option<ScimListFilter<T>>> {
+) -> QidResult<ScimListFilter<T>> {
+    use ScimListFilter::{Atom, False};
     check_filter_length(filter)?;
-    let mut unquoted = without_quoted_values(filter);
-    unquoted.make_ascii_lowercase();
-    let any = unquoted.contains(" or ");
-    if any && unquoted.contains(" and ") {
-        return Err(QidError::BadRequest {
-            message: "SCIM list filters cannot mix 'and' and 'or'".into(),
-        });
-    }
-    let separator = if any { " or " } else { " and " };
-    let mut start = 0;
-    let mut predicates = Vec::new();
-    let mut has_false = false;
-    for atom in unquoted.split(separator) {
-        let end = start + atom.len();
-        match parse_atom(&filter[start..end])? {
-            Some(predicate) => predicates.push(predicate),
-            None => has_false = true,
+    let invalid = || QidError::BadRequest {
+        message: "malformed SCIM list filter expression".into(),
+    };
+    let mask = without_quoted_values(filter);
+    let mut groups = Vec::new();
+    let mut group = ListGroup::new(false);
+    let mut current = None;
+    let mut negated = false;
+    let mut previous = 0;
+    let end = filter.len();
+    for (start, end, token) in filter_controls(&mask).chain(std::iter::once((end, end, ""))) {
+        let atom = filter[previous..start].trim();
+        previous = end;
+        if !atom.is_empty() {
+            if current.is_some() || negated {
+                return Err(invalid());
+            }
+            // Wrong-typed built-in literals are false, not syntax errors.
+            // Still parse every atom before any row can be evaluated.
+            current = Some(parse_atom(atom)?.map_or(False, Atom));
         }
-        start = end + separator.len();
+        match token {
+            "not" if current.is_none() && !negated => negated = true,
+            "(" if current.is_none() => {
+                groups.push(std::mem::replace(&mut group, ListGroup::new(negated)));
+                negated = false;
+            }
+            ")" if !negated => {
+                let child = group.finish(current.take().ok_or_else(invalid)?);
+                group = groups.pop().ok_or_else(invalid)?;
+                current = Some(child);
+            }
+            "and" | "or" if mask[..start].ends_with(' ') && mask[end..].starts_with(' ') => {
+                let term = current.take().ok_or_else(invalid)?;
+                if token == "and" {
+                    group.and.push(term);
+                } else {
+                    group.end_conjunction(term);
+                }
+            }
+            "" if groups.is_empty() && !negated => {
+                return Ok(group.finish(current.ok_or_else(invalid)?));
+            }
+            _ => return Err(invalid()),
+        }
     }
-    Ok(if any {
-        (!predicates.is_empty()).then_some(ScimListFilter::Any(predicates))
-    } else {
-        (!has_false).then_some(ScimListFilter::All(predicates))
-    })
+    Err(invalid())
 }
 
 pub(crate) fn parse_user_filter(
     filter: &str,
     schemas: &Schemas,
-) -> QidResult<Option<ScimListFilter<ScimUserFilter>>> {
+) -> QidResult<ScimListFilter<ScimUserFilter>> {
     parse_list_filter(filter, |atom| parse_user_predicate(atom, schemas))
 }
 
@@ -489,9 +594,7 @@ fn parse_user_predicate(filter: &str, schemas: &Schemas) -> QidResult<Option<Sci
     })
 }
 
-pub(crate) fn parse_group_filter(
-    filter: &str,
-) -> QidResult<Option<ScimListFilter<ScimGroupFilter>>> {
+pub(crate) fn parse_group_filter(filter: &str) -> QidResult<ScimListFilter<ScimGroupFilter>> {
     parse_list_filter(filter, parse_group_predicate)
 }
 

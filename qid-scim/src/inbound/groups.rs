@@ -31,8 +31,8 @@ pub(crate) async fn list_groups<R: Repository>(
     let realm_id = RealmId(realm);
     let (total, page) = if let Some(filter) = query.filter.as_deref() {
         let filter = match filter::parse_group_filter(filter) {
-            Ok(Some(filter)) => filter,
-            Ok(None) => return pagination.response(0, Vec::new()),
+            Ok(qid_storage::ScimListFilter::False) => return pagination.response(0, Vec::new()),
+            Ok(filter) => filter,
             Err(e) => return qid_http::error_response(e),
         };
         match state

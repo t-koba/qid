@@ -1,9 +1,9 @@
 use crate::filter::{
     EqFilterValue, parse_eq_filter, parse_group_filter, parse_user_filter, parse_value_path,
 };
-use qid_storage::{
-    ScimEnterpriseAttribute, ScimGroupFilter, ScimListFilter, ScimSubstring, ScimUserFilter,
-};
+use qid_storage::{ScimEnterpriseAttribute, ScimGroupFilter, ScimSubstring, ScimUserFilter};
+
+use qid_storage::ScimListFilter::{All, Any, Atom, False, Not};
 
 #[test]
 fn a_quoted_value_may_contain_operator_words() {
@@ -41,21 +41,18 @@ fn supported_filter_tokens_are_case_insensitive() {
     use qid_storage::{ScimGroupAttribute, ScimUserAttribute};
     assert!(matches!(
         parse_user_filter(r#"UsErNaMe eQ "Research AND Development" aNd AcTiVe pR"#, &[]).unwrap(),
-        Some(ScimListFilter::All(terms)) if matches!(terms.as_slice(), [
-            ScimUserFilter::UserName(value),
-            ScimUserFilter::Present(ScimUserAttribute::Active)
+        All(terms) if matches!(terms.as_slice(), [
+            Atom(ScimUserFilter::UserName(value)),
+            Atom(ScimUserFilter::Present(ScimUserAttribute::Active))
         ] if value == "Research AND Development")
     ));
-    assert!(
-        parse_user_filter(r#"ACTIVE EQ "false""#, &[])
-            .unwrap()
-            .is_none()
-    );
+    assert!(matches!(
+        parse_user_filter(r#"ACTIVE EQ "false""#, &[]).unwrap(),
+        False
+    ));
     assert!(matches!(
         parse_group_filter("DISPLAYNAME Pr").unwrap(),
-        Some(ScimListFilter::All(terms)) if matches!(terms.as_slice(), [
-            ScimGroupFilter::Present(ScimGroupAttribute::DisplayName)
-        ])
+        Atom(ScimGroupFilter::Present(ScimGroupAttribute::DisplayName))
     ));
     assert!(matches!(
         parse_user_filter(
@@ -63,9 +60,9 @@ fn supported_filter_tokens_are_case_insensitive() {
             &[]
         )
         .unwrap(),
-        Some(ScimListFilter::All(terms)) if matches!(terms.as_slice(), [
-            ScimUserFilter::Present(ScimUserAttribute::Enterprise(ScimEnterpriseAttribute::Department))
-        ])
+        Atom(ScimUserFilter::Present(ScimUserAttribute::Enterprise(
+            ScimEnterpriseAttribute::Department
+        )))
     ));
 
     let selector = parse_value_path(
@@ -85,14 +82,16 @@ fn equality_selectors_reject_compound_filters() {
     )
     .expect_err("a compound filter is rejected");
     assert!(error.message().contains("unsupported SCIM filter operator"));
-    assert!(
-        parse_value_path(
-            r#"emails[value eq "a" and value eq "b"]"#,
-            "emails",
-            &[("value", "string")]
-        )
-        .is_err()
-    );
+    for path in [
+        r#"emails[value eq "a" and value eq "b"]"#,
+        r#"emails[(value eq "a")]"#,
+        r#"emails[not (value eq "a")]"#,
+    ] {
+        assert!(
+            parse_value_path(path, "emails", &[("value", "string")]).is_err(),
+            "{path}"
+        );
+    }
 }
 
 #[test]
@@ -145,9 +144,7 @@ fn presence_and_substring_operators_resolve_each_enterprise_attribute_in_both_fo
             let filter = format!(" {prefix}{} pr ", field.key());
             assert!(matches!(
                 parse_user_filter(&filter, &[]).unwrap(),
-                Some(ScimListFilter::All(terms)) if matches!(terms.as_slice(),
-                    [ScimUserFilter::Present(Enterprise(parsed))] if parsed.key() == field.key()
-                )
+                Atom(ScimUserFilter::Present(Enterprise(parsed))) if parsed.key() == field.key()
             ));
             for (token, op) in [
                 ("Co", ScimSubstring::Contains),
@@ -160,11 +157,8 @@ fn presence_and_substring_operators_resolve_each_enterprise_attribute_in_both_fo
                 );
                 assert!(matches!(
                     parse_user_filter(&filter, &[]).unwrap(),
-                    Some(ScimListFilter::All(terms)) if matches!(terms.as_slice(),
-                        [ScimUserFilter::EnterpriseSubstring(parsed, actual, value)]
-                            if parsed.key() == field.key() && *actual == op
+                    Atom(ScimUserFilter::EnterpriseSubstring(parsed, actual, value)) if parsed.key() == field.key() && actual == op
                                 && value == r#"東京 " eq ne co sw ew and or"#
-                    )
                 ));
             }
         }
@@ -191,12 +185,12 @@ fn custom_presence_uses_the_same_readable_primitive_vocabulary_as_equality() {
     assert!(matches!(
         parse_user_filter("URN:EXAMPLE:PROFILE:bAdGeS Pr", &schemas)
             .unwrap(),
-        Some(ScimListFilter::All(terms)) if matches!(terms.as_slice(), [ScimUserFilter::Custom {
+        Atom(ScimUserFilter::Custom {
             schema,
             attribute,
             multi_valued: true,
             predicate: ScimCustomFilter::Present
-        }] if schema == "urn:example:profile" && attribute == "badges")
+        }) if schema == "urn:example:profile" && attribute == "badges"
     ));
     for attribute in ["Secret", "Unreturned", "Complex", "Unsupported", "Unknown"] {
         for op in ["pr", r#"eq "value""#, r#"ne "value""#] {
@@ -208,12 +202,7 @@ fn custom_presence_uses_the_same_readable_primitive_vocabulary_as_equality() {
 
 #[test]
 fn presence_does_not_expand_the_filter_grammar() {
-    for filter in [
-        r#"externalId pr "value""#,
-        "(externalId pr)",
-        "not externalId pr",
-        "id pr",
-    ] {
+    for filter in [r#"externalId pr "value""#, "not externalId pr", "id pr"] {
         assert!(parse_user_filter(filter, &[]).is_err(), "{filter}");
         assert!(parse_group_filter(filter).is_err(), "{filter}");
     }
@@ -225,9 +214,7 @@ fn presence_does_not_expand_the_filter_grammar() {
     assert!(parse_group_filter(&format!("{}displayName pr", " ".repeat(2048))).is_err());
     assert!(matches!(
         parse_group_filter(r#"displayName eq "team pr""#).unwrap(),
-        Some(ScimListFilter::All(terms)) if matches!(terms.as_slice(),
-            [ScimGroupFilter::DisplayName(value)] if value == "team pr"
-        )
+        Atom(ScimGroupFilter::DisplayName(value)) if value == "team pr"
     ));
 }
 
@@ -240,23 +227,45 @@ fn list_disjunction_keeps_quoted_text_and_discards_false_terms() {
     let literal = r#"東京 " and or pr [x] (y)"#;
     assert!(matches!(
         parse_user_filter(filter, &[]).unwrap(),
-        Some(ScimListFilter::Any(terms)) if matches!(terms.as_slice(), [
-            ScimUserFilter::ExternalId(value), ScimUserFilter::Present(ScimUserAttribute::ExternalId)
+        Any(terms) if matches!(terms.as_slice(), [
+            Atom(ScimUserFilter::ExternalId(value)), Atom(ScimUserFilter::Present(ScimUserAttribute::ExternalId))
         ] if value == literal)
     ));
     assert!(matches!(
         parse_group_filter(filter).unwrap(),
-        Some(ScimListFilter::Any(terms)) if matches!(terms.as_slice(), [
-            ScimGroupFilter::ExternalId(value), ScimGroupFilter::Present(ScimGroupAttribute::ExternalId)
+        Any(terms) if matches!(terms.as_slice(), [
+            Atom(ScimGroupFilter::ExternalId(value)), Atom(ScimGroupFilter::Present(ScimGroupAttribute::ExternalId))
         ] if value == literal)
     ));
     for filter in [
         "externalId eq true or externalId eq false",
         "externalId eq true and externalId pr",
     ] {
-        assert!(parse_user_filter(filter, &[]).unwrap().is_none());
-        assert!(parse_group_filter(filter).unwrap().is_none());
+        assert!(matches!(parse_user_filter(filter, &[]).unwrap(), False));
+        assert!(matches!(parse_group_filter(filter).unwrap(), False));
     }
+}
+
+#[test]
+fn list_filter_precedence_and_nesting() {
+    use ScimGroupFilter::{DisplayName, ExternalId, Present};
+
+    let parsed = parse_group_filter(
+        r#"externalId pr Or displayName eq "A" aNd NoT ((externalId eq "B" or not (externalId eq true)))"#,
+    ).unwrap();
+    assert!(matches!(parsed, Any(terms) if matches!(terms.as_slice(),
+        [Atom(Present(_)), All(terms)] if matches!(terms.as_slice(),
+            [Atom(DisplayName(name)), Not(child)] if name == "A" && matches!(child.as_ref(),
+                Any(terms) if matches!(terms.as_slice(),
+                    [Atom(ExternalId(id)), Not(child)] if id == "B" && matches!(child.as_ref(), False)
+                )
+            )
+        )
+    )));
+    assert!(matches!(
+        parse_group_filter("(externalId pr or displayName pr) and not(not (externalId pr))").unwrap(),
+        All(terms) if matches!(terms.as_slice(), [Any(_), Atom(Present(_))])
+    ));
 }
 
 #[test]
@@ -267,11 +276,19 @@ fn list_filters_reject_any_unsupported_term() {
         "externalId pr and ",
         " and externalId pr",
         "externalId pr and and externalId pr",
-        "externalId pr and (externalId pr)",
-        "externalId pr or (externalId pr)",
+        "()",
+        "not ()",
+        "(externalId pr",
+        "externalId pr)",
+        "(externalId pr)(externalId pr)",
+        "(externalId pr) externalId pr",
+        "externalId pr (externalId pr)",
+        "not not (externalId pr)",
+        "(externalId pr or)",
+        "externalId eq false and not (id pr)",
+        "not (externalId eq false) or (externalId xx true)",
+        "not (emails[value eq true])",
         "externalId pr or not externalId pr",
-        "externalId pr and externalId pr or externalId pr",
-        "externalId pr or externalId pr and externalId pr",
         r#"externalId pr or emails[value eq "work"]"#,
         "externalId pr or id pr",
         "externalId eq true and externalId eq",
@@ -286,7 +303,12 @@ fn list_filters_reject_any_unsupported_term() {
 fn length_limit_applies_to_the_whole_list_filter_in_bytes() {
     let atom = format!(r#"externalId eq "{}""#, "é".repeat(600));
     assert!(parse_user_filter(&atom, &[]).is_ok());
-    let filter = format!("{atom} or {atom}");
+    let parens = "(".repeat((2048 - atom.len()) / 2);
+    let closing = ")".repeat(parens.len());
+    let grouped = format!("{parens}{atom}{closing}");
+    assert_eq!(grouped.len(), 2048);
+    assert!(matches!(parse_user_filter(&grouped, &[]), Ok(Atom(_))));
+    let filter = format!("({grouped})");
     for error in [
         parse_user_filter(&filter, &[]).unwrap_err(),
         parse_group_filter(&filter).unwrap_err(),
@@ -299,18 +321,15 @@ fn length_limit_applies_to_the_whole_list_filter_in_bytes() {
 fn builtin_ne_parses_built_ins_with_eq_typing() {
     assert!(matches!(
         parse_user_filter(r#"userName NE "Alice""#, &[]).unwrap(),
-        Some(ScimListFilter::All(terms)) if matches!(terms.as_slice(),
-            [ScimUserFilter::UserNameNotEqual(value)] if value == "Alice")
+        Atom(ScimUserFilter::UserNameNotEqual(value)) if value == "Alice"
     ));
     assert!(matches!(
         parse_user_filter(r#"externalId ne "hr-1""#, &[]).unwrap(),
-        Some(ScimListFilter::All(terms)) if matches!(terms.as_slice(),
-            [ScimUserFilter::ExternalIdNotEqual(value)] if value == "hr-1")
+        Atom(ScimUserFilter::ExternalIdNotEqual(value)) if value == "hr-1"
     ));
     assert!(matches!(
         parse_user_filter("ACTIVE nE true", &[]).unwrap(),
-        Some(ScimListFilter::All(terms)) if matches!(terms.as_slice(),
-            [ScimUserFilter::ActiveNotEqual(value)] if *value)
+        Atom(ScimUserFilter::ActiveNotEqual(value)) if value
     ));
     for prefix in [
         "enterprise.",
@@ -320,32 +339,26 @@ fn builtin_ne_parses_built_ins_with_eq_typing() {
         assert!(
             matches!(
                 parse_user_filter(&filter, &[]).unwrap(),
-                Some(ScimListFilter::All(terms)) if matches!(terms.as_slice(),
-                    [ScimUserFilter::EnterpriseNotEqual(field, value)]
-                        if field.key() == "department" && value == "Ops")
+                Atom(ScimUserFilter::EnterpriseNotEqual(field, value)) if field.key() == "department" && value == "Ops"
             ),
             "{filter}"
         );
     }
     assert!(matches!(
         parse_group_filter(r#"DISPLAYNAME ne "Eng""#).unwrap(),
-        Some(ScimListFilter::All(terms)) if matches!(terms.as_slice(),
-            [ScimGroupFilter::DisplayNameNotEqual(value)] if value == "Eng")
+        Atom(ScimGroupFilter::DisplayNameNotEqual(value)) if value == "Eng"
     ));
     assert!(matches!(
         parse_group_filter(r#"externalId Ne "hr-1""#).unwrap(),
-        Some(ScimListFilter::All(terms)) if matches!(terms.as_slice(),
-            [ScimGroupFilter::ExternalIdNotEqual(value)] if value == "hr-1")
+        Atom(ScimGroupFilter::ExternalIdNotEqual(value)) if value == "hr-1"
     ));
     assert!(matches!(
         parse_user_filter(r#"userName ne "a eq b and or pr""#, &[]).unwrap(),
-        Some(ScimListFilter::All(terms)) if matches!(terms.as_slice(),
-            [ScimUserFilter::UserNameNotEqual(value)] if value == "a eq b and or pr")
+        Atom(ScimUserFilter::UserNameNotEqual(value)) if value == "a eq b and or pr"
     ));
     assert!(matches!(
         parse_group_filter(r#"displayName ne "a eq b and or pr""#).unwrap(),
-        Some(ScimListFilter::All(terms)) if matches!(terms.as_slice(),
-            [ScimGroupFilter::DisplayNameNotEqual(value)] if value == "a eq b and or pr")
+        Atom(ScimGroupFilter::DisplayNameNotEqual(value)) if value == "a eq b and or pr"
     ));
     for filter in [
         r#"externalId ne true"#,
@@ -354,32 +367,28 @@ fn builtin_ne_parses_built_ins_with_eq_typing() {
         r#"enterprise.department ne true"#,
     ] {
         assert!(
-            parse_user_filter(filter, &[]).unwrap().is_none(),
+            matches!(parse_user_filter(filter, &[]).unwrap(), False),
             "{filter}"
         );
     }
-    assert!(
-        parse_group_filter(r#"displayName ne true"#)
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        parse_group_filter(r#"externalId ne false"#)
-            .unwrap()
-            .is_none()
-    );
+    assert!(matches!(
+        parse_group_filter(r#"displayName ne true"#).unwrap(),
+        False
+    ));
+    assert!(matches!(
+        parse_group_filter(r#"externalId ne false"#).unwrap(),
+        False
+    ));
     assert!(matches!(
         parse_user_filter(r#"userName ne "a" or externalId pr"#, &[]).unwrap(),
-        Some(ScimListFilter::Any(_))
+        Any(_)
     ));
     assert!(matches!(
         parse_user_filter(r#"userName ne "a" and active ne false"#, &[]).unwrap(),
-        Some(ScimListFilter::All(terms)) if matches!(terms.as_slice(),
-            [ScimUserFilter::UserNameNotEqual(_), ScimUserFilter::ActiveNotEqual(_)])
+        All(terms) if matches!(terms.as_slice(),
+            [Atom(ScimUserFilter::UserNameNotEqual(_)), Atom(ScimUserFilter::ActiveNotEqual(_))])
     ));
     for filter in [
-        r#"userName ne "a" and userName eq "b" or userName pr"#,
-        r#"(userName ne "a")"#,
         r#"not userName ne "a""#,
         r#"userName ne "a" and"#,
         r#"enterprise.department ne "a" or enterprise.manager co "b""#,
@@ -411,9 +420,7 @@ fn substring_operators_reject_unsupported_terms_and_equality_selectors() {
         let term = format!(r#"externalId {op} "a""#);
         let selector = format!(r#"emails[value {op} "a"]"#);
         for filter in [
-            format!("({term})"),
             format!("not {term}"),
-            format!(r#"{term} and externalId pr or externalId eq "b""#),
             format!(r#"externalId {op} eq "a""#),
             format!(r#"externalId {op} "unterminated"#),
             selector.clone(),
@@ -462,7 +469,7 @@ fn numeric_ranges_are_limited_to_readable_custom_user_list_attributes() {
         ] {
             let filter = format!("urn:example:profile:{attribute} {op} {literal}");
             assert!(
-                matches!(parse_user_filter(&filter, &schemas), Ok(Some(_))),
+                matches!(parse_user_filter(&filter, &schemas), Ok(Atom(_))),
                 "{filter}"
             );
             assert!(
@@ -521,7 +528,7 @@ fn numeric_ranges_are_limited_to_readable_custom_user_list_attributes() {
         ("Amount", "between 1"),
         (
             "Amount",
-            "gt 0 or urn:example:profile:Rank gt 1 and active pr",
+            "gt 0 or not (urn:example:profile:Rank gt 1.0 and active pr)",
         ),
     ] {
         let filter = format!("urn:example:profile:{attribute} {suffix}");
@@ -558,7 +565,7 @@ fn substring_operators_require_readable_flat_custom_user_strings() {
     for op in ["Co", "sW", "EW"] {
         for (attribute, literal) in [("Label", r#""and \"or\" \u0000""#), ("Labels", r#""""#)] {
             let filter = format!("urn:example:PROFILE:{attribute} {op} {literal}");
-            assert!(matches!(parse_user_filter(&filter, &schemas), Ok(Some(_))));
+            assert!(matches!(parse_user_filter(&filter, &schemas), Ok(Atom(_))));
             assert!(parse_user_filter(&filter, &[]).is_err());
             assert!(parse_group_filter(&filter).is_err());
         }
@@ -601,12 +608,12 @@ fn custom_inequality_is_limited_to_user_list_primitive_atoms() {
     let atom = r#"URN:example:Profile:lABELS Ne "a or b""#;
     assert!(matches!(
         parse_user_filter(&format!("userName sw false or {atom}"), &schemas).unwrap(),
-        Some(ScimListFilter::Any(terms)) if matches!(terms.as_slice(), [ScimUserFilter::Custom {
+        Any(terms) if matches!(terms.as_slice(), [Atom(ScimUserFilter::Custom {
             schema,
             attribute,
             multi_valued: true,
             predicate: ScimCustomFilter::Ne(_)
-        }] if schema == "urn:example:profile" && attribute == "labels")
+        })] if schema == "urn:example:profile" && attribute == "labels")
     ));
     assert!(parse_user_filter(atom, &[]).is_err());
     assert!(parse_group_filter(atom).is_err());
@@ -620,8 +627,8 @@ fn custom_inequality_is_limited_to_user_list_primitive_atoms() {
         .is_err()
     );
     for filter in [
-        format!("({atom})"),
         format!("not {atom}"),
+        "active eq \"false\" and not (urn:example:profile:labels eq 1)".into(),
         r#"urn:example:profile:labels[value ne "a"]"#.into(),
         r#"urn:example:profile:labels.value ne "a""#.into(),
         "active eq true or urn:example:profile:labels ne null".into(),

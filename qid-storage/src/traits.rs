@@ -470,19 +470,24 @@ pub trait DeviceRepository: Send + Sync + 'static {
     async fn update_device_last_seen(&self, device: &Device) -> QidResult<()>;
 }
 
-/// A flat SCIM list filter. Empty `All` matches every row in the realm;
-/// empty `Any` matches none.
+/// A Boolean expression over typed SCIM list predicates.
 #[derive(Debug)]
 pub enum ScimListFilter<T> {
-    All(Vec<T>),
-    Any(Vec<T>),
+    False,
+    Atom(T),
+    All(Vec<Self>),
+    Any(Vec<Self>),
+    Not(Box<Self>),
 }
 
 impl<T> ScimListFilter<T> {
-    pub(crate) fn matches(&self, predicate: impl FnMut(&T) -> bool) -> bool {
+    pub(crate) fn matches(&self, predicate: &impl Fn(&T) -> bool) -> bool {
         match self {
-            Self::All(terms) => terms.iter().all(predicate),
-            Self::Any(terms) => terms.iter().any(predicate),
+            Self::False => false,
+            Self::Atom(atom) => predicate(atom),
+            Self::All(terms) => terms.iter().all(|term| term.matches(predicate)),
+            Self::Any(terms) => terms.iter().any(|term| term.matches(predicate)),
+            Self::Not(term) => !term.matches(predicate),
         }
     }
 }

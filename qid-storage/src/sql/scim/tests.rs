@@ -259,12 +259,12 @@ async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
             let (total, page) = repo
                 .list_filtered_scim_users(
                     &"realm".into(),
-                    &ScimListFilter::All(vec![ScimUserFilter::Custom {
+                    &ScimListFilter::Atom(ScimUserFilter::Custom {
                         schema: "urn:example:profile".into(),
                         attribute: "names".into(),
                         multi_valued: true,
                         predicate,
-                    }]),
+                    }),
                     expected_total - 1,
                     1,
                 )
@@ -283,7 +283,7 @@ async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
     let (total, page) = repo
         .list_filtered_scim_users(
             &"realm".into(),
-            &ScimListFilter::All(vec![ScimUserFilter::Custom {
+            &ScimListFilter::Atom(ScimUserFilter::Custom {
                 schema: "urn:example:profile".into(),
                 attribute: "numbers".into(),
                 multi_valued: true,
@@ -295,7 +295,7 @@ async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
                     )
                     .unwrap(),
                 ),
-            }]),
+            }),
             127,
             1,
         )

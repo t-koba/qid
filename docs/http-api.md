@@ -593,16 +593,16 @@ Profile.
 
 ### List filtering
 
-`GET <base>/Users` and `GET <base>/Groups` accept one predicate or a flat
-sequence joined entirely by `and` (every predicate must match) or entirely by
-`or` (any predicate may match), with spaces on both sides of each connector.
-Attribute names and the `eq`, `ne`, `co`, `sw`, `ew`, `gt`, `ge`, `lt`, `le`,
-`pr`, `and`, and `or` tokens are case-insensitive; `and` and `or` inside a
-quoted value are literal text. For example,
-`ACTIVE EQ true AND externalId PR` matches active Users with a non-empty
-external ID, and `displayName eq "Engineering" or externalId pr` matches Groups
-named Engineering or with a non-empty external ID. The entire filter is
-limited to 2048 bytes. URL-encode the `filter` parameter.
+`GET <base>/Users` and `GET <base>/Groups` accept Boolean expressions over
+the supported predicates. Combine predicates with `and` and `or` (with spaces
+on both sides), group expressions with parentheses, and negate a parenthesized
+expression with `not (FILTER)`. Mixed `and` and `or` use precedence `not` >
+`and` > `or`. Attribute names, comparison operators, and logical tokens are
+case-insensitive. For example,
+`active eq true and (externalId pr or userName sw "ops-")` matches active Users
+that have a non-empty external ID or a user name starting with `ops-`.
+Operator words and parentheses inside quoted values are literal text. The
+entire filter is limited to 2048 bytes. URL-encode the `filter` parameter.
 
 The built-in scalar attributes below support `eq`, `ne`, and `pr`. The
 substring operators `co`, `sw`, and `ew` apply to the built-in string
@@ -668,13 +668,19 @@ and values of the wrong type or shape do not satisfy a range predicate.
 For `pr`, a non-empty string or any other non-null primitive value (including
 `false` and `0`) is present. A multi-valued attribute matches if any element
 is present. Each matching resource is returned at most once, even if multiple
-predicates match. A valid built-in
-literal of the wrong type makes that predicate false for supported attributes
-with `eq`, `ne`, `co`, `sw`, or `ew`: it prevents an `and` filter from matching
-but does not prevent another `or` term from matching. If all terms are false,
-there are no matches. Every term is validated. Malformed literals, wrong-typed
-custom literals, unsupported operators, unknown attributes, mixed `and`/`or`,
-`not`, parentheses for grouping, and list value paths return HTTP 400.
+predicates match. A valid built-in literal of the wrong type makes that
+predicate false for supported `eq`, `ne`, `co`, `sw`, and `ew` comparisons.
+That false result combines normally with other predicates, including under
+`not`. Negation tests the completed child expression: `not (externalId eq
+"ref")` also matches resources with no external ID, unlike `externalId ne
+"ref"`. On a multi-valued custom attribute, `not (attribute eq "gold")`
+requires that no eligible element match `eq`; `attribute ne "gold"` instead
+requires an eligible element that differs.
+
+Every predicate is validated even if it cannot affect the result. Malformed
+expressions or literals, wrong-typed custom literals, unsupported operators,
+unknown attributes, complex attributes, and list value paths return HTTP 400.
+The grouping syntax applies only to list filters, not PATCH selectors.
 Filtering does not change response projection. A cursor can only continue a list
 for the original collection (`Users` or `Groups`), resolved realm, and filter.
 Older, unscoped cursors return HTTP 400; restart pagination without a cursor.

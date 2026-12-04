@@ -90,7 +90,7 @@ impl ScimRepository for FileRepository {
                     .and_then(serde_json::Value::as_str)
             };
             u.realm_id == realm_id.0
-                && filters.matches(|filter| match filter {
+                && filters.matches(&|filter| match filter {
                     ScimUserFilter::UserName(value) => &u.user_name == value,
                     ScimUserFilter::ExternalId(value) => u.external_id.as_ref() == Some(value),
                     ScimUserFilter::Active(value) => u.active == *value,
@@ -203,7 +203,7 @@ impl ScimRepository for FileRepository {
         let store = self.store.read().await;
         let matches = store.scim_groups.values().filter(|g| {
             g.realm_id == realm_id.0
-                && filters.matches(|filter| match filter {
+                && filters.matches(&|filter| match filter {
                     ScimGroupFilter::DisplayName(value) => &g.display_name == value,
                     ScimGroupFilter::ExternalId(value) => g.external_id.as_ref() == Some(value),
                     ScimGroupFilter::DisplayNameNotEqual(value) => {

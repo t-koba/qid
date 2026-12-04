@@ -43,8 +43,8 @@ pub(crate) async fn list_users<R: Repository>(
     let (total, page) = if let Some(filter) = query.filter.as_deref() {
         let schemas = protocol.map_or(&[][..], |scim| scim.custom_schemas.as_slice());
         let filter = match filter::parse_user_filter(filter, schemas) {
-            Ok(Some(filter)) => filter,
-            Ok(None) => return pagination.response(0, Vec::new()),
+            Ok(qid_storage::ScimListFilter::False) => return pagination.response(0, Vec::new()),
+            Ok(filter) => filter,
             Err(e) => return qid_http::error_response(e),
         };
         match state

@@ -5183,6 +5183,11 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
             r#"displayName eq "Group-a" oR displayName eq "東京 and Design" OR externalId eq true"#
                 .into()
         };
+        let grouped = if resource == "Users" {
+            r#"userName eq "User-a" or (externalId eq "" and not (active eq "true" or enterprise.organization pr))"#
+        } else {
+            r#"displayName eq "Group-a" or (externalId eq "" and not (externalId eq true or displayName eq "Group-c"))"#
+        };
         let contains = if resource == "Users" {
             r#"userName co "er-a" or enterprise.department Co "and Development" or externalId co false"#
         } else {
@@ -5198,6 +5203,7 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
             ("externalId pr", "e", "f", "g"),
             (compound, "a", "d", "b"),
             (&disjunction, "a", "d", "b"),
+            (grouped, "a", "d", "b"),
             (contains, "a", "d", "b"),
             (prefix_or_suffix, "a", "d", "b"),
             (r#"externalId co """#, "e", "f", "g"),
@@ -5243,6 +5249,13 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
             assert_eq!(foreign["Resources"][0]["id"], foreign_id);
         }
     }
+    // Nearly the entire filter budget can contain nested Boolean expressions,
+    // not just redundant parentheses around one atom.
+    let deep = format!(
+        "{}displayName pr{}",
+        "not (externalId pr and ".repeat(83),
+        ")".repeat(83)
+    );
     for (resource, filter, expected_ids) in [
         ("Users", "userName pr", &["a", "c", "d", "e", "f"][..]),
         ("Users", "active pr", &["a", "c", "d", "e", "f"]),
@@ -5310,6 +5323,17 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
             r#"displayName sw "Group-" and externalId sw "\u0000""#,
             &["f"],
         ),
+        (
+            "Users",
+            r#"not (externalId eq "Ref" or externalId eq true)"#,
+            &["a", "c", "d", "f"],
+        ),
+        (
+            "Groups",
+            r#"not (externalId eq "Ref" and displayName pr)"#,
+            &["a", "c", "d", "f"],
+        ),
+        ("Groups", &deep, &["a", "c", "d"]),
     ] {
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("realm", "corp")
@@ -5537,8 +5561,8 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
         assert_eq!(foreign["totalResults"], 2);
     }
     for filter in [
-        "userName ne \"a\" and userName eq \"b\" or userName pr",
-        "(userName ne \"a\")",
+        "externalId eq false and (not (unknownAttr pr))",
+        "(userName ne \"a\"",
         "not userName ne \"a\"",
         "userName ne \"a\" and",
         "unknownAttr ne \"a\"",
@@ -5981,6 +6005,15 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         .await;
     }
 
+    // A mixed array can satisfy custom `ne` and still fail `not (eq)`.
+    // Missing or wrong-shaped values also fail `eq` and therefore survive `not`.
+    let negated = format!("not ({multi})");
+    assert_ids(
+        request(&app, "corp", &negated, &[], StatusCode::OK).await,
+        &["c", "e", "f", "g"],
+        &negated,
+    );
+
     for (attribute, op, literal, expected) in [
         (
             "StaffCode",
@@ -6101,7 +6134,7 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         "urn:example:unknown:StaffCode pr".into(),
         "StaffCode pr".into(),
         format!("active pr or {SCHEMA}:Hidden pr"),
-        format!("({SCHEMA}:StaffCode pr)"),
+        format!("({SCHEMA}:StaffCode pr"),
         format!("{SCHEMA}:Badges[value pr]"),
         format!("{SCHEMA}:Badges.value pr"),
         format!(r#"active eq "true" and {SCHEMA}:Hidden pr"#),

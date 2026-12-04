@@ -1127,13 +1127,13 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
             .list_filtered_scim_users(
                 &realm,
                 &ScimListFilter::All(vec![
-                    ScimUserFilter::Active(true),
-                    ScimUserFilter::Custom {
+                    ScimListFilter::Atom(ScimUserFilter::Active(true)),
+                    ScimListFilter::Atom(ScimUserFilter::Custom {
                         schema: CUSTOM_SCHEMA.into(),
                         attribute: attribute.into(),
                         multi_valued,
                         predicate,
-                    },
+                    }),
                 ]),
                 1,
                 1,
@@ -1155,8 +1155,8 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         predicate: decimal(op, raw),
     };
     let split = ScimListFilter::All(vec![
-        range_atom(Gt, "1e99999999999999999999999"),
-        range_atom(Lt, "-1e99999999999999999999999"),
+        ScimListFilter::Atom(range_atom(Gt, "1e99999999999999999999999")),
+        ScimListFilter::Atom(range_atom(Lt, "-1e99999999999999999999999")),
     ]);
     let substring_atom = || ScimUserFilter::Custom {
         schema: CUSTOM_SCHEMA.into(),
@@ -1165,8 +1165,8 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         predicate: substring(Contains, false, "CAFÉ ΟΣ\0"),
     };
     let either = ScimListFilter::Any(vec![
-        substring_atom(),
-        ScimUserFilter::UserName(format!("{suffix}-user-no-match")),
+        ScimListFilter::Atom(substring_atom()),
+        ScimListFilter::Atom(ScimUserFilter::UserName(format!("{suffix}-user-no-match"))),
     ]);
     let (total, page) = repo
         .list_filtered_scim_users(&realm, &either, 2, 1)
@@ -1191,7 +1191,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     assert_eq!(total, 2);
     assert_eq!(page[0].id, users[0].id);
 
-    let folded = ScimListFilter::All(vec![substring_atom()]);
+    let folded = ScimListFilter::Atom(substring_atom());
     let (total, page) = repo
         .list_filtered_scim_users(&realm, &folded, 0, 1)
         .await
@@ -1293,7 +1293,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
             "".into(),
         ),
     ] {
-        let filter = ScimListFilter::All(vec![filter]);
+        let filter = ScimListFilter::Atom(filter);
         let (total, page) = repo
             .list_filtered_scim_users(&realm, &filter, 1, 1)
             .await
@@ -1358,7 +1358,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
             "".into(),
         ),
     ] {
-        let filter = ScimListFilter::All(vec![filter]);
+        let filter = ScimListFilter::Atom(filter);
         let (total, page) = repo
             .list_filtered_scim_users(&realm, &filter, 0, 10)
             .await
@@ -1413,7 +1413,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     ] {
         let description = format!("{filter:?}");
         let (total, page) = repo
-            .list_filtered_scim_users(&realm, &ScimListFilter::All(vec![filter]), 0, 10)
+            .list_filtered_scim_users(&realm, &ScimListFilter::Atom(filter), 0, 10)
             .await
             .unwrap();
         let mut expected = expected;
@@ -1489,8 +1489,8 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         .list_filtered_scim_groups(
             &realm,
             &ScimListFilter::All(vec![
-                ScimGroupFilter::DisplayName("Research-A".to_owned()),
-                ScimGroupFilter::ExternalId(external_id.clone()),
+                ScimListFilter::Atom(ScimGroupFilter::DisplayName("Research-A".to_owned())),
+                ScimListFilter::Atom(ScimGroupFilter::ExternalId(external_id.clone())),
             ]),
             0,
             10,
@@ -1512,7 +1512,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         ),
         ScimGroupFilter::Substring(ScimGroupAttribute::ExternalId, EndsWith, suffix.clone()),
     ] {
-        let filter = ScimListFilter::All(vec![filter]);
+        let filter = ScimListFilter::Atom(filter);
         let (total, page) = repo
             .list_filtered_scim_groups(&realm, &filter, 1, 1)
             .await
@@ -1540,7 +1540,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     ] {
         let description = format!("{filter:?}");
         let (total, page) = repo
-            .list_filtered_scim_groups(&realm, &ScimListFilter::All(vec![filter]), 0, 10)
+            .list_filtered_scim_groups(&realm, &ScimListFilter::Atom(filter), 0, 10)
             .await
             .unwrap();
         let mut expected = expected;
@@ -1556,13 +1556,16 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         .list_filtered_scim_users(
             &realm,
             &ScimListFilter::Any(vec![
-                ScimUserFilter::UserNameSubstring(EndsWith, "-user-a".into()),
-                ScimUserFilter::Custom {
+                ScimListFilter::Atom(ScimUserFilter::UserNameSubstring(
+                    EndsWith,
+                    "-user-a".into(),
+                )),
+                ScimListFilter::Atom(ScimUserFilter::Custom {
                     schema: CUSTOM_SCHEMA.into(),
                     attribute: "ranks".into(),
                     multi_valued: true,
                     predicate: ScimCustomFilter::Present,
-                },
+                }),
             ]),
             1,
             1,
@@ -1576,17 +1579,17 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         .list_filtered_scim_groups(
             &realm,
             &ScimListFilter::Any(vec![
-                ScimGroupFilter::Substring(
+                ScimListFilter::Atom(ScimGroupFilter::Substring(
                     ScimGroupAttribute::DisplayName,
                     Contains,
                     "research".into(),
-                ),
-                ScimGroupFilter::Substring(
+                )),
+                ScimListFilter::Atom(ScimGroupFilter::Substring(
                     ScimGroupAttribute::ExternalId,
                     Contains,
                     "ternal-".into(),
-                ),
-                ScimGroupFilter::DisplayName("Research-A".into()),
+                )),
+                ScimListFilter::Atom(ScimGroupFilter::DisplayName("Research-A".into())),
             ]),
             1,
             2,
@@ -1603,6 +1606,39 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
             format!("{suffix}-group-no-match")
         ]
     );
+
+    // Negate the full child, including a false atom and SQL NULL for missing
+    // external IDs. The realm restriction must still apply to the whole OR.
+    use ScimListFilter::{All, Any, Atom, False, Not};
+    let grouped = Any(vec![
+        All(vec![
+            Atom(ScimUserFilter::ExternalId(external_id.clone())),
+            Atom(ScimUserFilter::UserNameNotEqual(format!("{suffix}-user-a"))),
+        ]),
+        Not(Box::new(Any(vec![
+            False,
+            Atom(ScimUserFilter::ExternalId(external_id.clone())),
+        ]))),
+    ]);
+    let (total, page) = repo
+        .list_filtered_scim_users(&realm, &grouped, 1, 1)
+        .await
+        .unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(page[0].id, format!("{suffix}-user-no-match"));
+    let grouped = Not(Box::new(All(vec![
+        Atom(ScimGroupFilter::ExternalId(external_id.clone())),
+        Any(vec![
+            Atom(ScimGroupFilter::DisplayName("Research-A".into())),
+            Atom(ScimGroupFilter::DisplayName("research-b".into())),
+        ]),
+    ])));
+    let (total, page) = repo
+        .list_filtered_scim_groups(&realm, &grouped, 1, 1)
+        .await
+        .unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(page[0].id, format!("{suffix}-group-no-match"));
 
     // Arbitrary-length externalIds have no length limit: the bounded prefix
     // index must accept a value far beyond PostgreSQL's B-tree key limit, and
@@ -1655,7 +1691,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         let (total, page) = repo
             .list_filtered_scim_users(
                 &realm,
-                &ScimListFilter::All(vec![ScimUserFilter::ExternalId(value.to_owned())]),
+                &ScimListFilter::Atom(ScimUserFilter::ExternalId(value.to_owned())),
                 0,
                 10,
             )
@@ -1674,7 +1710,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         let (total, page) = repo
             .list_filtered_scim_groups(
                 &realm,
-                &ScimListFilter::All(vec![ScimGroupFilter::ExternalId(value.to_owned())]),
+                &ScimListFilter::Atom(ScimGroupFilter::ExternalId(value.to_owned())),
                 0,
                 10,
             )

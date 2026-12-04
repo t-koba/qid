@@ -253,7 +253,7 @@ impl SqlRepository {
                 self.scim_text_not_equal_predicate("external_id", value, args)
             }
             ScimUserFilter::ActiveNotEqual(value) => {
-                format!("active <> ${}", args.push(FilterValue::Bool(*value)))
+                format!("(active <> 0) <> ${}", args.push(FilterValue::Bool(*value)))
             }
             ScimUserFilter::EnterpriseNotEqual(attribute, value) => {
                 self.scim_enterprise_not_equal_predicate(*attribute, value, args)

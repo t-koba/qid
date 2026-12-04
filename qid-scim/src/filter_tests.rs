@@ -450,3 +450,109 @@ fn substring_operators_reject_unsupported_terms_and_equality_selectors() {
         assert!(parse_value_path(&selector, "emails", &[("value", "string")]).is_err());
     }
 }
+
+#[test]
+fn numeric_ranges_are_limited_to_readable_custom_user_list_attributes() {
+    use qid_core::error::QidError;
+    use serde_json::json;
+
+    let schema = serde_json::from_value(json!({
+        "id": "urn:example:Profile", "name": "Profile", "description": "",
+        "attributes": [
+            {"name": "Rank", "type": "integer"},
+            {"name": "Amount", "type": "decimal", "multi_valued": true},
+            {"name": "Label", "type": "string"},
+            {"name": "Enabled", "type": "boolean"},
+            {"name": "When", "type": "dateTime"},
+            {"name": "Blob", "type": "binary"},
+            {"name": "Link", "type": "reference"},
+            {"name": "Complex", "type": "complex"},
+            {"name": "Hidden", "type": "integer", "returned": "never"},
+            {"name": "WriteOnly", "type": "decimal", "mutability": "writeOnly"}
+        ]
+    }))
+    .unwrap();
+    let schemas = [schema];
+    for op in ["Gt", "gE", "Lt", "lE"] {
+        for (attribute, literal) in [
+            ("Rank", "-9223372036854775808"),
+            ("Amount", "1e-99999999999999999999"),
+        ] {
+            let filter = format!("urn:example:profile:{attribute} {op} {literal}");
+            assert!(
+                matches!(parse_user_filter(&filter, &schemas), Ok(Some(_))),
+                "{filter}"
+            );
+            assert!(
+                matches!(
+                    parse_group_filter(&filter),
+                    Err(QidError::BadRequest { .. })
+                ),
+                "{filter}"
+            );
+        }
+        for (attribute, literal) in [
+            ("Label", r#""x""#),
+            ("Enabled", "true"),
+            ("When", r#""2026-12-01T00:00:00Z""#),
+            ("Blob", r#""YQ==""#),
+            ("Link", r#""/Users/alice""#),
+            ("Complex", "1"),
+            ("Hidden", "1"),
+            ("WriteOnly", "1"),
+            ("Unknown", "1"),
+        ] {
+            let filter = format!("urn:example:profile:{attribute} {op} {literal}");
+            assert!(
+                matches!(
+                    parse_user_filter(&filter, &schemas),
+                    Err(QidError::BadRequest { .. })
+                ),
+                "{filter}"
+            );
+        }
+        assert!(parse_user_filter(&format!(r#"userName {op} "x""#), &schemas).is_err());
+        assert!(parse_user_filter(&format!("active {op} true"), &schemas).is_err());
+        assert!(
+            parse_user_filter(&format!(r#"enterprise.employeeNumber {op} "1""#), &schemas).is_err()
+        );
+        assert!(parse_group_filter(&format!(r#"displayName {op} "x""#)).is_err());
+        assert!(
+            parse_value_path(
+                &format!(r#"emails[value {op} "a"]"#),
+                "emails",
+                &[("value", "string")]
+            )
+            .is_err()
+        );
+    }
+    for (attribute, suffix) in [
+        ("Rank", "gt 1.0"),
+        ("Rank", "ge 1e0"),
+        ("Rank", "lt -9223372036854775809"),
+        ("Rank", "le 18446744073709551616"),
+        ("Amount", "gt 1e"),
+        ("Amount", "gt 01"),
+        ("Amount", "lt null"),
+        ("Amount", "le [1]"),
+        ("Amount", r#"ge "1""#),
+        ("Amount", "ne 1"),
+        ("Amount", "co 1"),
+        ("Amount", "sw 1"),
+        ("Amount", "ew 1"),
+        ("Amount", "between 1"),
+        (
+            "Amount",
+            "gt 0 or urn:example:profile:Rank gt 1 and active pr",
+        ),
+    ] {
+        let filter = format!("urn:example:profile:{attribute} {suffix}");
+        assert!(
+            matches!(
+                parse_user_filter(&filter, &schemas),
+                Err(QidError::BadRequest { .. })
+            ),
+            "{filter}"
+        );
+    }
+}

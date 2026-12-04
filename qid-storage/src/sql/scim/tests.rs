@@ -185,7 +185,7 @@ async fn scim_external_id_index_migration_preserves_rows_and_serves_filtered_pag
 async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
     use crate::{
         ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimListFilter,
-        ScimRepository, ScimUserFilter,
+        ScimNumericComparison, ScimNumericFilter, ScimNumericKind, ScimRepository, ScimUserFilter,
     };
     use serde_json::json;
 
@@ -208,11 +208,24 @@ async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
     sqlx::query("INSERT INTO realms (id, tenant_id, issuer) VALUES ('realm', 'tenant', 'https://example.com')")
         .execute(&repo.pool).await.unwrap();
     let custom = json!({"urn:example:profile":{"names":["Maße Café"]}}).to_string();
+    let numeric = r#"{"urn:example:profile":{"names":["Maße Café"],"numbers":["5",null,-5,1e99999999999999999999]}}"#;
     // More than one batch of rows predates the projection.
-    sqlx::query("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM ids WHERE i < 129) INSERT INTO scim_users (id, realm_id, user_name, custom_attributes_json, updated_at) SELECT 'u' || i, 'realm', 'u' || i, $1, 42 FROM ids")
-        .bind(&custom).execute(&repo.pool).await.unwrap();
-    // Simulate an interruption after the DDL was applied but before backfill.
+    sqlx::query("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM ids WHERE i < 129) INSERT INTO scim_users (id, realm_id, user_name, custom_attributes_json, updated_at) SELECT 'u' || i, 'realm', 'u' || i, CASE WHEN i = 99 THEN $1 ELSE $2 END, 42 FROM ids")
+        .bind(&custom).bind(numeric).execute(&repo.pool).await.unwrap();
+    // Simulate an interruption after the first committed numeric batch.
     MIGRATOR.run(&repo.pool).await.unwrap();
+    assert_eq!(
+        repo.backfill_scim_projection_batch(super::CustomProjection::NumericBounds)
+            .await
+            .unwrap(),
+        128
+    );
+    let (pending,): (String,) =
+        sqlx::query_as("SELECT id FROM scim_users WHERE custom_numeric_bounds_json IS NULL")
+            .fetch_one(&repo.pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, "u99");
     for _ in 0..2 {
         repo.migrate().await.unwrap();
         for predicate in [
@@ -243,11 +256,40 @@ async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
             assert_eq!(page[0].id, "u99");
         }
     }
+    let (completed,): (String,) =
+        sqlx::query_as("SELECT custom_numeric_bounds_json FROM scim_users WHERE id = 'u99'")
+            .fetch_one(&repo.pool)
+            .await
+            .unwrap();
+    assert_eq!(completed, "{}");
+    let (total, page) = repo
+        .list_filtered_scim_users(
+            &"realm".into(),
+            &ScimListFilter::All(vec![ScimUserFilter::Custom {
+                schema: "urn:example:profile".into(),
+                attribute: "numbers".into(),
+                multi_valued: true,
+                predicate: ScimCustomFilter::Range(
+                    ScimNumericFilter::new(
+                        ScimNumericKind::Decimal,
+                        ScimNumericComparison::Gt,
+                        &serde_json::from_str("1e99999999999999999998").unwrap(),
+                    )
+                    .unwrap(),
+                ),
+            }]),
+            127,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(total, 128);
+    assert_eq!(page[0].id, "u98");
     let raw: Vec<(String, i64)> =
-        sqlx::query_as("SELECT DISTINCT custom_attributes_json, updated_at FROM scim_users")
+        sqlx::query_as("SELECT DISTINCT custom_attributes_json, updated_at FROM scim_users ORDER BY custom_attributes_json")
             .fetch_all(&repo.pool)
             .await
             .unwrap();
-    assert_eq!(raw, [(custom, 42)]);
+    assert_eq!(raw, [(numeric.into(), 42), (custom, 42)]);
     repo.close().await;
 }

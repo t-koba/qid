@@ -872,6 +872,8 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimDeviceRecord,
         ScimEnterpriseAttribute, ScimEventSubscriptionRecord, ScimGroupAttribute, ScimGroupFilter,
         ScimListFilter,
+        ScimNumericComparison::{Ge, Gt, Le, Lt},
+        ScimNumericFilter, ScimNumericKind,
         ScimSubstring::{Contains, EndsWith, StartsWith},
         ScimUserAttribute, ScimUserFilter,
     };
@@ -922,6 +924,9 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     let custom = format!("{department} \" ' OR '1'='1 \0");
     let custom_case_mismatch = custom.to_ascii_lowercase();
     let custom_sentinel_mismatch = custom.replace('\0', "\u{1}0");
+    let huge: serde_json::Value = serde_json::from_str("1.01e99999999999999999999999").unwrap();
+    let negative_huge: serde_json::Value =
+        serde_json::from_str("-1.01e99999999999999999999999").unwrap();
     let amount: serde_json::Value = serde_json::from_str("0.10000000000000000001").unwrap();
     let other_amount: serde_json::Value = serde_json::from_str("0.10000000000000000002").unwrap();
     for (id, owner, value) in [
@@ -951,13 +956,15 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         let custom_fields = if user_external_id.is_some() {
             serde_json::json!({"code": custom, "tags": ["other", custom, custom],
                 "folded": ["Maße Café ΟΣ\0Tail", "Maße Café ΟΣ\0Tail"], "amount": amount,
-                "enabled": false, "ranks": [null, 0], "label": "\0", "labels": ["", "\0"]})
+                "enabled": false, "ranks": [null, 0], "label": "\0", "labels": ["", "\0"],
+                "magnitudes": [null, negative_huge, [0], huge, "-9e999"]})
         } else {
             serde_json::json!({
                 "code": [custom],
                 "tags": [[custom], custom_case_mismatch, custom_sentinel_mismatch, 7],
                 "folded": "Maße Café ΟΣ\0Tail", "amount": other_amount,
-                "enabled": null, "ranks": [], "label": "", "labels": ["", null, ""]
+                "enabled": null, "ranks": [], "label": "", "labels": ["", null, ""],
+                "magnitudes": [null, [huge], "1e99999999999999999999999"]
             })
         };
         let enterprise = value
@@ -1026,7 +1033,34 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         ("labels", true),
     ]
     .map(|(attribute, multi)| (attribute, multi, ScimCustomFilter::Present, 2));
-    for (attribute, multi_valued, predicate, expected_total) in equality.into_iter().chain(presence)
+    let decimal = |op, raw: &str| {
+        ScimCustomFilter::Range(
+            ScimNumericFilter::new(
+                ScimNumericKind::Decimal,
+                op,
+                &serde_json::from_str(raw).unwrap(),
+            )
+            .unwrap(),
+        )
+    };
+    let ranges = [
+        ("amount", false, decimal(Gt, "0.10000000000000000001"), 1),
+        ("amount", false, decimal(Lt, "0.10000000000000000002"), 2),
+        (
+            "magnitudes",
+            true,
+            decimal(Ge, "1.010e99999999999999999999999"),
+            2,
+        ),
+        (
+            "magnitudes",
+            true,
+            decimal(Le, "-1.010e99999999999999999999999"),
+            2,
+        ),
+    ];
+    for (attribute, multi_valued, predicate, expected_total) in
+        equality.into_iter().chain(presence).chain(ranges)
     {
         let description = format!("{attribute}: {predicate:?}");
         let (total, page) = repo
@@ -1054,9 +1088,41 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
             assert!(page.is_empty());
         }
     }
+    let range_atom = |op, raw| ScimUserFilter::Custom {
+        schema: CUSTOM_SCHEMA.into(),
+        attribute: "magnitudes".into(),
+        multi_valued: true,
+        predicate: decimal(op, raw),
+    };
+    let split = ScimListFilter::All(vec![
+        range_atom(Gt, "1e99999999999999999999999"),
+        range_atom(Lt, "-1e99999999999999999999999"),
+    ]);
+    // Restore the state of one legacy row whose source predates the projection.
+    let pool = PgPool::connect(&url).await.unwrap();
+    sqlx::query("UPDATE scim_users SET custom_numeric_bounds_json = NULL WHERE id = $1")
+        .bind(&users[0].id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    repo.migrate().await.unwrap();
+    let (total, page) = repo
+        .list_filtered_scim_users(&realm, &split, 0, 1)
+        .await
+        .unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(page[0].id, users[0].id);
+
     let mut updated = users[0].clone();
     updated.custom_attributes.clear();
     repo.update_scim_user(&updated).await.unwrap();
+    let (total, page) = repo
+        .list_filtered_scim_users(&realm, &split, 0, 1)
+        .await
+        .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(page[0].id, format!("{suffix}-user-b"));
     assert!(
         repo.get_scim_user(&updated.id)
             .await

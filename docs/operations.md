@@ -65,12 +65,13 @@ PostgreSQL applies the shared versioned migrations with SQLite-only foreign-key 
 
 Migration source files use LF on every platform to keep new checksums stable. For databases created by older CRLF checkouts, the migrator accepts only the SHA-384 checksum of identical migration SQL with CRLF line endings; it preserves the recorded checksum and still rejects other changes.
 
-The SQL migration for custom SCIM user filters prepares comparison keys in
-resumable batches without changing stored attribute values. Stop older SCIM
-writers before applying this upgrade, and let migration finish before serving
-SCIM requests with the new code. The dry run reports schema migration status,
-not backfill completion. Digits rounded by an older writer cannot be recovered
-from the stored value.
+After applying the SQL schema migrations for custom SCIM User filters, the
+migrator backfills equality keys and separate numeric minimum/maximum keys
+from stored custom attributes in resumable batches. It does not change the
+stored values. Stop older SCIM writers before upgrading, and let migration
+finish before serving SCIM requests with the new code. The dry run reports
+schema migration status, not backfill completion. Digits rounded by an older
+writer cannot be recovered from the stored value.
 
 Storage diagnostics are a startup safety gate. A storage audit error means qid may not have verified realm, tenant, connector, SAML, OIDC, or SaaS object references; daemon preflight treats that as an error.
 

@@ -4,9 +4,10 @@ use std::fmt::Write;
 
 use super::*;
 use crate::{
-    ScimEnterpriseAttribute, ScimGroupAttribute, ScimGroupFilter, ScimListFilter, ScimMutation,
-    ScimMutationResult, ScimMutator, ScimSubstring, ScimUserAttribute, ScimUserFilter,
-    scim_filter::filter_keys,
+    ScimCustomFilter, ScimEnterpriseAttribute, ScimGroupAttribute, ScimGroupFilter, ScimListFilter,
+    ScimMutation, ScimMutationResult, ScimMutator, ScimSubstring, ScimUserAttribute,
+    ScimUserFilter,
+    scim_filter::{filter_keys, numeric_bounds, numeric_shape},
 };
 
 enum FilterValue {
@@ -45,37 +46,66 @@ impl FilterArguments {
     }
 }
 
-impl SqlRepository {
-    pub(super) async fn backfill_scim_filter_keys(&self) -> Result<(), MigrateError> {
-        // The partial index contains only pending rows. Commit between batches
-        // so restarts resume without scanning completed rows or holding all users.
-        loop {
-            let mut tx = self
-                .pool
-                .begin_with(match self.database_kind {
-                    SqlDatabaseKind::Sqlite => "BEGIN IMMEDIATE",
-                    SqlDatabaseKind::Postgres => "BEGIN",
-                })
-                .await?;
-            let pending: Vec<(String, String)> = sqlx::query_as(match self.database_kind {
-                SqlDatabaseKind::Sqlite => "SELECT id, custom_attributes_json FROM scim_users WHERE custom_filter_keys_json IS NULL AND custom_attributes_json <> '{}' ORDER BY id LIMIT 128",
-                SqlDatabaseKind::Postgres => "SELECT id, custom_attributes_json FROM scim_users WHERE custom_filter_keys_json IS NULL AND custom_attributes_json <> '{}' ORDER BY id LIMIT 128 FOR UPDATE",
-            }).fetch_all(&mut *tx).await?;
-            if pending.is_empty() {
-                tx.commit().await?;
-                return Ok(());
-            }
-            for (id, json) in pending {
-                let attrs = serde_json::from_str(&json)
-                    .map_err(|error| MigrateError::Source(Box::new(error)))?;
-                sqlx::query("UPDATE scim_users SET custom_filter_keys_json = $1 WHERE id = $2")
-                    .bind(filter_keys(&attrs))
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            tx.commit().await?;
+#[derive(Clone, Copy)]
+enum CustomProjection {
+    Equality,
+    NumericBounds,
+}
+
+impl CustomProjection {
+    fn column(self) -> &'static str {
+        match self {
+            Self::Equality => "custom_filter_keys_json",
+            Self::NumericBounds => "custom_numeric_bounds_json",
         }
+    }
+
+    fn encode(self, attributes: &qid_core::models::ScimCustomAttributes) -> String {
+        match self {
+            Self::Equality => filter_keys(attributes),
+            Self::NumericBounds => numeric_bounds(attributes),
+        }
+    }
+}
+
+impl SqlRepository {
+    pub(super) async fn backfill_scim_projections(&self) -> Result<(), MigrateError> {
+        // Each partial index contains only pending rows. Commit between batches
+        // so restarts resume without scanning completed rows or holding all users.
+        for projection in [CustomProjection::Equality, CustomProjection::NumericBounds] {
+            while self.backfill_scim_projection_batch(projection).await? != 0 {}
+        }
+        Ok(())
+    }
+
+    async fn backfill_scim_projection_batch(
+        &self,
+        projection: CustomProjection,
+    ) -> Result<usize, MigrateError> {
+        let column = projection.column();
+        let (begin, lock) = match self.database_kind {
+            SqlDatabaseKind::Sqlite => ("BEGIN IMMEDIATE", ""),
+            SqlDatabaseKind::Postgres => ("BEGIN", " FOR UPDATE"),
+        };
+        let mut tx = self.pool.begin_with(begin).await?;
+        let pending: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT id, custom_attributes_json FROM scim_users WHERE {column} IS NULL AND custom_attributes_json <> '{{}}' ORDER BY id LIMIT 128{lock}"
+        )))
+        .fetch_all(&mut *tx)
+        .await?;
+        let count = pending.len();
+        let update = format!("UPDATE scim_users SET {column} = $1 WHERE id = $2");
+        for (id, json) in pending {
+            let attrs = serde_json::from_str(&json)
+                .map_err(|error| MigrateError::Source(Box::new(error)))?;
+            sqlx::query(AssertSqlSafe(update.as_str()))
+                .bind(projection.encode(&attrs))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(count)
     }
 
     async fn filtered_scim_page<Row, T, F>(
@@ -378,6 +408,39 @@ impl SqlRepository {
                 multi_valued,
                 predicate,
             } => {
+                if let ScimCustomFilter::Range(range) = predicate {
+                    // ANY is equivalent to comparing the largest candidate for
+                    // lower bounds, or the smallest candidate for upper bounds.
+                    let kind = range.kind.name();
+                    let shape = numeric_shape(*multi_valued);
+                    let bound = range.comparison.bound();
+                    let (value, collation) = match self.database_kind {
+                        SqlDatabaseKind::Sqlite => {
+                            let path = args.text(format!(
+                                "$.{}.{}.{kind}.{shape}.{bound}",
+                                serde_json::json!(schema),
+                                serde_json::json!(attribute),
+                            ));
+                            (
+                                format!("json_extract(custom_numeric_bounds_json, ${path})"),
+                                "BINARY",
+                            )
+                        }
+                        SqlDatabaseKind::Postgres => {
+                            let schema = args.text(schema.as_str());
+                            let attribute = args.text(attribute.as_str());
+                            (
+                                format!(
+                                    "jsonb_extract_path_text(custom_numeric_bounds_json::jsonb, CAST(${schema} AS text), CAST(${attribute} AS text), '{kind}', '{shape}', '{bound}')"
+                                ),
+                                r#""C""#,
+                            )
+                        }
+                    };
+                    let op = range.comparison.sql_operator();
+                    let key = args.text(range.key.as_str());
+                    return format!("{value} COLLATE {collation} {op} ${key}");
+                }
                 let key = predicate.sql_key(*multi_valued).map(|key| args.text(key));
                 let (items, collation) = match self.database_kind {
                     SqlDatabaseKind::Sqlite => {
@@ -555,7 +618,7 @@ impl ScimRepository for SqlRepository {
         // conflict, every other storage error is preserved.
         let deprovisioned_at = sqlite_deprovisioned_at(user.deprovisioned_at)?;
         sqlx::query(
-            "INSERT INTO scim_users (id, realm_id, external_id, user_name, name_json, emails_json, enterprise_json, directory_provider_id, deprovisioned_at, active, custom_attributes_json, custom_filter_keys_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+            "INSERT INTO scim_users (id, realm_id, external_id, user_name, name_json, emails_json, enterprise_json, directory_provider_id, deprovisioned_at, active, custom_attributes_json, custom_filter_keys_json, custom_numeric_bounds_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
         )
         .bind(&user.id)
         .bind(&user.realm_id)
@@ -569,6 +632,7 @@ impl ScimRepository for SqlRepository {
         .bind(user.active as i64)
         .bind(encode_custom_attributes(user)?)
         .bind(filter_keys(&user.custom_attributes))
+        .bind(numeric_bounds(&user.custom_attributes))
         .execute(&self.pool)
         .await
         .map_err(|error| {
@@ -675,7 +739,7 @@ impl ScimRepository for SqlRepository {
                         message: "serialized mutation cannot change resource identity".into(),
                     });
                 }
-                sqlx::query("UPDATE scim_users SET external_id = $1, user_name = $2, name_json = $3, emails_json = $4, enterprise_json = $5, directory_provider_id = $6, deprovisioned_at = $7, active = $8, updated_at = $9, custom_attributes_json = $10, custom_filter_keys_json = $11 WHERE id = $12")
+                sqlx::query("UPDATE scim_users SET external_id = $1, user_name = $2, name_json = $3, emails_json = $4, enterprise_json = $5, directory_provider_id = $6, deprovisioned_at = $7, active = $8, updated_at = $9, custom_attributes_json = $10, custom_filter_keys_json = $11, custom_numeric_bounds_json = $12 WHERE id = $13")
                     .bind(&replacement.external_id)
                     .bind(&replacement.user_name)
                     .bind(replacement.name_json.to_string())
@@ -687,6 +751,7 @@ impl ScimRepository for SqlRepository {
                     .bind(qid_core::util::now_seconds() as i64)
                     .bind(encode_custom_attributes(&replacement)?)
                     .bind(filter_keys(&replacement.custom_attributes))
+                    .bind(numeric_bounds(&replacement.custom_attributes))
                     .bind(id)
                     .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
                 (replacement, true)

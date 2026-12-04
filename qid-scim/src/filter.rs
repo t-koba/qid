@@ -8,8 +8,8 @@ use qid_core::{
 };
 use qid_storage::{
     ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimEnterpriseAttribute,
-    ScimGroupAttribute, ScimGroupFilter, ScimListFilter, ScimSubstring, ScimUserAttribute,
-    ScimUserFilter,
+    ScimGroupAttribute, ScimGroupFilter, ScimListFilter, ScimNumericComparison, ScimNumericFilter,
+    ScimSubstring, ScimUserAttribute, ScimUserFilter,
 };
 
 #[derive(Debug)]
@@ -29,15 +29,20 @@ enum Comparison {
     Eq,
     Ne,
     Substring(ScimSubstring),
+    Range(ScimNumericComparison),
 }
 
 impl Comparison {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 9] = [
         Self::Eq,
         Self::Ne,
         Self::Substring(ScimSubstring::Contains),
         Self::Substring(ScimSubstring::StartsWith),
         Self::Substring(ScimSubstring::EndsWith),
+        Self::Range(ScimNumericComparison::Gt),
+        Self::Range(ScimNumericComparison::Ge),
+        Self::Range(ScimNumericComparison::Lt),
+        Self::Range(ScimNumericComparison::Le),
     ];
 
     fn token(self) -> &'static str {
@@ -47,6 +52,10 @@ impl Comparison {
             Self::Substring(ScimSubstring::Contains) => " co ",
             Self::Substring(ScimSubstring::StartsWith) => " sw ",
             Self::Substring(ScimSubstring::EndsWith) => " ew ",
+            Self::Range(ScimNumericComparison::Gt) => " gt ",
+            Self::Range(ScimNumericComparison::Ge) => " ge ",
+            Self::Range(ScimNumericComparison::Lt) => " lt ",
+            Self::Range(ScimNumericComparison::Le) => " le ",
         }
     }
 
@@ -198,7 +207,7 @@ fn split_comparison_filter<'a, A>(
     check_filter_length(filter)?;
     let filter = filter.trim();
     let unquoted = without_quoted_values(filter);
-    for op in &[" and ", " or ", " pr", " lt ", " gt ", " le ", " ge "] {
+    for op in &[" and ", " or ", " pr"] {
         if find_ascii_case_insensitive(&unquoted, op).is_some() {
             return Err(QidError::BadRequest {
                 message: format!("unsupported SCIM filter operator: {op}"),
@@ -397,9 +406,13 @@ fn parse_user_predicate(filter: &str, schemas: &Schemas) -> QidResult<Option<Sci
                     predicate: ScimCustomFilter::Present,
                 }));
             };
-            if comparison != Comparison::Eq {
-                return Err(comparison.unsupported());
-            }
+            let range = match comparison {
+                Comparison::Eq => None,
+                Comparison::Range(op) => {
+                    Some((kind.numeric().ok_or_else(|| comparison.unsupported())?, op))
+                }
+                _ => return Err(comparison.unsupported()),
+            };
             let invalid = || QidError::BadRequest {
                 message: format!(
                     "SCIM custom attribute filter requires a valid {} literal",
@@ -411,8 +424,14 @@ fn parse_user_predicate(filter: &str, schemas: &Schemas) -> QidResult<Option<Sci
             if !valid_scalar(&attr.r#type, &raw) {
                 return Err(invalid());
             }
-            let predicate =
-                ScimCustomFilter::Eq(ScimCustomFilterValue::new(kind, &raw).ok_or_else(invalid)?);
+            let predicate = match range {
+                Some((kind, op)) => ScimCustomFilter::Range(
+                    ScimNumericFilter::new(kind, op, &raw).ok_or_else(invalid)?,
+                ),
+                None => ScimCustomFilter::Eq(
+                    ScimCustomFilterValue::new(kind, &raw).ok_or_else(invalid)?,
+                ),
+            };
             return Ok(Some(ScimUserFilter::Custom {
                 schema: schema.id.to_ascii_lowercase(),
                 attribute: attr.name.to_ascii_lowercase(),
@@ -424,7 +443,9 @@ fn parse_user_predicate(filter: &str, schemas: &Schemas) -> QidResult<Option<Sci
     let Some((comparison, literal)) = comparison else {
         return Ok(Some(ScimUserFilter::Present(field)));
     };
-    if matches!(field, Active) && matches!(comparison, Comparison::Substring(_)) {
+    if matches!(comparison, Comparison::Range(_))
+        || (matches!(field, Active) && matches!(comparison, Comparison::Substring(_)))
+    {
         return Err(comparison.unsupported());
     }
     Ok(match (field, comparison, parse_eq_filter_value(literal)?) {
@@ -476,6 +497,9 @@ fn parse_group_predicate(filter: &str) -> QidResult<Option<ScimGroupFilter>> {
         return Ok(Some(ScimGroupFilter::Present(attribute)));
     }
     let (field, comparison, literal) = split_comparison_filter(filter, group_attribute)?;
+    if matches!(comparison, Comparison::Range(_)) {
+        return Err(comparison.unsupported());
+    }
     let value = parse_eq_filter_value(literal)?;
     Ok(match (field, comparison, value) {
         (DisplayName, Comparison::Eq, EqFilterValue::String(value)) => {
@@ -493,6 +517,6 @@ fn parse_group_predicate(filter: &str) -> QidResult<Option<ScimGroupFilter>> {
         (field, Comparison::Substring(op), EqFilterValue::String(value)) => {
             Some(ScimGroupFilter::Substring(field, op, value))
         }
-        (_, _, EqFilterValue::Bool(_)) => None,
+        _ => None,
     })
 }

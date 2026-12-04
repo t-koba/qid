@@ -5675,6 +5675,13 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
             schema.attributes.push(attr);
         }
     }
+    for (name, multi_valued) in [("Magnitude", false), ("MagnitudeMany", true)] {
+        let mut attr = schema.attributes[0].clone();
+        attr.name = name.into();
+        attr.r#type = "decimal".into();
+        attr.multi_valued = multi_valued;
+        schema.attributes.push(attr);
+    }
     let mut hidden = schema.attributes[0].clone();
     hidden.name = "Hidden".into();
     hidden.returned = "never".into();
@@ -5697,6 +5704,9 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         .await
         .unwrap();
     }
+    const HUGE_EXPONENT: &str = "99999999999999999999999999999";
+    let huge: Value = serde_json::from_str(&format!("1.01e{HUGE_EXPONENT}")).unwrap();
+    let negative_huge: Value = serde_json::from_str(&format!("-1.01e{HUGE_EXPONENT}")).unwrap();
     for (id, realm, mut attrs) in [
         (
             "d",
@@ -5734,9 +5744,29 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
             attrs[format!("{name}many")] = many;
             attrs[name] = scalar;
         }
+        match id {
+            "a" | "b" | "d" => {
+                attrs["magnitude"] = if id == "d" {
+                    negative_huge.clone()
+                } else {
+                    huge.clone()
+                };
+                attrs["magnitudemany"] = json!([null, negative_huge, [0], huge, "-9e999"]);
+            }
+            "c" => {
+                attrs["magnitude"] = json!([huge]);
+                attrs["magnitudemany"] = negative_huge.clone();
+            }
+            "e" => {
+                attrs["magnitude"] = Value::Null;
+                attrs["magnitudemany"] = json!([null, "9e999", [huge], true]);
+            }
+            "f" => attrs["magnitudemany"] = json!([]),
+            _ => {}
+        }
         if id == "f" {
             attrs["rank"] = json!(0);
-            attrs["rankmany"] = json!([null, 0]);
+            attrs["rankmany"] = json!([null, 0, 1.5]);
             attrs["folded"] = json!("");
             attrs["foldedmany"] = json!(["", "", null]);
             attrs["amountmany"] = json!([]);
@@ -5903,6 +5933,83 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         .await;
     }
 
+    let assert_ids = |list: Value, expected: &[&str], filter: &str| {
+        assert_eq!(list["totalResults"], expected.len(), "{filter}");
+        assert_eq!(
+            list["Resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|user| user["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected,
+            "{filter}"
+        );
+    };
+    for (term, expected) in [
+        ("RankMany GT 0".into(), &["a", "d"][..]),
+        ("Rank GE 18446744073709551615".into(), &["a", "d"]),
+        ("Rank LT 18446744073709551615".into(), &["f"]),
+        ("RankMany LE -0".into(), &["f"]),
+        (format!("Magnitude gt 1e{HUGE_EXPONENT}"), &["a"]),
+        (format!("Magnitude gt 1.010e{HUGE_EXPONENT}"), &[]),
+        (format!("Magnitude ge 1.010e{HUGE_EXPONENT}"), &["a"]),
+        (format!("Magnitude lt -1e{HUGE_EXPONENT}"), &["d"]),
+        (format!("Magnitude lt -1.010e{HUGE_EXPONENT}"), &[]),
+        (format!("Magnitude le -1.010e{HUGE_EXPONENT}"), &["d"]),
+        (
+            format!("MagnitudeMany ge 1.010e{HUGE_EXPONENT}"),
+            &["a", "d"],
+        ),
+        (
+            format!("MagnitudeMany le -1.010e{HUGE_EXPONENT}"),
+            &["a", "d"],
+        ),
+        (
+            format!(r#"Magnitude gt 0 or {SCHEMA}:Magnitude lt 0 or userName eq "a""#),
+            &["a", "d"],
+        ),
+    ] {
+        let filter = format!("{SCHEMA}:{term}");
+        assert_ids(
+            request(&app, "corp", &filter, &[], StatusCode::OK).await,
+            expected,
+            &filter,
+        );
+    }
+    // No single array element can satisfy both atoms. Each independently
+    // selects a witness; the foreign realm's same values must not affect totals.
+    let split = format!(
+        "{SCHEMA}:MagnitudeMany gt 1e{HUGE_EXPONENT} and {SCHEMA}:MagnitudeMany lt -1e{HUGE_EXPONENT}"
+    );
+    let first = request(&app, "corp", &split, &[("count", "1")], StatusCode::OK).await;
+    assert_eq!(first["totalResults"], 2);
+    assert_eq!(first["Resources"][0]["id"], "a");
+    let second = request(
+        &app,
+        "corp",
+        &split,
+        &[("startIndex", "2"), ("count", "1")],
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(second["totalResults"], 2);
+    assert_eq!(second["Resources"][0]["id"], "d");
+    assert!(second.get("nextCursor").is_none());
+    let cursor = first["nextCursor"].as_str().unwrap();
+    assert_eq!(
+        request(&app, "corp", &split, &[("cursor", cursor)], StatusCode::OK).await,
+        second
+    );
+    request(
+        &app,
+        "corp",
+        &split.replace(" gt ", " ge "),
+        &[("cursor", cursor)],
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+
     for attr in ["StaffCode", "Badges"] {
         for mismatch in ["42", exact.split('\0').next().unwrap(), "not present"] {
             let filter = format!("{SCHEMA}:{attr} eq {}", json!(mismatch));
@@ -5951,7 +6058,8 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
         json!({"Operations": [
             {"op": "replace", "path": format!("{SCHEMA}:Amount"),
              "value": serde_json::from_str::<Value>(distinct).unwrap()},
-            {"op": "remove", "path": format!("{SCHEMA}:WhenMany")}
+            {"op": "remove", "path": format!("{SCHEMA}:WhenMany")},
+            {"op": "remove", "path": format!("{SCHEMA}:MagnitudeMany")}
         ]}),
     )
     .await;
@@ -5970,6 +6078,17 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
     let list = request(&app, "corp", &filter, &[], StatusCode::OK).await;
     assert_eq!(list["totalResults"], 1);
     assert_eq!(list["Resources"][0]["id"], "a");
+    let filter = format!("{SCHEMA}:Amount gt {original}");
+    assert_ids(
+        request(&app, "corp", &filter, &[], StatusCode::OK).await,
+        &["d"],
+        &filter,
+    );
+    assert_ids(
+        request(&app, "corp", &split, &[], StatusCode::OK).await,
+        &["a"],
+        &split,
+    );
 }
 
 #[tokio::test]

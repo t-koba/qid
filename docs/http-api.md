@@ -596,9 +596,9 @@ Profile.
 `GET <base>/Users` and `GET <base>/Groups` accept one predicate or a flat
 sequence joined entirely by `and` (every predicate must match) or entirely by
 `or` (any predicate may match), with spaces on both sides of each connector.
-Attribute names and the `eq`, `ne`, `co`, `sw`, `ew`, `pr`, `and`, and `or`
-tokens are case-insensitive; inside a quoted value, `and` and `or` are literal
-text. For example,
+Attribute names and the `eq`, `ne`, `co`, `sw`, `ew`, `gt`, `ge`, `lt`, `le`,
+`pr`, `and`, and `or` tokens are case-insensitive; `and` and `or` inside a
+quoted value are literal text. For example,
 `ACTIVE EQ true AND externalId PR` matches active Users with a non-empty
 external ID, and `displayName eq "Engineering" or externalId pr` matches Groups
 named Engineering or with a non-empty external ID. The entire filter is
@@ -629,14 +629,17 @@ matches `Team Café`, but not `Café Team` or `Team CAFÉ`. Missing, null, and
 empty stored strings never match; an empty search literal matches only
 non-empty stored strings.
 
-`GET <base>/Users` also supports only `eq` and `pr` on flat
-custom attributes, for example `urn:example:scim:schemas:Profile:staffCode pr`.
+`GET <base>/Users` also supports `eq` and `pr` on flat custom attributes,
+for example `urn:example:scim:schemas:Profile:staffCode pr`. Only custom
+`integer` and `decimal` attributes also support `gt`, `ge`, `lt`, and `le`,
+for example `urn:example:scim:schemas:Profile:amount ge -1.25`. These numeric
+operators are not supported on built-ins, Groups, or PATCH value paths.
 Custom predicates can be combined with built-in predicates or with one another.
 The schema URN and flat attribute name are resolved case-insensitively in the
 authenticated realm. Only configured primitive attributes are eligible; `returned: never`,
 `mutability: writeOnly`, and complex attributes are not supported.
 
-| Attribute type | Filter literal and equality |
+| Attribute type | Filter literal and comparison |
 | --- | --- |
 | `string` | Quoted JSON string; exact with `caseExact: true` (`case_exact: true` in config), otherwise Unicode canonical caseless (canonical normalization and full default case folding). For example, `"Maße"` matches `"MASSE"` only in caseless mode. |
 | `boolean` | Unquoted `true` or `false`. |
@@ -644,12 +647,15 @@ authenticated realm. Only configured primitive attributes are eligible; `returne
 | `decimal` | Unquoted JSON number, compared by exact base-10 value; `1`, `1.0`, and `1e0` are equal. |
 | `dateTime`, `binary`, `reference` | Quoted JSON string valid for the configured type (RFC 3339, base64/base64url, or a URI reference, respectively). Equality compares the decoded JSON strings exactly, without normalizing timestamps, base64 encodings, or URIs. |
 
-For `eq`, a multi-valued attribute takes the same scalar literal and matches if
-any element equals it. For `pr`, a non-empty string or any other non-null
-primitive value (including `false` and `0`) is present. A multi-valued attribute
-matches if any element is present. Missing values, nulls, empty strings, and
-arrays with no present elements do not match. Each matching resource is
-returned at most once, even if multiple predicates match. A valid built-in
+Each `eq` or numeric range predicate on a multi-valued attribute takes a scalar
+literal and matches if any eligible element satisfies that predicate. Two range
+predicates joined by `and` can match different elements of the same array.
+Numeric comparisons do not round or coerce strings; missing values, nulls,
+and values of the wrong type or shape do not satisfy a range predicate.
+For `pr`, a non-empty string or any other non-null primitive value (including
+`false` and `0`) is present. A multi-valued attribute matches if any element
+is present. Each matching resource is returned at most once, even if multiple
+predicates match. A valid built-in
 literal of the wrong type makes that predicate false for supported attributes
 with `eq`, `ne`, `co`, `sw`, or `ew`: it prevents an `and` filter from matching
 but does not prevent another `or` term from matching. If all terms are false,

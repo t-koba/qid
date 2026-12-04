@@ -494,6 +494,10 @@ pub enum ScimUserFilter {
     ExternalId(String),
     Active(bool),
     Enterprise(ScimEnterpriseAttribute, String),
+    UserNameNotEqual(String),
+    ExternalIdNotEqual(String),
+    ActiveNotEqual(bool),
+    EnterpriseNotEqual(ScimEnterpriseAttribute, String),
     Present(ScimUserAttribute),
     /// Schema and attribute use the canonical lowercase storage keys.
     Custom {
@@ -538,6 +542,8 @@ impl ScimEnterpriseAttribute {
 pub enum ScimGroupFilter {
     DisplayName(String),
     ExternalId(String),
+    DisplayNameNotEqual(String),
+    ExternalIdNotEqual(String),
     Present(ScimGroupAttribute),
 }
 

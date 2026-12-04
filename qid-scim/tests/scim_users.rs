@@ -5249,6 +5249,178 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
         );
         assert_eq!(list["Resources"][0]["id"].as_str(), expected, "{filter}");
     }
+    // `ne` reuses the `eq` stored-value semantics: only present non-empty
+    // strings that differ match, wrong-typed literals stay false, and
+    // `active ne` is the opposite boolean.
+    for (resource, filter, expected_ids) in [
+        (
+            "Users",
+            r#"userName ne "User-a""#.to_string(),
+            &["c", "d", "e", "f"][..],
+        ),
+        ("Users", r#"externalId ne "Ref""#.to_string(), &["f"][..]),
+        ("Users", r#"externalId ne """#.to_string(), &["e", "f"][..]),
+        ("Users", "active ne true".to_string(), &["c"][..]),
+        (
+            "Users",
+            "active ne false".to_string(),
+            &["a", "d", "e", "f"][..],
+        ),
+        (
+            "Users",
+            r#"enterprise.department ne "Ops""#.to_string(),
+            &["d", "f"][..],
+        ),
+        (
+            "Users",
+            format!("enterprise.department ne {}", json!(department)),
+            &["f"][..],
+        ),
+        (
+            "Groups",
+            r#"displayName ne "Group-a""#.to_string(),
+            &["c", "d", "e", "f"][..],
+        ),
+        (
+            "Groups",
+            r#"displayName ne "東京 and Design""#.to_string(),
+            &["a", "c", "e", "f"][..],
+        ),
+        ("Groups", r#"externalId ne "Ref""#.to_string(), &["f"][..]),
+        ("Groups", r#"externalId ne """#.to_string(), &["e", "f"][..]),
+    ] {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("realm", "corp")
+            .append_pair("filter", &filter)
+            .finish();
+        let list = get_json(&app, &format!("/scim/v2/{resource}?{query}"), None).await;
+        assert_eq!(list["totalResults"], expected_ids.len(), "{filter}");
+        let ids: Vec<_> = list["Resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected_ids, "{filter}");
+    }
+    for (resource, filter, expected) in [
+        ("Users", "active ne true".to_string(), Some("c")),
+        (
+            "Users",
+            r#"active ne "false" and userName pr"#.to_string(),
+            None,
+        ),
+        (
+            "Users",
+            r#"active ne "false" or userName ne true"#.to_string(),
+            None,
+        ),
+        (
+            "Users",
+            r#"userName ne "Nope" and active ne true"#.to_string(),
+            Some("c"),
+        ),
+        (
+            "Users",
+            r#"externalId ne "Ref" and active ne false"#.to_string(),
+            Some("f"),
+        ),
+        (
+            "Groups",
+            r#"displayName ne "Group-a" and externalId ne "Ref""#.to_string(),
+            Some("f"),
+        ),
+        ("Groups", r#"displayName ne true"#.to_string(), None),
+        (
+            "Groups",
+            "externalId ne false and displayName pr".to_string(),
+            None,
+        ),
+        (
+            "Groups",
+            "externalId ne false or displayName ne true".to_string(),
+            None,
+        ),
+    ] {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("realm", "corp")
+            .append_pair("filter", &filter)
+            .finish();
+        let list = get_json(&app, &format!("/scim/v2/{resource}?{query}"), None).await;
+        assert_eq!(
+            list["totalResults"],
+            usize::from(expected.is_some()),
+            "{filter}"
+        );
+        assert_eq!(list["Resources"][0]["id"].as_str(), expected, "{filter}");
+    }
+    // Homogeneous `ne` pages like `eq`: counts, order, cursor binding and realm isolation hold.
+    {
+        let filter = r#"active ne false"#;
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("realm", "corp")
+            .append_pair("filter", filter)
+            .finish();
+        let uri = format!("/scim/v2/Users?{query}");
+        let first = get_json(&app, &format!("{uri}&count=1"), None).await;
+        assert_eq!(first["totalResults"], 4);
+        assert_eq!(first["Resources"][0]["id"], "a");
+        let second = get_json(&app, &format!("{uri}&count=1&startIndex=2"), None).await;
+        assert_eq!(second["totalResults"], 4);
+        assert_eq!(second["Resources"][0]["id"], "d");
+        let cursor = first["nextCursor"].as_str().unwrap();
+        assert_eq!(
+            get_json(&app, &format!("{uri}&cursor={cursor}&count=0"), None).await,
+            second
+        );
+        let mismatched = realm_request(
+            &app,
+            Method::GET,
+            &format!("Users?filter=userName%20ne%20%22User-a%22&cursor={cursor}"),
+            "corp",
+            json!(null),
+        )
+        .await;
+        assert_eq!(mismatched.status(), StatusCode::BAD_REQUEST);
+        let foreign = get_json(&app, &uri, Some("other")).await;
+        assert_eq!(foreign["totalResults"], 2);
+    }
+    for filter in [
+        "userName ne \"a\" and userName eq \"b\" or userName pr",
+        "(userName ne \"a\")",
+        "not userName ne \"a\"",
+        "userName ne \"a\" and",
+        "unknownAttr ne \"a\"",
+        "userName co \"a\"",
+        "emails[value ne \"work\"]",
+    ] {
+        for resource in ["Users", "Groups"] {
+            let filter = filter.replace(
+                "userName",
+                if resource == "Users" {
+                    "userName"
+                } else {
+                    "displayName"
+                },
+            );
+            let response = realm_request(
+                &app,
+                Method::GET,
+                &format!(
+                    "{resource}?filter={}",
+                    url::form_urlencoded::byte_serialize(filter.as_bytes()).collect::<String>()
+                ),
+                "corp",
+                json!(null),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{resource} {filter}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

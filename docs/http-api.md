@@ -596,15 +596,15 @@ Profile.
 `GET <base>/Users` and `GET <base>/Groups` accept one predicate or a flat
 sequence joined entirely by `and` (every predicate must match) or entirely by
 `or` (any predicate may match), with spaces on both sides of each connector.
-Attribute names and the `eq`, `pr`, `and`, and `or` tokens are case-insensitive;
-inside a quoted value, `and` and `or` are literal text. For example,
+Attribute names and the `eq`, `ne`, `pr`, `and`, and `or` tokens are
+case-insensitive; inside a quoted value, `and` and `or` are literal text. For example,
 `ACTIVE EQ true AND externalId PR` matches active Users with a non-empty
 external ID, and `displayName eq "Engineering" or externalId pr` matches Groups
 named Engineering or with a non-empty external ID. The entire filter is
 limited to 2048 bytes. URL-encode the `filter` parameter.
 
-Built-in attributes support case-insensitive `eq` and the presence operator
-`pr`, which takes no value:
+Built-in attributes support `eq`, `ne` on the same scalar list attributes, and
+the presence operator `pr`, which takes no value:
 
 | List | Built-in filter attributes |
 | --- | --- |
@@ -615,8 +615,14 @@ With `pr`, a string is present only if it is non-empty; missing and null
 optional strings do not match. The required `userName` and `displayName` are
 present, and `active` is present for both `true` and `false`.
 
-`GET <base>/Users` also supports `eq` and `pr` on flat custom attributes, for
-example `urn:example:scim:schemas:Profile:staffCode pr`. Custom predicates can be
+With `ne`, only the built-in scalar list attributes above are supported, with
+the same stored-value semantics as `eq`: a missing, null, or empty optional
+string never matches, a valid built-in literal of the wrong type stays false,
+and `active ne true` matches `active false` (and vice versa). `ne` on custom
+attributes is unsupported.
+
+`GET <base>/Users` also supports `eq` and `pr` (but not `ne`) on flat custom
+attributes, for example `urn:example:scim:schemas:Profile:staffCode pr`. Custom predicates can be
 combined with built-in predicates or with one another. The schema URN and flat
 attribute name are resolved case-insensitively in the authenticated realm. Only
 configured primitive attributes are eligible; `returned: never`,
@@ -636,13 +642,14 @@ primitive value (including `false` and `0`) is present. A multi-valued attribute
 matches if any element is present. Missing values, nulls, empty strings, and
 arrays with no present elements do not match. Each matching resource is
 returned at most once, even if multiple predicates match. A valid built-in
-literal of the wrong type makes that predicate false: it prevents an `and`
-filter from matching but does not prevent another `or` term from matching. If
-all terms are false, there are no matches. Every term is validated. Malformed
-or wrong-typed custom literals, unknown attributes, mixed `and`/`or`, `not` and
-other unsupported operators, parentheses for grouping, and list value paths
-return HTTP 400. Filtering does not change response projection, and cursors
-remain bound to the original filter. This is a limited subset, not general SCIM
+literal of the wrong type makes that predicate false, for both `eq` and `ne`:
+it prevents an `and` filter from matching but does not prevent another `or`
+term from matching. If all terms are false, there are no matches. Every term
+is validated. Malformed or wrong-typed custom literals (including any custom
+`ne`), unknown attributes, mixed `and`/`or`, `not` and other unsupported
+operators, parentheses for grouping, and list value paths return HTTP 400.
+Filtering does not change response projection, and cursors remain bound to the
+original filter. This is a limited subset, not general SCIM
 filter conformance.
 
 On User GET and list, `attributes` and `excludedAttributes` select custom

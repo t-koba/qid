@@ -85,6 +85,19 @@ impl ScimRepository for FileRepository {
                             .and_then(serde_json::Value::as_str)
                             == Some(value.as_str())
                     }
+                    ScimUserFilter::UserNameNotEqual(value) => {
+                        !u.user_name.is_empty() && &u.user_name != value
+                    }
+                    ScimUserFilter::ExternalIdNotEqual(value) => u
+                        .external_id
+                        .as_ref()
+                        .is_some_and(|id| !id.is_empty() && id != value),
+                    ScimUserFilter::ActiveNotEqual(value) => u.active != *value,
+                    ScimUserFilter::EnterpriseNotEqual(attribute, value) => u
+                        .enterprise_json
+                        .get(attribute.key())
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|stored| !stored.is_empty() && stored != value),
                     ScimUserFilter::Present(attribute) => match attribute {
                         ScimUserAttribute::UserName => !u.user_name.is_empty(),
                         ScimUserAttribute::ExternalId => {
@@ -177,6 +190,13 @@ impl ScimRepository for FileRepository {
                 && filters.matches(|filter| match filter {
                     ScimGroupFilter::DisplayName(value) => &g.display_name == value,
                     ScimGroupFilter::ExternalId(value) => g.external_id.as_ref() == Some(value),
+                    ScimGroupFilter::DisplayNameNotEqual(value) => {
+                        !g.display_name.is_empty() && &g.display_name != value
+                    }
+                    ScimGroupFilter::ExternalIdNotEqual(value) => g
+                        .external_id
+                        .as_ref()
+                        .is_some_and(|id| !id.is_empty() && id != value),
                     ScimGroupFilter::Present(ScimGroupAttribute::DisplayName) => {
                         !g.display_name.is_empty()
                     }

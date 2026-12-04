@@ -184,6 +184,46 @@ impl SqlRepository {
         }
     }
 
+    fn scim_text_not_equal_predicate(
+        &self,
+        column: &str,
+        value: &str,
+        args: &mut FilterArguments,
+    ) -> String {
+        let collation = match self.database_kind {
+            SqlDatabaseKind::Sqlite => "BINARY",
+            SqlDatabaseKind::Postgres => {
+                // No stored text holds NUL, so every present value differs.
+                if value.contains('\0') {
+                    return format!("octet_length({column}) > 0");
+                }
+                "\"C\""
+            }
+        };
+        let param = args.text(value);
+        format!("octet_length({column}) > 0 AND {column} COLLATE {collation} <> ${param}")
+    }
+
+    fn scim_enterprise_not_equal_predicate(
+        &self,
+        attribute: ScimEnterpriseAttribute,
+        value: &str,
+        args: &mut FilterArguments,
+    ) -> String {
+        let json = self.scim_enterprise_json_value(attribute);
+        match self.database_kind {
+            SqlDatabaseKind::Sqlite => {
+                let param = args.text(serde_json::json!(value).to_string());
+                format!("{json} LIKE '\"_%\"' AND {json} COLLATE BINARY <> ${param}")
+            }
+            SqlDatabaseKind::Postgres => {
+                let param = args.text(postgres_scim_json_string(value));
+                let text = format!(r#"{json}::text COLLATE "C""#);
+                format!(r#"{text} LIKE '"_%"' AND {json} <> CAST(${param} AS jsonb)"#)
+            }
+        }
+    }
+
     fn scim_user_predicate(&self, filter: &ScimUserFilter, args: &mut FilterArguments) -> String {
         match filter {
             ScimUserFilter::UserName(value) => self.scim_text_predicate("user_name", value, args),
@@ -205,6 +245,18 @@ impl SqlRepository {
                         format!("{json} = CAST(${param} AS jsonb)")
                     }
                 }
+            }
+            ScimUserFilter::UserNameNotEqual(value) => {
+                self.scim_text_not_equal_predicate("user_name", value, args)
+            }
+            ScimUserFilter::ExternalIdNotEqual(value) => {
+                self.scim_text_not_equal_predicate("external_id", value, args)
+            }
+            ScimUserFilter::ActiveNotEqual(value) => {
+                format!("active <> ${}", args.push(FilterValue::Bool(*value)))
+            }
+            ScimUserFilter::EnterpriseNotEqual(attribute, value) => {
+                self.scim_enterprise_not_equal_predicate(*attribute, value, args)
             }
             ScimUserFilter::Present(attribute) => match attribute {
                 ScimUserAttribute::UserName => "octet_length(user_name) > 0".into(),
@@ -279,6 +331,12 @@ impl SqlRepository {
             }
             ScimGroupFilter::ExternalId(value) => {
                 self.scim_text_predicate("external_id", value, args)
+            }
+            ScimGroupFilter::DisplayNameNotEqual(value) => {
+                self.scim_text_not_equal_predicate("display_name", value, args)
+            }
+            ScimGroupFilter::ExternalIdNotEqual(value) => {
+                self.scim_text_not_equal_predicate("external_id", value, args)
             }
             ScimGroupFilter::Present(ScimGroupAttribute::DisplayName) => {
                 "octet_length(display_name) > 0".into()

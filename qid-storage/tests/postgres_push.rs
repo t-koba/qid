@@ -1101,7 +1101,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
 
     let truncated_department = department.split('\0').next().unwrap().to_owned();
     for filter in [
-        ScimUserFilter::Enterprise(ScimEnterpriseAttribute::Department, department),
+        ScimUserFilter::Enterprise(ScimEnterpriseAttribute::Department, department.clone()),
         ScimUserFilter::Present(ScimUserAttribute::Enterprise(
             ScimEnterpriseAttribute::Department,
         )),
@@ -1130,6 +1130,63 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         .unwrap();
     assert_eq!(total, 0);
     assert!(page.is_empty());
+    // `ne` reuses the `eq` stored-value semantics: only present non-empty
+    // values that differ match, and `active ne` is the opposite boolean.
+    for (filter, expected) in [
+        (
+            ScimUserFilter::UserNameNotEqual(format!("{suffix}-user-a")),
+            vec![
+                format!("{suffix}-user-b"),
+                format!("{suffix}-user-no-match"),
+            ],
+        ),
+        (
+            ScimUserFilter::ExternalIdNotEqual(external_id.clone()),
+            vec![],
+        ),
+        (
+            ScimUserFilter::ExternalIdNotEqual("other".into()),
+            vec![format!("{suffix}-user-a"), format!("{suffix}-user-b")],
+        ),
+        (
+            ScimUserFilter::ExternalIdNotEqual("\0".into()),
+            vec![format!("{suffix}-user-a"), format!("{suffix}-user-b")],
+        ),
+        (
+            ScimUserFilter::ActiveNotEqual(true),
+            vec![format!("{suffix}-user-a")],
+        ),
+        (
+            ScimUserFilter::ActiveNotEqual(false),
+            vec![
+                format!("{suffix}-user-b"),
+                format!("{suffix}-user-no-match"),
+            ],
+        ),
+        (
+            ScimUserFilter::EnterpriseNotEqual(
+                ScimEnterpriseAttribute::Department,
+                department.clone(),
+            ),
+            vec![],
+        ),
+        (
+            ScimUserFilter::EnterpriseNotEqual(ScimEnterpriseAttribute::Department, "other".into()),
+            vec![format!("{suffix}-user-a"), format!("{suffix}-user-b")],
+        ),
+    ] {
+        let description = format!("{filter:?}");
+        let (total, page) = repo
+            .list_filtered_scim_users(&realm, &ScimListFilter::All(vec![filter]), 0, 10)
+            .await
+            .unwrap();
+        let mut expected = expected;
+        expected.sort();
+        let mut ids: Vec<String> = page.iter().map(|user| user.id.clone()).collect();
+        ids.sort();
+        assert_eq!(total, expected.len(), "{description}");
+        assert_eq!(ids, expected, "{description}");
+    }
 
     for (id, owner, name) in [
         (format!("{suffix}-group-b"), realm.clone(), "Research-B"),
@@ -1219,6 +1276,35 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         assert_eq!(total, 2, "{filter:?}");
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].id, format!("{suffix}-group-b"));
+    }
+    for (filter, expected) in [
+        (
+            ScimGroupFilter::DisplayNameNotEqual("Research-A".into()),
+            vec![
+                format!("{suffix}-group-b"),
+                format!("{suffix}-group-no-match"),
+            ],
+        ),
+        (
+            ScimGroupFilter::ExternalIdNotEqual(external_id.clone()),
+            vec![],
+        ),
+        (
+            ScimGroupFilter::ExternalIdNotEqual("other".into()),
+            vec![format!("{suffix}-group-a"), format!("{suffix}-group-b")],
+        ),
+    ] {
+        let description = format!("{filter:?}");
+        let (total, page) = repo
+            .list_filtered_scim_groups(&realm, &ScimListFilter::All(vec![filter]), 0, 10)
+            .await
+            .unwrap();
+        let mut expected = expected;
+        expected.sort();
+        let mut ids: Vec<String> = page.iter().map(|group| group.id.clone()).collect();
+        ids.sort();
+        assert_eq!(total, expected.len(), "{description}");
+        assert_eq!(ids, expected, "{description}");
     }
 
     // The second branch matches a foreign row in both disjunctions. Only

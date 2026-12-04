@@ -545,7 +545,7 @@ impl ScimEnterpriseAttribute {
     }
 }
 
-/// Exact substring tests on non-empty stored SCIM strings.
+/// Substring tests on non-empty stored SCIM strings, using the field’s comparison rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScimSubstring {
     Contains,

@@ -11,12 +11,40 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::ScimSubstring;
 
-fn string_key(case_exact: bool, text: &str) -> Cow<'_, str> {
+pub(crate) fn string_key(case_exact: bool, text: &str) -> Cow<'_, str> {
     if case_exact {
         Cow::Borrowed(text)
     } else {
         Cow::Owned(text.chars().nfd().default_case_fold().nfd().collect())
     }
+}
+
+impl ScimSubstring {
+    pub(crate) fn matches(self, stored: Option<&str>, case_exact: bool, literal: &str) -> bool {
+        stored
+            .filter(|stored| !stored.is_empty())
+            .is_some_and(|stored| {
+                self.matches_key(
+                    &string_key(case_exact, stored),
+                    &string_key(case_exact, literal),
+                )
+            })
+    }
+
+    fn matches_key(self, stored: &str, key: &str) -> bool {
+        match self {
+            Self::Contains => stored.contains(key),
+            Self::StartsWith => stored.starts_with(key),
+            Self::EndsWith => stored.ends_with(key),
+        }
+    }
+}
+
+pub(crate) fn matches_caseless(stored: Option<&str>, literal: &str, equal: bool) -> bool {
+    stored.is_some_and(|stored| {
+        (equal || !stored.is_empty())
+            && (string_key(false, stored) == string_key(false, literal)) == equal
+    })
 }
 
 /// How a primitive SCIM literal is compared to a stored value. The caller
@@ -214,12 +242,8 @@ impl ScimCustomSubstringFilter {
             .as_str()
             .filter(|value| !value.is_empty())
             .is_some_and(|value| {
-                let value = string_key(self.case_exact, value);
-                match self.comparison {
-                    ScimSubstring::Contains => value.contains(&self.key),
-                    ScimSubstring::StartsWith => value.starts_with(&self.key),
-                    ScimSubstring::EndsWith => value.ends_with(&self.key),
-                }
+                self.comparison
+                    .matches_key(&string_key(self.case_exact, value), &self.key)
             })
     }
 }

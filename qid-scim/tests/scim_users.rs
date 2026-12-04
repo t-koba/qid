@@ -1305,17 +1305,42 @@ async fn scim_schema_discovery_advertises_only_supported_schemas() {
         );
     }
     let schemas = get_json(&app, "/scim/v2/Schemas", None).await;
-    assert!(
-        schemas["Resources"].as_array().unwrap().iter().any(|r| {
-            r["id"] == ENTERPRISE_USER_SCHEMA
-                && r["attributes"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|a| a["name"] == "department")
-        }),
-        "built-in enterprise extension stays advertised"
-    );
+    for (schema, attributes) in [
+        (
+            CORE_USER_SCHEMA,
+            &[("userName", false), ("externalId", true)][..],
+        ),
+        (
+            "urn:ietf:params:scim:schemas:core:2.0:Group",
+            &[("displayName", false), ("externalId", true)][..],
+        ),
+        (
+            ENTERPRISE_USER_SCHEMA,
+            &[
+                ("department", false),
+                ("employeeNumber", false),
+                ("costCenter", false),
+                ("organization", false),
+                ("division", false),
+            ][..],
+        ),
+    ] {
+        let definition = schemas["Resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|definition| definition["id"] == schema)
+            .unwrap();
+        for (name, case_exact) in attributes {
+            let attribute = definition["attributes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|attribute| attribute["name"] == *name)
+                .unwrap();
+            assert_eq!(attribute["caseExact"], *case_exact, "{schema}:{name}");
+        }
+    }
     let members = schemas["Resources"]
         .as_array()
         .unwrap()
@@ -5387,11 +5412,11 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
         ("Users", "enterprise.department pr", &["d", "f"]),
         ("Users", "enterprise.organization pr", &[]),
         ("Groups", "displayName pr", &["a", "c", "d", "e", "f"]),
-        ("Users", r#"userName co "SER""#, &[]),
+        ("Users", r#"userName co "SER""#, &["a", "c", "d", "e", "f"]),
         ("Users", r#"active eq true and userName co "er-d""#, &["d"]),
         ("Users", r#"enterprise.department co "Café_% '""#, &["d"]),
-        ("Users", r#"enterprise.department co "café""#, &[]),
-        ("Users", r#"enterprise.department co "Cafe\u0301""#, &[]),
+        ("Users", r#"enterprise.department co "café""#, &["d"]),
+        ("Users", r#"enterprise.department co "Cafe\u0301""#, &["d"]),
         ("Users", r#"enterprise.department co "%東京""#, &[]),
         ("Users", r#"enterprise.department co "C_af""#, &[]),
         ("Users", r#"enterprise.department co """#, &["d", "f"]),
@@ -5408,19 +5433,23 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
             r#"userName pr and enterprise.department co false"#,
             &[],
         ),
-        ("Groups", r#"displayName co "design""#, &[]),
+        ("Groups", r#"displayName co "design""#, &["d"]),
         ("Groups", r#"externalId co "\u0000""#, &["f"]),
         ("Groups", r#"displayName co true and externalId pr"#, &[]),
         (
             "Users",
-            r#"userName sw "User-" and externalId ew "ef""#,
+            r#"userName sw "USER-" and externalId ew "ef""#,
             &["e"],
         ),
         ("Users", r#"userName ew "User-""#, &[]),
         ("Users", r#"enterprise.department sw "search""#, &[]),
         ("Users", r#"enterprise.department ew "Café_% '""#, &["d"]),
-        ("Users", r#"enterprise.department ew "Cafe\u0301_% '""#, &[]),
-        ("Users", r#"enterprise.department ew "CAFÉ_% '""#, &[]),
+        (
+            "Users",
+            r#"enterprise.department ew "Cafe\u0301_% '""#,
+            &["d"],
+        ),
+        ("Users", r#"enterprise.department ew "CAFÉ_% '""#, &["d"]),
         ("Users", r#"enterprise.department ew "%""#, &[]),
         ("Users", r#"enterprise.department sw """#, &["d", "f"]),
         ("Users", r#"enterprise.department ew "42""#, &[]),
@@ -5441,7 +5470,7 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
             &[],
         ),
         ("Groups", r#"displayName sw "Design""#, &[]),
-        ("Groups", r#"displayName ew "design""#, &[]),
+        ("Groups", r#"displayName ew "design""#, &["d"]),
         ("Groups", r#"externalId ew "\u0000""#, &["f"]),
         (
             "Groups",
@@ -5555,7 +5584,7 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
     for (resource, filter, expected_ids) in [
         (
             "Users",
-            r#"userName ne "User-a""#.to_string(),
+            r#"userName ne "USER-A""#.to_string(),
             &["c", "d", "e", "f"][..],
         ),
         ("Users", r#"externalId ne "Ref""#.to_string(), &["f"][..]),
@@ -5573,12 +5602,15 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
         ),
         (
             "Users",
-            format!("enterprise.department ne {}", json!(department)),
+            format!(
+                "enterprise.department ne {}",
+                json!(department.to_uppercase())
+            ),
             &["f"][..],
         ),
         (
             "Groups",
-            r#"displayName ne "Group-a""#.to_string(),
+            r#"displayName ne "GROUP-A""#.to_string(),
             &["c", "d", "e", "f"][..],
         ),
         (
@@ -5723,6 +5755,128 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
             );
         }
     }
+
+    // Preserve spelling and allow case-distinct usernames to coexist on writes.
+    let mut created = Vec::new();
+    for user_name in ["Maße-Café", "maße-café"] {
+        let response = realm_request(
+            &app,
+            Method::POST,
+            "Users",
+            "corp",
+            json!({
+                "schemas": [CORE_USER_SCHEMA], "userName": user_name, "externalId": "Café"
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = response_json(response).await;
+        assert_eq!(body["userName"], user_name);
+        created.push(body["id"].as_str().unwrap().to_owned());
+    }
+    let duplicate = realm_request(
+        &app,
+        Method::POST,
+        "Users",
+        "corp",
+        json!({
+            "schemas": [CORE_USER_SCHEMA], "userName": "Maße-Café"
+        }),
+    )
+    .await;
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+    let filter = |resource: &str, expression: &str| {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("realm", "corp")
+            .append_pair("filter", expression)
+            .finish();
+        format!("/scim/v2/{resource}?{query}")
+    };
+    let user_eq = r#"userName eq "MASSE-CAFE\u0301""#;
+    let list = get_json(&app, &filter("Users", user_eq), None).await;
+    assert_eq!(list["totalResults"], 2);
+    assert!(created.iter().all(|id| {
+        list["Resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == id.as_str())
+    }));
+    let patch = realm_request(
+        &app,
+        Method::PATCH,
+        &format!("Users/{}", created[0]),
+        "corp",
+        json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{"op": "replace", "value": {
+                "userName": "Renamed", (ENTERPRISE_USER_SCHEMA): {
+                    "department": "Straße", "employeeNumber": "EMP", "costCenter": "Café",
+                    "organization": "Σ", "division": "Ops"
+                }
+            }}]
+        }),
+    )
+    .await;
+    assert_eq!(patch.status(), StatusCode::OK);
+    for (expression, expected) in [
+        (user_eq, &created[1]),
+        (
+            r#"userName eq "RENAMED" and enterprise.department eq "STRASSE" and enterprise.employeeNumber eq "emp" and enterprise.costCenter eq "CAFE\u0301" and enterprise.organization eq "ς" and enterprise.division eq "OPS""#,
+            &created[0],
+        ),
+    ] {
+        let list = get_json(&app, &filter("Users", expression), None).await;
+        assert_eq!(list["totalResults"], 1, "{expression}");
+        assert_eq!(
+            list["Resources"][0]["id"],
+            expected.as_str(),
+            "{expression}"
+        );
+    }
+    for expression in [
+        r#"externalId eq "Cafe\u0301""#,
+        r#"externalId sw "CAF""#,
+        r#"externalId co "CAF""#,
+        r#"externalId ew "FÉ""#,
+    ] {
+        assert_eq!(
+            get_json(&app, &filter("Users", expression), None).await["totalResults"],
+            0,
+            "{expression}"
+        );
+    }
+    let list = get_json(
+        &app,
+        &filter("Users", r#"externalId ne "CAFÉ" and externalId eq "Café""#),
+        None,
+    )
+    .await;
+    assert_eq!(list["totalResults"], 2);
+
+    let patch = realm_request(
+        &app,
+        Method::PATCH,
+        "Groups/d",
+        "corp",
+        json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{"op": "replace", "path": "displayName", "value": "Team Café"}]
+        }),
+    )
+    .await;
+    assert_eq!(patch.status(), StatusCode::OK);
+    let list = get_json(
+        &app,
+        &filter(
+            "Groups",
+            r#"displayName eq "TEAM CAFE\u0301" and displayName ne "東京 and DESIGN""#,
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(list["totalResults"], 1);
+    assert_eq!(list["Resources"][0]["id"], "d");
 }
 
 #[tokio::test]

@@ -2,7 +2,8 @@
 
 use qid_core::{error::QidError, models::ScimUser};
 use qid_storage::{
-    AnyRepository, HrBatch, HrReceipt, HrSummary, HrUserChange, RealmRepository, ScimRepository,
+    AnyRepository, HrBatch, HrReceipt, HrSummary, HrUserChange, RealmRepository,
+    ScimEnterpriseAttribute, ScimListFilter, ScimRepository, ScimUserFilter,
 };
 
 fn user(id: &str) -> ScimUser {
@@ -52,7 +53,19 @@ async fn exercise(repo: &AnyRepository) {
     )
     .await
     .unwrap();
-    let first = batch(1, "first", vec![user("a"), user("b")]);
+    let mut a = user("a");
+    a.enterprise_json = serde_json::json!({"department": "Maße Café"});
+    let first = batch(1, "first", vec![a, user("b")]);
+    let list = |name: &str, department: &str| {
+        ScimListFilter::All(vec![
+            ScimListFilter::Atom(ScimUserFilter::UserName(name.into())),
+            ScimListFilter::Atom(ScimUserFilter::Enterprise(
+                ScimEnterpriseAttribute::Department,
+                department.into(),
+            )),
+        ])
+    };
+    let prior = list("A", "MASSE CAFE\u{301}");
     let gap = batch(2, "gap", vec![]);
     assert!(matches!(
         repo.apply_hr_batch(&gap).await,
@@ -63,6 +76,13 @@ async fn exercise(repo: &AnyRepository) {
     let (a, b) = (a.unwrap(), b.unwrap());
     assert_ne!(a.replayed, b.replayed);
     assert_eq!(a.summary, b.summary);
+    assert_eq!(
+        repo.list_filtered_scim_users(&"corp".into(), &prior, 0, 1)
+            .await
+            .unwrap()
+            .0,
+        1
+    );
     let mut rejected = first.clone();
     rejected.changes = None;
     assert!(repo.apply_hr_batch(&rejected).await.unwrap().replayed);
@@ -94,12 +114,25 @@ async fn exercise(repo: &AnyRepository) {
         c.expected = repo.get_scim_user(&c.user.id).await.unwrap();
         c.user.active = false;
         c.user.deprovisioned_at = Some(100);
+        if c.user.id == "a" {
+            c.user.user_name = "Former-A".into();
+            c.user.enterprise_json = serde_json::json!({"department": "Alumni"});
+        }
     }
     leaver.receipt.summary = HrSummary {
         deprovisioned: 2,
         ..Default::default()
     };
     repo.apply_hr_batch(&leaver).await.unwrap();
+    for (filter, expected) in [(prior, 0), (list("FORMER-A", "ALUMNI"), 1)] {
+        assert_eq!(
+            repo.list_filtered_scim_users(&"corp".into(), &filter, 0, 1)
+                .await
+                .unwrap()
+                .0,
+            expected
+        );
+    }
     assert!(matches!(
         repo.apply_hr_batch(&first).await,
         Err(QidError::Conflict { .. })

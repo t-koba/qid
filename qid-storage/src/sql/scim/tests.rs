@@ -182,11 +182,11 @@ async fn scim_external_id_index_migration_preserves_rows_and_serves_filtered_pag
 }
 
 #[tokio::test]
-async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
+async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
     use crate::{
         ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimCustomSubstringFilter,
-        ScimListFilter, ScimNumericComparison, ScimNumericFilter, ScimNumericKind, ScimRepository,
-        ScimSubstring, ScimUserFilter,
+        ScimEnterpriseAttribute, ScimGroupFilter, ScimListFilter, ScimNumericComparison,
+        ScimNumericFilter, ScimNumericKind, ScimRepository, ScimSubstring, ScimUserFilter,
     };
     use serde_json::json;
 
@@ -213,6 +213,17 @@ async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
     // More than one batch of rows predates the projection.
     sqlx::query("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM ids WHERE i < 129) INSERT INTO scim_users (id, realm_id, user_name, custom_attributes_json, updated_at) SELECT 'u' || i, 'realm', 'u' || i, CASE WHEN i = 99 THEN $1 ELSE $2 END, 42 FROM ids")
         .bind(&custom).bind(numeric).execute(&repo.pool).await.unwrap();
+    sqlx::query("UPDATE scim_users SET enterprise_json = $1 WHERE id = 'u99'")
+        .bind(json!({"department":"Maße Café\0"}).to_string())
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO scim_groups (id, realm_id, display_name) VALUES ('g', 'realm', 'Maße Café')",
+    )
+    .execute(&repo.pool)
+    .await
+    .unwrap();
     // Simulate interruptions after the first committed batches.
     MIGRATOR.run(&repo.pool).await.unwrap();
     for projection in [
@@ -234,8 +245,37 @@ async fn scim_custom_filter_backfill_resumes_and_preserves_source_rows() {
         .unwrap();
         assert_eq!(pending, [("u99".into(),)]);
     }
+    assert_eq!(repo.backfill_user_string_keys_batch().await.unwrap(), 128);
     for _ in 0..2 {
         repo.migrate().await.unwrap();
+        let (total, page) = repo
+            .list_filtered_scim_users(
+                &"realm".into(),
+                &ScimListFilter::All(vec![
+                    ScimListFilter::Atom(ScimUserFilter::UserName("U99".into())),
+                    ScimListFilter::Atom(ScimUserFilter::Enterprise(
+                        ScimEnterpriseAttribute::Department,
+                        "MASSE CAFE\u{301}\0".into(),
+                    )),
+                ]),
+                0,
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(page[0].user_name, "u99");
+        let (total, page) = repo
+            .list_filtered_scim_groups(
+                &"realm".into(),
+                &ScimListFilter::Atom(ScimGroupFilter::DisplayName("MASSE CAFE\u{301}".into())),
+                0,
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(page[0].display_name, "Maße Café");
         let name = || {
             ScimCustomFilterValue::new(
                 ScimCustomFilterKind::CaselessString,

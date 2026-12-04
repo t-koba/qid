@@ -35,6 +35,12 @@ fn attr(name: &str, ty: &str, multi: bool, required: bool) -> Value {
     json!({"name": name, "type": ty, "multiValued": multi, "required": required})
 }
 
+fn filter_string_attr(name: &str, required: bool, case_exact: bool) -> Value {
+    let mut definition = attr(name, "string", false, required);
+    definition["caseExact"] = case_exact.into();
+    definition
+}
+
 /// A server-owned attribute: it is returned to clients, and a value supplied
 /// in a request is accepted and ignored.
 fn read_only_attr(name: &str, ty: &str, multi: bool, required: bool) -> Value {
@@ -163,8 +169,8 @@ fn schema_definitions(
     let builtins: &[BuiltinSchema] = &[
         (CORE_USER_SCHEMA, "User", "User Account", || {
             json!([
-                attr("userName", "string", false, true),
-                attr("externalId", "string", false, false),
+                filter_string_attr("userName", true, false),
+                filter_string_attr("externalId", false, true),
                 attr("active", "boolean", false, false),
                 complex("name", false, &NAME_SUBATTRIBUTES),
                 complex("emails", true, &EMAIL_SUBATTRIBUTES),
@@ -176,8 +182,8 @@ fn schema_definitions(
             value["caseExact"] = false.into();
             value["mutability"] = "immutable".into();
             json!([
-                attr("externalId", "string", false, false),
-                attr("displayName", "string", false, true),
+                filter_string_attr("externalId", false, true),
+                filter_string_attr("displayName", true, false),
                 members,
             ])
         }),
@@ -187,11 +193,11 @@ fn schema_definitions(
             "Enterprise User",
             || {
                 json!([
-                    attr("employeeNumber", "string", false, false),
-                    attr("costCenter", "string", false, false),
-                    attr("organization", "string", false, false),
-                    attr("division", "string", false, false),
-                    attr("department", "string", false, false),
+                    filter_string_attr("employeeNumber", false, false),
+                    filter_string_attr("costCenter", false, false),
+                    filter_string_attr("organization", false, false),
+                    filter_string_attr("division", false, false),
+                    filter_string_attr("department", false, false),
                     attr("manager", "complex", false, false),
                 ])
             },

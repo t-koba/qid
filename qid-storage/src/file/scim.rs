@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use super::*;
 use crate::{
     ScimGroupAttribute, ScimGroupFilter, ScimListFilter, ScimMutation, ScimMutationResult,
-    ScimMutator, ScimSubstring, ScimUserAttribute, ScimUserFilter,
+    ScimMutator, ScimUserAttribute, ScimUserFilter, scim_filter::matches_caseless,
 };
 
 /// The input is already ordered by ID. Count every match, cloning only the page.
@@ -21,16 +21,6 @@ fn filtered_page<'a, T: Clone + 'a>(
         total += 1;
     }
     (total, page)
-}
-
-fn matches_substring(stored: Option<&str>, op: ScimSubstring, value: &str) -> bool {
-    stored
-        .filter(|stored| !stored.is_empty())
-        .is_some_and(|stored| match op {
-            ScimSubstring::Contains => stored.contains(value),
-            ScimSubstring::StartsWith => stored.starts_with(value),
-            ScimSubstring::EndsWith => stored.ends_with(value),
-        })
 }
 
 #[async_trait]
@@ -91,30 +81,33 @@ impl ScimRepository for FileRepository {
             };
             u.realm_id == realm_id.0
                 && filters.matches(&|filter| match filter {
-                    ScimUserFilter::UserName(value) => &u.user_name == value,
+                    ScimUserFilter::UserName(value) => {
+                        matches_caseless(Some(&u.user_name), value, true)
+                    }
                     ScimUserFilter::ExternalId(value) => u.external_id.as_ref() == Some(value),
                     ScimUserFilter::Active(value) => u.active == *value,
                     ScimUserFilter::Enterprise(attribute, value) => {
-                        enterprise(attribute) == Some(value.as_str())
+                        matches_caseless(enterprise(attribute), value, true)
                     }
                     ScimUserFilter::UserNameNotEqual(value) => {
-                        !u.user_name.is_empty() && &u.user_name != value
+                        matches_caseless(Some(&u.user_name), value, false)
                     }
                     ScimUserFilter::ExternalIdNotEqual(value) => u
                         .external_id
                         .as_ref()
                         .is_some_and(|id| !id.is_empty() && id != value),
                     ScimUserFilter::ActiveNotEqual(value) => u.active != *value,
-                    ScimUserFilter::EnterpriseNotEqual(attribute, value) => enterprise(attribute)
-                        .is_some_and(|stored| !stored.is_empty() && stored != value),
+                    ScimUserFilter::EnterpriseNotEqual(attribute, value) => {
+                        matches_caseless(enterprise(attribute), value, false)
+                    }
                     ScimUserFilter::UserNameSubstring(op, value) => {
-                        matches_substring(Some(&u.user_name), *op, value)
+                        op.matches(Some(&u.user_name), false, value)
                     }
                     ScimUserFilter::ExternalIdSubstring(op, value) => {
-                        matches_substring(u.external_id.as_deref(), *op, value)
+                        op.matches(u.external_id.as_deref(), true, value)
                     }
                     ScimUserFilter::EnterpriseSubstring(attribute, op, value) => {
-                        matches_substring(enterprise(attribute), *op, value)
+                        op.matches(enterprise(attribute), false, value)
                     }
                     ScimUserFilter::Present(attribute) => match attribute {
                         ScimUserAttribute::UserName => !u.user_name.is_empty(),
@@ -204,23 +197,25 @@ impl ScimRepository for FileRepository {
         let matches = store.scim_groups.values().filter(|g| {
             g.realm_id == realm_id.0
                 && filters.matches(&|filter| match filter {
-                    ScimGroupFilter::DisplayName(value) => &g.display_name == value,
+                    ScimGroupFilter::DisplayName(value) => {
+                        matches_caseless(Some(&g.display_name), value, true)
+                    }
                     ScimGroupFilter::ExternalId(value) => g.external_id.as_ref() == Some(value),
                     ScimGroupFilter::DisplayNameNotEqual(value) => {
-                        !g.display_name.is_empty() && &g.display_name != value
+                        matches_caseless(Some(&g.display_name), value, false)
                     }
                     ScimGroupFilter::ExternalIdNotEqual(value) => g
                         .external_id
                         .as_ref()
                         .is_some_and(|id| !id.is_empty() && id != value),
-                    ScimGroupFilter::Substring(attribute, op, value) => matches_substring(
-                        match attribute {
-                            ScimGroupAttribute::DisplayName => Some(&g.display_name),
-                            ScimGroupAttribute::ExternalId => g.external_id.as_deref(),
-                        },
-                        *op,
-                        value,
-                    ),
+                    ScimGroupFilter::Substring(attribute, op, value) => match attribute {
+                        ScimGroupAttribute::DisplayName => {
+                            op.matches(Some(&g.display_name), false, value)
+                        }
+                        ScimGroupAttribute::ExternalId => {
+                            op.matches(g.external_id.as_deref(), true, value)
+                        }
+                    },
                     ScimGroupFilter::Present(ScimGroupAttribute::DisplayName) => {
                         !g.display_name.is_empty()
                     }

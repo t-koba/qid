@@ -647,14 +647,18 @@ With `ne`, a stored built-in string must be non-empty and differ from the
 literal; missing and null strings never match. `active ne true` matches
 `active false` (and vice versa).
 
-The decoded JSON string literal must occur anywhere with `co` (contains), at
-the start with `sw` (starts with), or at the end with `ew` (ends with), as in
-RFC 7644 Table 3. On built-in strings, comparisons are exact and
-case-sensitive, without Unicode normalization or wildcards. For example,
-`displayName ew "Café"` matches `Team Café`, but not `Café Team` or
-`Team CAFÉ`. Missing, null, and
-empty stored strings never match; an empty search literal matches only
-non-empty stored strings.
+For `eq`, `ne`, `co` (contains), `sw` (starts with), and `ew` (ends with),
+`externalId` on both resources is exact (`caseExact: true`): no case folding or
+Unicode normalization. User `userName`, the Enterprise strings listed above,
+and Group `displayName` use Unicode canonical caseless matching
+(`caseExact: false`): normalize both strings to NFD, apply full default case
+folding, then normalize to NFD again. For example, `displayName ew "CAFE\u0301"`
+matches `Team Café` but not `Café Team`. Substring operators have no wildcards;
+an empty literal matches only non-empty stored strings. Missing, null, and
+empty stored strings never match a substring operator.
+
+These rules apply only to list filtering. Realm-local exact username
+uniqueness on writes and authentication/account lookup behavior are unchanged.
 
 User lists also support `eq`, `ne`, and `pr` on flat custom attributes,
 for example `urn:example:scim:schemas:Profile:staffCode pr`. Custom `string`

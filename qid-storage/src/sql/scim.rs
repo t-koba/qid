@@ -7,7 +7,7 @@ use crate::{
     ScimCustomFilter, ScimEnterpriseAttribute, ScimGroupAttribute, ScimGroupFilter, ScimListFilter,
     ScimMutation, ScimMutationResult, ScimMutator, ScimSubstring, ScimUserAttribute,
     ScimUserFilter,
-    scim_filter::{filter_keys, numeric_bounds, substring_keys, value_shape},
+    scim_filter::{filter_keys, numeric_bounds, string_key, substring_keys, value_shape},
 };
 
 enum FilterValue {
@@ -118,6 +118,8 @@ impl SqlRepository {
         ] {
             while self.backfill_scim_projection_batch(projection).await? != 0 {}
         }
+        while self.backfill_user_string_keys_batch().await? != 0 {}
+        while self.backfill_group_string_keys_batch().await? != 0 {}
         Ok(())
     }
 
@@ -126,16 +128,11 @@ impl SqlRepository {
         projection: CustomProjection,
     ) -> Result<usize, MigrateError> {
         let column = projection.column();
-        let (begin, lock) = match self.database_kind {
-            SqlDatabaseKind::Sqlite => ("BEGIN IMMEDIATE", ""),
-            SqlDatabaseKind::Postgres => ("BEGIN", " FOR UPDATE"),
-        };
-        let mut tx = self.pool.begin_with(begin).await?;
-        let pending: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT id, custom_attributes_json FROM scim_users WHERE {column} IS NULL AND custom_attributes_json <> '{{}}' ORDER BY id LIMIT 128{lock}"
-        )))
-        .fetch_all(&mut *tx)
-        .await?;
+        let (mut tx, pending): (_, Vec<(String, String)>) = self
+            .scim_backfill_batch(&format!(
+                "SELECT id, custom_attributes_json FROM scim_users WHERE {column} IS NULL AND custom_attributes_json <> '{{}}'"
+            ))
+            .await?;
         let count = pending.len();
         let update = format!("UPDATE scim_users SET {column} = $1 WHERE id = $2");
         for (id, json) in pending {
@@ -143,6 +140,61 @@ impl SqlRepository {
                 .map_err(|error| MigrateError::Source(Box::new(error)))?;
             sqlx::query(AssertSqlSafe(update.as_str()))
                 .bind(projection.encode(&attrs))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(count)
+    }
+
+    async fn scim_backfill_batch<T>(
+        &self,
+        select_pending: &str,
+    ) -> Result<(sqlx::Transaction<'_, sqlx::Any>, Vec<T>), MigrateError>
+    where
+        T: for<'r> sqlx::FromRow<'r, sqlx::any::AnyRow> + Send + Unpin,
+    {
+        let (begin, lock) = match self.database_kind {
+            SqlDatabaseKind::Sqlite => ("BEGIN IMMEDIATE", ""),
+            SqlDatabaseKind::Postgres => ("BEGIN", " FOR UPDATE"),
+        };
+        let mut tx = self.pool.begin_with(begin).await?;
+        let pending = sqlx::query_as(AssertSqlSafe(format!(
+            "{select_pending} ORDER BY id LIMIT 128{lock}"
+        )))
+        .fetch_all(&mut *tx)
+        .await?;
+        Ok((tx, pending))
+    }
+
+    async fn backfill_user_string_keys_batch(&self) -> Result<usize, MigrateError> {
+        let (mut tx, pending): (_, Vec<(String, String, String)>) = self
+            .scim_backfill_batch("SELECT id, user_name, enterprise_json FROM scim_users WHERE user_name_filter_key IS NULL")
+            .await?;
+        let count = pending.len();
+        for (id, user_name, enterprise) in pending {
+            // As on the normal read path, invalid legacy JSON supplies no Enterprise strings.
+            let enterprise = serde_json::from_str(&enterprise).unwrap_or_default();
+            bind_scim_user_keys(sqlx::query("UPDATE scim_users SET user_name_filter_key = $1, department_filter_key = $2, employee_number_filter_key = $3, cost_center_filter_key = $4, organization_filter_key = $5, division_filter_key = $6 WHERE id = $7"), &user_name, &enterprise)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(count)
+    }
+
+    async fn backfill_group_string_keys_batch(&self) -> Result<usize, MigrateError> {
+        let (mut tx, pending): (_, Vec<(String, String)>) = self
+            .scim_backfill_batch(
+                "SELECT id, display_name FROM scim_groups WHERE display_name_filter_key IS NULL",
+            )
+            .await?;
+        let count = pending.len();
+        for (id, display_name) in pending {
+            sqlx::query("UPDATE scim_groups SET display_name_filter_key = $1 WHERE id = $2")
+                .bind(scim_string_key(&display_name))
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
@@ -207,62 +259,36 @@ impl SqlRepository {
         Ok((total, page))
     }
 
-    fn scim_enterprise_json_value(&self, attribute: ScimEnterpriseAttribute) -> String {
-        let key = attribute.key();
-        match self.database_kind {
-            // Keep text JSON-encoded: json_extract may truncate at an embedded NUL.
-            SqlDatabaseKind::Sqlite => format!(
-                "CASE WHEN json_valid(enterprise_json) THEN enterprise_json -> '$.{key}' END"
-            ),
-            SqlDatabaseKind::Postgres => {
-                let json = postgres_scim_json("enterprise_json");
-                format!("({json} -> '{key}')")
-            }
-        }
-    }
-
-    fn scim_text_predicate(&self, column: &str, value: &str, args: &mut FilterArguments) -> String {
-        let collation = match self.database_kind {
-            SqlDatabaseKind::Sqlite => "BINARY",
-            SqlDatabaseKind::Postgres => {
-                // PostgreSQL text cannot store or bind an actual zero byte.
-                if value.contains('\0') {
-                    return "FALSE".into();
-                }
-                "\"C\""
-            }
-        };
-        let param = args.text(value);
-        let equality = format!("{column} COLLATE {collation} = ${param}");
-        if column == "external_id" {
-            // Match the bounded prefix index expression for selectivity, then
-            // check exact equality (shared prefixes alone are not a match).
-            format!(
-                "substr(external_id, 1, 128) COLLATE {collation} = substr(${param}, 1, 128) AND {equality}"
-            )
-        } else {
-            equality
-        }
-    }
-
-    fn scim_text_not_equal_predicate(
+    fn scim_external_id_predicate(
         &self,
-        column: &str,
         value: &str,
+        equal: bool,
         args: &mut FilterArguments,
     ) -> String {
         let collation = match self.database_kind {
             SqlDatabaseKind::Sqlite => "BINARY",
             SqlDatabaseKind::Postgres => {
-                // No stored text holds NUL, so every present value differs.
+                // PostgreSQL text cannot store or bind an actual zero byte.
                 if value.contains('\0') {
-                    return format!("octet_length({column}) > 0");
+                    return if equal {
+                        "FALSE"
+                    } else {
+                        "octet_length(external_id) > 0"
+                    }
+                    .into();
                 }
                 "\"C\""
             }
         };
         let param = args.text(value);
-        format!("octet_length({column}) > 0 AND {column} COLLATE {collation} <> ${param}")
+        if equal {
+            // Match the prefix index, then check the whole value.
+            format!(
+                "substr(external_id, 1, 128) COLLATE {collation} = substr(${param}, 1, 128) AND external_id COLLATE {collation} = ${param}"
+            )
+        } else {
+            format!("octet_length(external_id) > 0 AND external_id COLLATE {collation} <> ${param}")
+        }
     }
 
     fn scim_text_bytes(&self, text: &str) -> String {
@@ -302,86 +328,36 @@ impl SqlRepository {
         format!("{slice} = ${param}")
     }
 
-    fn scim_enterprise_substring_bytes(&self, attribute: ScimEnterpriseAttribute) -> String {
-        let json = self.scim_enterprise_json_value(attribute);
-        let (is_string, text) = match self.database_kind {
-            SqlDatabaseKind::Sqlite => (
-                format!("json_type({json}) = 'text'"),
-                self.scim_text_bytes(&format!("({json} ->> '$')")),
-            ),
-            SqlDatabaseKind::Postgres => {
-                let text = self.scim_text_bytes(&format!("({json} #>> '{{}}')"));
-                // Undo the jsonb sentinel mapping in bytea, which can hold NUL.
-                // The escape encoding protects original backslashes before
-                // inserting any octal escapes for the sentinels.
-                (
-                    format!("jsonb_typeof({json}) = 'string'"),
-                    format!(
-                        "decode(replace(replace(encode({text}, 'escape'), chr(1) || '0', chr(92) || '000'), chr(1) || '1', chr(92) || '001'), 'escape')"
-                    ),
-                )
-            }
-        };
-        format!("CASE WHEN {is_string} THEN {text} END")
-    }
-
-    fn scim_enterprise_not_equal_predicate(
-        &self,
-        attribute: ScimEnterpriseAttribute,
-        value: &str,
-        args: &mut FilterArguments,
-    ) -> String {
-        let json = self.scim_enterprise_json_value(attribute);
-        match self.database_kind {
-            SqlDatabaseKind::Sqlite => {
-                let param = args.text(serde_json::json!(value).to_string());
-                format!("{json} LIKE '\"_%\"' AND {json} COLLATE BINARY <> ${param}")
-            }
-            SqlDatabaseKind::Postgres => {
-                let param = args.text(postgres_scim_json_string(value));
-                let text = format!(r#"{json}::text COLLATE "C""#);
-                format!(r#"{text} LIKE '"_%"' AND {json} <> CAST(${param} AS jsonb)"#)
-            }
-        }
-    }
-
     fn scim_user_predicate(&self, filter: &ScimUserFilter, args: &mut FilterArguments) -> String {
         match filter {
-            ScimUserFilter::UserName(value) => self.scim_text_predicate("user_name", value, args),
-            ScimUserFilter::ExternalId(value) => {
-                self.scim_text_predicate("external_id", value, args)
+            ScimUserFilter::UserName(value) => {
+                caseless_predicate("user_name_filter_key", value, true, args)
             }
+            ScimUserFilter::ExternalId(value) => self.scim_external_id_predicate(value, true, args),
             ScimUserFilter::Active(value) => {
                 format!("(active <> 0) = ${}", args.push(FilterValue::Bool(*value)))
             }
             ScimUserFilter::Enterprise(attribute, value) => {
-                let json = self.scim_enterprise_json_value(*attribute);
-                match self.database_kind {
-                    SqlDatabaseKind::Sqlite => {
-                        let param = args.text(serde_json::json!(value).to_string());
-                        format!("{json} COLLATE BINARY = ${param}")
-                    }
-                    SqlDatabaseKind::Postgres => {
-                        let param = args.text(postgres_scim_json_string(value));
-                        format!("{json} = CAST(${param} AS jsonb)")
-                    }
-                }
+                caseless_predicate(enterprise_key_column(*attribute), value, true, args)
             }
             ScimUserFilter::UserNameNotEqual(value) => {
-                self.scim_text_not_equal_predicate("user_name", value, args)
+                caseless_predicate("user_name_filter_key", value, false, args)
             }
             ScimUserFilter::ExternalIdNotEqual(value) => {
-                self.scim_text_not_equal_predicate("external_id", value, args)
+                self.scim_external_id_predicate(value, false, args)
             }
             ScimUserFilter::ActiveNotEqual(value) => {
                 format!("(active <> 0) <> ${}", args.push(FilterValue::Bool(*value)))
             }
             ScimUserFilter::EnterpriseNotEqual(attribute, value) => {
-                self.scim_enterprise_not_equal_predicate(*attribute, value, args)
+                caseless_predicate(enterprise_key_column(*attribute), value, false, args)
             }
-            ScimUserFilter::UserNameSubstring(op, value) => {
-                self.scim_substring_predicate(&self.scim_text_bytes("user_name"), *op, value, args)
-            }
+            ScimUserFilter::UserNameSubstring(op, value) => self.scim_substring_predicate(
+                "user_name_filter_key",
+                *op,
+                &string_key(false, value),
+                args,
+            ),
             ScimUserFilter::ExternalIdSubstring(op, value) => self.scim_substring_predicate(
                 &self.scim_text_bytes("external_id"),
                 *op,
@@ -390,9 +366,9 @@ impl SqlRepository {
             ),
             ScimUserFilter::EnterpriseSubstring(attribute, op, value) => self
                 .scim_substring_predicate(
-                    &self.scim_enterprise_substring_bytes(*attribute),
+                    enterprise_key_column(*attribute),
                     *op,
-                    value,
+                    &string_key(false, value),
                     args,
                 ),
             ScimUserFilter::Present(attribute) => match attribute {
@@ -400,14 +376,7 @@ impl SqlRepository {
                 ScimUserAttribute::ExternalId => "octet_length(external_id) > 0".into(),
                 ScimUserAttribute::Active => "active IS NOT NULL".into(),
                 ScimUserAttribute::Enterprise(attribute) => {
-                    let json = self.scim_enterprise_json_value(*attribute);
-                    let text = match self.database_kind {
-                        SqlDatabaseKind::Sqlite => json,
-                        SqlDatabaseKind::Postgres => format!(r#"{json}::text COLLATE "C""#),
-                    };
-                    // Only an encoded JSON string has quotes at both ends;
-                    // require at least one character between them.
-                    format!(r#"{text} LIKE '"_%"'"#)
+                    format!("length({}) > 0", enterprise_key_column(*attribute))
                 }
             },
             ScimUserFilter::Custom {
@@ -545,24 +514,31 @@ impl SqlRepository {
     fn scim_group_predicate(&self, filter: &ScimGroupFilter, args: &mut FilterArguments) -> String {
         match filter {
             ScimGroupFilter::DisplayName(value) => {
-                self.scim_text_predicate("display_name", value, args)
+                caseless_predicate("display_name_filter_key", value, true, args)
             }
             ScimGroupFilter::ExternalId(value) => {
-                self.scim_text_predicate("external_id", value, args)
+                self.scim_external_id_predicate(value, true, args)
             }
             ScimGroupFilter::DisplayNameNotEqual(value) => {
-                self.scim_text_not_equal_predicate("display_name", value, args)
+                caseless_predicate("display_name_filter_key", value, false, args)
             }
             ScimGroupFilter::ExternalIdNotEqual(value) => {
-                self.scim_text_not_equal_predicate("external_id", value, args)
+                self.scim_external_id_predicate(value, false, args)
             }
-            ScimGroupFilter::Substring(attribute, op, value) => {
-                let column = match attribute {
-                    ScimGroupAttribute::DisplayName => "display_name",
-                    ScimGroupAttribute::ExternalId => "external_id",
-                };
-                self.scim_substring_predicate(&self.scim_text_bytes(column), *op, value, args)
-            }
+            ScimGroupFilter::Substring(attribute, op, value) => match attribute {
+                ScimGroupAttribute::DisplayName => self.scim_substring_predicate(
+                    "display_name_filter_key",
+                    *op,
+                    &string_key(false, value),
+                    args,
+                ),
+                ScimGroupAttribute::ExternalId => self.scim_substring_predicate(
+                    &self.scim_text_bytes("external_id"),
+                    *op,
+                    value,
+                    args,
+                ),
+            },
             ScimGroupFilter::Present(ScimGroupAttribute::DisplayName) => {
                 "octet_length(display_name) > 0".into()
             }
@@ -573,18 +549,64 @@ impl SqlRepository {
     }
 }
 
-// PostgreSQL jsonb cannot represent U+0000. Map U+0000/U+0001 reversibly to
-// U+0001 + '0'/'1' in both operands. The regex skips escaped backslash pairs.
-fn postgres_scim_json(column: &str) -> String {
-    format!(
-        r#"regexp_replace({column},
-        $pattern$(?<!\\)((?:\\\\)*)\\u000([01])$pattern$,
-        $replacement$\1\\u0001\2$replacement$, 'g')::jsonb"#
-    )
+fn enterprise_key_column(attribute: ScimEnterpriseAttribute) -> &'static str {
+    use ScimEnterpriseAttribute::*;
+    match attribute {
+        Department => "department_filter_key",
+        EmployeeNumber => "employee_number_filter_key",
+        CostCenter => "cost_center_filter_key",
+        Organization => "organization_filter_key",
+        Division => "division_filter_key",
+    }
 }
 
-fn postgres_scim_json_string(value: &str) -> String {
-    serde_json::json!(value.replace('\u{1}', "\u{1}1").replace('\0', "\u{1}0")).to_string()
+fn scim_string_key(value: &str) -> Vec<u8> {
+    string_key(false, value).into_owned().into_bytes()
+}
+
+fn caseless_predicate(
+    column: &str,
+    value: &str,
+    equal: bool,
+    args: &mut FilterArguments,
+) -> String {
+    let param = args.push(FilterValue::Bytes(scim_string_key(value)));
+    if !equal {
+        format!("length({column}) > 0 AND {column} <> ${param}")
+    } else if matches!(column, "user_name_filter_key" | "display_name_filter_key") {
+        format!("{column} = ${param} AND substr({column}, 1, 128) = substr(${param}, 1, 128)")
+    } else {
+        format!("{column} = ${param}")
+    }
+}
+
+// The SQL callers append these bindings in this order, in the same statement
+// as they persist (or backfill) the source values.
+pub(super) fn bind_scim_user_keys<'q>(
+    query: sqlx::query::Query<'q, sqlx::Any, AnyArguments>,
+    user_name: &str,
+    enterprise: &serde_json::Value,
+) -> sqlx::query::Query<'q, sqlx::Any, AnyArguments> {
+    use ScimEnterpriseAttribute::*;
+    [
+        Department,
+        EmployeeNumber,
+        CostCenter,
+        Organization,
+        Division,
+    ]
+    .into_iter()
+    .fold(
+        query.bind(scim_string_key(user_name)),
+        |query, attribute| {
+            query.bind(
+                enterprise
+                    .get(attribute.key())
+                    .and_then(serde_json::Value::as_str)
+                    .map(scim_string_key),
+            )
+        },
+    )
 }
 
 fn encode_custom_attributes(user: &ScimUser) -> QidResult<String> {
@@ -673,8 +695,8 @@ impl ScimRepository for SqlRepository {
         // pre-read precedes the write; only a unique violation becomes a
         // conflict, every other storage error is preserved.
         let deprovisioned_at = sqlite_deprovisioned_at(user.deprovisioned_at)?;
-        sqlx::query(
-            "INSERT INTO scim_users (id, realm_id, external_id, user_name, name_json, emails_json, enterprise_json, directory_provider_id, deprovisioned_at, active, custom_attributes_json, custom_filter_keys_json, custom_numeric_bounds_json, custom_substring_keys_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+        let insert = sqlx::query(
+            "INSERT INTO scim_users (id, realm_id, external_id, user_name, name_json, emails_json, enterprise_json, directory_provider_id, deprovisioned_at, active, custom_attributes_json, custom_filter_keys_json, custom_numeric_bounds_json, custom_substring_keys_json, user_name_filter_key, department_filter_key, employee_number_filter_key, cost_center_filter_key, organization_filter_key, division_filter_key) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",
         )
         .bind(&user.id)
         .bind(&user.realm_id)
@@ -689,17 +711,18 @@ impl ScimRepository for SqlRepository {
         .bind(encode_custom_attributes(user)?)
         .bind(filter_keys(&user.custom_attributes))
         .bind(numeric_bounds(&user.custom_attributes))
-        .bind(substring_keys(&user.custom_attributes))
-        .execute(&self.pool)
-        .await
-        .map_err(|error| {
-            unique_violation_to_qid_error(error, || QidError::Conflict {
-                message: format!(
-                    "SCIM user id {} or user name {} already exists in realm {}",
-                    user.id, user.user_name, user.realm_id
-                ),
-            })
-        })?;
+        .bind(substring_keys(&user.custom_attributes));
+        bind_scim_user_keys(insert, &user.user_name, &user.enterprise_json)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| {
+                unique_violation_to_qid_error(error, || QidError::Conflict {
+                    message: format!(
+                        "SCIM user id {} or user name {} already exists in realm {}",
+                        user.id, user.user_name, user.realm_id
+                    ),
+                })
+            })?;
         Ok(())
     }
 
@@ -796,7 +819,7 @@ impl ScimRepository for SqlRepository {
                         message: "serialized mutation cannot change resource identity".into(),
                     });
                 }
-                sqlx::query("UPDATE scim_users SET external_id = $1, user_name = $2, name_json = $3, emails_json = $4, enterprise_json = $5, directory_provider_id = $6, deprovisioned_at = $7, active = $8, updated_at = $9, custom_attributes_json = $10, custom_filter_keys_json = $11, custom_numeric_bounds_json = $12, custom_substring_keys_json = $13 WHERE id = $14")
+                let update = sqlx::query("UPDATE scim_users SET external_id = $1, user_name = $2, name_json = $3, emails_json = $4, enterprise_json = $5, directory_provider_id = $6, deprovisioned_at = $7, active = $8, updated_at = $9, custom_attributes_json = $10, custom_filter_keys_json = $11, custom_numeric_bounds_json = $12, custom_substring_keys_json = $13, user_name_filter_key = $14, department_filter_key = $15, employee_number_filter_key = $16, cost_center_filter_key = $17, organization_filter_key = $18, division_filter_key = $19 WHERE id = $20")
                     .bind(&replacement.external_id)
                     .bind(&replacement.user_name)
                     .bind(replacement.name_json.to_string())
@@ -809,9 +832,12 @@ impl ScimRepository for SqlRepository {
                     .bind(encode_custom_attributes(&replacement)?)
                     .bind(filter_keys(&replacement.custom_attributes))
                     .bind(numeric_bounds(&replacement.custom_attributes))
-                    .bind(substring_keys(&replacement.custom_attributes))
+                    .bind(substring_keys(&replacement.custom_attributes));
+                bind_scim_user_keys(update, &replacement.user_name, &replacement.enterprise_json)
                     .bind(id)
-                    .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage_to_qid_error)?;
                 (replacement, true)
             }
             ScimMutation::Delete => {
@@ -830,13 +856,14 @@ impl ScimRepository for SqlRepository {
         // pre-read precedes the write; only a unique violation becomes a
         // conflict, every other storage error is preserved.
         sqlx::query(
-            "INSERT INTO scim_groups (id, realm_id, display_name, members_json, external_id) VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO scim_groups (id, realm_id, display_name, members_json, external_id, display_name_filter_key) VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(&group.id)
         .bind(&group.realm_id)
         .bind(&group.display_name)
         .bind(group.members_json.to_string())
         .bind(&group.external_id)
+        .bind(scim_string_key(&group.display_name))
         .execute(&self.pool)
         .await
         .map_err(|error| {
@@ -943,11 +970,12 @@ impl ScimRepository for SqlRepository {
                         message: "serialized mutation cannot change resource identity".into(),
                     });
                 }
-                sqlx::query("UPDATE scim_groups SET display_name = $1, members_json = $2, updated_at = $3, external_id = $4 WHERE id = $5")
+                sqlx::query("UPDATE scim_groups SET display_name = $1, members_json = $2, updated_at = $3, external_id = $4, display_name_filter_key = $5 WHERE id = $6")
                     .bind(&replacement.display_name)
                     .bind(replacement.members_json.to_string())
                     .bind(qid_core::util::now_seconds() as i64)
                     .bind(&replacement.external_id)
+                    .bind(scim_string_key(&replacement.display_name))
                     .bind(id)
                     .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
                 (replacement, true)

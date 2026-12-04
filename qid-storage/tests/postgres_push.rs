@@ -863,7 +863,7 @@ async fn postgres_scim_unchanged_preserves_updated_at() {
 }
 
 #[tokio::test]
-async fn postgres_scim_filtered_pages_preserve_exact_values() {
+async fn postgres_scim_filtered_pages_follow_field_comparison_rules() {
     use qid_core::{
         models::{ScimGroup, ScimUser},
         tenant::{RealmId, TenantId},
@@ -1260,7 +1260,10 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
 
     let truncated_department = department.split('\0').next().unwrap().to_owned();
     for filter in [
-        ScimUserFilter::Enterprise(ScimEnterpriseAttribute::Department, department.clone()),
+        ScimUserFilter::Enterprise(
+            ScimEnterpriseAttribute::Department,
+            department.to_uppercase().replace('É', "E\u{301}"),
+        ),
         ScimUserFilter::Present(ScimUserAttribute::Enterprise(
             ScimEnterpriseAttribute::Department,
         )),
@@ -1280,7 +1283,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         ScimUserFilter::EnterpriseSubstring(
             ScimEnterpriseAttribute::Department,
             StartsWith,
-            department.strip_suffix(" Café_%").unwrap().into(),
+            department.strip_suffix(" Café_%").unwrap().to_uppercase(),
         ),
         ScimUserFilter::EnterpriseSubstring(
             ScimEnterpriseAttribute::Department,
@@ -1291,6 +1294,16 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
             ScimEnterpriseAttribute::Department,
             EndsWith,
             "".into(),
+        ),
+        ScimUserFilter::EnterpriseSubstring(
+            ScimEnterpriseAttribute::Department,
+            Contains,
+            "Cafe\u{301}".into(),
+        ),
+        ScimUserFilter::EnterpriseSubstring(
+            ScimEnterpriseAttribute::Department,
+            EndsWith,
+            "Cafe\u{301}_%".into(),
         ),
     ] {
         let filter = ScimListFilter::Atom(filter);
@@ -1304,12 +1317,9 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     }
     for filter in [
         ScimUserFilter::Enterprise(ScimEnterpriseAttribute::Department, truncated_department),
+        ScimUserFilter::ExternalId(external_id.to_uppercase()),
+        ScimUserFilter::ExternalIdSubstring(Contains, "TERNAL-".into()),
         ScimUserFilter::ExternalIdSubstring(Contains, "\0".into()),
-        ScimUserFilter::EnterpriseSubstring(
-            ScimEnterpriseAttribute::Department,
-            Contains,
-            "Cafe\u{301}".into(),
-        ),
         ScimUserFilter::EnterpriseSubstring(
             ScimEnterpriseAttribute::Department,
             Contains,
@@ -1345,11 +1355,6 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         ScimUserFilter::EnterpriseSubstring(
             ScimEnterpriseAttribute::Department,
             EndsWith,
-            "Cafe\u{301}_%".into(),
-        ),
-        ScimUserFilter::EnterpriseSubstring(
-            ScimEnterpriseAttribute::Department,
-            EndsWith,
             "Caf%".into(),
         ),
         ScimUserFilter::EnterpriseSubstring(
@@ -1370,7 +1375,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
     // values that differ match, and `active ne` is the opposite boolean.
     for (filter, expected) in [
         (
-            ScimUserFilter::UserNameNotEqual(format!("{suffix}-user-a")),
+            ScimUserFilter::UserNameNotEqual(format!("{suffix}-USER-A")),
             vec![
                 format!("{suffix}-user-b"),
                 format!("{suffix}-user-no-match"),
@@ -1489,7 +1494,7 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         .list_filtered_scim_groups(
             &realm,
             &ScimListFilter::All(vec![
-                ScimListFilter::Atom(ScimGroupFilter::DisplayName("Research-A".to_owned())),
+                ScimListFilter::Atom(ScimGroupFilter::DisplayName("RESEARCH-A".to_owned())),
                 ScimListFilter::Atom(ScimGroupFilter::ExternalId(external_id.clone())),
             ]),
             0,
@@ -1634,10 +1639,10 @@ async fn postgres_scim_filtered_pages_preserve_exact_values() {
         ]),
     ])));
     let (total, page) = repo
-        .list_filtered_scim_groups(&realm, &grouped, 1, 1)
+        .list_filtered_scim_groups(&realm, &grouped, 0, 1)
         .await
         .unwrap();
-    assert_eq!(total, 2);
+    assert_eq!(total, 1);
     assert_eq!(page[0].id, format!("{suffix}-group-no-match"));
 
     // Arbitrary-length externalIds have no length limit: the bounded prefix

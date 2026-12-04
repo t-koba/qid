@@ -59,7 +59,7 @@ async fn users<R: Repository>(
     let realm_id = RealmId(realm.clone());
     let protocol = custom::protocol(state, &realm_id.0);
     let schemas = protocol.map_or(&[][..], |scim| scim.custom_schemas.as_slice());
-    if let Err(error) = projection.validate_search(schemas) {
+    if let Err(error) = projection.validate_selection(schemas) {
         return qid_http::error_response(error);
     }
     let pagination = match Pagination::new(state, "Users", &realm, &query) {
@@ -100,7 +100,7 @@ async fn users<R: Repository>(
         .into_iter()
         .map(|user| {
             let resource = crate::response::scim_user(user, protocol, &projection);
-            projection.project_search_resource(resource, schemas)
+            projection.project_resource(resource, schemas)
         })
         .collect();
     pagination.response(total, resources)
@@ -194,7 +194,14 @@ pub(crate) async fn get_user<R: Repository>(
         |value| &value.realm_id,
         |user| user_version(&state, user),
     ) {
-        Ok(value) => user_response(&state, StatusCode::OK, value, &projection),
+        Ok(value) => {
+            if let Err(error) =
+                projection.validate_selection(custom::configured(&state, &value.realm_id))
+            {
+                return qid_http::error_response(error);
+            }
+            user_response(&state, StatusCode::OK, value, &projection)
+        }
         Err(response) => *response,
     }
 }

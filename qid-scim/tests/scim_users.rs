@@ -2203,6 +2203,147 @@ async fn custom_user_request(
     (etag, body)
 }
 
+async fn assert_custom_user_get_selection(app: &Router) {
+    use serde_json::{Value, json};
+
+    let (_, created) = custom_user_request(
+        app,
+        Method::POST,
+        "/scim/v2/Users",
+        json!({
+            "userName": "get-projection",
+            "name": {"givenName": "Ada", "familyName": "Lovelace"},
+            "emails": [{"value": "ada@example.test"}],
+            "schemas": [CORE_USER_SCHEMA, ENTERPRISE_USER_SCHEMA, CUSTOM_URN],
+            (ENTERPRISE_USER_SCHEMA): {"department": "Search Team"},
+            (CUSTOM_URN): {
+                "label": "Profile",
+                "enabled": false,
+                "memo": "requested",
+                "secret": "private"
+            }
+        }),
+        None,
+        StatusCode::CREATED,
+    )
+    .await;
+    let id = created["id"].as_str().unwrap();
+    let uri = format!("/scim/v2/Users/{id}");
+
+    let (_, selected) = custom_user_request(
+        app,
+        Method::GET,
+        &format!("{uri}?attributes=userName"),
+        Value::Null,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(selected["id"], id);
+    assert_eq!(selected["userName"], "get-projection");
+    assert_eq!(selected[CUSTOM_URN], json!({"enabled": false}));
+    for field in [
+        "active",
+        "name",
+        "emails",
+        "schemas",
+        "meta",
+        ENTERPRISE_USER_SCHEMA,
+    ] {
+        assert!(selected.get(field).is_none(), "{field} is not selected");
+    }
+
+    let selectors = format!("userName,schemas,meta,{CUSTOM_URN}:memo,{ENTERPRISE_USER_SCHEMA}");
+    let (_, selected) = custom_user_request(
+        app,
+        Method::GET,
+        &format!("{uri}?attributes={selectors}"),
+        Value::Null,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(selected["userName"], "get-projection");
+    assert_eq!(
+        selected[ENTERPRISE_USER_SCHEMA]["department"],
+        "Search Team"
+    );
+    assert_eq!(
+        selected[CUSTOM_URN],
+        json!({"enabled": false, "memo": "requested"})
+    );
+    assert!(
+        selected["schemas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|schema| schema == CUSTOM_URN)
+    );
+    assert!(selected.get("active").is_none());
+    assert!(selected.get("name").is_none());
+    assert!(selected.get("emails").is_none());
+    assert!(selected.get("id").is_some());
+    assert!(selected.get("meta").is_some());
+    assert!(selected[CUSTOM_URN].get("label").is_none());
+    assert!(selected[CUSTOM_URN].get("secret").is_none());
+
+    let (_, excluded) = custom_user_request(
+        app,
+        Method::GET,
+        &format!(
+            "{uri}?excludedAttributes=userName,emails,meta,{CUSTOM_URN}:label,{CUSTOM_URN}:enabled"
+        ),
+        Value::Null,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    for field in ["userName", "emails", "meta"] {
+        assert!(excluded.get(field).is_none(), "{field} is excluded");
+    }
+    assert!(excluded.get("id").is_some());
+    assert!(excluded.get("active").is_some());
+    assert!(excluded.get("name").is_some());
+    assert_eq!(excluded[CUSTOM_URN], json!({"enabled": false}));
+
+    let (_, list) = custom_user_request(
+        app,
+        Method::GET,
+        "/scim/v2/Users?filter=userName%20eq%20%22get-projection%22&attributes=userName",
+        Value::Null,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let listed = &list["Resources"][0];
+    assert_eq!(listed["id"], id);
+    assert_eq!(listed["userName"], "get-projection");
+    assert!(listed.get("active").is_none());
+    assert_eq!(listed[CUSTOM_URN], json!({"enabled": false}));
+
+    for (suffix, target) in [
+        ("attributes=notSupported", "user"),
+        ("attributes=name.givenName", "list"),
+        ("excludedAttributes=urn:example:Custom:unknown", "user"),
+        ("attributes=userName,,active", "list"),
+    ] {
+        let uri = if target == "list" {
+            format!("/scim/v2/Users?{suffix}")
+        } else {
+            format!("{uri}?{suffix}")
+        };
+        custom_user_request(
+            app,
+            Method::GET,
+            &uri,
+            Value::Null,
+            None,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+}
+
 async fn assert_custom_search_selection(app: &Router) {
     use serde_json::json;
 
@@ -2827,6 +2968,22 @@ async fn configured_custom_user_extensions_round_trip_and_obey_metadata() {
     assert_eq!(reopened.get_scim_user(id).await.unwrap(), Some(stored));
     drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn configured_custom_user_get_projection_works_on_file() {
+    let (app, _, dir) = setup_custom_users(search_projection_schema()).await;
+    assert_custom_user_get_selection(&app).await;
+    drop(app);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn configured_custom_user_get_projection_works_on_sqlite() {
+    let (app, fixture) = setup_custom_sql_users(search_projection_schema()).await;
+    assert_custom_user_get_selection(&app).await;
+    drop(app);
+    fixture.cleanup().await;
 }
 
 #[tokio::test]

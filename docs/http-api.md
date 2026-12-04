@@ -630,6 +630,20 @@ query parameter, with the authenticated realm taking precedence. Pass the
 response's `nextCursor` as `cursor` in the URL and repeat the same filter in the
 body to continue.
 
+For `GET <base>/Users` and `GET <base>/Users/{id}`, `attributes` and
+`excludedAttributes` are comma-separated query parameters, for example
+`?attributes=userName,schemas,urn:example:Profile:department`. Supported paths
+are the User top-level attributes `userName`, `externalId`, `active`, `name`,
+`emails`, `schemas`, and `meta`, a whole Enterprise User extension URN, or a
+configured custom User extension URN or qualified attribute path. `id` is
+always returned; explicit `attributes` selects only the named fields plus `id`
+and custom `returned:always` attributes. `excludedAttributes` removes named
+fields except `id` and custom `returned:always` attributes. `schemas` and `meta`
+follow selection and may be excluded. Custom `returned:request` attributes are
+included only when selected, and `never` and `writeOnly` attributes are never
+returned. Unknown attributes, malformed lists, and unsupported subattribute
+paths return HTTP 400 rather than silently returning a different projection.
+
 List filters accept Boolean expressions over the supported predicates. Combine
 predicates with `and` and `or` (with spaces on both sides), group expressions
 with parentheses, and negate a parenthesized expression with `not (FILTER)`.

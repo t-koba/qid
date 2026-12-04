@@ -108,6 +108,8 @@ pub(crate) fn scim_user_response(
     projection: &crate::inbound::custom::Projection,
 ) -> axum::response::Response {
     let (etag, value) = project_scim_user(user, protocol, projection);
+    let schemas = protocol.map_or(&[][..], |scim| scim.custom_schemas.as_slice());
+    let value = projection.project_resource(value, schemas);
     (status, [(ETAG, etag)], Json(value)).into_response()
 }
 

@@ -71,6 +71,38 @@ fn invalid(message: &str) -> QidError {
     }
 }
 
+fn validate_selection_path(path: &str, schemas: &Schemas) -> QidResult<()> {
+    if path.is_empty() || path.contains(',') {
+        return Err(invalid("invalid SCIM attribute selection path"));
+    }
+    let core_attribute = [
+        "id",
+        "schemas",
+        "meta",
+        "userName",
+        "externalId",
+        "active",
+        "name",
+        "emails",
+    ]
+    .iter()
+    .any(|name| path.eq_ignore_ascii_case(name));
+    let extension_schema =
+        path.eq_ignore_ascii_case(ENTERPRISE_USER_SCHEMA) || schema_for(schemas, path).is_some();
+    let extension_attribute = path.rsplit_once(':').is_some_and(|(schema_id, name)| {
+        schema_for(schemas, schema_id).is_some_and(|schema| {
+            schema
+                .attributes
+                .iter()
+                .any(|attribute| attribute.name.eq_ignore_ascii_case(name))
+        })
+    });
+    if !core_attribute && !extension_schema && !extension_attribute {
+        return Err(invalid("unsupported SCIM User attribute selection path"));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Input {
     declared: Vec<String>,
@@ -442,18 +474,83 @@ impl Projection {
             .is_some_and(|list| list.split(',').map(str::trim).any(matches))
     }
 
-    pub(super) fn validate_search(&self, schemas: &Schemas) -> QidResult<()> {
+    pub(super) fn validate_selection(&self, schemas: &Schemas) -> QidResult<()> {
         for path in self
             .search_attributes
             .iter()
             .flatten()
             .chain(self.search_excluded.iter().flatten())
         {
-            if path.is_empty() || path.trim() != path || path.contains(',') {
+            if path.trim() != path || path.contains(',') {
                 return Err(invalid("invalid SCIM SearchRequest attribute path"));
             }
-            let core_attribute = [
-                "id",
+            validate_selection_path(path, schemas)?;
+        }
+        for query in [self.attributes.as_deref(), self.excluded.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            for path in query.split(',').map(str::trim) {
+                validate_selection_path(path, schemas)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn matches_attribute(&self, name: &str, excluded: bool) -> bool {
+        let search = if excluded {
+            &self.search_excluded
+        } else {
+            &self.search_attributes
+        };
+        if let Some(paths) = search {
+            return paths.iter().any(|path| path.eq_ignore_ascii_case(name));
+        }
+        let query = if excluded {
+            &self.excluded
+        } else {
+            &self.attributes
+        };
+        query.as_deref().is_some_and(|paths| {
+            paths
+                .split(',')
+                .map(str::trim)
+                .any(|path| path.eq_ignore_ascii_case(name))
+        })
+    }
+
+    fn has_resource_selection(&self) -> bool {
+        self.search_attributes.is_some()
+            || self.search_excluded.is_some()
+            || self.attributes.is_some()
+            || self.excluded.is_some()
+    }
+
+    pub(crate) fn project_resource(&self, mut resource: Value, schemas: &Schemas) -> Value {
+        let Some(object) = resource.as_object_mut() else {
+            return resource;
+        };
+        if self.search_attributes.is_some() || self.attributes.is_some() {
+            object.retain(|name, _| {
+                if name.eq_ignore_ascii_case("id") {
+                    return true;
+                }
+                if name.eq_ignore_ascii_case(ENTERPRISE_USER_SCHEMA) {
+                    return self.matches_attribute(ENTERPRISE_USER_SCHEMA, false);
+                }
+                if schema_for(schemas, name).is_some() {
+                    // The custom projector has already applied field-level
+                    // selection and retained only selected or always fields.
+                    return true;
+                }
+                self.matches_attribute(name, false)
+            });
+        }
+        if self.search_excluded.is_some() || self.excluded.is_some() {
+            if self.matches_attribute(ENTERPRISE_USER_SCHEMA, true) {
+                object.remove(ENTERPRISE_USER_SCHEMA);
+            }
+            for name in [
                 "schemas",
                 "meta",
                 "userName",
@@ -461,76 +558,13 @@ impl Projection {
                 "active",
                 "name",
                 "emails",
-            ]
-            .iter()
-            .any(|name| path.eq_ignore_ascii_case(name));
-            let extension_schema = path.eq_ignore_ascii_case(ENTERPRISE_USER_SCHEMA)
-                || schema_for(schemas, path).is_some();
-            let extension_attribute = path.rsplit_once(':').is_some_and(|(schema_id, name)| {
-                schema_for(schemas, schema_id).is_some_and(|schema| {
-                    schema
-                        .attributes
-                        .iter()
-                        .any(|attribute| attribute.name.eq_ignore_ascii_case(name))
-                })
-            });
-            if !core_attribute && !extension_schema && !extension_attribute {
-                return Err(invalid(
-                    "unsupported SCIM User SearchRequest attribute path",
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn project_search_resource(&self, mut resource: Value, schemas: &Schemas) -> Value {
-        let Some(object) = resource.as_object_mut() else {
-            return resource;
-        };
-        if let Some(attributes) = &self.search_attributes {
-            object.retain(|name, _| {
-                if name.eq_ignore_ascii_case("id") {
-                    return true;
-                }
-                if name.eq_ignore_ascii_case(ENTERPRISE_USER_SCHEMA) {
-                    return attributes
-                        .iter()
-                        .any(|path| path.eq_ignore_ascii_case(ENTERPRISE_USER_SCHEMA));
-                }
-                if schema_for(schemas, name).is_some() {
-                    // The custom projector has already applied field-level
-                    // selection and retained only selected or always fields.
-                    return true;
-                }
-                attributes
-                    .iter()
-                    .any(|path| path.eq_ignore_ascii_case(name))
-            });
-        }
-        if let Some(excluded) = &self.search_excluded {
-            for path in excluded {
-                if path.eq_ignore_ascii_case("id") {
-                    continue;
-                }
-                if path.eq_ignore_ascii_case(ENTERPRISE_USER_SCHEMA) {
-                    object.remove(ENTERPRISE_USER_SCHEMA);
-                } else if [
-                    "schemas",
-                    "meta",
-                    "userName",
-                    "externalId",
-                    "active",
-                    "name",
-                    "emails",
-                ]
-                .iter()
-                .any(|name| path.eq_ignore_ascii_case(name))
-                {
-                    object.retain(|name, _| !name.eq_ignore_ascii_case(path));
+            ] {
+                if self.matches_attribute(name, true) {
+                    object.retain(|key, _| !key.eq_ignore_ascii_case(name));
                 }
             }
         }
-        if self.has_selection() && object.contains_key("schemas") {
+        if self.has_resource_selection() && object.contains_key("schemas") {
             let extension_schemas = object
                 .get("schemas")
                 .and_then(Value::as_array)

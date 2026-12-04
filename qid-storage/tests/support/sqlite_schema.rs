@@ -4,7 +4,7 @@ use qid_storage::SqlRepository;
 use std::path::{Path, PathBuf};
 
 #[path = "sqlite_cleanup.rs"]
-mod sqlite_cleanup;
+pub mod sqlite_cleanup;
 pub use sqlite_cleanup::remove_sqlite_database_files;
 
 static SCHEMA_TEMPLATE: tokio::sync::OnceCell<Vec<u8>> = tokio::sync::OnceCell::const_new();

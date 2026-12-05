@@ -1,12 +1,12 @@
 use async_trait::async_trait;
-use sqlx::{Arguments, any::AnyArguments};
+use sqlx::{Any, Arguments, Executor, any::AnyArguments};
 use std::fmt::Write;
 
 use super::*;
 use crate::{
-    ScimCustomFilter, ScimEnterpriseAttribute, ScimGroupAttribute, ScimGroupFilter, ScimListFilter,
-    ScimMutation, ScimMutationResult, ScimMutator, ScimSubstring, ScimUserAttribute,
-    ScimUserFilter, ScimUserSort,
+    ScimCreate, ScimCreateError, ScimCustomFilter, ScimEnterpriseAttribute, ScimGroupAttribute,
+    ScimGroupFilter, ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator, ScimSubstring,
+    ScimUserAttribute, ScimUserFilter, ScimUserSort,
     scim_filter::{
         filter_keys, numeric_bounds, string_key, substring_keys, user_name_sort_key, value_shape,
     },
@@ -700,6 +700,78 @@ impl From<ScimEventSubscriptionRow> for ScimEventSubscriptionRecord {
     }
 }
 
+async fn insert_scim_user<'e>(
+    executor: impl Executor<'e, Database = Any>,
+    user: &ScimUser,
+) -> QidResult<()> {
+    // The table holds the invariant: the record ID is the primary key
+    // and (realm_id, user_name) is unique. Either violation is a
+    // create-only refusal, so the failed insert changes no row. No
+    // pre-read precedes the write; only a unique violation becomes a
+    // conflict, every other storage error is preserved.
+    let deprovisioned_at = sqlite_deprovisioned_at(user.deprovisioned_at)?;
+    let insert = sqlx::query(
+        "INSERT INTO scim_users (id, realm_id, external_id, user_name, name_json, emails_json, enterprise_json, directory_provider_id, deprovisioned_at, active, custom_attributes_json, custom_filter_keys_json, custom_numeric_bounds_json, custom_substring_keys_json, user_name_filter_key, department_filter_key, employee_number_filter_key, cost_center_filter_key, organization_filter_key, division_filter_key, user_name_sort_key) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)",
+    )
+    .bind(&user.id)
+    .bind(&user.realm_id)
+    .bind(&user.external_id)
+    .bind(&user.user_name)
+    .bind(user.name_json.to_string())
+    .bind(user.emails_json.to_string())
+    .bind(user.enterprise_json.to_string())
+    .bind(&user.directory_provider_id)
+    .bind(deprovisioned_at)
+    .bind(user.active as i64)
+    .bind(encode_custom_attributes(user)?)
+    .bind(filter_keys(&user.custom_attributes))
+    .bind(numeric_bounds(&user.custom_attributes))
+    .bind(substring_keys(&user.custom_attributes));
+    bind_scim_user_keys(insert, &user.user_name, &user.enterprise_json)
+        .execute(executor)
+        .await
+        .map_err(|error| {
+            unique_violation_to_qid_error(error, || QidError::Conflict {
+                message: format!(
+                    "SCIM user id {} or user name {} already exists in realm {}",
+                    user.id, user.user_name, user.realm_id
+                ),
+            })
+        })?;
+    Ok(())
+}
+
+async fn insert_scim_group<'e>(
+    executor: impl Executor<'e, Database = Any>,
+    group: &ScimGroup,
+) -> QidResult<()> {
+    // The table holds the invariant: the record ID is the primary key
+    // and (realm_id, display_name) is unique. Either violation is a
+    // create-only refusal, so the failed insert changes no row. No
+    // pre-read precedes the write; only a unique violation becomes a
+    // conflict, every other storage error is preserved.
+    sqlx::query(
+        "INSERT INTO scim_groups (id, realm_id, display_name, members_json, external_id, display_name_filter_key) VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(&group.id)
+    .bind(&group.realm_id)
+    .bind(&group.display_name)
+    .bind(group.members_json.to_string())
+    .bind(&group.external_id)
+    .bind(scim_string_key(&group.display_name))
+    .execute(executor)
+    .await
+    .map_err(|error| {
+        unique_violation_to_qid_error(error, || QidError::Conflict {
+            message: format!(
+                "SCIM group id {} or display name {} already exists in realm {}",
+                group.id, group.display_name, group.realm_id
+            ),
+        })
+    })?;
+    Ok(())
+}
+
 #[async_trait]
 impl ScimRepository for SqlRepository {
     async fn get_hr_receipt(
@@ -713,42 +785,30 @@ impl ScimRepository for SqlRepository {
         self.commit_hr_batch(batch).await
     }
 
-    async fn create_scim_user(&self, user: &ScimUser) -> QidResult<()> {
-        // The table holds the invariant: the record ID is the primary key
-        // and (realm_id, user_name) is unique. Either violation is a
-        // create-only refusal, so the failed insert changes no row. No
-        // pre-read precedes the write; only a unique violation becomes a
-        // conflict, every other storage error is preserved.
-        let deprovisioned_at = sqlite_deprovisioned_at(user.deprovisioned_at)?;
-        let insert = sqlx::query(
-            "INSERT INTO scim_users (id, realm_id, external_id, user_name, name_json, emails_json, enterprise_json, directory_provider_id, deprovisioned_at, active, custom_attributes_json, custom_filter_keys_json, custom_numeric_bounds_json, custom_substring_keys_json, user_name_filter_key, department_filter_key, employee_number_filter_key, cost_center_filter_key, organization_filter_key, division_filter_key, user_name_sort_key) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)",
-        )
-        .bind(&user.id)
-        .bind(&user.realm_id)
-        .bind(&user.external_id)
-        .bind(&user.user_name)
-        .bind(user.name_json.to_string())
-        .bind(user.emails_json.to_string())
-        .bind(user.enterprise_json.to_string())
-        .bind(&user.directory_provider_id)
-        .bind(deprovisioned_at)
-        .bind(user.active as i64)
-        .bind(encode_custom_attributes(user)?)
-        .bind(filter_keys(&user.custom_attributes))
-        .bind(numeric_bounds(&user.custom_attributes))
-        .bind(substring_keys(&user.custom_attributes));
-        bind_scim_user_keys(insert, &user.user_name, &user.enterprise_json)
-            .execute(&self.pool)
-            .await
-            .map_err(|error| {
-                unique_violation_to_qid_error(error, || QidError::Conflict {
-                    message: format!(
-                        "SCIM user id {} or user name {} already exists in realm {}",
-                        user.id, user.user_name, user.realm_id
-                    ),
-                })
+    async fn create_scim_batch(&self, records: &[ScimCreate<'_>]) -> Result<(), ScimCreateError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let batch_error = |error| ScimCreateError {
+            index: None,
+            error: storage_to_qid_error(error),
+        };
+        let mut tx = self.pool.begin().await.map_err(batch_error)?;
+        for (index, record) in records.iter().enumerate() {
+            match record {
+                ScimCreate::User(user) => insert_scim_user(&mut *tx, user).await,
+                ScimCreate::Group(group) => insert_scim_group(&mut *tx, group).await,
+            }
+            .map_err(|error| ScimCreateError {
+                index: Some(index),
+                error,
             })?;
-        Ok(())
+        }
+        tx.commit().await.map_err(batch_error)
+    }
+
+    async fn create_scim_user(&self, user: &ScimUser) -> QidResult<()> {
+        insert_scim_user(&self.pool, user).await
     }
 
     async fn get_scim_user(&self, id: &str) -> QidResult<Option<ScimUser>> {
@@ -891,31 +951,7 @@ impl ScimRepository for SqlRepository {
     }
 
     async fn create_scim_group(&self, group: &ScimGroup) -> QidResult<()> {
-        // The table holds the invariant: the record ID is the primary key
-        // and (realm_id, display_name) is unique. Either violation is a
-        // create-only refusal, so the failed insert changes no row. No
-        // pre-read precedes the write; only a unique violation becomes a
-        // conflict, every other storage error is preserved.
-        sqlx::query(
-            "INSERT INTO scim_groups (id, realm_id, display_name, members_json, external_id, display_name_filter_key) VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(&group.id)
-        .bind(&group.realm_id)
-        .bind(&group.display_name)
-        .bind(group.members_json.to_string())
-        .bind(&group.external_id)
-        .bind(scim_string_key(&group.display_name))
-        .execute(&self.pool)
-        .await
-        .map_err(|error| {
-            unique_violation_to_qid_error(error, || QidError::Conflict {
-                message: format!(
-                    "SCIM group id {} or display name {} already exists in realm {}",
-                    group.id, group.display_name, group.realm_id
-                ),
-            })
-        })?;
-        Ok(())
+        insert_scim_group(&self.pool, group).await
     }
 
     async fn list_scim_groups(&self, realm_id: &RealmId) -> QidResult<Vec<ScimGroup>> {

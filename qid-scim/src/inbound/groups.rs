@@ -153,18 +153,22 @@ pub(crate) async fn create_group<R: Repository>(
 
 pub(crate) async fn create_group_record<R: Repository>(
     state: &SharedState<R>,
-    mut req: CreateGroup,
+    req: CreateGroup,
 ) -> QidResult<ScimGroup> {
+    let group = build_group(ulid::Ulid::new().to_string(), req)?;
+    state.repo.create_scim_group(&group).await?;
+    Ok(group)
+}
+
+pub(super) fn build_group(id: String, mut req: CreateGroup) -> QidResult<ScimGroup> {
     super::complex::validate_group_complex(req.members.as_mut())?;
-    let group = ScimGroup {
+    Ok(ScimGroup {
         external_id: req.external_id,
-        id: ulid::Ulid::new().to_string(),
+        id,
         realm_id: req.realm.unwrap_or_else(super::default_realm),
         display_name: req.display_name,
         members_json: req.members.unwrap_or_else(|| serde_json::json!([])),
-    };
-    state.repo.create_scim_group(&group).await?;
-    Ok(group)
+    })
 }
 
 pub(crate) async fn get_group<R: Repository>(

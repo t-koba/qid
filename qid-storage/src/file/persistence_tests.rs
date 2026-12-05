@@ -42,6 +42,20 @@ pub(super) fn fail_next_flush(
     (reached, resume)
 }
 
+pub(super) fn fail_after_rename(
+    repo: &FileRepository,
+) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    let (entered, reached) = oneshot::channel();
+    let (resume, paused) = oneshot::channel();
+    *repo.write_hook.lock().unwrap() = Some(FlushHook {
+        fail: true,
+        after_rename: true,
+        entered,
+        resume: paused,
+    });
+    (reached, resume)
+}
+
 pub(super) fn pause_after_rename(
     repo: &FileRepository,
 ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
@@ -1618,4 +1632,117 @@ async fn dcr_legacy_buckets_migrate_to_fingerprint_key() {
         "reopening migrated keys must be a no-op"
     );
     drop(reopened);
+}
+
+fn scim_batch_pair() -> (ScimUser, ScimGroup) {
+    let user = ScimUser {
+        id: "member".into(),
+        realm_id: "corp".into(),
+        external_id: None,
+        user_name: "member".into(),
+        name_json: serde_json::json!({}),
+        emails_json: serde_json::json!([]),
+        enterprise_json: serde_json::json!({}),
+        custom_attributes: Default::default(),
+        directory_provider_id: None,
+        deprovisioned_at: None,
+        active: true,
+    };
+    let group = ScimGroup {
+        id: "team".into(),
+        realm_id: user.realm_id.clone(),
+        external_id: None,
+        display_name: "team".into(),
+        members_json: serde_json::json!([{"value": user.id, "type": "User"}]),
+    };
+    (user, group)
+}
+
+#[tokio::test]
+async fn scim_batch_rolls_back_failed_save_even_if_caller_is_cancelled() {
+    use crate::ScimCreate;
+
+    let (file, repo) = TestFile::new().await;
+    repo.migrate().await.unwrap();
+    let before = tokio::fs::read(&file.0).await.unwrap();
+    let (user, group) = scim_batch_pair();
+    for cancelled in [false, true] {
+        let (reached, resume) = pause_next_write(&repo, true);
+        let task = tokio::spawn({
+            let (repo, user, group) = (repo.clone(), user.clone(), group.clone());
+            async move {
+                repo.create_scim_batch(&[ScimCreate::User(&user), ScimCreate::Group(&group)])
+                    .await
+            }
+        });
+        complete(reached).await.unwrap();
+        let mut reader = Box::pin(repo.get_scim_user(&user.id));
+        assert_pending(reader.as_mut()).await;
+        if cancelled {
+            task.abort();
+        }
+        resume.send(()).unwrap();
+        match complete(task).await {
+            Err(error) if cancelled => assert!(error.is_cancelled()),
+            result => assert!(result.unwrap().unwrap_err().index.is_none()),
+        }
+        assert!(complete(reader).await.unwrap().is_none());
+        assert!(repo.get_scim_group(&group.id).await.unwrap().is_none());
+        assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
+        assert!(!file.0.with_extension("tmp").exists());
+    }
+
+    repo.create_scim_batch(&[ScimCreate::User(&user), ScimCreate::Group(&group)])
+        .await
+        .unwrap();
+    drop(repo);
+    let reopened = file.reopen().await;
+    assert!(reopened.get_scim_user(&user.id).await.unwrap().is_some());
+    let stored = reopened.get_scim_group(&group.id).await.unwrap().unwrap();
+    assert_eq!(stored.members_json, group.members_json);
+}
+
+#[tokio::test]
+async fn scim_batch_restores_the_file_after_post_rename_failure() {
+    use crate::ScimCreate;
+
+    let (file, repo) = TestFile::new().await;
+    repo.migrate().await.unwrap();
+    let before = tokio::fs::read(&file.0).await.unwrap();
+    let (user, group) = scim_batch_pair();
+    let (reached, resume) = fail_after_rename(&repo);
+    let task = tokio::spawn({
+        let (repo, user, group) = (repo.clone(), user.clone(), group.clone());
+        async move {
+            repo.create_scim_batch(&[ScimCreate::User(&user), ScimCreate::Group(&group)])
+                .await
+        }
+    });
+    complete(reached).await.unwrap();
+    assert_ne!(tokio::fs::read(&file.0).await.unwrap(), before);
+    resume.send(()).unwrap();
+    assert!(complete(task).await.unwrap().unwrap_err().index.is_none());
+    assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
+    assert!(repo.get_scim_user(&user.id).await.unwrap().is_none());
+    assert!(repo.get_scim_group(&group.id).await.unwrap().is_none());
+    assert!(!file.0.with_extension("tmp").exists());
+}
+
+#[tokio::test]
+async fn scim_batch_respects_interval_flush_mode() {
+    use crate::ScimCreate;
+
+    let (file, mut repo) = TestFile::new().await;
+    repo.migrate().await.unwrap();
+    repo.flush_mode = FileFlushMode::Interval(std::time::Duration::from_secs(3600));
+    let before = tokio::fs::read(&file.0).await.unwrap();
+    let (user, group) = scim_batch_pair();
+    repo.create_scim_batch(&[ScimCreate::User(&user), ScimCreate::Group(&group)])
+        .await
+        .unwrap();
+    assert!(repo.dirty.load(Ordering::Acquire));
+    assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
+    assert!(repo.get_scim_user(&user.id).await.unwrap().is_some());
+    repo.flush().await.unwrap();
+    assert_ne!(tokio::fs::read(&file.0).await.unwrap(), before);
 }

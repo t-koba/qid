@@ -166,6 +166,17 @@ pub(crate) async fn create_user<R: Repository>(
 
 pub(crate) async fn create_user_record<R: Repository>(
     state: &SharedState<R>,
+    req: CreateUser,
+) -> QidResult<ScimUser> {
+    let user = build_user(state, ulid::Ulid::new().to_string(), req)?;
+    state.repo.create_scim_user(&user).await?;
+    publish_user_write(&user, "created");
+    Ok(user)
+}
+
+pub(super) fn build_user<R: Repository>(
+    state: &SharedState<R>,
+    id: String,
     mut req: CreateUser,
 ) -> QidResult<ScimUser> {
     super::complex::validate_user_complex(req.name.as_mut(), req.emails.as_mut())?;
@@ -181,8 +192,8 @@ pub(crate) async fn create_user_record<R: Repository>(
         .write(custom::configured(state, &realm_id), &mut custom_attributes)?;
     let mut emails_json = req.emails.unwrap_or_else(|| serde_json::json!([]));
     normalize_duplicate_email_primary(&mut emails_json);
-    let user = ScimUser {
-        id: ulid::Ulid::new().to_string(),
+    Ok(ScimUser {
+        id,
         realm_id,
         external_id: req.external_id,
         user_name: req.user_name,
@@ -194,10 +205,7 @@ pub(crate) async fn create_user_record<R: Repository>(
         directory_provider_id: None,
         deprovisioned_at: None,
         active: req.active.unwrap_or(true),
-    };
-    state.repo.create_scim_user(&user).await?;
-    publish_user_write(&user, "created");
-    Ok(user)
+    })
 }
 
 pub(crate) async fn get_user<R: Repository>(
@@ -944,7 +952,7 @@ fn user_response<R: Repository>(
     crate::response::scim_user_response(status, user, protocol, projection)
 }
 
-fn publish_user_write(user: &ScimUser, operation: &str) {
+pub(super) fn publish_user_write(user: &ScimUser, operation: &str) {
     GLOBAL_EVENT_BUS.publish(Event {
         kind: EventKind::ScimProvisioned,
         realm_id: Some(user.realm_id.clone()),

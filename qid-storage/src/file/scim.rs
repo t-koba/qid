@@ -1,12 +1,12 @@
 use async_trait::async_trait;
 
 use super::{
-    insert::{InsertIdentity, InsertMap},
+    insert::{InsertIdentity, InsertMap, insert_new_record},
     *,
 };
 use crate::{
-    ScimGroupAttribute, ScimGroupFilter, ScimListFilter, ScimMutation, ScimMutationResult,
-    ScimMutator, ScimUserAttribute, ScimUserFilter, ScimUserSort,
+    ScimCreate, ScimCreateError, ScimGroupAttribute, ScimGroupFilter, ScimListFilter, ScimMutation,
+    ScimMutationResult, ScimMutator, ScimUserAttribute, ScimUserFilter, ScimUserSort,
     scim_filter::{matches_caseless, user_name_sort_key},
 };
 
@@ -129,6 +129,16 @@ impl ScimRows<ScimGroup> for BTreeMap<String, ScimGroup> {
     }
 }
 
+// Undo only rows this batch inserted, while it still owns the store lock.
+fn rollback_scim_creates(store: &mut Store, users: &[String], groups: &[String]) {
+    for id in users {
+        ScimRows::<ScimUser>::remove(&mut store.scim_users, id);
+    }
+    for id in groups {
+        ScimRows::<ScimGroup>::remove(&mut store.scim_groups, id);
+    }
+}
+
 /// The input is already in the requested order. Count every match, cloning only the page.
 fn filtered_page<'a, T: Clone + 'a>(
     matches: impl Iterator<Item = &'a T>,
@@ -157,6 +167,92 @@ impl ScimRepository for FileRepository {
     }
     async fn apply_hr_batch(&self, batch: &crate::HrBatch) -> QidResult<crate::HrBatchResult> {
         self.commit_hr_batch(batch).await
+    }
+
+    async fn create_scim_batch(&self, records: &[ScimCreate<'_>]) -> Result<(), ScimCreateError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let save = if self.flush_mode == FileFlushMode::Immediate {
+            Some(self.save_lock.clone().lock_owned().await)
+        } else {
+            None
+        };
+        let mut store = self.store.clone().write_owned().await;
+        let mut users = Vec::new();
+        let mut groups = Vec::new();
+        for (index, record) in records.iter().enumerate() {
+            let result = match record {
+                ScimCreate::User(user) => insert_new_record(&mut store.scim_users, *user)
+                    .map(|()| users.push(user.id.clone())),
+                ScimCreate::Group(group) => insert_new_record(&mut store.scim_groups, *group)
+                    .map(|()| groups.push(group.id.clone())),
+            };
+            if let Err(error) = result {
+                rollback_scim_creates(&mut store, &users, &groups);
+                return Err(ScimCreateError {
+                    index: Some(index),
+                    error,
+                });
+            }
+        }
+
+        // Keep the store lock through persistence or rollback even if the
+        // caller is cancelled. Interval mode marks the complete batch dirty;
+        // immediate mode writes it while holding the save lock.
+        let repo = self.clone();
+        tokio::spawn(async move {
+            let result = if let Some(save) = save.as_ref() {
+                async {
+                    #[cfg(test)]
+                    repo.before_flush().await?;
+                    match serde_json::to_string(&*store) {
+                        Ok(content) => repo.write_store_content_locked(save, &content).await,
+                        Err(error) => Err(QidError::Internal {
+                            message: format!("failed to serialize store: {error}"),
+                        }),
+                    }
+                }
+                .await
+            } else {
+                repo.dirty.store(true, Ordering::Release);
+                Ok(())
+            };
+            if let Err(error) = result {
+                rollback_scim_creates(&mut store, &users, &groups);
+                let tmp = repo.path.with_extension("tmp");
+                let _ = tokio::fs::remove_file(&tmp).await;
+                if let Some(save) = save.as_ref() {
+                    let restore = async {
+                        let content = serde_json::to_string(&*store).map_err(|e| {
+                            QidError::Internal {
+                                message: format!("failed to serialize store rollback: {e}"),
+                            }
+                        })?;
+                        repo.write_store_content_locked(save, &content).await
+                    }
+                    .await;
+                    if let Err(restore_error) = restore {
+                        repo.dirty.store(true, Ordering::Release);
+                        let _ = tokio::fs::remove_file(tmp).await;
+                        return Err(QidError::Internal {
+                            message: format!(
+                                "SCIM batch persistence failed ({error}); restoring prior store failed ({restore_error})"
+                            ),
+                        });
+                    }
+                }
+                return Err(error);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(QidError::Internal {
+                message: "SCIM batch storage task failed".into(),
+            })
+        })
+        .map_err(|error| ScimCreateError { index: None, error })
     }
 
     async fn create_scim_user(&self, user: &ScimUser) -> QidResult<()> {

@@ -578,6 +578,20 @@ pub enum ScimGroupAttribute {
     ExternalId,
 }
 
+/// A fully prepared, create-only record in a SCIM batch.
+#[derive(Debug, Clone, Copy)]
+pub enum ScimCreate<'a> {
+    User(&'a ScimUser),
+    Group(&'a ScimGroup),
+}
+
+#[derive(Debug)]
+pub struct ScimCreateError {
+    /// The zero-based index of a failed insert; `None` for a batch-wide error.
+    pub index: Option<usize>,
+    pub error: QidError,
+}
+
 /// A synchronous caller decision evaluated at the storage serialization point.
 /// Storage deliberately knows nothing about ETags or SCIM match policy.
 pub enum ScimMutation<T> {
@@ -607,6 +621,10 @@ pub trait ScimRepository: Send + Sync + 'static {
     /// Atomically revalidate targets, mutate users and advance the durable receipt.
     /// Errors on uncertain storage outcomes require retrying identical sequence/body.
     async fn apply_hr_batch(&self, batch: &crate::HrBatch) -> QidResult<crate::HrBatchResult>;
+
+    /// Insert every record with the same uniqueness rules as a single create,
+    /// or insert none. The caller prepares IDs and resolves references first.
+    async fn create_scim_batch(&self, records: &[ScimCreate<'_>]) -> Result<(), ScimCreateError>;
 
     /// Create a SCIM user.
     ///

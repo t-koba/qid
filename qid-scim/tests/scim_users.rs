@@ -1587,7 +1587,7 @@ async fn scim_bulk_resolves_earlier_and_forward_references_in_request_order() {
 }
 
 #[tokio::test]
-async fn scim_bulk_resolves_group_cycles_and_rolls_back_failed_staging() {
+async fn scim_bulk_resolves_group_cycles_and_rolls_back_conflicts() {
     use serde_json::json;
 
     let (app, repo, path) = setup_with_store().await;
@@ -1761,289 +1761,140 @@ async fn scim_bulk_group_member_type_constrains_reference_target() {
 }
 
 #[tokio::test]
-async fn scim_bulk_failed_cycle_leaves_no_unresolved_references() {
+async fn scim_bulk_rolls_back_group_and_manager_cycles_on_late_insert_failure() {
+    use qid_core::event::{EventBus, EventKind, GLOBAL_EVENT_BUS};
     use serde_json::json;
-
-    let (app, repo, path) = setup_with_store().await;
-    let group = |alias: &str, name: &str, members: serde_json::Value| {
-        json!({
-            "method": "POST", "path": "/Groups", "bulkId": alias,
-            "data": {"realm": "corp", "displayName": name, "members": members}
-        })
-    };
-    // Seed two groups so the duplicate below fails at staging.
-    let seeded = version_test_bulk(
-        &app,
-        json!({"Operations": [
-            group("seed-a", "seed-a", json!([])),
-            group("seed-b", "seed-b", json!([]))
-        ]}),
-    )
-    .await;
-    assert!(
-        seeded["Operations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|op| op["status"] == "201")
-    );
-
-    // Staging failure (duplicate displayName) must roll back the whole cycle.
-    let failed = version_test_bulk(
-        &app,
-        json!({"failOnErrors": 0, "Operations": [
-            group("x", "cycle-x", json!([{"value": "bulkId:y", "type": "Group"}])),
-            group("y", "seed-a", json!([{"value": "bulkId:x", "type": "Group"}])),
-            group("dependent", "must-not-create", json!([{"value": "bulkId:x", "type": "Group"}]))
-        ]}),
-    )
-    .await;
-    let ops = failed["Operations"].as_array().unwrap();
-    assert_eq!(ops[0]["status"], "409", "{ops:?}");
-    assert_eq!(ops[1]["status"], "409", "{ops:?}");
-    // The dependent references a rolled-back staging record.
-    assert_eq!(ops[2]["status"], "400", "{ops:?}");
-    // Request order and correlation are preserved.
-    assert_eq!(ops[0]["bulkId"], "x");
-    assert_eq!(ops[1]["bulkId"], "y");
-    assert_eq!(ops[2]["bulkId"], "dependent");
-    let corp = qid_core::RealmId("corp".into());
-    let groups = repo.list_scim_groups(&corp).await.unwrap();
-    assert_eq!(groups.len(), 2, "{groups:?}");
-    for stored in &groups {
-        for member in stored.members_json.as_array().cloned().unwrap_or_default() {
-            if let Some(value) = member.get("value").and_then(|v| v.as_str()) {
-                assert!(
-                    !value.contains("bulkId:"),
-                    "failed cycle must not retain bulkId: members: {stored:?}"
-                );
-            }
-        }
-    }
-    assert!(repo.list_scim_users(&corp).await.unwrap().is_empty());
-
-    // failOnErrors stops before a later cycle, leaving no staging records.
-    let stopped = version_test_bulk(
-        &app,
-        json!({"failOnErrors": 1, "Operations": [
-            group("bad", "seed-a", json!([])),
-            group("later-a", "later-a", json!([{"value": "bulkId:later-b"}])),
-            group("later-b", "later-b", json!([{"value": "bulkId:later-a"}]))
-        ]}),
-    )
-    .await;
-    let ops = stopped["Operations"].as_array().unwrap();
-    assert_eq!(ops.len(), 1, "{ops:?}");
-    assert_eq!(ops[0]["bulkId"], "bad");
-    assert_eq!(ops[0]["status"], "409", "{ops:?}");
-    let groups = repo.list_scim_groups(&corp).await.unwrap();
-    assert_eq!(groups.len(), 2, "{groups:?}");
-    for stored in &groups {
-        for member in stored.members_json.as_array().cloned().unwrap_or_default() {
-            if let Some(value) = member.get("value").and_then(|v| v.as_str()) {
-                assert!(!value.contains("bulkId:"), "{stored:?}");
-            }
-        }
-    }
-    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-}
-
-#[tokio::test]
-async fn scim_bulk_cycle_finalization_failure_keeps_targets_resolved() {
-    use serde_json::json;
+    use std::sync::Mutex;
 
     let fixture = SqliteTestDb::setup().await;
+    let corp = qid_core::RealmId("corp".into());
     fixture
         .repo
-        .create_realm(
-            &"tenant".into(),
-            &"corp".into(),
-            "https://corp.example.com",
-            None,
-        )
+        .create_realm(&"tenant".into(), &corp, "https://corp.example.com", None)
         .await
         .unwrap();
-    let app = test_app(fixture.repo.clone());
-    let db_url = format!("sqlite:{}", fixture.dir.join("store.db").display());
-    let pool = sqlx::SqlitePool::connect(&db_url).await.unwrap();
-    let corp = qid_core::RealmId("corp".into());
-    let group = |alias: &str, name: &str, peer: &str| {
-        json!({
-            "method": "POST", "path": "/Groups", "bulkId": alias,
-            "data": {"realm": "corp", "displayName": name,
-                "members": [{"value": peer, "type": "Group"}]}
-        })
-    };
-    let assert_no_dangling = |groups: &[qid_core::models::ScimGroup],
-                              users: &[qid_core::models::ScimUser]| {
-        let group_ids: std::collections::HashSet<_> =
-            groups.iter().map(|group| group.id.as_str()).collect();
-        let user_ids: std::collections::HashSet<_> =
-            users.iter().map(|user| user.id.as_str()).collect();
-        for stored in groups {
-            for member in stored.members_json.as_array().into_iter().flatten() {
-                if let Some(value) = member.get("value").and_then(|value| value.as_str()) {
-                    assert!(!value.contains("bulkId:"), "{stored:?}");
-                    assert!(
-                        group_ids.contains(value),
-                        "persisted Group member must resolve to a Group: {stored:?}"
-                    );
-                }
-            }
-        }
-        for stored in users {
-            // `displayName` is free text; only manager reference fields resolve.
-            if let Some(manager) = stored.enterprise_json.get("manager") {
-                for field in ["value", "$ref"] {
-                    if let Some(value) = manager.get(field).and_then(|value| value.as_str()) {
-                        assert!(!value.contains("bulkId:"), "{stored:?}");
-                        let target = value.rsplit('/').next().unwrap_or(value);
-                        assert!(user_ids.contains(target), "{stored:?}");
-                    }
-                }
-            }
-        }
-    };
-
-    // Fail B's finalization after A has stored its link. Preserve B as a
-    // target, so A's successful 201 never points to a deleted resource.
-    sqlx::query(
-        "CREATE TRIGGER fail_cycle_finalize BEFORE UPDATE ON scim_groups \
-         WHEN NEW.display_name IN ('cycle-b', 'cycle-b2') \
-         BEGIN SELECT RAISE(ABORT, 'injected finalization failure'); END",
-    )
-    .execute(&pool)
+    let app = test_app(fixture.repo.clone()).layer(axum::Extension(qid_scim::ScimRequestContext {
+        realm_id: corp.0.clone(),
+    }));
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite:{}",
+        fixture.dir.join("store.db").display()
+    ))
     .await
     .unwrap();
-    let failed = version_test_bulk(
-        &app,
-        json!({"Operations": [
-            group("a", "cycle-a", "bulkId:b"),
-            group("b", "cycle-b", "bulkId:a"),
-        ]}),
-    )
-    .await;
-    let ops = failed["Operations"].as_array().unwrap();
-    assert_eq!(ops.len(), 2, "{ops:?}");
-    assert_eq!(ops[0]["bulkId"], "a", "{ops:?}");
-    assert_eq!(ops[0]["status"], "201", "{ops:?}");
-    assert_eq!(ops[1]["bulkId"], "b", "{ops:?}");
-    assert_eq!(ops[1]["status"], "503", "{ops:?}");
-    let groups = fixture.repo.list_scim_groups(&corp).await.unwrap();
-    let users = fixture.repo.list_scim_users(&corp).await.unwrap();
-    assert_eq!(groups.len(), 2, "{groups:?}");
-    let group_a = groups
-        .iter()
-        .find(|group| group.display_name == "cycle-a")
-        .unwrap();
-    let group_b = groups
-        .iter()
-        .find(|group| group.display_name == "cycle-b")
-        .unwrap();
-    assert_eq!(group_a.members_json[0]["value"], group_b.id);
-    assert!(group_b.members_json.as_array().unwrap().is_empty());
-    assert_no_dangling(&groups, &users);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    GLOBAL_EVENT_BUS.subscribe({
+        let events = Arc::downgrade(&events);
+        move |event| {
+            if event.kind == EventKind::ScimProvisioned
+                && event.payload["user_name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("atomic-cycle-"))
+                && let Some(events) = events.upgrade()
+            {
+                events.lock().unwrap().push(event.payload.clone());
+            }
+        }
+    });
 
-    // With failOnErrors=1, A succeeds and B fails; C remains staged as a
-    // target for A/B but is not finalized after the threshold is reached.
-    let stopped = version_test_bulk(
-        &app,
-        json!({"failOnErrors": 1, "Operations": [
-            group("a2", "cycle-a2", "bulkId:b2"),
-            group("b2", "cycle-b2", "bulkId:c2"),
-            group("c2", "cycle-c2", "bulkId:a2"),
-        ]}),
-    )
-    .await;
-    let ops = stopped["Operations"].as_array().unwrap();
-    assert_eq!(ops.len(), 2, "{ops:?}");
-    assert_eq!(ops[0]["bulkId"], "a2", "{ops:?}");
-    assert_eq!(ops[0]["status"], "201", "{ops:?}");
-    assert_eq!(ops[1]["bulkId"], "b2", "{ops:?}");
-    assert_eq!(ops[1]["status"], "503", "{ops:?}");
-    let groups = fixture.repo.list_scim_groups(&corp).await.unwrap();
-    let users = fixture.repo.list_scim_users(&corp).await.unwrap();
-    assert_eq!(groups.len(), 5, "{groups:?}");
-    let group_a = groups
-        .iter()
-        .find(|group| group.display_name == "cycle-a2")
-        .unwrap();
-    let group_b = groups
-        .iter()
-        .find(|group| group.display_name == "cycle-b2")
-        .unwrap();
-    let group_c = groups
-        .iter()
-        .find(|group| group.display_name == "cycle-c2")
-        .unwrap();
-    assert_eq!(group_a.members_json[0]["value"], group_b.id);
-    assert!(group_b.members_json.as_array().unwrap().is_empty());
-    assert!(group_c.members_json.as_array().unwrap().is_empty());
-    assert_no_dangling(&groups, &users);
-
-    sqlx::query("DROP TRIGGER fail_cycle_finalize")
+    for (collection, table, identity) in [
+        ("Groups", "scim_groups", "display_name"),
+        ("Users", "scim_users", "user_name"),
+    ] {
+        let group = collection == "Groups";
+        let create = |alias: &str, peer: &str| {
+            let name = format!("atomic-cycle-{alias}");
+            let reference = format!("bulkId:{peer}");
+            let data = if group {
+                json!({"displayName": name, "members": [{"value": reference, "type": "Group"}]})
+            } else {
+                json!({"userName": name, ENTERPRISE_USER_SCHEMA: {"manager": {
+                    "value": reference, "$ref": reference, "displayName": reference
+                }}})
+            };
+            json!({"method": "POST", "path": format!("/{collection}"), "bulkId": alias, "data": data})
+        };
+        // Fail B's insert after A's insert, before C can execute.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER fail_cycle_insert BEFORE INSERT ON {table} \
+             WHEN NEW.{identity} = 'atomic-cycle-b' \
+             BEGIN SELECT RAISE(ABORT, 'injected cohort insert failure'); END"
+        )))
         .execute(&pool)
         .await
         .unwrap();
-    let ok = version_test_bulk(
-        &app,
-        json!({"Operations": [
-            group("ok-a", "cycle-ok-a", "bulkId:ok-b"),
-            group("ok-b", "cycle-ok-b", "bulkId:ok-a"),
-        ]}),
-    )
-    .await;
-    let ops = ok["Operations"].as_array().unwrap();
-    assert!(ops.iter().all(|op| op["status"] == "201"), "{ops:?}");
-    let groups = fixture.repo.list_scim_groups(&corp).await.unwrap();
-    let users = fixture.repo.list_scim_users(&corp).await.unwrap();
-    assert_eq!(groups.len(), 7, "{groups:?}");
-    assert_no_dangling(&groups, &users);
+        let operations = [create("a", "b"), create("b", "c"), create("c", "a")];
+        let limited = json!({"failOnErrors": 1, "Operations": [
+            operations[0], operations[1], operations[2], create("later", "later")
+        ]});
+        for (request, expected) in [
+            (
+                json!({"failOnErrors": 0, "Operations": operations}),
+                &[("a", "409"), ("b", "503"), ("c", "409")][..],
+            ),
+            (limited.clone(), &[("b", "503")][..]),
+        ] {
+            let failed = version_test_bulk(&app, request).await;
+            let ops = failed["Operations"].as_array().unwrap();
+            assert_eq!(
+                ops.iter()
+                    .map(|op| (
+                        op["bulkId"].as_str().unwrap(),
+                        op["status"].as_str().unwrap()
+                    ))
+                    .collect::<Vec<_>>(),
+                expected,
+                "{ops:?}"
+            );
+            assert!(ops.iter().all(|op| op.get("location").is_none()), "{ops:?}");
+            let stored = if group {
+                fixture.repo.list_scim_groups(&corp).await.unwrap().len()
+            } else {
+                fixture.repo.list_scim_users(&corp).await.unwrap().len()
+            };
+            assert_eq!(
+                stored, 0,
+                "no failed or unexecuted {collection} may survive"
+            );
+            assert!(events.lock().unwrap().is_empty());
+        }
 
-    // The same failure order applies to User.manager references.
-    sqlx::query(
-        "CREATE TRIGGER fail_manager_finalize BEFORE UPDATE ON scim_users \
-         WHEN NEW.user_name = 'cycle-manager-b' \
-         BEGIN SELECT RAISE(ABORT, 'injected finalization failure'); END",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    let user = |alias: &str, name: &str, peer: &str| {
-        json!({
-            "method": "POST", "path": "/Users", "bulkId": alias,
-            "data": {
-                "realm": "corp", "userName": name,
-                ENTERPRISE_USER_SCHEMA: {"manager": {
-                    "value": peer, "$ref": peer, "displayName": peer
-                }}
+        sqlx::query("DROP TRIGGER fail_cycle_insert")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let retry = version_test_bulk(&app, limited).await;
+        let ops = retry["Operations"].as_array().unwrap();
+        assert_eq!(ops.len(), 4, "{ops:?}");
+        for (i, (alias, target)) in [("a", 1), ("b", 2), ("c", 0), ("later", 3)]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(ops[i]["bulkId"], alias, "{ops:?}");
+            assert_eq!(ops[i]["status"], "201", "{ops:?}");
+            let id = ops[i]["response"]["id"].as_str().unwrap();
+            let peer = &ops[target]["response"]["id"];
+            if group {
+                let stored = fixture.repo.get_scim_group(id).await.unwrap().unwrap();
+                assert_eq!(stored.realm_id, corp.0);
+                assert_eq!(stored.members_json[0]["value"], *peer);
+            } else {
+                let stored = fixture.repo.get_scim_user(id).await.unwrap().unwrap();
+                assert_eq!(stored.realm_id, corp.0);
+                let manager = &stored.enterprise_json["manager"];
+                assert_eq!(manager["value"], *peer);
+                assert_eq!(manager["$ref"], ops[target]["location"]);
+                assert_eq!(
+                    manager["displayName"],
+                    format!("bulkId:{}", ops[target]["bulkId"].as_str().unwrap())
+                );
+                let event = &events.lock().unwrap()[i];
+                assert_eq!(event["scim_user_id"], id);
+                assert_eq!(event["operation"], "created");
             }
-        })
-    };
-    let failed = version_test_bulk(
-        &app,
-        json!({"Operations": [
-            user("m1", "cycle-manager-a", "bulkId:m2"),
-            user("m2", "cycle-manager-b", "bulkId:m1"),
-        ]}),
-    )
-    .await;
-    let ops = failed["Operations"].as_array().unwrap();
-    assert_eq!(ops.len(), 2, "{ops:?}");
-    assert_eq!(ops[0]["bulkId"], "m1", "{ops:?}");
-    assert_eq!(ops[0]["status"], "201", "{ops:?}");
-    assert_eq!(ops[1]["bulkId"], "m2", "{ops:?}");
-    assert_eq!(ops[1]["status"], "503", "{ops:?}");
-    let groups = fixture.repo.list_scim_groups(&corp).await.unwrap();
-    let users = fixture.repo.list_scim_users(&corp).await.unwrap();
-    assert_eq!(groups.len(), 7, "{groups:?}");
-    assert_eq!(users.len(), 2, "{users:?}");
-    assert_no_dangling(&groups, &users);
-    sqlx::query("DROP TRIGGER fail_manager_finalize")
-        .execute(&pool)
-        .await
-        .unwrap();
-
+        }
+    }
+    assert_eq!(events.lock().unwrap().len(), 4);
     pool.close().await;
     drop(app);
     fixture.cleanup().await;
@@ -2121,47 +1972,26 @@ async fn scim_bulk_resolves_user_manager_cycles() {
         assert!(!stored_manager["$ref"].as_str().unwrap().contains("bulkId:"));
     }
 
-    // A failed User cycle must roll back without leaving unresolved managers.
-    let before = repo
-        .list_scim_users(&qid_core::RealmId("corp".into()))
-        .await
-        .unwrap()
-        .len();
+    // An incumbent userName makes a later insert fail and the earlier insert roll back.
     let failed = version_test_bulk(
         &app,
         json!({"failOnErrors": 0, "Operations": [
-            user("n1", "cycle-manager-1", "bulkId:n2", "bulkId:n2"),
-            user("n2", "cycle-manager-1-dup", "bulkId:n1", "bulkId:n1")
+            user("n1", "new-manager", "bulkId:n2", "bulkId:n2"),
+            user("n2", "cycle-manager-1", "bulkId:n1", "bulkId:n1")
         ]}),
     )
     .await;
-    // `n2` reuses `cycle-manager-1` only if userName uniqueness is enforced;
-    // otherwise the duplicate display path still exercises rollback via the
-    // second manager reference. Accept either conflict or success for `n1`
-    // but require no unresolved manager remains.
     let ops = failed["Operations"].as_array().unwrap();
     assert_eq!(ops.len(), 2, "{ops:?}");
     assert_eq!(ops[0]["bulkId"], "n1");
     assert_eq!(ops[1]["bulkId"], "n2");
-    // Duplicate `userName` fails at staging; the whole cycle rolls back.
     assert_eq!(ops[0]["status"], "409", "{ops:?}");
     assert_eq!(ops[1]["status"], "409", "{ops:?}");
     let users = repo
         .list_scim_users(&qid_core::RealmId("corp".into()))
         .await
         .unwrap();
-    assert_eq!(users.len(), before, "{users:?}");
-    for stored in &users {
-        // `displayName` free text may legitimately contain bulkId:, but the
-        // reference fields must never retain it after a failed cycle.
-        if let Some(manager) = stored.enterprise_json.get("manager") {
-            for field in ["value", "$ref"] {
-                if let Some(value) = manager.get(field).and_then(|v| v.as_str()) {
-                    assert!(!value.contains("bulkId:"), "{stored:?}");
-                }
-            }
-        }
-    }
+    assert_eq!(users.len(), 2, "{users:?}");
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 

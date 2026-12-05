@@ -97,6 +97,15 @@ pub(super) fn validate_new_record<T: InsertIdentity>(
     Ok(())
 }
 
+pub(super) fn insert_new_record<T: InsertIdentity>(
+    map: &mut impl InsertMap<T>,
+    record: &T,
+) -> QidResult<()> {
+    validate_new_record(map, record)?;
+    map.insert_record(record.id().to_owned(), record.clone());
+    Ok(())
+}
+
 impl FileRepository {
     /// Check both keys and insert under the exclusive store lock, then persist.
     /// An absent identity is not unique, matching SQL's multiple-NULL behavior.
@@ -106,9 +115,7 @@ impl FileRepository {
         select: fn(&mut Store) -> &mut M,
     ) -> QidResult<()> {
         let mut store = self.store.write().await;
-        let map = select(&mut store);
-        validate_new_record(map, record)?;
-        map.insert_record(record.id().to_owned(), record.clone());
+        insert_new_record(select(&mut store), record)?;
         drop(store);
         self.save().await
     }

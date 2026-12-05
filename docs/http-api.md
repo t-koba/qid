@@ -503,7 +503,12 @@ and 1 MiB. The payload limit counts raw body bytes, including whitespace, even
 for chunked requests. The server checks bytes before parsing JSON and checks the
 operation count before executing any operation. Exceeding either limit rejects
 the entire request with HTTP 413 and a SCIM Error naming the limit and its value.
-`failOnErrors` only controls execution of operations in an accepted batch.
+Within an accepted batch, `bulkId` aliases can reference other creates in the
+same request and realm. Cycles among Group members or Enterprise User managers
+are created together or not at all. Failed cycles publish no aliases and return
+no successful creates. `failOnErrors` stops further execution once that many
+errors have been reported (zero means no limit); it does not undo independent
+operations already committed. Results are returned in request order.
 
 ### User extensions and write validation
 

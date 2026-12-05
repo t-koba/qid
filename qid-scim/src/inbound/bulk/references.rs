@@ -1,31 +1,30 @@
 //! RFC 7644 §3.7: only successful creates publish permanent IDs, and only
 //! operations in this batch and realm may look them up.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde_json::Value;
 
 use super::{
-    BulkOperation, WriteError, apply_bulk_operation, bulk_error, bulk_success, bulk_write_error,
-    create_group_record, create_user_record, delete_group_record, delete_user_record,
-    normalize_bulk_path, replace_group_record, replace_user_record, user_response, user_version,
+    BulkOperation, apply_bulk_operation, bulk_error, bulk_success, bulk_write_error,
+    normalize_bulk_path, user_response,
 };
 use crate::{
     ENTERPRISE_USER_SCHEMA,
     inbound::{
-        CreateGroup, CreateUser,
-        complex::{validate_enterprise, validate_group_complex, validate_user_complex},
         custom::Projection,
-        write::Condition,
+        groups::build_group,
+        normalize_scim_attributes, parse_create_group, parse_create_user,
+        users::{build_user, publish_user_write},
     },
-    response::{scim_group, scim_group_version},
+    response::scim_group,
 };
 use qid_core::{
-    error::QidError,
+    error::{QidError, QidResult},
     models::{ScimGroup, ScimUser},
     state::SharedState,
 };
-use qid_storage::prelude::Repository;
+use qid_storage::{ScimCreate, prelude::Repository};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Resource {
@@ -327,7 +326,9 @@ pub(super) async fn apply<R: Repository>(
             };
             let result = if let Some(detail) = errors[i] {
                 bulk_error(op.bulk_id, "400", detail)
-            } else if !edges[i].is_empty() && !resolve(&mut op, &aliases, &ids) {
+            } else if !edges[i].is_empty()
+                && !resolve(&mut op, |alias| lookup(&aliases, &ids, alias))
+            {
                 bulk_error(
                     op.bulk_id,
                     "400",
@@ -348,18 +349,9 @@ pub(super) async fn apply<R: Repository>(
             }
             record(&mut results[i], &mut budget, result);
         } else {
-            let cohort: HashSet<_> = component.iter().copied().collect();
             let batch = component
                 .into_iter()
-                .filter_map(|i| {
-                    let op = operations[i].take()?;
-                    let blocked =
-                        !matches!(creates[i], Some(Resource::Group) | Some(Resource::User))
-                            || edges[i]
-                                .iter()
-                                .any(|&target| !cohort.contains(&target) && ids[target].is_none());
-                    Some((i, op, blocked))
-                })
+                .filter_map(|i| Some((i, creates[i], operations[i].take()?)))
                 .collect();
             let mut cycle = Cycle {
                 aliases: &aliases,
@@ -367,16 +359,16 @@ pub(super) async fn apply<R: Repository>(
                 results: &mut results,
                 budget: &mut budget,
             };
-            cycle.apply(state, context_realm, &creates, batch).await;
+            cycle.apply(state, context_realm, batch).await;
         }
     }
     results.into_iter().flatten().collect()
 }
 
-fn resolve(op: &mut BulkOperation, aliases: &Aliases, ids: &[Option<String>]) -> bool {
+fn resolve<'a>(op: &mut BulkOperation, mut lookup: impl FnMut(&str) -> Option<&'a str>) -> bool {
     let mut resolved = true;
     visit_references(op, |alias, _| {
-        let id = lookup(aliases, ids, alias);
+        let id = lookup(alias);
         resolved &= id.is_some();
         id
     });
@@ -453,38 +445,53 @@ fn dependency_order(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
     components
 }
 
-// Cycle batches are bounded by `maxOperations` and tiny; the User variant is
-// naturally larger than Group. Boxing would add indirection for no benefit.
+// The User variant is naturally larger; avoid boxing every prepared record.
 #[allow(clippy::large_enum_variant)]
 enum Prepared {
-    Group(CreateGroup, Value),
-    User(CreateUser, Value, Projection),
+    Group(ScimGroup),
+    User(ScimUser, Projection),
 }
 
-#[allow(clippy::large_enum_variant)]
-enum Staged {
-    Group {
-        index: usize,
-        alias: Option<String>,
-        group: ScimGroup,
-        members: Value,
-    },
-    User {
-        index: usize,
-        alias: Option<String>,
-        user: ScimUser,
-        manager: Value,
-        projection: Projection,
-    },
-}
+impl Prepared {
+    fn build<R: Repository>(
+        state: &SharedState<R>,
+        realm: Option<&str>,
+        resource: Resource,
+        id: String,
+        data: Value,
+    ) -> QidResult<Self> {
+        match resource {
+            Resource::Group => {
+                metrics::counter!("qid_scim_operations_total", "operation" => "create_group")
+                    .increment(1);
+                let mut req = parse_create_group(data)?;
+                if let Some(realm) = realm {
+                    req.realm = Some(realm.to_owned());
+                }
+                Ok(Self::Group(build_group(id, req)?))
+            }
+            Resource::User => {
+                metrics::counter!("qid_scim_operations_total", "operation" => "create_user")
+                    .increment(1);
+                let mut req = parse_create_user(data)?;
+                if let Some(realm) = realm {
+                    req.realm = Some(realm.to_owned());
+                }
+                if let Some(enterprise) = &mut req.enterprise {
+                    normalize_scim_attributes(enterprise, &["manager"], "enterprise")?;
+                }
+                let projection = Projection::for_write(&req.custom);
+                Ok(Self::User(build_user(state, id, req)?, projection))
+            }
+        }
+    }
 
-fn take_manager(enterprise: &mut Option<Value>) -> Option<Value> {
-    let object = enterprise.as_mut()?.as_object_mut()?;
-    let key = object
-        .keys()
-        .find(|key| key.eq_ignore_ascii_case("manager"))?
-        .clone();
-    object.remove(&key)
+    fn record(&self) -> ScimCreate<'_> {
+        match self {
+            Self::Group(group) => ScimCreate::Group(group),
+            Self::User(user, _) => ScimCreate::User(user),
+        }
+    }
 }
 
 struct Cycle<'a> {
@@ -499,377 +506,95 @@ impl Cycle<'_> {
         &mut self,
         state: &SharedState<R>,
         context_realm: Option<&str>,
-        creates: &[Option<Resource>],
-        batch: Vec<(usize, BulkOperation, bool)>,
+        batch: Vec<(usize, Option<Resource>, BulkOperation)>,
     ) {
-        // Validate the whole cycle before staging any records.
+        // Provisional IDs are visible only inside this cohort until commit.
+        let provisional: HashMap<_, _> = batch
+            .iter()
+            .map(|(i, _, _)| (*i, ulid::Ulid::new().to_string()))
+            .collect();
         let prepared: Vec<_> = batch
             .into_iter()
-            .map(|(i, op, blocked)| {
-                let req =
-                    if let Some(data) = op.data.filter(|_| !blocked) {
-                        match creates[i] {
-                            Some(Resource::Group) => crate::inbound::parse_create_group(data)
-                                .and_then(|mut req| {
-                                    if let Some(realm) = context_realm {
-                                        req.realm = Some(realm.to_owned());
-                                    }
-                                    let mut members =
-                                        req.members.take().ok_or_else(circular_conflict)?;
-                                    validate_group_complex(Some(&mut members))?;
-                                    Ok(Prepared::Group(req, members))
-                                }),
-                            Some(Resource::User) => crate::inbound::parse_create_user(data)
-                                .and_then(|mut req| {
-                                    if let Some(realm) = context_realm {
-                                        req.realm = Some(realm.to_owned());
-                                    }
-                                    let manager = take_manager(&mut req.enterprise)
-                                        .ok_or_else(circular_conflict)?;
-                                    if !manager.is_object() {
-                                        return Err(QidError::BadRequest {
-                                            message: "manager must be an object".to_string(),
-                                        });
-                                    }
-                                    validate_user_complex(req.name.as_mut(), req.emails.as_mut())?;
-                                    validate_enterprise(req.enterprise.as_ref())?;
-                                    let projection = Projection::for_write(&req.custom);
-                                    Ok(Prepared::User(req, manager, projection))
-                                }),
-                            None => Err(circular_conflict()),
-                        }
-                    } else {
-                        Err(circular_conflict())
-                    };
-                (i, op.bulk_id, req)
+            .map(|(i, resource, mut op)| {
+                let resolved = resolve(&mut op, |alias| {
+                    let target = self.aliases.get(alias).copied().flatten()?;
+                    provisional
+                        .get(&target)
+                        .or(self.ids[target].as_ref())
+                        .map(String::as_str)
+                });
+                let result = resource
+                    .zip(op.data)
+                    .filter(|_| resolved)
+                    .ok_or_else(circular_conflict)
+                    .and_then(|(resource, data)| {
+                        Prepared::build(
+                            state,
+                            context_realm,
+                            resource,
+                            provisional[&i].clone(),
+                            data,
+                        )
+                    });
+                (i, op.bulk_id, result)
             })
             .collect();
-        if prepared.iter().any(|(_, _, req)| req.is_err()) {
-            for (i, alias, req) in prepared {
-                self.error(i, alias, req.err().unwrap_or_else(circular_conflict).into());
+        let records = prepared
+            .iter()
+            .map(|(_, _, result)| result.as_ref().map(Prepared::record))
+            .collect::<Result<Vec<_>, _>>();
+        let Ok(records) = records else {
+            for (i, alias, result) in prepared {
+                self.error(i, alias, result.err().unwrap_or_else(circular_conflict));
+            }
+            return;
+        };
+
+        if let Err(failure) = state.repo.create_scim_batch(&records).await {
+            // Report the failing insert on its own Bulk operation, even when
+            // failOnErrors leaves no budget to report the rolled-back peers.
+            let failed = failure.index.unwrap_or(0);
+            let (i, alias, _) = &prepared[failed];
+            self.error(*i, alias.clone(), failure.error);
+            for (position, (i, alias, _)) in prepared.into_iter().enumerate() {
+                if position != failed {
+                    self.error(i, alias, circular_conflict());
+                }
             }
             return;
         }
-
-        let mut staged: Vec<Staged> = Vec::new();
-        let mut pending = prepared.into_iter();
-        while let Some((i, alias, Ok(prepared))) = pending.next() {
-            match prepared {
-                Prepared::Group(req, members) => {
-                    metrics::counter!("qid_scim_operations_total", "operation" => "create_group")
-                        .increment(1);
-                    match create_group_record(state, req).await {
-                        Ok(group) => {
-                            self.ids[i] = Some(group.id.clone());
-                            staged.push(Staged::Group {
-                                index: i,
-                                alias,
-                                group,
-                                members,
-                            });
-                        }
-                        Err(error) => {
-                            self.error(i, alias, error.into());
-                            self.discard_staged(state, staged).await;
-                            for (i, alias, _) in pending {
-                                self.error(i, alias, circular_conflict().into());
-                            }
-                            return;
-                        }
-                    }
-                }
-                Prepared::User(req, manager, projection) => {
-                    metrics::counter!("qid_scim_operations_total", "operation" => "create_user")
-                        .increment(1);
-                    match create_user_record(state, req).await {
-                        Ok(user) => {
-                            self.ids[i] = Some(user.id.clone());
-                            staged.push(Staged::User {
-                                index: i,
-                                alias,
-                                user,
-                                manager,
-                                projection,
-                            });
-                        }
-                        Err(error) => {
-                            self.error(i, alias, error.into());
-                            self.discard_staged(state, staged).await;
-                            for (i, alias, _) in pending {
-                                self.error(i, alias, circular_conflict().into());
-                            }
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-
-        // All targets now exist, including self-references. Materialize the
-        // resolved writes before clearing IDs for any failed finalization.
-        let mut resolved = true;
-        for item in &mut staged {
-            match item {
-                Staged::Group { members, .. } => {
-                    visit_members(members, &mut |alias, _| {
-                        let id = lookup(self.aliases, self.ids, alias);
-                        resolved &= id.is_some();
-                        id
-                    });
-                }
-                Staged::User { manager, .. } => {
-                    manager_fields(manager, &mut |alias, _| {
-                        let id = lookup(self.aliases, self.ids, alias);
-                        resolved &= id.is_some();
-                        id
-                    });
-                }
-            }
-        }
-        if !resolved {
-            self.discard_staged(state, staged).await;
-            return;
-        }
-        // Once one link is stored, every staged ID may be a target of an
-        // earlier successful operation. Preserve the cohort on later write
-        // failures rather than deleting a target and leaving a dangling link.
-        let mut finalized_any = false;
-        let mut queue: std::collections::VecDeque<Staged> = staged.into_iter().collect();
-        while let Some(item) = queue.pop_front() {
-            if *self.budget == 0 {
-                let mut remaining = vec![item];
-                remaining.extend(queue.drain(..));
-                if finalized_any {
-                    self.clear_staged_ids(&remaining);
-                } else {
-                    self.discard_staged(state, remaining).await;
-                }
-                return;
-            }
-            match item {
-                Staged::Group {
-                    index: i,
-                    alias,
-                    group,
-                    members,
-                } => {
-                    let condition = stage_version(&group);
-                    let group_id = group.id.clone();
-                    let group_realm = group.realm_id.clone();
-                    let req = CreateGroup {
-                        external_id: group.external_id,
-                        realm: Some(group_realm.clone()),
-                        display_name: group.display_name,
-                        members: Some(members),
-                    };
-                    match replace_group_record(
-                        state,
-                        &group_id,
-                        req,
-                        Some(condition.clone()),
-                        Some(&group_realm),
-                    )
-                    .await
-                    {
-                        Ok(group) => {
-                            record(
-                                &mut self.results[i],
-                                self.budget,
-                                bulk_success(
-                                    "POST".into(),
-                                    alias,
-                                    "201",
-                                    Some(format!("/scim/v2/Groups/{}", group.id)),
-                                    Some(scim_group(group)),
-                                ),
-                            );
-                            finalized_any = true;
-                        }
-                        Err(error) => {
-                            self.ids[i] = None;
-                            let conflict = matches!(error.status_code(), 404 | 412);
-                            if conflict {
-                                self.error(i, alias, circular_conflict().into());
-                            } else {
-                                record(
-                                    &mut self.results[i],
-                                    self.budget,
-                                    bulk_write_error(alias, error),
-                                );
-                            }
-                            if conflict {
-                                // A stale/missing stage may have been changed
-                                // concurrently. Keep all remaining targets.
-                                let remaining: Vec<_> = queue.drain(..).collect();
-                                self.clear_staged_ids(&remaining);
-                                return;
-                            }
-                            if !finalized_any {
-                                // Nothing linked to the cohort yet, so a
-                                // conditional cleanup cannot leave dangling
-                                // references to an earlier cycle member.
-                                let _ = delete_group_record(
-                                    state,
-                                    &group_id,
-                                    Some(condition),
-                                    Some(&group_realm),
-                                )
-                                .await;
-                                let remaining: Vec<_> = queue.drain(..).collect();
-                                self.discard_staged(state, remaining).await;
-                                return;
-                            }
-                            // Earlier links remain valid because the failed
-                            // and not-yet-finalized records are retained.
-                        }
-                    }
-                }
-                Staged::User {
-                    index: i,
-                    alias,
-                    user,
-                    manager,
-                    projection,
-                } => {
-                    let condition =
-                        Condition::new(user.realm_id.clone(), &user_version(state, &user));
-                    let user_id = user.id.clone();
-                    let user_realm = user.realm_id.clone();
-                    let mut enterprise = user.enterprise_json.clone();
-                    if !enterprise.is_object() {
-                        enterprise = Value::Object(Default::default());
-                    }
-                    if let Some(object) = enterprise.as_object_mut() {
-                        object.insert("manager".to_string(), manager);
-                    }
-                    let req = CreateUser {
-                        realm: Some(user_realm.clone()),
-                        external_id: user.external_id.clone(),
-                        user_name: user.user_name.clone(),
-                        name: Some(user.name_json.clone()),
-                        emails: Some(user.emails_json.clone()),
-                        enterprise: Some(enterprise),
-                        active: Some(user.active),
-                        custom: Default::default(),
-                    };
-                    match replace_user_record(
-                        state,
-                        &user_id,
-                        req,
-                        Some(condition.clone()),
-                        Some(&user_realm),
-                    )
-                    .await
-                    {
-                        Ok(user) => {
-                            record(
-                                &mut self.results[i],
-                                self.budget,
-                                bulk_success(
-                                    "POST".into(),
-                                    alias,
-                                    "201",
-                                    Some(format!("/scim/v2/Users/{}", user.id)),
-                                    Some(user_response(state, user, &projection)),
-                                ),
-                            );
-                            finalized_any = true;
-                        }
-                        Err(error) => {
-                            self.ids[i] = None;
-                            let conflict = matches!(error.status_code(), 404 | 412);
-                            if conflict {
-                                self.error(i, alias, circular_conflict().into());
-                            } else {
-                                record(
-                                    &mut self.results[i],
-                                    self.budget,
-                                    bulk_write_error(alias, error),
-                                );
-                            }
-                            if conflict {
-                                let remaining: Vec<_> = queue.drain(..).collect();
-                                self.clear_staged_ids(&remaining);
-                                return;
-                            }
-                            if !finalized_any {
-                                let _ = delete_user_record(
-                                    state,
-                                    &user_id,
-                                    true,
-                                    Some(condition),
-                                    Some(&user_realm),
-                                )
-                                .await;
-                                let remaining: Vec<_> = queue.drain(..).collect();
-                                self.discard_staged(state, remaining).await;
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn clear_staged_ids(&mut self, staged: &[Staged]) {
-        for item in staged {
-            let index = match item {
-                Staged::Group { index, .. } | Staged::User { index, .. } => *index,
+        for (i, alias, result) in prepared {
+            let Ok(record) = result else {
+                unreachable!("only prepared records can be committed");
             };
-            self.ids[index] = None;
+            let (id, collection, response) = match record {
+                Prepared::Group(group) => (group.id.clone(), "/Groups", scim_group(group)),
+                Prepared::User(user, projection) => {
+                    publish_user_write(&user, "created");
+                    (
+                        user.id.clone(),
+                        "/Users",
+                        user_response(state, user, &projection),
+                    )
+                }
+            };
+            self.results[i] = Some(bulk_success(
+                "POST".into(),
+                alias,
+                "201",
+                Some(format!("/scim/v2{collection}/{id}")),
+                Some(response),
+            ));
+            self.ids[i] = Some(id);
         }
     }
 
-    async fn discard_staged<R: Repository>(&mut self, state: &SharedState<R>, staged: Vec<Staged>) {
-        // No links have been written yet. Remove only unchanged staging records.
-        for item in staged {
-            match item {
-                Staged::Group {
-                    index: i,
-                    alias,
-                    group,
-                    ..
-                } => {
-                    let _ = delete_group_record(
-                        state,
-                        &group.id,
-                        Some(stage_version(&group)),
-                        Some(&group.realm_id),
-                    )
-                    .await;
-                    self.ids[i] = None;
-                    self.error(i, alias, circular_conflict().into());
-                }
-                Staged::User {
-                    index: i,
-                    alias,
-                    user,
-                    ..
-                } => {
-                    let condition =
-                        Condition::new(user.realm_id.clone(), &user_version(state, &user));
-                    let _ = delete_user_record(
-                        state,
-                        &user.id,
-                        true,
-                        Some(condition),
-                        Some(&user.realm_id),
-                    )
-                    .await;
-                    self.ids[i] = None;
-                    self.error(i, alias, circular_conflict().into());
-                }
-            }
-        }
-    }
-
-    fn error(&mut self, i: usize, alias: Option<String>, error: WriteError) {
+    fn error(&mut self, i: usize, alias: Option<String>, error: QidError) {
         if *self.budget > 0 {
             record(
                 &mut self.results[i],
                 self.budget,
-                bulk_write_error(alias, error),
+                bulk_write_error(alias, error.into()),
             );
         }
     }
@@ -877,10 +602,6 @@ impl Cycle<'_> {
 
 fn circular_conflict() -> QidError {
     QidError::Conflict {
-        message: "circular bulkId references could not be resolved".into(),
+        message: "circular bulkId cohort was not created".into(),
     }
-}
-
-fn stage_version(group: &ScimGroup) -> Condition {
-    Condition::new(group.realm_id.clone(), &scim_group_version(group))
 }

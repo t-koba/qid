@@ -636,23 +636,31 @@ async fn scim_collection_get_rejects_malformed_filter_query_keys() {
     use serde_json::json;
 
     let app = setup().await;
-    for name in ["filter-target@example.test", "filter-other@example.test"] {
+    for (realm, name) in [
+        ("corp", "filter-target@example.test"),
+        ("corp", "filter-other@example.test"),
+        ("other", "realm-other@example.test"),
+    ] {
         let response = realm_request(
             &app,
             Method::POST,
             "Users",
-            "corp",
+            realm,
             json!({ "userName": name }),
         )
         .await;
         assert_eq!(response.status(), StatusCode::CREATED);
     }
-    for name in ["filter-target-group", "filter-other-group"] {
+    for (realm, name) in [
+        ("corp", "filter-target-group"),
+        ("corp", "filter-other-group"),
+        ("other", "realm-other-group"),
+    ] {
         let response = realm_request(
             &app,
             Method::POST,
             "Groups",
-            "corp",
+            realm,
             json!({ "displayName": name }),
         )
         .await;
@@ -664,6 +672,10 @@ async fn scim_collection_get_rejects_malformed_filter_query_keys() {
         "/scim/v2/Users?realm=corp&filter.value=ignored",
         "/scim/v2/Groups?realm=corp&filter%5B%5D=displayName%20eq%20%22filter-target-group%22",
         "/scim/v2/Groups?realm=corp&filter.value=ignored",
+        "/scim/v2/Users?realm%5B%5D=other",
+        "/scim/v2/Users?realm.foo=other",
+        "/scim/v2/Groups?realm%5D=other",
+        "/scim/v2/Groups?realm%5B=other",
     ] {
         let response = app
             .clone()
@@ -687,6 +699,23 @@ async fn scim_collection_get_rejects_malformed_filter_query_keys() {
     )
     .await;
     assert_eq!(groups["totalResults"], 1);
+    assert_eq!(
+        get_json(&app, "/scim/v2/Users?realm=other", None).await["totalResults"],
+        1
+    );
+    assert_eq!(
+        get_json(&app, "/scim/v2/Groups?realm=other", None).await["totalResults"],
+        1
+    );
+
+    let search = json!({"schemas":[SEARCH_SCHEMA]}).to_string();
+    for path in [
+        "Users/.search?realm%5B%5D=other",
+        "Groups/.search?realm.foo=other",
+    ] {
+        let response = post_search(&app, path, search.clone()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+    }
 }
 
 #[tokio::test]

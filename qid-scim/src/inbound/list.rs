@@ -36,7 +36,14 @@ pub(crate) struct SearchQuery {
 
 /// Reject structured aliases that would silently fall back to default query behavior.
 pub(super) fn validate_collection_query_keys(query: Option<&str>) -> QidResult<()> {
-    const KEYS: [&str; 5] = ["filter", "startIndex", "start_index", "count", "cursor"];
+    const KEYS: [&str; 6] = [
+        "filter",
+        "startIndex",
+        "start_index",
+        "count",
+        "cursor",
+        "realm",
+    ];
     let malformed =
         url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()).find_map(|(name, _)| {
             let base = super::structured_query_key_base(&name);

@@ -609,7 +609,18 @@ pathless `replace`. Replacing the whole `name` object or Enterprise extension
 also updates only supplied subattributes and preserves omitted ones, whether the
 whole complex attribute is named explicitly or included in a pathless value.
 Explicit whole custom-extension replacement still clears omitted configured
-attributes. PATCH `emails` add/replace uses the same last-primary rule: when an
+attributes.
+
+Direct and Bulk User PATCH accept `name.formatted`, `name.familyName`,
+`name.givenName`, `name.middleName`, `name.honorificPrefix`, and
+`name.honorificSuffix`. These paths also accept the core User prefix, for example
+`urn:ietf:params:scim:schemas:core:2.0:User:name.givenName`. Both spellings match
+case-insensitively. `add` and `replace` require a JSON string and set only the
+named subattribute. `remove` deletes only that subattribute and succeeds if it
+is already absent. An otherwise unchanged PATCH retains its version; realm
+checks and write preconditions still apply.
+
+PATCH `emails` add/replace uses the same last-primary rule: when an
 operation supplies a `primary:true` entry, the last such entry in array order
 remains primary and every other email is set to `primary:false`; an operation
 with no `primary:true` does not trigger that normalization. The PATCH is atomic,

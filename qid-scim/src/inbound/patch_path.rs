@@ -19,6 +19,14 @@ pub(super) fn qualified_attribute<'a>(path: &'a str, schema: &str) -> Option<&'a
     strip_prefix(path, schema)?.strip_prefix(':')
 }
 
+pub(super) fn name_subattribute(path: &str) -> Option<(&'static str, &'static str)> {
+    let path = qualified_attribute(path, super::CORE_USER_SCHEMA).unwrap_or(path);
+    let key = strip_prefix(path, "name.")?;
+    super::schemas::NAME_SUBATTRIBUTES
+        .into_iter()
+        .find(|(name, _)| key.eq_ignore_ascii_case(name))
+}
+
 pub(super) fn enterprise_container(path: &str) -> bool {
     path.eq_ignore_ascii_case("enterprise") || urn_lexically_eq(path, ENTERPRISE_USER_SCHEMA)
 }

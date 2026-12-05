@@ -492,6 +492,27 @@ fn apply_user_attribute(
     mut value: Option<serde_json::Value>,
     explicit_path: bool,
 ) -> Result<(), QidError> {
+    if explicit_path && let Some((key, ty)) = patch_path::name_subattribute(path) {
+        let value = match (op_name, value) {
+            ("add" | "replace", Some(value)) => {
+                super::complex::validate_subattribute(ty, &value, "name", key)?;
+                Some(value)
+            }
+            ("remove", _) => None,
+            _ => return Err(super::unsupported_patch(op_name, path)),
+        };
+        if let Some(name) = user.name_json.as_object_mut() {
+            name.retain(|stored, _| !stored.eq_ignore_ascii_case(key));
+            if let Some(value) = value {
+                name.insert(key.to_owned(), value);
+            }
+        } else if value.is_some() {
+            return Err(QidError::BadRequest {
+                message: "name must be an object".into(),
+            });
+        }
+        return Ok(());
+    }
     let attribute = if explicit_path {
         if patch_path::enterprise_container(path) {
             ENTERPRISE_USER_SCHEMA

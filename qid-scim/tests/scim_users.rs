@@ -5705,6 +5705,177 @@ async fn scim_patch_path_comparison_keeps_canonical_names_and_bare_urn_distincti
 }
 
 #[tokio::test]
+async fn scim_patch_user_name_subattributes_direct_and_bulk() {
+    use serde_json::{Value, json};
+
+    let (app, repo, store) = setup_with_store().await;
+    let foreign = app
+        .clone()
+        .layer(axum::Extension(qid_scim::ScimRequestContext {
+            realm_id: "other".into(),
+        }));
+    let app = app.layer(axum::Extension(qid_scim::ScimRequestContext {
+        realm_id: "corp".into(),
+    }));
+    let qualified = CORE_USER_SCHEMA.to_ascii_uppercase();
+    for bulk in [false, true] {
+        let (etag, mut current) = custom_user_request(
+            &app,
+            Method::POST,
+            "/scim/v2/Users",
+            json!({
+                "userName": format!("name-patch-{bulk}"),
+                "externalId": "preserve-id",
+                "name": {"formatted": "Original Name", "familyName": "Name"},
+                "emails": [{"value": "keep@example.test"}],
+                (ENTERPRISE_USER_SCHEMA): {"department": "Keep"}
+            }),
+            None,
+            StatusCode::CREATED,
+        )
+        .await;
+        let path = format!("/Users/{}", current["id"].as_str().unwrap());
+        let uri = format!("/scim/v2{path}");
+        let patch = async |app: &Router, version: &str, operations: Value, status: StatusCode| {
+            let data = json!({"Operations": operations});
+            if bulk {
+                let mut result = version_test_bulk(
+                    app,
+                    json!({"Operations": [{
+                        "method": "PATCH", "path": path, "version": version, "data": data
+                    }]}),
+                )
+                .await;
+                let op = &mut result["Operations"][0];
+                assert_eq!(op["status"], status.as_str(), "{op}");
+                op["response"].take()
+            } else {
+                let (tag, body) =
+                    custom_user_request(app, Method::PATCH, &uri, data, Some(version), status)
+                        .await;
+                if status == StatusCode::OK {
+                    assert_eq!(tag.as_deref(), body["meta"]["version"].as_str());
+                }
+                body
+            }
+        };
+
+        for (i, key) in [
+            "familyName",
+            "givenName",
+            "middleName",
+            "honorificPrefix",
+            "honorificSuffix",
+            "formatted",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bare = format!("NaMe.{}", key.to_ascii_uppercase());
+            let full = format!("{qualified}:{bare}");
+            let [first, second] = if i % 2 == 0 {
+                [&bare, &full]
+            } else {
+                [&full, &bare]
+            };
+            // Exercise replace into an unassigned field as well as overwrite by add.
+            let edits = if key == "givenName" {
+                [
+                    ("replace", first, Some("replaced")),
+                    ("add", second, Some("added")),
+                ]
+            } else {
+                [
+                    ("add", first, Some("added")),
+                    ("replace", second, Some("replaced")),
+                ]
+            };
+            for (op, path, value) in edits.into_iter().chain([("remove", first, None)]) {
+                let mut operation = json!({"op": op, "path": path});
+                if let Some(value) = value {
+                    operation["value"] = json!(value);
+                }
+                let after = patch(
+                    &app,
+                    current["meta"]["version"].as_str().unwrap(),
+                    json!([operation]),
+                    StatusCode::OK,
+                )
+                .await;
+                assert_ne!(after["meta"]["version"], current["meta"]["version"]);
+                if let Some(value) = value {
+                    current["name"][key] = json!(value);
+                } else {
+                    current["name"].as_object_mut().unwrap().remove(key);
+                }
+                current["meta"] = after["meta"].clone();
+                assert_eq!(after, current);
+            }
+        }
+
+        let version = current["meta"]["version"].as_str().unwrap();
+        let remove = json!([{"op": "remove", "path": format!("{qualified}:NAME.FORMATTED")}]);
+        // Block File persistence so a net-zero PATCH must skip writing.
+        let tmp = store.with_extension("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert_eq!(
+            patch(&app, version, remove.clone(), StatusCode::OK).await,
+            current
+        );
+        std::fs::remove_dir(&tmp).unwrap();
+        patch(
+            &app,
+            etag.as_deref().unwrap(),
+            remove.clone(),
+            StatusCode::PRECONDITION_FAILED,
+        )
+        .await;
+        patch(&foreign, version, remove, StatusCode::NOT_FOUND).await;
+
+        let mut invalid = Vec::new();
+        for (op, target) in [
+            ("add", "name.givenName".to_owned()),
+            ("replace", format!("{qualified}:NAME.GIVENNAME")),
+        ] {
+            for value in [
+                None,
+                Some(Value::Null),
+                Some(json!(7)),
+                Some(json!(true)),
+                Some(json!([])),
+                Some(json!({})),
+            ] {
+                let mut operation = json!({"op": op, "path": target});
+                if let Some(value) = value {
+                    operation["value"] = value;
+                }
+                invalid.push(operation);
+            }
+        }
+        for target in [
+            "name.unknown".to_owned(),
+            format!("{CORE_USER_SCHEMA}:name.unknown"),
+            format!("{CORE_USER_SCHEMA}:name"),
+            format!("{CORE_USER_SCHEMA}:userName"),
+            format!("{CORE_GROUP_SCHEMA}:name.givenName"),
+        ] {
+            invalid.push(json!({"op": "replace", "path": target, "value": "unsupported"}));
+        }
+        invalid.push(json!({"op": "add", "value": {"name.givenName": "not a path"}}));
+        for operation in invalid {
+            let edits = json!([
+                {"op": "add", "path": "name.honorificSuffix", "value": "Not committed"},
+                operation,
+            ]);
+            patch(&app, version, edits, StatusCode::BAD_REQUEST).await;
+            assert_eq!(version_test_get(&app, &uri).await, current);
+        }
+    }
+    drop((app, foreign, repo));
+    std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn scim_patch_value_path_edits_selected_emails_in_order() {
     use serde_json::json;
 

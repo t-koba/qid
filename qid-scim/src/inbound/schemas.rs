@@ -88,7 +88,8 @@ pub(crate) const EMAIL_SUBATTRIBUTES: [(&str, &str); 4] = [
     ("primary", "boolean"),
 ];
 
-pub(super) const MEMBER_SUBATTRIBUTES: [(&str, &str); 1] = [("value", "string")];
+pub(super) const MEMBER_SUBATTRIBUTES: [(&str, &str); 2] =
+    [("value", "string"), ("type", "string")];
 
 fn complex(name: &str, multi: bool, table: &[(&str, &str)]) -> Value {
     let subs = table

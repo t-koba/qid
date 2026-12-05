@@ -131,5 +131,16 @@ pub(crate) fn validate_members(value: &mut Value) -> Result<(), QidError> {
 /// Accept case-insensitive names from the advertised member schema and store
 /// their canonical spellings. PATCH `add` accepts one member or a list.
 pub(crate) fn validate_member(value: &mut Value) -> Result<(), QidError> {
-    normalize_subattributes(value, "members", &MEMBER_SUBATTRIBUTES)
+    normalize_subattributes(value, "members", &MEMBER_SUBATTRIBUTES)?;
+    if value.get("value").is_none() {
+        return Err(invalid("members.value", "a string"));
+    }
+    if value.get("type").is_some_and(|kind| {
+        !kind.as_str().is_some_and(|value| {
+            value.eq_ignore_ascii_case("User") || value.eq_ignore_ascii_case("Group")
+        })
+    }) {
+        return Err(invalid("members.type", "User or Group"));
+    }
+    Ok(())
 }

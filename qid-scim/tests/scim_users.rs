@@ -1530,6 +1530,528 @@ async fn scim_bulk_dispatches_create_and_delete_operations() {
 }
 
 #[tokio::test]
+async fn scim_bulk_resolves_earlier_and_forward_references_in_request_order() {
+    use serde_json::json;
+
+    let (app, _, path) = setup_with_store().await;
+    let result = version_test_bulk(&app, json!({"Operations": [
+        {"method":"POST", "path":"/Users", "bulkId":"early", "data":{"userName":"bulkId:later"}},
+        {"method":"POST", "path":"/Groups", "bulkId":"team", "data":{
+            "displayName":"bulkId:later", "MEMBERS":[{"VALUE":"bulkId:early"}, {"value":"bulkId:later"}]
+        }},
+        {"method":"PATCH", "path":"/Groups/bulkId:team", "data":{"operations":[
+            {"OP":"add", "PATH":"members", "VALUE":{"value":"bulkId:manager"}}
+        ]}},
+        {"method":"POST", "path":"/Users", "bulkId":"later", "data":{
+            "userName":"later", ENTERPRISE_USER_SCHEMA: {"manager":{
+                "value":"bulkId:manager", "$ref":"bulkId:manager", "displayName":"bulkId:manager"
+            }}
+        }},
+        {"method":"POST", "path":"/Users", "bulkId":"manager", "data":{"userName":"manager"}},
+        {"method":"PUT", "path":"/Groups/bulkId:team", "data":{
+            "displayName":"bulkId:later", "members":[{"value":"bulkId:manager"}]
+        }}
+    ]})).await;
+    let ops = result["Operations"].as_array().unwrap();
+    assert_eq!(
+        ops.iter()
+            .map(|op| op["status"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["201", "201", "200", "201", "201", "200"],
+        "{ops:?}"
+    );
+    assert_eq!(ops[0]["bulkId"], "early");
+    assert_eq!(ops[0]["response"]["userName"], "bulkId:later");
+    assert_eq!(ops[1]["bulkId"], "team");
+    assert_eq!(ops[1]["response"]["displayName"], "bulkId:later");
+    let early_id = &ops[0]["response"]["id"];
+    let later_id = &ops[3]["response"]["id"];
+    let manager_id = &ops[4]["response"]["id"];
+    assert_eq!(
+        ops[1]["response"]["members"],
+        json!([{"value":early_id}, {"value":later_id}])
+    );
+    assert_eq!(
+        ops[2]["response"]["members"],
+        json!([{"value":early_id}, {"value":later_id}, {"value":manager_id}])
+    );
+    assert_eq!(
+        ops[3]["response"][ENTERPRISE_USER_SCHEMA]["manager"],
+        json!({
+            "value": manager_id, "$ref": ops[4]["location"], "displayName":"bulkId:manager"
+        })
+    );
+    let stored = version_test_get(&app, ops[1]["location"].as_str().unwrap()).await;
+    assert_eq!(stored["members"], json!([{"value":manager_id}]));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn scim_bulk_resolves_group_cycles_and_rolls_back_failed_staging() {
+    use serde_json::json;
+
+    let (app, repo, path) = setup_with_store().await;
+    let group = |alias, name, members| {
+        json!({
+            "method":"POST", "path":"/Groups", "bulkId":alias,
+            "data":{"realm":"corp", "displayName":name, "members":members}
+        })
+    };
+    let result = version_test_bulk(&app, json!({"Operations":[
+        group("a", "group-a", json!([{"value":"bulkId:b"}, {"value":"bulkId:u"}])),
+        group("b", "group-b", json!([{"value":"bulkId:a"}, {"value":"bulkId:b"}])),
+        json!({"method":"POST", "path":"/Users", "bulkId":"u", "data":{"realm":"corp", "userName":"later-member"}})
+    ]})).await;
+    let ops = result["Operations"].as_array().unwrap();
+    assert!(ops.iter().all(|op| op["status"] == "201"), "{ops:?}");
+    for (i, name, targets) in [(0, "a", [1, 2]), (1, "b", [0, 1])] {
+        assert_eq!(ops[i]["bulkId"], name);
+        let expected = serde_json::Value::Array(
+            targets
+                .into_iter()
+                .map(|j| json!({"value":ops[j]["response"]["id"]}))
+                .collect(),
+        );
+        let stored = repo
+            .get_scim_group(ops[i]["response"]["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.members_json, expected);
+        assert_eq!(ops[i]["response"]["members"], expected);
+    }
+
+    let failed = version_test_bulk(
+        &app,
+        json!({"failOnErrors":0, "Operations":[
+            group("x", "must-roll-back", json!([{"value":"bulkId:y"}])),
+            group("y", "group-a", json!([{"value":"bulkId:x"}])),
+            group("dependent", "must-not-create", json!([{"value":"bulkId:x"}]))
+        ]}),
+    )
+    .await;
+    let ops = failed["Operations"].as_array().unwrap();
+    assert_eq!(ops[0]["bulkId"], "x");
+    assert_eq!(ops[0]["status"], "409", "{ops:?}");
+    assert_eq!(ops[1]["status"], "409");
+    assert_eq!(ops[2]["status"], "400");
+    assert_eq!(
+        repo.list_scim_groups(&qid_core::RealmId("corp".into()))
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn scim_bulk_group_member_type_constrains_reference_target() {
+    use serde_json::json;
+
+    let (app, repo, path) = setup_with_store().await;
+    // Correct types resolve; free text in `display` is preserved verbatim.
+    let result = version_test_bulk(
+        &app,
+        json!({"Operations": [
+            {"method": "POST", "path": "/Users", "bulkId": "u",
+             "data": {"realm": "corp", "userName": "typed-user"}},
+            {"method": "POST", "path": "/Groups", "bulkId": "g",
+             "data": {"realm": "corp", "displayName": "typed-group"}},
+            {"method": "POST", "path": "/Groups", "bulkId": "team",
+             "data": {"realm": "corp", "displayName": "bulkId:preserved", "members": [
+                {"value": "bulkId:u", "type": "User"},
+                {"value": "bulkId:g", "type": "Group"}
+             ]}},
+            {"method": "POST", "path": "/Groups", "bulkId": "unsupported-type",
+             "data": {"realm": "corp", "displayName": "unsupported-type", "members": [
+                {"value": "bulkId:u", "type": "Device"}
+             ]}}
+        ]}),
+    )
+    .await;
+    let ops = result["Operations"].as_array().unwrap();
+    assert_eq!(
+        ops.iter()
+            .map(|op| op["status"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["201", "201", "201", "400"],
+        "{ops:?}"
+    );
+    assert!(
+        ops[3]["response"]["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("members.type")
+    );
+    let user_id = ops[0]["response"]["id"].as_str().unwrap();
+    let group_id = ops[1]["response"]["id"].as_str().unwrap();
+    // `displayName` free text preserves bulkId: verbatim; member `type`
+    // constrains resolution without being resolved itself.
+    assert_eq!(ops[2]["response"]["displayName"], "bulkId:preserved");
+    assert_eq!(
+        ops[2]["response"]["members"],
+        json!([
+            {"value": user_id, "type": "User"},
+            {"value": group_id, "type": "Group"}
+        ]),
+        "{ops:?}"
+    );
+    let stored = repo
+        .get_scim_group(ops[2]["response"]["id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.members_json, ops[2]["response"]["members"]);
+
+    // Type mismatch against live bulkIds in the same request must fail with
+    // the reference-type error, not store a cross-kind link.
+    let live = version_test_bulk(
+        &app,
+        json!({"failOnErrors": 0, "Operations": [
+            {"method": "POST", "path": "/Users", "bulkId": "tu",
+             "data": {"realm": "corp", "userName": "live-typed-user"}},
+            {"method": "POST", "path": "/Groups", "bulkId": "tg",
+             "data": {"realm": "corp", "displayName": "live-typed-group"}},
+            {"method": "POST", "path": "/Groups", "bulkId": "bad1",
+             "data": {"realm": "corp", "displayName": "live-bad-1",
+                      "members": [{"value": "bulkId:tu", "type": "Group"}]}},
+            {"method": "POST", "path": "/Groups", "bulkId": "bad2",
+             "data": {"realm": "corp", "displayName": "live-bad-2",
+                      "members": [{"value": "bulkId:tg", "type": "User"}]}}
+        ]}),
+    )
+    .await;
+    let ops = live["Operations"].as_array().unwrap();
+    assert_eq!(ops[0]["status"], "201", "{ops:?}");
+    assert_eq!(ops[1]["status"], "201", "{ops:?}");
+    for (i, alias) in [(2, "bad1"), (3, "bad2")] {
+        assert_eq!(ops[i]["bulkId"], alias, "{ops:?}");
+        assert_eq!(ops[i]["status"], "400", "{ops:?}");
+        let detail = ops[i]["response"]["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("required type"),
+            "mismatched member type must report required type, got: {detail}"
+        );
+        assert!(ops[i].get("location").is_none());
+    }
+    // Mismatched members must not leave groups behind. `display` free text
+    // may preserve bulkId: verbatim; only `value` references must resolve.
+    let groups = repo
+        .list_scim_groups(&qid_core::RealmId("corp".into()))
+        .await
+        .unwrap();
+    assert!(
+        groups
+            .iter()
+            .all(|g| g.display_name != "live-bad-1" && g.display_name != "live-bad-2"),
+        "{groups:?}"
+    );
+    for group in &groups {
+        for member in group.members_json.as_array().cloned().unwrap_or_default() {
+            if let Some(value) = member.get("value").and_then(|v| v.as_str()) {
+                assert!(
+                    !value.contains("bulkId:"),
+                    "stored member value must not retain bulkId:: {group:?}"
+                );
+            }
+        }
+    }
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn scim_bulk_failed_cycle_leaves_no_unresolved_references() {
+    use serde_json::json;
+
+    let (app, repo, path) = setup_with_store().await;
+    let group = |alias: &str, name: &str, members: serde_json::Value| {
+        json!({
+            "method": "POST", "path": "/Groups", "bulkId": alias,
+            "data": {"realm": "corp", "displayName": name, "members": members}
+        })
+    };
+    // Seed two groups so the duplicate below fails at staging.
+    let seeded = version_test_bulk(
+        &app,
+        json!({"Operations": [
+            group("seed-a", "seed-a", json!([])),
+            group("seed-b", "seed-b", json!([]))
+        ]}),
+    )
+    .await;
+    assert!(
+        seeded["Operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|op| op["status"] == "201")
+    );
+
+    // Staging failure (duplicate displayName) must roll back the whole cycle.
+    let failed = version_test_bulk(
+        &app,
+        json!({"failOnErrors": 0, "Operations": [
+            group("x", "cycle-x", json!([{"value": "bulkId:y", "type": "Group"}])),
+            group("y", "seed-a", json!([{"value": "bulkId:x", "type": "Group"}])),
+            group("dependent", "must-not-create", json!([{"value": "bulkId:x", "type": "Group"}]))
+        ]}),
+    )
+    .await;
+    let ops = failed["Operations"].as_array().unwrap();
+    assert_eq!(ops[0]["status"], "409", "{ops:?}");
+    assert_eq!(ops[1]["status"], "409", "{ops:?}");
+    // The dependent references a rolled-back staging record.
+    assert_eq!(ops[2]["status"], "400", "{ops:?}");
+    // Request order and correlation are preserved.
+    assert_eq!(ops[0]["bulkId"], "x");
+    assert_eq!(ops[1]["bulkId"], "y");
+    assert_eq!(ops[2]["bulkId"], "dependent");
+    let corp = qid_core::RealmId("corp".into());
+    let groups = repo.list_scim_groups(&corp).await.unwrap();
+    assert_eq!(groups.len(), 2, "{groups:?}");
+    for stored in &groups {
+        for member in stored.members_json.as_array().cloned().unwrap_or_default() {
+            if let Some(value) = member.get("value").and_then(|v| v.as_str()) {
+                assert!(
+                    !value.contains("bulkId:"),
+                    "failed cycle must not retain bulkId: members: {stored:?}"
+                );
+            }
+        }
+    }
+    assert!(repo.list_scim_users(&corp).await.unwrap().is_empty());
+
+    // failOnErrors stops before a later cycle, leaving no staging records.
+    let stopped = version_test_bulk(
+        &app,
+        json!({"failOnErrors": 1, "Operations": [
+            group("bad", "seed-a", json!([])),
+            group("later-a", "later-a", json!([{"value": "bulkId:later-b"}])),
+            group("later-b", "later-b", json!([{"value": "bulkId:later-a"}]))
+        ]}),
+    )
+    .await;
+    let ops = stopped["Operations"].as_array().unwrap();
+    assert_eq!(ops.len(), 1, "{ops:?}");
+    assert_eq!(ops[0]["bulkId"], "bad");
+    assert_eq!(ops[0]["status"], "409", "{ops:?}");
+    let groups = repo.list_scim_groups(&corp).await.unwrap();
+    assert_eq!(groups.len(), 2, "{groups:?}");
+    for stored in &groups {
+        for member in stored.members_json.as_array().cloned().unwrap_or_default() {
+            if let Some(value) = member.get("value").and_then(|v| v.as_str()) {
+                assert!(!value.contains("bulkId:"), "{stored:?}");
+            }
+        }
+    }
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn scim_bulk_resolves_user_manager_cycles() {
+    use serde_json::json;
+
+    let (app, repo, path) = setup_with_store().await;
+    let user = |alias: &str, name: &str, manager_value: &str, manager_ref: &str| {
+        json!({
+            "method": "POST", "path": "/Users", "bulkId": alias,
+            "data": {
+                "realm": "corp", "userName": name,
+                ENTERPRISE_USER_SCHEMA: {
+                    "manager": {
+                        "value": manager_value,
+                        "$ref": manager_ref,
+                        "displayName": manager_value
+                    }
+                }
+            }
+        })
+    };
+    // Circular cross-reference: each manager points at the other create.
+    // `displayName` is free text and must stay verbatim.
+    let result = version_test_bulk(
+        &app,
+        json!({"Operations": [
+            user("m1", "cycle-manager-1", "bulkId:m2", "bulkId:m2"),
+            user("m2", "cycle-manager-2", "bulkId:m1", "bulkId:m1")
+        ]}),
+    )
+    .await;
+    let ops = result["Operations"].as_array().unwrap();
+    assert_eq!(
+        ops.iter()
+            .map(|op| op["status"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["201", "201"],
+        "{ops:?}"
+    );
+    assert_eq!(ops[0]["bulkId"], "m1");
+    assert_eq!(ops[1]["bulkId"], "m2");
+    let id1 = ops[0]["response"]["id"].as_str().unwrap();
+    let id2 = ops[1]["response"]["id"].as_str().unwrap();
+    for (i, manager_id, location, expected_display) in [
+        (0, id2, ops[1]["location"].as_str().unwrap(), "bulkId:m2"),
+        (1, id1, ops[0]["location"].as_str().unwrap(), "bulkId:m1"),
+    ] {
+        let manager = &ops[i]["response"][ENTERPRISE_USER_SCHEMA]["manager"];
+        assert_eq!(manager["value"], manager_id, "{ops:?}");
+        assert_eq!(manager["$ref"], location, "{ops:?}");
+        assert_eq!(manager["displayName"], expected_display, "{manager:?}");
+        // Stored enterprise must be fully resolved (no bulkId: in references).
+        let stored = repo
+            .get_scim_user(ops[i]["response"]["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let stored_manager = stored
+            .enterprise_json
+            .get("manager")
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(stored_manager["value"], manager_id);
+        assert_eq!(stored_manager["$ref"], location);
+        assert!(
+            !stored_manager["value"]
+                .as_str()
+                .unwrap()
+                .contains("bulkId:")
+        );
+        assert!(!stored_manager["$ref"].as_str().unwrap().contains("bulkId:"));
+    }
+
+    // A failed User cycle must roll back without leaving unresolved managers.
+    let before = repo
+        .list_scim_users(&qid_core::RealmId("corp".into()))
+        .await
+        .unwrap()
+        .len();
+    let failed = version_test_bulk(
+        &app,
+        json!({"failOnErrors": 0, "Operations": [
+            user("n1", "cycle-manager-1", "bulkId:n2", "bulkId:n2"),
+            user("n2", "cycle-manager-1-dup", "bulkId:n1", "bulkId:n1")
+        ]}),
+    )
+    .await;
+    // `n2` reuses `cycle-manager-1` only if userName uniqueness is enforced;
+    // otherwise the duplicate display path still exercises rollback via the
+    // second manager reference. Accept either conflict or success for `n1`
+    // but require no unresolved manager remains.
+    let ops = failed["Operations"].as_array().unwrap();
+    assert_eq!(ops.len(), 2, "{ops:?}");
+    assert_eq!(ops[0]["bulkId"], "n1");
+    assert_eq!(ops[1]["bulkId"], "n2");
+    // Duplicate `userName` fails at staging; the whole cycle rolls back.
+    assert_eq!(ops[0]["status"], "409", "{ops:?}");
+    assert_eq!(ops[1]["status"], "409", "{ops:?}");
+    let users = repo
+        .list_scim_users(&qid_core::RealmId("corp".into()))
+        .await
+        .unwrap();
+    assert_eq!(users.len(), before, "{users:?}");
+    for stored in &users {
+        // `displayName` free text may legitimately contain bulkId:, but the
+        // reference fields must never retain it after a failed cycle.
+        if let Some(manager) = stored.enterprise_json.get("manager") {
+            for field in ["value", "$ref"] {
+                if let Some(value) = manager.get(field).and_then(|v| v.as_str()) {
+                    assert!(!value.contains("bulkId:"), "{stored:?}");
+                }
+            }
+        }
+    }
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn scim_bulk_rejects_missing_duplicate_and_failed_references() {
+    use serde_json::json;
+
+    let (app, repo, path) = setup_with_store().await;
+    let user = |alias, data| json!({"method":"POST", "path":"/Users", "bulkId":alias, "data":data});
+    let group = |alias, reference| {
+        json!({"method":"POST", "path":"/Groups", "bulkId":alias,
+        "data":{"realm":"corp", "displayName":alias, "members":[{"value":reference}]}})
+    };
+    let result = version_test_bulk(
+        &app,
+        json!({"failOnErrors":0, "Operations":[
+            group("unknown", "bulkId:absent"),
+            group("ambiguous", "bulkId:dup"),
+            user("dup", json!({"realm":"corp", "userName":"first"})),
+            user("dup", json!({"realm":"corp", "userName":"second"})),
+            group("uncreated", "bulkId:invalid"),
+            user("invalid", json!({"realm":"corp"})),
+            user("good", json!({"realm":"corp", "userName":"good"}))
+        ]}),
+    )
+    .await;
+    let ops = result["Operations"].as_array().unwrap();
+    assert_eq!(ops.len(), 7);
+    for (op, alias) in
+        ops.iter()
+            .zip(["unknown", "ambiguous", "dup", "dup", "uncreated", "invalid"])
+    {
+        assert_eq!(op["bulkId"], alias);
+        assert_eq!(op["status"], "400", "{op}");
+        assert_eq!(
+            op["response"]["schemas"],
+            json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+        );
+        assert_eq!(op["response"]["status"], "400");
+        assert!(op.get("location").is_none());
+    }
+    assert_eq!(ops[6]["status"], "201");
+    let stopped = version_test_bulk(
+        &app,
+        json!({"failOnErrors":1, "Operations":[
+            group("new-request", "bulkId:good"),
+            user("not-attempted", json!({"realm":"corp", "userName":"not-attempted"}))
+        ]}),
+    )
+    .await;
+    assert_eq!(stopped["Operations"].as_array().unwrap().len(), 1);
+    assert_eq!(stopped["Operations"][0]["status"], "400");
+    let corp = qid_core::RealmId("corp".into());
+    assert!(repo.list_scim_groups(&corp).await.unwrap().is_empty());
+    assert_eq!(repo.list_scim_users(&corp).await.unwrap().len(), 1);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn scim_bulk_reference_resolution_cannot_cross_realms() {
+    use serde_json::json;
+
+    let (app, repo, path) = setup_with_store().await;
+    let body = json!({"Operations":[
+        {"method":"POST", "path":"/Users", "bulkId":"user", "data":{"realm":"other", "userName":"local"}},
+        {"method":"POST", "path":"/Groups", "bulkId":"team", "data":{
+            "realm":"corp", "displayName":"isolated", "members":[{"value":"bulkId:user"}]
+        }}
+    ]});
+    let unscoped = version_test_bulk(&app, body.clone()).await;
+    assert_eq!(unscoped["Operations"][0]["status"], "201");
+    assert_eq!(unscoped["Operations"][1]["status"], "400");
+
+    let corp = app.layer(axum::Extension(qid_scim::ScimRequestContext {
+        realm_id: "corp".into(),
+    }));
+    let scoped = version_test_bulk(&corp, body).await;
+    let user = &scoped["Operations"][0]["response"]["id"];
+    let group = &scoped["Operations"][1];
+    assert_eq!(group["status"], "201", "{scoped}");
+    assert_eq!(group["response"]["members"], json!([{"value":user}]));
+    let stored = repo
+        .get_scim_user(user.as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.realm_id, "corp");
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn scim_bulk_enforces_the_limits_advertised_for_the_authenticated_realm() {
     use axum::body::Bytes;
     use serde_json::json;
@@ -2165,10 +2687,13 @@ async fn scim_schema_discovery_advertises_only_supported_schemas() {
         .unwrap();
     assert_eq!(
         members["subAttributes"],
-        serde_json::json!([{
-            "name": "value", "type": "string", "multiValued": false, "required": false,
-            "caseExact": false, "mutability": "immutable"
-        }])
+        serde_json::json!([
+            {
+                "name": "value", "type": "string", "multiValued": false, "required": false,
+                "caseExact": false, "mutability": "immutable"
+            },
+            {"name": "type", "type": "string", "multiValued": false, "required": false}
+        ])
     );
 }
 

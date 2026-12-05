@@ -25,6 +25,8 @@ use crate::{
     response::{scim_error, scim_error_body},
 };
 
+mod references;
+
 pub(super) fn bulk_limits<R>(state: &SharedState<R>, realm: Option<&str>) -> (usize, usize) {
     let limits =
         |scim: &ScimProtocolConfig| (scim.max_bulk_operations, scim.max_bulk_payload_size_bytes);
@@ -109,25 +111,13 @@ pub(crate) async fn bulk<R: Repository>(
         })
     });
     let req: BulkRequest = parse_body!(raw, |body| super::decode(body, "bulk request"));
-    let mut failures = 0usize;
-    let mut operations = Vec::new();
-    for op in request_operations {
-        let result = apply_bulk_operation(&state, context_realm, op).await;
-        // Every failed operation counts toward failOnErrors, including server
-        // errors: a batch must stop after a repository failure, not just
-        // after client errors.
-        if !result["status"]
-            .as_str()
-            .unwrap_or_default()
-            .starts_with('2')
-        {
-            failures += 1;
-        }
-        operations.push(result);
-        if req.fail_on_errors > 0 && failures >= req.fail_on_errors {
-            break;
-        }
-    }
+    let operations = references::apply(
+        &state,
+        context_realm,
+        request_operations,
+        req.fail_on_errors,
+    )
+    .await;
     Json(serde_json::json!({
         "schemas": ["urn:ietf:params:scim:api:messages:2.0:BulkResponse"],
         "Operations": operations

@@ -234,7 +234,19 @@ pub(crate) fn precondition_failed(detail: &str) -> axum::response::Response {
 }
 
 pub(crate) fn scim_error(status: StatusCode, detail: &str) -> axum::response::Response {
-    (status, Json(scim_error_body(status.as_str(), detail, None))).into_response()
+    scim_error_with_type(status, detail, None)
+}
+
+pub(crate) fn scim_error_with_type(
+    status: StatusCode,
+    detail: &str,
+    scim_type: Option<&str>,
+) -> axum::response::Response {
+    (
+        status,
+        Json(scim_error_body(status.as_str(), detail, scim_type)),
+    )
+        .into_response()
 }
 
 pub(crate) fn scim_error_body(

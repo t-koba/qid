@@ -122,7 +122,7 @@ pub(crate) async fn create_group<R: Repository>(
     req.realm = super::realm_opt(context.as_ref().map(|ext| &ext.0), req.realm);
     match create_group_record(&state, req).await {
         Ok(group) => crate::response::scim_group_response(StatusCode::CREATED, group),
-        Err(e) => super::scim_validation_error(e),
+        Err(e) => super::scim_create_error(e, "Group"),
     }
 }
 

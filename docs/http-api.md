@@ -488,6 +488,8 @@ PUT, and PATCH requests require exactly one JSON `Content-Type`
 type returns HTTP 415, and duplicate or invalid header fields return HTTP 400,
 each with a SCIM Error JSON body. Invalid percent-encoded path parameters also
 return a generic HTTP 400 SCIM Error rather than Axum's plain-text rejection.
+Direct User and Group POST uniqueness conflicts return HTTP 409 with a SCIM
+Error and `scimType: uniqueness`; their detail does not echo resource identifiers.
 
 Discovery lookups return the same object as the corresponding collection entry.
 Use the schema URI exactly as advertised, encoded as one path segment (for

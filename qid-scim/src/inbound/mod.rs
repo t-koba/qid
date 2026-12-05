@@ -66,6 +66,18 @@ pub(crate) fn scim_validation_error(error: QidError) -> Response {
     }
 }
 
+/// Keep resource-identity conflicts from direct SCIM creates in the protocol envelope.
+pub(crate) fn scim_create_error(error: QidError, resource: &str) -> Response {
+    match error {
+        QidError::Conflict { .. } => crate::response::scim_error_with_type(
+            StatusCode::CONFLICT,
+            &format!("SCIM {resource} identifier already exists"),
+            Some("uniqueness"),
+        ),
+        error => scim_validation_error(error),
+    }
+}
+
 /// Extract a JSON SCIM body while keeping parser failures in the SCIM envelope.
 pub(crate) struct ScimJson<T>(pub(crate) T);
 

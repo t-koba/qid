@@ -195,6 +195,24 @@ async fn assert_scim_bad_request(
     assert_scim_error_body(&body, expected_detail);
 }
 
+async fn assert_scim_uniqueness_conflict(
+    response: axum::response::Response,
+    expected_detail: &str,
+) {
+    use serde_json::json;
+
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = response_json(response).await;
+    assert_eq!(
+        body["schemas"],
+        json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+    );
+    assert_eq!(body["status"], "409");
+    assert_eq!(body["scimType"], "uniqueness");
+    assert_eq!(body["detail"], expected_detail);
+    assert!(body.get("error").is_none());
+}
+
 #[tokio::test]
 async fn scim_user_can_be_created_read_patched_and_deleted() {
     let app = setup().await;
@@ -10017,7 +10035,7 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
         }),
     )
     .await;
-    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+    assert_scim_uniqueness_conflict(duplicate, "SCIM User identifier already exists").await;
     let filter = |resource: &str, expression: &str| {
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("realm", "corp")
@@ -10025,6 +10043,18 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
             .finish();
         format!("/scim/v2/{resource}?{query}")
     };
+    let duplicate_group = realm_request(
+        &app,
+        Method::POST,
+        "Groups",
+        "corp",
+        json!({"schemas": [CORE_GROUP_SCHEMA], "displayName": "Group-a"}),
+    )
+    .await;
+    assert_scim_uniqueness_conflict(duplicate_group, "SCIM Group identifier already exists").await;
+    let matching_groups =
+        get_json(&app, &filter("Groups", r#"displayName eq "Group-a""#), None).await;
+    assert_eq!(matching_groups["totalResults"], 1);
     let user_eq = r#"userName eq "MASSE-CAFE\u0301""#;
     let list = get_json(&app, &filter("Users", user_eq), None).await;
     assert_eq!(list["totalResults"], 2);

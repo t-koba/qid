@@ -6037,6 +6037,101 @@ async fn scim_device_create_uses_a_supplied_id() {
 }
 
 #[tokio::test]
+async fn scim_auxiliary_collection_queries_are_strict_and_realm_scoped() {
+    let app = setup().await;
+    for (path, body) in [
+        (
+            "/scim/v2/Devices",
+            r#"{"realm":"corp","id":"corp-device","displayName":"Corp device"}"#,
+        ),
+        (
+            "/scim/v2/Devices",
+            r#"{"realm":"other","id":"other-device","displayName":"Other device"}"#,
+        ),
+        (
+            "/scim/v2/EventSubscriptions",
+            r#"{"realm":"corp","id":"corp-sub","callback":"https://events.example.com/hook","eventTypes":["user.created"]}"#,
+        ),
+        (
+            "/scim/v2/EventSubscriptions",
+            r#"{"realm":"other","id":"other-sub","callback":"https://events.example.com/hook","eventTypes":["user.created"]}"#,
+        ),
+    ] {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("Content-Type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    for (path, corp_id, other_id) in [
+        ("/scim/v2/Devices", "corp-device", "other-device"),
+        ("/scim/v2/EventSubscriptions", "corp-sub", "other-sub"),
+    ] {
+        let default_request = Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+        let default_response = app.clone().oneshot(default_request).await.unwrap();
+        assert_eq!(default_response.status(), StatusCode::OK);
+        let default_list = response_json(default_response).await;
+        assert_eq!(default_list["totalResults"], 1);
+        assert_eq!(default_list["Resources"][0]["id"], corp_id);
+
+        let other_request = Request::builder()
+            .method(Method::GET)
+            .uri(format!("{path}?realm=other"))
+            .body(Body::empty())
+            .unwrap();
+        let other_response = app.clone().oneshot(other_request).await.unwrap();
+        assert_eq!(other_response.status(), StatusCode::OK);
+        let other_list = response_json(other_response).await;
+        assert_eq!(other_list["totalResults"], 1);
+        assert_eq!(other_list["Resources"][0]["id"], other_id);
+
+        let context_request = Request::builder()
+            .method(Method::GET)
+            .uri(format!("{path}?realm=other"))
+            .extension(qid_scim::ScimRequestContext {
+                realm_id: "corp".into(),
+            })
+            .body(Body::empty())
+            .unwrap();
+        let context_response = app.clone().oneshot(context_request).await.unwrap();
+        assert_eq!(context_response.status(), StatusCode::OK);
+        let context_list = response_json(context_response).await;
+        assert_eq!(context_list["Resources"][0]["id"], corp_id);
+
+        for query in [
+            "realm%5B%5D=other",
+            "realm.foo=other",
+            "realm%5D=other",
+            "realm=corp&realm=other",
+            "Realm=other",
+            "filter=displayName%20eq%20%22Other%20device%22",
+            "count=1",
+            "cursor=opaque",
+        ] {
+            let malformed_request = Request::builder()
+                .method(Method::GET)
+                .uri(format!("{path}?{query}"))
+                .body(Body::empty())
+                .unwrap();
+            let malformed_response = app.clone().oneshot(malformed_request).await.unwrap();
+            assert_eq!(
+                malformed_response.status(),
+                StatusCode::BAD_REQUEST,
+                "unsupported collection query must fail: {path}?{query}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn scim_device_create_rejects_unknown_attribute_names() {
     let app = setup().await;
     for body in [

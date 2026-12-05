@@ -204,7 +204,7 @@ pub(crate) struct ScimEventSubscription {
 async fn list_devices<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
-    axum::extract::Query(query): axum::extract::Query<inbound::ListQuery>,
+    axum::extract::Query(query): axum::extract::Query<inbound::AuxiliaryListQuery>,
 ) -> impl IntoResponse {
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm);
     let devices = match state.repo.list_scim_devices(&RealmId(realm)).await {
@@ -318,7 +318,7 @@ fn rfc_9944_device_response(device: ScimDevice) -> serde_json::Value {
 async fn list_event_subscriptions<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
-    axum::extract::Query(query): axum::extract::Query<inbound::ListQuery>,
+    axum::extract::Query(query): axum::extract::Query<inbound::AuxiliaryListQuery>,
 ) -> impl IntoResponse {
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm);
     let subs = match state

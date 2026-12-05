@@ -53,6 +53,13 @@ fn default_bulk_fail_on_errors() -> usize {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AuxiliaryListQuery {
+    #[serde(default = "default_realm")]
+    pub(crate) realm: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub(crate) struct ListQuery {
     #[serde(default = "default_realm")]
     pub(crate) realm: String,

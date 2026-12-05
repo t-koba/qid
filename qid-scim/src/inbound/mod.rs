@@ -56,6 +56,16 @@ pub(crate) fn malformed_scim_query_response() -> Response {
     crate::response::scim_error(StatusCode::BAD_REQUEST, "Malformed SCIM query parameter")
 }
 
+/// Keep post-extraction validation failures in the SCIM Error envelope.
+pub(crate) fn scim_query_validation_error(error: QidError) -> Response {
+    match error {
+        QidError::BadRequest { message } => {
+            crate::response::scim_error(StatusCode::BAD_REQUEST, &message)
+        }
+        error => qid_http::error_response(error),
+    }
+}
+
 /// Extract a decoded SCIM path parameter without exposing Axum's plain-text rejection.
 pub(crate) fn scim_path<T>(path: Result<Path<T>, PathRejection>) -> Option<T> {
     path.ok().map(|Path(path)| path)

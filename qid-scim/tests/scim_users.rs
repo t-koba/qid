@@ -171,6 +171,26 @@ async fn response_json(response: axum::response::Response) -> serde_json::Value 
     serde_json::from_slice(&bytes).unwrap()
 }
 
+async fn assert_scim_bad_request(
+    response: axum::response::Response,
+    expected_detail: Option<&str>,
+) {
+    use serde_json::json;
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response_json(response).await;
+    assert_eq!(
+        body["schemas"],
+        json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+    );
+    assert_eq!(body["status"], "400");
+    let detail = body["detail"].as_str().expect("SCIM Error detail");
+    assert!(!detail.is_empty());
+    if let Some(expected_detail) = expected_detail {
+        assert_eq!(detail, expected_detail);
+    }
+}
+
 #[tokio::test]
 async fn scim_user_can_be_created_read_patched_and_deleted() {
     let app = setup().await;
@@ -632,7 +652,7 @@ async fn scim_user_get_rejects_malformed_projection_keys() {
 }
 
 #[tokio::test]
-async fn scim_collection_get_rejects_malformed_filter_query_keys() {
+async fn scim_collection_query_validation_returns_scim_errors() {
     use serde_json::json;
 
     let app = setup().await;
@@ -667,22 +687,66 @@ async fn scim_collection_get_rejects_malformed_filter_query_keys() {
         assert_eq!(response.status(), StatusCode::CREATED);
     }
 
-    for uri in [
-        "/scim/v2/Users?realm=corp&filter%5B%5D=userName%20eq%20%22filter-target@example.test%22",
-        "/scim/v2/Users?realm=corp&filter.value=ignored",
-        "/scim/v2/Groups?realm=corp&filter%5B%5D=displayName%20eq%20%22filter-target-group%22",
-        "/scim/v2/Groups?realm=corp&filter.value=ignored",
-        "/scim/v2/Users?realm%5B%5D=other",
-        "/scim/v2/Users?realm.foo=other",
-        "/scim/v2/Groups?realm%5D=other",
-        "/scim/v2/Groups?realm%5B=other",
+    for (uri, detail) in [
+        (
+            "/scim/v2/Users?realm=corp&filter%5B%5D=userName%20eq%20%22filter-target@example.test%22",
+            "malformed filter query parameter",
+        ),
+        (
+            "/scim/v2/Users?realm=corp&filter.value=ignored",
+            "malformed filter query parameter",
+        ),
+        (
+            "/scim/v2/Groups?realm=corp&filter%5B%5D=displayName%20eq%20%22filter-target-group%22",
+            "malformed filter query parameter",
+        ),
+        (
+            "/scim/v2/Groups?realm=corp&filter.value=ignored",
+            "malformed filter query parameter",
+        ),
+        (
+            "/scim/v2/Users?realm%5B%5D=other",
+            "malformed realm query parameter",
+        ),
+        (
+            "/scim/v2/Users?realm.foo=other",
+            "malformed realm query parameter",
+        ),
+        (
+            "/scim/v2/Groups?realm%5D=other",
+            "malformed realm query parameter",
+        ),
+        (
+            "/scim/v2/Groups?realm%5B=other",
+            "malformed realm query parameter",
+        ),
+        (
+            "/scim/v2/Users?attributes.foo=userName",
+            "malformed SCIM projection query parameter",
+        ),
+        (
+            "/scim/v2/Groups?excludedAttributes%5B%5D=members",
+            "malformed SCIM projection query parameter",
+        ),
     ] {
         let response = app
             .clone()
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        assert_scim_bad_request(response, Some(detail)).await;
+    }
+
+    for uri in [
+        "/scim/v2/Users?filter=userName%20eq",
+        "/scim/v2/Groups?filter=displayName%20eq",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_scim_bad_request(response, None).await;
     }
 
     let users = get_json(
@@ -714,8 +778,29 @@ async fn scim_collection_get_rejects_malformed_filter_query_keys() {
         "Groups/.search?realm.foo=other",
     ] {
         let response = post_search(&app, path, search.clone()).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        assert_scim_bad_request(response, Some("Malformed SCIM query parameter")).await;
     }
+
+    let invalid_user_search = json!({
+        "schemas":[SEARCH_SCHEMA],
+        "filter":"userName eq"
+    })
+    .to_string();
+    assert_scim_bad_request(
+        post_search(&app, "Users/.search", invalid_user_search).await,
+        None,
+    )
+    .await;
+    let invalid_group_search = json!({
+        "schemas":[SEARCH_SCHEMA],
+        "sortBy":"unsupported"
+    })
+    .to_string();
+    assert_scim_bad_request(
+        post_search(&app, "Groups/.search", invalid_group_search).await,
+        Some("Group sortBy must be displayName or externalId"),
+    )
+    .await;
 }
 
 #[tokio::test]

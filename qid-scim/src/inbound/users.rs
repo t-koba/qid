@@ -46,11 +46,11 @@ pub(crate) async fn list_users<R: Repository>(
         return malformed_scim_query_response();
     };
     if let Err(error) = validate_collection_query_keys(raw.as_deref()) {
-        return qid_http::error_response(error);
+        return super::scim_query_validation_error(error);
     }
     let projection = match Projection::from_query(raw.as_deref()) {
         Ok(projection) => projection,
-        Err(error) => return qid_http::error_response(error),
+        Err(error) => return super::scim_query_validation_error(error),
     };
     users(&state, context, query, sort, projection).await
 }
@@ -66,7 +66,7 @@ pub(crate) async fn search_users<R: Repository>(
     };
     let (query, sort, projection) = match body.into_list(query) {
         Ok(query) => query,
-        Err(error) => return qid_http::error_response(error),
+        Err(error) => return super::scim_query_validation_error(error),
     };
     users(&state, context, query, sort, projection).await
 }
@@ -81,18 +81,18 @@ async fn users<R: Repository>(
     metrics::counter!("qid_scim_operations_total", "operation" => "list_users").increment(1);
     let sort = match sort.user_sort() {
         Ok(sort) => sort,
-        Err(error) => return qid_http::error_response(error),
+        Err(error) => return super::scim_query_validation_error(error),
     };
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
     let realm_id = RealmId(realm.clone());
     let protocol = custom::protocol(state, &realm_id.0);
     let schemas = protocol.map_or(&[][..], |scim| scim.custom_schemas.as_slice());
     if let Err(error) = projection.validate_selection(schemas) {
-        return qid_http::error_response(error);
+        return super::scim_query_validation_error(error);
     }
     let pagination = match Pagination::new(state, "Users", &realm, &query, sort.scope) {
         Ok(value) => value,
-        Err(error) => return qid_http::error_response(error),
+        Err(error) => return super::scim_query_validation_error(error),
     };
     let filter = match query
         .filter
@@ -102,7 +102,7 @@ async fn users<R: Repository>(
     {
         Ok(Some(qid_storage::ScimListFilter::False)) => return pagination.response(0, Vec::new()),
         Ok(filter) => filter,
-        Err(error) => return qid_http::error_response(error),
+        Err(error) => return super::scim_query_validation_error(error),
     };
     let (total, page) = match state
         .repo

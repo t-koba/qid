@@ -643,14 +643,18 @@ Direct PATCH and Bulk PATCH accept one simple `eq` selector in these paths:
     Both set or overwrite `type` with `User` or `Group` (case-insensitive)
     without adding members. `add` requires exactly one matching member;
     `replace` updates every matching member.
-  - Filtered `remove` supports only whole matching member records, without a
-    suffix. Filtered `add` and `replace` reject whole-record paths, unsupported
-    suffixes, and selectors on fields other than `value` with `invalidPath`.
-    `members.value` is immutable: filtered `add` to `.value` returns
-    `mutability`, and filtered `replace` with a supplied value returns
-    `mutability` for a match or `noTarget` otherwise. To change a member's
-    `value`, remove the selected whole member and add the replacement with
-    collection-level `add` in the same PATCH.
+  - Filtered `remove` accepts selectors on `value` or `type`. With no suffix,
+    it removes every matching member record. With `.type`, it removes only
+    that property from each match, leaving members without a `type` unchanged.
+    With `.value`, it returns `mutability` if any member matches, and succeeds
+    without changes otherwise. Unsupported suffixes and malformed value paths
+    return `invalidPath`.
+  - Filtered `add` and `replace` reject whole-record paths, unsupported suffixes,
+    and selectors on fields other than `value` with `invalidPath`. `members.value`
+    is immutable: filtered `add` to `.value` returns `mutability`, and filtered
+    `replace` with a supplied value returns `mutability` for a match or `noTarget`
+    otherwise. To change a member's `value`, remove the selected whole member
+    and add the replacement with collection-level `add` in the same PATCH.
 
 For these string selectors, qid uses Unicode canonical caseless matching (full
 Unicode default case folding with canonical normalization). For example, `ΟΣ`

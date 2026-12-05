@@ -340,17 +340,38 @@ fn apply_group_patch(group: &mut ScimGroup, op: PatchOperation) -> WriteResult<(
             group.members_json = value;
         }
         ("remove", "members") => group.members_json = serde_json::json!([]),
-        ("remove", path) if path.contains('[') => {
-            let selection =
-                filter::parse_value_path(path, "members", &super::schemas::MEMBER_SUBATTRIBUTES)?;
-            if selection.subattribute.is_some() {
-                return Err(super::unsupported_patch(&op.op, path).into());
-            }
-            if let Some(members) = group.members_json.as_array_mut() {
-                members.retain(|item| !selection.matches(item));
+        ("remove", path) if path.contains(['[', ']']) => remove_member_selection(group, path)?,
+        _ => return Err(super::unsupported_patch(&op.op, path).into()),
+    }
+    Ok(())
+}
+
+fn remove_member_selection(group: &mut ScimGroup, path: &str) -> WriteResult<()> {
+    let invalid_path = || WriteError::InvalidPath("unsupported SCIM Group PATCH remove value path");
+    let selection =
+        filter::parse_value_path(path, "members", &super::schemas::MEMBER_SUBATTRIBUTES)
+            .map_err(|_| invalid_path())?;
+    let Some(members) = group.members_json.as_array_mut() else {
+        return Ok(());
+    };
+    match selection.subattribute {
+        None => members.retain(|member| !selection.matches(member)),
+        Some(("type", _)) => {
+            for member in members
+                .iter_mut()
+                .filter(|member| selection.matches(member))
+            {
+                if let Some(record) = member.as_object_mut() {
+                    record.remove("type");
+                }
             }
         }
-        _ => return Err(super::unsupported_patch(&op.op, path).into()),
+        Some(("value", _)) => {
+            if members.iter().any(|member| selection.matches(member)) {
+                return Err(WriteError::Mutability(IMMUTABLE_MEMBER_VALUE));
+            }
+        }
+        _ => return Err(invalid_path()),
     }
     Ok(())
 }

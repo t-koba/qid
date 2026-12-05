@@ -32,7 +32,10 @@ pub(crate) use users::{
 };
 
 use axum::{
-    extract::{Query, rejection::QueryRejection},
+    extract::{
+        Path, Query,
+        rejection::{PathRejection, QueryRejection},
+    },
     http::StatusCode,
     response::Response,
 };
@@ -49,6 +52,15 @@ pub(crate) fn scim_query<T>(query: Result<Query<T>, QueryRejection>) -> Option<T
 
 pub(crate) fn malformed_scim_query_response() -> Response {
     crate::response::scim_error(StatusCode::BAD_REQUEST, "Malformed SCIM query parameter")
+}
+
+/// Extract a decoded SCIM path parameter without exposing Axum's plain-text rejection.
+pub(crate) fn scim_path<T>(path: Result<Path<T>, PathRejection>) -> Option<T> {
+    path.ok().map(|Path(path)| path)
+}
+
+pub(crate) fn malformed_scim_path_response() -> Response {
+    crate::response::scim_error(StatusCode::BAD_REQUEST, "Malformed SCIM path parameter")
 }
 
 pub(crate) fn default_realm() -> String {

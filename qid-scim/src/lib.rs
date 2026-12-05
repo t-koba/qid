@@ -25,7 +25,7 @@ pub use outbound::{
 
 use axum::{
     Json, Router,
-    extract::{Extension, Path, Request, State},
+    extract::{Extension, Path, Request, State, rejection::PathRejection},
     http::{Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -294,8 +294,11 @@ async fn create_device<R: Repository>(
 async fn get_device<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
-    Path(id): Path<String>,
+    path: Result<Path<String>, PathRejection>,
 ) -> impl IntoResponse {
+    let Some(id) = inbound::scim_path(path) else {
+        return inbound::malformed_scim_path_response();
+    };
     match state.repo.get_scim_device(&id).await {
         Ok(Some(device))
             if context
@@ -317,8 +320,11 @@ async fn get_device<R: Repository>(
 async fn delete_device<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
-    Path(id): Path<String>,
+    path: Result<Path<String>, PathRejection>,
 ) -> impl IntoResponse {
+    let Some(id) = inbound::scim_path(path) else {
+        return inbound::malformed_scim_path_response();
+    };
     let realm = context.as_ref().map(|ext| ext.0.realm_id.as_str());
     match state.repo.delete_scim_device(&id, realm).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
@@ -439,8 +445,11 @@ async fn create_event_subscription<R: Repository>(
 async fn get_event_subscription<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
-    Path(id): Path<String>,
+    path: Result<Path<String>, PathRejection>,
 ) -> impl IntoResponse {
+    let Some(id) = inbound::scim_path(path) else {
+        return inbound::malformed_scim_path_response();
+    };
     match state.repo.get_scim_event_subscription(&id).await {
         Ok(Some(sub))
             if context
@@ -465,8 +474,11 @@ async fn get_event_subscription<R: Repository>(
 async fn delete_event_subscription<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
-    Path(id): Path<String>,
+    path: Result<Path<String>, PathRejection>,
 ) -> impl IntoResponse {
+    let Some(id) = inbound::scim_path(path) else {
+        return inbound::malformed_scim_path_response();
+    };
     let realm = context.as_ref().map(|ext| ext.0.realm_id.as_str());
     match state.repo.delete_scim_event_subscription(&id, realm).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),

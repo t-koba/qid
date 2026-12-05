@@ -1,6 +1,9 @@
 use axum::{
     Json,
-    extract::{Extension, Path, Query, RawQuery, State, rejection::QueryRejection},
+    extract::{
+        Extension, Path, Query, RawQuery, State,
+        rejection::{PathRejection, QueryRejection},
+    },
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -135,10 +138,13 @@ pub(crate) async fn schemas<R: Repository>(
 pub(crate) async fn get_schema<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
-    Path(id): Path<String>,
+    path: Result<Path<String>, PathRejection>,
     RawQuery(raw): RawQuery,
     query: Result<Query<DiscoveryQuery>, QueryRejection>,
 ) -> Response {
+    let Some(id) = super::scim_path(path) else {
+        return super::malformed_scim_path_response();
+    };
     let Some(query) = scim_query(query) else {
         return malformed_scim_query_response();
     };
@@ -174,10 +180,13 @@ pub(crate) async fn resource_types<R: Repository>(
 pub(crate) async fn get_resource_type<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
-    Path(id): Path<String>,
+    path: Result<Path<String>, PathRejection>,
     RawQuery(raw): RawQuery,
     query: Result<Query<DiscoveryQuery>, QueryRejection>,
 ) -> Response {
+    let Some(id) = super::scim_path(path) else {
+        return super::malformed_scim_path_response();
+    };
     let Some(query) = scim_query(query) else {
         return malformed_scim_query_response();
     };

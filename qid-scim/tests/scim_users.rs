@@ -8844,3 +8844,23 @@ async fn scim_query_extractor_rejections_use_the_scim_error_envelope() {
         assert_eq!(error["detail"], "Malformed SCIM query parameter");
     }
 }
+
+#[tokio::test]
+async fn scim_path_extractor_rejections_use_the_scim_error_envelope() {
+    let app = setup().await;
+    for path in ["/scim/v2/Schemas/%FF", "/scim/v2/Users/%FF"] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = response_json(response).await;
+        assert_eq!(
+            error["schemas"],
+            serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+        );
+        assert_eq!(error["status"], "400");
+        assert_eq!(error["detail"], "Malformed SCIM path parameter");
+    }
+}

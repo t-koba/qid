@@ -4,7 +4,10 @@ use super::list::{
 };
 use super::write::{self, Condition, WriteError, WriteResult};
 use axum::{
-    extract::{Extension, Path, Query, RawQuery, State, rejection::QueryRejection},
+    extract::{
+        Extension, Path, Query, RawQuery, State,
+        rejection::{PathRejection, QueryRejection},
+    },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -200,9 +203,12 @@ pub(crate) async fn create_user_record<R: Repository>(
 pub(crate) async fn get_user<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
-    Path(id): Path<String>,
+    path: Result<Path<String>, PathRejection>,
     RawQuery(raw): RawQuery,
 ) -> Response {
+    let Some(id) = super::scim_path(path) else {
+        return super::malformed_scim_path_response();
+    };
     let projection = match Projection::from_query(raw.as_deref()) {
         Ok(projection) => projection,
         Err(error) => return qid_http::error_response(error),
@@ -232,9 +238,12 @@ pub(crate) async fn replace_user<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    path: Result<Path<String>, PathRejection>,
     JsonObject(raw): JsonObject<serde_json::Value>,
 ) -> impl IntoResponse {
+    let Some(id) = super::scim_path(path) else {
+        return super::malformed_scim_path_response();
+    };
     metrics::counter!("qid_scim_operations_total", "operation" => "replace_user").increment(1);
     let existing = match super::write::checked_resource(
         state.repo.get_scim_user(&id).await,
@@ -332,9 +341,12 @@ pub(crate) async fn patch_user<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    path: Result<Path<String>, PathRejection>,
     JsonObject(raw): JsonObject<serde_json::Value>,
 ) -> impl IntoResponse {
+    let Some(id) = super::scim_path(path) else {
+        return super::malformed_scim_path_response();
+    };
     metrics::counter!("qid_scim_operations_total", "operation" => "patch_user").increment(1);
     let req = parse_body!(raw, super::parse_user_patch);
     let user = match super::write::checked_resource(
@@ -803,9 +815,12 @@ pub(crate) async fn delete_user<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    path: Result<Path<String>, PathRejection>,
     RawQuery(raw): RawQuery,
 ) -> impl IntoResponse {
+    let Some(id) = super::scim_path(path) else {
+        return super::malformed_scim_path_response();
+    };
     let hard = match super::parse_hard_delete_query(raw.as_deref()) {
         Ok(value) => value,
         Err(error) => return qid_http::error_response(error),

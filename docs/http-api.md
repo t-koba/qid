@@ -486,7 +486,8 @@ Error JSON envelope; its detail is generic and does not echo query text. POST,
 PUT, and PATCH requests require exactly one JSON `Content-Type`
 (`application/json` or `application/*+json`): a missing or unsupported media
 type returns HTTP 415, and duplicate or invalid header fields return HTTP 400,
-each with a SCIM Error JSON body.
+each with a SCIM Error JSON body. Invalid percent-encoded path parameters also
+return a generic HTTP 400 SCIM Error rather than Axum's plain-text rejection.
 
 Discovery lookups return the same object as the corresponding collection entry.
 Use the schema URI exactly as advertised, encoded as one path segment (for

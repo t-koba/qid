@@ -57,7 +57,7 @@ pub(crate) fn malformed_scim_query_response() -> Response {
 }
 
 /// Keep post-extraction validation failures in the SCIM Error envelope.
-pub(crate) fn scim_query_validation_error(error: QidError) -> Response {
+pub(crate) fn scim_validation_error(error: QidError) -> Response {
     match error {
         QidError::BadRequest { message } => {
             crate::response::scim_error(StatusCode::BAD_REQUEST, &message)

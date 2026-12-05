@@ -8076,11 +8076,7 @@ async fn scim_device_create_rejects_unknown_attribute_names() {
             .body(Body::from(body))
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::BAD_REQUEST,
-            "body must be rejected: {body}"
-        );
+        assert_scim_bad_request(response, None).await;
     }
 
     let list_request = Request::builder()
@@ -8163,6 +8159,7 @@ async fn scim_event_subscription_create_rejects_invalid_payloads() {
         r#"{"realm":"corp","callback":"https://events.example.com/hook","eventTypes":["user.created"],"callBack":"https://events.example.com/other"}"#,
         r#"{"realm":"corp","callback":"https://events.example.com/hook","eventTypes":"user.created"}"#,
         r#"{"realm":"corp","callback":"https://events.example.com/hook","eventTypes":["user.created"],"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"]}"#,
+        r#"{"realm":"corp","callback":"http://events.example.com/hook","eventTypes":["user.created"]}"#,
     ] {
         let request = Request::builder()
             .method(Method::POST)
@@ -8171,11 +8168,7 @@ async fn scim_event_subscription_create_rejects_invalid_payloads() {
             .body(Body::from(body))
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::BAD_REQUEST,
-            "body must be rejected: {body}"
-        );
+        assert_scim_bad_request(response, None).await;
     }
 
     let list_request = Request::builder()

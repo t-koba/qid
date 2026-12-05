@@ -38,11 +38,11 @@ pub(crate) async fn list_groups<R: Repository>(
         return malformed_scim_query_response();
     };
     if let Err(error) = validate_collection_query_keys(raw.as_deref()) {
-        return super::scim_query_validation_error(error);
+        return super::scim_validation_error(error);
     }
     let projection = match Projection::from_query(raw.as_deref()) {
         Ok(projection) => projection,
-        Err(error) => return super::scim_query_validation_error(error),
+        Err(error) => return super::scim_validation_error(error),
     };
     groups(&state, context, query, sort, projection).await
 }
@@ -58,7 +58,7 @@ pub(crate) async fn search_groups<R: Repository>(
     };
     let (query, sort, projection) = match body.into_list(query) {
         Ok(query) => query,
-        Err(error) => return super::scim_query_validation_error(error),
+        Err(error) => return super::scim_validation_error(error),
     };
     groups(&state, context, query, sort, projection).await
 }
@@ -73,15 +73,15 @@ async fn groups<R: Repository>(
     metrics::counter!("qid_scim_operations_total", "operation" => "list_groups").increment(1);
     let sort = match sort.group_sort() {
         Ok(sort) => sort,
-        Err(error) => return super::scim_query_validation_error(error),
+        Err(error) => return super::scim_validation_error(error),
     };
     if let Err(error) = projection.validate_group_selection() {
-        return super::scim_query_validation_error(error);
+        return super::scim_validation_error(error);
     }
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
     let pagination = match Pagination::new(state, "Groups", &realm, &query, sort.scope) {
         Ok(value) => value,
-        Err(error) => return super::scim_query_validation_error(error),
+        Err(error) => return super::scim_validation_error(error),
     };
     let filter = match query
         .filter
@@ -91,7 +91,7 @@ async fn groups<R: Repository>(
     {
         Ok(Some(qid_storage::ScimListFilter::False)) => return pagination.response(0, Vec::new()),
         Ok(filter) => filter,
-        Err(error) => return super::scim_query_validation_error(error),
+        Err(error) => return super::scim_validation_error(error),
     };
     let (total, page) = match state
         .repo
@@ -163,7 +163,7 @@ pub(crate) async fn get_group<R: Repository>(
         Ok(projection)
     }) {
         Ok(projection) => projection,
-        Err(error) => return super::scim_query_validation_error(error),
+        Err(error) => return super::scim_validation_error(error),
     };
     match super::write::checked_resource(
         state.repo.get_scim_group(&id).await,

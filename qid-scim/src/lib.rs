@@ -281,7 +281,7 @@ async fn create_device<R: Repository>(
 ) -> impl IntoResponse {
     let req = match inbound::parse_create_device(raw) {
         Ok(req) => req,
-        Err(error) => return qid_http::error_response(error),
+        Err(error) => return inbound::scim_validation_error(error),
     };
     let extension = req.extension.unwrap_or_default();
     let device = ScimDevice {
@@ -413,7 +413,7 @@ async fn create_event_subscription<R: Repository>(
 ) -> impl IntoResponse {
     let req = match inbound::parse_create_event_subscription(raw) {
         Ok(req) => req,
-        Err(error) => return qid_http::error_response(error),
+        Err(error) => return inbound::scim_validation_error(error),
     };
     let realm_id = inbound::realm_opt(context.as_ref().map(|ext| &ext.0), req.realm)
         .unwrap_or_else(inbound::default_realm);
@@ -431,7 +431,7 @@ async fn create_event_subscription<R: Repository>(
         }
     };
     if let Err(error) = validate_callback_url(&req.callback_url, allowed_hosts) {
-        return qid_http::error_response(error);
+        return inbound::scim_validation_error(error);
     }
     let sub = ScimEventSubscription {
         id: req

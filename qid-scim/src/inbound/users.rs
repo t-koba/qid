@@ -46,11 +46,11 @@ pub(crate) async fn list_users<R: Repository>(
         return malformed_scim_query_response();
     };
     if let Err(error) = validate_collection_query_keys(raw.as_deref()) {
-        return super::scim_query_validation_error(error);
+        return super::scim_validation_error(error);
     }
     let projection = match Projection::from_query(raw.as_deref()) {
         Ok(projection) => projection,
-        Err(error) => return super::scim_query_validation_error(error),
+        Err(error) => return super::scim_validation_error(error),
     };
     users(&state, context, query, sort, projection).await
 }
@@ -66,7 +66,7 @@ pub(crate) async fn search_users<R: Repository>(
     };
     let (query, sort, projection) = match body.into_list(query) {
         Ok(query) => query,
-        Err(error) => return super::scim_query_validation_error(error),
+        Err(error) => return super::scim_validation_error(error),
     };
     users(&state, context, query, sort, projection).await
 }
@@ -81,18 +81,18 @@ async fn users<R: Repository>(
     metrics::counter!("qid_scim_operations_total", "operation" => "list_users").increment(1);
     let sort = match sort.user_sort() {
         Ok(sort) => sort,
-        Err(error) => return super::scim_query_validation_error(error),
+        Err(error) => return super::scim_validation_error(error),
     };
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
     let realm_id = RealmId(realm.clone());
     let protocol = custom::protocol(state, &realm_id.0);
     let schemas = protocol.map_or(&[][..], |scim| scim.custom_schemas.as_slice());
     if let Err(error) = projection.validate_selection(schemas) {
-        return super::scim_query_validation_error(error);
+        return super::scim_validation_error(error);
     }
     let pagination = match Pagination::new(state, "Users", &realm, &query, sort.scope) {
         Ok(value) => value,
-        Err(error) => return super::scim_query_validation_error(error),
+        Err(error) => return super::scim_validation_error(error),
     };
     let filter = match query
         .filter
@@ -102,7 +102,7 @@ async fn users<R: Repository>(
     {
         Ok(Some(qid_storage::ScimListFilter::False)) => return pagination.response(0, Vec::new()),
         Ok(filter) => filter,
-        Err(error) => return super::scim_query_validation_error(error),
+        Err(error) => return super::scim_validation_error(error),
     };
     let (total, page) = match state
         .repo
@@ -219,7 +219,7 @@ pub(crate) async fn get_user<R: Repository>(
     };
     let projection = match Projection::from_query(raw.as_deref()) {
         Ok(projection) => projection,
-        Err(error) => return super::scim_query_validation_error(error),
+        Err(error) => return super::scim_validation_error(error),
     };
     metrics::counter!("qid_scim_operations_total", "operation" => "get_user").increment(1);
     match super::write::checked_resource(
@@ -234,7 +234,7 @@ pub(crate) async fn get_user<R: Repository>(
             if let Err(error) =
                 projection.validate_selection(custom::configured(&state, &value.realm_id))
             {
-                return super::scim_query_validation_error(error);
+                return super::scim_validation_error(error);
             }
             user_response(&state, StatusCode::OK, value, &projection)
         }
@@ -910,7 +910,7 @@ pub(crate) async fn delete_user<R: Repository>(
     };
     let hard = match super::parse_hard_delete_query(raw.as_deref()) {
         Ok(value) => value,
-        Err(error) => return super::scim_query_validation_error(error),
+        Err(error) => return super::scim_validation_error(error),
     };
     metrics::counter!("qid_scim_operations_total", "operation" => "delete_user").increment(1);
     let user = match super::write::checked_resource(

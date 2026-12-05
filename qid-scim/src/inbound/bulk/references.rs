@@ -14,7 +14,7 @@ use crate::{
     inbound::{
         custom::Projection,
         groups::build_group,
-        normalize_scim_attributes, parse_create_group, parse_create_user,
+        normalize_scim_attributes, parse_create_group, parse_create_user, patch_path,
         users::{build_user, publish_user_write},
     },
     response::scim_group,
@@ -87,7 +87,7 @@ fn visit_references<'a>(
         }
         (Resource::Group, "PATCH", Some(_)) => {
             for (path, value) in patch_values(data) {
-                if path == "members" {
+                if path.eq_ignore_ascii_case("members") {
                     visit_members(value, &mut lookup);
                 }
             }
@@ -106,13 +106,9 @@ fn visit_references<'a>(
                     for extension in fields(value, "enterprise") {
                         visit_manager(extension, &mut lookup);
                     }
-                } else if matches!(path.as_str(), ENTERPRISE_USER_SCHEMA | "enterprise") {
+                } else if patch_path::enterprise_container(&path) {
                     visit_manager(value, &mut lookup);
-                } else if let Some(attribute) = path
-                    .strip_prefix(ENTERPRISE_USER_SCHEMA)
-                    .and_then(|tail| tail.strip_prefix(':'))
-                    .or_else(|| path.strip_prefix("enterprise."))
-                {
+                } else if let Some(attribute) = patch_path::enterprise_attribute(&path) {
                     if attribute.eq_ignore_ascii_case("manager") {
                         manager_fields(value, &mut lookup);
                     } else if attribute.eq_ignore_ascii_case("manager.value") {

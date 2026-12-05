@@ -556,13 +556,22 @@ array. The only other accepted member is optional `schemas`; each entry must be
 the exact PatchOp schema URN `urn:ietf:params:scim:api:messages:2.0:PatchOp`.
 Each operation must be an object containing only `op`, `path`, and `value`.
 These envelope and operation member names match case-insensitively, with
-case-insensitive duplicates rejected; schema URN values and PATCH path text
-are not case-folded. Unknown fields, malformed schema metadata, missing or empty
-operations, and non-object operation entries return HTTP 400 without mutation.
-Bulk PATCH uses the same data validation.
+case-insensitive duplicates rejected. Path comparison does not apply to the
+PatchOp `schemas` envelope values, which still require the exact identifier.
+Unknown fields, malformed schema metadata, missing or empty operations, and
+non-object operation entries return HTTP 400 without mutation. Bulk PATCH uses
+the same data validation and path comparison.
+
+For supported PATCH paths, attribute and subattribute names are ASCII
+case-insensitive, as is the schema URN prefix of a fully qualified path such as
+`<schema-URN>:<attribute>` (RFC 7644 §§3.5.2, 3.10). A standalone extension URN
+uses RFC 2141 §5 lexical equivalence: the scheme and namespace identifier are
+ASCII case-insensitive, while the namespace-specific string is case-sensitive
+apart from hex digits in percent escapes (which are not decoded). Writes keep
+canonical schema and attribute names.
 
 PATCH supports `add`, `replace`, and `remove` on an extension URN or a qualified
-`<schema-URN>:<attribute>` path. For Users and Groups, every `add` and
+extension attribute path. For Users and Groups, every `add` and
 `replace` operation requires a `value` member; omission returns HTTP 400 without
 mutation, while an explicit JSON `null` is still validated as supplied. An `add`
 appends to an

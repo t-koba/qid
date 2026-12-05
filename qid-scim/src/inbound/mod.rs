@@ -16,6 +16,7 @@ mod complex;
 pub(crate) mod custom;
 mod groups;
 mod list;
+mod patch_path;
 mod schemas;
 mod users;
 mod write;

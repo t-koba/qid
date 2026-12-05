@@ -509,7 +509,7 @@ async fn scim_group_can_be_created_patched_filtered_and_deleted() {
         .uri("/scim/v2/Groups")
         .header("Content-Type", "application/json")
         .body(Body::from(
-            r#"{"realm":"corp","displayName":"engineering","members":[{"value":"user-1"}]}"#,
+            r#"{"realm":"corp","displayName":"engineering","externalId":"team-1","members":[{"value":"user-1"}]}"#,
         ))
         .unwrap();
     let create_response = app.clone().oneshot(create_request).await.unwrap();
@@ -524,13 +524,14 @@ async fn scim_group_can_be_created_patched_filtered_and_deleted() {
         .header("Content-Type", "application/json")
         .header(IF_MATCH, created_version.as_str())
         .body(Body::from(
-            r#"{"Operations":[{"op":"replace","path":"displayName","value":"platform"},{"op":"replace","path":"members","value":[{"value":"user-2"}]}]}"#,
+            r#"{"Operations":[{"op":"replace","path":"DiSpLaYnAmE","value":"platform"},{"op":"replace","path":"MeMbErS","value":[{"value":"user-2"}]}]}"#,
         ))
         .unwrap();
     let patch_response = app.clone().oneshot(patch_request).await.unwrap();
     assert_eq!(patch_response.status(), StatusCode::OK);
     let patched = response_json(patch_response).await;
     assert_eq!(patched["displayName"], "platform");
+    assert_eq!(patched["externalId"], "team-1");
     assert_eq!(patched["members"][0]["value"], "user-2");
     assert_ne!(patched["meta"]["version"], created_version);
 
@@ -1665,7 +1666,7 @@ async fn scim_bulk_resolves_earlier_and_forward_references_in_request_order() {
             "displayName":"bulkId:later", "MEMBERS":[{"VALUE":"bulkId:early"}, {"value":"bulkId:later"}]
         }},
         {"method":"PATCH", "path":"/Groups/bulkId:team", "data":{"operations":[
-            {"OP":"add", "PATH":"members", "VALUE":{"value":"bulkId:manager"}}
+            {"OP":"add", "PATH":"MeMbErS", "VALUE":{"value":"bulkId:manager"}}
         ]}},
         {"method":"POST", "path":"/Users", "bulkId":"later", "data":{
             "userName":"later", ENTERPRISE_USER_SCHEMA: {"manager":{
@@ -1689,6 +1690,7 @@ async fn scim_bulk_resolves_earlier_and_forward_references_in_request_order() {
     assert_eq!(ops[0]["response"]["userName"], "bulkId:later");
     assert_eq!(ops[1]["bulkId"], "team");
     assert_eq!(ops[1]["response"]["displayName"], "bulkId:later");
+    assert_eq!(ops[2]["response"]["displayName"], "bulkId:later");
     let early_id = &ops[0]["response"]["id"];
     let later_id = &ops[3]["response"]["id"];
     let manager_id = &ops[4]["response"]["id"];
@@ -5219,6 +5221,91 @@ async fn version_test_get(app: &Router, path: &str) -> serde_json::Value {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     response_json(response).await
+}
+
+#[tokio::test]
+async fn scim_patch_path_comparison_keeps_canonical_names_and_bare_urn_distinctions() {
+    use serde_json::{Value, json};
+
+    let custom_urn = CUSTOM_DISCOVERY_URN;
+    let (app, repo, dir) = setup_custom_users(custom_schema(custom_urn, "Profile", "label")).await;
+    let (_, created) = custom_user_request(
+        &app,
+        Method::POST,
+        "/scim/v2/Users",
+        json!({
+            "userName": "before", "externalId": "user-1",
+            (ENTERPRISE_USER_SCHEMA): {"department": "Sales", "manager": {"displayName": "Ada"}},
+            (custom_urn): {"label": "initial"}
+        }),
+        None,
+        StatusCode::CREATED,
+    )
+    .await;
+    let path = format!("/Users/{}", created["id"].as_str().unwrap());
+    let uri = format!("/scim/v2{path}");
+    let qualified = ENTERPRISE_USER_SCHEMA.to_ascii_uppercase();
+    let (_, patched) = custom_user_request(
+        &app, Method::PATCH, &uri,
+        json!({"Operations": [
+            {"op": "replace", "path": "UsErNaMe", "value": "direct"},
+            {"op": "replace", "path": format!("{qualified}:DePaRtMeNt"), "value": "IT"},
+            {"op": "add", "path": format!("{qualified}:eMpLoYeEnUmBeR"), "value": "E1"},
+            {"op": "replace", "path": format!("{}:LaBeL", custom_urn.to_ascii_uppercase()), "value": "qualified"}
+        ]}), None, StatusCode::OK,
+    ).await;
+    let mut expected = created;
+    expected["userName"] = json!("direct");
+    expected[ENTERPRISE_USER_SCHEMA]["department"] = json!("IT");
+    expected[ENTERPRISE_USER_SCHEMA]["employeeNumber"] = json!("E1");
+    expected[custom_urn]["label"] = json!("qualified");
+    expected["meta"] = patched["meta"].clone();
+    assert_eq!(patched, expected);
+
+    let bare_enterprise = ENTERPRISE_USER_SCHEMA.replacen("urn:ietf:", "URN:IeTf:", 1);
+    let bulk = version_test_bulk(&app, json!({"Operations": [
+        {"method": "POST", "path": "/Users", "bulkId": "manager", "data": {"userName": "manager"}},
+        {"method": "PATCH", "path": path, "data": {"Operations": [
+            {"op": "replace", "path": "uSeRnAmE", "value": "bulk"},
+            {"op": "replace", "path": bare_enterprise, "value": {"costCenter": "C1"}},
+            {"op": "replace", "path": format!("{qualified}:mAnAgEr.VaLuE"), "value": "bulkId:manager"},
+            {"op": "replace", "path": "URN:EXAMPLE:Profile/Region%2fUnit", "value": {"label": "bare"}}
+        ]}}
+    ]})).await;
+    let operations = &bulk["Operations"];
+    assert_eq!(operations[0]["status"], "201", "{bulk}");
+    assert_eq!(operations[1]["status"], "200", "{bulk}");
+    let (tag, stored) =
+        custom_user_request(&app, Method::GET, &uri, Value::Null, None, StatusCode::OK).await;
+    expected["userName"] = json!("bulk");
+    expected[ENTERPRISE_USER_SCHEMA]["costCenter"] = json!("C1");
+    // This supported dotted path keeps its existing literal-key storage semantics.
+    expected[ENTERPRISE_USER_SCHEMA]["manager.value"] = operations[0]["response"]["id"].clone();
+    expected[custom_urn]["label"] = json!("bare");
+    expected["meta"] = stored["meta"].clone();
+    assert_eq!(stored, expected);
+
+    for bare in [qualified, custom_urn.to_ascii_uppercase()] {
+        let (_, error) = custom_user_request(
+            &app,
+            Method::PATCH,
+            &uri,
+            json!({"Operations": [
+                {"op": "replace", "path": "UsErNaMe", "value": "not committed"},
+                {"op": "remove", "path": bare}
+            ]}),
+            tag.as_deref(),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(error["error"], format!("bad request: {UNSUPPORTED_ERROR}"));
+    }
+    assert_eq!(
+        custom_user_request(&app, Method::GET, &uri, Value::Null, None, StatusCode::OK).await,
+        (tag, stored),
+    );
+    drop((app, repo));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]

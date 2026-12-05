@@ -319,7 +319,9 @@ fn apply_group_patch(group: &mut ScimGroup, op: PatchOperation) -> WriteResult<(
     }
     require_patch_value(&op)?;
     let value = op.value.into_option();
-    match (op_name.as_str(), path) {
+    let attribute = super::patch_path::canonical(path, &["displayName", "externalId", "members"])
+        .unwrap_or(path);
+    match (op_name.as_str(), attribute) {
         ("add" | "replace", "displayName") => {
             group.display_name = string_value(value, "displayName")?
         }

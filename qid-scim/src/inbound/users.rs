@@ -2,6 +2,7 @@ use super::custom::{self, Projection};
 use super::list::{
     Pagination, SearchQuery, SearchRequest, SortQuery, validate_collection_query_keys,
 };
+use super::patch_path;
 use super::write::{self, Condition, WriteError, WriteResult};
 use axum::{
     extract::{
@@ -491,24 +492,44 @@ fn apply_user_attribute(
     mut value: Option<serde_json::Value>,
     explicit_path: bool,
 ) -> Result<(), QidError> {
+    let attribute = if explicit_path {
+        if patch_path::enterprise_container(path) {
+            ENTERPRISE_USER_SCHEMA
+        } else {
+            patch_path::canonical(
+                path,
+                &["userName", "externalId", "active", "name", "emails"],
+            )
+            .unwrap_or(path)
+        }
+    } else {
+        path
+    };
     // Canonicalize the advertised complex containers before storing them.
-    match (path, value.as_mut()) {
+    match (attribute, value.as_mut()) {
         ("name", Some(value)) => super::complex::validate_name(value)?,
         ("emails", Some(value)) => super::complex::validate_emails(value)?,
         _ => {}
     }
-    let enterprise_path = format!("{ENTERPRISE_USER_SCHEMA}:");
-    let core_path = format!("{}:", super::CORE_USER_SCHEMA);
+    let exact_schema = |schema| {
+        path == schema
+            || path
+                .strip_prefix(schema)
+                .is_some_and(|rest| rest.starts_with(':'))
+    };
     let unsupported_urn_path = super::has_urn_scheme(path)
-        && path != ENTERPRISE_USER_SCHEMA
-        && !path.starts_with(&enterprise_path)
-        && path != super::CORE_USER_SCHEMA
-        && !path.starts_with(&core_path);
+        && attribute != ENTERPRISE_USER_SCHEMA
+        && !(if explicit_path {
+            patch_path::qualified_attribute(path, ENTERPRISE_USER_SCHEMA).is_some()
+        } else {
+            exact_schema(ENTERPRISE_USER_SCHEMA)
+        })
+        && !exact_schema(super::CORE_USER_SCHEMA);
     let bad = matches!(value.as_ref(), Some(v) if reject_unsupported_user_extensions(v).is_err());
     if unsupported_urn_path || bad {
         return Err(unsupported_schema_error());
     }
-    match (op_name, path) {
+    match (op_name, attribute) {
         ("add" | "replace", "userName") => user.user_name = string_value(value, "userName")?,
         ("add" | "replace", "externalId") => {
             let new_value = string_value(value, "externalId")?;
@@ -794,25 +815,52 @@ fn apply_enterprise_patch(
     path: &str,
     value: Option<serde_json::Value>,
 ) -> Result<(), QidError> {
-    let Some(attribute) = path
-        .strip_prefix(&(ENTERPRISE_USER_SCHEMA.to_string() + ":"))
-        .or_else(|| path.strip_prefix("enterprise."))
-    else {
+    let Some(attribute) = patch_path::enterprise_attribute(path) else {
         return Err(super::unsupported_patch(op_name, path));
     };
     let Some(object) = user.enterprise_json.as_object_mut() else {
         user.enterprise_json = serde_json::json!({});
         return apply_enterprise_patch(user, op_name, path, value);
     };
+    // Enterprise PATCH has historically addressed literal object keys here,
+    // including dotted suffixes. Compare the key without changing that shape.
+    let canonical = patch_path::canonical(
+        attribute,
+        &[
+            "employeeNumber",
+            "costCenter",
+            "organization",
+            "division",
+            "department",
+            "manager",
+            "manager.value",
+            "manager.$ref",
+            "manager.displayName",
+        ],
+    );
+    let preferred = canonical.unwrap_or(attribute);
+    let existing = if object.contains_key(preferred) {
+        preferred.to_owned()
+    } else if object.contains_key(attribute) {
+        attribute.to_owned()
+    } else {
+        object
+            .keys()
+            .find(|key| key.eq_ignore_ascii_case(attribute))
+            .map_or_else(|| preferred.to_owned(), String::clone)
+    };
     match op_name {
         "add" | "replace" => {
             let value = value.ok_or_else(|| QidError::BadRequest {
                 message: format!("{attribute} value is required"),
             })?;
-            object.insert(attribute.to_string(), value);
+            if preferred != existing && canonical.is_some() {
+                object.remove(&existing);
+            }
+            object.insert(canonical.map_or(existing, str::to_owned), value);
         }
         "remove" => {
-            object.remove(attribute);
+            object.remove(&existing);
         }
         _ => return Err(super::unsupported_patch(op_name, path)),
     }

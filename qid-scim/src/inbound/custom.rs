@@ -235,6 +235,9 @@ pub(super) fn patch<'a>(
 ) -> QidResult<bool> {
     let schema = schema_for(schemas, path);
     let (schema, attr) = if let Some(schema) = schema {
+        if !super::patch_path::urn_eq(path, &schema.id) {
+            return Err(unsupported_schema_error());
+        }
         (schema, None)
     } else if let Some((schema, name)) = path
         .rsplit_once(':')

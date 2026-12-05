@@ -14,6 +14,7 @@ use super::custom::{self, Projection};
 use super::groups::{
     create_group_record, delete_group_record, patch_group_record, replace_group_record,
 };
+use super::urn;
 use super::users::{
     create_user_record, delete_user_record, patch_user_record, replace_user_record, user_version,
 };
@@ -133,7 +134,8 @@ fn parse_bulk_request(
         .get("schemas")
         .and_then(Value::as_array)
         .map(Vec::as_slice);
-    if !matches!(schemas, Some([Value::String(schema)]) if schema == BULK_REQUEST_SCHEMA) {
+    if !matches!(schemas, Some([Value::String(schema)]) if urn::lexically_eq(schema, BULK_REQUEST_SCHEMA))
+    {
         return Err(bad_request(&format!(
             "schemas must contain only {BULK_REQUEST_SCHEMA}"
         )));

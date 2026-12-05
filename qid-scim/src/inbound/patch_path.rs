@@ -1,5 +1,6 @@
-//! PATCH path comparison (RFC 7644 §§3.5.2, 3.10), not envelope schema IDs.
+//! PATCH path comparison (RFC 7644 §§3.5.2, 3.10; RFC 2141 §5 for bare URNs).
 
+use super::urn;
 use crate::ENTERPRISE_USER_SCHEMA;
 
 pub(super) fn canonical(path: &str, names: &[&'static str]) -> Option<&'static str> {
@@ -18,35 +19,8 @@ pub(super) fn qualified_attribute<'a>(path: &'a str, schema: &str) -> Option<&'a
     strip_prefix(path, schema)?.strip_prefix(':')
 }
 
-/// A bare schema URN uses RFC 2141 §5 lexical equivalence instead.
-pub(super) fn urn_eq(path: &str, schema: &str) -> bool {
-    let Some((separator, _)) = schema.match_indices(':').nth(1) else {
-        return false;
-    };
-    let (prefix, nss) = schema.split_at(separator + 1);
-    let Some(rest) = strip_prefix(path, prefix) else {
-        return false;
-    };
-    if rest.len() != nss.len() {
-        return false;
-    }
-    // The NSS is exact except for the hex digits of percent escapes. Do not decode them.
-    let mut escape = 0;
-    rest.bytes().zip(nss.bytes()).all(|(a, b)| {
-        if escape > 0 {
-            escape -= 1;
-            a.eq_ignore_ascii_case(&b)
-        } else {
-            if b == b'%' {
-                escape = 2;
-            }
-            a == b
-        }
-    })
-}
-
 pub(super) fn enterprise_container(path: &str) -> bool {
-    path.eq_ignore_ascii_case("enterprise") || urn_eq(path, ENTERPRISE_USER_SCHEMA)
+    path.eq_ignore_ascii_case("enterprise") || urn::lexically_eq(path, ENTERPRISE_USER_SCHEMA)
 }
 
 pub(super) fn enterprise_attribute(path: &str) -> Option<&str> {

@@ -1629,12 +1629,16 @@ async fn scim_bulk_dispatches_create_and_delete_operations() {
         .uri("/scim/v2/Bulk")
         .header("Content-Type", "application/json")
         .body(Body::from(
-            r#"{"schemas":["urn:ietf:params:scim:api:messages:2.0:BulkRequest"],"failOnErrors":1,"Operations":[{"method":"POST","path":"/Users","bulkId":"u1","data":{"realm":"corp","userName":"bulk@example.com"}},{"method":"pOsT","path":"/Groups","bulkId":"U1","data":{"realm":"corp","displayName":"bulk-group"}}]}"#,
+            r#"{"schemas":["UrN:IeTf:params:scim:api:messages:2.0:BulkRequest"],"failOnErrors":1,"Operations":[{"method":"POST","path":"/Users","bulkId":"u1","data":{"realm":"corp","userName":"bulk@example.com"}},{"method":"pOsT","path":"/Groups","bulkId":"U1","data":{"realm":"corp","displayName":"bulk-group"}}]}"#,
         ))
         .unwrap();
     let bulk_response = app.clone().oneshot(bulk_request).await.unwrap();
     assert_eq!(bulk_response.status(), StatusCode::OK);
     let bulk = response_json(bulk_response).await;
+    assert_eq!(
+        bulk["schemas"],
+        serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:BulkResponse"])
+    );
     assert_eq!(bulk["Operations"][0]["status"], "201");
     assert_eq!(bulk["Operations"][1]["status"], "201");
 
@@ -7359,7 +7363,7 @@ async fn assert_search_pages(app: &Router, resource: &str, filter: &str) {
     use serde_json::json;
 
     let path = format!("{resource}/.search");
-    let unfiltered = json!({"schemas": [SEARCH_SCHEMA]});
+    let unfiltered = json!({"schemas": [SEARCH_SCHEMA.replacen("urn:ietf:", "UrN:IeTf:", 1)]});
     let mut filtered = json!({"schemas": [SEARCH_SCHEMA], "filter": filter, "count": 1});
     let unfiltered_page = post_search(app, &path, unfiltered.to_string()).await;
     assert_eq!(unfiltered_page.status(), StatusCode::OK);
@@ -7423,7 +7427,7 @@ async fn assert_search_pages(app: &Router, resource: &str, filter: &str) {
         json!([[SEARCH_SCHEMA], filter, 1, 1]).to_string(),
         "{}".into(),
         json!({"schemas": "wrong"}).to_string(),
-        json!({"schemas": [SEARCH_SCHEMA.to_ascii_lowercase()]}).to_string(),
+        json!({"schemas": [SEARCH_SCHEMA.replace("SearchRequest", "searchRequest")]}).to_string(),
         json!({"schemas": [SEARCH_SCHEMA, "urn:example:extra"]}).to_string(),
         format!(r#"{{"schemas":["{SEARCH_SCHEMA}"],"count":1,"count":2}}"#),
     ];
@@ -9038,11 +9042,17 @@ async fn scim_patch_envelopes_and_operations_fail_closed_atomically() {
     let group_uri = format!("/scim/v2/Groups/{}", group["id"].as_str().unwrap());
     let replacement =
         |path: &str| json!({"op": "replace", "path": path, "value": "must-not-commit"});
+    let equivalent_schema = PATCH_OP_SCHEMA.replacen("urn:ietf:", "UrN:IeTf:", 1);
+    let wrong_schema = PATCH_OP_SCHEMA.replace("PatchOp", "patchOp");
 
     for (uri, body) in [
         (
             user_uri.as_str(),
             json!({"schemas": [PATCH_OP_SCHEMA], "Operations": [replacement("userName")], "unexpected": true}),
+        ),
+        (
+            user_uri.as_str(),
+            json!({"schemas": [wrong_schema], "Operations": [replacement("userName")]}),
         ),
         (
             user_uri.as_str(),
@@ -9094,6 +9104,10 @@ async fn scim_patch_envelopes_and_operations_fail_closed_atomically() {
 
     for (uri, data) in [
         (
+            group_uri.as_str(),
+            json!({"schemas": [wrong_schema], "Operations": [replacement("displayName")]}),
+        ),
+        (
             user_uri.as_str(),
             json!({"Operations": [replacement("userName"), {"op": "replace", "path": "userName", "value": "must-not-commit", "unexpected": true}]}),
         ),
@@ -9122,7 +9136,7 @@ async fn scim_patch_envelopes_and_operations_fail_closed_atomically() {
         json!({"Operations": [{
             "method": "PATCH",
             "path": user_uri,
-            "data": {"SCHEMAS": [PATCH_OP_SCHEMA], "oPeRaTiOnS": [{"OP": "replace", "PATH": "userName", "VALUE": "bulk-case-insensitive"}]}
+            "data": {"SCHEMAS": [equivalent_schema], "oPeRaTiOnS": [{"OP": "replace", "PATH": "userName", "VALUE": "bulk-case-insensitive"}]}
         }]}),
     )
     .await;
@@ -9135,7 +9149,7 @@ async fn scim_patch_envelopes_and_operations_fail_closed_atomically() {
     for (uri, body, field) in [
         (
             user_uri.as_str(),
-            json!({"SCHEMAS": [PATCH_OP_SCHEMA], "oPeRaTiOnS": [{"OP": "replace", "PATH": "userName", "VALUE": "must-not-commit"}]}),
+            json!({"SCHEMAS": [equivalent_schema], "oPeRaTiOnS": [{"OP": "replace", "PATH": "userName", "VALUE": "must-not-commit"}]}),
             "userName",
         ),
         (
@@ -9270,7 +9284,9 @@ async fn scim_bulk_rejects_invalid_envelopes_before_any_write() {
         Some(json!([])),
         Some(json!([null])),
         Some(json!([BULK_REQUEST_SCHEMA, BULK_REQUEST_SCHEMA])),
-        Some(json!([BULK_REQUEST_SCHEMA.to_ascii_lowercase()])),
+        Some(json!([
+            BULK_REQUEST_SCHEMA.replace("BulkRequest", "bulkRequest")
+        ])),
     ] {
         reject(
             change_field(envelope(json!([create])), "schemas", schemas),

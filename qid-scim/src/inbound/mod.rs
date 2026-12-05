@@ -18,6 +18,7 @@ mod groups;
 mod list;
 mod patch_path;
 mod schemas;
+mod urn;
 mod users;
 mod write;
 
@@ -447,9 +448,11 @@ fn parse_patch(mut raw: Value, description: &str) -> Result<PatchRequest, QidErr
     }
     if object.get("schemas").is_some_and(|schemas| {
         schemas.as_array().is_none_or(|entries| {
-            entries
-                .iter()
-                .any(|entry| entry.as_str() != Some(PATCH_OP_SCHEMA))
+            entries.iter().any(|entry| {
+                !entry
+                    .as_str()
+                    .is_some_and(|schema| urn::lexically_eq(schema, PATCH_OP_SCHEMA))
+            })
         })
     }) {
         return Err(unsupported_schema_error());

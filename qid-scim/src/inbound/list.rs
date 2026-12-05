@@ -1,6 +1,6 @@
 //! Shared SearchRequest, pagination, and list responses for Users and Groups.
 use super::custom::Projection;
-use super::{ListQuery, MAX_LIST_RESULTS, default_realm, users::scim_cursor_secret};
+use super::{ListQuery, MAX_LIST_RESULTS, default_realm, urn, users::scim_cursor_secret};
 use crate::response::{cursor_scope_fingerprint, decode_cursor, encode_cursor};
 use axum::Json;
 use axum::response::{IntoResponse, Response};
@@ -83,7 +83,8 @@ impl SearchRequest {
         self,
         query: SearchQuery,
     ) -> QidResult<(ListQuery, SortQuery, Projection)> {
-        if self.schemas != [SEARCH_REQUEST_SCHEMA] {
+        if !matches!(self.schemas.as_slice(), [schema] if urn::lexically_eq(schema, SEARCH_REQUEST_SCHEMA))
+        {
             return Err(QidError::BadRequest {
                 message: format!("schemas must contain exactly {SEARCH_REQUEST_SCHEMA}"),
             });

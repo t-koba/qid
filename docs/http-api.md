@@ -494,6 +494,12 @@ Use the schema URI exactly as advertised, encoded as one path segment (for
 example, `/` as `%2F`; encode any literal `%` in the URI as `%25`). An unknown
 ID or a schema not advertised in the authenticated realm returns a SCIM 404.
 
+The `schemas` values in PatchOp, BulkRequest, and SearchRequest are compared
+with their standard message URNs using RFC 2141 §5 lexical equivalence. The
+leading `urn:` token, namespace identifier (`ietf`), and hex digits in percent
+escapes are ASCII case-insensitive. Escapes are not decoded, and all other
+namespace-specific bytes must match exactly. SCIM responses use canonical URNs.
+
 ### Bulk limits
 
 `POST <base>/Bulk` accepts up to the authenticated realm's advertised
@@ -503,11 +509,12 @@ and 1 MiB. The payload limit counts raw body bytes, including whitespace, even
 for chunked requests. The server checks bytes before parsing JSON and checks the
 operation count before executing any operation. Exceeding either limit rejects
 the entire request with HTTP 413 and a SCIM Error naming the limit and its value.
-A valid request includes the exact BulkRequest schema URI and an `Operations`
-array. Invalid JSON (including duplicate JSON member names), unknown envelope
-fields, or invalid request-wide fields return HTTP 400 with a single SCIM Error
-before any operation executes. `failOnErrors`, when supplied, must be a
-non-negative integer.
+A valid request includes an `Operations` array and a `schemas` array with one
+entry matching `urn:ietf:params:scim:api:messages:2.0:BulkRequest`. Invalid JSON
+(including duplicate JSON member names), unknown envelope fields, or invalid
+request-wide fields return HTTP 400 with a single SCIM Error before any
+operation executes. `failOnErrors`, when supplied, must be a non-negative
+integer.
 
 An accepted request returns HTTP 200 with a BulkResponse. Malformed operation
 entries or fields produce a per-operation `400` status and SCIM Error in
@@ -552,12 +559,11 @@ change to a non-returned value invalidates an earlier ETag. Directory and HR
 updates preserve client-owned custom attributes.
 
 User and Group PATCH bodies require a JSON object with a non-empty `Operations`
-array. The only other accepted member is optional `schemas`; each entry must be
-the exact PatchOp schema URN `urn:ietf:params:scim:api:messages:2.0:PatchOp`.
-Each operation must be an object containing only `op`, `path`, and `value`.
-These envelope and operation member names match case-insensitively, with
-case-insensitive duplicates rejected. Path comparison does not apply to the
-PatchOp `schemas` envelope values, which still require the exact identifier.
+array. The only other accepted member is an optional `schemas` array; each
+entry must match `urn:ietf:params:scim:api:messages:2.0:PatchOp`. Each operation
+must be an object containing only `op`, `path`, and `value`. These envelope and
+operation member names match case-insensitively, with case-insensitive
+duplicates rejected.
 Unknown fields, malformed schema metadata, missing or empty operations, and
 non-object operation entries return HTTP 400 without mutation. Bulk PATCH uses
 the same data validation and path comparison.
@@ -683,7 +689,7 @@ parameter. On POST, send a JSON object, for example:
 }
 ```
 
-The `schemas` array must contain exactly this one URN. The optional body
+The `schemas` array must contain one entry matching this URN. The optional body
 fields are `filter` (string) and `startIndex` and `count` (non-negative
 integers). User and Group Search also accept `attributes` and
 `excludedAttributes` (arrays of attribute-path strings). Only User Search

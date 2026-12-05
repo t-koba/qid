@@ -526,6 +526,16 @@ written. An opaque resource version covers all stored custom values, so even a
 change to a non-returned value invalidates an earlier ETag. Directory and HR
 updates preserve client-owned custom attributes.
 
+User and Group PATCH bodies require a JSON object with a non-empty `Operations`
+array. The only other accepted member is optional `schemas`; each entry must be
+the exact PatchOp schema URN `urn:ietf:params:scim:api:messages:2.0:PatchOp`.
+Each operation must be an object containing only `op`, `path`, and `value`.
+These envelope and operation member names match case-insensitively, with
+case-insensitive duplicates rejected; schema URN values and PATCH path text
+are not case-folded. Unknown fields, malformed schema metadata, missing or empty
+operations, and non-object operation entries return HTTP 400 without mutation.
+Bulk PATCH uses the same data validation.
+
 PATCH supports `add`, `replace`, and `remove` on an extension URN or a qualified
 `<schema-URN>:<attribute>` path. For Users and Groups, every `add` and
 `replace` operation requires a `value` member; omission returns HTTP 400 without

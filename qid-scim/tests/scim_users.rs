@@ -20,6 +20,7 @@ use tower::ServiceExt;
 const ENTERPRISE_USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
 const CORE_USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
 const CORE_DEVICE_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Device";
+const PATCH_OP_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
 const DEVICE_EXTENSION_SCHEMA: &str = "urn:ietf:params:scim:schemas:extension:device:2.0:Device";
 const EVENT_SUBSCRIPTION_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:EventSubscription";
 
@@ -7842,6 +7843,145 @@ async fn scim_patch_bodies_must_be_json_objects() {
     assert_eq!(user["userName"], "alice@example.com");
     let group = get_json(&app, &format!("/scim/v2/Groups/{group_id}"), None).await;
     assert_eq!(group["displayName"], "engineering");
+}
+
+#[tokio::test]
+async fn scim_patch_envelopes_and_operations_fail_closed_atomically() {
+    use serde_json::json;
+
+    let app = setup().await;
+    let (_, user) = custom_user_request(
+        &app,
+        Method::POST,
+        "/scim/v2/Users",
+        json!({"realm": "corp", "userName": "patch-strict@example.com"}),
+        None,
+        StatusCode::CREATED,
+    )
+    .await;
+    let (_, group) = custom_user_request(
+        &app,
+        Method::POST,
+        "/scim/v2/Groups",
+        json!({"realm": "corp", "displayName": "patch-strict-group"}),
+        None,
+        StatusCode::CREATED,
+    )
+    .await;
+    let user_uri = format!("/scim/v2/Users/{}", user["id"].as_str().unwrap());
+    let group_uri = format!("/scim/v2/Groups/{}", group["id"].as_str().unwrap());
+    let replacement =
+        |path: &str| json!({"op": "replace", "path": path, "value": "must-not-commit"});
+
+    for (uri, body) in [
+        (
+            user_uri.as_str(),
+            json!({"schemas": [PATCH_OP_SCHEMA], "Operations": [replacement("userName")], "unexpected": true}),
+        ),
+        (
+            user_uri.as_str(),
+            json!({"Operations": [replacement("userName"), {"op": "replace", "path": "userName", "value": "must-not-commit", "unexpected": true}]}),
+        ),
+        (user_uri.as_str(), json!({"schemas": [PATCH_OP_SCHEMA]})),
+        (user_uri.as_str(), json!({"Operations": []})),
+        (
+            user_uri.as_str(),
+            json!({"Operations": [replacement("userName")], "operations": [replacement("userName")]}),
+        ),
+        (
+            user_uri.as_str(),
+            json!({"Operations": [["replace", "userName", "must-not-commit"]]}),
+        ),
+        (
+            group_uri.as_str(),
+            json!({"schemas": "not-an-array", "Operations": [replacement("displayName")]}),
+        ),
+        (
+            group_uri.as_str(),
+            json!({"schemas": [PATCH_OP_SCHEMA, "urn:example:unsupported"], "Operations": [replacement("displayName")]}),
+        ),
+        (
+            group_uri.as_str(),
+            json!({"Operations": [replacement("displayName")], "unexpected": true}),
+        ),
+        (
+            group_uri.as_str(),
+            json!({"Operations": [{"op": "replace", "path": "displayName", "value": "must-not-commit", "unexpected": true}]}),
+        ),
+        (
+            group_uri.as_str(),
+            json!({"Operations": [{"op": "replace", "Op": "replace", "path": "displayName", "value": "must-not-commit"}]}),
+        ),
+        (group_uri.as_str(), json!({"Operations": "not-an-array"})),
+    ] {
+        let (_, error) = custom_user_request(
+            &app,
+            Method::PATCH,
+            uri,
+            body,
+            None,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert!(error["error"].is_string());
+    }
+
+    for (uri, data) in [
+        (
+            user_uri.as_str(),
+            json!({"Operations": [replacement("userName"), {"op": "replace", "path": "userName", "value": "must-not-commit", "unexpected": true}]}),
+        ),
+        (
+            group_uri.as_str(),
+            json!({"Operations": [replacement("displayName")], "unexpected": true}),
+        ),
+    ] {
+        let result = version_test_bulk(
+            &app,
+            json!({"Operations": [{"method": "PATCH", "path": uri, "data": data}]}),
+        )
+        .await;
+        assert_eq!(result["Operations"][0]["status"], "400");
+    }
+
+    let unchanged_user = version_test_get(&app, &user_uri).await;
+    assert_eq!(unchanged_user["userName"], "patch-strict@example.com");
+    assert_eq!(unchanged_user["meta"]["version"], user["meta"]["version"]);
+    let unchanged_group = version_test_get(&app, &group_uri).await;
+    assert_eq!(unchanged_group["displayName"], "patch-strict-group");
+    assert_eq!(unchanged_group["meta"]["version"], group["meta"]["version"]);
+
+    let bulk = version_test_bulk(
+        &app,
+        json!({"Operations": [{
+            "method": "PATCH",
+            "path": user_uri,
+            "data": {"SCHEMAS": [PATCH_OP_SCHEMA], "oPeRaTiOnS": [{"OP": "replace", "PATH": "userName", "VALUE": "bulk-case-insensitive"}]}
+        }]}),
+    )
+    .await;
+    assert_eq!(bulk["Operations"][0]["status"], "200");
+    assert_eq!(
+        bulk["Operations"][0]["response"]["userName"],
+        "bulk-case-insensitive"
+    );
+
+    for (uri, body, field) in [
+        (
+            user_uri.as_str(),
+            json!({"SCHEMAS": [PATCH_OP_SCHEMA], "oPeRaTiOnS": [{"OP": "replace", "PATH": "userName", "VALUE": "must-not-commit"}]}),
+            "userName",
+        ),
+        (
+            group_uri.as_str(),
+            json!({"schemas": [PATCH_OP_SCHEMA], "OPERATIONS": [{"Op": "replace", "Path": "displayName", "VaLuE": "must-not-commit"}]}),
+            "displayName",
+        ),
+    ] {
+        let (_, response) =
+            custom_user_request(&app, Method::PATCH, uri, body, None, StatusCode::OK).await;
+        assert_eq!(response[field], "must-not-commit");
+    }
 }
 
 #[tokio::test]

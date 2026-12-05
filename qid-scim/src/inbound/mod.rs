@@ -76,9 +76,8 @@ pub(crate) struct DeleteQuery {
     pub(crate) hard_delete: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 pub(crate) struct PatchRequest {
-    #[serde(default, rename = "Operations")]
     pub(crate) operations: Vec<PatchOperation>,
 }
 
@@ -115,6 +114,7 @@ impl PatchValue {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PatchOperation {
     pub(crate) op: String,
     #[serde(default)]
@@ -313,7 +313,7 @@ fn remove_server_owned_attributes(raw: &mut Value, include_schemas: bool) {
 fn take_member(raw: &mut Value, name: &str, position: usize) -> Option<Value> {
     match raw {
         Value::Object(object) => object.remove(name),
-        // Derived operation structs also accept positional fields.
+        // Other derived request structs still accept positional fields.
         Value::Array(values) => values.get_mut(position).map(std::mem::take),
         _ => None,
     }
@@ -337,13 +337,81 @@ fn parse_operations<T>(
     }
 }
 
+fn parse_patch_operations(
+    raw: &mut Value,
+    description: &str,
+) -> Result<Vec<PatchOperation>, QidError> {
+    let operations = match raw
+        .as_object_mut()
+        .and_then(|object| object.remove("Operations"))
+    {
+        None => {
+            return Err(QidError::BadRequest {
+                message: format!("invalid {description} data: Operations is required"),
+            });
+        }
+        Some(Value::Array(operations)) if !operations.is_empty() => operations,
+        Some(Value::Array(_)) => {
+            return Err(QidError::BadRequest {
+                message: format!("invalid {description} data: Operations must not be empty"),
+            });
+        }
+        Some(_) => {
+            return Err(QidError::BadRequest {
+                message: format!("invalid {description} data: Operations must be an array"),
+            });
+        }
+    };
+    operations
+        .into_iter()
+        .map(|mut operation| {
+            qid_core::web::require_json_object(&operation, "PATCH operation")?;
+            normalize_scim_attributes(
+                &mut operation,
+                &["op", "path", "value"],
+                "PatchOp operation",
+            )?;
+            let value = take_member(&mut operation, "value", 2);
+            let mut operation: PatchOperation = decode(operation, description)?;
+            operation.value = value.map_or(PatchValue::Missing, PatchValue::Present);
+            Ok(operation)
+        })
+        .collect()
+}
+
+const PATCH_OP_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
+
 fn parse_patch(mut raw: Value, description: &str) -> Result<PatchRequest, QidError> {
-    let operations = parse_operations(&mut raw, description, |mut operation| {
-        let value = take_member(&mut operation, "value", 2);
-        let mut operation: PatchOperation = decode(operation, description)?;
-        operation.value = value.map_or(PatchValue::Missing, PatchValue::Present);
-        Ok(operation)
+    if !raw.is_object() {
+        return Err(QidError::BadRequest {
+            message: format!("invalid {description} data: request must be a JSON object"),
+        });
+    }
+    normalize_scim_attributes(&mut raw, &["schemas", "Operations"], "PatchOp")?;
+    let object = raw.as_object().ok_or_else(|| QidError::BadRequest {
+        message: format!("invalid {description} data: request must be a JSON object"),
     })?;
+    if let Some(name) = object
+        .keys()
+        .find(|name| !matches!(name.as_str(), "schemas" | "Operations"))
+    {
+        if has_urn_scheme(name) {
+            return Err(unsupported_schema_error());
+        }
+        return Err(QidError::BadRequest {
+            message: format!("invalid {description} data: unsupported field {name}"),
+        });
+    }
+    if object.get("schemas").is_some_and(|schemas| {
+        schemas.as_array().is_none_or(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.as_str() != Some(PATCH_OP_SCHEMA))
+        })
+    }) {
+        return Err(unsupported_schema_error());
+    }
+    let operations = parse_patch_operations(&mut raw, description)?;
     Ok(PatchRequest { operations })
 }
 
@@ -450,20 +518,6 @@ pub(crate) fn parse_create_user(mut raw: serde_json::Value) -> Result<CreateUser
 }
 
 pub(crate) fn parse_user_patch(raw: serde_json::Value) -> Result<PatchRequest, QidError> {
-    if let Some(object) = raw.as_object() {
-        let schemas = object.get("schemas");
-        if object.keys().any(|key| has_urn_scheme(key))
-            || schemas.is_some_and(|schemas| {
-                schemas.as_array().is_none_or(|entries| {
-                    entries.iter().any(|entry| {
-                        entry.as_str() != Some("urn:ietf:params:scim:api:messages:2.0:PatchOp")
-                    })
-                })
-            })
-        {
-            return Err(unsupported_schema_error());
-        }
-    }
     parse_patch(raw, "user patch")
 }
 

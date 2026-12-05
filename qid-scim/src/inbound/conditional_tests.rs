@@ -12,16 +12,20 @@ use qid_crypto::LocalSigner;
 use qid_storage::{AnyRepository, RealmRepository, ScimRepository};
 
 fn patch(path: &str, value: &str) -> PatchRequest {
-    serde_json::from_value(
+    super::super::parse_patch(
         serde_json::json!({"Operations": [{"op": "replace", "path": path, "value": value}]}),
+        "patch request",
     )
     .unwrap()
 }
 
 fn remove_missing(collection: &str) -> PatchRequest {
-    serde_json::from_value(serde_json::json!({"Operations": [{
-        "op": "remove", "path": format!(r#"{collection}[value eq "absent"]"#)
-    }]}))
+    super::super::parse_patch(
+        serde_json::json!({"Operations": [{
+            "op": "remove", "path": format!(r#"{collection}[value eq "absent"]"#)
+        }]}),
+        "patch request",
+    )
     .unwrap()
 }
 

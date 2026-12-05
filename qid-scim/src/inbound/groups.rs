@@ -11,16 +11,14 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use qid_core::{
-    error::QidResult, models::ScimGroup, state::SharedState, tenant::RealmId, web::JsonObject,
-};
+use qid_core::{error::QidResult, models::ScimGroup, state::SharedState, tenant::RealmId};
 use qid_storage::{ScimMutation, ScimMutationResult, prelude::*};
 use std::sync::Arc;
 
 use crate::{ScimRequestContext, filter, scoped_realm};
 
 use super::{
-    CreateGroup, ListQuery, PatchOperation, PatchRequest, malformed_scim_query_response,
+    CreateGroup, ListQuery, PatchOperation, PatchRequest, ScimJson, malformed_scim_query_response,
     require_patch_value, scim_query, string_value,
 };
 
@@ -51,7 +49,7 @@ pub(crate) async fn search_groups<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
     query: Result<Query<SearchQuery>, QueryRejection>,
-    JsonObject(body): JsonObject<SearchRequest>,
+    ScimJson(body): ScimJson<SearchRequest>,
 ) -> Response {
     let Some(query) = scim_query(query) else {
         return malformed_scim_query_response();
@@ -117,7 +115,7 @@ async fn groups<R: Repository>(
 pub(crate) async fn create_group<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
-    JsonObject(raw): JsonObject<serde_json::Value>,
+    ScimJson(raw): ScimJson<serde_json::Value>,
 ) -> impl IntoResponse {
     metrics::counter!("qid_scim_operations_total", "operation" => "create_group").increment(1);
     let mut req = parse_body!(raw, super::parse_create_group);
@@ -185,7 +183,7 @@ pub(crate) async fn replace_group<R: Repository>(
     context: Option<Extension<ScimRequestContext>>,
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
-    JsonObject(raw): JsonObject<serde_json::Value>,
+    ScimJson(raw): ScimJson<serde_json::Value>,
 ) -> impl IntoResponse {
     let Some(id) = super::scim_path(path) else {
         return super::malformed_scim_path_response();
@@ -251,7 +249,7 @@ pub(crate) async fn patch_group<R: Repository>(
     context: Option<Extension<ScimRequestContext>>,
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
-    JsonObject(raw): JsonObject<serde_json::Value>,
+    ScimJson(raw): ScimJson<serde_json::Value>,
 ) -> impl IntoResponse {
     let Some(id) = super::scim_path(path) else {
         return super::malformed_scim_path_response();

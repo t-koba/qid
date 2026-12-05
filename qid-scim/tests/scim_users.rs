@@ -11485,31 +11485,100 @@ async fn group_external_id_round_trips_filters_and_rejects_malformed_values() {
 }
 
 #[tokio::test]
-async fn scim_rejects_duplicate_json_members_at_intake() {
+async fn scim_json_body_extraction_errors_use_the_scim_error_envelope() {
     let app = setup().await;
-    for (path, body) in [
+    for (method, path, body, detail) in [
         (
+            Method::POST,
             "/Users",
-            r#"{"realm":"corp","userName":"first","userName":"second"}"#,
+            r#"{"realm":"corp","userName":"scim-duplicate-json-no-write","userName":"scim-duplicate-json-no-write"}"#,
+            "duplicate JSON member name: userName",
         ),
         (
+            Method::POST,
             "/Users",
             r#"{"realm":"corp","userName":"alice","name":{"givenName":"A","givenName":"B"}}"#,
+            "duplicate JSON member name: givenName",
         ),
         (
+            Method::PUT,
+            "/Users/not-created",
+            "{",
+            "the request body is not valid JSON",
+        ),
+        (
+            Method::PATCH,
+            "/Groups/not-created",
+            "[]",
+            "the request body must be a JSON object",
+        ),
+        (
+            Method::POST,
+            "/Groups",
+            "[]",
+            "the request body must be a JSON object",
+        ),
+        (
+            Method::POST,
+            "/Users/.search",
+            r#"{"schemas":"not-an-array"}"#,
+            "the request body does not match the expected shape",
+        ),
+        (
+            Method::POST,
             "/Bulk",
             r#"{"schemas":["urn:ietf:params:scim:api:messages:2.0:BulkRequest"],"Operations":[{"method":"POST","path":"/Users","bulkId":"duplicate-data","data":{"userName":"first","userName":"second"}}]}"#,
+            "BulkRequest body must be valid JSON with unique object members",
+        ),
+        (
+            Method::POST,
+            "/Devices",
+            "{",
+            "the request body is not valid JSON",
+        ),
+        (
+            Method::POST,
+            "/EventSubscriptions",
+            "[]",
+            "the request body must be a JSON object",
         ),
     ] {
         let request = Request::builder()
-            .method(Method::POST)
+            .method(method)
             .uri(format!("/scim/v2{path}"))
             .header("Content-Type", "application/json")
             .body(Body::from(body))
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        let error = response_json(response).await;
+        assert_eq!(
+            error["schemas"],
+            serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"]),
+            "{path}"
+        );
+        assert_eq!(error["status"], "400", "{path}");
+        assert!(
+            error["detail"]
+                .as_str()
+                .is_some_and(|actual| actual.contains(detail)),
+            "{path}: {:?}",
+            error["detail"]
+        );
     }
+
+    let response = app
+        .oneshot(
+            Request::get(
+                "/scim/v2/Users?filter=userName%20eq%20%22scim-duplicate-json-no-write%22",
+            )
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list = response_json(response).await;
+    assert_eq!(list["totalResults"], 0);
 }
 
 #[tokio::test]

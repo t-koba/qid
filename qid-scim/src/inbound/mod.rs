@@ -35,7 +35,7 @@ pub(crate) use users::{
 
 use axum::{
     extract::{
-        Path, Query,
+        FromRequest, Path, Query, Request,
         rejection::{PathRejection, QueryRejection},
     },
     http::StatusCode,
@@ -63,6 +63,25 @@ pub(crate) fn scim_validation_error(error: QidError) -> Response {
             crate::response::scim_error(StatusCode::BAD_REQUEST, &message)
         }
         error => qid_http::error_response(error),
+    }
+}
+
+/// Extract a JSON SCIM body while keeping parser failures in the SCIM envelope.
+pub(crate) struct ScimJson<T>(pub(crate) T);
+
+#[axum::async_trait]
+impl<S, T> FromRequest<S> for ScimJson<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned + 'static,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        <qid_core::web::JsonObject<T> as FromRequest<S>>::from_request(req, state)
+            .await
+            .map(|qid_core::web::JsonObject(body)| Self(body))
+            .map_err(scim_validation_error)
     }
 }
 

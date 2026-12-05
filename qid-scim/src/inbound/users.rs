@@ -18,7 +18,6 @@ use qid_core::{
     models::ScimUser,
     state::SharedState,
     tenant::RealmId,
-    web::JsonObject,
 };
 use qid_storage::{ScimMutation, ScimMutationResult, prelude::*};
 use serde_json::Value;
@@ -27,9 +26,9 @@ use std::{collections::BTreeSet, sync::Arc};
 use crate::{ENTERPRISE_USER_SCHEMA, ScimRequestContext, filter, scoped_realm};
 
 use super::{
-    CreateUser, ListQuery, PatchOperation, PatchRequest, bool_value, malformed_scim_query_response,
-    reject_unsupported_user_extensions, require_patch_value, scim_query, string_value,
-    unsupported_schema_error,
+    CreateUser, ListQuery, PatchOperation, PatchRequest, ScimJson, bool_value,
+    malformed_scim_query_response, reject_unsupported_user_extensions, require_patch_value,
+    scim_query, string_value, unsupported_schema_error,
 };
 
 pub(crate) async fn list_users<R: Repository>(
@@ -59,7 +58,7 @@ pub(crate) async fn search_users<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
     query: Result<Query<SearchQuery>, QueryRejection>,
-    JsonObject(body): JsonObject<SearchRequest>,
+    ScimJson(body): ScimJson<SearchRequest>,
 ) -> Response {
     let Some(query) = scim_query(query) else {
         return malformed_scim_query_response();
@@ -153,7 +152,7 @@ pub(crate) fn scim_cursor_secret<R: Repository>(
 pub(crate) async fn create_user<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
-    JsonObject(raw): JsonObject<serde_json::Value>,
+    ScimJson(raw): ScimJson<serde_json::Value>,
 ) -> impl IntoResponse {
     metrics::counter!("qid_scim_operations_total", "operation" => "create_user").increment(1);
     let mut req = parse_body!(raw, super::parse_create_user);
@@ -247,7 +246,7 @@ pub(crate) async fn replace_user<R: Repository>(
     context: Option<Extension<ScimRequestContext>>,
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
-    JsonObject(raw): JsonObject<serde_json::Value>,
+    ScimJson(raw): ScimJson<serde_json::Value>,
 ) -> impl IntoResponse {
     let Some(id) = super::scim_path(path) else {
         return super::malformed_scim_path_response();
@@ -350,7 +349,7 @@ pub(crate) async fn patch_user<R: Repository>(
     context: Option<Extension<ScimRequestContext>>,
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
-    JsonObject(raw): JsonObject<serde_json::Value>,
+    ScimJson(raw): ScimJson<serde_json::Value>,
 ) -> impl IntoResponse {
     let Some(id) = super::scim_path(path) else {
         return super::malformed_scim_path_response();

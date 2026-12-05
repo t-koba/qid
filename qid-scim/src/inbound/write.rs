@@ -71,6 +71,7 @@ impl IntoResponse for WriteError {
                 )
                     .into_response()
             }
+            Self::Other(QidError::NotFound { .. }) => super::scim_not_found_error(),
             Self::Other(error) => super::scim_validation_error(error),
         }
     }

@@ -328,6 +328,10 @@ async fn apply_bulk_operation<R: Repository>(
             }
         }
         ("DELETE", path) if path.starts_with("/Users/") => {
+            let hard_delete = match super::parse_hard_delete_query(query.as_deref()) {
+                Ok(value) => value,
+                Err(error) => return bulk_error(op.bulk_id, "400", &error.message()),
+            };
             let id = path.trim_start_matches("/Users/");
             let expected =
                 match check_user_preconditions(state, id, context_realm, op.version.as_deref())
@@ -338,7 +342,6 @@ async fn apply_bulk_operation<R: Repository>(
                         return bulk_error(op.bulk_id, &status.to_string(), &detail);
                     }
                 };
-            let hard_delete = query.as_deref() == Some("hard_delete=true");
             match delete_user_record(state, id, hard_delete, expected, context_realm).await {
                 Ok(()) => bulk_success(method, op.bulk_id, "204", None, None),
                 Err(e) => bulk_write_error(op.bulk_id, e),

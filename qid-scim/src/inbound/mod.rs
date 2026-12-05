@@ -78,10 +78,33 @@ pub(super) fn structured_query_key_base(name: &str) -> &str {
         .trim()
 }
 
-#[derive(Debug, Deserialize, Default)]
-pub(crate) struct DeleteQuery {
-    #[serde(default)]
-    pub(crate) hard_delete: bool,
+/// Parse the optional hard-delete flag without silently ignoring malformed aliases.
+pub(crate) fn parse_hard_delete_query(query: Option<&str>) -> Result<bool, QidError> {
+    let mut hard_delete = None;
+    for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+        if structured_query_key_base(&name) == "hard_delete" && name.as_ref() != "hard_delete" {
+            return Err(QidError::BadRequest {
+                message: "malformed hard_delete query parameter".into(),
+            });
+        }
+        if name.as_ref() == "hard_delete" {
+            if hard_delete.is_some() {
+                return Err(QidError::BadRequest {
+                    message: "hard_delete query parameter must appear once".into(),
+                });
+            }
+            hard_delete = Some(match value.as_ref() {
+                "true" => true,
+                "false" => false,
+                _ => {
+                    return Err(QidError::BadRequest {
+                        message: "hard_delete query parameter must be true or false".into(),
+                    });
+                }
+            });
+        }
+    }
+    Ok(hard_delete.unwrap_or(false))
 }
 
 #[derive(Debug)]

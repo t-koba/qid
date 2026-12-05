@@ -23,7 +23,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use crate::{ENTERPRISE_USER_SCHEMA, ScimRequestContext, filter, scoped_realm};
 
 use super::{
-    CreateUser, DeleteQuery, ListQuery, PatchOperation, PatchRequest, bool_value,
+    CreateUser, ListQuery, PatchOperation, PatchRequest, bool_value,
     reject_unsupported_user_extensions, require_patch_value, string_value,
     unsupported_schema_error,
 };
@@ -795,8 +795,12 @@ pub(crate) async fn delete_user<R: Repository>(
     context: Option<Extension<ScimRequestContext>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Query(query): Query<DeleteQuery>,
+    RawQuery(raw): RawQuery,
 ) -> impl IntoResponse {
+    let hard = match super::parse_hard_delete_query(raw.as_deref()) {
+        Ok(value) => value,
+        Err(error) => return qid_http::error_response(error),
+    };
     metrics::counter!("qid_scim_operations_total", "operation" => "delete_user").increment(1);
     let user = match super::write::checked_resource(
         state.repo.get_scim_user(&id).await,
@@ -813,7 +817,6 @@ pub(crate) async fn delete_user<R: Repository>(
         Ok(expected) => expected,
         Err(error) => return error.into_response(),
     };
-    let hard = query.hard_delete;
     match delete_user_record(&state, &id, hard, expected, Some(&user.realm_id)).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => e.into_response(),

@@ -258,9 +258,37 @@ async fn scim_user_can_be_created_read_patched_and_deleted() {
     assert_eq!(soft_deleted["active"], false);
     let soft_deleted_version = soft_deleted["meta"]["version"].as_str().unwrap();
 
+    for malformed_query in [
+        "hard_delete%5B%5D=true",
+        "hard_delete.foo=true",
+        "hard_delete%5D=true",
+        "hard_delete=maybe",
+        "hard_delete=true&hard_delete=false",
+    ] {
+        let malformed_request = Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/scim/v2/Users/{id}?{malformed_query}"))
+            .header(IF_MATCH, soft_deleted_version)
+            .body(Body::empty())
+            .unwrap();
+        let malformed_response = app.clone().oneshot(malformed_request).await.unwrap();
+        assert_eq!(malformed_response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    let unchanged_request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/scim/v2/Users/{id}"))
+        .body(Body::empty())
+        .unwrap();
+    let unchanged_response = app.clone().oneshot(unchanged_request).await.unwrap();
+    assert_eq!(unchanged_response.status(), StatusCode::OK);
+    let unchanged = response_json(unchanged_response).await;
+    assert_eq!(unchanged["active"], false);
+    assert_eq!(unchanged["meta"]["version"], soft_deleted_version);
+
     let hard_delete_request = Request::builder()
         .method(Method::DELETE)
-        .uri(format!("/scim/v2/Users/{id}?hard_delete=true"))
+        .uri(format!("/scim/v2/Users/{id}?hard_delete=true&trace=kept"))
         .header(IF_MATCH, soft_deleted_version)
         .body(Body::empty())
         .unwrap();
@@ -1847,13 +1875,41 @@ async fn scim_bulk_supports_patch_soft_delete_and_unlimited_failures() {
     assert_eq!(get_soft_deleted_response.status(), StatusCode::OK);
     let soft_deleted = response_json(get_soft_deleted_response).await;
     assert_eq!(soft_deleted["active"], false);
+    let soft_deleted_version = soft_deleted["meta"]["version"].as_str().unwrap();
+
+    let malformed_delete_request = Request::builder()
+        .method(Method::POST)
+        .uri("/scim/v2/Bulk")
+        .header("Content-Type", "application/json")
+        .body(Body::from(format!(
+            r#"{{"failOnErrors":0,"Operations":[{{"method":"DELETE","path":"/Users/{user_id}?hard_delete%5B%5D=true"}},{{"method":"DELETE","path":"/Users/{user_id}?hard_delete=no"}},{{"method":"DELETE","path":"/Users/{user_id}?hard_delete=true&hard_delete=false"}}]}}"#
+        )))
+        .unwrap();
+    let malformed_delete_response = app.clone().oneshot(malformed_delete_request).await.unwrap();
+    assert_eq!(malformed_delete_response.status(), StatusCode::OK);
+    let malformed_deletes = response_json(malformed_delete_response).await;
+    assert_eq!(malformed_deletes["Operations"].as_array().unwrap().len(), 3);
+    for operation in malformed_deletes["Operations"].as_array().unwrap() {
+        assert_eq!(operation["status"], "400");
+    }
+
+    let unchanged_request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/scim/v2/Users/{user_id}"))
+        .body(Body::empty())
+        .unwrap();
+    let unchanged_response = app.clone().oneshot(unchanged_request).await.unwrap();
+    assert_eq!(unchanged_response.status(), StatusCode::OK);
+    let unchanged = response_json(unchanged_response).await;
+    assert_eq!(unchanged["active"], false);
+    assert_eq!(unchanged["meta"]["version"], soft_deleted_version);
 
     let hard_delete_request = Request::builder()
         .method(Method::POST)
         .uri("/scim/v2/Bulk")
         .header("Content-Type", "application/json")
         .body(Body::from(format!(
-            r#"{{"Operations":[{{"method":"DELETE","path":"/scim/v2/Users/{user_id}?hard_delete=true"}}]}}"#
+            r#"{{"Operations":[{{"method":"DELETE","path":"/scim/v2/Users/{user_id}?hard_delete=true&trace=kept"}}]}}"#
         )))
         .unwrap();
     let hard_delete_response = app.clone().oneshot(hard_delete_request).await.unwrap();

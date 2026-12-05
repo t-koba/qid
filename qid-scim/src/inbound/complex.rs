@@ -135,10 +135,15 @@ pub(crate) fn validate_member(value: &mut Value) -> Result<(), QidError> {
     if value.get("value").is_none() {
         return Err(invalid("members.value", "a string"));
     }
-    if value.get("type").is_some_and(|kind| {
-        !kind.as_str().is_some_and(|value| {
-            value.eq_ignore_ascii_case("User") || value.eq_ignore_ascii_case("Group")
-        })
+    if let Some(kind) = value.get("type") {
+        validate_member_type(kind)?;
+    }
+    Ok(())
+}
+
+pub(super) fn validate_member_type(kind: &Value) -> Result<(), QidError> {
+    if !kind.as_str().is_some_and(|value| {
+        value.eq_ignore_ascii_case("User") || value.eq_ignore_ascii_case("Group")
     }) {
         return Err(invalid("members.type", "User or Group"));
     }

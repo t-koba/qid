@@ -91,6 +91,10 @@ pub(crate) struct ValuePath<'a> {
 }
 
 impl ValuePath<'_> {
+    pub(crate) fn selector_attribute(&self) -> &str {
+        self.selector.attribute
+    }
+
     pub(crate) fn matches(&self, item: &serde_json::Value) -> bool {
         let Some(value) = item.get(self.selector.attribute) else {
             return false;

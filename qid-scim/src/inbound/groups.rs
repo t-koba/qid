@@ -297,13 +297,13 @@ pub(crate) async fn patch_group_record<R: Repository>(
     .map(|result| result.resource)
 }
 
+const IMMUTABLE_MEMBER_VALUE: &str = "SCIM Group member value is immutable";
+
 fn apply_group_patch(group: &mut ScimGroup, op: PatchOperation) -> WriteResult<()> {
     let op_name = op.op.to_ascii_lowercase();
     let path = op.path.as_deref().unwrap_or_default();
     if op_name == "add" && path.contains(['[', ']']) {
-        return Err(WriteError::InvalidPath(
-            "SCIM PATCH add value paths are not supported for Groups",
-        ));
+        return add_member_type(group, op);
     }
     require_patch_value(&op)?;
     let value = op.value.into_option();
@@ -354,9 +354,7 @@ fn apply_group_patch(group: &mut ScimGroup, op: PatchOperation) -> WriteResult<(
                 .subattribute
                 .is_some_and(|(name, _)| name.eq_ignore_ascii_case("value"))
             {
-                return Err(WriteError::Mutability(
-                    "SCIM Group member value is immutable",
-                ));
+                return Err(WriteError::Mutability(IMMUTABLE_MEMBER_VALUE));
             }
             return Err(super::unsupported_patch(&op.op, path).into());
         }
@@ -372,6 +370,51 @@ fn apply_group_patch(group: &mut ScimGroup, op: PatchOperation) -> WriteResult<(
         }
         _ => return Err(super::unsupported_patch(&op.op, path).into()),
     }
+    Ok(())
+}
+
+fn add_member_type(group: &mut ScimGroup, op: PatchOperation) -> WriteResult<()> {
+    let selection = filter::parse_value_path(
+        op.path.as_deref().unwrap_or_default(),
+        "members",
+        &super::schemas::MEMBER_SUBATTRIBUTES,
+    )
+    .map_err(|_| WriteError::InvalidPath("unsupported SCIM Group PATCH add value path"))?;
+    if selection.selector_attribute() != "value" {
+        return Err(WriteError::InvalidPath(
+            "SCIM Group PATCH add value path must select by member value",
+        ));
+    }
+    // Reject unsupported or immutable paths before checking for a supplied value.
+    match selection.subattribute {
+        Some(("type", _)) => {}
+        Some(("value", _)) => {
+            return Err(WriteError::Mutability(IMMUTABLE_MEMBER_VALUE));
+        }
+        _ => {
+            return Err(WriteError::InvalidPath(
+                "SCIM Group PATCH add value path must name members.type",
+            ));
+        }
+    }
+    require_patch_value(&op).map_err(WriteError::InvalidValue)?;
+
+    let members = group
+        .members_json
+        .as_array_mut()
+        .ok_or(WriteError::NoTarget)?;
+    let mut matched = members
+        .iter_mut()
+        .filter(|member| selection.matches(member));
+    let member = matched.next().ok_or(WriteError::NoTarget)?;
+    if matched.next().is_some() {
+        return Err(WriteError::InvalidPath(
+            "SCIM Group PATCH add value path matched more than one member",
+        ));
+    }
+    let value = op.value.into_option().unwrap_or_default();
+    super::complex::validate_member_type(&value).map_err(WriteError::InvalidValue)?;
+    member["type"] = value;
     Ok(())
 }
 

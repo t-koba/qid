@@ -626,11 +626,7 @@ Direct PATCH and Bulk PATCH accept one simple `eq` selector in these paths:
   boolean (`true` or `false`, unquoted).
   - Filtered `add` requires a suffix and exactly one existing email record.
     It inserts a missing subattribute or overwrites its current value. It never
-    creates an email record from the selector. Path syntax and the required
-    suffix are validated before value presence: malformed, unsupported, and
-    whole-record filtered-add paths return `invalidPath` even when `value` is
-    omitted; an omitted value on a supported subattribute path returns
-    `invalidValue`. Setting `primary` to `true`
+    creates an email record from the selector. Setting `primary` to `true`
     sets all other emails to `primary:false`. Unfiltered `add` to `emails`
     still appends email records.
   - `remove` deletes all matching records or the named subattribute from each.
@@ -642,14 +638,18 @@ Direct PATCH and Bulk PATCH accept one simple `eq` selector in these paths:
   Member objects have a string `value` and an optional string `type` (`User`
   or `Group`). Member keys on writes are case-insensitive and stored with
   canonical spellings. Unknown keys, duplicate case-insensitive aliases, and
-  non-string values are rejected. Only `remove` of whole matching member
-  records is supported, without a subattribute suffix. `members.value` is
-  immutable; a filtered `add` cannot add a member. Filtered `replace` is unsupported:
-  no matching member returns `scimType: "noTarget"`, while replacing `.value`
-  on a matching member returns `scimType: "mutability"`. Add members with
-  collection-level `add` and a complete member object. To change a member, remove
-  the selected whole member and add the replacement in the same PATCH; operations
-  run in order and the PATCH remains atomic.
+  non-string values are rejected.
+  - Filtered `add` supports only `members[value eq "user-id"].type` and
+    requires exactly one existing member. It sets or overwrites `type` with
+    `User` or `Group` (case-insensitive); it never adds a member. `members.value`
+    is immutable: `add` on `members[value eq "user-id"].value` returns
+    `scimType: "mutability"`. To change a member's `value`, remove the selected
+    whole member and add the replacement with collection-level `add` in the
+    same PATCH.
+  - Filtered `remove` supports only whole matching member records, without a
+    suffix. Filtered `replace` is unsupported: no matching member returns
+    `scimType: "noTarget"`, while replacing `.value` on a matching member returns
+    `scimType: "mutability"`.
 
 For these string selectors, qid uses Unicode canonical caseless matching (full
 Unicode default case folding with canonical normalization). For example, `ΟΣ`
@@ -660,12 +660,13 @@ without changing the resource. If the complete PATCH leaves the stored resource
 unchanged, it still checks the realm and any write precondition, returns the
 same resource version without a storage write, and emits no `ScimProvisioned`
 event. A later operation in the same PATCH can still change the resource.
-On supported User email paths, filtered `replace` and filtered `add` return
-`scimType: "noTarget"`; filtered `add` never creates
-an email record from its selector. Filtered `add` returns `invalidPath` for
-multiple matches or malformed or unsupported paths (including whole-record
-paths, Group paths, and compound filters), and `invalidValue` for a missing
-`value` or a wrong-typed value on an otherwise supported User email target.
+With no match, filtered `replace` on supported User email paths and filtered
+`add` on supported User or Group paths with a supplied value return
+`scimType: "noTarget"`. Filtered `add` returns `invalidPath` for multiple matches
+or malformed or unsupported paths (including whole-record paths and compound
+filters). It validates the path before checking whether `value` is present.
+A missing `value` on a supported path or an invalid value for a unique match
+returns `invalidValue`.
 These SCIM errors have HTTP status `400` (Bulk operation status `400`).
 Operations within one PATCH run in order; if any fails, none are applied. This
 is qid's supported subset. qid does not claim that RFC 7644 mandates its matching

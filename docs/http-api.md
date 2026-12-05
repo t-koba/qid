@@ -476,7 +476,7 @@ SCIM base path defaults to `/scim/v2` and can be configured per realm.
 | `GET, POST` | `<base>/EventSubscriptions` | SCIM EventSubscriptions. |
 | `GET, DELETE` | `<base>/EventSubscriptions/:id` | EventSubscription resource. |
 
-Groups accept optional string `externalId` on create, Bulk create, PUT and PATCH add/replace/remove, return it when assigned, and include it in ETags. PUT omission clears it. Group lists support realm-scoped `externalId eq` and `displayName eq` filters. `externalId` is not unique; outbound lookup rejects ambiguous matches rather than falling back to a name. qid-to-qid group sync uses the source group ID as the target externalId, so repeat syncs reconcile the same target group. Legacy groups without it remain valid.
+Groups accept optional string `externalId` on create, Bulk create, PUT and PATCH add/replace/remove, return it when assigned, and include it in ETags. PUT omission clears it. Group lists support realm-scoped [filters](#list-filtering), including `externalId eq`, `displayName eq`, and `members.value eq`. `externalId` is not unique; outbound lookup rejects ambiguous matches rather than falling back to a name. qid-to-qid group sync uses the source group ID as the target externalId, so repeat syncs reconcile the same target group. Legacy groups without it remain valid.
 
 SCIM routes require a bearer token. Reads require `scim` or `scim.read`; writes
 require `scim` or `scim.write`. Users and Groups `/.search` endpoints are
@@ -845,6 +845,12 @@ attributes, not `active`:
 | --- | --- |
 | `/Users` | `userName`, `externalId`, `active`, and `enterprise.{department,employeeNumber,costCenter,organization,division}`. The Enterprise fields also accept the `urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:` prefix in place of `enterprise.`. |
 | `/Groups` | `displayName`, `externalId`. |
+
+Group lists also accept `members.value eq "member-id"`. A Group matches if at
+least one stored member has a string `value` equal to the quoted literal under
+Unicode canonical caseless matching (`caseExact: false`). Groups without a
+matching member do not match. This predicate supports `eq` only and can be
+combined with other predicates in either GET or Search.
 
 With `pr`, a string is present only if it is non-empty; missing and null
 optional strings do not match. The required `userName` and `displayName` are

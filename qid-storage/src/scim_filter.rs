@@ -19,6 +19,19 @@ pub(crate) fn string_key(case_exact: bool, text: &str) -> Cow<'_, str> {
     }
 }
 
+/// The stored membership JSON is authoritative; only string values contribute keys.
+pub(crate) fn member_values(members: &Value) -> impl Iterator<Item = &str> {
+    members
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|member| member.get("value")?.as_str())
+}
+
+pub(crate) fn caseless_equality_key(value: &str) -> Vec<u8> {
+    string_key(false, value).into_owned().into_bytes()
+}
+
 impl ScimSubstring {
     pub(crate) fn matches(self, stored: Option<&str>, case_exact: bool, literal: &str) -> bool {
         stored

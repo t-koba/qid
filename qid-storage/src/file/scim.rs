@@ -8,34 +8,36 @@ use crate::{
     ScimCreate, ScimCreateError, ScimGroupAttribute, ScimGroupFilter, ScimGroupSort,
     ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator, ScimUserAttribute,
     ScimUserFilter, ScimUserSort,
-    scim_filter::{caseless_sort_key, matches_caseless},
+    scim_filter::{caseless_equality_key, caseless_sort_key, matches_caseless, member_values},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum SortField {
+pub(super) enum IndexField {
     Name,
     ExternalId,
+    MemberValue,
 }
 
 // Declaration order puts a missing value after all assigned values in ASC.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum SortKey {
+pub(super) enum IndexKey {
     Value(Vec<u8>),
     Missing,
 }
 
-type SortFields = BTreeMap<SortField, BTreeMap<SortKey, BTreeSet<String>>>;
+type IndexFields = BTreeMap<IndexField, BTreeMap<IndexKey, BTreeSet<String>>>;
 
-pub(super) trait SortableScimRow: InsertIdentity {
+pub(super) trait IndexedScimRow: InsertIdentity {
     fn realm(&self) -> &str;
-    fn sort_values(&self) -> impl IntoIterator<Item = (SortField, Option<&str>)>;
+    fn index_values(&self) -> impl IntoIterator<Item = (IndexField, Option<&str>)>;
 
-    fn sort_keys(&self) -> impl Iterator<Item = (SortField, SortKey)> {
-        self.sort_values().into_iter().map(|(field, value)| {
-            let key = value.map_or(SortKey::Missing, |value| {
-                SortKey::Value(match field {
-                    SortField::Name => caseless_sort_key(value),
-                    SortField::ExternalId => value.as_bytes().to_vec(),
+    fn index_keys(&self) -> impl Iterator<Item = (IndexField, IndexKey)> {
+        self.index_values().into_iter().map(|(field, value)| {
+            let key = value.map_or(IndexKey::Missing, |value| {
+                IndexKey::Value(match field {
+                    IndexField::Name => caseless_sort_key(value),
+                    IndexField::ExternalId => value.as_bytes().to_vec(),
+                    IndexField::MemberValue => caseless_equality_key(value),
                 })
             });
             (field, key)
@@ -43,40 +45,44 @@ pub(super) trait SortableScimRow: InsertIdentity {
     }
 }
 
-impl SortableScimRow for ScimUser {
+impl IndexedScimRow for ScimUser {
     fn realm(&self) -> &str {
         &self.realm_id
     }
 
-    fn sort_values(&self) -> impl IntoIterator<Item = (SortField, Option<&str>)> {
+    fn index_values(&self) -> impl IntoIterator<Item = (IndexField, Option<&str>)> {
         [
-            (SortField::Name, Some(self.user_name.as_str())),
-            (SortField::ExternalId, self.external_id.as_deref()),
+            (IndexField::Name, Some(self.user_name.as_str())),
+            (IndexField::ExternalId, self.external_id.as_deref()),
         ]
     }
 }
 
-impl SortableScimRow for ScimGroup {
+impl IndexedScimRow for ScimGroup {
     fn realm(&self) -> &str {
         &self.realm_id
     }
 
-    fn sort_values(&self) -> impl IntoIterator<Item = (SortField, Option<&str>)> {
+    fn index_values(&self) -> impl IntoIterator<Item = (IndexField, Option<&str>)> {
         [
-            (SortField::Name, Some(self.display_name.as_str())),
-            (SortField::ExternalId, self.external_id.as_deref()),
+            (IndexField::Name, Some(self.display_name.as_str())),
+            (IndexField::ExternalId, self.external_id.as_deref()),
         ]
+        .into_iter()
+        .chain(
+            member_values(&self.members_json).map(|value| (IndexField::MemberValue, Some(value))),
+        )
     }
 }
 
-/// Persist only the rows; rebuild the per-realm sort indexes on load and
+/// Persist only the rows; rebuild the per-realm indexes on load and
 /// update them with each write while holding the store lock.
 #[derive(Debug, Clone, Serialize)]
 #[serde(transparent)]
 pub(super) struct ScimRows<T> {
     rows: BTreeMap<String, T>,
     #[serde(skip)]
-    by_realm: BTreeMap<String, SortFields>,
+    by_realm: BTreeMap<String, IndexFields>,
 }
 
 impl<T> Default for ScimRows<T> {
@@ -88,7 +94,7 @@ impl<T> Default for ScimRows<T> {
     }
 }
 
-impl<'de, T: Deserialize<'de> + SortableScimRow> Deserialize<'de> for ScimRows<T> {
+impl<'de, T: Deserialize<'de> + IndexedScimRow> Deserialize<'de> for ScimRows<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let rows = BTreeMap::<String, T>::deserialize(deserializer)?;
         let mut by_realm = BTreeMap::new();
@@ -107,10 +113,10 @@ impl<T> Deref for ScimRows<T> {
     }
 }
 
-impl<T: SortableScimRow> ScimRows<T> {
-    fn index(by_realm: &mut BTreeMap<String, SortFields>, id: &str, row: &T) {
+impl<T: IndexedScimRow> ScimRows<T> {
+    fn index(by_realm: &mut BTreeMap<String, IndexFields>, id: &str, row: &T) {
         let fields = by_realm.entry(row.realm().to_owned()).or_default();
-        for (field, key) in row.sort_keys() {
+        for (field, key) in row.index_keys() {
             fields
                 .entry(field)
                 .or_default()
@@ -125,7 +131,14 @@ impl<T: SortableScimRow> ScimRows<T> {
         self.by_realm.remove(realm);
     }
 
-    fn sorted(&self, realm: &str, field: SortField, descending: bool) -> impl Iterator<Item = &T> {
+    fn member_ids(&self, realm: &str, value: &str) -> Option<&BTreeSet<String>> {
+        self.by_realm
+            .get(realm)?
+            .get(&IndexField::MemberValue)?
+            .get(&IndexKey::Value(caseless_equality_key(value)))
+    }
+
+    fn sorted(&self, realm: &str, field: IndexField, descending: bool) -> impl Iterator<Item = &T> {
         let mut keys = self
             .by_realm
             .get(realm)
@@ -147,7 +160,7 @@ impl<T: SortableScimRow> ScimRows<T> {
     fn remove(&mut self, id: &str) -> Option<T> {
         let row = self.rows.remove(id)?;
         if let Some(fields) = self.by_realm.get_mut(row.realm()) {
-            for (field, key) in row.sort_keys() {
+            for (field, key) in row.index_keys() {
                 if let Some(keys) = fields.get_mut(&field) {
                     if let Some(ids) = keys.get_mut(&key) {
                         ids.remove(id);
@@ -168,7 +181,7 @@ impl<T: SortableScimRow> ScimRows<T> {
     }
 }
 
-impl<T: SortableScimRow> InsertMap<T> for ScimRows<T> {
+impl<T: IndexedScimRow> InsertMap<T> for ScimRows<T> {
     fn contains_id(&self, id: &str) -> bool {
         self.rows.contains_id(id)
     }
@@ -416,9 +429,9 @@ impl ScimRepository for FileRepository {
             ScimUserSort::Id => {
                 return Ok(filtered_page(users.values().filter(matches), offset, limit));
             }
-            ScimUserSort::UserNameAscending => (SortField::Name, false),
-            ScimUserSort::UserNameDescending => (SortField::Name, true),
-            ScimUserSort::ExternalId { descending } => (SortField::ExternalId, descending),
+            ScimUserSort::UserNameAscending => (IndexField::Name, false),
+            ScimUserSort::UserNameDescending => (IndexField::Name, true),
+            ScimUserSort::ExternalId { descending } => (IndexField::ExternalId, descending),
         };
         Ok(filtered_page(
             users
@@ -491,14 +504,29 @@ impl ScimRepository for FileRepository {
     ) -> QidResult<(usize, Vec<ScimGroup>)> {
         let store = self.store.read().await;
         let groups = &store.scim_groups;
+        // Resolve each membership atom to its realm-local posting list once.
+        let filters = filters.map(|filter| {
+            filter.map(&|atom| {
+                let ids = match atom {
+                    ScimGroupFilter::MemberValue(value) => {
+                        groups.member_ids(realm_id.as_str(), value)
+                    }
+                    _ => None,
+                };
+                (atom, ids)
+            })
+        });
         let matches = |g: &&ScimGroup| {
             if g.realm_id != realm_id.0 {
                 return false;
             }
-            let Some(filter) = filters else {
+            let Some(filter) = &filters else {
                 return true;
             };
-            filter.matches(&|filter| match filter {
+            filter.matches(&|(filter, member_ids)| match filter {
+                ScimGroupFilter::MemberValue(_) => {
+                    member_ids.is_some_and(|ids| ids.contains(&g.id))
+                }
                 ScimGroupFilter::DisplayName(value) => {
                     matches_caseless(Some(&g.display_name), value, true)
                 }
@@ -528,14 +556,31 @@ impl ScimRepository for FileRepository {
         };
         let (field, descending) = match sort {
             ScimGroupSort::Id => {
+                if let Some(ScimListFilter::Atom((ScimGroupFilter::MemberValue(_), ids))) = &filters
+                {
+                    // Posting lists are already in ID order and contain only matches.
+                    return Ok(ids.map_or_else(
+                        || (0, Vec::new()),
+                        |ids| {
+                            (
+                                ids.len(),
+                                ids.iter()
+                                    .skip(offset)
+                                    .take(limit)
+                                    .map(|id| groups[id].clone())
+                                    .collect(),
+                            )
+                        },
+                    ));
+                }
                 return Ok(filtered_page(
                     groups.values().filter(matches),
                     offset,
                     limit,
                 ));
             }
-            ScimGroupSort::DisplayName { descending } => (SortField::Name, descending),
-            ScimGroupSort::ExternalId { descending } => (SortField::ExternalId, descending),
+            ScimGroupSort::DisplayName { descending } => (IndexField::Name, descending),
+            ScimGroupSort::ExternalId { descending } => (IndexField::ExternalId, descending),
         };
         Ok(filtered_page(
             groups
@@ -682,7 +727,7 @@ impl ScimRepository for FileRepository {
 
 impl FileRepository {
     /// Apply the callback under the exclusive store lock and flush applied writes.
-    async fn mutate_resource<T: SortableScimRow>(
+    async fn mutate_resource<T: IndexedScimRow>(
         &self,
         id: &str,
         mutation: ScimMutator<'_, T>,

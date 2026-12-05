@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use sqlx::{Any, Arguments, Executor, any::AnyArguments};
-use std::fmt::Write;
+use std::{collections::BTreeSet, fmt::Write};
 
 use super::*;
 use crate::{
@@ -8,7 +8,8 @@ use crate::{
     ScimGroupFilter, ScimGroupSort, ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator,
     ScimSubstring, ScimUserAttribute, ScimUserFilter, ScimUserSort,
     scim_filter::{
-        caseless_sort_key, filter_keys, numeric_bounds, string_key, substring_keys, value_shape,
+        caseless_equality_key, caseless_sort_key, filter_keys, member_values, numeric_bounds,
+        string_key, substring_keys, value_shape,
     },
 };
 
@@ -128,6 +129,7 @@ impl SqlRepository {
         while self.backfill_user_external_id_sort_keys_batch().await? != 0 {}
         while self.backfill_group_sort_keys_batch().await? != 0 {}
         while self.backfill_group_external_id_sort_keys_batch().await? != 0 {}
+        while self.backfill_group_member_values_batch().await? != 0 {}
         Ok(())
     }
 
@@ -208,7 +210,7 @@ impl SqlRepository {
         let count = pending.len();
         for (id, display_name) in pending {
             sqlx::query("UPDATE scim_groups SET display_name_filter_key = $1 WHERE id = $2")
-                .bind(scim_string_key(&display_name))
+                .bind(caseless_equality_key(&display_name))
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
@@ -319,6 +321,26 @@ impl SqlRepository {
         }
         tx.commit().await?;
         Ok(pending.len())
+    }
+
+    async fn backfill_group_member_values_batch(&self) -> Result<usize, MigrateError> {
+        let (mut tx, pending): (_, Vec<(String, String, String)>) = self
+            .scim_backfill_batch(
+                "SELECT id, realm_id, members_json FROM scim_groups WHERE members_indexed IS NULL",
+            )
+            .await?;
+        let count = pending.len();
+        for (id, realm_id, json) in pending {
+            // Match the row decoder's handling of legacy malformed JSON.
+            let members = serde_json::from_str(&json).unwrap_or_default();
+            insert_group_member_values(&mut tx, &id, &realm_id, &members).await?;
+            sqlx::query("UPDATE scim_groups SET members_indexed = 1 WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(count)
     }
 
     fn scim_string_order(&self, column: &str, descending: bool, nullable: bool) -> String {
@@ -662,6 +684,17 @@ impl SqlRepository {
             ScimGroupFilter::ExternalId(value) => {
                 self.scim_external_id_predicate(value, true, args)
             }
+            ScimGroupFilter::MemberValue(value) => {
+                let param = args.push(FilterValue::Bytes(caseless_equality_key(value)));
+                // Both keys are non-null. Using IS NOT DISTINCT FROM for the
+                // full-key recheck keeps SQLite's prefix index seek: `=` lets
+                // it substitute the parameter into the indexed expression.
+                format!(
+                    "id IN (SELECT group_id FROM scim_group_member_values WHERE realm_id = $1 \
+                     AND member_key IS NOT DISTINCT FROM ${param} \
+                     AND COALESCE(substr(member_key, 1, 128), member_key) = COALESCE(substr(${param}, 1, 128), ${param}))"
+                )
+            }
             ScimGroupFilter::DisplayNameNotEqual(value) => {
                 caseless_predicate("display_name_filter_key", value, false, args)
             }
@@ -703,17 +736,13 @@ fn enterprise_key_column(attribute: ScimEnterpriseAttribute) -> &'static str {
     }
 }
 
-fn scim_string_key(value: &str) -> Vec<u8> {
-    string_key(false, value).into_owned().into_bytes()
-}
-
 fn caseless_predicate(
     column: &str,
     value: &str,
     equal: bool,
     args: &mut FilterArguments,
 ) -> String {
-    let param = args.push(FilterValue::Bytes(scim_string_key(value)));
+    let param = args.push(FilterValue::Bytes(caseless_equality_key(value)));
     if !equal {
         format!("length({column}) > 0 AND {column} <> ${param}")
     } else if matches!(column, "user_name_filter_key" | "display_name_filter_key") {
@@ -748,13 +777,13 @@ fn bind_scim_user_name_and_enterprise_keys<'q>(
     ]
     .into_iter()
     .fold(
-        query.bind(scim_string_key(user_name)),
+        query.bind(caseless_equality_key(user_name)),
         |query, attribute| {
             query.bind(
                 enterprise
                     .get(attribute.key())
                     .and_then(serde_json::Value::as_str)
-                    .map(scim_string_key),
+                    .map(caseless_equality_key),
             )
         },
     )
@@ -878,25 +907,22 @@ fn bind_scim_group_sort_keys<'q>(
         .bind(external_id.map(str::as_bytes))
 }
 
-async fn insert_scim_group<'e>(
-    executor: impl Executor<'e, Database = Any>,
-    group: &ScimGroup,
-) -> QidResult<()> {
+async fn insert_scim_group(conn: &mut AnyConnection, group: &ScimGroup) -> QidResult<()> {
     // The table holds the invariant: the record ID is the primary key
     // and (realm_id, display_name) is unique. Either violation is a
     // create-only refusal, so the failed insert changes no row. No
     // pre-read precedes the write; only a unique violation becomes a
     // conflict, every other storage error is preserved.
     bind_scim_group_sort_keys(sqlx::query(
-        "INSERT INTO scim_groups (id, realm_id, display_name, members_json, external_id, display_name_filter_key, display_name_sort_key, external_id_sort_key) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO scim_groups (id, realm_id, display_name, members_json, external_id, display_name_filter_key, display_name_sort_key, external_id_sort_key, members_indexed) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1)",
     )
     .bind(&group.id)
     .bind(&group.realm_id)
     .bind(&group.display_name)
     .bind(group.members_json.to_string())
     .bind(&group.external_id)
-    .bind(scim_string_key(&group.display_name)), &group.display_name, group.external_id.as_deref())
-    .execute(executor)
+    .bind(caseless_equality_key(&group.display_name)), &group.display_name, group.external_id.as_deref())
+    .execute(&mut *conn)
     .await
     .map_err(|error| {
         unique_violation_to_qid_error(error, || QidError::Conflict {
@@ -906,6 +932,26 @@ async fn insert_scim_group<'e>(
             ),
         })
     })?;
+    insert_group_member_values(conn, &group.id, &group.realm_id, &group.members_json)
+        .await
+        .map_err(storage_to_qid_error)
+}
+
+async fn insert_group_member_values(
+    conn: &mut AnyConnection,
+    id: &str,
+    realm_id: &str,
+    members: &serde_json::Value,
+) -> Result<(), sqlx::Error> {
+    let keys: BTreeSet<_> = member_values(members).map(caseless_equality_key).collect();
+    for key in keys {
+        sqlx::query("INSERT INTO scim_group_member_values (group_id, realm_id, member_key) VALUES ($1, $2, $3)")
+            .bind(id)
+            .bind(realm_id)
+            .bind(key)
+            .execute(&mut *conn)
+            .await?;
+    }
     Ok(())
 }
 
@@ -934,7 +980,7 @@ impl ScimRepository for SqlRepository {
         for (index, record) in records.iter().enumerate() {
             match record {
                 ScimCreate::User(user) => insert_scim_user(&mut *tx, user).await,
-                ScimCreate::Group(group) => insert_scim_group(&mut *tx, group).await,
+                ScimCreate::Group(group) => insert_scim_group(&mut tx, group).await,
             }
             .map_err(|error| ScimCreateError {
                 index: Some(index),
@@ -1085,7 +1131,9 @@ impl ScimRepository for SqlRepository {
     }
 
     async fn create_scim_group(&self, group: &ScimGroup) -> QidResult<()> {
-        insert_scim_group(&self.pool, group).await
+        let mut tx = self.pool.begin().await.map_err(storage_to_qid_error)?;
+        insert_scim_group(&mut tx, group).await?;
+        tx.commit().await.map_err(storage_to_qid_error)
     }
 
     async fn list_scim_groups(&self, realm_id: &RealmId) -> QidResult<Vec<ScimGroup>> {
@@ -1191,14 +1239,27 @@ impl ScimRepository for SqlRepository {
                         message: "serialized mutation cannot change resource identity".into(),
                     });
                 }
-                bind_scim_group_sort_keys(sqlx::query("UPDATE scim_groups SET display_name = $1, members_json = $2, updated_at = $3, external_id = $4, display_name_filter_key = $5, display_name_sort_key = $6, external_id_sort_key = $7 WHERE id = $8")
+                bind_scim_group_sort_keys(sqlx::query("UPDATE scim_groups SET display_name = $1, members_json = $2, updated_at = $3, external_id = $4, display_name_filter_key = $5, display_name_sort_key = $6, external_id_sort_key = $7, members_indexed = 1 WHERE id = $8")
                     .bind(&replacement.display_name)
                     .bind(replacement.members_json.to_string())
                     .bind(qid_core::util::now_seconds() as i64)
                     .bind(&replacement.external_id)
-                    .bind(scim_string_key(&replacement.display_name)), &replacement.display_name, replacement.external_id.as_deref())
+                    .bind(caseless_equality_key(&replacement.display_name)), &replacement.display_name, replacement.external_id.as_deref())
                     .bind(id)
                     .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
+                sqlx::query("DELETE FROM scim_group_member_values WHERE group_id = $1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage_to_qid_error)?;
+                insert_group_member_values(
+                    &mut tx,
+                    id,
+                    &replacement.realm_id,
+                    &replacement.members_json,
+                )
+                .await
+                .map_err(storage_to_qid_error)?;
                 (replacement, true)
             }
             ScimMutation::Delete => {

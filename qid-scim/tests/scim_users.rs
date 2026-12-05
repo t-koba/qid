@@ -8504,6 +8504,194 @@ async fn scim_user_sort_routes_on_sqlite() {
 }
 
 #[tokio::test]
+async fn scim_group_member_filters_on_file() {
+    let (app, repo, path) = setup_with_store().await;
+    assert_group_member_filters(&app, repo.as_ref()).await;
+    drop(app);
+    drop(repo);
+
+    let repo = Arc::new(FileRepository::new(path.to_str().unwrap()).await.unwrap());
+    let app = test_app(repo);
+    let page = group_filter_page(&app, r#"members.value eq "MASSE CAFE\u0301""#, "").await;
+    assert_sorted_page(&page, 2, 1, &["a", "b"]);
+    drop(app);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn scim_group_member_filters_on_sqlite() {
+    let db = SqliteTestDb::setup().await;
+    let app = test_app(db.repo.clone());
+    assert_group_member_filters(&app, db.repo.as_ref()).await;
+    drop(app);
+    db.cleanup().await;
+}
+
+async fn group_filter_page(app: &Router, filter: &str, query: &str) -> serde_json::Value {
+    let filter: String = url::form_urlencoded::byte_serialize(filter.as_bytes()).collect();
+    get_json(
+        app,
+        &format!("/scim/v2/Groups?realm=corp&filter={filter}{query}"),
+        None,
+    )
+    .await
+}
+
+async fn assert_group_member_filters(app: &Router, repo: &impl Repository) {
+    use qid_core::models::ScimGroup;
+    use serde_json::json;
+
+    for realm in ["corp", "other"] {
+        repo.create_realm(
+            &"tenant".into(),
+            &realm.into(),
+            &format!("https://{realm}.example.com"),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    for (id, realm, name, members_json) in [
+        (
+            "a",
+            "corp",
+            "Zulu",
+            json!([{"value":"Maße Café"}, {"value":"MASSE CAFÉ", "type":"User"}]),
+        ),
+        ("b", "corp", "Alpha", json!([{"value":"masse cafe\u{301}"}])),
+        ("c", "corp", "Empty", json!([])),
+        (
+            "d",
+            "corp",
+            "Distinct",
+            json!([{"value":"Maße Cafe"}, {"value":""}]),
+        ),
+        ("e", "other", "Foreign", json!([{"value":"Maße Café"}])),
+    ] {
+        repo.create_scim_group(&ScimGroup {
+            id: id.into(),
+            realm_id: realm.into(),
+            display_name: name.into(),
+            external_id: None,
+            members_json,
+        })
+        .await
+        .unwrap();
+    }
+
+    for (filter, ids) in [
+        (r#"members.value eq "Maße Café""#, &["a", "b"][..]),
+        (r#"MEMBERS.Value EQ "MASSE CAFE\u0301""#, &["a", "b"][..]),
+        (r#"members.value eq """#, &["d"][..]),
+        (r#"members.value eq "Café""#, &[][..]),
+        (r#"members.value eq true"#, &[][..]),
+        (
+            r#"(members.value eq "Maße Café" and not (displayName eq "Zulu")) or not (members.value eq "Maße Café" or members.value eq "")"#,
+            &["b", "c"][..],
+        ),
+    ] {
+        let get = group_filter_page(app, filter, "").await;
+        assert_sorted_page(&get, ids.len(), 1, ids);
+        let search = post_search(
+            app,
+            "Groups/.search?realm=corp",
+            json!({"schemas":[SEARCH_SCHEMA], "filter":filter}).to_string(),
+        )
+        .await;
+        assert_eq!(search.status(), StatusCode::OK);
+        assert_eq!(response_json(search).await, get, "{filter}");
+    }
+    let filter = r#"members.value eq "Maße Café""#;
+    let get = group_filter_page(
+        app,
+        filter,
+        "&sortBy=displayName&startIndex=2&count=1&attributes=id",
+    )
+    .await;
+    assert_sorted_page(&get, 2, 2, &["a"]);
+    let search = post_search(app, "Groups/.search?realm=corp", json!({
+        "schemas":[SEARCH_SCHEMA], "filter":filter, "sortBy":"displayName", "startIndex":2, "count":1, "attributes":["id"],
+    }).to_string()).await;
+    assert_eq!(search.status(), StatusCode::OK);
+    assert_eq!(response_json(search).await, get);
+    for filter in [
+        r#"members.value ne "Maße Café""#,
+        "members.value pr",
+        r#"members.value co "Café""#,
+    ] {
+        let search = post_search(
+            app,
+            "Groups/.search?realm=corp",
+            json!({"schemas":[SEARCH_SCHEMA], "filter":filter}).to_string(),
+        )
+        .await;
+        assert_eq!(search.status(), StatusCode::BAD_REQUEST, "{filter}");
+    }
+
+    for bulk in [false, true] {
+        let mut id = String::new();
+        let mut previous = String::new();
+        for (method, status, value) in [
+            (
+                Method::POST,
+                StatusCode::CREATED,
+                if bulk { "bulkId:self" } else { "new" },
+            ),
+            (Method::PUT, StatusCode::OK, "replacement"),
+            (Method::PATCH, StatusCode::OK, "patched"),
+            (Method::DELETE, StatusCode::NO_CONTENT, ""),
+        ] {
+            let path = if id.is_empty() {
+                "Groups".into()
+            } else {
+                format!("Groups/{id}")
+            };
+            let members = json!([{"value":value}]);
+            let data = match method {
+                Method::PATCH => {
+                    json!({"schemas":[PATCH_OP_SCHEMA], "Operations":[{"op":"replace", "path":"members", "value":members}]})
+                }
+                Method::DELETE => json!(null),
+                _ => json!({"realm":"corp", "displayName":"Mutation", "members":members}),
+            };
+            if bulk {
+                let mut op = json!({"method":method.as_str(), "path":format!("/{path}")});
+                if method != Method::DELETE {
+                    op["data"] = data;
+                }
+                if method == Method::POST {
+                    op["bulkId"] = json!("self");
+                }
+                let result = version_test_bulk(app, json!({"Operations":[op]})).await;
+                let op = &result["Operations"][0];
+                assert_eq!(op["status"], status.as_str(), "{op}");
+                if method == Method::POST {
+                    id = op["response"]["id"].as_str().unwrap().into();
+                }
+            } else {
+                let response = realm_request(app, method.clone(), &path, "corp", data).await;
+                assert_eq!(response.status(), status, "{method}");
+                if method == Method::POST {
+                    id = response_json(response).await["id"].as_str().unwrap().into();
+                }
+            }
+            if !previous.is_empty() {
+                let page =
+                    group_filter_page(app, &format!("members.value eq {previous:?}"), "").await;
+                assert_sorted_page(&page, 0, 1, &[]);
+            }
+            if method != Method::DELETE {
+                let indexed = if value == "bulkId:self" { &id } else { value };
+                let page =
+                    group_filter_page(app, &format!("members.value eq {indexed:?}"), "").await;
+                assert_sorted_page(&page, 1, 1, &[&id]);
+                previous = indexed.into();
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn scim_group_sort_routes_on_file() {
     let (app, repo, path) = setup_with_store().await;
     assert_group_sort_routes(&app, repo.as_ref()).await;

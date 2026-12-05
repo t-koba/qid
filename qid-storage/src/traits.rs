@@ -481,6 +481,16 @@ pub enum ScimListFilter<T> {
 }
 
 impl<T> ScimListFilter<T> {
+    pub(crate) fn map<'a, U>(&'a self, f: &impl Fn(&'a T) -> U) -> ScimListFilter<U> {
+        match self {
+            Self::False => ScimListFilter::False,
+            Self::Atom(atom) => ScimListFilter::Atom(f(atom)),
+            Self::All(terms) => ScimListFilter::All(terms.iter().map(|term| term.map(f)).collect()),
+            Self::Any(terms) => ScimListFilter::Any(terms.iter().map(|term| term.map(f)).collect()),
+            Self::Not(term) => ScimListFilter::Not(Box::new(term.map(f))),
+        }
+    }
+
     pub(crate) fn matches(&self, predicate: &impl Fn(&T) -> bool) -> bool {
         match self {
             Self::False => false,
@@ -577,6 +587,7 @@ pub enum ScimSubstring {
 pub enum ScimGroupFilter {
     DisplayName(String),
     ExternalId(String),
+    MemberValue(String),
     DisplayNameNotEqual(String),
     ExternalIdNotEqual(String),
     Substring(ScimGroupAttribute, ScimSubstring, String),

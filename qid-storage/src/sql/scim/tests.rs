@@ -221,6 +221,22 @@ async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
         .unwrap();
     sqlx::query("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM ids WHERE i < 129) INSERT INTO scim_groups (id, realm_id, display_name, external_id, updated_at) SELECT printf('g%03d', i), 'realm', CASE WHEN i = 129 THEN 'Maße Café' ELSE 'z' || i END, CASE WHEN i = 128 THEN 'Straße' WHEN i = 129 THEN 'STRASSE' END, 42 FROM ids")
         .execute(&repo.pool).await.unwrap();
+    let members = json!([{"value":"Maße Café\0"}, {"value":"MASSE CAFÉ\0"}]).to_string();
+    sqlx::query("UPDATE scim_groups SET members_json = $1 WHERE id IN ('g001', 'g129')")
+        .bind(&members)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+    let prefix = "x".repeat(128);
+    for (id, suffix) in [("g002", "a"), ("g003", "b")] {
+        let members = json!([{"value":format!("{prefix}{suffix}")}]).to_string();
+        sqlx::query("UPDATE scim_groups SET members_json = $1 WHERE id = $2")
+            .bind(members)
+            .bind(id)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+    }
     // Start with the published Group projection, including its old externalId keys.
     let mut group_sort = sqlx::migrate!("./migrations");
     group_sort
@@ -245,6 +261,16 @@ async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
             .unwrap(),
         128
     );
+    assert_eq!(
+        repo.backfill_group_member_values_batch().await.unwrap(),
+        128
+    );
+    let pending: Vec<(String,)> =
+        sqlx::query_as("SELECT id FROM scim_groups WHERE members_indexed IS NULL ORDER BY id")
+            .fetch_all(&repo.pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, [("g129".into(),)]);
     let keys: Vec<(Vec<u8>,)> = sqlx::query_as(
         "SELECT external_id_sort_key FROM scim_groups WHERE id IN ('g128', 'g129') ORDER BY id",
     )
@@ -436,5 +462,74 @@ async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
             .await
             .unwrap();
     assert_eq!(remaining, 0);
+    assert_eq!(repo.backfill_group_member_values_batch().await.unwrap(), 0);
+    let realm = "realm".into();
+    let filter = ScimGroupFilter::MemberValue("MASSE CAFE\u{301}\0".into());
+    let mut args = super::FilterArguments::default();
+    let predicate = repo.scim_group_predicate(&filter, &mut args);
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as_with(
+        sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM scim_groups WHERE realm_id = $1 AND ({predicate})"
+        )),
+        args.bind(&realm).unwrap(),
+    )
+    .fetch_all(&repo.pool)
+    .await
+    .unwrap();
+    assert!(
+        plan.iter().any(|(_, _, _, detail)| detail
+            .contains("idx_scim_group_member_values_lookup (realm_id=? AND <expr>=?)")),
+        "{plan:?}"
+    );
+    let (total, page) = repo
+        .query_scim_groups(
+            &realm,
+            Some(&ScimListFilter::Atom(filter)),
+            ScimGroupSort::Id,
+            1,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(page[0].id, "g129");
+    for (suffix, expected) in [("a", "g002"), ("b", "g003")] {
+        let value = format!("{}{suffix}", "x".repeat(128));
+        let (total, page) = repo
+            .query_scim_groups(
+                &realm,
+                Some(&ScimListFilter::Atom(ScimGroupFilter::MemberValue(value))),
+                ScimGroupSort::Id,
+                0,
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(page[0].id, expected);
+    }
+    let stored: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, members_json FROM scim_groups WHERE id IN ('g001', 'g129') ORDER BY id",
+    )
+    .fetch_all(&repo.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored,
+        [("g001".into(), members.clone()), ("g129".into(), members)]
+    );
+    repo.delete_scim_group("g001", Some("realm"))
+        .await
+        .unwrap()
+        .unwrap();
+    let indexed: Vec<(String,)> =
+        sqlx::query_as("SELECT group_id FROM scim_group_member_values ORDER BY group_id")
+            .fetch_all(&repo.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        indexed,
+        [("g002".into(),), ("g003".into(),), ("g129".into(),)]
+    );
     repo.close().await;
 }

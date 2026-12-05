@@ -616,7 +616,23 @@ fn parse_group_predicate(filter: &str) -> QidResult<Option<ScimGroupFilter>> {
     if let Some(attribute) = parse_presence(filter, group_attribute)? {
         return Ok(Some(ScimGroupFilter::Present(attribute)));
     }
-    let (field, comparison, literal) = split_comparison_filter(filter, group_attribute)?;
+    // Membership has only one operator; keep it out of the scalar attribute set.
+    let (field, comparison, literal) = split_comparison_filter(filter, |attribute| {
+        if attribute.eq_ignore_ascii_case("members.value") {
+            Some(None)
+        } else {
+            group_attribute(attribute).map(Some)
+        }
+    })?;
+    let Some(field) = field else {
+        if comparison != Comparison::Eq {
+            return Err(comparison.unsupported());
+        }
+        return Ok(match parse_eq_filter_value(literal)? {
+            EqFilterValue::String(value) => Some(ScimGroupFilter::MemberValue(value)),
+            EqFilterValue::Bool(_) => None,
+        });
+    };
     if matches!(comparison, Comparison::Range(_)) {
         return Err(comparison.unsupported());
     }

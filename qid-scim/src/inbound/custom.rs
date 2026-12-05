@@ -424,11 +424,7 @@ fn valid_reference(reference: &str) -> bool {
 
 /// Recognize projection keys and malformed structured variants consistently.
 pub(super) fn projection_query_parameter(name: &str) -> Option<&'static str> {
-    let base = name
-        .split(['[', '.', ']'])
-        .next()
-        .unwrap_or_default()
-        .trim();
+    let base = super::structured_query_key_base(name);
     if base.eq_ignore_ascii_case("attributes") {
         Some("attributes")
     } else if base.eq_ignore_ascii_case("excludedAttributes") {

@@ -70,6 +70,14 @@ pub(crate) struct ListQuery {
     pub(crate) cursor: Option<String>,
 }
 
+/// Return the canonical-looking base of a malformed structured query key.
+pub(super) fn structured_query_key_base(name: &str) -> &str {
+    name.split(['[', '.', ']'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub(crate) struct DeleteQuery {
     #[serde(default)]

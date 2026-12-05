@@ -6632,6 +6632,8 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
         ("Users", "sortBy=userName,active"),
         ("Users", "sortBy=name.givenName"),
         ("Users", "sortBy=userName&sortBy=userName"),
+        ("Users", "sortBy%5D=userName"),
+        ("Groups", "sortOrder%5D=ascending"),
         (
             "Users",
             "sortBy=userName&sortOrder=ascending&sortOrder=descending",

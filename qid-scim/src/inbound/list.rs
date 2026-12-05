@@ -38,11 +38,7 @@ pub(super) fn validate_collection_query_keys(query: Option<&str>) -> QidResult<(
     const KEYS: [&str; 5] = ["filter", "startIndex", "start_index", "count", "cursor"];
     let malformed =
         url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()).find_map(|(name, _)| {
-            let base = name
-                .split(['[', '.', ']'])
-                .next()
-                .unwrap_or_default()
-                .trim();
+            let base = super::structured_query_key_base(&name);
             KEYS.iter()
                 .copied()
                 .find(|key| base == *key && name.as_ref() != *key)
@@ -117,7 +113,7 @@ impl SortQuery {
 
     fn has_malformed_sort_key(&self) -> bool {
         self.other.keys().any(|key| {
-            let name = key.find(['[', '.']).map_or(key.as_str(), |end| &key[..end]);
+            let name = super::structured_query_key_base(key);
             ["sortBy", "sortOrder", "sort_by", "sort_order"]
                 .iter()
                 .any(|canonical| canonical.eq_ignore_ascii_case(name))

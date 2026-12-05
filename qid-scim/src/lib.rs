@@ -148,13 +148,24 @@ async fn require_json_media_type(request: Request, next: Next) -> Response {
     ) {
         let value = match sole_header_value(request.headers(), &header::CONTENT_TYPE) {
             Ok(value) => value,
-            Err(error) => return error.into_response(),
+            Err(_) => {
+                return response::scim_error(
+                    StatusCode::BAD_REQUEST,
+                    "Malformed SCIM Content-Type header",
+                );
+            }
         };
         let Some(value) = value else {
-            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+            return response::scim_error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "SCIM requests require a JSON Content-Type",
+            );
         };
         if !is_json_media_type(value) {
-            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+            return response::scim_error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "SCIM requests require a JSON Content-Type",
+            );
         }
     }
     next.run(request).await

@@ -8680,19 +8680,30 @@ async fn scim_rejects_duplicate_json_members_at_intake() {
 async fn scim_writes_require_json_media_type_and_accept_scim_media_type() {
     let app = setup().await;
     let body = r#"{"realm":"corp","userName":"media-type-user"}"#;
-    for content_type in [None, Some("text/plain")] {
-        let mut builder = Request::builder()
-            .method(Method::POST)
-            .uri("/scim/v2/Users");
-        if let Some(content_type) = content_type {
-            builder = builder.header("Content-Type", content_type);
+    for (method, path) in [
+        (Method::POST, "/scim/v2/Users"),
+        (Method::PUT, "/scim/v2/Users/not-created"),
+        (Method::PATCH, "/scim/v2/Users/not-created"),
+    ] {
+        for content_type in [None, Some("text/plain"), Some("not-a-media-type")] {
+            let mut builder = Request::builder().method(method.clone()).uri(path);
+            if let Some(content_type) = content_type {
+                builder = builder.header("Content-Type", content_type);
+            }
+            let response = app
+                .clone()
+                .oneshot(builder.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+            let error = response_json(response).await;
+            assert_eq!(
+                error["schemas"],
+                serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+            );
+            assert_eq!(error["status"], "415");
+            assert_eq!(error["detail"], "SCIM requests require a JSON Content-Type");
         }
-        let response = app
-            .clone()
-            .oneshot(builder.body(Body::from(body)).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
     let response = app
@@ -8709,6 +8720,28 @@ async fn scim_writes_require_json_media_type_and_accept_scim_media_type() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error = response_json(response).await;
+    assert_eq!(
+        error["schemas"],
+        serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+    );
+    assert_eq!(error["status"], "400");
+    assert_eq!(error["detail"], "Malformed SCIM Content-Type header");
+
+    // Rejected media types must stop before the create handler mutates storage.
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/scim/v2/Users")
+                .header("Content-Type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
 
     for (index, content_type) in [
         "application/scim+json; charset=utf-8",

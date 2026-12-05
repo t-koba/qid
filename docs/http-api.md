@@ -482,7 +482,11 @@ SCIM routes require a bearer token. Reads require `scim` or `scim.read`; writes
 require `scim` or `scim.write`. Users and Groups `/.search` endpoints are
 read-only POST operations and require the read scope. Malformed query values
 that fail SCIM query deserialization return HTTP 400 with the standard SCIM
-Error JSON envelope; its detail is generic and does not echo query text.
+Error JSON envelope; its detail is generic and does not echo query text. POST,
+PUT, and PATCH requests require exactly one JSON `Content-Type`
+(`application/json` or `application/*+json`): a missing or unsupported media
+type returns HTTP 415, and duplicate or invalid header fields return HTTP 400,
+each with a SCIM Error JSON body.
 
 Discovery lookups return the same object as the corresponding collection entry.
 Use the schema URI exactly as advertised, encoded as one path segment (for

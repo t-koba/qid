@@ -219,7 +219,7 @@ pub(crate) async fn get_user<R: Repository>(
     };
     let projection = match Projection::from_query(raw.as_deref()) {
         Ok(projection) => projection,
-        Err(error) => return qid_http::error_response(error),
+        Err(error) => return super::scim_query_validation_error(error),
     };
     metrics::counter!("qid_scim_operations_total", "operation" => "get_user").increment(1);
     match super::write::checked_resource(
@@ -234,7 +234,7 @@ pub(crate) async fn get_user<R: Repository>(
             if let Err(error) =
                 projection.validate_selection(custom::configured(&state, &value.realm_id))
             {
-                return qid_http::error_response(error);
+                return super::scim_query_validation_error(error);
             }
             user_response(&state, StatusCode::OK, value, &projection)
         }
@@ -910,7 +910,7 @@ pub(crate) async fn delete_user<R: Repository>(
     };
     let hard = match super::parse_hard_delete_query(raw.as_deref()) {
         Ok(value) => value,
-        Err(error) => return qid_http::error_response(error),
+        Err(error) => return super::scim_query_validation_error(error),
     };
     metrics::counter!("qid_scim_operations_total", "operation" => "delete_user").increment(1);
     let user = match super::write::checked_resource(

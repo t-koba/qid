@@ -163,7 +163,7 @@ pub(crate) async fn get_group<R: Repository>(
         Ok(projection)
     }) {
         Ok(projection) => projection,
-        Err(error) => return qid_http::error_response(error),
+        Err(error) => return super::scim_query_validation_error(error),
     };
     match super::write::checked_resource(
         state.repo.get_scim_group(&id).await,

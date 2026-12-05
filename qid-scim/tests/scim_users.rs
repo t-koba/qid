@@ -281,12 +281,27 @@ async fn scim_user_can_be_created_read_patched_and_deleted() {
     assert_eq!(soft_deleted["active"], false);
     let soft_deleted_version = soft_deleted["meta"]["version"].as_str().unwrap();
 
-    for malformed_query in [
-        "hard_delete%5B%5D=true",
-        "hard_delete.foo=true",
-        "hard_delete%5D=true",
-        "hard_delete=maybe",
-        "hard_delete=true&hard_delete=false",
+    for (malformed_query, detail) in [
+        (
+            "hard_delete%5B%5D=true",
+            "malformed hard_delete query parameter",
+        ),
+        (
+            "hard_delete.foo=true",
+            "malformed hard_delete query parameter",
+        ),
+        (
+            "hard_delete%5D=true",
+            "malformed hard_delete query parameter",
+        ),
+        (
+            "hard_delete=maybe",
+            "hard_delete query parameter must be true or false",
+        ),
+        (
+            "hard_delete=true&hard_delete=false",
+            "hard_delete query parameter must appear once",
+        ),
     ] {
         let malformed_request = Request::builder()
             .method(Method::DELETE)
@@ -295,7 +310,7 @@ async fn scim_user_can_be_created_read_patched_and_deleted() {
             .body(Body::empty())
             .unwrap();
         let malformed_response = app.clone().oneshot(malformed_request).await.unwrap();
-        assert_eq!(malformed_response.status(), StatusCode::BAD_REQUEST);
+        assert_scim_bad_request(malformed_response, Some(detail)).await;
     }
 
     let unchanged_request = Request::builder()
@@ -610,10 +625,24 @@ async fn scim_user_get_rejects_malformed_projection_keys() {
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
             .await
             .unwrap();
-        let status = response.status();
-        let body = response_json(response).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_scim_bad_request(response, None).await;
     }
+
+    let unsupported = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("{item}?attributes=notAUserAttribute"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_scim_bad_request(
+        unsupported,
+        Some("unsupported SCIM User attribute selection path"),
+    )
+    .await;
 
     let list = get_json(
         &app,
@@ -1482,11 +1511,7 @@ async fn scim_group_projection_rejects_unsupported_paths() {
                 json!(null),
             )
             .await;
-            assert_eq!(
-                response.status(),
-                StatusCode::BAD_REQUEST,
-                "{route}?{query}"
-            );
+            assert_scim_bad_request(response, None).await;
         }
     }
     for (field, value) in [
@@ -1511,11 +1536,11 @@ async fn scim_group_projection_rejects_unsupported_paths() {
             let request_path = format!("{route}?{field}={value}");
             let response =
                 realm_request(&app, Method::GET, &request_path, "corp", json!(null)).await;
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{request_path}");
+            assert_scim_bad_request(response, None).await;
         }
         let body = json!({ "schemas": [SEARCH_SCHEMA], (field): [value] });
         let response = post_search(&app, "Groups/.search", body.to_string()).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        assert_scim_bad_request(response, None).await;
     }
     drop(app);
     drop(repo);

@@ -171,6 +171,23 @@ async fn response_json(response: axum::response::Response) -> serde_json::Value 
     serde_json::from_slice(&bytes).unwrap()
 }
 
+async fn assert_scim_backend_error_response(
+    response: axum::response::Response,
+    expected_status: StatusCode,
+    expected_detail: &str,
+) {
+    assert_eq!(response.status(), expected_status);
+    let body = response_json(response).await;
+    assert_eq!(
+        body["schemas"],
+        serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+    );
+    assert_eq!(body["status"], expected_status.as_str());
+    assert_eq!(body["detail"], expected_detail);
+    assert!(body.get("error").is_none());
+    assert!(!body.to_string().contains("no such table"));
+}
+
 fn assert_scim_error_body(body: &serde_json::Value, expected_detail: Option<&str>) {
     use serde_json::json;
 
@@ -3004,6 +3021,87 @@ async fn file_scim_resource_not_found_errors_use_scim_envelopes() {
 async fn sql_scim_resource_not_found_errors_use_scim_envelopes() {
     let fixture = SqliteTestDb::setup().await;
     assert_core_resource_not_found_contract(fixture.repo.clone()).await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn sqlite_backend_failures_use_scim_errors_at_resource_and_collection_routes() {
+    let fixture = SqliteTestDb::setup().await;
+    let app = test_app(fixture.repo.clone());
+    let url = format!("sqlite:{}", fixture.dir.join("store.db").display());
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .expect("connect fault-injection SQLite pool");
+    sqlx::query("PRAGMA foreign_keys=OFF")
+        .execute(&pool)
+        .await
+        .expect("disable foreign keys for isolated fault injection");
+    for statement in [
+        "DROP TABLE scim_event_subscriptions",
+        "DROP TABLE scim_devices",
+        "DROP TABLE scim_groups",
+        "DROP TABLE scim_users",
+    ] {
+        sqlx::query(statement)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|error| panic!("{statement} for fault injection: {error}"));
+    }
+    pool.close().await;
+
+    for uri in [
+        "/scim/v2/Users",
+        "/scim/v2/Groups",
+        "/scim/v2/Devices",
+        "/scim/v2/EventSubscriptions",
+        "/scim/v2/Users/missing-user",
+        "/scim/v2/Groups/missing-group",
+        "/scim/v2/Devices/missing-device",
+        "/scim/v2/EventSubscriptions/missing-subscription",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_scim_backend_error_response(
+            response,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SCIM service temporarily unavailable",
+        )
+        .await;
+    }
+
+    let bulk = version_test_bulk(
+        &app,
+        serde_json::json!({
+            "Operations": [
+                {"method": "DELETE", "path": "/Users/missing-user", "version": "v1"},
+                {"method": "DELETE", "path": "/Groups/missing-group", "version": "v1"}
+            ]
+        }),
+    )
+    .await;
+    let operations = bulk["Operations"].as_array().expect("Bulk operations");
+    assert_eq!(operations.len(), 2);
+    for operation in operations {
+        assert_eq!(operation["status"], "503");
+        assert_eq!(
+            operation["response"]["schemas"],
+            serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+        );
+        assert_eq!(operation["response"]["status"], "503");
+        assert_eq!(
+            operation["response"]["detail"],
+            "SCIM service temporarily unavailable"
+        );
+        assert!(operation["response"].get("error").is_none());
+        assert!(!operation.to_string().contains("no such table"));
+    }
+
+    drop(app);
     fixture.cleanup().await;
 }
 

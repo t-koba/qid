@@ -6127,6 +6127,13 @@ async fn scim_auxiliary_collection_queries_are_strict_and_realm_scoped() {
                 StatusCode::BAD_REQUEST,
                 "unsupported collection query must fail: {path}?{query}"
             );
+            let error = response_json(malformed_response).await;
+            assert_eq!(
+                error["schemas"],
+                serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+            );
+            assert_eq!(error["status"], "400");
+            assert_eq!(error["detail"], "Malformed SCIM collection query parameter");
         }
     }
 }

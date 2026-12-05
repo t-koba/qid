@@ -201,11 +201,33 @@ pub(crate) struct ScimEventSubscription {
     pub(crate) created_at: u64,
 }
 
+fn auxiliary_list_query(
+    query: Result<
+        axum::extract::Query<inbound::AuxiliaryListQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
+) -> Option<inbound::AuxiliaryListQuery> {
+    query.ok().map(|axum::extract::Query(query)| query)
+}
+
+fn malformed_auxiliary_query_response() -> Response {
+    response::scim_error(
+        StatusCode::BAD_REQUEST,
+        "Malformed SCIM collection query parameter",
+    )
+}
+
 async fn list_devices<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
-    axum::extract::Query(query): axum::extract::Query<inbound::AuxiliaryListQuery>,
+    query: Result<
+        axum::extract::Query<inbound::AuxiliaryListQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
 ) -> impl IntoResponse {
+    let Some(query) = auxiliary_list_query(query) else {
+        return malformed_auxiliary_query_response();
+    };
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm);
     let devices = match state.repo.list_scim_devices(&RealmId(realm)).await {
         Ok(devices) => devices
@@ -318,8 +340,14 @@ fn rfc_9944_device_response(device: ScimDevice) -> serde_json::Value {
 async fn list_event_subscriptions<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
-    axum::extract::Query(query): axum::extract::Query<inbound::AuxiliaryListQuery>,
+    query: Result<
+        axum::extract::Query<inbound::AuxiliaryListQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
 ) -> impl IntoResponse {
+    let Some(query) = auxiliary_list_query(query) else {
+        return malformed_auxiliary_query_response();
+    };
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm);
     let subs = match state
         .repo

@@ -259,7 +259,7 @@ async fn list_devices<R: Repository>(
             .into_iter()
             .map(record_to_device)
             .collect::<Vec<_>>(),
-        Err(error) => return qid_http::error_response(error),
+        Err(error) => return inbound::scim_backend_error(error),
     };
     let resources: Vec<serde_json::Value> =
         devices.iter().map(rfc_9944_device_response_ref).collect();
@@ -382,7 +382,7 @@ async fn list_event_subscriptions<R: Repository>(
             .into_iter()
             .map(record_to_event_subscription)
             .collect::<Vec<_>>(),
-        Err(error) => return qid_http::error_response(error),
+        Err(error) => return inbound::scim_backend_error(error),
     };
     let resources: Vec<serde_json::Value> = subs
         .iter()

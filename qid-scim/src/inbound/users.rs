@@ -115,7 +115,7 @@ async fn users<R: Repository>(
         .await
     {
         Ok(result) => result,
-        Err(error) => return qid_http::error_response(error),
+        Err(error) => return super::scim_backend_error(error),
     };
     let resources = page
         .into_iter()

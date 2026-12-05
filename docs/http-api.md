@@ -792,9 +792,12 @@ unknown attributes, complex attributes, and list value paths return HTTP 400.
 The grouping syntax applies only to list filters, not PATCH selectors.
 Filtering does not change response projection. Lists return `totalResults`
 before paging, with `startIndex` defaulting to 1 and `count` defaulting to 100
-and capped at 200. The cursor takes precedence over both values and can only
-continue a list for the original collection (`Users` or `Groups`), resolved
-realm, filter, and normalized sort. Pass `nextCursor` as `cursor` in the URL
+and capped at 200. Collection GETs return HTTP 400 for malformed structured
+spellings of `filter`, `startIndex`, `start_index`, `count`, or `cursor` (for
+example, `count[]`); unrelated query parameters are ignored. The cursor takes
+precedence over both values and can only continue a list for the original
+collection (`Users` or `Groups`), resolved realm, filter, and normalized sort.
+Pass `nextCursor` as `cursor` in the URL
 and repeat the filter and sort on the next request.
 Older, unscoped cursors return HTTP 400; restart pagination without a cursor.
 This is a limited subset, not general SCIM filter conformance.

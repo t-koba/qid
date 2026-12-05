@@ -33,20 +33,23 @@ pub(crate) struct SearchQuery {
     cursor: Option<String>,
 }
 
-/// Reject structured `filter` key variants that would otherwise become an unfiltered list.
-pub(super) fn validate_filter_query_key(query: Option<&str>) -> QidResult<()> {
+/// Reject structured aliases that would silently fall back to default query behavior.
+pub(super) fn validate_collection_query_keys(query: Option<&str>) -> QidResult<()> {
+    const KEYS: [&str; 5] = ["filter", "startIndex", "start_index", "count", "cursor"];
     let malformed =
-        url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()).any(|(name, _)| {
+        url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()).find_map(|(name, _)| {
             let base = name
                 .split(['[', '.', ']'])
                 .next()
                 .unwrap_or_default()
                 .trim();
-            base == "filter" && name != "filter"
+            KEYS.iter()
+                .copied()
+                .find(|key| base == *key && name.as_ref() != *key)
         });
-    if malformed {
+    if let Some(key) = malformed {
         return Err(QidError::BadRequest {
-            message: "malformed filter query parameter".into(),
+            message: format!("malformed {key} query parameter"),
         });
     }
     Ok(())

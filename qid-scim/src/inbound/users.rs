@@ -1,5 +1,7 @@
 use super::custom::{self, Projection};
-use super::list::{Pagination, SearchQuery, SearchRequest, SortQuery, validate_filter_query_key};
+use super::list::{
+    Pagination, SearchQuery, SearchRequest, SortQuery, validate_collection_query_keys,
+};
 use super::write::{self, Condition, WriteError, WriteResult};
 use axum::{
     extract::{Extension, Path, Query, RawQuery, State},
@@ -33,7 +35,7 @@ pub(crate) async fn list_users<R: Repository>(
     Query(sort): Query<SortQuery>,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    if let Err(error) = validate_filter_query_key(raw.as_deref()) {
+    if let Err(error) = validate_collection_query_keys(raw.as_deref()) {
         return qid_http::error_response(error);
     }
     let projection = match Projection::from_query(raw.as_deref()) {

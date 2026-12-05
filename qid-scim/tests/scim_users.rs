@@ -6302,6 +6302,43 @@ async fn scim_start_index_wire_name_pages_users_and_groups() {
         .await;
         assert_eq!(paged["startIndex"], 2);
         assert_eq!(paged["Resources"], second["Resources"]);
+
+        for malformed in [
+            "startIndex[]=2",
+            "start_index[]=2",
+            "count[]=1",
+            "cursor[]=invalid",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/scim/v2/{resource}?realm=corp&{malformed}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{resource}: {malformed}"
+            );
+        }
+
+        let unrelated = get_json(
+            &app,
+            &format!("/scim/v2/{resource}?realm=corp&count=1&trace=kept"),
+            None,
+        )
+        .await;
+        assert_eq!(unrelated["itemsPerPage"], 1);
+        let legacy = get_json(
+            &app,
+            &format!("/scim/v2/{resource}?realm=corp&start_index=2&count=1"),
+            None,
+        )
+        .await;
+        assert_eq!(legacy["startIndex"], 2);
     }
 }
 

@@ -8031,6 +8031,8 @@ async fn scim_user_sort_routes_on_file() {
     let app = test_app(repo);
     let page = get_json(&app, "/scim/v2/Users?realm=corp&sortBy=userName", None).await;
     assert_sorted_page(&page, 7, 1, &["a", "f", "e", "b", "c", "h", "i"]);
+    let page = get_json(&app, "/scim/v2/Users?realm=corp&sortBy=externalId", None).await;
+    assert_sorted_page(&page, 7, 1, &["f", "e", "a", "c", "b", "h", "i"]);
     drop(app);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
@@ -8054,7 +8056,7 @@ async fn scim_group_sort_routes_on_file() {
     let repo = Arc::new(FileRepository::new(path.to_str().unwrap()).await.unwrap());
     let app = test_app(repo);
     let page = get_json(&app, "/scim/v2/Groups?realm=corp&sortBy=externalId", None).await;
-    assert_sorted_page(&page, 6, 1, &["b", "d", "c", "a", "f", "h"]);
+    assert_sorted_page(&page, 6, 1, &["c", "b", "d", "a", "f", "h"]);
     drop(app);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
@@ -8085,7 +8087,7 @@ async fn assert_group_sort_routes<R: Repository>(app: &Router, repo: &R) {
     }
     let mut groups = [
         ("a", "Zulu", None, "corp"),
-        ("b", "Éclair", Some("Straße"), "corp"),
+        ("b", "Éclair", Some("strasse"), "corp"),
         ("c", "E\u{301}CLAIR", Some("STRASSE"), "corp"),
         ("d", "alpha", Some("Éclair"), "corp"),
         ("e", "Eclair", Some("Eclair"), "corp"),
@@ -8118,12 +8120,12 @@ async fn assert_group_sort_routes<R: Repository>(app: &Router, repo: &R) {
         (
             "EXTERNALid",
             Some("AsCeNdInG"),
-            ["h", "e", "d", "b", "c", "a", "f"],
+            ["h", "e", "c", "b", "d", "a", "f"],
         ),
         (
             "externalId",
             Some("descending"),
-            ["a", "f", "b", "c", "d", "e", "h"],
+            ["a", "f", "d", "b", "c", "e", "h"],
         ),
     ] {
         let mut url = format!("{base}&sortBy={field}");
@@ -8146,7 +8148,7 @@ async fn assert_group_sort_routes<R: Repository>(app: &Router, repo: &R) {
         None,
     )
     .await;
-    assert_sorted_page(&page, 4, 2, &["d", "b"]);
+    assert_sorted_page(&page, 4, 2, &["c", "b"]);
     assert!(page["Resources"][0].get("externalId").is_none());
     let cursor = page["nextCursor"].as_str().unwrap();
     let mut body = json!({
@@ -8156,7 +8158,7 @@ async fn assert_group_sort_routes<R: Repository>(app: &Router, repo: &R) {
     let next = post_search(app, &format!("{search}&cursor={cursor}"), body.to_string()).await;
     assert_eq!(next.status(), StatusCode::OK);
     let next = response_json(next).await;
-    assert_sorted_page(&next, 4, 4, &["c"]);
+    assert_sorted_page(&next, 4, 4, &["d"]);
     assert!(next["Resources"][0].get("externalId").is_none());
     body["sortOrder"] = json!("descending");
     let wrong_order =
@@ -8181,7 +8183,7 @@ async fn assert_group_sort_routes<R: Repository>(app: &Router, repo: &R) {
     let page = get_json(app, &format!("{base}&sortBy=displayName"), None).await;
     assert_sorted_page(&page, 6, 1, &["b", "d", "f", "h", "c", "a"]);
     let page = get_json(app, &format!("{base}&sortBy=externalId"), None).await;
-    assert_sorted_page(&page, 6, 1, &["b", "d", "c", "a", "f", "h"]);
+    assert_sorted_page(&page, 6, 1, &["c", "b", "d", "a", "f", "h"]);
 }
 
 #[tokio::test]
@@ -8264,16 +8266,16 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
         .await
         .unwrap();
     }
-    for (id, user_name, realm_id, active) in [
-        ("c", "E\u{301}CLAIR", "corp", true),
-        ("a", "Zulu", "corp", true),
-        ("b", "Éclair", "corp", true),
-        ("e", "Eclair", "corp", true),
-        ("d", "banana", "corp", true),
-        ("f", "aardvark", "corp", false),
-        ("g", "aardvark", "other", true),
-        ("i", "STRASSE", "corp", true),
-        ("h", "Straße", "corp", true),
+    for (id, user_name, external_id, realm_id, active) in [
+        ("c", "E\u{301}CLAIR", Some("Éclair"), "corp", true),
+        ("a", "Zulu", None, "corp", true),
+        ("b", "Éclair", Some("éclair"), "corp", true),
+        ("e", "Eclair", Some("E\u{301}clair"), "corp", true),
+        ("d", "banana", Some("E\u{301}clair"), "corp", true),
+        ("f", "aardvark", Some("Banana"), "corp", false),
+        ("g", "aardvark", Some("Aardvark"), "other", true),
+        ("i", "STRASSE", Some(""), "corp", true),
+        ("h", "Straße", None, "corp", true),
     ] {
         repo.create_scim_user(&ScimUser {
             id: id.into(),
@@ -8283,7 +8285,7 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
             name_json: json!({}),
             emails_json: json!([]),
             enterprise_json: json!({}),
-            external_id: None,
+            external_id: external_id.map(str::to_owned),
             custom_attributes: Default::default(),
             directory_provider_id: None,
             deprovisioned_at: None,
@@ -8292,6 +8294,51 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
         .unwrap();
     }
     let base = "/scim/v2/Users?realm=corp";
+    let default = get_json(app, base, None).await;
+    assert_sorted_page(&default, 8, 1, &["a", "b", "c", "d", "e", "f", "h", "i"]);
+    let ascending = get_json(app, &format!("{base}&sortBy=EXTERNALid"), None).await;
+    assert_sorted_page(&ascending, 8, 1, &["i", "f", "d", "e", "c", "b", "a", "h"]);
+    let search = "Users/.search?realm=corp";
+    let descending = post_search(
+        app,
+        search,
+        json!({"schemas": [SEARCH_SCHEMA], "sortBy": "ExternalID", "sortOrder": "DeScEnDiNg"})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(descending.status(), StatusCode::OK);
+    assert_sorted_page(
+        &response_json(descending).await,
+        8,
+        1,
+        &["a", "h", "b", "c", "d", "e", "f", "i"],
+    );
+    let projected = get_json(
+        app,
+        &format!(
+            "{base}&filter=active%20eq%20true&sortBy=externalId&startIndex=2&count=3&attributes=id"
+        ),
+        None,
+    )
+    .await;
+    assert_sorted_page(&projected, 7, 2, &["d", "e", "c"]);
+    assert!(projected["Resources"][0].get("externalId").is_none());
+    let cursor = projected["nextCursor"].as_str().unwrap();
+    let projected_search = json!({
+        "schemas": [SEARCH_SCHEMA], "filter": "active eq true", "sortBy": "ExternalID",
+        "sortOrder": "ASCENDING", "attributes": ["id"],
+    });
+    let next = post_search(
+        app,
+        &format!("{search}&cursor={cursor}"),
+        projected_search.to_string(),
+    )
+    .await;
+    assert_eq!(next.status(), StatusCode::OK);
+    let next = response_json(next).await;
+    assert_sorted_page(&next, 7, 5, &["b", "a", "h"]);
+    assert!(next["Resources"][0].get("externalId").is_none());
+
     let unfiltered = get_json(
         app,
         &format!("{base}&sortBy=userName&startIndex=2&count=5"),
@@ -8332,6 +8379,7 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
     for (sort_by, sort_order) in [
         (Some("USERNAME"), Some("ASCENDING")),
         (Some("userName"), Some("descending")),
+        (Some("externalId"), Some("ascending")),
         (None, None),
     ] {
         let mut search = json!({"schemas": [SEARCH_SCHEMA], "filter": "active eq true", "startIndex": 50, "count": 1});
@@ -8396,7 +8444,7 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
         );
     }
     for (path, sort_fields) in [
-        ("Users", r#""sortBy":"externalId""#),
+        ("Users", r#""sortBy":"displayName""#),
         ("Users", r#""sortBy":"userName","sortBy":"userName""#),
         ("Users", r#""sortBy":["userName"]"#),
         ("Users", r#""sortBy":"userName","sortOrder":null"#),
@@ -8420,13 +8468,22 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
 
     let mut renamed = repo.get_scim_user("a").await.unwrap().unwrap();
     renamed.user_name = "Aardvark".into(); // Case-insensitive sort does not change exact uniqueness.
+    renamed.external_id = Some("Saffron".into());
     repo.update_scim_user(&renamed).await.unwrap();
+    let mut unassigned = repo.get_scim_user("i").await.unwrap().unwrap();
+    unassigned.external_id = None;
+    repo.update_scim_user(&unassigned).await.unwrap();
     repo.delete_scim_user("d", Some("corp"))
         .await
         .unwrap()
         .unwrap();
-    let page = get_json(app, &format!("{base}&sortBy=userName"), None).await;
-    assert_sorted_page(&page, 7, 1, &["a", "f", "e", "b", "c", "h", "i"]);
+    for (field, expected) in [
+        ("userName", ["a", "f", "e", "b", "c", "h", "i"]),
+        ("externalId", ["f", "e", "a", "c", "b", "h", "i"]),
+    ] {
+        let page = get_json(app, &format!("{base}&sortBy={field}"), None).await;
+        assert_sorted_page(&page, 7, 1, &expected);
+    }
 }
 
 async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {

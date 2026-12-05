@@ -119,14 +119,19 @@ impl SortQuery {
     pub(super) fn user_sort(&self) -> QidResult<ListSort<ScimUserSort>> {
         self.parse(
             ScimUserSort::Id,
-            &[("userName", |descending| {
-                if descending {
-                    ScimUserSort::UserNameDescending
-                } else {
-                    ScimUserSort::UserNameAscending
-                }
-            })],
-            "User sortBy must be userName",
+            &[
+                ("userName", |descending| {
+                    if descending {
+                        ScimUserSort::UserNameDescending
+                    } else {
+                        ScimUserSort::UserNameAscending
+                    }
+                }),
+                ("externalId", |descending| ScimUserSort::ExternalId {
+                    descending,
+                }),
+            ],
+            "User sortBy must be userName or externalId",
         )
     }
 

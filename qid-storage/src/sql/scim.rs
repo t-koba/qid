@@ -12,6 +12,8 @@ use crate::{
     },
 };
 
+const SCIM_BACKFILL_BATCH_SIZE: usize = 128;
+
 enum FilterValue {
     Text(String),
     Bytes(Vec<u8>),
@@ -123,7 +125,9 @@ impl SqlRepository {
         while self.backfill_user_string_keys_batch().await? != 0 {}
         while self.backfill_group_string_keys_batch().await? != 0 {}
         while self.backfill_user_sort_keys_batch().await? != 0 {}
+        while self.backfill_user_external_id_sort_keys_batch().await? != 0 {}
         while self.backfill_group_sort_keys_batch().await? != 0 {}
+        while self.backfill_group_external_id_sort_keys_batch().await? != 0 {}
         Ok(())
     }
 
@@ -159,17 +163,23 @@ impl SqlRepository {
     where
         T: for<'r> sqlx::FromRow<'r, sqlx::any::AnyRow> + Send + Unpin,
     {
-        let (begin, lock) = match self.database_kind {
-            SqlDatabaseKind::Sqlite => ("BEGIN IMMEDIATE", ""),
-            SqlDatabaseKind::Postgres => ("BEGIN", " FOR UPDATE"),
-        };
-        let mut tx = self.pool.begin_with(begin).await?;
+        let (mut tx, lock) = self.scim_backfill_transaction().await?;
         let pending = sqlx::query_as(AssertSqlSafe(format!(
-            "{select_pending} ORDER BY id LIMIT 128{lock}"
+            "{select_pending} ORDER BY id LIMIT {SCIM_BACKFILL_BATCH_SIZE}{lock}"
         )))
         .fetch_all(&mut *tx)
         .await?;
         Ok((tx, pending))
+    }
+
+    async fn scim_backfill_transaction(
+        &self,
+    ) -> Result<(sqlx::Transaction<'_, sqlx::Any>, &'static str), MigrateError> {
+        let (begin, lock) = match self.database_kind {
+            SqlDatabaseKind::Sqlite => ("BEGIN IMMEDIATE", ""),
+            SqlDatabaseKind::Postgres => ("BEGIN", " FOR UPDATE"),
+        };
+        Ok((self.pool.begin_with(begin).await?, lock))
     }
 
     async fn backfill_user_string_keys_batch(&self) -> Result<usize, MigrateError> {
@@ -180,7 +190,7 @@ impl SqlRepository {
         for (id, user_name, enterprise) in pending {
             // As on the normal read path, invalid legacy JSON supplies no Enterprise strings.
             let enterprise = serde_json::from_str(&enterprise).unwrap_or_default();
-            bind_scim_user_keys(sqlx::query("UPDATE scim_users SET user_name_filter_key = $1, department_filter_key = $2, employee_number_filter_key = $3, cost_center_filter_key = $4, organization_filter_key = $5, division_filter_key = $6, user_name_sort_key = $7 WHERE id = $8"), &user_name, &enterprise)
+            bind_scim_user_name_and_enterprise_keys(sqlx::query("UPDATE scim_users SET user_name_filter_key = $1, department_filter_key = $2, employee_number_filter_key = $3, cost_center_filter_key = $4, organization_filter_key = $5, division_filter_key = $6, user_name_sort_key = $7 WHERE id = $8"), &user_name, &enterprise)
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
@@ -225,21 +235,90 @@ impl SqlRepository {
         Ok(count)
     }
 
-    async fn backfill_group_sort_keys_batch(&self) -> Result<usize, MigrateError> {
-        let (mut tx, pending): (_, Vec<(String, String, Option<String>)>) = self
+    async fn backfill_user_external_id_sort_keys_batch(&self) -> Result<usize, MigrateError> {
+        let (mut tx, pending): (_, Vec<(String, String)>) = self
             .scim_backfill_batch(
-                "SELECT id, display_name, external_id FROM scim_groups WHERE display_name_sort_key IS NULL",
+                "SELECT id, external_id FROM scim_users WHERE external_id IS NOT NULL AND external_id_sort_key IS NULL",
             )
             .await?;
         let count = pending.len();
-        for (id, display_name, external_id) in pending {
-            bind_scim_group_sort_keys(sqlx::query("UPDATE scim_groups SET display_name_sort_key = $1, external_id_sort_key = $2 WHERE id = $3"), &display_name, external_id.as_deref())
+        for (id, external_id) in pending {
+            sqlx::query("UPDATE scim_users SET external_id_sort_key = $1 WHERE id = $2")
+                .bind(external_id.as_bytes())
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
         }
         tx.commit().await?;
         Ok(count)
+    }
+
+    async fn backfill_group_sort_keys_batch(&self) -> Result<usize, MigrateError> {
+        let (mut tx, pending): (_, Vec<(String, String)>) = self
+            .scim_backfill_batch(
+                "SELECT id, display_name FROM scim_groups WHERE display_name_sort_key IS NULL",
+            )
+            .await?;
+        let count = pending.len();
+        for (id, display_name) in pending {
+            sqlx::query("UPDATE scim_groups SET display_name_sort_key = $1 WHERE id = $2")
+                .bind(caseless_sort_key(&display_name))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(count)
+    }
+
+    async fn backfill_group_external_id_sort_keys_batch(&self) -> Result<usize, MigrateError> {
+        let (mut tx, lock) = self.scim_backfill_transaction().await?;
+        // The one-time cursor serializes migrators and bounds each batch to a
+        // primary-key range, even when most groups have no external ID.
+        let cursor: Option<Option<String>> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT last_id FROM scim_group_external_id_sort_backfill{lock}"
+        )))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(cursor) = cursor else {
+            tx.commit().await?;
+            return Ok(0);
+        };
+        let after = if cursor.is_some() {
+            "WHERE id > $1"
+        } else {
+            ""
+        };
+        let query = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT id, external_id FROM scim_groups {after} ORDER BY id LIMIT {SCIM_BACKFILL_BATCH_SIZE}{lock}"
+        )));
+        let query = if let Some(cursor) = cursor {
+            query.bind(cursor)
+        } else {
+            query
+        };
+        let pending: Vec<(String, Option<String>)> = query.fetch_all(&mut *tx).await?;
+        for (id, external_id) in &pending {
+            if let Some(external_id) = external_id {
+                sqlx::query("UPDATE scim_groups SET external_id_sort_key = $1 WHERE id = $2")
+                    .bind(external_id.as_bytes())
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        if let Some((id, _)) = pending.last() {
+            sqlx::query("UPDATE scim_group_external_id_sort_backfill SET last_id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            sqlx::query("DELETE FROM scim_group_external_id_sort_backfill")
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(pending.len())
     }
 
     fn scim_string_order(&self, column: &str, descending: bool, nullable: bool) -> String {
@@ -253,9 +332,15 @@ impl SqlRepository {
             SqlDatabaseKind::Sqlite => "BINARY",
             SqlDatabaseKind::Postgres => r#""C""#,
         };
-        format!(
-            "substr({column}, 1, 128) {direction}, {column} {direction}, id COLLATE {id_collation} ASC"
-        )
+        let prefix = format!("substr({column}, 1, 128)");
+        // SQLite substr on an empty blob returns NULL. Use the empty key
+        // itself in that case so only an unassigned external ID sorts as NULL.
+        let prefix = if nullable {
+            format!("COALESCE({prefix}, {column})")
+        } else {
+            prefix
+        };
+        format!("{prefix} {direction}, {column} {direction}, id COLLATE {id_collation} ASC")
     }
 
     async fn filtered_scim_page<Row, T, F>(
@@ -642,6 +727,14 @@ fn caseless_predicate(
 // as they persist (or backfill) the source values.
 pub(super) fn bind_scim_user_keys<'q>(
     query: sqlx::query::Query<'q, sqlx::Any, AnyArguments>,
+    user: &'q ScimUser,
+) -> sqlx::query::Query<'q, sqlx::Any, AnyArguments> {
+    bind_scim_user_name_and_enterprise_keys(query, &user.user_name, &user.enterprise_json)
+        .bind(user.external_id.as_deref().map(str::as_bytes))
+}
+
+fn bind_scim_user_name_and_enterprise_keys<'q>(
+    query: sqlx::query::Query<'q, sqlx::Any, AnyArguments>,
     user_name: &str,
     enterprise: &serde_json::Value,
 ) -> sqlx::query::Query<'q, sqlx::Any, AnyArguments> {
@@ -745,7 +838,7 @@ async fn insert_scim_user<'e>(
     // conflict, every other storage error is preserved.
     let deprovisioned_at = sqlite_deprovisioned_at(user.deprovisioned_at)?;
     let insert = sqlx::query(
-        "INSERT INTO scim_users (id, realm_id, external_id, user_name, name_json, emails_json, enterprise_json, directory_provider_id, deprovisioned_at, active, custom_attributes_json, custom_filter_keys_json, custom_numeric_bounds_json, custom_substring_keys_json, user_name_filter_key, department_filter_key, employee_number_filter_key, cost_center_filter_key, organization_filter_key, division_filter_key, user_name_sort_key) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)",
+        "INSERT INTO scim_users (id, realm_id, external_id, user_name, name_json, emails_json, enterprise_json, directory_provider_id, deprovisioned_at, active, custom_attributes_json, custom_filter_keys_json, custom_numeric_bounds_json, custom_substring_keys_json, user_name_filter_key, department_filter_key, employee_number_filter_key, cost_center_filter_key, organization_filter_key, division_filter_key, user_name_sort_key, external_id_sort_key) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)",
     )
     .bind(&user.id)
     .bind(&user.realm_id)
@@ -761,7 +854,7 @@ async fn insert_scim_user<'e>(
     .bind(filter_keys(&user.custom_attributes))
     .bind(numeric_bounds(&user.custom_attributes))
     .bind(substring_keys(&user.custom_attributes));
-    bind_scim_user_keys(insert, &user.user_name, &user.enterprise_json)
+    bind_scim_user_keys(insert, user)
         .execute(executor)
         .await
         .map_err(|error| {
@@ -778,11 +871,11 @@ async fn insert_scim_user<'e>(
 fn bind_scim_group_sort_keys<'q>(
     query: sqlx::query::Query<'q, sqlx::Any, AnyArguments>,
     display_name: &str,
-    external_id: Option<&str>,
+    external_id: Option<&'q str>,
 ) -> sqlx::query::Query<'q, sqlx::Any, AnyArguments> {
     query
         .bind(caseless_sort_key(display_name))
-        .bind(external_id.map(caseless_sort_key))
+        .bind(external_id.map(str::as_bytes))
 }
 
 async fn insert_scim_group<'e>(
@@ -902,6 +995,9 @@ impl ScimRepository for SqlRepository {
                     matches!(sort, ScimUserSort::UserNameDescending),
                     false,
                 ),
+            ScimUserSort::ExternalId { descending } => {
+                self.scim_string_order("external_id_sort_key", descending, true)
+            }
         };
         self.filtered_scim_page::<ScimUserRow, _, _>(
             ("scim_users", &order),
@@ -958,7 +1054,7 @@ impl ScimRepository for SqlRepository {
                         message: "serialized mutation cannot change resource identity".into(),
                     });
                 }
-                let update = sqlx::query("UPDATE scim_users SET external_id = $1, user_name = $2, name_json = $3, emails_json = $4, enterprise_json = $5, directory_provider_id = $6, deprovisioned_at = $7, active = $8, updated_at = $9, custom_attributes_json = $10, custom_filter_keys_json = $11, custom_numeric_bounds_json = $12, custom_substring_keys_json = $13, user_name_filter_key = $14, department_filter_key = $15, employee_number_filter_key = $16, cost_center_filter_key = $17, organization_filter_key = $18, division_filter_key = $19, user_name_sort_key = $20 WHERE id = $21")
+                let update = sqlx::query("UPDATE scim_users SET external_id = $1, user_name = $2, name_json = $3, emails_json = $4, enterprise_json = $5, directory_provider_id = $6, deprovisioned_at = $7, active = $8, updated_at = $9, custom_attributes_json = $10, custom_filter_keys_json = $11, custom_numeric_bounds_json = $12, custom_substring_keys_json = $13, user_name_filter_key = $14, department_filter_key = $15, employee_number_filter_key = $16, cost_center_filter_key = $17, organization_filter_key = $18, division_filter_key = $19, user_name_sort_key = $20, external_id_sort_key = $21 WHERE id = $22")
                     .bind(&replacement.external_id)
                     .bind(&replacement.user_name)
                     .bind(replacement.name_json.to_string())
@@ -972,7 +1068,7 @@ impl ScimRepository for SqlRepository {
                     .bind(filter_keys(&replacement.custom_attributes))
                     .bind(numeric_bounds(&replacement.custom_attributes))
                     .bind(substring_keys(&replacement.custom_attributes));
-                bind_scim_user_keys(update, &replacement.user_name, &replacement.enterprise_json)
+                bind_scim_user_keys(update, &replacement)
                     .bind(id)
                     .execute(&mut *tx)
                     .await

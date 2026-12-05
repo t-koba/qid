@@ -54,6 +54,7 @@ async fn exercise(repo: &AnyRepository) {
     .await
     .unwrap();
     let mut a = user("a");
+    a.external_id = Some("Zulu".into());
     a.enterprise_json = serde_json::json!({"department": "Maße Café"});
     let first = batch(1, "first", vec![a, user("b")]);
     let list = |name: &str, department: &str| {
@@ -76,6 +77,13 @@ async fn exercise(repo: &AnyRepository) {
     let (a, b) = (a.unwrap(), b.unwrap());
     assert_ne!(a.replayed, b.replayed);
     assert_eq!(a.summary, b.summary);
+    let external_order = ScimUserSort::ExternalId { descending: false };
+    let (total, page) = repo
+        .query_scim_users(&"corp".into(), None, external_order, 0, 1)
+        .await
+        .unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(page[0].id, "a");
     assert_eq!(
         repo.list_filtered_scim_users(&"corp".into(), &prior, 0, 1)
             .await
@@ -130,6 +138,12 @@ async fn exercise(repo: &AnyRepository) {
         .unwrap();
     assert_eq!(total, 2);
     assert_eq!(page[0].user_name, "Former-A");
+    let (total, page) = repo
+        .query_scim_users(&"corp".into(), None, external_order, 1, 1)
+        .await
+        .unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(page[0].id, "b");
     for (filter, expected) in [(prior, 0), (list("FORMER-A", "ALUMNI"), 1)] {
         assert_eq!(
             repo.list_filtered_scim_users(&"corp".into(), &filter, 0, 1)

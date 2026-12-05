@@ -492,12 +492,14 @@ impl<T> ScimListFilter<T> {
     }
 }
 
-/// Ordering for SCIM User pages. Equal usernames are always ordered by ID ascending.
+/// User page order. Non-ID orders break ties by ascending ID and put
+/// unassigned external IDs last ascending and first descending.
 #[derive(Clone, Copy)]
 pub enum ScimUserSort {
     Id,
     UserNameAscending,
     UserNameDescending,
+    ExternalId { descending: bool },
 }
 
 /// Group page order. Non-ID orders break ties by ascending ID and put

@@ -946,7 +946,7 @@ async fn postgres_scim_filtered_pages_follow_field_comparison_rules() {
         ScimNumericComparison::{Ge, Gt, Le, Lt},
         ScimNumericFilter, ScimNumericKind,
         ScimSubstring::{Contains, EndsWith, StartsWith},
-        ScimUserAttribute, ScimUserFilter,
+        ScimUserAttribute, ScimUserFilter, ScimUserSort,
     };
     use sqlx::AssertSqlSafe;
 
@@ -1066,6 +1066,20 @@ async fn postgres_scim_filtered_pages_follow_field_comparison_rules() {
         users[0].custom_attributes["urn:example:profile"]["badge"],
         7
     );
+    for (descending, expected) in [
+        (false, ["a", "b", "no-match"]),
+        (true, ["no-match", "a", "b"]),
+    ] {
+        let (total, page) = repo
+            .query_scim_users(&realm, None, ScimUserSort::ExternalId { descending }, 0, 3)
+            .await
+            .unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(
+            page.into_iter().map(|user| user.id).collect::<Vec<_>>(),
+            expected.map(|id| format!("{suffix}-user-{id}"))
+        );
+    }
     use ScimCustomFilterKind::{CaselessString, Decimal, ExactString};
     use serde_json::json;
     let equivalent_amount: serde_json::Value =
@@ -1746,8 +1760,8 @@ async fn postgres_scim_filtered_pages_follow_field_comparison_rules() {
     // a pair sharing the first 128 characters must still filter exactly.
     let long_external = "L".repeat(5000);
     let prefix = "p".repeat(128);
-    let collision_a = format!("{prefix}A-{suffix}");
-    let collision_b = format!("{prefix}B-{suffix}");
+    let collision_a = format!("{prefix}É-{suffix}");
+    let collision_b = format!("{prefix}é-{suffix}");
     for (id, value) in [
         (format!("{suffix}-user-long"), long_external.clone()),
         (format!("{suffix}-user-collide-a"), collision_a.clone()),
@@ -1823,8 +1837,26 @@ async fn postgres_scim_filtered_pages_follow_field_comparison_rules() {
         assert_eq!(page[0].external_id.as_deref(), Some(value), "{value:?}");
     }
 
-    // Both external IDs share the indexed prefix; their full keys must decide
-    // the descending order instead of falling back to ID order.
+    // Both external IDs share the indexed prefix and differ only by case.
+    // Their full case-exact keys must decide the order instead of ID order.
+    let user_filter = ScimListFilter::Any(
+        [&collision_a, &collision_b]
+            .map(|id| ScimListFilter::Atom(ScimUserFilter::ExternalId(id.clone())))
+            .into(),
+    );
+    let (total, page) = repo
+        .query_scim_users(
+            &realm,
+            Some(&user_filter),
+            ScimUserSort::ExternalId { descending: true },
+            0,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(page[0].id, format!("{suffix}-user-collide-b"));
+
     let filter = ScimListFilter::Any(
         [collision_a, collision_b]
             .map(|id| ScimListFilter::Atom(ScimGroupFilter::ExternalId(id)))

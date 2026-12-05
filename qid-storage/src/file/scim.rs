@@ -33,7 +33,10 @@ pub(super) trait SortableScimRow: InsertIdentity {
     fn sort_keys(&self) -> impl Iterator<Item = (SortField, SortKey)> {
         self.sort_values().into_iter().map(|(field, value)| {
             let key = value.map_or(SortKey::Missing, |value| {
-                SortKey::Value(caseless_sort_key(value))
+                SortKey::Value(match field {
+                    SortField::Name => caseless_sort_key(value),
+                    SortField::ExternalId => value.as_bytes().to_vec(),
+                })
             });
             (field, key)
         })
@@ -46,7 +49,10 @@ impl SortableScimRow for ScimUser {
     }
 
     fn sort_values(&self) -> impl IntoIterator<Item = (SortField, Option<&str>)> {
-        [(SortField::Name, Some(self.user_name.as_str()))]
+        [
+            (SortField::Name, Some(self.user_name.as_str())),
+            (SortField::ExternalId, self.external_id.as_deref()),
+        ]
     }
 }
 
@@ -406,20 +412,21 @@ impl ScimRepository for FileRepository {
             })
         };
         let users = &store.scim_users;
-        Ok(match sort {
-            ScimUserSort::Id => filtered_page(users.values().filter(matches), offset, limit),
-            ScimUserSort::UserNameAscending | ScimUserSort::UserNameDescending => filtered_page(
-                users
-                    .sorted(
-                        realm_id.as_str(),
-                        SortField::Name,
-                        matches!(sort, ScimUserSort::UserNameDescending),
-                    )
-                    .filter(matches),
-                offset,
-                limit,
-            ),
-        })
+        let (field, descending) = match sort {
+            ScimUserSort::Id => {
+                return Ok(filtered_page(users.values().filter(matches), offset, limit));
+            }
+            ScimUserSort::UserNameAscending => (SortField::Name, false),
+            ScimUserSort::UserNameDescending => (SortField::Name, true),
+            ScimUserSort::ExternalId { descending } => (SortField::ExternalId, descending),
+        };
+        Ok(filtered_page(
+            users
+                .sorted(realm_id.as_str(), field, descending)
+                .filter(matches),
+            offset,
+            limit,
+        ))
     }
 
     async fn count_scim_users(&self, realm_id: &RealmId) -> QidResult<usize> {

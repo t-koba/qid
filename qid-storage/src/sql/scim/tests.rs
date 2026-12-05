@@ -212,7 +212,7 @@ async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
     let custom = json!({"urn:example:profile":{"names":["Maße Café", "Distinct"]}}).to_string();
     let numeric = r#"{"urn:example:profile":{"names":["Maße Café",null,42],"numbers":["5",null,-5,1e99999999999999999999]}}"#;
     // More than one batch of rows predates the projection.
-    sqlx::query("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM ids WHERE i < 129) INSERT INTO scim_users (id, realm_id, user_name, custom_attributes_json, updated_at) SELECT 'u' || i, 'realm', 'u' || i, CASE WHEN i = 99 THEN $1 ELSE $2 END, 42 FROM ids")
+    sqlx::query("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM ids WHERE i < 129) INSERT INTO scim_users (id, realm_id, user_name, external_id, custom_attributes_json, updated_at) SELECT 'u' || i, 'realm', 'u' || i, CASE WHEN i = 128 THEN 'Straße' WHEN i = 129 THEN 'STRASSE' END, CASE WHEN i = 99 THEN $1 ELSE $2 END, 42 FROM ids")
         .bind(&custom).bind(numeric).execute(&repo.pool).await.unwrap();
     sqlx::query("UPDATE scim_users SET enterprise_json = $1 WHERE id = 'u99'")
         .bind(json!({"department":"Maße Café\0"}).to_string())
@@ -221,8 +221,37 @@ async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
         .unwrap();
     sqlx::query("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM ids WHERE i < 129) INSERT INTO scim_groups (id, realm_id, display_name, external_id, updated_at) SELECT printf('g%03d', i), 'realm', CASE WHEN i = 129 THEN 'Maße Café' ELSE 'z' || i END, CASE WHEN i = 128 THEN 'Straße' WHEN i = 129 THEN 'STRASSE' END, 42 FROM ids")
         .execute(&repo.pool).await.unwrap();
+    // Start with the published Group projection, including its old externalId keys.
+    let mut group_sort = sqlx::migrate!("./migrations");
+    group_sort
+        .migrations
+        .to_mut()
+        .retain(|migration| migration.version <= 20261206000008);
+    group_sort.run(&repo.pool).await.unwrap();
+    assert_eq!(repo.backfill_group_sort_keys_batch().await.unwrap(), 128);
+    assert_eq!(repo.backfill_group_sort_keys_batch().await.unwrap(), 1);
+    let legacy_key = super::caseless_sort_key("Straße");
+    sqlx::query("UPDATE scim_groups SET external_id_sort_key = $1 WHERE external_id IS NOT NULL")
+        .bind(&legacy_key)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+
     // Simulate interruptions after the first committed batches.
     MIGRATOR.run(&repo.pool).await.unwrap();
+    assert_eq!(
+        repo.backfill_group_external_id_sort_keys_batch()
+            .await
+            .unwrap(),
+        128
+    );
+    let keys: Vec<(Vec<u8>,)> = sqlx::query_as(
+        "SELECT external_id_sort_key FROM scim_groups WHERE id IN ('g128', 'g129') ORDER BY id",
+    )
+    .fetch_all(&repo.pool)
+    .await
+    .unwrap();
+    assert_eq!(keys, [("Straße".as_bytes().to_vec(),), (legacy_key,)]);
     for projection in [
         super::CustomProjection::NumericBounds,
         super::CustomProjection::SubstringKeys,
@@ -249,7 +278,6 @@ async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
         .execute(&repo.pool)
         .await
         .unwrap();
-    assert_eq!(repo.backfill_group_sort_keys_batch().await.unwrap(), 128);
     for _ in 0..2 {
         repo.migrate().await.unwrap();
         let (total, page) = repo
@@ -258,6 +286,27 @@ async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
             .unwrap();
         assert_eq!(total, 129);
         assert_eq!(page[0].id, "u10");
+        let (total, page) = repo
+            .query_scim_users(
+                &"realm".into(),
+                None,
+                ScimUserSort::ExternalId { descending: false },
+                0,
+                3,
+            )
+            .await
+            .unwrap();
+        assert_eq!(total, 129);
+        assert_eq!(
+            page.iter()
+                .map(|u| (u.id.as_str(), u.external_id.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                ("u129", Some("STRASSE")),
+                ("u128", Some("Straße")),
+                ("u1", None)
+            ],
+        );
         let (total, page) = repo
             .list_filtered_scim_users(
                 &"realm".into(),
@@ -293,7 +342,7 @@ async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
             ),
             (
                 ScimGroupSort::ExternalId { descending: false },
-                ["g128", "g129"],
+                ["g129", "g128"],
             ),
         ] {
             let (total, page) = repo
@@ -381,5 +430,11 @@ async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
     assert_eq!(raw, [(custom, 42), (numeric.into(), 42)]);
     let (unchanged,): (i64,) = sqlx::query_as("SELECT count(*) FROM scim_groups WHERE updated_at = 42 AND display_name_sort_key IS NOT NULL").fetch_one(&repo.pool).await.unwrap();
     assert_eq!(unchanged, 129);
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM scim_group_external_id_sort_backfill")
+            .fetch_one(&repo.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
     repo.close().await;
 }

@@ -2,7 +2,7 @@ use super::custom::{self, Projection};
 use super::list::{Pagination, SearchQuery, SearchRequest, SortQuery};
 use super::write::{self, Condition, WriteError, WriteResult};
 use axum::{
-    extract::{Extension, Path, Query, State},
+    extract::{Extension, Path, Query, RawQuery, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -31,8 +31,12 @@ pub(crate) async fn list_users<R: Repository>(
     context: Option<Extension<ScimRequestContext>>,
     Query(query): Query<ListQuery>,
     Query(sort): Query<SortQuery>,
-    Query(projection): Query<Projection>,
-) -> impl IntoResponse {
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let projection = match Projection::from_query(raw.as_deref()) {
+        Ok(projection) => projection,
+        Err(error) => return qid_http::error_response(error),
+    };
     users(&state, context, query, sort, projection).await
 }
 
@@ -183,8 +187,12 @@ pub(crate) async fn get_user<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
     Path(id): Path<String>,
-    Query(projection): Query<Projection>,
-) -> impl IntoResponse {
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let projection = match Projection::from_query(raw.as_deref()) {
+        Ok(projection) => projection,
+        Err(error) => return qid_http::error_response(error),
+    };
     metrics::counter!("qid_scim_operations_total", "operation" => "get_user").increment(1);
     match super::write::checked_resource(
         state.repo.get_scim_user(&id).await,

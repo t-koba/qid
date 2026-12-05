@@ -1,3 +1,4 @@
+use super::custom::projection_query_parameter;
 use super::list::{Pagination, SearchQuery, SearchRequest, SortQuery};
 use super::write::{self, Condition, WriteError, WriteResult};
 use axum::{
@@ -39,11 +40,8 @@ pub(crate) async fn list_groups<R: Repository>(
 }
 
 fn has_query_selection(query: Option<&str>) -> bool {
-    url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()).any(|(key, _)| {
-        // Reject malformed structured keys as well as bare and repeated parameters.
-        let name = key.split(['[', '.']).next().unwrap_or_default();
-        name.eq_ignore_ascii_case("attributes") || name.eq_ignore_ascii_case("excludedAttributes")
-    })
+    url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+        .any(|(key, _)| projection_query_parameter(&key).is_some())
 }
 
 fn unsupported_selection() -> Response {

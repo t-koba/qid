@@ -8,7 +8,6 @@ use qid_core::{
     models::{ScimCustomAttributes, ScimUser},
     state::SharedState,
 };
-use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::{CORE_USER_SCHEMA, PatchRequest, has_urn_scheme, unsupported_schema_error};
@@ -423,20 +422,53 @@ fn valid_reference(reference: &str) -> bool {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// Recognize projection keys and malformed structured variants consistently.
+pub(super) fn projection_query_parameter(name: &str) -> Option<&'static str> {
+    let base = name
+        .split(['[', '.', ']'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    if base.eq_ignore_ascii_case("attributes") {
+        Some("attributes")
+    } else if base.eq_ignore_ascii_case("excludedAttributes") {
+        Some("excludedAttributes")
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct Projection {
     attributes: Option<String>,
-    #[serde(rename = "excludedAttributes")]
     excluded: Option<String>,
-    #[serde(skip)]
     search_attributes: Option<Vec<String>>,
-    #[serde(skip)]
     search_excluded: Option<Vec<String>>,
-    #[serde(skip)]
     written: BTreeSet<String>,
 }
 
 impl Projection {
+    pub(super) fn from_query(query: Option<&str>) -> QidResult<Self> {
+        let mut projection = Self::default();
+        for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+            let Some(canonical) = projection_query_parameter(&name) else {
+                continue;
+            };
+            if !name.eq_ignore_ascii_case(canonical) {
+                return Err(invalid("malformed SCIM projection query parameter"));
+            }
+            let slot = match canonical {
+                "attributes" => &mut projection.attributes,
+                _ => &mut projection.excluded,
+            };
+            if slot.is_some() {
+                return Err(invalid("duplicate SCIM projection query parameter"));
+            }
+            *slot = Some(value.into_owned());
+        }
+        Ok(projection)
+    }
+
     pub(super) fn for_search(
         attributes: Option<Vec<String>>,
         excluded: Option<Vec<String>>,

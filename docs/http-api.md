@@ -672,7 +672,9 @@ parameter, with the authenticated realm taking precedence.
 
 For `GET <base>/Users` and `GET <base>/Users/{id}`, `attributes` and
 `excludedAttributes` are comma-separated query parameters, for example
-`?attributes=userName,schemas,urn:example:Profile:department`. Supported paths
+`?attributes=userName,schemas,urn:example:Profile:department`. Parameter names
+are case-insensitive; malformed structured keys and duplicate case-insensitive
+aliases return HTTP 400. Supported paths
 are the User top-level attributes `userName`, `externalId`, `active`, `name`,
 `emails`, `schemas`, and `meta`, a whole Enterprise User extension URN, or a
 configured custom User extension URN or qualified attribute path. `id` is
@@ -688,7 +690,8 @@ paths return HTTP 400 rather than silently returning a different projection.
 
 Groups do not support attribute selection. Both `GET <base>/Groups` and
 `GET <base>/Groups/{id}` return HTTP 400 if either `attributes` or
-`excludedAttributes` is supplied, even if empty, malformed, or repeated.
+`excludedAttributes` is supplied (case-insensitively by name), even if empty,
+malformed, or repeated.
 `POST <base>/Groups/.search` also rejects either field with HTTP 400.
 Omit both to get the default Group representation.
 

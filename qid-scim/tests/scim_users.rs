@@ -524,6 +524,82 @@ async fn scim_group_can_be_created_patched_filtered_and_deleted() {
 }
 
 #[tokio::test]
+async fn scim_user_get_rejects_malformed_projection_keys() {
+    use serde_json::json;
+
+    let app = setup().await;
+    let (_, created) = custom_user_request(
+        &app,
+        Method::POST,
+        "/scim/v2/Users",
+        json!({
+            "realm": "corp",
+            "userName": "projection-query@example.test",
+            "emails": [{"value": "private@example.test"}]
+        }),
+        None,
+        StatusCode::CREATED,
+    )
+    .await;
+    let id = created["id"].as_str().unwrap();
+    let item = format!("/scim/v2/Users/{id}");
+
+    for uri in [
+        "/scim/v2/Users?realm=corp&excludedAttributes%5B%5D=emails",
+        &format!("{item}?excludedAttributes%5B%5D=emails"),
+        "/scim/v2/Users?realm=corp&EXCLUDEDATTRIBUTES%5B%5D=emails",
+        "/scim/v2/Users?realm=corp&excludedAttributes%5D=emails",
+        &format!("{item}?EXCLUDEDATTRIBUTES%5B%5D=emails"),
+        "/scim/v2/Users?realm=corp&attributes=userName&ATTRIBUTES=emails",
+        &format!("{item}?excludedAttributes=emails&EXCLUDEDATTRIBUTES=userName"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response_json(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+    }
+
+    let list = get_json(
+        &app,
+        "/scim/v2/Users?realm=corp&EXCLUDEDATTRIBUTES=emails&other=ignored",
+        None,
+    )
+    .await;
+    assert!(list["Resources"][0].get("emails").is_none());
+    let item_response = get_json(
+        &app,
+        &format!("{item}?EXCLUDEDATTRIBUTES=emails&other=ignored"),
+        None,
+    )
+    .await;
+    assert!(item_response.get("emails").is_none());
+
+    let selected = get_json(
+        &app,
+        "/scim/v2/Users?realm=corp&ATTRIBUTES=userName&other=ignored",
+        None,
+    )
+    .await;
+    assert_eq!(
+        selected["Resources"][0]["userName"],
+        "projection-query@example.test"
+    );
+    assert!(selected["Resources"][0].get("emails").is_none());
+    let selected = get_json(
+        &app,
+        &format!("{item}?ATTRIBUTES=userName&other=ignored"),
+        None,
+    )
+    .await;
+    assert_eq!(selected["userName"], "projection-query@example.test");
+    assert!(selected.get("emails").is_none());
+}
+
+#[tokio::test]
 async fn scim_group_member_writes_reject_unadvertised_fields_and_wrong_types() {
     use serde_json::json;
 
@@ -1097,6 +1173,8 @@ async fn scim_group_get_rejects_attribute_selection() {
             "excludedAttributes=members&excludedAttributes=displayName",
             "attributes%5B%5D=members",
             "excludedAttributes.value=members",
+            "ATTRIBUTES=members",
+            "EXCLUDEDATTRIBUTES%5B%5D=members",
         ] {
             let response = realm_request(
                 &app,

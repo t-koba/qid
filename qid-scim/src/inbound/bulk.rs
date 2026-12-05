@@ -6,11 +6,11 @@ use axum::{
     response::IntoResponse,
 };
 use qid_core::{
-    config::ScimProtocolConfig, error::QidError, state::SharedState, web::parse_json_object,
+    config::ScimProtocolConfig, error::QidError, state::SharedState, web::parse_strict_json_value,
 };
 use qid_storage::prelude::*;
-use serde::Deserialize;
-use std::{error::Error, sync::Arc};
+use serde_json::Value;
+use std::{collections::HashSet, error::Error, sync::Arc};
 
 use super::custom::{self, Projection};
 use super::groups::{
@@ -43,25 +43,132 @@ pub(super) fn bulk_limits<R>(state: &SharedState<R>, realm: Option<&str>) -> (us
         )
 }
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct BulkRequest {
-    #[serde(
-        default = "super::default_bulk_fail_on_errors",
-        rename = "failOnErrors"
-    )]
-    fail_on_errors: usize,
-}
+const BULK_REQUEST_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:BulkRequest";
 
-#[derive(Debug, Deserialize)]
 pub(crate) struct BulkOperation {
     method: String,
     path: String,
-    #[serde(default, rename = "bulkId")]
     bulk_id: Option<String>,
-    #[serde(default)]
-    data: Option<serde_json::Value>,
-    #[serde(default)]
+    data: Option<Value>,
     version: Option<String>,
+}
+
+impl BulkOperation {
+    fn parse(raw: Value, index: usize) -> Result<Self, QidError> {
+        let invalid = |detail: &str| QidError::BadRequest {
+            message: format!("Operations[{index}]: {detail}"),
+        };
+        let Value::Object(mut fields) = raw else {
+            return Err(invalid("operation must be a JSON object"));
+        };
+        if let Some(field) = fields.keys().find(|field| {
+            !matches!(
+                field.as_str(),
+                "method" | "path" | "bulkId" | "data" | "version"
+            )
+        }) {
+            return Err(invalid(&format!("unknown field {field:?}")));
+        }
+        let mut string = |field: &str| match fields.remove(field) {
+            None => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value)),
+            Some(_) => Err(invalid(&format!("{field} must be a string"))),
+        };
+        let method = string("method")?
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| invalid("method must be a non-empty string"))?;
+        let path = string("path")?
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| invalid("path must be a non-empty string"))?;
+        let bulk_id = string("bulkId")?;
+        let version = string("version")?;
+        let post = method.eq_ignore_ascii_case("POST");
+        if post && bulk_id.as_ref().is_none_or(|id| id.trim().is_empty()) {
+            return Err(invalid("bulkId must be a nonblank string for POST"));
+        }
+        let requires_data =
+            post || method.eq_ignore_ascii_case("PUT") || method.eq_ignore_ascii_case("PATCH");
+        let data = fields.remove("data");
+        if data
+            .as_ref()
+            .map_or(requires_data, |value| !value.is_object())
+        {
+            return Err(invalid("data must be a JSON object"));
+        }
+        Ok(Self {
+            method,
+            path,
+            bulk_id,
+            data,
+            version,
+        })
+    }
+}
+
+fn parse_bulk_request(
+    bytes: &[u8],
+    max_operations: usize,
+) -> Result<(Vec<BulkOperation>, usize), (StatusCode, String)> {
+    let bad_request = |detail: &str| (StatusCode::BAD_REQUEST, detail.to_owned());
+    let mut raw = parse_strict_json_value(bytes).map_err(|_| {
+        bad_request("BulkRequest body must be valid JSON with unique object members")
+    })?;
+    let fields = raw
+        .as_object()
+        .ok_or_else(|| bad_request("BulkRequest body must be a JSON object"))?;
+    let operations = fields
+        .get("Operations")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad_request("Operations must be an array"))?;
+    if operations.len() > max_operations {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("SCIM Bulk exceeds maxOperations ({max_operations})"),
+        ));
+    }
+    if let Some(field) = fields
+        .keys()
+        .find(|field| !matches!(field.as_str(), "schemas" | "Operations" | "failOnErrors"))
+    {
+        return Err(bad_request(&format!(
+            "BulkRequest contains unknown field {field:?}"
+        )));
+    }
+    let schemas = fields
+        .get("schemas")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice);
+    if !matches!(schemas, Some([Value::String(schema)]) if schema == BULK_REQUEST_SCHEMA) {
+        return Err(bad_request(&format!(
+            "schemas must contain only {BULK_REQUEST_SCHEMA}"
+        )));
+    }
+    let fail_on_errors = match fields.get("failOnErrors") {
+        None => super::default_bulk_fail_on_errors(),
+        Some(value) => value
+            .as_u64()
+            .and_then(|count| usize::try_from(count).ok())
+            .ok_or_else(|| bad_request("failOnErrors must be a non-negative integer in range"))?,
+    };
+    let mut index = 0;
+    let operations = super::parse_operations(&mut raw, "bulk request", |operation| {
+        let parsed = BulkOperation::parse(operation, index);
+        index += 1;
+        parsed
+    })
+    .map_err(|error| bad_request(&error.message()))?;
+    let mut post_ids = HashSet::new();
+    for (index, operation) in operations.iter().enumerate() {
+        if operation.method.eq_ignore_ascii_case("POST")
+            && let Some(id) = &operation.bulk_id
+            && !post_ids.insert(id)
+        {
+            return Err(bad_request(&format!(
+                "Operations[{index}]: duplicate bulkId"
+            )));
+        }
+    }
+    Ok((operations, fail_on_errors))
 }
 
 pub(crate) async fn bulk<R: Repository>(
@@ -85,39 +192,20 @@ pub(crate) async fn bulk<R: Repository>(
                 &format!("SCIM Bulk exceeds maxPayloadSize ({max_payload_size} bytes)"),
             );
         }
-        Err(error) => {
-            return qid_http::error_response(QidError::BadRequest {
-                message: format!("the request body could not be read: {error}"),
-            });
+        Err(_) => {
+            return scim_error(
+                StatusCode::BAD_REQUEST,
+                "BulkRequest body could not be read",
+            );
         }
     };
-    let mut raw = parse_body!(&bytes, parse_json_object);
     metrics::counter!("qid_scim_operations_total", "operation" => "bulk").increment(1);
-    if raw["Operations"]
-        .as_array()
-        .is_some_and(|ops| ops.len() > max_operations)
-    {
-        return scim_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            &format!("SCIM Bulk exceeds maxOperations ({max_operations})"),
-        );
-    }
-    let request_operations = parse_body!(&mut raw, |raw| {
-        super::parse_operations(raw, "bulk request", |mut operation| {
-            let data = super::take_member(&mut operation, "data", 3);
-            let mut operation: BulkOperation = super::decode(operation, "bulk request")?;
-            operation.data = data.filter(|value| !value.is_null());
-            Ok(operation)
-        })
-    });
-    let req: BulkRequest = parse_body!(raw, |body| super::decode(body, "bulk request"));
-    let operations = references::apply(
-        &state,
-        context_realm,
-        request_operations,
-        req.fail_on_errors,
-    )
-    .await;
+    let (request_operations, fail_on_errors) = match parse_bulk_request(&bytes, max_operations) {
+        Ok(request) => request,
+        Err((status, detail)) => return scim_error(status, &detail),
+    };
+    let operations =
+        references::apply(&state, context_realm, request_operations, fail_on_errors).await;
     Json(serde_json::json!({
         "schemas": ["urn:ietf:params:scim:api:messages:2.0:BulkResponse"],
         "Operations": operations

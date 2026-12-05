@@ -20,6 +20,7 @@ use tower::ServiceExt;
 const ENTERPRISE_USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
 const CORE_USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
 const CORE_DEVICE_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Device";
+const BULK_REQUEST_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:BulkRequest";
 const PATCH_OP_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
 const DEVICE_EXTENSION_SCHEMA: &str = "urn:ietf:params:scim:schemas:extension:device:2.0:Device";
 const EVENT_SUBSCRIPTION_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:EventSubscription";
@@ -1172,11 +1173,11 @@ async fn scim_bulk_user_and_group_write_attributes_are_normalized_and_rejected_w
     let bulk = version_test_bulk(
         &app,
         json!({ "failOnErrors": 0, "Operations": [
-            { "method": "POST", "path": "/Users", "data": {
+            { "method": "POST", "path": "/Users", "bulkId": "case-user", "data": {
                 "realm": "corp", "USERNAME": "bulk-case@example.test",
                 "NAME": { "GIVENNAME": "Bulk" }, "EMAILS": [{ "VALUE": "bulk@example.test" }]
             } },
-            { "method": "POST", "path": "/Groups", "data": {
+            { "method": "POST", "path": "/Groups", "bulkId": "case-group", "data": {
                 "realm": "corp", "DISPLAYNAME": "bulk-case-group",
                 "MEMBERS": [{ "VALUE": "bulk-user" }]
             } },
@@ -1186,10 +1187,10 @@ async fn scim_bulk_user_and_group_write_attributes_are_normalized_and_rejected_w
             { "method": "PUT", "path": format!("/Groups/{group_id}"), "data": {
                 "realm": "corp", "DISPLAYNAME": "bulk-put-group"
             } },
-            { "method": "POST", "path": "/Users", "data": {
+            { "method": "POST", "path": "/Users", "bulkId": "bad-user", "data": {
                 "realm": "corp", "userName": "bulk-bad@example.test", "unsupported": true
             } },
-            { "method": "POST", "path": "/Groups", "data": {
+            { "method": "POST", "path": "/Groups", "bulkId": "bad-group", "data": {
                 "realm": "corp", "displayName": "duplicate", "DISPLAYNAME": "alias"
             } }
         ] }),
@@ -1326,7 +1327,7 @@ async fn scim_group_patch_add_members_appends_instead_of_replacing() {
         .uri("/scim/v2/Bulk")
         .header("Content-Type", "application/json")
         .body(Body::from(format!(
-            r#"{{"Operations":[{{"method":"PATCH","path":"/Groups/{id}","data":{{"Operations":[{{"op":"add","path":"members","value":[{{"value":"user-3"}}]}}]}}}}]}}"#
+            r#"{{"schemas":["{BULK_REQUEST_SCHEMA}"],"Operations":[{{"method":"PATCH","path":"/Groups/{id}","data":{{"Operations":[{{"op":"add","path":"members","value":[{{"value":"user-3"}}]}}]}}}}]}}"#
         )))
         .unwrap();
     let bulk_response = app.clone().oneshot(bulk_request).await.unwrap();
@@ -1504,7 +1505,7 @@ async fn scim_bulk_dispatches_create_and_delete_operations() {
         .uri("/scim/v2/Bulk")
         .header("Content-Type", "application/json")
         .body(Body::from(
-            r#"{"failOnErrors":1,"Operations":[{"method":"POST","path":"/Users","bulkId":"u1","data":{"realm":"corp","userName":"bulk@example.com"}},{"method":"POST","path":"/Groups","bulkId":"g1","data":{"realm":"corp","displayName":"bulk-group"}}]}"#,
+            r#"{"schemas":["urn:ietf:params:scim:api:messages:2.0:BulkRequest"],"failOnErrors":1,"Operations":[{"method":"POST","path":"/Users","bulkId":"u1","data":{"realm":"corp","userName":"bulk@example.com"}},{"method":"pOsT","path":"/Groups","bulkId":"U1","data":{"realm":"corp","displayName":"bulk-group"}}]}"#,
         ))
         .unwrap();
     let bulk_response = app.clone().oneshot(bulk_request).await.unwrap();
@@ -1513,13 +1514,14 @@ async fn scim_bulk_dispatches_create_and_delete_operations() {
     assert_eq!(bulk["Operations"][0]["status"], "201");
     assert_eq!(bulk["Operations"][1]["status"], "201");
 
+    assert_eq!(bulk["Operations"][1]["bulkId"], "U1");
     let group_location = bulk["Operations"][1]["location"].as_str().unwrap();
     let delete_request = Request::builder()
         .method(Method::POST)
         .uri("/scim/v2/Bulk")
         .header("Content-Type", "application/json")
         .body(Body::from(format!(
-            r#"{{"Operations":[{{"method":"DELETE","path":"{}"}}]}}"#,
+            r#"{{"schemas":["{BULK_REQUEST_SCHEMA}"],"Operations":[{{"method":"DELETE","path":"{}"}}]}}"#,
             group_location.trim_start_matches("/scim/v2")
         )))
         .unwrap();
@@ -1996,7 +1998,7 @@ async fn scim_bulk_resolves_user_manager_cycles() {
 }
 
 #[tokio::test]
-async fn scim_bulk_rejects_missing_duplicate_and_failed_references() {
+async fn scim_bulk_rejects_missing_and_failed_references() {
     use serde_json::json;
 
     let (app, repo, path) = setup_with_store().await;
@@ -2009,9 +2011,6 @@ async fn scim_bulk_rejects_missing_duplicate_and_failed_references() {
         &app,
         json!({"failOnErrors":0, "Operations":[
             group("unknown", "bulkId:absent"),
-            group("ambiguous", "bulkId:dup"),
-            user("dup", json!({"realm":"corp", "userName":"first"})),
-            user("dup", json!({"realm":"corp", "userName":"second"})),
             group("uncreated", "bulkId:invalid"),
             user("invalid", json!({"realm":"corp"})),
             user("good", json!({"realm":"corp", "userName":"good"}))
@@ -2019,11 +2018,8 @@ async fn scim_bulk_rejects_missing_duplicate_and_failed_references() {
     )
     .await;
     let ops = result["Operations"].as_array().unwrap();
-    assert_eq!(ops.len(), 7);
-    for (op, alias) in
-        ops.iter()
-            .zip(["unknown", "ambiguous", "dup", "dup", "uncreated", "invalid"])
-    {
+    assert_eq!(ops.len(), 4);
+    for (op, alias) in ops.iter().zip(["unknown", "uncreated", "invalid"]) {
         assert_eq!(op["bulkId"], alias);
         assert_eq!(op["status"], "400", "{op}");
         assert_eq!(
@@ -2033,7 +2029,7 @@ async fn scim_bulk_rejects_missing_duplicate_and_failed_references() {
         assert_eq!(op["response"]["status"], "400");
         assert!(op.get("location").is_none());
     }
-    assert_eq!(ops[6]["status"], "201");
+    assert_eq!(ops[3]["status"], "201");
     let stopped = version_test_bulk(
         &app,
         json!({"failOnErrors":1, "Operations":[
@@ -2129,12 +2125,11 @@ async fn scim_bulk_enforces_the_limits_advertised_for_the_authenticated_realm() 
     );
     let max_bytes = usize::try_from(advertised["maxPayloadSize"].as_u64().unwrap()).unwrap();
 
-    let create =
-        |user_name| json!({"method": "POST", "path": "/Users", "data": {"userName": user_name}});
+    let create = |user_name| json!({"method": "POST", "path": "/Users", "bulkId": user_name, "data": {"userName": user_name}});
     let two_operations =
-        json!({"failOnErrors": 0, "Operations": [create("first"), create("second")]}).to_string();
+        json!({"schemas": [BULK_REQUEST_SCHEMA], "failOnErrors": 0, "Operations": [create("one"), create("two")]}).to_string();
     assert!(two_operations.len() < max_bytes);
-    let mut at_limit = json!({"Operations": [create("cafè")]})
+    let mut at_limit = json!({"schemas": [BULK_REQUEST_SCHEMA], "Operations": [create("cafè")]})
         .to_string()
         .into_bytes();
     assert!(at_limit.len() < max_bytes);
@@ -2200,7 +2195,7 @@ async fn scim_bulk_enforces_the_limits_advertised_for_the_authenticated_realm() 
     assert_eq!(result["Operations"][1]["status"], "201");
 
     let too_many =
-        json!({"Operations": [create("third"), create("fourth"), create("fifth")]}).to_string();
+        json!({"schemas": [BULK_REQUEST_SCHEMA], "Operations": [create("third"), create("fourth"), create("fifth")]}).to_string();
     let response = no_context
         .oneshot(request(Body::from(too_many)))
         .await
@@ -2247,7 +2242,7 @@ async fn scim_bulk_stops_after_server_error_at_threshold() {
         .uri("/scim/v2/Bulk")
         .header("Content-Type", "application/json")
         .body(Body::from(format!(
-            r#"{{"failOnErrors":1,"Operations":[{{"method":"PATCH","path":"/Groups/{id}","data":{{"Operations":[{{"op":"replace","path":"displayName","value":"mutated"}}]}}}},{{"method":"POST","path":"/Groups","data":{{"realm":"corp","displayName":"must-not-run"}}}}]}}"#
+            r#"{{"schemas":["{BULK_REQUEST_SCHEMA}"],"failOnErrors":1,"Operations":[{{"method":"PATCH","path":"/Groups/{id}","data":{{"Operations":[{{"op":"replace","path":"displayName","value":"mutated"}}]}}}},{{"method":"POST","path":"/Groups","bulkId":"skipped","data":{{"realm":"corp","displayName":"must-not-run"}}}}]}}"#
         )))
         .unwrap();
     let bulk_response = app.oneshot(bulk_request).await.unwrap();
@@ -2372,7 +2367,7 @@ async fn scim_bulk_supports_patch_soft_delete_and_unlimited_failures() {
         .uri("/scim/v2/Bulk")
         .header("Content-Type", "application/json")
         .body(Body::from(
-            r#"{"Operations":[{"method":"POST","path":"/Users","bulkId":"u1","data":{"realm":"corp","externalId":"bulk-soft","userName":"bulk-soft@example.com","active":true}},{"method":"POST","path":"/Groups","bulkId":"g1","data":{"realm":"corp","displayName":"bulk-soft-group","members":[]}}]}"#,
+            r#"{"schemas":["urn:ietf:params:scim:api:messages:2.0:BulkRequest"],"Operations":[{"method":"POST","path":"/Users","bulkId":"u1","data":{"realm":"corp","externalId":"bulk-soft","userName":"bulk-soft@example.com","active":true}},{"method":"POST","path":"/Groups","bulkId":"g1","data":{"realm":"corp","displayName":"bulk-soft-group","members":[]}}]}"#,
         ))
         .unwrap();
     let create_response = app.clone().oneshot(create_request).await.unwrap();
@@ -2388,7 +2383,7 @@ async fn scim_bulk_supports_patch_soft_delete_and_unlimited_failures() {
         .uri("/scim/v2/Bulk")
         .header("Content-Type", "application/json")
         .body(Body::from(format!(
-            r#"{{"failOnErrors":0,"Operations":[{{"method":"PATCH","path":"/Users/{user_id}","data":{{"Operations":[{{"op":"replace","path":"userName","value":"patched@example.com"}},{{"op":"replace","path":"active","value":false}}]}}}},{{"method":"PATCH","path":"/Groups/{group_id}","data":{{"Operations":[{{"op":"replace","path":"displayName","value":"patched-group"}}]}}}},{{"method":"PATCH","path":"/Users/missing","bulkId":"missing","data":{{"Operations":[{{"op":"replace","path":"active","value":false}}]}}}},{{"method":"POST","path":"/Groups","bulkId":"after-failure","data":{{"realm":"corp","displayName":"after-failure"}}}}]}}"#
+            r#"{{"schemas":["{BULK_REQUEST_SCHEMA}"],"failOnErrors":0,"Operations":[{{"method":"PATCH","path":"/Users/{user_id}","data":{{"Operations":[{{"op":"replace","path":"userName","value":"patched@example.com"}},{{"op":"replace","path":"active","value":false}}]}}}},{{"method":"PATCH","path":"/Groups/{group_id}","data":{{"Operations":[{{"op":"replace","path":"displayName","value":"patched-group"}}]}}}},{{"method":"PATCH","path":"/Users/missing","bulkId":"missing","data":{{"Operations":[{{"op":"replace","path":"active","value":false}}]}}}},{{"method":"POST","path":"/Groups","bulkId":"after-failure","data":{{"realm":"corp","displayName":"after-failure"}}}}]}}"#
         )))
         .unwrap();
     let patch_response = app.clone().oneshot(patch_request).await.unwrap();
@@ -2413,7 +2408,7 @@ async fn scim_bulk_supports_patch_soft_delete_and_unlimited_failures() {
         .uri("/scim/v2/Bulk")
         .header("Content-Type", "application/json")
         .body(Body::from(format!(
-            r#"{{"Operations":[{{"method":"DELETE","path":"/Users/{user_id}"}}]}}"#
+            r#"{{"schemas":["{BULK_REQUEST_SCHEMA}"],"Operations":[{{"method":"DELETE","path":"/Users/{user_id}"}}]}}"#
         )))
         .unwrap();
     let delete_response = app.clone().oneshot(delete_request).await.unwrap();
@@ -2435,7 +2430,7 @@ async fn scim_bulk_supports_patch_soft_delete_and_unlimited_failures() {
         .uri("/scim/v2/Bulk")
         .header("Content-Type", "application/json")
         .body(Body::from(format!(
-            r#"{{"failOnErrors":0,"Operations":[{{"method":"DELETE","path":"/Users/{user_id}?hard_delete%5B%5D=true"}},{{"method":"DELETE","path":"/Users/{user_id}?hard_delete=no"}},{{"method":"DELETE","path":"/Users/{user_id}?hard_delete=true&hard_delete=false"}}]}}"#
+            r#"{{"schemas":["{BULK_REQUEST_SCHEMA}"],"failOnErrors":0,"Operations":[{{"method":"DELETE","path":"/Users/{user_id}?hard_delete%5B%5D=true"}},{{"method":"DELETE","path":"/Users/{user_id}?hard_delete=no"}},{{"method":"DELETE","path":"/Users/{user_id}?hard_delete=true&hard_delete=false"}}]}}"#
         )))
         .unwrap();
     let malformed_delete_response = app.clone().oneshot(malformed_delete_request).await.unwrap();
@@ -2462,7 +2457,7 @@ async fn scim_bulk_supports_patch_soft_delete_and_unlimited_failures() {
         .uri("/scim/v2/Bulk")
         .header("Content-Type", "application/json")
         .body(Body::from(format!(
-            r#"{{"Operations":[{{"method":"DELETE","path":"/scim/v2/Users/{user_id}?hard_delete=true&trace=kept"}}]}}"#
+            r#"{{"schemas":["{BULK_REQUEST_SCHEMA}"],"Operations":[{{"method":"DELETE","path":"/scim/v2/Users/{user_id}?hard_delete=true&trace=kept"}}]}}"#
         )))
         .unwrap();
     let hard_delete_response = app.clone().oneshot(hard_delete_request).await.unwrap();
@@ -4356,13 +4351,13 @@ async fn configured_custom_user_extensions_round_trip_and_obey_metadata() {
     assert_eq!(updated[CUSTOM_URN]["memo"], "explicit edit");
     assert!(updated[CUSTOM_URN].get("score").is_none());
 
-    let (_, bulk) = custom_user_request(&app, Method::POST, "/scim/v2/Bulk", json!({"failOnErrors": 0, "Operations": [
+    let (_, bulk) = custom_user_request(&app, Method::POST, "/scim/v2/Bulk", json!({"schemas": [BULK_REQUEST_SCHEMA], "failOnErrors": 0, "Operations": [
         {"method": "PUT", "path": format!("/Users/{id}"), "version": tag, "data": {"userName": "stale"}},
         {"method": "PUT", "path": format!("/Users/{id}"), "version": updated_tag,
             "data": {"userName": "custom", (CUSTOM_URN): {"label": "Platform"}}},
         {"method": "PATCH", "path": format!("/Users/{id}"), "data": {"Operations": [
             {"op": "replace", "path": format!("{CUSTOM_URN}:secret"), "value": "new private value"}]}},
-        {"method": "POST", "path": "/Users", "data": {"userName": "other", (CUSTOM_URN): {"label": "new"}}}
+        {"method": "POST", "path": "/Users", "bulkId": "other", "data": {"userName": "other", (CUSTOM_URN): {"label": "new"}}}
     ]}), None, StatusCode::OK).await;
     let operations = bulk["Operations"].as_array().unwrap();
     assert_eq!(
@@ -4984,7 +4979,7 @@ async fn scim_bulk_rejects_unsupported_user_extensions() {
     let (app, repo, _path) = setup_with_store().await;
     let before = repo.list_scim_users(&"corp".into()).await.unwrap().len();
     let bulk = format!(
-        r#"{{"failOnErrors":0,"Operations":[{{"method":"POST","path":"/Users","bulkId":"bad","data":{{"realm":"corp","userName":"bulk-custom@example.com","{CUSTOM_URN}":{{"customAttr":"x"}}}}}},{{"method":"POST","path":"/Users","bulkId":"good","data":{{"realm":"corp","userName":"bulk-ok@example.com"}}}}]}}"#
+        r#"{{"schemas":["{BULK_REQUEST_SCHEMA}"],"failOnErrors":0,"Operations":[{{"method":"POST","path":"/Users","bulkId":"bad","data":{{"realm":"corp","userName":"bulk-custom@example.com","{CUSTOM_URN}":{{"customAttr":"x"}}}}}},{{"method":"POST","path":"/Users","bulkId":"good","data":{{"realm":"corp","userName":"bulk-ok@example.com"}}}}]}}"#
     );
     let request = Request::builder()
         .method(Method::POST)
@@ -5066,21 +5061,25 @@ async fn scim_patch_rejects_custom_extension_without_partial_mutation() {
     );
 }
 
-async fn version_test_bulk(app: &Router, body: serde_json::Value) -> serde_json::Value {
-    let response = app
-        .clone()
+async fn version_test_bulk(app: &Router, mut body: serde_json::Value) -> serde_json::Value {
+    body["schemas"] = serde_json::json!([BULK_REQUEST_SCHEMA]);
+    let response = send_bulk_request(app, body.to_string()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    response_json(response).await
+}
+
+async fn send_bulk_request(app: &Router, body: impl Into<Body>) -> axum::response::Response {
+    app.clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
                 .uri("/scim/v2/Bulk")
                 .header("Content-Type", "application/json")
-                .body(Body::from(body.to_string()))
+                .body(body.into())
                 .unwrap(),
         )
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    response_json(response).await
+        .unwrap()
 }
 
 async fn version_test_get(app: &Router, path: &str) -> serde_json::Value {
@@ -5813,7 +5812,7 @@ async fn assert_conditional_user_and_group_routes(app: Router) {
         let created = version_test_bulk(
             &app,
             serde_json::json!({"Operations": [{
-                "method": "POST", "path": format!("/{resource}"),
+                "method": "POST", "path": format!("/{resource}"), "bulkId": "created",
                 "data": write_data("initial")
             }]}),
         )
@@ -5957,7 +5956,7 @@ async fn scim_bulk_version_failure_counts_toward_fail_on_errors() {
     let created = version_test_bulk(
         &app,
         serde_json::json!({"Operations": [{
-            "method": "POST", "path": "/Users", "data": {"realm": "corp", "userName": "unchanged"}
+            "method": "POST", "path": "/Users", "bulkId": "unchanged", "data": {"realm": "corp", "userName": "unchanged"}
         }]}),
     )
     .await;
@@ -5967,7 +5966,7 @@ async fn scim_bulk_version_failure_counts_toward_fail_on_errors() {
         {"method": "PATCH", "path": path, "version": "\"stale\"", "data": {
             "Operations": [{"op": "replace", "path": "userName", "value": "must-not-change"}]
         }},
-        {"method": "POST", "path": "/Groups", "data": {"realm": "corp", "displayName": "must-not-run"}}
+        {"method": "POST", "path": "/Groups", "bulkId": "skipped", "data": {"realm": "corp", "displayName": "must-not-run"}}
     ]})).await;
     assert_eq!(result["Operations"].as_array().unwrap().len(), 1);
     assert_eq!(result["Operations"][0]["status"], "412");
@@ -5985,7 +5984,7 @@ async fn scim_bulk_rejects_versions_on_create_without_creating_records() {
         let result = version_test_bulk(&app, serde_json::json!({"failOnErrors": 0, "Operations": [
             {"method": "POST", "path": format!("/{resource}"), "version": "*", "bulkId": "rejected",
              "data": {"realm": "corp", attribute: "must-not-exist"}},
-            {"method": "POST", "path": format!("/{resource}"),
+            {"method": "POST", "path": format!("/{resource}"), "bulkId": "created",
              "data": {"realm": "corp", attribute: "unversioned"}}
         ]})).await;
         assert_eq!(result["Operations"][0]["status"], "400");
@@ -6009,7 +6008,7 @@ async fn scim_bulk_version_checks_preserve_realm_isolation_and_missing_status() 
         let created = version_test_bulk(
             &app,
             serde_json::json!({"Operations": [{
-                "method": "POST", "path": format!("/{resource}"),
+                "method": "POST", "path": format!("/{resource}"), "bulkId": "created",
                 "data": {"realm": "corp", attribute: "private"}
             }]}),
         )
@@ -6116,7 +6115,7 @@ async fn scim_user_patch_add_merges_complex_attributes() {
         .uri("/scim/v2/Bulk")
         .header("Content-Type", "application/json")
         .body(Body::from(format!(
-            r#"{{"Operations":[{{"method":"PATCH","path":"/Users/{id}","data":{{"Operations":[{{"op":"add","path":"name","value":{{"nickName":"G"}}}}]}}}}]}}"#
+            r#"{{"schemas":["{BULK_REQUEST_SCHEMA}"],"Operations":[{{"method":"PATCH","path":"/Users/{id}","data":{{"Operations":[{{"op":"add","path":"name","value":{{"nickName":"G"}}}}]}}}}]}}"#
         )))
         .unwrap();
     let bulk_response = app.clone().oneshot(bulk_request).await.unwrap();
@@ -6140,7 +6139,7 @@ async fn scim_user_patch_add_merges_complex_attributes() {
         .uri("/scim/v2/Bulk")
         .header("Content-Type", "application/json")
         .body(Body::from(format!(
-            r#"{{"Operations":[{{"method":"PATCH","path":"/Users/{id}","data":{{"Operations":[{{"op":"add","path":"{ENTERPRISE_USER_SCHEMA}","value":{{"division":"Research"}}}}]}}}}]}}"#
+            r#"{{"schemas":["{BULK_REQUEST_SCHEMA}"],"Operations":[{{"method":"PATCH","path":"/Users/{id}","data":{{"Operations":[{{"op":"add","path":"{ENTERPRISE_USER_SCHEMA}","value":{{"division":"Research"}}}}]}}}}]}}"#
         )))
         .unwrap();
     let bulk_response = app.clone().oneshot(bulk_request).await.unwrap();
@@ -6308,6 +6307,7 @@ async fn scim_user_create_and_put_keep_only_last_primary_email() {
     assert_last_primary(&persisted);
 
     let bulk_post = serde_json::json!({
+        "schemas": [BULK_REQUEST_SCHEMA],
         "Operations": [{
             "method": "POST",
             "path": "/Users",
@@ -6339,6 +6339,7 @@ async fn scim_user_create_and_put_keep_only_last_primary_email() {
     assert_last_primary(&get_user_resource(&app, bulk_id).await);
 
     let bulk_put = serde_json::json!({
+        "schemas": [BULK_REQUEST_SCHEMA],
         "Operations": [{
             "method": "PUT",
             "path": format!("/Users/{bulk_id}"),
@@ -6433,7 +6434,7 @@ async fn scim_user_patch_add_appends_emails_and_keeps_one_primary() {
         .uri("/scim/v2/Bulk")
         .header("Content-Type", "application/json")
         .body(Body::from(format!(
-            r#"{{"Operations":[{{"method":"PATCH","path":"/Users/{id}","data":{{"Operations":[{{"op":"add","path":"emails","value":[{{"value":"c@example.com","primary":true}}]}}]}}}}]}}"#
+            r#"{{"schemas":["{BULK_REQUEST_SCHEMA}"],"Operations":[{{"method":"PATCH","path":"/Users/{id}","data":{{"Operations":[{{"op":"add","path":"emails","value":[{{"value":"c@example.com","primary":true}}]}}]}}}}]}}"#
         )))
         .unwrap();
     let bulk_response = app.clone().oneshot(bulk_request).await.unwrap();
@@ -6906,7 +6907,7 @@ async fn scim_complex_containers_are_validated_before_storage() {
         .uri("/scim/v2/Bulk")
         .header("Content-Type", "application/json")
         .body(Body::from(
-            r#"{"failOnErrors":0,"Operations":[{"method":"POST","path":"/Users","data":{"realm":"corp","userName":"b@example.com","emails":"b@example.com"}}]}"#,
+            r#"{"schemas":["urn:ietf:params:scim:api:messages:2.0:BulkRequest"],"failOnErrors":0,"Operations":[{"method":"POST","path":"/Users","bulkId":"bad","data":{"realm":"corp","userName":"b@example.com","emails":"b@example.com"}}]}"#,
         ))
         .unwrap();
     let bulk_response = app.clone().oneshot(bulk_request).await.unwrap();
@@ -8989,20 +8990,30 @@ async fn scim_patch_rejects_a_non_object_enterprise_container() {
 }
 
 #[tokio::test]
-async fn scim_bulk_body_must_be_a_json_object() {
+async fn scim_bulk_body_must_be_a_valid_json_object() {
     let app = setup().await;
     // A JSON sequence must not be mapped positionally onto failOnErrors and
     // Operations, and it must not drive a write.
-    let request = Request::builder()
-        .method(Method::POST)
-        .uri("/scim/v2/Bulk")
-        .header("Content-Type", "application/json")
-        .body(Body::from(
-            r#"[[1,[{"method":"POST","path":"/Users","data":{"realm":"corp","userName":"bulk@example.com"}}]]]"#,
-        ))
-        .unwrap();
-    let response = app.clone().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    for (body, detail) in [
+        (
+            r#"[[1,[{"method":"POST","path":"/Users","bulkId":"u","data":{"realm":"corp","userName":"bulk@example.com"}}]]]"#,
+            "BulkRequest body must be a JSON object",
+        ),
+        (
+            "{",
+            "BulkRequest body must be valid JSON with unique object members",
+        ),
+    ] {
+        let response = send_bulk_request(&app, body).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = response_json(response).await;
+        assert_eq!(
+            error["schemas"],
+            serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+        );
+        assert_eq!(error["status"], "400");
+        assert_eq!(error["detail"], detail);
+    }
 
     let list_request = Request::builder()
         .method(Method::GET)
@@ -9013,6 +9024,137 @@ async fn scim_bulk_body_must_be_a_json_object() {
     assert_eq!(list_response.status(), StatusCode::OK);
     let listed = response_json(list_response).await;
     assert_eq!(listed["totalResults"], 0, "a rejected body stores nothing");
+}
+
+#[tokio::test]
+async fn scim_bulk_rejects_invalid_shapes_before_any_write() {
+    use serde_json::{Value, json};
+
+    let (app, repo, path) = setup_with_store().await;
+    let create = json!({"method":"POST", "path":"/Users", "bulkId":"first",
+        "data":{"userName":"must-not-be-created"}});
+    let envelope = |operations| json!({"schemas":[BULK_REQUEST_SCHEMA], "Operations":operations});
+    let reject = async |body: Value, detail: &str| {
+        let response = send_bulk_request(&app, body.to_string()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        let error = response_json(response).await;
+        assert_eq!(
+            error["schemas"],
+            json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+        );
+        assert_eq!(error["status"], "400");
+        assert!(
+            error["detail"].as_str().unwrap().contains(detail),
+            "{body}: {error}"
+        );
+    };
+    let change_field = |mut object: Value, field: &str, value: Option<Value>| {
+        if let Some(value) = value {
+            object[field] = value;
+        } else {
+            object.as_object_mut().unwrap().remove(field);
+        }
+        object
+    };
+    for schemas in [
+        None,
+        Some(json!(BULK_REQUEST_SCHEMA)),
+        Some(json!([])),
+        Some(json!([null])),
+        Some(json!([BULK_REQUEST_SCHEMA, BULK_REQUEST_SCHEMA])),
+        Some(json!([BULK_REQUEST_SCHEMA.to_ascii_lowercase()])),
+    ] {
+        reject(
+            change_field(envelope(json!([create])), "schemas", schemas),
+            "schemas must contain only",
+        )
+        .await;
+    }
+    for (field, value, detail) in [
+        ("Operations", None, "Operations must be an array"),
+        (
+            "Operations",
+            Some(Value::Null),
+            "Operations must be an array",
+        ),
+        ("Operations", Some(json!({})), "Operations must be an array"),
+        ("failOnErrors", Some(Value::Null), "failOnErrors must be"),
+        ("failOnErrors", Some(json!("1")), "failOnErrors must be"),
+        ("failOnErrors", Some(json!(-1)), "failOnErrors must be"),
+        ("failOnErrors", Some(json!(1.5)), "failOnErrors must be"),
+        (
+            "unexpected",
+            Some(json!(true)),
+            "unknown field \"unexpected\"",
+        ),
+    ] {
+        reject(
+            change_field(envelope(json!([create])), field, value),
+            detail,
+        )
+        .await;
+    }
+
+    // Put a valid create before each malformed operation to check validation
+    // precedes dispatch, rather than just preventing the invalid write itself.
+    let post = json!({"method":"pOsT", "path":"/Groups", "bulkId":"second",
+        "data":{"displayName":"must-not-be-created"}});
+    let reject_operation = async |operation: Value, detail: &str| {
+        reject(
+            envelope(json!([create, operation])),
+            &format!("Operations[1]: {detail}"),
+        )
+        .await;
+    };
+    reject_operation(
+        json!(["POST", "/Groups", "second", {}]),
+        "operation must be a JSON object",
+    )
+    .await;
+    for (field, value, detail) in [
+        (
+            "unexpected",
+            Some(json!(true)),
+            "unknown field \"unexpected\"",
+        ),
+        ("method", None, "method must be a non-empty string"),
+        ("method", Some(json!(false)), "method must be a string"),
+        (
+            "method",
+            Some(json!("")),
+            "method must be a non-empty string",
+        ),
+        ("path", None, "path must be a non-empty string"),
+        ("path", Some(json!(1)), "path must be a string"),
+        ("path", Some(json!("")), "path must be a non-empty string"),
+        ("bulkId", None, "bulkId must be a nonblank string for POST"),
+        (
+            "bulkId",
+            Some(json!(" \t")),
+            "bulkId must be a nonblank string for POST",
+        ),
+        ("bulkId", Some(Value::Null), "bulkId must be a string"),
+        ("bulkId", Some(json!(1)), "bulkId must be a string"),
+        ("bulkId", Some(json!("first")), "duplicate bulkId"),
+        ("version", Some(Value::Null), "version must be a string"),
+        ("version", Some(json!(false)), "version must be a string"),
+        ("data", None, "data must be a JSON object"),
+        ("data", Some(Value::Null), "data must be a JSON object"),
+        ("data", Some(json!([])), "data must be a JSON object"),
+    ] {
+        reject_operation(change_field(post.clone(), field, value), detail).await;
+    }
+    for method in ["put", "PATCH"] {
+        reject_operation(
+            json!({"method":method, "path":"/Users/missing"}),
+            "data must be a JSON object",
+        )
+        .await;
+    }
+    let realm = "corp".into();
+    assert!(repo.list_scim_users(&realm).await.unwrap().is_empty());
+    assert!(repo.list_scim_groups(&realm).await.unwrap().is_empty());
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 #[tokio::test]
@@ -9039,7 +9181,7 @@ async fn scim_bulk_patch_rejects_a_non_object_enterprise_container() {
         .uri("/scim/v2/Bulk")
         .header("Content-Type", "application/json")
         .body(Body::from(format!(
-            r#"{{"failOnErrors":0,"Operations":[{{"method":"PATCH","path":"/Users/{id}","data":{{"Operations":[{{"op":"replace","path":"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User","value":["x","y"]}}]}}}}]}}"#
+            r#"{{"schemas":["{BULK_REQUEST_SCHEMA}"],"failOnErrors":0,"Operations":[{{"method":"PATCH","path":"/Users/{id}","data":{{"Operations":[{{"op":"replace","path":"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User","value":["x","y"]}}]}}}}]}}"#
         )))
         .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
@@ -9170,7 +9312,7 @@ async fn group_external_id_round_trips_filters_and_rejects_malformed_values() {
             );
         }
     }
-    let (status, bulk) = call(&app, "POST", "/scim/v2/Bulk", serde_json::json!({"Operations":[{"method":"POST", "path":"/Groups", "bulkId":"bulk-group", "data":{"displayName":"Bulk group", "externalId":"bulk-id"}}]})).await;
+    let (status, bulk) = call(&app, "POST", "/scim/v2/Bulk", serde_json::json!({"schemas": [BULK_REQUEST_SCHEMA], "Operations":[{"method":"POST", "path":"/Groups", "bulkId":"bulk-group", "data":{"displayName":"Bulk group", "externalId":"bulk-id"}}]})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(bulk["Operations"][0]["status"], "201");
     assert!(
@@ -9218,7 +9360,7 @@ async fn scim_rejects_duplicate_json_members_at_intake() {
         ),
         (
             "/Bulk",
-            r#"{"Operations":[{"method":"POST","path":"/Users","data":{"userName":"first","userName":"second"}}]}"#,
+            r#"{"schemas":["urn:ietf:params:scim:api:messages:2.0:BulkRequest"],"Operations":[{"method":"POST","path":"/Users","bulkId":"duplicate-data","data":{"userName":"first","userName":"second"}}]}"#,
         ),
     ] {
         let request = Request::builder()

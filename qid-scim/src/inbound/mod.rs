@@ -66,18 +66,26 @@ pub(crate) fn scim_validation_error(error: QidError) -> Response {
     }
 }
 
-/// Keep backend failures in the SCIM Error envelope without exposing internals.
-pub(crate) fn scim_backend_error(error: QidError) -> Response {
+/// Return the protocol-safe status and detail for backend failures.
+pub(crate) fn scim_backend_failure(error: &QidError) -> Option<(StatusCode, &'static str)> {
     match error {
-        QidError::Storage { .. } => crate::response::scim_error(
+        QidError::Storage { .. } => Some((
             StatusCode::SERVICE_UNAVAILABLE,
             "SCIM service temporarily unavailable",
-        ),
-        QidError::Internal { .. } => crate::response::scim_error(
+        )),
+        QidError::Internal { .. } => Some((
             StatusCode::INTERNAL_SERVER_ERROR,
             "SCIM request could not be completed",
-        ),
-        error => qid_http::error_response(error),
+        )),
+        _ => None,
+    }
+}
+
+/// Keep backend failures in the SCIM Error envelope without exposing internals.
+pub(crate) fn scim_backend_error(error: QidError) -> Response {
+    match scim_backend_failure(&error) {
+        Some((status, detail)) => crate::response::scim_error(status, detail),
+        None => qid_http::error_response(error),
     }
 }
 

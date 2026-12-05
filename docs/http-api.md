@@ -530,7 +530,8 @@ PUT, and PATCH require object-valued `data`. Duplicate POST IDs are ambiguous:
 none of those operations publishes an alias. Independent operations continue in
 request order unless `failOnErrors` stops execution after that many errors.
 The default is `0` (no limit), and reaching the limit does not undo committed
-operations.
+operations. Backend storage and internal failures keep their per-operation HTTP
+status and use a generic SCIM Error detail rather than exposing backend messages.
 
 `bulkId` references are scoped to the same request and realm. Dependencies can
 bring a create forward; cycles among Group members or Enterprise User managers

@@ -6,7 +6,7 @@ use axum::{
     response::IntoResponse,
 };
 use qid_core::{
-    config::ScimProtocolConfig, state::SharedState, util::urn_lexically_eq,
+    config::ScimProtocolConfig, error::QidError, state::SharedState, util::urn_lexically_eq,
     web::parse_strict_json_value,
 };
 use qid_storage::prelude::*;
@@ -477,7 +477,7 @@ async fn check_user_preconditions<R: Repository>(
         .repo
         .get_scim_user(id)
         .await
-        .map_err(|e| (e.status_code(), e.message()))?
+        .map_err(|error| (error.status_code(), bulk_error_detail(&error)))?
         .ok_or_else(|| (404, "scim user not found".to_string()))?;
     if context_realm.is_some_and(|realm_id| user.realm_id != realm_id) {
         return Err((404, "scim user not found".to_string()));
@@ -502,7 +502,7 @@ async fn check_group_preconditions<R: Repository>(
         .repo
         .get_scim_group(id)
         .await
-        .map_err(|e| (e.status_code(), e.message()))?
+        .map_err(|error| (error.status_code(), bulk_error_detail(&error)))?
         .ok_or_else(|| (404, "scim group not found".to_string()))?;
     if context_realm.is_some_and(|realm_id| group.realm_id != realm_id) {
         return Err((404, "scim group not found".to_string()));
@@ -566,12 +566,22 @@ fn bulk_write_error(
     error: WriteError,
 ) -> serde_json::Value {
     let status = error.status_code().to_string();
+    let detail = match &error {
+        WriteError::Other(error) => bulk_error_detail(error),
+        _ => error.message(),
+    };
     bulk_error_item(
         method,
         bulk_id,
         &status,
-        scim_error_body(&status, &error.message(), error.scim_type()),
+        scim_error_body(&status, &detail, error.scim_type()),
     )
+}
+
+fn bulk_error_detail(error: &QidError) -> String {
+    super::scim_backend_failure(error)
+        .map(|(_, detail)| detail.to_string())
+        .unwrap_or_else(|| error.message())
 }
 
 fn bulk_error_item(
@@ -593,3 +603,53 @@ fn bulk_error_item(
 #[cfg(test)]
 #[path = "conditional_tests.rs"]
 mod conditional_tests;
+
+#[cfg(test)]
+mod backend_error_tests {
+    use super::*;
+    use qid_core::error::QidError;
+
+    #[test]
+    fn bulk_backend_errors_keep_status_and_redact_internal_details() {
+        let cases = [
+            (
+                WriteError::Other(QidError::Storage {
+                    message: "private database endpoint".to_string(),
+                }),
+                "503",
+                "SCIM service temporarily unavailable",
+            ),
+            (
+                WriteError::Other(QidError::Internal {
+                    message: "private signing state".to_string(),
+                }),
+                "500",
+                "SCIM request could not be completed",
+            ),
+        ];
+
+        for (error, status, detail) in cases {
+            let result = bulk_write_error(Some("PATCH"), Some("entry-1".to_string()), error);
+            assert_eq!(result["status"], status);
+            assert_eq!(result["bulkId"], "entry-1");
+            assert_eq!(result["response"]["status"], status);
+            assert_eq!(
+                result["response"]["schemas"],
+                serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+            );
+            assert_eq!(result["response"]["detail"], detail);
+            assert!(!result.to_string().contains("private"));
+        }
+    }
+
+    #[test]
+    fn bulk_protocol_errors_keep_their_detail_and_scim_type() {
+        let result = bulk_write_error(Some("PATCH"), None, WriteError::NoTarget);
+        assert_eq!(result["status"], "400");
+        assert_eq!(
+            result["response"]["detail"],
+            "SCIM PATCH value path matched no records"
+        );
+        assert_eq!(result["response"]["scimType"], "noTarget");
+    }
+}

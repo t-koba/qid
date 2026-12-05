@@ -74,10 +74,6 @@ pub(crate) fn realm_opt(
     c.map(|c| c.realm_id.clone()).or(r)
 }
 
-fn default_bulk_fail_on_errors() -> usize {
-    1
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AuxiliaryListQuery {
@@ -380,24 +376,6 @@ fn take_member(raw: &mut Value, name: &str, position: usize) -> Option<Value> {
         // Other derived request structs still accept positional fields.
         Value::Array(values) => values.get_mut(position).map(std::mem::take),
         _ => None,
-    }
-}
-
-fn parse_operations<T>(
-    raw: &mut Value,
-    description: &str,
-    parse: impl FnMut(Value) -> Result<T, QidError>,
-) -> Result<Vec<T>, QidError> {
-    qid_core::web::require_json_object(raw, description)?;
-    match raw
-        .as_object_mut()
-        .and_then(|object| object.remove("Operations"))
-    {
-        None => Ok(Vec::new()),
-        Some(Value::Array(operations)) => operations.into_iter().map(parse).collect(),
-        Some(_) => Err(QidError::BadRequest {
-            message: format!("invalid {description} data: Operations must be an array"),
-        }),
     }
 }
 

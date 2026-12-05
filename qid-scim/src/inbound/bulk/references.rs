@@ -232,61 +232,84 @@ fn substitute<'a>(
 pub(super) async fn apply<R: Repository>(
     state: &SharedState<R>,
     context_realm: Option<&str>,
-    mut operations: Vec<BulkOperation>,
+    operations: Vec<Value>,
     fail_on_errors: usize,
 ) -> Vec<Value> {
     let default_realm = crate::inbound::default_realm();
     let mut aliases = HashMap::new();
     let mut creates = vec![None; operations.len()];
     let mut realms = vec![context_realm.map(str::to_owned); operations.len()];
-    for (i, op) in operations.iter().enumerate() {
-        if op.method.eq_ignore_ascii_case("POST") {
-            if let Some(alias) = &op.bulk_id {
+    let mut operations: Vec<_> = operations
+        .into_iter()
+        .enumerate()
+        .map(|(i, raw)| {
+            let bulk_id = raw.get("bulkId").and_then(Value::as_str).map(str::to_owned);
+            let method = raw
+                .get("method")
+                .and_then(Value::as_str)
+                .filter(|method| !method.is_empty())
+                .map(str::to_ascii_uppercase);
+            // A malformed POST cannot supply an ID, but its declared alias is
+            // still ambiguous if another POST uses the same one.
+            if let Some(alias) = bulk_id.as_ref().filter(|id| !id.trim().is_empty())
+                && raw
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .is_some_and(|method| method.eq_ignore_ascii_case("POST"))
+            {
                 aliases
                     .entry(alias.clone())
                     .and_modify(|entry| *entry = None)
                     .or_insert(Some(i));
             }
-            if let Some((resource, None)) = Resource::of_path(&normalize_bulk_path(&op.path).0) {
-                creates[i] = Some(resource);
+            let op = BulkOperation::parse(raw, i)
+                .map_err(|detail| bulk_error(method.as_deref(), bulk_id, "400", &detail));
+            if let Ok(op) = &op {
+                if op.method.eq_ignore_ascii_case("POST")
+                    && let Some((resource, None)) =
+                        Resource::of_path(&normalize_bulk_path(&op.path).0)
+                {
+                    creates[i] = Some(resource);
+                }
+                if realms[i].is_none()
+                    && (creates[i].is_some() || op.method.eq_ignore_ascii_case("PUT"))
+                {
+                    let supplied = op
+                        .data
+                        .as_ref()
+                        .and_then(|data| data.get("realm"))
+                        .and_then(Value::as_str);
+                    // A conditional PUT without an explicit realm keeps the current
+                    // realm. When resolving references, the write must then match it.
+                    realms[i] = supplied
+                        .or_else(|| {
+                            (creates[i].is_some() || op.version.is_none())
+                                .then_some(default_realm.as_str())
+                        })
+                        .map(str::to_owned);
+                }
             }
-        }
-        if realms[i].is_none() && (creates[i].is_some() || op.method.eq_ignore_ascii_case("PUT")) {
-            let supplied = op
-                .data
-                .as_ref()
-                .and_then(|data| data.get("realm"))
-                .and_then(Value::as_str);
-            // A conditional PUT without an explicit realm keeps the current
-            // realm. When resolving references, the write must then match it.
-            realms[i] = supplied
-                .or_else(|| {
-                    (creates[i].is_some() || op.version.is_none()).then_some(default_realm.as_str())
-                })
-                .map(str::to_owned);
-        }
-    }
+            Some(op)
+        })
+        .collect();
     let mut errors = vec![None; operations.len()];
     let mut edges = vec![Vec::new(); operations.len()];
     for (i, op) in operations.iter_mut().enumerate() {
+        let Some(Ok(op)) = op else { continue };
         if op.method.eq_ignore_ascii_case("POST")
             && let Some(alias) = &op.bulk_id
+            && aliases.get(alias) == Some(&None)
         {
-            if alias.is_empty() {
-                errors[i] = Some("bulkId must not be empty");
-            } else if aliases[alias].is_none() {
-                errors[i] = Some("duplicate bulkId");
-            }
+            errors[i] = Some("duplicate bulkId");
+            continue;
         }
-        if errors[i].is_some() || (creates[i].is_some() && op.version.is_some()) {
+        if creates[i].is_some() && op.version.is_some() {
             continue;
         }
         let mut realm = realms[i].clone();
         visit_references(op, |alias, expected| {
             let target = aliases.get(alias).copied().flatten().filter(|&target| {
-                !alias.is_empty()
-                    && creates[target]
-                        .is_some_and(|resource| expected.is_none_or(|kind| kind == resource))
+                creates[target].is_some_and(|resource| expected.is_none_or(|kind| kind == resource))
             });
             if let Some(target) = target
                 && let Some(target_realm) = &realms[target]
@@ -307,7 +330,6 @@ pub(super) async fn apply<R: Repository>(
 
     let mut ids = vec![None; operations.len()];
     let mut results = vec![None; operations.len()];
-    let mut operations: Vec<_> = operations.into_iter().map(Some).collect();
     let mut budget = if fail_on_errors == 0 {
         usize::MAX
     } else {
@@ -321,15 +343,23 @@ pub(super) async fn apply<R: Repository>(
         }
         let i = component[0];
         if component.len() == 1 && !edges[i].contains(&i) {
-            let Some(mut op) = operations[i].take() else {
+            let Some(op) = operations[i].take() else {
                 continue;
             };
+            let mut op = match op {
+                Ok(op) => op,
+                Err(result) => {
+                    record(&mut results[i], &mut budget, result);
+                    continue;
+                }
+            };
             let result = if let Some(detail) = errors[i] {
-                bulk_error(op.bulk_id, "400", detail)
+                bulk_error(Some(&op.method), op.bulk_id, "400", detail)
             } else if !edges[i].is_empty()
                 && !resolve(&mut op, |alias| lookup(&aliases, &ids, alias))
             {
                 bulk_error(
+                    Some(&op.method),
                     op.bulk_id,
                     "400",
                     "bulkId refers to a resource that was not created",
@@ -349,10 +379,15 @@ pub(super) async fn apply<R: Repository>(
             }
             record(&mut results[i], &mut budget, result);
         } else {
-            let batch = component
+            // Only parsed operations have edges. Do not dispatch a partial
+            // cohort if a member cannot be taken.
+            let Some(batch) = component
                 .into_iter()
-                .filter_map(|i| Some((i, creates[i], operations[i].take()?)))
-                .collect();
+                .map(|i| Some((i, creates[i], operations[i].take()?.ok()?)))
+                .collect()
+            else {
+                continue;
+            };
             let mut cycle = Cycle {
                 aliases: &aliases,
                 ids: &mut ids,
@@ -594,7 +629,7 @@ impl Cycle<'_> {
             record(
                 &mut self.results[i],
                 self.budget,
-                bulk_write_error(alias, error.into()),
+                bulk_write_error(Some("POST"), alias, error.into()),
             );
         }
     }

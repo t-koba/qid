@@ -9027,7 +9027,7 @@ async fn scim_bulk_body_must_be_a_valid_json_object() {
 }
 
 #[tokio::test]
-async fn scim_bulk_rejects_invalid_shapes_before_any_write() {
+async fn scim_bulk_rejects_invalid_envelopes_before_any_write() {
     use serde_json::{Value, json};
 
     let (app, repo, path) = setup_with_store().await;
@@ -9095,22 +9095,24 @@ async fn scim_bulk_rejects_invalid_shapes_before_any_write() {
         .await;
     }
 
-    // Put a valid create before each malformed operation to check validation
-    // precedes dispatch, rather than just preventing the invalid write itself.
-    let post = json!({"method":"pOsT", "path":"/Groups", "bulkId":"second",
+    let realm = "corp".into();
+    assert!(repo.list_scim_users(&realm).await.unwrap().is_empty());
+    assert!(repo.list_scim_groups(&realm).await.unwrap().is_empty());
+    drop((app, repo));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn scim_bulk_reports_malformed_operations_as_scim_errors() {
+    use serde_json::{Value, json};
+
+    let app = setup().await;
+    let post = json!({"method":"pOsT", "path":"/Groups", "bulkId":"bad",
         "data":{"displayName":"must-not-be-created"}});
-    let reject_operation = async |operation: Value, detail: &str| {
-        reject(
-            envelope(json!([create, operation])),
-            &format!("Operations[1]: {detail}"),
-        )
-        .await;
-    };
-    reject_operation(
-        json!(["POST", "/Groups", "second", {}]),
+    let mut invalid = vec![(
+        json!(["POST", "/Groups", "bad", {}]),
         "operation must be a JSON object",
-    )
-    .await;
+    )];
     for (field, value, detail) in [
         (
             "unexpected",
@@ -9135,25 +9137,137 @@ async fn scim_bulk_rejects_invalid_shapes_before_any_write() {
         ),
         ("bulkId", Some(Value::Null), "bulkId must be a string"),
         ("bulkId", Some(json!(1)), "bulkId must be a string"),
-        ("bulkId", Some(json!("first")), "duplicate bulkId"),
         ("version", Some(Value::Null), "version must be a string"),
         ("version", Some(json!(false)), "version must be a string"),
         ("data", None, "data must be a JSON object"),
         ("data", Some(Value::Null), "data must be a JSON object"),
         ("data", Some(json!([])), "data must be a JSON object"),
     ] {
-        reject_operation(change_field(post.clone(), field, value), detail).await;
+        let mut operation = post.clone();
+        if let Some(value) = value {
+            operation[field] = value;
+        } else {
+            operation.as_object_mut().unwrap().remove(field);
+        }
+        invalid.push((operation, detail));
     }
     for method in ["put", "PATCH"] {
-        reject_operation(
+        invalid.push((
             json!({"method":method, "path":"/Users/missing"}),
             "data must be a JSON object",
-        )
-        .await;
+        ));
     }
+    let operations: Vec<_> = invalid.iter().map(|(op, _)| op).collect();
+    let result = version_test_bulk(&app, json!({"Operations": operations})).await;
+    let results = result["Operations"].as_array().unwrap();
+    assert_eq!(results.len(), invalid.len());
+    for (index, (result, (operation, detail))) in results.iter().zip(invalid).enumerate() {
+        assert_eq!(result["status"], "400", "{operation}: {result}");
+        assert_eq!(
+            result["response"],
+            json!({
+                "schemas": ["urn:ietf:params:scim:api:messages:2.0:Error"],
+                "status": "400",
+                "detail": format!("Operations[{index}]: {detail}")
+            })
+        );
+        if let Some(method) = operation.get("method").and_then(Value::as_str)
+            && !method.is_empty()
+        {
+            assert_eq!(result["method"], method.to_ascii_uppercase());
+        }
+    }
+}
+
+#[tokio::test]
+async fn scim_bulk_counts_malformed_operations_toward_the_error_limit() {
+    use serde_json::json;
+
+    let (app, repo, path) = setup_with_store().await;
+    let user = |alias, name| {
+        json!({"method":"POST", "path":"/Users", "bulkId":alias,
+        "data":{"realm":"corp", "userName":name}})
+    };
+    for (limited, before, after) in [
+        (false, "before-unlimited", "after-unlimited"),
+        (true, "before-limited", "after-limited"),
+    ] {
+        let mut request =
+            json!({"Operations": [user("before", before), null, user("after", after)]});
+        if limited {
+            request["failOnErrors"] = json!(1);
+        }
+        let result = version_test_bulk(&app, request).await;
+        let results = result["Operations"].as_array().unwrap();
+        let expected: &[_] = if limited {
+            &["201", "400"]
+        } else {
+            &["201", "400", "201"]
+        };
+        let actual: Vec<_> = results
+            .iter()
+            .map(|op| op["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(actual, expected, "{result}");
+        assert_eq!(results[0]["bulkId"], "before");
+        assert_eq!(results[1]["response"]["status"], "400");
+        if !limited {
+            assert_eq!(results[2]["bulkId"], "after");
+        }
+    }
+    let mut stored: Vec<_> = repo
+        .list_scim_users(&"corp".into())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|user| user.user_name)
+        .collect();
+    stored.sort_unstable();
+    assert_eq!(
+        stored,
+        ["after-unlimited", "before-limited", "before-unlimited"]
+    );
+    drop((app, repo));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn scim_bulk_reports_duplicate_post_ids_without_publishing_an_alias() {
+    use serde_json::json;
+
+    let (app, repo, path) = setup_with_store().await;
+    let user = |alias, name| {
+        json!({"method":"POST", "path":"/Users", "bulkId":alias,
+        "data":{"realm":"corp", "userName":name}})
+    };
+    let result = version_test_bulk(&app, json!({"Operations": [
+        user("duplicate", "first"),
+        {"method":"pOsT", "path":"/Groups", "bulkId":"duplicate", "data":{"displayName":"second"}},
+        user("ambiguous", "third"),
+        {"method":"POST", "path":false, "bulkId":"ambiguous"},
+        {"method":"DELETE", "path":"/Users/bulkId:duplicate"},
+        user("independent", "independent")
+    ]})).await;
+    let results = result["Operations"].as_array().unwrap();
+    assert_eq!(results.len(), 6);
+    for (result, (alias, detail)) in results.iter().zip([
+        ("duplicate", "duplicate bulkId"),
+        ("duplicate", "duplicate bulkId"),
+        ("ambiguous", "duplicate bulkId"),
+        ("ambiguous", "Operations[3]: path must be a string"),
+    ]) {
+        assert_eq!(result["status"], "400", "{result}");
+        assert_eq!(result["bulkId"], alias);
+        assert_eq!(result["response"]["detail"], detail);
+    }
+    assert_eq!(results[4]["status"], "400", "{result}");
+    assert_eq!(results[5]["status"], "201", "{result}");
     let realm = "corp".into();
-    assert!(repo.list_scim_users(&realm).await.unwrap().is_empty());
     assert!(repo.list_scim_groups(&realm).await.unwrap().is_empty());
+    let users = repo.list_scim_users(&realm).await.unwrap();
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0].user_name, "independent");
+    drop((app, repo));
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 

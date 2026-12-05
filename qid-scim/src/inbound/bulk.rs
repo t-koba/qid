@@ -5,12 +5,10 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use qid_core::{
-    config::ScimProtocolConfig, error::QidError, state::SharedState, web::parse_strict_json_value,
-};
+use qid_core::{config::ScimProtocolConfig, state::SharedState, web::parse_strict_json_value};
 use qid_storage::prelude::*;
 use serde_json::Value;
-use std::{collections::HashSet, error::Error, sync::Arc};
+use std::{error::Error, sync::Arc};
 
 use super::custom::{self, Projection};
 use super::groups::{
@@ -54,10 +52,8 @@ pub(crate) struct BulkOperation {
 }
 
 impl BulkOperation {
-    fn parse(raw: Value, index: usize) -> Result<Self, QidError> {
-        let invalid = |detail: &str| QidError::BadRequest {
-            message: format!("Operations[{index}]: {detail}"),
-        };
+    fn parse(raw: Value, index: usize) -> Result<Self, String> {
+        let invalid = |detail: &str| format!("Operations[{index}]: {detail}");
         let Value::Object(mut fields) = raw else {
             return Err(invalid("operation must be a JSON object"));
         };
@@ -108,18 +104,17 @@ impl BulkOperation {
 fn parse_bulk_request(
     bytes: &[u8],
     max_operations: usize,
-) -> Result<(Vec<BulkOperation>, usize), (StatusCode, String)> {
+) -> Result<(Vec<Value>, usize), (StatusCode, String)> {
     let bad_request = |detail: &str| (StatusCode::BAD_REQUEST, detail.to_owned());
-    let mut raw = parse_strict_json_value(bytes).map_err(|_| {
+    let raw = parse_strict_json_value(bytes).map_err(|_| {
         bad_request("BulkRequest body must be valid JSON with unique object members")
     })?;
-    let fields = raw
-        .as_object()
-        .ok_or_else(|| bad_request("BulkRequest body must be a JSON object"))?;
-    let operations = fields
-        .get("Operations")
-        .and_then(Value::as_array)
-        .ok_or_else(|| bad_request("Operations must be an array"))?;
+    let Value::Object(mut fields) = raw else {
+        return Err(bad_request("BulkRequest body must be a JSON object"));
+    };
+    let Some(Value::Array(operations)) = fields.remove("Operations") else {
+        return Err(bad_request("Operations must be an array"));
+    };
     if operations.len() > max_operations {
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -128,7 +123,7 @@ fn parse_bulk_request(
     }
     if let Some(field) = fields
         .keys()
-        .find(|field| !matches!(field.as_str(), "schemas" | "Operations" | "failOnErrors"))
+        .find(|field| !matches!(field.as_str(), "schemas" | "failOnErrors"))
     {
         return Err(bad_request(&format!(
             "BulkRequest contains unknown field {field:?}"
@@ -144,30 +139,12 @@ fn parse_bulk_request(
         )));
     }
     let fail_on_errors = match fields.get("failOnErrors") {
-        None => super::default_bulk_fail_on_errors(),
+        None => 0,
         Some(value) => value
             .as_u64()
             .and_then(|count| usize::try_from(count).ok())
             .ok_or_else(|| bad_request("failOnErrors must be a non-negative integer in range"))?,
     };
-    let mut index = 0;
-    let operations = super::parse_operations(&mut raw, "bulk request", |operation| {
-        let parsed = BulkOperation::parse(operation, index);
-        index += 1;
-        parsed
-    })
-    .map_err(|error| bad_request(&error.message()))?;
-    let mut post_ids = HashSet::new();
-    for (index, operation) in operations.iter().enumerate() {
-        if operation.method.eq_ignore_ascii_case("POST")
-            && let Some(id) = &operation.bulk_id
-            && !post_ids.insert(id)
-        {
-            return Err(bad_request(&format!(
-                "Operations[{index}]: duplicate bulkId"
-            )));
-        }
-    }
     Ok((operations, fail_on_errors))
 }
 
@@ -239,6 +216,7 @@ async fn apply_bulk_operation<R: Repository>(
         && op.version.is_some()
     {
         return bulk_error(
+            Some(&method),
             op.bulk_id,
             "400",
             "version is not applicable to create operations",
@@ -250,7 +228,7 @@ async fn apply_bulk_operation<R: Repository>(
                 || (verb == "PUT" && path.starts_with("/Users/")) =>
         {
             let Some(data) = op.data else {
-                return bulk_error(op.bulk_id, "400", "data required");
+                return bulk_error(Some(&method), op.bulk_id, "400", "data required");
             };
             let id = (verb == "PUT").then(|| path.trim_start_matches("/Users/"));
             let expected = if let Some(id) = id {
@@ -259,7 +237,7 @@ async fn apply_bulk_operation<R: Repository>(
                 {
                     Ok(expected) => expected,
                     Err((status, detail)) => {
-                        return bulk_error(op.bulk_id, &status.to_string(), &detail);
+                        return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
                     }
                 }
             } else {
@@ -268,7 +246,12 @@ async fn apply_bulk_operation<R: Repository>(
             let mut req = match super::parse_create_user(data) {
                 Ok(req) => req,
                 Err(e) => {
-                    return bulk_error(op.bulk_id, &e.status_code().to_string(), &e.message());
+                    return bulk_error(
+                        Some(&method),
+                        op.bulk_id,
+                        &e.status_code().to_string(),
+                        &e.message(),
+                    );
                 }
             };
             if let Some(realm_id) = context_realm {
@@ -291,7 +274,7 @@ async fn apply_bulk_operation<R: Repository>(
                     Some(format!("/scim/v2/Users/{}", user.id)),
                     Some(user_response(state, user, &projection)),
                 ),
-                Err(e) => bulk_write_error(op.bulk_id, e),
+                Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
             }
         }
         ("PATCH", path) if path.starts_with("/Users/") => {
@@ -302,16 +285,21 @@ async fn apply_bulk_operation<R: Repository>(
                 {
                     Ok(expected) => expected,
                     Err((status, detail)) => {
-                        return bulk_error(op.bulk_id, &status.to_string(), &detail);
+                        return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
                     }
                 };
             let Some(data) = op.data else {
-                return bulk_error(op.bulk_id, "400", "data required");
+                return bulk_error(Some(&method), op.bulk_id, "400", "data required");
             };
             let req = match super::parse_user_patch(data) {
                 Ok(req) => req,
                 Err(e) => {
-                    return bulk_error(op.bulk_id, &e.status_code().to_string(), &e.message());
+                    return bulk_error(
+                        Some(&method),
+                        op.bulk_id,
+                        &e.status_code().to_string(),
+                        &e.message(),
+                    );
                 }
             };
             let projection = Projection::for_patch(&req);
@@ -323,7 +311,7 @@ async fn apply_bulk_operation<R: Repository>(
                     Some(format!("/scim/v2/Users/{}", user.id)),
                     Some(user_response(state, user, &projection)),
                 ),
-                Err(e) => bulk_write_error(op.bulk_id, e),
+                Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
             }
         }
         (verb, path)
@@ -337,19 +325,24 @@ async fn apply_bulk_operation<R: Repository>(
                 {
                     Ok(expected) => expected,
                     Err((status, detail)) => {
-                        return bulk_error(op.bulk_id, &status.to_string(), &detail);
+                        return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
                     }
                 }
             } else {
                 None
             };
             let Some(data) = op.data else {
-                return bulk_error(op.bulk_id, "400", "data required");
+                return bulk_error(Some(&method), op.bulk_id, "400", "data required");
             };
             let mut req = match super::parse_create_group(data) {
                 Ok(req) => req,
                 Err(e) => {
-                    return bulk_error(op.bulk_id, &e.status_code().to_string(), &e.message());
+                    return bulk_error(
+                        Some(&method),
+                        op.bulk_id,
+                        &e.status_code().to_string(),
+                        &e.message(),
+                    );
                 }
             };
             if let Some(realm_id) = context_realm {
@@ -371,7 +364,7 @@ async fn apply_bulk_operation<R: Repository>(
                     Some(format!("/scim/v2/Groups/{}", group.id)),
                     Some(crate::response::scim_group(group)),
                 ),
-                Err(e) => bulk_write_error(op.bulk_id, e),
+                Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
             }
         }
         ("PATCH", path) if path.starts_with("/Groups/") => {
@@ -382,16 +375,21 @@ async fn apply_bulk_operation<R: Repository>(
                 {
                     Ok(expected) => expected,
                     Err((status, detail)) => {
-                        return bulk_error(op.bulk_id, &status.to_string(), &detail);
+                        return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
                     }
                 };
             let Some(data) = op.data else {
-                return bulk_error(op.bulk_id, "400", "data required");
+                return bulk_error(Some(&method), op.bulk_id, "400", "data required");
             };
             let req = match super::parse_patch(data, "group patch") {
                 Ok(req) => req,
                 Err(e) => {
-                    return bulk_error(op.bulk_id, &e.status_code().to_string(), &e.message());
+                    return bulk_error(
+                        Some(&method),
+                        op.bulk_id,
+                        &e.status_code().to_string(),
+                        &e.message(),
+                    );
                 }
             };
             match patch_group_record(state, id, req, expected, context_realm).await {
@@ -402,13 +400,15 @@ async fn apply_bulk_operation<R: Repository>(
                     Some(format!("/scim/v2/Groups/{}", group.id)),
                     Some(crate::response::scim_group(group)),
                 ),
-                Err(e) => bulk_write_error(op.bulk_id, e),
+                Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
             }
         }
         ("DELETE", path) if path.starts_with("/Users/") => {
             let hard_delete = match super::parse_hard_delete_query(query.as_deref()) {
                 Ok(value) => value,
-                Err(error) => return bulk_error(op.bulk_id, "400", &error.message()),
+                Err(error) => {
+                    return bulk_error(Some(&method), op.bulk_id, "400", &error.message());
+                }
             };
             let id = path.trim_start_matches("/Users/");
             let expected =
@@ -417,12 +417,12 @@ async fn apply_bulk_operation<R: Repository>(
                 {
                     Ok(expected) => expected,
                     Err((status, detail)) => {
-                        return bulk_error(op.bulk_id, &status.to_string(), &detail);
+                        return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
                     }
                 };
             match delete_user_record(state, id, hard_delete, expected, context_realm).await {
                 Ok(()) => bulk_success(method, op.bulk_id, "204", None, None),
-                Err(e) => bulk_write_error(op.bulk_id, e),
+                Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
             }
         }
         ("DELETE", path) if path.starts_with("/Groups/") => {
@@ -433,15 +433,20 @@ async fn apply_bulk_operation<R: Repository>(
                 {
                     Ok(expected) => expected,
                     Err((status, detail)) => {
-                        return bulk_error(op.bulk_id, &status.to_string(), &detail);
+                        return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
                     }
                 };
             match delete_group_record(state, id, expected, context_realm).await {
                 Ok(()) => bulk_success(method, op.bulk_id, "204", None, None),
-                Err(e) => bulk_write_error(op.bulk_id, e),
+                Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
             }
         }
-        _ => bulk_error(op.bulk_id, "400", "unsupported bulk operation"),
+        _ => bulk_error(
+            Some(&method),
+            op.bulk_id,
+            "400",
+            "unsupported bulk operation",
+        ),
     }
 }
 
@@ -537,13 +542,28 @@ fn bulk_success(
     item
 }
 
-fn bulk_error(bulk_id: Option<String>, status: &str, detail: &str) -> serde_json::Value {
-    bulk_error_item(bulk_id, status, scim_error_body(status, detail, None))
+fn bulk_error(
+    method: Option<&str>,
+    bulk_id: Option<String>,
+    status: &str,
+    detail: &str,
+) -> serde_json::Value {
+    bulk_error_item(
+        method,
+        bulk_id,
+        status,
+        scim_error_body(status, detail, None),
+    )
 }
 
-fn bulk_write_error(bulk_id: Option<String>, error: WriteError) -> serde_json::Value {
+fn bulk_write_error(
+    method: Option<&str>,
+    bulk_id: Option<String>,
+    error: WriteError,
+) -> serde_json::Value {
     let status = error.status_code().to_string();
     bulk_error_item(
+        method,
         bulk_id,
         &status,
         scim_error_body(&status, &error.message(), error.scim_type()),
@@ -551,11 +571,15 @@ fn bulk_write_error(bulk_id: Option<String>, error: WriteError) -> serde_json::V
 }
 
 fn bulk_error_item(
+    method: Option<&str>,
     bulk_id: Option<String>,
     status: &str,
     response: serde_json::Value,
 ) -> serde_json::Value {
     let mut item = serde_json::json!({ "status": status, "response": response });
+    if let Some(method) = method {
+        item["method"] = serde_json::Value::String(method.to_ascii_uppercase());
+    }
     if let Some(bulk_id) = bulk_id {
         item["bulkId"] = serde_json::Value::String(bulk_id);
     }

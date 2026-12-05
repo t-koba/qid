@@ -504,15 +504,24 @@ for chunked requests. The server checks bytes before parsing JSON and checks the
 operation count before executing any operation. Exceeding either limit rejects
 the entire request with HTTP 413 and a SCIM Error naming the limit and its value.
 A valid request includes the exact BulkRequest schema URI and an `Operations`
-array. POST operations require unique, nonblank `bulkId` values; POST, PUT, and
-PATCH require object-valued `data`. Unknown or malformed envelope and operation
-fields return HTTP 400 with a SCIM Error before any operation executes.
-Within an accepted batch, `bulkId` aliases can reference other creates in the
-same request and realm. Cycles among Group members or Enterprise User managers
-are created together or not at all. Failed cycles publish no aliases and return
-no successful creates. `failOnErrors` stops further execution once that many
-errors have been reported (zero means no limit); it does not undo independent
-operations already committed. Results are returned in request order.
+array. Invalid JSON (including duplicate JSON member names), unknown envelope
+fields, or invalid request-wide fields return HTTP 400 with a single SCIM Error
+before any operation executes. `failOnErrors`, when supplied, must be a
+non-negative integer.
+
+An accepted request returns HTTP 200 with a BulkResponse. Malformed operation
+entries or fields produce a per-operation `400` status and SCIM Error in
+`response`. POST operations require unique, nonblank `bulkId` values; POST,
+PUT, and PATCH require object-valued `data`. Duplicate POST IDs are ambiguous:
+none of those operations publishes an alias. Independent operations continue in
+request order unless `failOnErrors` stops execution after that many errors.
+The default is `0` (no limit), and reaching the limit does not undo committed
+operations.
+
+`bulkId` references are scoped to the same request and realm. Dependencies can
+bring a create forward; cycles among Group members or Enterprise User managers
+are created together or not at all. Failed cycles publish no aliases and
+return no successful creates. Results are returned in request order.
 
 ### User extensions and write validation
 

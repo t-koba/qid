@@ -6,7 +6,7 @@ macro_rules! parse_body {
     ($raw:expr, $parse:expr) => {
         match $parse($raw) {
             Ok(body) => body,
-            Err(error) => return qid_http::error_response(error),
+            Err(error) => return super::scim_validation_error(error),
         }
     };
 }

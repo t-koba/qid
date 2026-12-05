@@ -160,7 +160,7 @@ pub(crate) async fn create_user<R: Repository>(
     let projection = Projection::for_write(&req.custom);
     match create_user_record(&state, req).await {
         Ok(user) => user_response(&state, StatusCode::CREATED, user, &projection),
-        Err(e) => qid_http::error_response(e),
+        Err(e) => super::scim_validation_error(e),
     }
 }
 

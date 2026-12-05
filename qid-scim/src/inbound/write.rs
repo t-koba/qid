@@ -71,7 +71,7 @@ impl IntoResponse for WriteError {
                 )
                     .into_response()
             }
-            Self::Other(error) => qid_http::error_response(error),
+            Self::Other(error) => super::scim_validation_error(error),
         }
     }
 }

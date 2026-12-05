@@ -171,14 +171,9 @@ async fn response_json(response: axum::response::Response) -> serde_json::Value 
     serde_json::from_slice(&bytes).unwrap()
 }
 
-async fn assert_scim_bad_request(
-    response: axum::response::Response,
-    expected_detail: Option<&str>,
-) {
+fn assert_scim_error_body(body: &serde_json::Value, expected_detail: Option<&str>) {
     use serde_json::json;
 
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body = response_json(response).await;
     assert_eq!(
         body["schemas"],
         json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
@@ -189,6 +184,15 @@ async fn assert_scim_bad_request(
     if let Some(expected_detail) = expected_detail {
         assert_eq!(detail, expected_detail);
     }
+}
+
+async fn assert_scim_bad_request(
+    response: axum::response::Response,
+    expected_detail: Option<&str>,
+) {
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response_json(response).await;
+    assert_scim_error_body(&body, expected_detail);
 }
 
 #[tokio::test]
@@ -847,7 +851,7 @@ async fn scim_group_member_writes_reject_unadvertised_fields_and_wrong_types() {
             json!({ "displayName": "invalid-member", "members": members }),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{members}");
+        assert_scim_bad_request(response, None).await;
     }
 
     let response = realm_request(
@@ -871,7 +875,7 @@ async fn scim_group_member_writes_reject_unadvertised_fields_and_wrong_types() {
             json!({ "displayName": "shape-check-put", "members": members }),
         )
         .await;
-        assert_eq!(put.status(), StatusCode::BAD_REQUEST);
+        assert_scim_bad_request(put, None).await;
 
         for op in ["replace", "add"] {
             let patch = realm_request(
@@ -882,7 +886,7 @@ async fn scim_group_member_writes_reject_unadvertised_fields_and_wrong_types() {
                 json!({ "Operations": [{ "op": op, "path": "members", "value": members }] }),
             )
             .await;
-            assert_eq!(patch.status(), StatusCode::BAD_REQUEST, "{op}: {members}");
+            assert_scim_bad_request(patch, None).await;
         }
 
         let current = get_json(&app, &format!("/scim/v2/{group_path}"), Some("corp")).await;
@@ -1253,7 +1257,7 @@ async fn scim_user_and_group_write_attributes_fail_closed() {
         ),
     ] {
         let response = realm_request(&app, Method::POST, resource, "corp", body).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{resource}");
+        assert_scim_bad_request(response, None).await;
     }
 
     let user_put = realm_request(
@@ -1264,7 +1268,7 @@ async fn scim_user_and_group_write_attributes_fail_closed() {
         json!({ "userName": "changed@example.test", "notAdvertised": true }),
     )
     .await;
-    assert_eq!(user_put.status(), StatusCode::BAD_REQUEST);
+    assert_scim_bad_request(user_put, None).await;
     let group_put = realm_request(
         &app,
         Method::PUT,
@@ -1273,7 +1277,7 @@ async fn scim_user_and_group_write_attributes_fail_closed() {
         json!({ "displayName": "changed-group", "notAdvertised": true }),
     )
     .await;
-    assert_eq!(group_put.status(), StatusCode::BAD_REQUEST);
+    assert_scim_bad_request(group_put, None).await;
     assert_eq!(
         repo.list_scim_users(&"corp".into()).await.unwrap(),
         users_before
@@ -1622,7 +1626,7 @@ async fn assert_patch_requires_values(app: &Router) {
     .await;
     let user_uri = format!("/scim/v2/Users/{}", user["id"].as_str().unwrap());
     let user_version = user["meta"]["version"].as_str().unwrap();
-    let missing_value_error = "bad request: SCIM PATCH add and replace operations require a value";
+    let missing_value_error = "SCIM PATCH add and replace operations require a value";
 
     for missing in [
         json!({"op": "replace", "path": "emails"}),
@@ -1643,7 +1647,7 @@ async fn assert_patch_requires_values(app: &Router) {
             StatusCode::BAD_REQUEST,
         )
         .await;
-        assert_eq!(error["error"], missing_value_error);
+        assert_scim_error_body(&error, Some(missing_value_error));
         let current = version_test_get(app, &user_uri).await;
         assert_eq!(current["meta"]["version"], user["meta"]["version"]);
         assert_eq!(current["userName"], "value-check@example.com");
@@ -1661,7 +1665,7 @@ async fn assert_patch_requires_values(app: &Router) {
         StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_ne!(null_error["error"], missing_value_error);
+    assert_scim_error_body(&null_error, None);
 
     // Bulk uses the same mutation path and reports the invalid PATCH per operation.
     let bulk = version_test_bulk(
@@ -1717,7 +1721,7 @@ async fn assert_patch_requires_values(app: &Router) {
             StatusCode::BAD_REQUEST,
         )
         .await;
-        assert_eq!(error["error"], missing_value_error);
+        assert_scim_error_body(&error, Some(missing_value_error));
         let current = version_test_get(app, &group_uri).await;
         assert_eq!(current["meta"]["version"], group["meta"]["version"]);
         assert_eq!(current["displayName"], "value-check-group");
@@ -5182,10 +5186,7 @@ async fn assert_complex_replace_preserves_omitted(app: &Router) {
         StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(
-        error["error"],
-        "bad request: name.givenName must be a string"
-    );
+    assert_scim_error_body(&error, Some("name.givenName must be a string"));
     assert_eq!(
         custom_user_request(app, Method::GET, &uri, Value::Null, None, StatusCode::OK)
             .await
@@ -5375,7 +5376,7 @@ async fn scim_pathless_user_patch_rejects_invalid_mixed_manager_and_other_values
             StatusCode::BAD_REQUEST,
         )
         .await;
-        assert_eq!(error["error"], format!("bad request: {message}"));
+        assert_scim_error_body(&error, Some(message));
         assert_eq!(
             repo.get_scim_user(id).await.unwrap().as_ref(),
             Some(&stored)
@@ -5525,10 +5526,7 @@ async fn custom_user_writes_validate_required_and_read_only_attributes() {
             StatusCode::BAD_REQUEST,
         )
         .await;
-        assert_eq!(
-            error["error"],
-            "bad request: missing required SCIM custom attribute"
-        );
+        assert_scim_error_body(&error, Some("missing required SCIM custom attribute"));
     }
     let server_path = format!("{CUSTOM_URN}:server");
     for op in [
@@ -5546,10 +5544,7 @@ async fn custom_user_writes_validate_required_and_read_only_attributes() {
             StatusCode::BAD_REQUEST,
         )
         .await;
-        assert_eq!(
-            error["error"],
-            "bad request: SCIM custom attribute is not mutable"
-        );
+        assert_scim_error_body(&error, Some("SCIM custom attribute is not mutable"));
     }
     assert_eq!(repo.get_scim_user(id).await.unwrap(), Some(stored));
     assert_eq!(
@@ -5574,7 +5569,7 @@ async fn scim_rejects_unsupported_user_extensions_on_post() {
     ] {
         let (status, json) = post_user(&app, &body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(json["error"], format!("bad request: {UNSUPPORTED_ERROR}"));
+        assert_scim_error_body(&json, Some(UNSUPPORTED_ERROR));
         assert!(
             !json.to_string().contains(CUSTOM_URN),
             "error must not echo values: {json}"
@@ -5619,7 +5614,12 @@ async fn scim_rejects_unsupported_user_extensions_on_put() {
         let response = app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let json = response_json(response).await;
-        assert_eq!(json["error"], format!("bad request: {UNSUPPORTED_ERROR}"));
+        assert_eq!(
+            json["schemas"],
+            serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+        );
+        assert_eq!(json["status"], "400");
+        assert_eq!(json["detail"], UNSUPPORTED_ERROR);
         assert!(!json.to_string().contains(CUSTOM_URN));
     }
     let stored = repo.get_scim_user(&id).await.unwrap().unwrap();
@@ -5691,7 +5691,7 @@ async fn scim_patch_rejects_custom_extension_without_partial_mutation() {
     let response = app.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let json = response_json(response).await;
-    assert_eq!(json["error"], format!("bad request: {UNSUPPORTED_ERROR}"));
+    assert_scim_error_body(&json, Some(UNSUPPORTED_ERROR));
     assert!(!json.to_string().contains(CUSTOM_URN));
 
     let pathless = format!(
@@ -6068,7 +6068,7 @@ async fn scim_patch_manager_and_extension_paths_keep_canonical_names_and_bare_ur
             StatusCode::BAD_REQUEST,
         )
         .await;
-        assert_eq!(error["error"], format!("bad request: {UNSUPPORTED_ERROR}"));
+        assert_scim_error_body(&error, Some(UNSUPPORTED_ERROR));
     }
     assert_eq!(
         custom_user_request(&app, Method::GET, &uri, Value::Null, None, StatusCode::OK).await,
@@ -7588,7 +7588,7 @@ async fn scim_user_patch_add_merges_complex_attributes() {
             .body(Body::from(body))
             .unwrap();
         let patch_response = app.clone().oneshot(patch_request).await.unwrap();
-        assert_eq!(patch_response.status(), StatusCode::BAD_REQUEST);
+        assert_scim_bad_request(patch_response, None).await;
     }
 
     let after_request = Request::builder()
@@ -8201,11 +8201,7 @@ async fn scim_complex_containers_are_validated_before_storage() {
             .body(Body::from(body))
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::BAD_REQUEST,
-            "body must be rejected: {body}"
-        );
+        assert_scim_bad_request(response, None).await;
     }
 
     // The valid shape still round-trips.
@@ -8233,7 +8229,7 @@ async fn scim_complex_containers_are_validated_before_storage() {
         ))
         .unwrap();
     let replace_response = app.clone().oneshot(replace_request).await.unwrap();
-    assert_eq!(replace_response.status(), StatusCode::BAD_REQUEST);
+    assert_scim_bad_request(replace_response, None).await;
 
     // A malformed patch keeps the stored record.
     let patch_request = Request::builder()
@@ -8245,7 +8241,7 @@ async fn scim_complex_containers_are_validated_before_storage() {
         ))
         .unwrap();
     let patch_response = app.clone().oneshot(patch_request).await.unwrap();
-    assert_eq!(patch_response.status(), StatusCode::BAD_REQUEST);
+    assert_scim_bad_request(patch_response, None).await;
 
     let get_request = Request::builder()
         .method(Method::GET)
@@ -10899,7 +10895,7 @@ async fn scim_patch_envelopes_and_operations_fail_closed_atomically() {
             StatusCode::BAD_REQUEST,
         )
         .await;
-        assert!(error["error"].is_string());
+        assert_scim_error_body(&error, None);
     }
 
     for (uri, data) in [

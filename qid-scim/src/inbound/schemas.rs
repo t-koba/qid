@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 use super::{
-    CORE_USER_SCHEMA, bulk::bulk_limits, custom, malformed_scim_query_response, scim_query,
+    CORE_USER_SCHEMA, bulk::bulk_limits, custom, enterprise, malformed_scim_query_response,
+    scim_query,
 };
 use crate::{
     CORE_DEVICE_SCHEMA, ENTERPRISE_USER_SCHEMA, RFC_9944_DEVICE_SCHEMA,
@@ -97,6 +98,32 @@ fn complex(name: &str, multi: bool, table: &[(&str, &str)]) -> Value {
         .map(|(sub, ty)| attr(sub, ty, false, false))
         .collect::<Vec<_>>();
     json!({"name": name, "type": "complex", "multiValued": multi, "required": false, "subAttributes": subs})
+}
+
+fn manager_definition() -> Value {
+    let mut definition = complex(enterprise::MANAGER, false, &enterprise::FIELDS);
+    definition["mutability"] = "readWrite".into();
+    definition["returned"] = "default".into();
+    definition["uniqueness"] = "none".into();
+    if let Some(subs) = definition["subAttributes"].as_array_mut() {
+        for sub in subs {
+            sub["mutability"] = if sub["name"] == enterprise::DISPLAY_NAME {
+                "readOnly"
+            } else {
+                "readWrite"
+            }
+            .into();
+            sub["returned"] = "default".into();
+            sub["uniqueness"] = "none".into();
+            if sub["type"] == "reference" {
+                sub["referenceTypes"] = json!(["User"]);
+            } else {
+                // RFC 7643 erratum 8472 corrects manager.value to caseExact true.
+                sub["caseExact"] = (sub["name"] == "value").into();
+            }
+        }
+    }
+    definition
 }
 
 pub(crate) async fn service_provider_config<R: Repository>(
@@ -261,7 +288,7 @@ fn schema_definitions(
                     filter_string_attr("organization", false, false),
                     filter_string_attr("division", false, false),
                     filter_string_attr("department", false, false),
-                    attr("manager", "complex", false, false),
+                    manager_definition(),
                 ])
             },
         ),

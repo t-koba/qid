@@ -14,6 +14,7 @@ macro_rules! parse_body {
 mod bulk;
 mod complex;
 pub(crate) mod custom;
+pub(crate) mod enterprise;
 mod groups;
 mod list;
 mod patch_path;

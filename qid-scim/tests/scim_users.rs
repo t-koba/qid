@@ -1661,7 +1661,7 @@ async fn scim_bulk_dispatches_create_and_delete_operations() {
 }
 
 #[tokio::test]
-async fn scim_bulk_resolves_earlier_and_forward_references_in_request_order() {
+async fn scim_bulk_resolves_earlier_and_forward_member_and_manager_references_in_request_order() {
     use serde_json::json;
 
     let (app, _, path) = setup_with_store().await;
@@ -1710,7 +1710,7 @@ async fn scim_bulk_resolves_earlier_and_forward_references_in_request_order() {
     assert_eq!(
         ops[3]["response"][ENTERPRISE_USER_SCHEMA]["manager"],
         json!({
-            "value": manager_id, "$ref": ops[4]["location"], "displayName":"bulkId:manager"
+            "value": manager_id, "$ref": ops[4]["location"]
         })
     );
     let stored = version_test_get(&app, ops[1]["location"].as_str().unwrap()).await;
@@ -2019,10 +2019,7 @@ async fn scim_bulk_rolls_back_group_and_manager_cycles_on_late_insert_failure() 
                 let manager = &stored.enterprise_json["manager"];
                 assert_eq!(manager["value"], *peer);
                 assert_eq!(manager["$ref"], ops[target]["location"]);
-                assert_eq!(
-                    manager["displayName"],
-                    format!("bulkId:{}", ops[target]["bulkId"].as_str().unwrap())
-                );
+                assert!(manager.get("displayName").is_none());
                 let event = &events.lock().unwrap()[i];
                 assert_eq!(event["scim_user_id"], id);
                 assert_eq!(event["operation"], "created");
@@ -2077,14 +2074,14 @@ async fn scim_bulk_resolves_user_manager_cycles() {
     assert_eq!(ops[1]["bulkId"], "m2");
     let id1 = ops[0]["response"]["id"].as_str().unwrap();
     let id2 = ops[1]["response"]["id"].as_str().unwrap();
-    for (i, manager_id, location, expected_display) in [
-        (0, id2, ops[1]["location"].as_str().unwrap(), "bulkId:m2"),
-        (1, id1, ops[0]["location"].as_str().unwrap(), "bulkId:m1"),
+    for (i, manager_id, location) in [
+        (0, id2, ops[1]["location"].as_str().unwrap()),
+        (1, id1, ops[0]["location"].as_str().unwrap()),
     ] {
         let manager = &ops[i]["response"][ENTERPRISE_USER_SCHEMA]["manager"];
         assert_eq!(manager["value"], manager_id, "{ops:?}");
         assert_eq!(manager["$ref"], location, "{ops:?}");
-        assert_eq!(manager["displayName"], expected_display, "{manager:?}");
+        assert!(manager.get("displayName").is_none(), "{manager:?}");
         // Stored enterprise must be fully resolved (no bulkId: in references).
         let stored = repo
             .get_scim_user(ops[i]["response"]["id"].as_str().unwrap())
@@ -4953,7 +4950,7 @@ async fn assert_complex_replace_preserves_omitted(app: &Router) {
             (ENTERPRISE_USER_SCHEMA): {
                 "department": "Engineering",
                 "employeeNumber": "E1",
-                "manager": {"value": "manager-1", "displayName": "Alice"}
+                "manager": {"value": "manager-1"}
             }
         }),
         None,
@@ -4971,7 +4968,7 @@ async fn assert_complex_replace_preserves_omitted(app: &Router) {
                 "name": {"givenName": "Grace"},
                 (ENTERPRISE_USER_SCHEMA): {
                     "department": "Research",
-                    "manager": {"displayName": "Bob"}
+                    "manager": {"$ref": "/scim/v2/Users/manager-1"}
                 }
             }
         }]}),
@@ -4988,7 +4985,7 @@ async fn assert_complex_replace_preserves_omitted(app: &Router) {
         json!({
             "department": "Research",
             "employeeNumber": "E1",
-            "manager": {"value": "manager-1", "displayName": "Bob"}
+            "manager": {"value": "manager-1", "$ref": "/scim/v2/Users/manager-1"}
         })
     );
     assert_eq!(
@@ -5023,7 +5020,7 @@ async fn assert_complex_replace_preserves_omitted(app: &Router) {
         json!({
             "department": "Research",
             "employeeNumber": "E1",
-            "manager": {"value": "manager-1", "displayName": "Bob"},
+            "manager": {"value": "manager-1", "$ref": "/scim/v2/Users/manager-1"},
             "organization": "Research Labs"
         })
     );
@@ -5059,7 +5056,7 @@ async fn assert_complex_replace_preserves_omitted(app: &Router) {
 }
 
 #[tokio::test]
-async fn scim_patch_replace_preserves_omitted_complex_subattributes() {
+async fn scim_patch_replace_preserves_omitted_name_and_manager_subattributes() {
     let (app, repo, path) = setup_with_store().await;
     assert_complex_replace_preserves_omitted(&app).await;
     drop((app, repo));
@@ -5067,7 +5064,7 @@ async fn scim_patch_replace_preserves_omitted_complex_subattributes() {
 }
 
 #[tokio::test]
-async fn sql_scim_patch_replace_preserves_omitted_complex_subattributes() {
+async fn sql_scim_patch_replace_preserves_omitted_name_and_manager_subattributes() {
     let fixture = SqliteTestDb::setup().await;
     let repo = fixture.repo.clone();
     repo.create_realm(
@@ -5085,7 +5082,7 @@ async fn sql_scim_patch_replace_preserves_omitted_complex_subattributes() {
 }
 
 #[tokio::test]
-async fn scim_pathless_user_patch_combines_core_and_extension_attributes() {
+async fn scim_pathless_user_patch_combines_core_manager_and_extension_attributes() {
     use serde_json::{Value, json};
 
     let mut schema = custom_schema(CUSTOM_URN, "Profile", "label");
@@ -5102,7 +5099,7 @@ async fn scim_pathless_user_patch_combines_core_and_extension_attributes() {
             (ENTERPRISE_USER_SCHEMA): {
                 "department": "Engineering",
                 "costCenter": "42",
-                "manager": {"value": "manager-1", "displayName": "Alice"}
+                "manager": {"value": "manager-1"}
             },
             (CUSTOM_URN): {"label": "Ops", "region": "West"}
         }),
@@ -5133,7 +5130,7 @@ async fn scim_pathless_user_patch_combines_core_and_extension_attributes() {
                 (ENTERPRISE_USER_SCHEMA): {
                     "department": "Engineering",
                     "costCenter": "42",
-                    "manager": {"value": "manager-1", "displayName": "Alice"}
+                    "manager": {"value": "manager-1"}
                 },
                 (CUSTOM_URN): {"label": "Platform", "region": "East"}
             }),
@@ -5144,7 +5141,7 @@ async fn scim_pathless_user_patch_combines_core_and_extension_attributes() {
                 "schemas": [CORE_USER_SCHEMA, ENTERPRISE_ALIAS, CUSTOM_ALIAS],
                 (ENTERPRISE_ALIAS): {
                     "Department": "Sales",
-                    "Manager": {"DisplayName": "Bob"}
+                    "Manager": {"$REF": "/scim/v2/Users/manager-1"}
                 },
                 (CUSTOM_URN): {"region": "Central"}
             }),
@@ -5152,7 +5149,7 @@ async fn scim_pathless_user_patch_combines_core_and_extension_attributes() {
                 (ENTERPRISE_USER_SCHEMA): {
                     "department": "Sales",
                     "costCenter": "42",
-                    "manager": {"value": "manager-1", "displayName": "Bob"}
+                    "manager": {"value": "manager-1", "$ref": "/scim/v2/Users/manager-1"}
                 },
                 (CUSTOM_URN): {"label": "Platform", "region": "Central"}
             }),
@@ -5183,7 +5180,7 @@ async fn scim_pathless_user_patch_combines_core_and_extension_attributes() {
 }
 
 #[tokio::test]
-async fn scim_pathless_user_patch_rejects_invalid_mixed_values_atomically() {
+async fn scim_pathless_user_patch_rejects_invalid_mixed_manager_and_other_values_atomically() {
     use serde_json::{Value, json};
 
     let (app, repo, dir) = setup_custom_users(custom_schema(CUSTOM_URN, "Profile", "label")).await;
@@ -5223,7 +5220,7 @@ async fn scim_pathless_user_patch_rejects_invalid_mixed_values_atomically() {
         (
             ENTERPRISE_USER_SCHEMA,
             json!({"manager": {"value": "a", "Value": "b"}}),
-            "enterprise attribute names must be unique ignoring case",
+            "manager.value must be specified at most once (case-insensitively)",
         ),
         ("schemas", json!(["urn:example:unknown"]), UNSUPPORTED_ERROR),
         ("urn:example:unknown", json!({}), UNSUPPORTED_ERROR),
@@ -5620,7 +5617,218 @@ async fn version_test_get(app: &Router, path: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn scim_patch_path_comparison_keeps_canonical_names_and_bare_urn_distinctions() {
+async fn scim_enterprise_manager_discovery_describes_subattributes() {
+    let app = setup().await;
+    let schema =
+        version_test_get(&app, &format!("/scim/v2/Schemas/{ENTERPRISE_USER_SCHEMA}")).await;
+    let manager = schema["attributes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|attr| attr["name"] == "manager")
+        .unwrap();
+    assert_eq!(manager["type"], "complex");
+    assert_eq!(manager["required"], false);
+    assert_eq!(manager["multiValued"], false);
+    assert_eq!(manager["mutability"], "readWrite");
+    let subs = manager["subAttributes"].as_array().unwrap();
+    assert_eq!(subs.len(), 3);
+    for (name, ty, mutability) in [
+        ("value", "string", "readWrite"),
+        ("$ref", "reference", "readWrite"),
+        ("displayName", "string", "readOnly"),
+    ] {
+        let sub = subs.iter().find(|sub| sub["name"] == name).unwrap();
+        assert_eq!(sub["type"], ty);
+        assert_eq!(sub["mutability"], mutability);
+        assert_eq!(sub["required"], false);
+        assert_eq!(sub["multiValued"], false);
+        assert_eq!(sub["returned"], "default");
+        assert_eq!(sub["uniqueness"], "none");
+        if name == "$ref" {
+            assert_eq!(sub["referenceTypes"], serde_json::json!(["User"]));
+        } else {
+            assert_eq!(sub["caseExact"], name == "value");
+        }
+    }
+}
+
+#[tokio::test]
+async fn scim_enterprise_manager_post_and_put_validate_writable_fields_and_ignore_display_name() {
+    use serde_json::{Value, json};
+
+    let (app, repo, path) = setup_with_store().await;
+    let (_, created) = custom_user_request(
+        &app,
+        Method::POST,
+        "/scim/v2/Users",
+        json!({"realm": "corp", "userName": "report",
+               (ENTERPRISE_ALIAS): {"MANAGER": {"VALUE": "m1", "$REF": "/Users/m1", "DISPLAYNAME": 7}}}),
+        None,
+        StatusCode::CREATED,
+    )
+    .await;
+    let id = created["id"].as_str().unwrap();
+    let uri = format!("/scim/v2/Users/{id}");
+    let mut stored = repo.get_scim_user(id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.enterprise_json,
+        json!({"manager": {"value": "m1", "$ref": "/Users/m1"}})
+    );
+    assert_eq!(created[ENTERPRISE_USER_SCHEMA], stored.enterprise_json);
+
+    for extension in [
+        json!({"manager": []}),
+        json!({"manager": {"value": 7}}),
+        json!({"manager": {"$ref": "not a URI"}}),
+        json!({"manager": {"unknown": "x"}}),
+        json!({"manager": {"Value": "x", "value": "y"}}),
+        json!({"MANAGER": {}, "manager": {}}),
+    ] {
+        let data =
+            json!({"realm": "corp", "userName": "invalid", (ENTERPRISE_USER_SCHEMA): extension});
+        for (method, target) in [
+            (Method::POST, "/scim/v2/Users"),
+            (Method::PUT, uri.as_str()),
+        ] {
+            custom_user_request(
+                &app,
+                method,
+                target,
+                data.clone(),
+                None,
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        }
+    }
+    assert_eq!(
+        repo.list_scim_users(&"corp".into()).await.unwrap(),
+        vec![stored.clone()]
+    );
+
+    stored.enterprise_json["manager.displayName"] = json!("Trusted");
+    repo.update_scim_user(&stored).await.unwrap();
+    let (tag, _) =
+        custom_user_request(&app, Method::GET, &uri, Value::Null, None, StatusCode::OK).await;
+    let (_, put) = custom_user_request(
+        &app, Method::PUT, &uri,
+        json!({"realm": "corp", "userName": "report",
+               (ENTERPRISE_USER_SCHEMA): {"department": "Engineering", "Manager": {"value": "m2", "DisplayName": "Forged"}}}),
+        tag.as_deref(), StatusCode::OK,
+    ).await;
+    let expected =
+        json!({"department": "Engineering", "manager": {"value": "m2", "displayName": "Trusted"}});
+    assert_eq!(put[ENTERPRISE_USER_SCHEMA], expected);
+    assert_eq!(
+        repo.get_scim_user(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .enterprise_json,
+        expected
+    );
+    drop((app, repo));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn scim_enterprise_manager_legacy_projection_and_patch_preserve_data_and_versions() {
+    use serde_json::{Value, json};
+
+    let (app, repo, path) = setup_with_store().await;
+    let (_, created) = post_user(&app, r#"{"realm":"corp","userName":"legacy-report"}"#).await;
+    let id = created["id"].as_str().unwrap();
+    let uri = format!("/scim/v2/Users/{id}");
+    let mut stored = repo.get_scim_user(id).await.unwrap().unwrap();
+    stored.deprovisioned_at = Some(1050);
+    stored.enterprise_json = json!({
+        "department": "Research", "deprovisioned_at": 9999,
+        "Manager": {"Value": "m1", "DisplayName": "Trusted", "externalId": "hr-1"},
+        "manager.value": "obsolete", "MANAGER.$REF": "/Users/m1", "manager.displayName": "obsolete"
+    });
+    repo.update_scim_user(&stored).await.unwrap();
+    let (tag, projected) =
+        custom_user_request(&app, Method::GET, &uri, Value::Null, None, StatusCode::OK).await;
+    let mut expected = json!({"department": "Research", "manager": {
+        "value": "m1", "$ref": "/Users/m1", "displayName": "Trusted", "externalId": "hr-1"
+    }});
+    let projected_extension = |value: &Value| {
+        let mut value = value.clone();
+        value["deprovisioned_at"] = json!(1050);
+        value
+    };
+    assert_eq!(
+        projected[ENTERPRISE_USER_SCHEMA],
+        projected_extension(&expected)
+    );
+    assert_eq!(repo.get_scim_user(id).await.unwrap().unwrap(), stored);
+
+    let qualified = ENTERPRISE_USER_SCHEMA.to_ascii_uppercase();
+    let (same_tag, normalized) = custom_user_request(
+        &app, Method::PATCH, &uri,
+        json!({"Operations": [{"op": "replace", "path": format!("{qualified}:MaNaGeR.VaLuE"), "value": "m1"}]}),
+        tag.as_deref(), StatusCode::OK,
+    ).await;
+    assert_eq!((same_tag, normalized), (tag.clone(), projected));
+    assert_eq!(
+        repo.get_scim_user(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .enterprise_json,
+        expected
+    );
+
+    let (next_tag, patched) = custom_user_request(
+        &app,
+        Method::PATCH,
+        &uri,
+        json!({"Operations": [
+            {"op": "add", "path": "EnTeRpRiSe.MaNaGeR", "value": {"Value": "m2"}},
+            {"op": "remove", "path": format!("{qualified}:MANAGER.$REF")}
+        ]}),
+        tag.as_deref(),
+        StatusCode::OK,
+    )
+    .await;
+    expected["manager"]["value"] = json!("m2");
+    expected["manager"].as_object_mut().unwrap().remove("$ref");
+    assert_ne!(next_tag, tag);
+    assert_eq!(
+        patched[ENTERPRISE_USER_SCHEMA],
+        projected_extension(&expected)
+    );
+
+    for read_only in [
+        json!({"op": "add", "path": format!("{qualified}:MANAGER.DISPLAYNAME"), "value": "forged"}),
+        json!({"op": "remove", "path": "enterprise.manager.displayName"}),
+        json!({"op": "replace", "path": "enterprise.manager", "value": {"DISPLAYNAME": "forged"}}),
+        json!({"op": "replace", "value": {(ENTERPRISE_ALIAS): {"manager": {"displayName": "forged"}}}}),
+        json!({"op": "remove", "path": "enterprise.manager"}),
+        json!({"op": "remove", "path": ENTERPRISE_USER_SCHEMA}),
+    ] {
+        let (_, error) = custom_user_request(
+            &app, Method::PATCH, &uri,
+            json!({"Operations": [{"op": "replace", "path": "enterprise.manager.value", "value": "rolled back"}, read_only]}),
+            next_tag.as_deref(), StatusCode::BAD_REQUEST,
+        ).await;
+        assert_eq!(error["scimType"], "mutability");
+    }
+    assert_eq!(
+        custom_user_request(&app, Method::GET, &uri, Value::Null, None, StatusCode::OK).await,
+        (next_tag, patched)
+    );
+    let stored = repo.get_scim_user(id).await.unwrap().unwrap();
+    assert_eq!(stored.enterprise_json, expected);
+    assert_eq!(stored.deprovisioned_at, Some(1050));
+    assert_eq!(stored.realm_id, "corp");
+    drop((app, repo));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn scim_patch_manager_and_extension_paths_keep_canonical_names_and_bare_urn_distinctions() {
     use serde_json::{Value, json};
 
     let custom_urn = CUSTOM_DISCOVERY_URN;
@@ -5631,7 +5839,7 @@ async fn scim_patch_path_comparison_keeps_canonical_names_and_bare_urn_distincti
         "/scim/v2/Users",
         json!({
             "userName": "before", "externalId": "user-1",
-            (ENTERPRISE_USER_SCHEMA): {"department": "Sales", "manager": {"displayName": "Ada"}},
+            (ENTERPRISE_USER_SCHEMA): {"department": "Sales", "manager": {"value": "before"}},
             (custom_urn): {"label": "initial"}
         }),
         None,
@@ -5665,21 +5873,48 @@ async fn scim_patch_path_comparison_keeps_canonical_names_and_bare_urn_distincti
             {"op": "replace", "path": "uSeRnAmE", "value": "bulk"},
             {"op": "replace", "path": bare_enterprise, "value": {"costCenter": "C1"}},
             {"op": "replace", "path": format!("{qualified}:mAnAgEr.VaLuE"), "value": "bulkId:manager"},
+            {"op": "add", "path": "EnTeRpRiSe.mAnAgEr.$REF", "value": "bulkId:manager"},
             {"op": "replace", "path": "URN:EXAMPLE:Profile/Region%2fUnit", "value": {"label": "bare"}}
+        ]}},
+        {"method": "PATCH", "path": path, "data": {"Operations": [
+            {"op": "remove", "path": "enterprise.manager.$ref"},
+            {"op": "add", "path": format!("{qualified}:MANAGER"), "value": {"$REF": "bulkId:manager"}}
+        ]}},
+        {"method": "PATCH", "path": path, "data": {"Operations": [
+            {"op": "remove", "path": "enterprise.manager.value"},
+            {"op": "remove", "path": "enterprise.manager.displayName"}
         ]}}
     ]})).await;
     let operations = &bulk["Operations"];
     assert_eq!(operations[0]["status"], "201", "{bulk}");
     assert_eq!(operations[1]["status"], "200", "{bulk}");
+    assert_eq!(operations[2]["status"], "200", "{bulk}");
+    assert_eq!(operations[3]["status"], "400", "{bulk}");
+    assert_eq!(operations[3]["response"]["scimType"], "mutability");
     let (tag, stored) =
         custom_user_request(&app, Method::GET, &uri, Value::Null, None, StatusCode::OK).await;
     expected["userName"] = json!("bulk");
     expected[ENTERPRISE_USER_SCHEMA]["costCenter"] = json!("C1");
-    // This supported dotted path keeps its existing literal-key storage semantics.
-    expected[ENTERPRISE_USER_SCHEMA]["manager.value"] = operations[0]["response"]["id"].clone();
+    expected[ENTERPRISE_USER_SCHEMA]["manager"] = json!({
+        "value": operations[0]["response"]["id"], "$ref": operations[0]["location"]
+    });
     expected[custom_urn]["label"] = json!("bare");
     expected["meta"] = stored["meta"].clone();
     assert_eq!(stored, expected);
+    for operation in &operations.as_array().unwrap()[1..=2] {
+        assert_eq!(
+            operation["response"][ENTERPRISE_USER_SCHEMA],
+            expected[ENTERPRISE_USER_SCHEMA]
+        );
+    }
+    assert_eq!(
+        repo.get_scim_user(path.trim_start_matches("/Users/"))
+            .await
+            .unwrap()
+            .unwrap()
+            .enterprise_json,
+        expected[ENTERPRISE_USER_SCHEMA]
+    );
 
     for bare in [qualified, custom_urn.to_ascii_uppercase()] {
         let (_, error) = custom_user_request(

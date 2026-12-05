@@ -2,8 +2,8 @@ use super::custom::{self, Projection};
 use super::list::{
     Pagination, SearchQuery, SearchRequest, SortQuery, validate_collection_query_keys,
 };
-use super::patch_path;
 use super::write::{self, Condition, WriteError, WriteResult};
+use super::{enterprise, patch_path};
 use axum::{
     extract::{
         Extension, Path, Query, RawQuery, State,
@@ -181,8 +181,7 @@ pub(super) fn build_user<R: Repository>(
     mut req: CreateUser,
 ) -> QidResult<ScimUser> {
     super::complex::validate_user_complex(req.name.as_mut(), req.emails.as_mut())?;
-    super::complex::validate_enterprise(req.enterprise.as_ref())?;
-    let mut enterprise_json = req.enterprise.unwrap_or_else(|| serde_json::json!({}));
+    let mut enterprise_json = enterprise::prepare_write(req.enterprise, None)?;
     // The authoritative timestamp is server-owned: strip any client-supplied
     // marker so storage never persists a forged value. SCIM create never
     // stamps a deprovision.
@@ -296,10 +295,10 @@ fn replace_user_value<R: Repository>(
         req.external_id.or(existing.external_id)
     };
     super::complex::validate_user_complex(req.name.as_mut(), req.emails.as_mut())?;
-    super::complex::validate_enterprise(req.enterprise.as_ref())?;
     let mut emails_json = req.emails.unwrap_or(existing.emails_json);
     normalize_duplicate_email_primary(&mut emails_json);
-    let mut enterprise_json = req.enterprise.unwrap_or(existing.enterprise_json);
+    let mut enterprise_json =
+        enterprise::prepare_write(req.enterprise, Some(existing.enterprise_json))?;
     // Preserve the authoritative lifecycle timestamp, stripping any client-supplied marker.
     crate::response::strip_stored_enterprise_marker(&mut enterprise_json);
     let mut custom_attributes = existing.custom_attributes;
@@ -390,6 +389,7 @@ pub(crate) async fn patch_user_record<R: Repository>(
     // PATCH preserves stored directory ownership; enterprise edits stay informational.
     let result = write_user(state, id, expected, realm, move |current, _| {
         let mut user = current.clone();
+        enterprise::normalize_stored(&mut user.enterprise_json);
         let trusted_deprovisioned_at = user.deprovisioned_at;
         let schemas = custom::configured(state, &user.realm_id);
         let mut written = BTreeSet::new();
@@ -482,7 +482,7 @@ fn apply_user_patch<'a>(
     if filtered_add || path.contains('[') {
         return patch_email_selection(&mut user.emails_json, &op_name, path, add_selection, value);
     }
-    Ok(apply_user_attribute(user, &op_name, path, value, true)?)
+    apply_user_attribute(user, &op_name, path, value, true)
 }
 
 fn apply_user_attribute(
@@ -491,7 +491,7 @@ fn apply_user_attribute(
     path: &str,
     mut value: Option<serde_json::Value>,
     explicit_path: bool,
-) -> Result<(), QidError> {
+) -> WriteResult<()> {
     if explicit_path && let Some((key, ty)) = patch_path::name_subattribute(path) {
         let value = match (op_name, value) {
             ("add" | "replace", Some(value)) => {
@@ -499,7 +499,7 @@ fn apply_user_attribute(
                 Some(value)
             }
             ("remove", _) => None,
-            _ => return Err(super::unsupported_patch(op_name, path)),
+            _ => return Err(super::unsupported_patch(op_name, path).into()),
         };
         if let Some(name) = user.name_json.as_object_mut() {
             name.retain(|stored, _| !stored.eq_ignore_ascii_case(key));
@@ -509,7 +509,8 @@ fn apply_user_attribute(
         } else if value.is_some() {
             return Err(QidError::BadRequest {
                 message: "name must be an object".into(),
-            });
+            }
+            .into());
         }
         return Ok(());
     }
@@ -548,7 +549,7 @@ fn apply_user_attribute(
         && !exact_schema(super::CORE_USER_SCHEMA);
     let bad = matches!(value.as_ref(), Some(v) if reject_unsupported_user_extensions(v).is_err());
     if unsupported_urn_path || bad {
-        return Err(unsupported_schema_error());
+        return Err(unsupported_schema_error().into());
     }
     match (op_name, attribute) {
         ("add" | "replace", "userName") => user.user_name = string_value(value, "userName")?,
@@ -556,7 +557,7 @@ fn apply_user_attribute(
             let new_value = string_value(value, "externalId")?;
             if user.directory_provider_id.is_some() {
                 if user.external_id.as_deref() != Some(new_value.as_str()) {
-                    return Err(owned_external_id_conflict("changed"));
+                    return Err(owned_external_id_conflict("changed").into());
                 }
             } else {
                 user.external_id = Some(new_value);
@@ -582,18 +583,25 @@ fn apply_user_attribute(
                 enforce_email_primary(&mut user.emails_json);
             }
         }
-        ("replace", ENTERPRISE_USER_SCHEMA) | ("replace", "enterprise") => {
-            let value = value.unwrap_or(serde_json::json!({}));
-            super::complex::validate_enterprise(Some(&value))?;
-            merge_complex_replace(&mut user.enterprise_json, value, "enterprise")?;
-        }
-        ("add", ENTERPRISE_USER_SCHEMA) | ("add", "enterprise") => {
-            super::complex::validate_enterprise(value.as_ref())?;
-            merge_complex_add(&mut user.enterprise_json, value, "enterprise")?;
+        ("add" | "replace", ENTERPRISE_USER_SCHEMA | "enterprise") => {
+            let mut updates = enterprise::validate_extension_patch(value.unwrap_or(Value::Null))?;
+            if let Some(Value::Object(manager)) = updates.remove(enterprise::MANAGER) {
+                let target = user
+                    .enterprise_json
+                    .as_object_mut()
+                    .ok_or_else(|| super::complex::invalid("enterprise", "an object"))?;
+                enterprise::merge_manager(target, manager);
+            }
+            let updates = Value::Object(updates);
+            if op_name == "replace" {
+                merge_complex_replace(&mut user.enterprise_json, updates, "enterprise")?;
+            } else {
+                merge_complex_add(&mut user.enterprise_json, Some(updates), "enterprise")?;
+            }
         }
         ("remove", "externalId") => {
             if user.directory_provider_id.is_some() {
-                return Err(owned_external_id_conflict("removed"));
+                return Err(owned_external_id_conflict("removed").into());
             }
             user.external_id = None;
         }
@@ -601,10 +609,13 @@ fn apply_user_attribute(
         ("remove", "name") => user.name_json = serde_json::json!({}),
         ("remove", "emails") => user.emails_json = serde_json::json!([]),
         ("remove", ENTERPRISE_USER_SCHEMA) | ("remove", "enterprise") => {
+            if enterprise::has_display_name(&user.enterprise_json) {
+                return Err(enterprise::READ_ONLY);
+            }
             user.enterprise_json = serde_json::json!({});
         }
         _ if explicit_path => apply_enterprise_patch(user, op_name, path, value)?,
-        _ => return Err(super::unsupported_patch(op_name, path)),
+        _ => return Err(super::unsupported_patch(op_name, path).into()),
     }
     Ok(())
 }
@@ -835,16 +846,19 @@ fn apply_enterprise_patch(
     op_name: &str,
     path: &str,
     value: Option<serde_json::Value>,
-) -> Result<(), QidError> {
+) -> WriteResult<()> {
     let Some(attribute) = patch_path::enterprise_attribute(path) else {
-        return Err(super::unsupported_patch(op_name, path));
+        return Err(super::unsupported_patch(op_name, path).into());
     };
     let Some(object) = user.enterprise_json.as_object_mut() else {
         user.enterprise_json = serde_json::json!({});
         return apply_enterprise_patch(user, op_name, path, value);
     };
-    // Enterprise PATCH has historically addressed literal object keys here,
-    // including dotted suffixes. Compare the key without changing that shape.
+    if attribute.eq_ignore_ascii_case(enterprise::MANAGER)
+        || enterprise::manager_suffix(attribute).is_some()
+    {
+        return enterprise::patch_manager(object, op_name, attribute, value);
+    }
     let canonical = patch_path::canonical(
         attribute,
         &[
@@ -853,10 +867,6 @@ fn apply_enterprise_patch(
             "organization",
             "division",
             "department",
-            "manager",
-            "manager.value",
-            "manager.$ref",
-            "manager.displayName",
         ],
     );
     let preferred = canonical.unwrap_or(attribute);
@@ -883,7 +893,7 @@ fn apply_enterprise_patch(
         "remove" => {
             object.remove(&existing);
         }
-        _ => return Err(super::unsupported_patch(op_name, path)),
+        _ => return Err(super::unsupported_patch(op_name, path).into()),
     }
     Ok(())
 }

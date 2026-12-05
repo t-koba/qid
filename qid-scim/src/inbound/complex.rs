@@ -8,7 +8,7 @@ use super::schemas::{EMAIL_SUBATTRIBUTES, MEMBER_SUBATTRIBUTES, NAME_SUBATTRIBUT
 use qid_core::error::QidError;
 use serde_json::Value;
 
-fn invalid(attribute: &str, expected: &str) -> QidError {
+pub(super) fn invalid(attribute: &str, expected: &str) -> QidError {
     QidError::BadRequest {
         message: format!("{attribute} must be {expected}"),
     }
@@ -38,7 +38,7 @@ pub(crate) fn validate_group_complex(members: Option<&mut Value>) -> Result<(), 
 
 /// Validate names case-insensitively against the advertised table, reject
 /// duplicate aliases, and store each key using its canonical schema spelling.
-fn normalize_subattributes(
+pub(super) fn normalize_subattributes(
     value: &mut Value,
     attribute: &str,
     table: &[(&str, &str)],
@@ -78,6 +78,7 @@ pub(super) fn validate_subattribute(
 ) -> Result<(), QidError> {
     let (valid, expected) = match ty {
         "boolean" => (value.is_boolean(), "a boolean"),
+        "reference" => (super::custom::valid_scalar(ty, value), "a URI reference"),
         _ => (value.is_string(), "a string"),
     };
     if !valid {
@@ -104,17 +105,6 @@ pub(crate) fn validate_emails(value: &mut Value) -> Result<(), QidError> {
 
 pub(super) fn validate_email(value: &mut Value) -> Result<(), QidError> {
     normalize_subattributes(value, "emails", &EMAIL_SUBATTRIBUTES)
-}
-
-/// The `enterprise` extension is an object; a sequence would be stored as it
-/// arrived instead of the advertised shape.
-pub(crate) fn validate_enterprise(enterprise: Option<&Value>) -> Result<(), QidError> {
-    if let Some(enterprise) = enterprise
-        && !enterprise.is_object()
-    {
-        return Err(invalid("enterprise", "an object"));
-    }
-    Ok(())
 }
 
 /// The `members` container is an array of member objects.

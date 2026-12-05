@@ -13,8 +13,9 @@ use crate::{
     ENTERPRISE_USER_SCHEMA,
     inbound::{
         custom::Projection,
+        enterprise,
         groups::build_group,
-        normalize_scim_attributes, parse_create_group, parse_create_user, patch_path,
+        parse_create_group, parse_create_user, patch_path,
         users::{build_user, publish_user_write},
     },
     response::scim_group,
@@ -110,12 +111,18 @@ fn visit_references<'a>(
                 } else if patch_path::enterprise_container(&path) {
                     visit_manager(value, &mut lookup);
                 } else if let Some(attribute) = patch_path::enterprise_attribute(&path) {
-                    if attribute.eq_ignore_ascii_case("manager") {
+                    if attribute.eq_ignore_ascii_case(enterprise::MANAGER) {
                         manager_fields(value, &mut lookup);
-                    } else if attribute.eq_ignore_ascii_case("manager.value") {
-                        substitute(value, Some(Resource::User), false, &mut lookup);
-                    } else if attribute.eq_ignore_ascii_case("manager.$ref") {
-                        substitute(value, Some(Resource::User), true, &mut lookup);
+                    } else {
+                        match enterprise::subattribute(attribute) {
+                            Some(("value", _)) => {
+                                substitute(value, Some(Resource::User), false, &mut lookup)
+                            }
+                            Some(("$ref", _)) => {
+                                substitute(value, Some(Resource::User), true, &mut lookup)
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -202,7 +209,7 @@ fn visit_manager<'a>(
     extension: &mut Value,
     lookup: &mut impl FnMut(&str, Option<Resource>) -> Option<&'a str>,
 ) {
-    for manager in fields(extension, "manager") {
+    for manager in fields(extension, enterprise::MANAGER) {
         manager_fields(manager, lookup);
     }
 }
@@ -519,9 +526,6 @@ impl Prepared {
                 let mut req = parse_create_user(data)?;
                 if let Some(realm) = realm {
                     req.realm = Some(realm.to_owned());
-                }
-                if let Some(enterprise) = &mut req.enterprise {
-                    normalize_scim_attributes(enterprise, &["manager"], "enterprise")?;
                 }
                 let projection = Projection::for_write(&req.custom);
                 Ok(Self::User(build_user(state, id, req)?, projection))

@@ -626,6 +626,29 @@ remains primary and every other email is set to `primary:false`; an operation
 with no `primary:true` does not trigger that normalization. The PATCH is atomic,
 and required attributes are checked on the final result.
 
+### Enterprise User manager
+
+The Enterprise User extension's optional `manager` is a single object with
+optional `value` (the manager User's ID, case-sensitive per RFC 7643 erratum
+8472), `$ref` (a URI reference to that User), and `displayName` (a read-only
+string). Manager and subattribute names are
+case-insensitive on input and use canonical spelling in storage and responses.
+Send the nested object on POST and PUT; client-supplied `displayName` is ignored
+and PUT retains any stored display name. `$ref` is validated as a URI reference,
+not dereferenced.
+
+PATCH accepts `enterprise.manager`, `enterprise.manager.value`, and
+`enterprise.manager.$ref`, with case-insensitive path matching. Replace the
+`enterprise.` prefix with the full Enterprise User URN followed by `:` to use
+a qualified path. PATCH `add` and `replace` of the manager object
+update only the supplied subattributes. Attempts to set or remove
+`manager.displayName`, including removing a parent that contains it, return
+HTTP 400 with `scimType: mutability` and leave the resource unchanged. In Bulk,
+`bulkId` works in the manager object's `value` and `$ref` fields as well as in
+PATCH operations targeting those subattributes. Responses fold legacy dotted
+keys into `manager` without duplicates, preferring explicitly stored nested
+values. Subsequent writes store the canonical nested object.
+
 ### PATCH value paths
 
 Direct PATCH and Bulk PATCH accept one simple `eq` selector in these paths:

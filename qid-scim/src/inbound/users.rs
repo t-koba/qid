@@ -145,9 +145,9 @@ pub(crate) async fn create_user<R: Repository>(
 
 pub(crate) async fn create_user_record<R: Repository>(
     state: &SharedState<R>,
-    req: CreateUser,
+    mut req: CreateUser,
 ) -> QidResult<ScimUser> {
-    super::complex::validate_user_complex(req.name.as_ref(), req.emails.as_ref())?;
+    super::complex::validate_user_complex(req.name.as_mut(), req.emails.as_mut())?;
     super::complex::validate_enterprise(req.enterprise.as_ref())?;
     let mut enterprise_json = req.enterprise.unwrap_or_else(|| serde_json::json!({}));
     // The authoritative timestamp is server-owned: strip any client-supplied
@@ -241,7 +241,7 @@ pub(crate) async fn replace_user<R: Repository>(
 fn replace_user_value<R: Repository>(
     state: &SharedState<R>,
     existing: ScimUser,
-    req: CreateUser,
+    mut req: CreateUser,
 ) -> QidResult<ScimUser> {
     // PUT preserves provider-owned raw-DN externalId; only identical round-trips are allowed.
     if existing.directory_provider_id.is_some()
@@ -255,7 +255,7 @@ fn replace_user_value<R: Repository>(
     } else {
         req.external_id.or(existing.external_id)
     };
-    super::complex::validate_user_complex(req.name.as_ref(), req.emails.as_ref())?;
+    super::complex::validate_user_complex(req.name.as_mut(), req.emails.as_mut())?;
     super::complex::validate_enterprise(req.enterprise.as_ref())?;
     let mut emails_json = req.emails.unwrap_or(existing.emails_json);
     normalize_duplicate_email_primary(&mut emails_json);
@@ -446,11 +446,11 @@ fn apply_user_attribute(
     user: &mut ScimUser,
     op_name: &str,
     path: &str,
-    value: Option<serde_json::Value>,
+    mut value: Option<serde_json::Value>,
     explicit_path: bool,
 ) -> Result<(), QidError> {
-    // The advertised complex containers are checked before they are stored.
-    match (path, value.as_ref()) {
+    // Canonicalize the advertised complex containers before storing them.
+    match (path, value.as_mut()) {
         ("name", Some(value)) => super::complex::validate_name(value)?,
         ("emails", Some(value)) => super::complex::validate_emails(value)?,
         _ => {}
@@ -578,7 +578,7 @@ fn patch_email_selection(
             "SCIM PATCH add value path matched more than one email record",
         ));
     }
-    let value = value.unwrap_or(Value::Null);
+    let mut value = value.unwrap_or(Value::Null);
     let sets_primary = if let Some((key, ty)) = selection.subattribute {
         super::complex::validate_subattribute(ty, &value, "emails", key).map_err(|err| {
             if add {
@@ -589,7 +589,7 @@ fn patch_email_selection(
         })?;
         key == "primary" && value.as_bool() == Some(true)
     } else {
-        super::complex::validate_email(&value)?;
+        super::complex::validate_email(&mut value)?;
         email_is_primary(&value)
     };
     let mut last_match = first.0;

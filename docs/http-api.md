@@ -505,6 +505,10 @@ preserved `emails` array contains multiple `primary:true` entries, the last in
 array order remains primary and the others are set to `primary:false`. Arrays
 with zero or one primary entry retain their other values. Bulk User create and
 PUT use the same rule; qid assigns no primary when none is marked.
+For nested `name` and `emails` values on User POST, PUT, PATCH, and Bulk writes,
+subattribute names are case-insensitive and accepted keys are stored and
+returned using their canonical schema spelling. Unsupported names, duplicate
+case-insensitive aliases, and values of the wrong type are rejected.
 
 `/Schemas` and the User entry in `/ResourceTypes` include Enterprise User and
 any [custom User extensions configured for the authenticated realm](configuration.md#scim-custom-user-schemas).

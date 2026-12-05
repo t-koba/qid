@@ -14,10 +14,10 @@ fn invalid(attribute: &str, expected: &str) -> QidError {
     }
 }
 
-/// Validate the supplied complex containers of a User write.
+/// Validate and canonicalize the supplied complex containers of a User write.
 pub(crate) fn validate_user_complex(
-    name: Option<&Value>,
-    emails: Option<&Value>,
+    name: Option<&mut Value>,
+    emails: Option<&mut Value>,
 ) -> Result<(), QidError> {
     if let Some(name) = name {
         validate_name(name)?;
@@ -36,26 +36,37 @@ pub(crate) fn validate_group_complex(members: Option<&mut Value>) -> Result<(), 
     Ok(())
 }
 
-/// Check a complex container against the advertised attribute table. A name
-/// the table does not advertise is rejected, so the advertised schema stays
-/// the only vocabulary a write may use.
-fn validate_subattributes(
-    value: &Value,
+/// Validate names case-insensitively against the advertised table, reject
+/// duplicate aliases, and store each key using its canonical schema spelling.
+fn normalize_subattributes(
+    value: &mut Value,
     attribute: &str,
     table: &[(&str, &str)],
 ) -> Result<(), QidError> {
     let Some(object) = value.as_object() else {
         return Err(invalid(attribute, "an object"));
     };
-    for (key, item) in object {
-        let Some((_, ty)) = table.iter().find(|(name, _)| *name == key) else {
+    let mut canonical = serde_json::Map::new();
+    for (name, item) in object {
+        let Some((canonical_name, ty)) = table
+            .iter()
+            .find(|(supported, _)| name.eq_ignore_ascii_case(supported))
+        else {
             return Err(invalid(
-                &format!("{attribute}.{key}"),
+                &format!("{attribute}.{name}"),
                 "an advertised attribute",
             ));
         };
-        validate_subattribute(ty, item, attribute, key)?;
+        if canonical.contains_key(*canonical_name) {
+            return Err(invalid(
+                &format!("{attribute}.{canonical_name}"),
+                "specified at most once (case-insensitively)",
+            ));
+        }
+        validate_subattribute(ty, item, attribute, canonical_name)?;
+        canonical.insert((*canonical_name).to_owned(), item.clone());
     }
+    *value = Value::Object(canonical);
     Ok(())
 }
 
@@ -76,13 +87,13 @@ pub(super) fn validate_subattribute(
 }
 
 /// The `name` container holds the advertised string subattributes.
-pub(crate) fn validate_name(value: &Value) -> Result<(), QidError> {
-    validate_subattributes(value, "name", &NAME_SUBATTRIBUTES)
+pub(crate) fn validate_name(value: &mut Value) -> Result<(), QidError> {
+    normalize_subattributes(value, "name", &NAME_SUBATTRIBUTES)
 }
 
 /// The `emails` container is an array of the advertised email subattributes.
-pub(crate) fn validate_emails(value: &Value) -> Result<(), QidError> {
-    let Some(items) = value.as_array() else {
+pub(crate) fn validate_emails(value: &mut Value) -> Result<(), QidError> {
+    let Some(items) = value.as_array_mut() else {
         return Err(invalid("emails", "an array"));
     };
     for item in items {
@@ -91,8 +102,8 @@ pub(crate) fn validate_emails(value: &Value) -> Result<(), QidError> {
     Ok(())
 }
 
-pub(super) fn validate_email(value: &Value) -> Result<(), QidError> {
-    validate_subattributes(value, "emails", &EMAIL_SUBATTRIBUTES)
+pub(super) fn validate_email(value: &mut Value) -> Result<(), QidError> {
+    normalize_subattributes(value, "emails", &EMAIL_SUBATTRIBUTES)
 }
 
 /// The `enterprise` extension is an object; a sequence would be stored as it
@@ -120,29 +131,5 @@ pub(crate) fn validate_members(value: &mut Value) -> Result<(), QidError> {
 /// Accept case-insensitive names from the advertised member schema and store
 /// their canonical spellings. PATCH `add` accepts one member or a list.
 pub(crate) fn validate_member(value: &mut Value) -> Result<(), QidError> {
-    let Some(object) = value.as_object() else {
-        return Err(invalid("members", "an object"));
-    };
-    let mut canonical = serde_json::Map::new();
-    for (name, item) in object {
-        let Some((canonical_name, ty)) = MEMBER_SUBATTRIBUTES
-            .iter()
-            .find(|(supported, _)| name.eq_ignore_ascii_case(supported))
-        else {
-            return Err(invalid(
-                &format!("members.{name}"),
-                "an advertised attribute",
-            ));
-        };
-        if canonical.contains_key(*canonical_name) {
-            return Err(invalid(
-                &format!("members.{canonical_name}"),
-                "specified at most once (case-insensitively)",
-            ));
-        }
-        validate_subattribute(ty, item, "members", canonical_name)?;
-        canonical.insert((*canonical_name).to_owned(), item.clone());
-    }
-    *value = Value::Object(canonical);
-    Ok(())
+    normalize_subattributes(value, "members", &MEMBER_SUBATTRIBUTES)
 }

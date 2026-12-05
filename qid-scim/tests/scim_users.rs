@@ -649,6 +649,122 @@ async fn scim_group_member_field_names_are_case_insensitive_and_canonicalized() 
 }
 
 #[tokio::test]
+async fn scim_user_nested_subattribute_names_are_case_insensitive_and_canonicalized() {
+    use serde_json::json;
+
+    let app = setup().await;
+    let create = realm_request(
+        &app,
+        Method::POST,
+        "Users",
+        "corp",
+        json!({
+            "userName": "case-names@example.test",
+            "name": { "GivenName": "Ada", "FAMILYNAME": "Lovelace" },
+            "emails": [{ "VALUE": "ada@example.test", "TYPE": "work", "PRIMARY": true }]
+        }),
+    )
+    .await;
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let created = response_json(create).await;
+    assert_eq!(
+        created["name"],
+        json!({ "givenName": "Ada", "familyName": "Lovelace" })
+    );
+    assert_eq!(
+        created["emails"],
+        json!([{ "value": "ada@example.test", "type": "work", "primary": true }])
+    );
+    let user_path = format!("Users/{}", created["id"].as_str().unwrap());
+
+    let put = realm_request(
+        &app,
+        Method::PUT,
+        &user_path,
+        "corp",
+        json!({
+            "userName": "case-names@example.test",
+            "name": { "mIdDlEnAmE": "Byron" },
+            "emails": [{ "VaLuE": "put@example.test", "Display": "Work" }]
+        }),
+    )
+    .await;
+    assert_eq!(put.status(), StatusCode::OK);
+    let replaced = response_json(put).await;
+    assert_eq!(replaced["name"], json!({ "middleName": "Byron" }));
+    assert_eq!(
+        replaced["emails"],
+        json!([{ "value": "put@example.test", "display": "Work" }])
+    );
+
+    let patch = realm_request(
+        &app,
+        Method::PATCH,
+        &user_path,
+        "corp",
+        json!({ "Operations": [{
+            "op": "replace",
+            "value": {
+                "name": { "FORMATTED": "Countess" },
+                "emails": [{ "vAlUe": "patch@example.test", "PRIMARY": true }]
+            }
+        }] }),
+    )
+    .await;
+    assert_eq!(patch.status(), StatusCode::OK);
+    let patched = response_json(patch).await;
+    assert_eq!(
+        patched["name"],
+        json!({ "middleName": "Byron", "formatted": "Countess" })
+    );
+    assert_eq!(
+        patched["emails"],
+        json!([{ "value": "patch@example.test", "primary": true }])
+    );
+
+    let bulk = version_test_bulk(
+        &app,
+        json!({ "Operations": [{
+            "method": "PATCH",
+            "path": format!("/{user_path}"),
+            "version": patched["meta"]["version"],
+            "data": { "Operations": [
+                { "op": "replace", "path": "name", "value": { "FAMILYNAME": "King" } },
+                { "op": "replace", "path": "emails", "value": [{ "VALUE": "bulk@example.test", "DISPLAY": "Office" }] }
+            ] }
+        }] }),
+    )
+    .await;
+    assert_eq!(bulk["Operations"][0]["status"], "200");
+    assert_eq!(
+        bulk["Operations"][0]["response"]["name"],
+        json!({
+            "middleName": "Byron",
+            "formatted": "Countess",
+            "familyName": "King"
+        })
+    );
+    assert_eq!(
+        bulk["Operations"][0]["response"]["emails"],
+        json!([{ "value": "bulk@example.test", "display": "Office" }])
+    );
+
+    for body in [
+        json!({
+            "userName": "duplicate-name-case@example.test",
+            "name": { "givenName": "Ada", "GIVENNAME": "Augusta" }
+        }),
+        json!({
+            "userName": "duplicate-email-case@example.test",
+            "emails": [{ "value": "one@example.test", "VALUE": "two@example.test" }]
+        }),
+    ] {
+        let duplicate = realm_request(&app, Method::POST, "Users", "corp", body).await;
+        assert_eq!(duplicate.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
 async fn scim_group_get_rejects_attribute_selection() {
     use serde_json::json;
 

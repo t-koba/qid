@@ -4,7 +4,7 @@
 //! `members` array with typed subattributes. A write that supplies another
 //! shape is a client error, not a value to store and normalize later.
 
-use super::schemas::{EMAIL_SUBATTRIBUTES, NAME_SUBATTRIBUTES};
+use super::schemas::{EMAIL_SUBATTRIBUTES, MEMBER_SUBATTRIBUTES, NAME_SUBATTRIBUTES};
 use qid_core::error::QidError;
 use serde_json::Value;
 
@@ -117,10 +117,8 @@ pub(crate) fn validate_members(value: &Value) -> Result<(), QidError> {
     Ok(())
 }
 
-/// A member is an object. PATCH `add` accepts one member or a list of them.
+/// A member uses only the advertised subattributes. PATCH `add` accepts one
+/// member or a list of them.
 pub(crate) fn validate_member(value: &Value) -> Result<(), QidError> {
-    if !value.is_object() {
-        return Err(invalid("members", "an array of objects"));
-    }
-    Ok(())
+    validate_subattributes(value, "members", &MEMBER_SUBATTRIBUTES)
 }

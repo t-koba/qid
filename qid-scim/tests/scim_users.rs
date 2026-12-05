@@ -523,6 +523,64 @@ async fn scim_group_can_be_created_patched_filtered_and_deleted() {
 }
 
 #[tokio::test]
+async fn scim_group_member_writes_reject_unadvertised_fields_and_wrong_types() {
+    use serde_json::json;
+
+    let app = setup().await;
+    let invalid_members = [json!([{ "value": 7 }]), json!([{ "display": "User" }])];
+    for members in &invalid_members {
+        let response = realm_request(
+            &app,
+            Method::POST,
+            "Groups",
+            "corp",
+            json!({ "displayName": "invalid-member", "members": members }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{members}");
+    }
+
+    let response = realm_request(
+        &app,
+        Method::POST,
+        "Groups",
+        "corp",
+        json!({ "displayName": "shape-check", "members": [{ "value": "user-1" }] }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = response_json(response).await;
+    let group_path = format!("Groups/{}", created["id"].as_str().unwrap());
+
+    for members in invalid_members {
+        let put = realm_request(
+            &app,
+            Method::PUT,
+            &group_path,
+            "corp",
+            json!({ "displayName": "shape-check-put", "members": members }),
+        )
+        .await;
+        assert_eq!(put.status(), StatusCode::BAD_REQUEST);
+
+        for op in ["replace", "add"] {
+            let patch = realm_request(
+                &app,
+                Method::PATCH,
+                &group_path,
+                "corp",
+                json!({ "Operations": [{ "op": op, "path": "members", "value": members }] }),
+            )
+            .await;
+            assert_eq!(patch.status(), StatusCode::BAD_REQUEST, "{op}: {members}");
+        }
+
+        let current = get_json(&app, &format!("/scim/v2/{group_path}"), Some("corp")).await;
+        assert_eq!(current, created, "invalid member write changed the Group");
+    }
+}
+
+#[tokio::test]
 async fn scim_group_get_rejects_attribute_selection() {
     use serde_json::json;
 

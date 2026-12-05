@@ -600,6 +600,64 @@ async fn scim_user_get_rejects_malformed_projection_keys() {
 }
 
 #[tokio::test]
+async fn scim_collection_get_rejects_malformed_filter_query_keys() {
+    use serde_json::json;
+
+    let app = setup().await;
+    for name in ["filter-target@example.test", "filter-other@example.test"] {
+        let response = realm_request(
+            &app,
+            Method::POST,
+            "Users",
+            "corp",
+            json!({ "userName": name }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+    for name in ["filter-target-group", "filter-other-group"] {
+        let response = realm_request(
+            &app,
+            Method::POST,
+            "Groups",
+            "corp",
+            json!({ "displayName": name }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    for uri in [
+        "/scim/v2/Users?realm=corp&filter%5B%5D=userName%20eq%20%22filter-target@example.test%22",
+        "/scim/v2/Users?realm=corp&filter.value=ignored",
+        "/scim/v2/Groups?realm=corp&filter%5B%5D=displayName%20eq%20%22filter-target-group%22",
+        "/scim/v2/Groups?realm=corp&filter.value=ignored",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+    }
+
+    let users = get_json(
+        &app,
+        "/scim/v2/Users?realm=corp&filter=userName%20eq%20%22filter-target@example.test%22&other=ignored",
+        None,
+    )
+    .await;
+    assert_eq!(users["totalResults"], 1);
+    let groups = get_json(
+        &app,
+        "/scim/v2/Groups?realm=corp&filter=displayName%20eq%20%22filter-target-group%22&other=ignored",
+        None,
+    )
+    .await;
+    assert_eq!(groups["totalResults"], 1);
+}
+
+#[tokio::test]
 async fn scim_group_member_writes_reject_unadvertised_fields_and_wrong_types() {
     use serde_json::json;
 

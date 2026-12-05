@@ -1,5 +1,5 @@
 use super::custom::projection_query_parameter;
-use super::list::{Pagination, SearchQuery, SearchRequest, SortQuery};
+use super::list::{Pagination, SearchQuery, SearchRequest, SortQuery, validate_filter_query_key};
 use super::write::{self, Condition, WriteError, WriteResult};
 use axum::{
     extract::{Extension, Path, Query, RawQuery, State},
@@ -29,6 +29,9 @@ pub(crate) async fn list_groups<R: Repository>(
     Query(sort): Query<SortQuery>,
     RawQuery(raw): RawQuery,
 ) -> Response {
+    if let Err(error) = validate_filter_query_key(raw.as_deref()) {
+        return qid_http::error_response(error);
+    }
     groups(
         &state,
         context,

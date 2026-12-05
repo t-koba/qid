@@ -33,6 +33,25 @@ pub(crate) struct SearchQuery {
     cursor: Option<String>,
 }
 
+/// Reject structured `filter` key variants that would otherwise become an unfiltered list.
+pub(super) fn validate_filter_query_key(query: Option<&str>) -> QidResult<()> {
+    let malformed =
+        url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()).any(|(name, _)| {
+            let base = name
+                .split(['[', '.', ']'])
+                .next()
+                .unwrap_or_default()
+                .trim();
+            base == "filter" && name != "filter"
+        });
+    if malformed {
+        return Err(QidError::BadRequest {
+            message: "malformed filter query parameter".into(),
+        });
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct SearchRequest {

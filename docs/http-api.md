@@ -695,9 +695,12 @@ malformed, or repeated.
 `POST <base>/Groups/.search` also rejects either field with HTTP 400.
 Omit both to get the default Group representation.
 
-List filters accept Boolean expressions over the supported predicates. Combine
-predicates with `and` and `or` (with spaces on both sides), group expressions
-with parentheses, and negate a parenthesized expression with `not (FILTER)`.
+List filters accept Boolean expressions over the supported predicates. On
+User and Group collection GETs, malformed structured spellings of the `filter`
+query key (such as `filter[]` or `filter.path`) return HTTP 400; unrelated
+query parameters remain ignored. Combine predicates with `and` and `or` (with
+spaces on both sides), group expressions with parentheses, and negate a
+parenthesized expression with `not (FILTER)`.
 Mixed `and` and `or` use precedence `not` >
 `and` > `or`. Attribute names, comparison operators, and logical tokens are
 case-insensitive. For example,

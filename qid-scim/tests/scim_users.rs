@@ -6088,6 +6088,44 @@ async fn scim_patch_value_path_rejects_invalid_or_missing_email_targets_atomical
     assert_eq!(get_json(&app, &path, None).await, created);
 }
 
+async fn patch_versioned_group(
+    app: &Router,
+    bulk: bool,
+    before: &serde_json::Value,
+    operations: serde_json::Value,
+    status: StatusCode,
+) -> serde_json::Value {
+    let path = format!("/Groups/{}", before["id"].as_str().unwrap());
+    let data = serde_json::json!({"Operations": operations});
+    let version = before["meta"]["version"].as_str().unwrap();
+    if bulk {
+        let mut result = version_test_bulk(
+            app,
+            serde_json::json!({"Operations": [{
+                "method": "PATCH", "path": path, "version": version, "data": data
+            }]}),
+        )
+        .await;
+        let op = &mut result["Operations"][0];
+        assert_eq!(op["status"], status.as_str(), "{op}");
+        op["response"].take()
+    } else {
+        let (tag, body) = custom_user_request(
+            app,
+            Method::PATCH,
+            &format!("/scim/v2{path}"),
+            data,
+            Some(version),
+            status,
+        )
+        .await;
+        if status == StatusCode::OK {
+            assert_eq!(tag.as_deref(), body["meta"]["version"].as_str());
+        }
+        body
+    }
+}
+
 #[tokio::test]
 async fn scim_patch_value_path_adds_group_member_type_direct_and_bulk() {
     use serde_json::{Value, json};
@@ -6119,28 +6157,7 @@ async fn scim_patch_value_path_adds_group_member_type_direct_and_bulk() {
         let path = format!("/Groups/{}", created["id"].as_str().unwrap());
         let uri = format!("/scim/v2{path}");
         let patch = async |app: &Router, before: &Value, operations: Value, status: StatusCode| {
-            let data = json!({"Operations": operations});
-            let version = before["meta"]["version"].as_str().unwrap();
-            if bulk {
-                let mut result = version_test_bulk(
-                    app,
-                    json!({"Operations": [{
-                        "method": "PATCH", "path": path, "version": version, "data": data
-                    }]}),
-                )
-                .await;
-                let op = &mut result["Operations"][0];
-                assert_eq!(op["status"], status.as_str(), "{op}");
-                op["response"].take()
-            } else {
-                let (tag, body) =
-                    custom_user_request(app, Method::PATCH, &uri, data, Some(version), status)
-                        .await;
-                if status == StatusCode::OK {
-                    assert_eq!(tag.as_deref(), body["meta"]["version"].as_str());
-                }
-                body
-            }
+            patch_versioned_group(app, bulk, before, operations, status).await
         };
         let add = json!({"op": "add", "path": "members", "value": {"value": "Maße"}});
         let added = patch(&app, &created, json!([add, set]), StatusCode::OK).await;
@@ -6229,6 +6246,132 @@ async fn scim_patch_value_path_adds_group_member_type_direct_and_bulk() {
 }
 
 #[tokio::test]
+async fn scim_patch_value_path_replaces_group_member_type_direct_and_bulk() {
+    use serde_json::{Value, json};
+
+    let (app, repo, store) = setup_with_store().await;
+    let foreign = app
+        .clone()
+        .layer(axum::Extension(qid_scim::ScimRequestContext {
+            realm_id: "other".into(),
+        }));
+    let app = app.layer(axum::Extension(qid_scim::ScimRequestContext {
+        realm_id: "corp".into(),
+    }));
+    let target = r#"MEMBERS[VALUE eq "MASSE"].TYPE"#;
+    let edit = json!({"op": "Replace", "path": target, "value": "gRoUp"});
+    let undo = json!({"op": "replace", "path": target, "value": "User"});
+    for bulk in [false, true] {
+        let (_, created) = custom_user_request(
+            &app,
+            Method::POST,
+            "/scim/v2/Groups",
+            json!({"displayName": format!("filtered-replace-{bulk}"), "members": [
+                {"value": "Maße", "type": "User"}, {"value": "keep", "type": "User"}, {"value": "Masse"}
+            ]}),
+            None,
+            StatusCode::CREATED,
+        )
+        .await;
+        let uri = format!("/scim/v2/Groups/{}", created["id"].as_str().unwrap());
+        let patch = async |app: &Router, before: &Value, operations: Value, status: StatusCode| {
+            patch_versioned_group(app, bulk, before, operations, status).await
+        };
+        let updated = patch(&app, &created, json!([edit]), StatusCode::OK).await;
+        assert_eq!(
+            updated["members"],
+            json!([
+                {"value": "Maße", "type": "gRoUp"}, {"value": "keep", "type": "User"},
+                {"value": "Masse", "type": "gRoUp"}
+            ])
+        );
+        assert_ne!(updated["meta"]["version"], created["meta"]["version"]);
+        assert_eq!(get_json(&app, &uri, None).await, updated);
+
+        for (path, value, scim_type) in [
+            (
+                r#"members[value eq "absent"].type"#,
+                Some(json!("User")),
+                "noTarget",
+            ),
+            (
+                r#"members[value eq "absent"].value"#,
+                Some(json!("other")),
+                "noTarget",
+            ),
+            (
+                r#"members[value eq "MASSE"].value"#,
+                Some(json!("other")),
+                "mutability",
+            ),
+            (
+                r#"members[value eq "MASSE"]"#,
+                Some(json!({"value": "other"})),
+                "invalidPath",
+            ),
+            (
+                r#"members[value eq "absent"]"#,
+                Some(json!({"value": "other"})),
+                "invalidPath",
+            ),
+            (r#"members[value eq "MASSE"].display"#, None, "invalidPath"),
+            (
+                r#"members[type eq "User"].type"#,
+                Some(json!("Group")),
+                "invalidPath",
+            ),
+            (
+                "members[value eq true].type",
+                Some(json!("User")),
+                "invalidPath",
+            ),
+            (target, Some(json!("Device")), "invalidValue"),
+            (target, Some(json!(true)), "invalidValue"),
+            (target, Some(Value::Null), "invalidValue"),
+            (target, None, "invalidValue"),
+        ] {
+            let mut invalid = json!({"op": "replace", "path": path});
+            if let Some(value) = value {
+                invalid["value"] = value;
+            }
+            let error = patch(
+                &app,
+                &updated,
+                json!([undo, invalid]),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+            assert_eq!(error["scimType"], scim_type, "Bulk={bulk}: {invalid}");
+            assert_eq!(
+                get_json(&app, &uri, None).await,
+                updated,
+                "Bulk={bulk}: {invalid}"
+            );
+        }
+
+        // An idempotent replacement must succeed even if the repository cannot save.
+        let tmp = store.with_extension("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert_eq!(
+            patch(&app, &updated, json!([edit]), StatusCode::OK).await,
+            updated
+        );
+        std::fs::remove_dir(tmp).unwrap();
+        patch(
+            &app,
+            &created,
+            json!([edit]),
+            StatusCode::PRECONDITION_FAILED,
+        )
+        .await;
+        patch(&foreign, &updated, json!([edit]), StatusCode::NOT_FOUND).await;
+        assert_eq!(get_json(&app, &uri, None).await, updated);
+    }
+    drop((app, foreign, repo));
+    std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn scim_patch_value_path_removes_only_whole_group_members() {
     use serde_json::json;
 
@@ -6240,120 +6383,12 @@ async fn scim_patch_value_path_removes_only_whole_group_members() {
     let created = response_json(response).await;
     let id = created["id"].as_str().unwrap();
     let path = format!("Groups/{id}");
-    for (op, path_suffix) in [
-        ("replace", ""),
-        ("replace", ".value"),
-        ("replace", ".type"),
-        ("remove", ".value"),
-        ("remove", ".type"),
+    for invalid in [
+        r#"members[value eq "match"].value"#,
+        r#"members[value eq "match"].type"#,
+        r#"members[display eq "match"]"#,
+        "members[value eq true]",
     ] {
-        let selector = format!(r#"members[value eq "match"]{path_suffix}"#);
-        let value = if path_suffix.is_empty() {
-            json!({"value": "other"})
-        } else {
-            json!("other")
-        };
-        let edits = json!({"Operations": [{"op": op, "path": selector, "value": value}]});
-        let response = realm_request(&app, Method::PATCH, &path, "corp", edits.clone()).await;
-        assert_eq!(
-            response.status(),
-            StatusCode::BAD_REQUEST,
-            "{op} {selector}"
-        );
-        let error = response_json(response).await;
-        if op == "replace" && path_suffix == ".value" {
-            assert_eq!(error["scimType"], "mutability", "{op} {selector}");
-            // A rejected operation after a valid edit must roll back for both
-            // direct and Bulk PATCH, including the resource version.
-            let atomic_edits = json!({"Operations": [
-                {"op": "replace", "path": "displayName", "value": "must-not-stick"},
-                {"op": op, "path": selector, "value": value}
-            ]});
-            let response =
-                realm_request(&app, Method::PATCH, &path, "corp", atomic_edits.clone()).await;
-            assert_eq!(
-                response.status(),
-                StatusCode::BAD_REQUEST,
-                "{op} {selector}"
-            );
-            assert_eq!(response_json(response).await, error);
-            let current = realm_request(&app, Method::GET, &path, "corp", json!({})).await;
-            assert_eq!(current.status(), StatusCode::OK);
-            assert_eq!(response_json(current).await, created);
-
-            let bulk = version_test_bulk(
-                &app,
-                json!({"Operations": [{
-                    "method": "PATCH",
-                    "path": format!("/{path}"),
-                    "version": created["meta"]["version"],
-                    "data": atomic_edits
-                }]}),
-            )
-            .await;
-            assert_eq!(bulk["Operations"][0]["status"], "400");
-            assert_eq!(bulk["Operations"][0]["response"], error);
-            let current = realm_request(&app, Method::GET, &path, "corp", json!({})).await;
-            assert_eq!(current.status(), StatusCode::OK);
-            assert_eq!(response_json(current).await, created);
-        }
-    }
-    for path_suffix in ["", ".value"] {
-        let selector = format!(r#"members[value eq "absent"]{path_suffix}"#);
-        let value = if path_suffix.is_empty() {
-            json!({"value": "other"})
-        } else {
-            json!("other")
-        };
-        let edits = json!({"Operations": [{
-            "op": "replace", "path": selector.clone(), "value": value.clone()
-        }]});
-        let response = realm_request(&app, Method::PATCH, &path, "corp", edits).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{selector}");
-        assert_eq!(
-            response_json(response).await["scimType"],
-            "noTarget",
-            "{selector}"
-        );
-
-        let atomic_edits = json!({"Operations": [
-            {"op": "replace", "path": "displayName", "value": "must-not-stick"},
-            {"op": "replace", "path": selector.clone(), "value": value}
-        ]});
-        let response =
-            realm_request(&app, Method::PATCH, &path, "corp", atomic_edits.clone()).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{selector}");
-        assert_eq!(
-            response_json(response).await["scimType"],
-            "noTarget",
-            "{selector}"
-        );
-
-        let current = realm_request(&app, Method::GET, &path, "corp", json!({})).await;
-        assert_eq!(current.status(), StatusCode::OK);
-        assert_eq!(response_json(current).await, created);
-
-        let bulk = version_test_bulk(
-            &app,
-            json!({"Operations": [{
-                "method": "PATCH",
-                "path": format!("/{path}"),
-                "version": created["meta"]["version"],
-                "data": atomic_edits
-            }]}),
-        )
-        .await;
-        assert_eq!(bulk["Operations"][0]["status"], "400", "{selector}");
-        assert_eq!(
-            bulk["Operations"][0]["response"]["scimType"], "noTarget",
-            "{selector}"
-        );
-        let current = realm_request(&app, Method::GET, &path, "corp", json!({})).await;
-        assert_eq!(current.status(), StatusCode::OK);
-        assert_eq!(response_json(current).await, created);
-    }
-
-    for invalid in [r#"members[display eq "match"]"#, "members[value eq true]"] {
         let response = realm_request(
             &app,
             Method::PATCH,

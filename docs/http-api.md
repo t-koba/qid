@@ -639,17 +639,18 @@ Direct PATCH and Bulk PATCH accept one simple `eq` selector in these paths:
   or `Group`). Member keys on writes are case-insensitive and stored with
   canonical spellings. Unknown keys, duplicate case-insensitive aliases, and
   non-string values are rejected.
-  - Filtered `add` supports only `members[value eq "user-id"].type` and
-    requires exactly one existing member. It sets or overwrites `type` with
-    `User` or `Group` (case-insensitive); it never adds a member. `members.value`
-    is immutable: `add` on `members[value eq "user-id"].value` returns
-    `scimType: "mutability"`. To change a member's `value`, remove the selected
-    whole member and add the replacement with collection-level `add` in the
-    same PATCH.
+  - Filtered `add` and `replace` support `members[value eq "user-id"].type`.
+    Both set or overwrite `type` with `User` or `Group` (case-insensitive)
+    without adding members. `add` requires exactly one matching member;
+    `replace` updates every matching member.
   - Filtered `remove` supports only whole matching member records, without a
-    suffix. Filtered `replace` is unsupported: no matching member returns
-    `scimType: "noTarget"`, while replacing `.value` on a matching member returns
-    `scimType: "mutability"`.
+    suffix. Filtered `add` and `replace` reject whole-record paths, unsupported
+    suffixes, and selectors on fields other than `value` with `invalidPath`.
+    `members.value` is immutable: filtered `add` to `.value` returns
+    `mutability`, and filtered `replace` with a supplied value returns
+    `mutability` for a match or `noTarget` otherwise. To change a member's
+    `value`, remove the selected whole member and add the replacement with
+    collection-level `add` in the same PATCH.
 
 For these string selectors, qid uses Unicode canonical caseless matching (full
 Unicode default case folding with canonical normalization). For example, `ΟΣ`
@@ -660,13 +661,13 @@ without changing the resource. If the complete PATCH leaves the stored resource
 unchanged, it still checks the realm and any write precondition, returns the
 same resource version without a storage write, and emits no `ScimProvisioned`
 event. A later operation in the same PATCH can still change the resource.
-With no match, filtered `replace` on supported User email paths and filtered
-`add` on supported User or Group paths with a supplied value return
+With a supplied `value` and no match, filtered `replace` on supported User or
+Group paths and filtered `add` on supported User or Group paths return
 `scimType: "noTarget"`. Filtered `add` returns `invalidPath` for multiple matches
 or malformed or unsupported paths (including whole-record paths and compound
-filters). It validates the path before checking whether `value` is present.
-A missing `value` on a supported path or an invalid value for a unique match
-returns `invalidValue`.
+filters). For filtered `add` and Group member-type `replace`, qid checks the
+path before requiring `value`. A missing `value` on a supported path or an
+invalid value for a matching target returns `invalidValue` for these operations.
 These SCIM errors have HTTP status `400` (Bulk operation status `400`).
 Operations within one PATCH run in order; if any fails, none are applied. This
 is qid's supported subset. qid does not claim that RFC 7644 mandates its matching

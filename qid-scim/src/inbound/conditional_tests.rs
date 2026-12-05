@@ -641,7 +641,6 @@ async fn exercise_unconditional_realms(
                 repo.get_scim_user(&user.id).await,
                 Some(&user.realm_id),
                 Some(&headers),
-                "scim user",
                 |u| &u.realm_id,
                 |user| crate::response::scim_user_version(user, None),
             )
@@ -650,7 +649,6 @@ async fn exercise_unconditional_realms(
                 repo.get_scim_group(&group.id).await,
                 None,
                 Some(&headers),
-                "scim group",
                 |g| &g.realm_id,
                 crate::response::scim_group_version,
             )

@@ -167,7 +167,6 @@ pub(crate) async fn get_group<R: Repository>(
         state.repo.get_scim_group(&id).await,
         context.as_ref().map(|ctx| ctx.realm_id.as_str()),
         None,
-        "scim group",
         |value| &value.realm_id,
         crate::response::scim_group_version,
     ) {
@@ -194,7 +193,6 @@ pub(crate) async fn replace_group<R: Repository>(
         state.repo.get_scim_group(&id).await,
         context.as_ref().map(|ctx| ctx.realm_id.as_str()),
         Some(&headers),
-        "scim group",
         |value| &value.realm_id,
         crate::response::scim_group_version,
     ) {
@@ -260,7 +258,6 @@ pub(crate) async fn patch_group<R: Repository>(
         state.repo.get_scim_group(&id).await,
         context.as_ref().map(|ctx| ctx.realm_id.as_str()),
         Some(&headers),
-        "scim group",
         |value| &value.realm_id,
         crate::response::scim_group_version,
     ) {
@@ -452,7 +449,6 @@ pub(crate) async fn delete_group<R: Repository>(
         state.repo.get_scim_group(&id).await,
         context.as_ref().map(|ctx| ctx.realm_id.as_str()),
         Some(&headers),
-        "scim group",
         |value| &value.realm_id,
         crate::response::scim_group_version,
     ) {

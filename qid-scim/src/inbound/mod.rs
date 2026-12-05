@@ -78,6 +78,19 @@ pub(crate) fn scim_create_error(error: QidError, resource: &str) -> Response {
     }
 }
 
+/// Return one non-identifying not-found response for missing or realm-hidden resources.
+pub(crate) fn scim_not_found_error() -> Response {
+    crate::response::scim_error(StatusCode::NOT_FOUND, "SCIM resource not found")
+}
+
+/// Keep storage-level not-found failures in the SCIM protocol envelope.
+pub(crate) fn scim_resource_error(error: QidError) -> Response {
+    match error {
+        QidError::NotFound { .. } => scim_not_found_error(),
+        error => qid_http::error_response(error),
+    }
+}
+
 /// Extract a JSON SCIM body while keeping parser failures in the SCIM envelope.
 pub(crate) struct ScimJson<T>(pub(crate) T);
 

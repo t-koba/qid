@@ -488,6 +488,8 @@ PUT, and PATCH requests require exactly one JSON `Content-Type`
 type returns HTTP 415, and duplicate or invalid header fields return HTTP 400,
 each with a SCIM Error JSON body. Invalid percent-encoded path parameters also
 return a generic HTTP 400 SCIM Error rather than Axum's plain-text rejection.
+Missing or realm-hidden resources return HTTP 404 with a generic SCIM Error
+detail that does not echo the requested identifier.
 Direct User, Group, Device, and EventSubscription POST identity conflicts return
 HTTP 409 with a SCIM Error and `scimType: uniqueness`; their detail does not echo
 resource identifiers.

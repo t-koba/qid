@@ -171,18 +171,13 @@ pub(super) fn checked_resource<T>(
     result: qid_core::error::QidResult<Option<T>>,
     realm: Option<&str>,
     headers: Option<&axum::http::HeaderMap>,
-    resource: &str,
     realm_of: impl Fn(&T) -> &str,
     version_of: impl FnOnce(&T) -> String,
 ) -> Result<T, Box<Response>> {
-    let value = result.map_err(|error| Box::new(qid_http::error_response(error)))?;
+    let value = result.map_err(|error| Box::new(super::scim_resource_error(error)))?;
     let value = value
         .filter(|value| realm.is_none_or(|realm| realm == realm_of(value)))
-        .ok_or_else(|| {
-            Box::new(qid_http::error_response(QidError::NotFound {
-                resource: resource.to_string(),
-            }))
-        })?;
+        .ok_or_else(|| Box::new(super::scim_not_found_error()))?;
     if let Some(headers) = headers {
         crate::response::check_if_match(headers, &version_of(&value))
             .map_err(|detail| Box::new(crate::response::precondition_failed(detail)))?;

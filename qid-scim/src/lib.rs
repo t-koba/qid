@@ -321,13 +321,8 @@ async fn get_device<R: Repository>(
         {
             Json(rfc_9944_device_response(record_to_device(device))).into_response()
         }
-        Ok(Some(_)) => qid_http::error_response(qid_core::error::QidError::NotFound {
-            resource: format!("scim device {id}"),
-        }),
-        Ok(None) => qid_http::error_response(qid_core::error::QidError::NotFound {
-            resource: format!("scim device {id}"),
-        }),
-        Err(error) => qid_http::error_response(error),
+        Ok(Some(_)) | Ok(None) => inbound::scim_not_found_error(),
+        Err(error) => inbound::scim_resource_error(error),
     }
 }
 
@@ -342,10 +337,8 @@ async fn delete_device<R: Repository>(
     let realm = context.as_ref().map(|ext| ext.0.realm_id.as_str());
     match state.repo.delete_scim_device(&id, realm).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => qid_http::error_response(qid_core::error::QidError::NotFound {
-            resource: format!("scim device {id}"),
-        }),
-        Err(error) => qid_http::error_response(error),
+        Ok(false) => inbound::scim_not_found_error(),
+        Err(error) => inbound::scim_resource_error(error),
     }
 }
 
@@ -475,13 +468,8 @@ async fn get_event_subscription<R: Repository>(
             ))
             .into_response()
         }
-        Ok(Some(_)) => qid_http::error_response(qid_core::error::QidError::NotFound {
-            resource: format!("event subscription {id}"),
-        }),
-        Ok(None) => qid_http::error_response(qid_core::error::QidError::NotFound {
-            resource: format!("event subscription {id}"),
-        }),
-        Err(error) => qid_http::error_response(error),
+        Ok(Some(_)) | Ok(None) => inbound::scim_not_found_error(),
+        Err(error) => inbound::scim_resource_error(error),
     }
 }
 
@@ -496,10 +484,8 @@ async fn delete_event_subscription<R: Repository>(
     let realm = context.as_ref().map(|ext| ext.0.realm_id.as_str());
     match state.repo.delete_scim_event_subscription(&id, realm).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => qid_http::error_response(qid_core::error::QidError::NotFound {
-            resource: format!("event subscription {id}"),
-        }),
-        Err(error) => qid_http::error_response(error),
+        Ok(false) => inbound::scim_not_found_error(),
+        Err(error) => inbound::scim_resource_error(error),
     }
 }
 

@@ -186,6 +186,22 @@ fn assert_scim_error_body(body: &serde_json::Value, expected_detail: Option<&str
     }
 }
 
+async fn assert_scim_not_found_response(response: axum::response::Response, requested_id: &str) {
+    use serde_json::json;
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = response_json(response).await;
+    assert_eq!(
+        body["schemas"],
+        json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+    );
+    assert_eq!(body["status"], "404");
+    assert_eq!(body["detail"], "SCIM resource not found");
+    assert!(!body["detail"].as_str().unwrap().contains(requested_id));
+    assert!(body.get("scimType").is_none());
+    assert!(body.get("error").is_none());
+}
+
 async fn assert_scim_bad_request(
     response: axum::response::Response,
     expected_detail: Option<&str>,
@@ -2865,7 +2881,23 @@ async fn assert_realm_upsert_contract<R: Repository>(repo: Arc<R>) {
         let path = format!("{resource}/shared-id");
         let response =
             realm_request(&app, Method::GET, &path, "other", serde_json::Value::Null).await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_scim_not_found_response(response, "shared-id").await;
+        let response = realm_request(
+            &app,
+            Method::DELETE,
+            &path,
+            "other",
+            serde_json::Value::Null,
+        )
+        .await;
+        assert_scim_not_found_response(response, "shared-id").await;
+        assert_eq!(stored_resource(repo.as_ref(), resource).await, incumbent);
+        for method in [Method::GET, Method::DELETE] {
+            let missing_path = format!("{resource}/missing-id");
+            let response =
+                realm_request(&app, method, &missing_path, "corp", serde_json::Value::Null).await;
+            assert_scim_not_found_response(response, "missing-id").await;
+        }
         let response =
             realm_request(&app, Method::GET, &path, "corp", serde_json::Value::Null).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -2884,6 +2916,95 @@ async fn assert_realm_upsert_contract<R: Repository>(repo: Arc<R>) {
         let response = realm_request(&app, Method::POST, resource, "corp", changed).await;
         assert_eq!(response.status(), StatusCode::CREATED);
     }
+}
+
+async fn assert_core_resource_not_found_contract<R: Repository>(repo: Arc<R>) {
+    for realm in ["corp", "other"] {
+        repo.create_realm(
+            &"tenant".into(),
+            &realm.into(),
+            &format!("https://{realm}.example.com"),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let app = test_app(repo);
+    let user_response = realm_request(
+        &app,
+        Method::POST,
+        "Users",
+        "other",
+        serde_json::json!({"userName":"hidden-user"}),
+    )
+    .await;
+    assert_eq!(user_response.status(), StatusCode::CREATED);
+    let user_id = response_json(user_response).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let group_response = realm_request(
+        &app,
+        Method::POST,
+        "Groups",
+        "other",
+        serde_json::json!({"displayName":"hidden-group"}),
+    )
+    .await;
+    assert_eq!(group_response.status(), StatusCode::CREATED);
+    let group_id = response_json(group_response).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for (resource, id, put_body, patch_body) in [
+        (
+            "Users",
+            user_id,
+            serde_json::json!({"userName":"replacement-user"}),
+            serde_json::json!({"schemas":[PATCH_OP_SCHEMA],"Operations":[{"op":"replace","path":"active","value":false}]}),
+        ),
+        (
+            "Groups",
+            group_id,
+            serde_json::json!({"displayName":"replacement-group"}),
+            serde_json::json!({"schemas":[PATCH_OP_SCHEMA],"Operations":[{"op":"replace","path":"displayName","value":"replacement-group"}]}),
+        ),
+    ] {
+        for method in [Method::GET, Method::PUT, Method::PATCH, Method::DELETE] {
+            let body = if method == Method::PUT {
+                put_body.clone()
+            } else if method == Method::PATCH {
+                patch_body.clone()
+            } else {
+                serde_json::Value::Null
+            };
+            for path_id in [id.as_str(), "missing-id"] {
+                let path = format!("{resource}/{path_id}");
+                let response =
+                    realm_request(&app, method.clone(), &path, "corp", body.clone()).await;
+                assert_scim_not_found_response(response, path_id).await;
+            }
+        }
+        let path = format!("{resource}/{id}");
+        let visible =
+            realm_request(&app, Method::GET, &path, "other", serde_json::Value::Null).await;
+        assert_eq!(visible.status(), StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn file_scim_resource_not_found_errors_use_scim_envelopes() {
+    let (_, repo, path) = setup_with_store().await;
+    assert_core_resource_not_found_contract(repo).await;
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn sql_scim_resource_not_found_errors_use_scim_envelopes() {
+    let fixture = SqliteTestDb::setup().await;
+    assert_core_resource_not_found_contract(fixture.repo.clone()).await;
+    fixture.cleanup().await;
 }
 
 #[tokio::test]

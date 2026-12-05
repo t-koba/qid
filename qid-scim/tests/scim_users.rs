@@ -8864,3 +8864,112 @@ async fn scim_path_extractor_rejections_use_the_scim_error_envelope() {
         assert_eq!(error["detail"], "Malformed SCIM path parameter");
     }
 }
+
+#[tokio::test]
+async fn scim_router_fallthrough_errors_use_the_error_envelope() {
+    let app = setup().await;
+    let not_found = app
+        .clone()
+        .oneshot(
+            Request::get("/scim/v2/Unknown")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        not_found
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "application/json"
+    );
+    let not_found_body = response_json(not_found).await;
+    assert_eq!(not_found_body["status"], "404");
+    assert_eq!(not_found_body["detail"], "SCIM endpoint not found");
+    assert_eq!(
+        not_found_body["schemas"],
+        serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+    );
+
+    let unknown_write = app
+        .clone()
+        .oneshot(
+            Request::post("/scim/v2/Unknown")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown_write.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        unknown_write.headers().get("content-type").unwrap(),
+        "application/json"
+    );
+    assert_eq!(response_json(unknown_write).await["status"], "404");
+
+    let not_allowed = app
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/scim/v2/ServiceProviderConfig")
+                .header("Content-Type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(not_allowed.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(not_allowed.headers().get("allow").unwrap(), "GET,HEAD");
+    assert_eq!(
+        not_allowed
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "application/json"
+    );
+    let not_allowed_body = response_json(not_allowed).await;
+    assert_eq!(not_allowed_body["status"], "405");
+    assert_eq!(
+        not_allowed_body["detail"],
+        "SCIM method not allowed for this endpoint"
+    );
+    assert_eq!(
+        not_allowed_body["schemas"],
+        serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+    );
+}
+
+#[tokio::test]
+async fn scim_fallthrough_routes_merge_across_base_paths() {
+    let (_, repo, path) = setup_with_store().await;
+    let state = scim_test_state(repo.clone());
+    let app = qid_scim::scim_routes_at::<FileRepository>("/scim/v2")
+        .merge(qid_scim::scim_routes_at::<FileRepository>(
+            "/scim/v2/tenant",
+        ))
+        .with_state(state);
+
+    for uri in ["/scim/v2/Unknown", "/scim/v2/tenant/Unknown"] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "application/json"
+        );
+        assert_eq!(response_json(response).await["status"], "404");
+    }
+
+    drop(app);
+    drop(repo);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

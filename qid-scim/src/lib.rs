@@ -29,7 +29,7 @@ use axum::{
     http::{Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{any, get, post},
 };
 use qid_core::state::SharedState;
 use qid_core::{
@@ -64,7 +64,7 @@ pub fn scim_routes<R: Repository>() -> Router<Arc<SharedState<R>>> {
 
 pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<R>>> {
     let base_path = normalize_base_path(base_path);
-    Router::new()
+    let routes = Router::new()
         .route(
             &scim_path(&base_path, "/ServiceProviderConfig"),
             get(inbound::service_provider_config::<R>),
@@ -134,7 +134,24 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
             &scim_path(&base_path, "/EventSubscriptions/:id"),
             get(get_event_subscription::<R>).delete(delete_event_subscription::<R>),
         )
-        .layer(middleware::from_fn(require_json_media_type))
+        .layer(middleware::from_fn(require_json_media_type));
+    let fallthrough: Router<Arc<SharedState<R>>> = Router::new()
+        .route(&base_path, any(scim_not_found))
+        .route(&format!("{base_path}/*scim_path"), any(scim_not_found));
+    routes
+        .merge(fallthrough)
+        .method_not_allowed_fallback(scim_method_not_allowed)
+}
+
+async fn scim_not_found() -> Response {
+    response::scim_error(StatusCode::NOT_FOUND, "SCIM endpoint not found")
+}
+
+async fn scim_method_not_allowed() -> Response {
+    response::scim_error(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "SCIM method not allowed for this endpoint",
+    )
 }
 
 // JsonObject rejects duplicate members but intentionally reads the body bytes

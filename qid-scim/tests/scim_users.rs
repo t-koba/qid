@@ -8749,3 +8749,65 @@ async fn scim_writes_require_json_media_type_and_accept_scim_media_type() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn scim_query_extractor_rejections_use_the_scim_error_envelope() {
+    let app = setup().await;
+    let responses = [
+        app.clone()
+            .oneshot(
+                Request::get("/scim/v2/Users?count=invalid")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        app.clone()
+            .oneshot(
+                Request::get("/scim/v2/Users?sortBy=userName&sortBy=externalId")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        app.clone()
+            .oneshot(
+                Request::get("/scim/v2/Groups?count=invalid")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        post_search(
+            &app,
+            "Users/.search?unsupported=value",
+            serde_json::json!({"schemas": [SEARCH_SCHEMA]}).to_string(),
+        )
+        .await,
+        post_search(
+            &app,
+            "Groups/.search?unsupported=value",
+            serde_json::json!({"schemas": [SEARCH_SCHEMA]}).to_string(),
+        )
+        .await,
+        app.clone()
+            .oneshot(
+                Request::get("/scim/v2/Schemas?realm=corp&realm=other")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    ];
+
+    for response in responses {
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = response_json(response).await;
+        assert_eq!(
+            error["schemas"],
+            serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+        );
+        assert_eq!(error["status"], "400");
+        assert_eq!(error["detail"], "Malformed SCIM query parameter");
+    }
+}

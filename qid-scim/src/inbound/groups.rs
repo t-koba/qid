@@ -4,7 +4,7 @@ use super::list::{
 };
 use super::write::{self, Condition, WriteError, WriteResult};
 use axum::{
-    extract::{Extension, Path, Query, RawQuery, State},
+    extract::{Extension, Path, Query, RawQuery, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -21,16 +21,23 @@ use std::sync::Arc;
 use crate::{ScimRequestContext, filter, scoped_realm};
 
 use super::{
-    CreateGroup, ListQuery, PatchOperation, PatchRequest, require_patch_value, string_value,
+    CreateGroup, ListQuery, PatchOperation, PatchRequest, malformed_scim_query_response,
+    require_patch_value, scim_query, string_value,
 };
 
 pub(crate) async fn list_groups<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
-    Query(query): Query<ListQuery>,
-    Query(sort): Query<SortQuery>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+    sort: Result<Query<SortQuery>, QueryRejection>,
     RawQuery(raw): RawQuery,
 ) -> Response {
+    let Some(query) = scim_query(query) else {
+        return malformed_scim_query_response();
+    };
+    let Some(sort) = scim_query(sort) else {
+        return malformed_scim_query_response();
+    };
     if let Err(error) = validate_collection_query_keys(raw.as_deref()) {
         return qid_http::error_response(error);
     }
@@ -58,9 +65,12 @@ fn unsupported_selection() -> Response {
 pub(crate) async fn search_groups<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
-    Query(query): Query<SearchQuery>,
+    query: Result<Query<SearchQuery>, QueryRejection>,
     JsonObject(body): JsonObject<SearchRequest>,
 ) -> Response {
+    let Some(query) = scim_query(query) else {
+        return malformed_scim_query_response();
+    };
     let (query, sort, projection) = match body.into_list(query) {
         Ok(query) => query,
         Err(error) => return qid_http::error_response(error),

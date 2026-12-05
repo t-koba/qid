@@ -31,11 +31,25 @@ pub(crate) use users::{
     create_user, delete_user, get_user, list_users, patch_user, replace_user, search_users,
 };
 
+use axum::{
+    extract::{Query, rejection::QueryRejection},
+    http::StatusCode,
+    response::Response,
+};
 use qid_core::error::QidError;
 use serde::Deserialize;
 use serde_json::Value;
 
 pub(crate) const MAX_LIST_RESULTS: usize = 200;
+
+/// Extract a parsed SCIM query, discarding Axum's non-SCIM rejection body.
+pub(crate) fn scim_query<T>(query: Result<Query<T>, QueryRejection>) -> Option<T> {
+    query.ok().map(|Query(query)| query)
+}
+
+pub(crate) fn malformed_scim_query_response() -> Response {
+    crate::response::scim_error(StatusCode::BAD_REQUEST, "Malformed SCIM query parameter")
+}
 
 pub(crate) fn default_realm() -> String {
     "corp".to_string()

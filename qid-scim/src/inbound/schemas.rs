@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    extract::{Extension, Path, Query, RawQuery, State},
+    extract::{Extension, Path, Query, RawQuery, State, rejection::QueryRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -9,7 +9,9 @@ use qid_storage::prelude::Repository;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-use super::{CORE_USER_SCHEMA, bulk::bulk_limits, custom};
+use super::{
+    CORE_USER_SCHEMA, bulk::bulk_limits, custom, malformed_scim_query_response, scim_query,
+};
 use crate::{
     CORE_DEVICE_SCHEMA, ENTERPRISE_USER_SCHEMA, RFC_9944_DEVICE_SCHEMA,
     RFC_9967_EVENT_SUBSCRIPTION_SCHEMA, ScimRequestContext, response::scim_error, scoped_realm,
@@ -115,8 +117,11 @@ pub(crate) async fn schemas<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
     RawQuery(raw): RawQuery,
-    Query(query): Query<DiscoveryQuery>,
+    query: Result<Query<DiscoveryQuery>, QueryRejection>,
 ) -> Response {
+    let Some(query) = scim_query(query) else {
+        return malformed_scim_query_response();
+    };
     if let Some(error) = discovery_query_error(raw.as_deref()) {
         return error;
     }
@@ -132,8 +137,11 @@ pub(crate) async fn get_schema<R: Repository>(
     context: Option<Extension<ScimRequestContext>>,
     Path(id): Path<String>,
     RawQuery(raw): RawQuery,
-    Query(query): Query<DiscoveryQuery>,
+    query: Result<Query<DiscoveryQuery>, QueryRejection>,
 ) -> Response {
+    let Some(query) = scim_query(query) else {
+        return malformed_scim_query_response();
+    };
     if let Some(error) = discovery_query_error(raw.as_deref()) {
         return error;
     }
@@ -148,8 +156,11 @@ pub(crate) async fn resource_types<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
     RawQuery(raw): RawQuery,
-    Query(query): Query<DiscoveryQuery>,
+    query: Result<Query<DiscoveryQuery>, QueryRejection>,
 ) -> Response {
+    let Some(query) = scim_query(query) else {
+        return malformed_scim_query_response();
+    };
     if let Some(error) = discovery_query_error(raw.as_deref()) {
         return error;
     }
@@ -165,8 +176,11 @@ pub(crate) async fn get_resource_type<R: Repository>(
     context: Option<Extension<ScimRequestContext>>,
     Path(id): Path<String>,
     RawQuery(raw): RawQuery,
-    Query(query): Query<DiscoveryQuery>,
+    query: Result<Query<DiscoveryQuery>, QueryRejection>,
 ) -> Response {
+    let Some(query) = scim_query(query) else {
+        return malformed_scim_query_response();
+    };
     if let Some(error) = discovery_query_error(raw.as_deref()) {
         return error;
     }

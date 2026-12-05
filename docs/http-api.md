@@ -480,7 +480,9 @@ Groups accept optional string `externalId` on create, Bulk create, PUT and PATCH
 
 SCIM routes require a bearer token. Reads require `scim` or `scim.read`; writes
 require `scim` or `scim.write`. Users and Groups `/.search` endpoints are
-read-only POST operations and require the read scope.
+read-only POST operations and require the read scope. Malformed query values
+that fail SCIM query deserialization return HTTP 400 with the standard SCIM
+Error JSON envelope; its detail is generic and does not echo query text.
 
 Discovery lookups return the same object as the corresponding collection entry.
 Use the schema URI exactly as advertised, encoded as one path segment (for

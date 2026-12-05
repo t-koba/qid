@@ -142,15 +142,24 @@ impl ComplexValueIndex {
 
     fn predicate(&self, value: &str, args: &mut FilterArguments) -> String {
         let param = args.push(FilterValue::Bytes(caseless_equality_key(value)));
-        let Self { table, id, key, .. } = self;
+        let Self { table, id, .. } = self;
+        let matches = self.matches_key(param);
+        format!("id IN (SELECT {id} FROM {table} WHERE realm_id = $1 AND {matches})")
+    }
+
+    fn matches_key(&self, param: usize) -> String {
+        let key = self.key;
         // Both keys are non-null. Using IS NOT DISTINCT FROM for the
         // full-key recheck keeps SQLite's prefix index seek: `=` lets
         // it substitute the parameter into the indexed expression.
         format!(
-            "id IN (SELECT {id} FROM {table} WHERE realm_id = $1 \
-             AND {key} IS NOT DISTINCT FROM ${param} \
-             AND COALESCE(substr({key}, 1, 128), {key}) = COALESCE(substr(${param}, 1, 128), ${param}))"
+            "{key} IS NOT DISTINCT FROM ${param} \
+             AND COALESCE(substr({key}, 1, 128), {key}) = COALESCE(substr(${param}, 1, 128), ${param})"
         )
+    }
+
+    fn keys(values: &serde_json::Value) -> BTreeSet<Vec<u8>> {
+        complex_values(values).map(caseless_equality_key).collect()
     }
 
     async fn insert(
@@ -160,8 +169,19 @@ impl ComplexValueIndex {
         realm_id: &str,
         values: &serde_json::Value,
     ) -> Result<(), sqlx::Error> {
-        let keys: BTreeSet<_> = complex_values(values).map(caseless_equality_key).collect();
-        if !keys.is_empty() {
+        self.insert_keys(conn, id, realm_id, Self::keys(values).iter())
+            .await
+    }
+
+    async fn insert_keys<'a>(
+        &self,
+        conn: &mut AnyConnection,
+        id: &str,
+        realm_id: &str,
+        keys: impl Iterator<Item = &'a Vec<u8>>,
+    ) -> Result<(), sqlx::Error> {
+        let mut keys = keys.peekable();
+        if keys.peek().is_some() {
             let Self {
                 table,
                 id: id_column,
@@ -174,7 +194,7 @@ impl ComplexValueIndex {
                 sqlx::query(AssertSqlSafe(insert.as_str()))
                     .bind(id)
                     .bind(realm_id)
-                    .bind(key)
+                    .bind(key.as_slice())
                     .execute(&mut *conn)
                     .await?;
             }
@@ -182,28 +202,71 @@ impl ComplexValueIndex {
         Ok(())
     }
 
-    async fn replace(
+    async fn mark_indexed(
         &self,
         conn: &mut AnyConnection,
         id: &str,
         realm_id: &str,
-        values: &serde_json::Value,
-    ) -> QidResult<()> {
+    ) -> Result<bool, sqlx::Error> {
         let Self {
-            table,
-            id: id_column,
-            ..
+            resource, indexed, ..
         } = self;
-        sqlx::query(AssertSqlSafe(format!(
-            "DELETE FROM {table} WHERE {id_column} = $1"
+        let result = sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {resource} SET {indexed} = 1 WHERE id = $1 AND realm_id = $2 AND {indexed} IS NULL"
         )))
         .bind(id)
-        .execute(&mut *conn)
-        .await
-        .map_err(storage_to_qid_error)?;
-        self.insert(conn, id, realm_id, values)
+        .bind(realm_id)
+        .execute(conn)
+        .await?;
+        Ok(result.rows_affected() != 0)
+    }
+
+    // The caller holds the resource's writer lock from reading the old JSON
+    // through committing the new JSON and postings. Backfill uses that same lock.
+    async fn update(
+        &self,
+        conn: &mut AnyConnection,
+        id: &str,
+        realm_id: &str,
+        previous: &serde_json::Value,
+        values: &serde_json::Value,
+    ) -> Result<(), sqlx::Error> {
+        if previous == values {
+            return Ok(());
+        }
+        let previous = Self::keys(previous);
+        let keys = Self::keys(values);
+        if previous == keys {
+            return Ok(());
+        }
+        if self.mark_indexed(conn, id, realm_id).await? {
+            // A pending row has no postings. Build the whole projection, not
+            // just the delta; the marker commits atomically with the inserts.
+            return self.insert_keys(conn, id, realm_id, keys.iter()).await;
+        }
+
+        let mut removed = previous.difference(&keys).peekable();
+        if removed.peek().is_some() {
+            let Self {
+                table,
+                id: id_column,
+                ..
+            } = self;
+            let matches = self.matches_key(3);
+            let delete = format!(
+                "DELETE FROM {table} WHERE {id_column} = $1 AND realm_id = $2 AND {matches}"
+            );
+            for key in removed {
+                sqlx::query(AssertSqlSafe(delete.as_str()))
+                    .bind(id)
+                    .bind(realm_id)
+                    .bind(key.as_slice())
+                    .execute(&mut *conn)
+                    .await?;
+            }
+        }
+        self.insert_keys(conn, id, realm_id, keys.difference(&previous))
             .await
-            .map_err(storage_to_qid_error)
     }
 }
 
@@ -436,15 +499,11 @@ impl SqlRepository {
             ))
             .await?;
         let count = pending.len();
-        let mark = format!("UPDATE {resource} SET {indexed} = 1 WHERE id = $1");
         for (id, realm_id, json) in pending {
             // Match the row decoder's handling of legacy malformed JSON.
             let values = serde_json::from_str(&json).unwrap_or_default();
             index.insert(&mut tx, &id, &realm_id, &values).await?;
-            sqlx::query(AssertSqlSafe(mark.as_str()))
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+            index.mark_indexed(&mut tx, &id, &realm_id).await?;
         }
         tx.commit().await?;
         Ok(count)
@@ -991,19 +1050,34 @@ async fn insert_scim_user(conn: &mut AnyConnection, user: &ScimUser) -> QidResul
                 ),
             })
         })?;
-    ComplexValueIndex::EMAILS
-        .insert(conn, &user.id, &user.realm_id, &user.emails_json)
-        .await
-        .map_err(storage_to_qid_error)
+    update_scim_user_email_values(conn, None, user).await
 }
 
-pub(super) async fn replace_scim_user_email_values(
+pub(super) async fn update_scim_user_email_values(
     conn: &mut AnyConnection,
+    previous: Option<&ScimUser>,
     user: &ScimUser,
 ) -> QidResult<()> {
-    ComplexValueIndex::EMAILS
-        .replace(conn, &user.id, &user.realm_id, &user.emails_json)
-        .await
+    let index = ComplexValueIndex::EMAILS;
+    match previous {
+        Some(previous) => {
+            index
+                .update(
+                    conn,
+                    &user.id,
+                    &user.realm_id,
+                    &previous.emails_json,
+                    &user.emails_json,
+                )
+                .await
+        }
+        None => {
+            index
+                .insert(conn, &user.id, &user.realm_id, &user.emails_json)
+                .await
+        }
+    }
+    .map_err(storage_to_qid_error)
 }
 
 fn bind_scim_group_sort_keys<'q>(
@@ -1194,7 +1268,7 @@ impl ScimRepository for SqlRepository {
                         message: "serialized mutation cannot change resource identity".into(),
                     });
                 }
-                let update = sqlx::query("UPDATE scim_users SET external_id = $1, user_name = $2, name_json = $3, emails_json = $4, enterprise_json = $5, directory_provider_id = $6, deprovisioned_at = $7, active = $8, updated_at = $9, custom_attributes_json = $10, custom_filter_keys_json = $11, custom_numeric_bounds_json = $12, custom_substring_keys_json = $13, user_name_filter_key = $14, department_filter_key = $15, employee_number_filter_key = $16, cost_center_filter_key = $17, organization_filter_key = $18, division_filter_key = $19, user_name_sort_key = $20, external_id_sort_key = $21, emails_indexed = 1 WHERE id = $22")
+                let update = sqlx::query("UPDATE scim_users SET external_id = $1, user_name = $2, name_json = $3, emails_json = $4, enterprise_json = $5, directory_provider_id = $6, deprovisioned_at = $7, active = $8, updated_at = $9, custom_attributes_json = $10, custom_filter_keys_json = $11, custom_numeric_bounds_json = $12, custom_substring_keys_json = $13, user_name_filter_key = $14, department_filter_key = $15, employee_number_filter_key = $16, cost_center_filter_key = $17, organization_filter_key = $18, division_filter_key = $19, user_name_sort_key = $20, external_id_sort_key = $21 WHERE id = $22")
                     .bind(&replacement.external_id)
                     .bind(&replacement.user_name)
                     .bind(replacement.name_json.to_string())
@@ -1213,7 +1287,7 @@ impl ScimRepository for SqlRepository {
                     .execute(&mut *tx)
                     .await
                     .map_err(storage_to_qid_error)?;
-                replace_scim_user_email_values(&mut tx, &replacement).await?;
+                update_scim_user_email_values(&mut tx, Some(&current), &replacement).await?;
                 (replacement, true)
             }
             ScimMutation::Delete => {
@@ -1334,7 +1408,7 @@ impl ScimRepository for SqlRepository {
                         message: "serialized mutation cannot change resource identity".into(),
                     });
                 }
-                bind_scim_group_sort_keys(sqlx::query("UPDATE scim_groups SET display_name = $1, members_json = $2, updated_at = $3, external_id = $4, display_name_filter_key = $5, display_name_sort_key = $6, external_id_sort_key = $7, members_indexed = 1 WHERE id = $8")
+                bind_scim_group_sort_keys(sqlx::query("UPDATE scim_groups SET display_name = $1, members_json = $2, updated_at = $3, external_id = $4, display_name_filter_key = $5, display_name_sort_key = $6, external_id_sort_key = $7 WHERE id = $8")
                     .bind(&replacement.display_name)
                     .bind(replacement.members_json.to_string())
                     .bind(qid_core::util::now_seconds() as i64)
@@ -1343,13 +1417,15 @@ impl ScimRepository for SqlRepository {
                     .bind(id)
                     .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
                 ComplexValueIndex::MEMBERS
-                    .replace(
+                    .update(
                         &mut tx,
                         id,
                         &replacement.realm_id,
+                        &current.members_json,
                         &replacement.members_json,
                     )
-                    .await?;
+                    .await
+                    .map_err(storage_to_qid_error)?;
                 (replacement, true)
             }
             ScimMutation::Delete => {

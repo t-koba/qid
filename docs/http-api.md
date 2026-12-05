@@ -677,8 +677,9 @@ parameter. On POST, send a JSON object, for example:
 
 The `schemas` array must contain exactly this one URN. The optional body
 fields are `filter` (string) and `startIndex` and `count` (non-negative
-integers). User Search also accepts `attributes` and `excludedAttributes`
-(arrays of attribute-path strings) and `sortBy` and `sortOrder` (strings).
+integers). User and Group Search also accept `attributes` and
+`excludedAttributes` (arrays of attribute-path strings). Only User Search
+accepts `sortBy` and `sortOrder` (strings).
 For User Search, supported core attributes are `userName`, `externalId`,
 `active`, `name`, `emails`, `schemas`, and `meta`; `id` and the required,
 nonempty `schemas` array are always returned. `schemas` contains the core schema
@@ -713,12 +714,18 @@ included only when selected, and `never` and `writeOnly` attributes are never
 returned. Unknown attributes, malformed lists, and unsupported subattribute
 paths return HTTP 400 rather than silently returning a different projection.
 
-Groups do not support attribute selection. Both `GET <base>/Groups` and
-`GET <base>/Groups/{id}` return HTTP 400 if either `attributes` or
-`excludedAttributes` is supplied (case-insensitively by name), even if empty,
-malformed, or repeated.
-`POST <base>/Groups/.search` also rejects either field with HTTP 400.
-Omit both to get the default Group representation.
+Group projection supports only the top-level fields `id`, `schemas`, `meta`,
+`externalId`, `displayName`, and `members`. Attribute paths must use exactly
+these spellings. For `GET <base>/Groups` and `GET <base>/Groups/{id}`, use the
+same comma-separated query parameters as for Users, for example
+`?attributes=displayName,members`. For `POST <base>/Groups/.search`, use arrays
+in the SearchRequest body, for example `"excludedAttributes": ["members"]`.
+`attributes` selects fields from the default representation and
+`excludedAttributes` removes fields from the result. `id` and `schemas` are
+always returned. `meta` may be omitted, but the single-resource GET `ETag`
+still reflects the full resource version. Omitting both selectors returns the
+default representation. Malformed selectors, unsupported paths such as
+`members.value`, and incorrectly cased paths return HTTP 400.
 
 List filters accept Boolean expressions over the supported predicates. On
 User and Group collection GETs, malformed structured spellings of the `filter`

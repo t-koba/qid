@@ -1,4 +1,4 @@
-use super::custom::projection_query_parameter;
+use super::custom::Projection;
 use super::list::{
     Pagination, SearchQuery, SearchRequest, SortQuery, validate_collection_query_keys,
 };
@@ -44,25 +44,11 @@ pub(crate) async fn list_groups<R: Repository>(
     if let Err(error) = validate_collection_query_keys(raw.as_deref()) {
         return qid_http::error_response(error);
     }
-    groups(
-        &state,
-        context,
-        query,
-        sort,
-        has_query_selection(raw.as_deref()),
-    )
-    .await
-}
-
-fn has_query_selection(query: Option<&str>) -> bool {
-    url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
-        .any(|(key, _)| projection_query_parameter(&key).is_some())
-}
-
-fn unsupported_selection() -> Response {
-    qid_http::error_response(QidError::BadRequest {
-        message: "attribute selection is not supported for Groups".into(),
-    })
+    let projection = match Projection::from_query(raw.as_deref()) {
+        Ok(projection) => projection,
+        Err(error) => return qid_http::error_response(error),
+    };
+    groups(&state, context, query, sort, projection).await
 }
 
 pub(crate) async fn search_groups<R: Repository>(
@@ -78,7 +64,7 @@ pub(crate) async fn search_groups<R: Repository>(
         Ok(query) => query,
         Err(error) => return qid_http::error_response(error),
     };
-    groups(&state, context, query, sort, projection.has_selection()).await
+    groups(&state, context, query, sort, projection).await
 }
 
 async fn groups<R: Repository>(
@@ -86,7 +72,7 @@ async fn groups<R: Repository>(
     context: Option<Extension<ScimRequestContext>>,
     query: ListQuery,
     sort: SortQuery,
-    has_selection: bool,
+    projection: Projection,
 ) -> Response {
     metrics::counter!("qid_scim_operations_total", "operation" => "list_groups").increment(1);
     if sort.has_sort() {
@@ -94,8 +80,8 @@ async fn groups<R: Repository>(
             message: "sorting is not supported for Groups".into(),
         });
     }
-    if has_selection {
-        return unsupported_selection();
+    if let Err(error) = projection.validate_group_selection() {
+        return qid_http::error_response(error);
     }
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
     let pagination = match Pagination::new(state, "Groups", &realm, &query, ScimUserSort::Id) {
@@ -133,7 +119,10 @@ async fn groups<R: Repository>(
         };
         (total, page)
     };
-    let resources = page.into_iter().map(crate::response::scim_group).collect();
+    let resources = page
+        .into_iter()
+        .map(|group| projection.project_group(crate::response::scim_group(group)))
+        .collect();
     pagination.response(total, resources)
 }
 
@@ -181,9 +170,13 @@ pub(crate) async fn get_group<R: Repository>(
         return super::malformed_scim_path_response();
     };
     metrics::counter!("qid_scim_operations_total", "operation" => "get_group").increment(1);
-    if has_query_selection(raw.as_deref()) {
-        return unsupported_selection();
-    }
+    let projection = match Projection::from_query(raw.as_deref()).and_then(|projection| {
+        projection.validate_group_selection()?;
+        Ok(projection)
+    }) {
+        Ok(projection) => projection,
+        Err(error) => return qid_http::error_response(error),
+    };
     match super::write::checked_resource(
         state.repo.get_scim_group(&id).await,
         context.as_ref().map(|ctx| ctx.realm_id.as_str()),
@@ -192,7 +185,9 @@ pub(crate) async fn get_group<R: Repository>(
         |value| &value.realm_id,
         crate::response::scim_group_version,
     ) {
-        Ok(value) => crate::response::scim_group_response(StatusCode::OK, value),
+        Ok(value) => {
+            crate::response::scim_group_projected_response(StatusCode::OK, value, &projection)
+        }
         Err(response) => *response,
     }
 }

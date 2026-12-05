@@ -15,7 +15,7 @@ use qid_core::{
     models::{ScimGroup, ScimUser},
 };
 
-use crate::ENTERPRISE_USER_SCHEMA;
+use crate::{ENTERPRISE_USER_SCHEMA, inbound::custom::Projection};
 
 /// RFC 9865 §4.2 opaque pagination cursor. The cursor encodes the
 /// index of the next page and a fingerprint of the collection, resolved
@@ -113,7 +113,7 @@ pub(crate) fn scim_user_response(
     status: StatusCode,
     user: ScimUser,
     protocol: Option<&ScimProtocolConfig>,
-    projection: &crate::inbound::custom::Projection,
+    projection: &Projection,
 ) -> axum::response::Response {
     let (etag, value) = project_scim_user(user, protocol, projection);
     let schemas = protocol.map_or(&[][..], |scim| scim.custom_schemas.as_slice());
@@ -125,8 +125,21 @@ pub(crate) fn scim_group_response(
     status: StatusCode,
     group: ScimGroup,
 ) -> axum::response::Response {
-    let etag = scim_group_version(&group);
-    (status, [(ETAG, etag)], Json(scim_group(group))).into_response()
+    scim_group_projected_response(status, group, &Projection::default())
+}
+
+pub(crate) fn scim_group_projected_response(
+    status: StatusCode,
+    group: ScimGroup,
+    projection: &Projection,
+) -> axum::response::Response {
+    let (etag, value) = render_scim_group(group);
+    (
+        status,
+        [(ETAG, etag)],
+        Json(projection.project_group(value)),
+    )
+        .into_response()
 }
 
 pub(crate) fn check_if_match(
@@ -273,7 +286,7 @@ pub(crate) fn strip_stored_enterprise_marker(enterprise_json: &mut serde_json::V
 pub(crate) fn scim_user(
     user: ScimUser,
     protocol: Option<&ScimProtocolConfig>,
-    projection: &crate::inbound::custom::Projection,
+    projection: &Projection,
 ) -> serde_json::Value {
     project_scim_user(user, protocol, projection).1
 }
@@ -281,7 +294,7 @@ pub(crate) fn scim_user(
 fn project_scim_user(
     user: ScimUser,
     protocol: Option<&ScimProtocolConfig>,
-    projection: &crate::inbound::custom::Projection,
+    projection: &Projection,
 ) -> (String, serde_json::Value) {
     let version = scim_user_version(&user, protocol);
     let extensions = protocol
@@ -313,6 +326,10 @@ fn project_scim_user(
 }
 
 pub(crate) fn scim_group(group: ScimGroup) -> serde_json::Value {
+    render_scim_group(group).1
+}
+
+fn render_scim_group(group: ScimGroup) -> (String, serde_json::Value) {
     let version = scim_group_version(&group);
     let mut value = serde_json::json!({
         "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"],
@@ -324,7 +341,7 @@ pub(crate) fn scim_group(group: ScimGroup) -> serde_json::Value {
     if let Some(id) = group.external_id {
         value["externalId"] = serde_json::Value::String(id);
     }
-    value
+    (version, value)
 }
 
 pub(crate) fn scim_user_version(user: &ScimUser, protocol: Option<&ScimProtocolConfig>) -> String {

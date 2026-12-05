@@ -1,4 +1,4 @@
-//! Realm-local vocabulary, write validation and projection for flat User extensions.
+//! User extensions and SCIM response projection.
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{Engine, engine::general_purpose};
@@ -423,7 +423,7 @@ fn valid_reference(reference: &str) -> bool {
 }
 
 /// Recognize projection keys and malformed structured variants consistently.
-pub(super) fn projection_query_parameter(name: &str) -> Option<&'static str> {
+fn projection_query_parameter(name: &str) -> Option<&'static str> {
     let base = super::structured_query_key_base(name);
     if base.eq_ignore_ascii_case("attributes") {
         Some("attributes")
@@ -476,33 +476,38 @@ impl Projection {
         }
     }
 
-    pub(super) fn has_selection(&self) -> bool {
-        self.search_attributes.is_some() || self.search_excluded.is_some()
-    }
-
-    fn matches_custom_selection(&self, schema: &str, path: &str, excluded: bool) -> bool {
-        let matches = |candidate: &str| {
-            candidate.eq_ignore_ascii_case(schema) || candidate.eq_ignore_ascii_case(path)
-        };
-        let search = if excluded {
-            &self.search_excluded
+    fn matches_selection(&self, excluded: bool, matches: impl FnMut(&str) -> bool) -> bool {
+        let (search, query) = if excluded {
+            (&self.search_excluded, &self.excluded)
         } else {
-            &self.search_attributes
+            (&self.search_attributes, &self.attributes)
         };
-        if let Some(search) = search {
-            return search.iter().any(|candidate| matches(candidate));
+        if let Some(paths) = search {
+            return paths.iter().map(String::as_str).any(matches);
         }
-        let query = if excluded {
-            &self.excluded
-        } else {
-            &self.attributes
-        };
         query
             .as_deref()
             .is_some_and(|list| list.split(',').map(str::trim).any(matches))
     }
 
+    fn matches_custom_selection(&self, schema: &str, path: &str, excluded: bool) -> bool {
+        self.matches_selection(excluded, |candidate| {
+            candidate.eq_ignore_ascii_case(schema) || candidate.eq_ignore_ascii_case(path)
+        })
+    }
+
     pub(super) fn validate_selection(&self, schemas: &Schemas) -> QidResult<()> {
+        self.validate_paths(|path| validate_selection_path(path, schemas))
+    }
+
+    pub(super) fn validate_group_selection(&self) -> QidResult<()> {
+        self.validate_paths(|path| match path {
+            "id" | "schemas" | "meta" | "externalId" | "displayName" | "members" => Ok(()),
+            _ => Err(invalid("unsupported SCIM Group attribute selection path")),
+        })
+    }
+
+    fn validate_paths(&self, validate_path: impl Fn(&str) -> QidResult<()>) -> QidResult<()> {
         for path in self
             .search_attributes
             .iter()
@@ -512,53 +517,54 @@ impl Projection {
             if path.trim() != path || path.contains(',') {
                 return Err(invalid("invalid SCIM SearchRequest attribute path"));
             }
-            validate_selection_path(path, schemas)?;
+            validate_path(path)?;
         }
         for query in [self.attributes.as_deref(), self.excluded.as_deref()]
             .into_iter()
             .flatten()
         {
             for path in query.split(',').map(str::trim) {
-                validate_selection_path(path, schemas)?;
+                validate_path(path)?;
             }
         }
         Ok(())
     }
 
     fn matches_attribute(&self, name: &str, excluded: bool) -> bool {
-        let search = if excluded {
-            &self.search_excluded
-        } else {
-            &self.search_attributes
-        };
-        if let Some(paths) = search {
-            return paths.iter().any(|path| path.eq_ignore_ascii_case(name));
-        }
-        let query = if excluded {
-            &self.excluded
-        } else {
-            &self.attributes
-        };
-        query.as_deref().is_some_and(|paths| {
-            paths
-                .split(',')
-                .map(str::trim)
-                .any(|path| path.eq_ignore_ascii_case(name))
-        })
+        self.matches_selection(excluded, |path| path.eq_ignore_ascii_case(name))
+    }
+
+    fn has_inclusion(&self) -> bool {
+        self.search_attributes.is_some() || self.attributes.is_some()
+    }
+
+    fn has_exclusion(&self) -> bool {
+        self.search_excluded.is_some() || self.excluded.is_some()
     }
 
     fn has_resource_selection(&self) -> bool {
-        self.search_attributes.is_some()
-            || self.search_excluded.is_some()
-            || self.attributes.is_some()
-            || self.excluded.is_some()
+        self.has_inclusion() || self.has_exclusion()
+    }
+
+    pub(crate) fn project_group(&self, mut resource: Value) -> Value {
+        if self.has_resource_selection()
+            && let Some(object) = resource.as_object_mut()
+        {
+            object.retain(|name, _| {
+                matches!(name.as_str(), "id" | "schemas")
+                    || ((!self.has_inclusion()
+                        || self.matches_selection(false, |path| path == name))
+                        && !self.matches_selection(true, |path| path == name))
+            });
+        }
+        resource
     }
 
     pub(crate) fn project_resource(&self, mut resource: Value, schemas: &Schemas) -> Value {
         let Some(object) = resource.as_object_mut() else {
             return resource;
         };
-        if self.search_attributes.is_some() || self.attributes.is_some() {
+        if self.has_inclusion() {
             object.retain(|name, _| {
                 if name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("schemas") {
                     return true;
@@ -574,7 +580,7 @@ impl Projection {
                 self.matches_attribute(name, false)
             });
         }
-        if self.search_excluded.is_some() || self.excluded.is_some() {
+        if self.has_exclusion() {
             if self.matches_attribute(ENTERPRISE_USER_SCHEMA, true) {
                 object.remove(ENTERPRISE_USER_SCHEMA);
             }
@@ -674,10 +680,7 @@ impl Projection {
                     let visible = match returned {
                         "always" => true,
                         "request" => self.written.contains(&path.to_ascii_lowercase()) || selected,
-                        "default" => {
-                            (self.search_attributes.is_none() && self.attributes.is_none())
-                                || selected
-                        }
+                        "default" => !self.has_inclusion() || selected,
                         _ => false,
                     };
                     if visible

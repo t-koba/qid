@@ -1228,7 +1228,7 @@ async fn scim_bulk_user_and_group_write_attributes_are_normalized_and_rejected_w
 }
 
 #[tokio::test]
-async fn scim_group_get_rejects_attribute_selection() {
+async fn scim_group_projection_selects_and_excludes_members() {
     use serde_json::json;
 
     let (app, repo, path) = setup_with_store().await;
@@ -1238,30 +1238,83 @@ async fn scim_group_get_rejects_attribute_selection() {
         Method::POST,
         "Groups",
         "corp",
-        json!({ "displayName": "engineering", "members": members }),
+        json!({ "displayName": "engineering", "externalId": "eng", "members": members }),
     )
     .await;
     assert_eq!(response.status(), StatusCode::CREATED);
+    let etag = response.headers()[ETAG].clone();
     let created = response_json(response).await;
+    assert_eq!(created["members"], members);
     let group_path = format!("Groups/{}", created["id"].as_str().unwrap());
     let listed = get_json(&app, "/scim/v2/Groups", Some("corp")).await;
-    assert_eq!(listed["totalResults"], 1);
-    assert_eq!(listed["Resources"][0]["members"], members);
+    assert_eq!(listed["Resources"], json!([created]));
     let group = get_json(&app, &format!("/scim/v2/{group_path}"), Some("corp")).await;
-    assert_eq!(group["members"], members);
+    assert_eq!(group, created);
 
-    for route in ["Groups", group_path.as_str(), "Groups/missing"] {
+    for (query, mut search, expected) in [
+        (
+            "ATTRIBUTES=members,displayName",
+            json!({ "attributes": ["members", "displayName"] }),
+            json!({
+                "id": created["id"], "schemas": created["schemas"],
+                "members": members, "displayName": "engineering",
+            }),
+        ),
+        (
+            "excludedAttributes=members,id,schemas",
+            json!({ "excludedAttributes": ["members", "id", "schemas"] }),
+            json!({
+                "id": created["id"], "schemas": created["schemas"],
+                "meta": created["meta"], "displayName": "engineering", "externalId": "eng",
+            }),
+        ),
+    ] {
+        let response = realm_request(
+            &app,
+            Method::GET,
+            &format!("{group_path}?{query}"),
+            "corp",
+            json!(null),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[ETAG], etag);
+        assert_eq!(response_json(response).await, expected);
+
+        let listed = get_json(&app, &format!("/scim/v2/Groups?{query}"), Some("corp")).await;
+        assert_eq!(listed["totalResults"], 1);
+        assert_eq!(listed["Resources"], json!([expected]));
+
+        search["schemas"] = json!([SEARCH_SCHEMA]);
+        let response = realm_request(&app, Method::POST, "Groups/.search", "corp", search).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_json(response).await, listed);
+    }
+
+    drop(app);
+    drop(repo);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn scim_group_projection_rejects_unsupported_paths() {
+    use serde_json::json;
+
+    let (app, repo, path) = setup_with_store().await;
+    // A missing resource still returns 400, not 404, for invalid selectors.
+    for route in ["Groups", "Groups/missing"] {
         for query in [
-            "attributes=members",
-            "excludedAttributes=members",
+            "attributes=Members",
+            "excludedAttributes=ID",
+            "attributes=members.value",
+            "excludedAttributes=userName",
             "attributes=",
             "excludedAttributes",
-            "attributes=members&attributes=displayName",
+            "attributes=members,,displayName",
+            "attributes=members&ATTRIBUTES=displayName",
             "excludedAttributes=members&excludedAttributes=displayName",
             "attributes%5B%5D=members",
             "excludedAttributes.value=members",
-            "ATTRIBUTES=members",
-            "EXCLUDEDATTRIBUTES%5B%5D=members",
         ] {
             let response = realm_request(
                 &app,
@@ -1277,6 +1330,19 @@ async fn scim_group_get_rejects_attribute_selection() {
                 "{route}?{query}"
             );
         }
+    }
+    for (field, value) in [
+        ("attributes", "Members"),
+        ("excludedAttributes", "ID"),
+        ("attributes", "members.value"),
+        (
+            "excludedAttributes",
+            "urn:ietf:params:scim:schemas:core:2.0:Group:members",
+        ),
+    ] {
+        let body = json!({ "schemas": [SEARCH_SCHEMA], (field): [value] });
+        let response = post_search(&app, "Groups/.search", body.to_string()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
     }
     drop(app);
     drop(repo);
@@ -7244,14 +7310,6 @@ async fn assert_search_pages(app: &Router, resource: &str, filter: &str) {
             StatusCode::BAD_REQUEST,
             "{resource}: {body}"
         );
-    }
-    if resource == "Groups" {
-        for field in ["attributes", "excludedAttributes"] {
-            let mut body = unfiltered.clone();
-            body[field] = json!(["displayName"]);
-            let rejected = post_search(app, &path, body.to_string()).await;
-            assert_eq!(rejected.status(), StatusCode::BAD_REQUEST, "{field}");
-        }
     }
     for parameter in ["sortBy=id", "attributes=id", "filter=userName%20pr"] {
         let rejected =

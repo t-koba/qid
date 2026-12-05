@@ -765,6 +765,305 @@ async fn scim_user_nested_subattribute_names_are_case_insensitive_and_canonicali
 }
 
 #[tokio::test]
+async fn scim_user_and_group_write_attribute_names_are_case_insensitive() {
+    use serde_json::json;
+
+    let (app, repo, path) = setup_with_store().await;
+    let user_create = realm_request(
+        &app,
+        Method::POST,
+        "Users",
+        "corp",
+        json!({
+            "realm": "other",
+            "USERNAME": "case-user@example.test",
+            "EXTERNALID": "hr-case-user",
+            "NAME": { "GivenName": "Ada" },
+            "EMAILS": [{ "VALUE": "ada@example.test" }],
+            "ACTIVE": true,
+            "SCHEMAS": [CORE_USER_SCHEMA],
+            "ID": "client-user-id",
+            "META": { "resourceType": "forged" }
+        }),
+    )
+    .await;
+    assert_eq!(user_create.status(), StatusCode::CREATED);
+    let created_user = response_json(user_create).await;
+    assert_eq!(created_user["userName"], "case-user@example.test");
+    assert_eq!(created_user["externalId"], "hr-case-user");
+    assert_eq!(created_user["name"], json!({ "givenName": "Ada" }));
+    assert_eq!(
+        created_user["emails"],
+        json!([{ "value": "ada@example.test" }])
+    );
+    assert_eq!(created_user["active"], true);
+    assert_eq!(created_user["schemas"], json!([CORE_USER_SCHEMA]));
+    assert_ne!(created_user["id"], "client-user-id");
+    assert_eq!(created_user["meta"]["resourceType"], "User");
+    let user_id = created_user["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        repo.get_scim_user(&user_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .realm_id,
+        "corp"
+    );
+
+    let user_put = realm_request(
+        &app,
+        Method::PUT,
+        &format!("Users/{user_id}"),
+        "corp",
+        json!({
+            "realm": "other",
+            "USERNAME": "put-case-user@example.test",
+            "NAME": { "FAMILYNAME": "Lovelace" },
+            "EMAILS": [{ "VALUE": "put@example.test" }],
+            "ID": "another-client-id",
+            "META": { "resourceType": "forged" }
+        }),
+    )
+    .await;
+    assert_eq!(user_put.status(), StatusCode::OK);
+    let replaced_user = response_json(user_put).await;
+    assert_eq!(replaced_user["id"], user_id);
+    assert_eq!(replaced_user["userName"], "put-case-user@example.test");
+    assert_eq!(replaced_user["name"], json!({ "familyName": "Lovelace" }));
+    assert_eq!(
+        replaced_user["emails"],
+        json!([{ "value": "put@example.test" }])
+    );
+    assert_eq!(replaced_user["meta"]["resourceType"], "User");
+
+    let group_create = realm_request(
+        &app,
+        Method::POST,
+        "Groups",
+        "corp",
+        json!({
+            "realm": "other",
+            "DISPLAYNAME": "case-group",
+            "EXTERNALID": "hr-case-group",
+            "MEMBERS": [{ "VALUE": "user-1" }],
+            "SCHEMAS": ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+            "ID": "client-group-id",
+            "META": { "resourceType": "forged" }
+        }),
+    )
+    .await;
+    assert_eq!(group_create.status(), StatusCode::CREATED);
+    let created_group = response_json(group_create).await;
+    assert_eq!(created_group["displayName"], "case-group");
+    assert_eq!(created_group["externalId"], "hr-case-group");
+    assert_eq!(created_group["members"], json!([{ "value": "user-1" }]));
+    assert_ne!(created_group["id"], "client-group-id");
+    assert_eq!(created_group["meta"]["resourceType"], "Group");
+    let group_id = created_group["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        repo.get_scim_group(&group_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .realm_id,
+        "corp"
+    );
+
+    let group_put = realm_request(
+        &app,
+        Method::PUT,
+        &format!("Groups/{group_id}"),
+        "corp",
+        json!({
+            "realm": "other",
+            "DISPLAYNAME": "put-case-group",
+            "MEMBERS": [{ "VaLuE": "user-2" }],
+            "ID": "another-client-id",
+            "META": { "resourceType": "forged" }
+        }),
+    )
+    .await;
+    assert_eq!(group_put.status(), StatusCode::OK);
+    let replaced_group = response_json(group_put).await;
+    assert_eq!(replaced_group["id"], group_id);
+    assert_eq!(replaced_group["displayName"], "put-case-group");
+    assert_eq!(replaced_group["members"], json!([{ "value": "user-2" }]));
+    assert_eq!(replaced_group["meta"]["resourceType"], "Group");
+
+    drop((app, repo));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn scim_user_and_group_write_attributes_fail_closed() {
+    use serde_json::json;
+
+    let (app, repo, path) = setup_with_store().await;
+    let user = realm_request(
+        &app,
+        Method::POST,
+        "Users",
+        "corp",
+        json!({ "userName": "before@example.test" }),
+    )
+    .await;
+    assert_eq!(user.status(), StatusCode::CREATED);
+    let user = response_json(user).await;
+    let user_id = user["id"].as_str().unwrap().to_owned();
+    let group = realm_request(
+        &app,
+        Method::POST,
+        "Groups",
+        "corp",
+        json!({ "displayName": "before-group" }),
+    )
+    .await;
+    assert_eq!(group.status(), StatusCode::CREATED);
+    let group = response_json(group).await;
+    let group_id = group["id"].as_str().unwrap().to_owned();
+    let users_before = repo.list_scim_users(&"corp".into()).await.unwrap();
+    let groups_before = repo.list_scim_groups(&"corp".into()).await.unwrap();
+
+    for (resource, body) in [
+        (
+            "Users",
+            json!({ "userName": "unknown@example.test", "notAdvertised": true }),
+        ),
+        (
+            "Groups",
+            json!({ "displayName": "unknown-group", "notAdvertised": true }),
+        ),
+        (
+            "Users",
+            json!({ "userName": "one@example.test", "USERNAME": "two@example.test" }),
+        ),
+        (
+            "Groups",
+            json!({ "displayName": "one-group", "DISPLAYNAME": "two-group" }),
+        ),
+    ] {
+        let response = realm_request(&app, Method::POST, resource, "corp", body).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{resource}");
+    }
+
+    let user_put = realm_request(
+        &app,
+        Method::PUT,
+        &format!("Users/{user_id}"),
+        "corp",
+        json!({ "userName": "changed@example.test", "notAdvertised": true }),
+    )
+    .await;
+    assert_eq!(user_put.status(), StatusCode::BAD_REQUEST);
+    let group_put = realm_request(
+        &app,
+        Method::PUT,
+        &format!("Groups/{group_id}"),
+        "corp",
+        json!({ "displayName": "changed-group", "notAdvertised": true }),
+    )
+    .await;
+    assert_eq!(group_put.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        repo.list_scim_users(&"corp".into()).await.unwrap(),
+        users_before
+    );
+    assert_eq!(
+        repo.list_scim_groups(&"corp".into()).await.unwrap(),
+        groups_before
+    );
+
+    drop((app, repo));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn scim_bulk_user_and_group_write_attributes_are_normalized_and_rejected_when_invalid() {
+    use serde_json::json;
+
+    let app = setup().await;
+    let user = realm_request(
+        &app,
+        Method::POST,
+        "Users",
+        "corp",
+        json!({ "userName": "bulk-put-user@example.test" }),
+    )
+    .await;
+    assert_eq!(user.status(), StatusCode::CREATED);
+    let user_id = response_json(user).await["id"].as_str().unwrap().to_owned();
+    let group = realm_request(
+        &app,
+        Method::POST,
+        "Groups",
+        "corp",
+        json!({ "displayName": "bulk-put-group" }),
+    )
+    .await;
+    assert_eq!(group.status(), StatusCode::CREATED);
+    let group_id = response_json(group).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let bulk = version_test_bulk(
+        &app,
+        json!({ "failOnErrors": 0, "Operations": [
+            { "method": "POST", "path": "/Users", "data": {
+                "realm": "corp", "USERNAME": "bulk-case@example.test",
+                "NAME": { "GIVENNAME": "Bulk" }, "EMAILS": [{ "VALUE": "bulk@example.test" }]
+            } },
+            { "method": "POST", "path": "/Groups", "data": {
+                "realm": "corp", "DISPLAYNAME": "bulk-case-group",
+                "MEMBERS": [{ "VALUE": "bulk-user" }]
+            } },
+            { "method": "PUT", "path": format!("/Users/{user_id}"), "data": {
+                "realm": "corp", "USERNAME": "bulk-put-user@example.test"
+            } },
+            { "method": "PUT", "path": format!("/Groups/{group_id}"), "data": {
+                "realm": "corp", "DISPLAYNAME": "bulk-put-group"
+            } },
+            { "method": "POST", "path": "/Users", "data": {
+                "realm": "corp", "userName": "bulk-bad@example.test", "unsupported": true
+            } },
+            { "method": "POST", "path": "/Groups", "data": {
+                "realm": "corp", "displayName": "duplicate", "DISPLAYNAME": "alias"
+            } }
+        ] }),
+    )
+    .await;
+    let operations = bulk["Operations"].as_array().unwrap();
+    assert_eq!(operations[0]["status"], "201");
+    assert_eq!(
+        operations[0]["response"]["userName"],
+        "bulk-case@example.test"
+    );
+    assert_eq!(
+        operations[0]["response"]["name"],
+        json!({ "givenName": "Bulk" })
+    );
+    assert_eq!(
+        operations[0]["response"]["emails"],
+        json!([{ "value": "bulk@example.test" }])
+    );
+    assert_eq!(operations[1]["status"], "201");
+    assert_eq!(operations[1]["response"]["displayName"], "bulk-case-group");
+    assert_eq!(
+        operations[1]["response"]["members"],
+        json!([{ "value": "bulk-user" }])
+    );
+    assert_eq!(operations[2]["status"], "200");
+    assert_eq!(
+        operations[2]["response"]["userName"],
+        "bulk-put-user@example.test"
+    );
+    assert_eq!(operations[3]["status"], "200");
+    assert_eq!(operations[3]["response"]["displayName"], "bulk-put-group");
+    assert_eq!(operations[4]["status"], "400");
+    assert_eq!(operations[5]["status"], "400");
+}
+
+#[tokio::test]
 async fn scim_group_get_rejects_attribute_selection() {
     use serde_json::json;
 
@@ -4687,11 +4986,18 @@ async fn sql_scim_checks_user_and_group_versions_before_mutating() {
 
 async fn assert_conditional_user_and_group_routes(app: Router) {
     for (resource, attribute) in [("Users", "userName"), ("Groups", "displayName")] {
+        let write_data = |value| {
+            let mut data = serde_json::json!({"realm": "corp", attribute: value});
+            if resource == "Users" {
+                data["active"] = true.into();
+            }
+            data
+        };
         let created = version_test_bulk(
             &app,
             serde_json::json!({"Operations": [{
                 "method": "POST", "path": format!("/{resource}"),
-                "data": {"realm": "corp", attribute: "initial", "active": true}
+                "data": write_data("initial")
             }]}),
         )
         .await;
@@ -4704,7 +5010,7 @@ async fn assert_conditional_user_and_group_routes(app: Router) {
             &app,
             serde_json::json!({"Operations": [{
                 "method": "PUT", "path": path, "version": original_version,
-                "data": {"realm": "corp", attribute: "seeded", "active": true}
+                "data": write_data("seeded")
             }]}),
         )
         .await;
@@ -4721,7 +5027,7 @@ async fn assert_conditional_user_and_group_routes(app: Router) {
                     "op": "replace", "path": attribute, "value": "patched"
                 }]})
             } else {
-                serde_json::json!({"realm": "corp", attribute: "replaced", "active": true})
+                write_data("replaced")
             };
             let mut operation = serde_json::json!({
                 "method": method, "path": path, "bulkId": "conditional",

@@ -790,6 +790,11 @@ is a boolean and whose other advertised subattributes are strings, `members`
 an array of member objects, and the Enterprise User extension an object. The
 Enterprise `deprovisioned_at` marker remains server-owned: client values are
 stripped and only the authoritative timestamp is returned.
+User and Group POST, PUT, and Bulk write bodies match supported top-level SCIM
+attribute names case-insensitively and canonicalize accepted names. Unsupported
+top-level names and duplicate case-insensitive aliases return HTTP 400. The
+internal `realm` field remains exact, and an authenticated realm takes
+precedence; supplied server-owned `id` and `meta` fields are ignored.
 
 Device IDs and EventSubscription IDs are global within each resource type. POST inserts a new ID or deliberately upserts an existing ID in the authenticated realm (both return `201`). The authenticated context, not a supplied body realm, determines ownership. Reusing another realm's ID returns `409 Conflict` and leaves the incumbent record unchanged; ownership is enforced atomically by storage.
 

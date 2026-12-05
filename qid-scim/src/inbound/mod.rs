@@ -141,6 +141,7 @@ pub(crate) fn require_patch_value(operation: &PatchOperation) -> Result<(), QidE
 /// `directory_provider_id` field: ownership is server-owned and never
 /// accepted from clients (including inside `enterprise`).
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CreateUser {
     #[serde(default)]
     pub(crate) realm: Option<String>,
@@ -172,6 +173,7 @@ pub(crate) struct CreateUser {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CreateGroup {
     #[serde(default, rename = "externalId")]
     pub(crate) external_id: Option<String>,
@@ -264,6 +266,45 @@ fn decode<T: serde::de::DeserializeOwned>(raw: Value, description: &str) -> Resu
     serde_json::from_value(raw).map_err(|error| QidError::BadRequest {
         message: format!("invalid {description} data: {error}"),
     })
+}
+
+/// Canonicalize advertised top-level SCIM names and reject case-insensitive
+/// aliases before strict struct decoding. Unknown names remain for Serde to
+/// reject, while extension URNs retain their existing identifier semantics.
+fn normalize_scim_attributes(
+    raw: &mut Value,
+    known: &[&str],
+    resource: &str,
+) -> Result<(), QidError> {
+    let Some(object) = raw.as_object_mut() else {
+        return Ok(());
+    };
+    let mut normalized = serde_json::Map::new();
+    for (name, value) in std::mem::take(object) {
+        let canonical = known
+            .iter()
+            .copied()
+            .find(|supported| name.eq_ignore_ascii_case(supported))
+            .unwrap_or(name.as_str());
+        if normalized.contains_key(canonical) {
+            return Err(QidError::BadRequest {
+                message: format!("duplicate {resource} attributes differing only by case"),
+            });
+        }
+        normalized.insert(canonical.to_owned(), value);
+    }
+    *object = normalized;
+    Ok(())
+}
+
+fn remove_server_owned_attributes(raw: &mut Value, include_schemas: bool) {
+    if let Some(object) = raw.as_object_mut() {
+        object.remove("id");
+        object.remove("meta");
+        if include_schemas {
+            object.remove("schemas");
+        }
+    }
 }
 
 // Move untyped fields out before decoding the typed metadata. Sending an
@@ -373,18 +414,33 @@ pub(crate) fn reject_unsupported_user_extensions(raw: &serde_json::Value) -> Res
     Ok(())
 }
 
-/// Validate the raw User payload and deserialize it without widening
-/// `deny_unknown_fields` to other fields.
+/// Validate the raw User payload, canonicalize its advertised names, and
+/// strictly deserialize the remaining typed fields.
 pub(crate) fn parse_create_user(mut raw: serde_json::Value) -> Result<CreateUser, QidError> {
+    qid_core::web::require_json_object(&raw, "user")?;
+    normalize_scim_attributes(
+        &mut raw,
+        &[
+            "id",
+            "meta",
+            "schemas",
+            "externalId",
+            "userName",
+            "name",
+            "emails",
+            "active",
+        ],
+        "User",
+    )?;
     let custom = raw
         .as_object_mut()
         .map(custom::Input::take)
         .transpose()?
         .unwrap_or_default();
-    qid_core::web::require_json_object(&raw, "user")?;
     let name = take_member(&mut raw, "name", 3);
     let emails = take_member(&mut raw, "emails", 4);
     let enterprise = take_member(&mut raw, crate::ENTERPRISE_USER_SCHEMA, 5);
+    remove_server_owned_attributes(&mut raw, false);
     let mut req: CreateUser = decode(raw, "user")?;
     req.name = name.filter(|value| !value.is_null());
     req.emails = emails.filter(|value| !value.is_null());
@@ -428,10 +484,24 @@ pub(crate) fn reject_unsupported_schemas(
     Ok(())
 }
 
-/// Validate the raw Group payload and deserialize it.
+/// Validate the raw Group payload, canonicalize its advertised names, and
+/// strictly deserialize the remaining typed fields.
 pub(crate) fn parse_create_group(mut raw: serde_json::Value) -> Result<CreateGroup, QidError> {
     qid_core::web::require_json_object(&raw, "group")?;
+    normalize_scim_attributes(
+        &mut raw,
+        &[
+            "id",
+            "meta",
+            "schemas",
+            "externalId",
+            "displayName",
+            "members",
+        ],
+        "Group",
+    )?;
     let members = take_member(&mut raw, "members", 3);
+    remove_server_owned_attributes(&mut raw, true);
     let mut group: CreateGroup = decode(raw, "group")?;
     group.members = members.filter(|value| !value.is_null());
     Ok(group)

@@ -2851,13 +2851,16 @@ async fn assert_realm_upsert_contract<R: Repository>(repo: Arc<R>) {
         // A body claiming the incumbent realm must not override the other context.
         changed["realm"] = "corp".into();
         let response = realm_request(&app, Method::POST, resource, "other", changed.clone()).await;
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert!(
-            response_json(response).await["error"]
-                .as_str()
-                .unwrap()
-                .starts_with("conflict:")
-        );
+        let error_resource = if resource == "Devices" {
+            "Device"
+        } else {
+            "EventSubscription"
+        };
+        assert_scim_uniqueness_conflict(
+            response,
+            &format!("SCIM {error_resource} identifier already exists"),
+        )
+        .await;
         assert_eq!(stored_resource(repo.as_ref(), resource).await, incumbent);
         let path = format!("{resource}/shared-id");
         let response =

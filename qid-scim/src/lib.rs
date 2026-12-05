@@ -300,7 +300,7 @@ async fn create_device<R: Repository>(
         .upsert_scim_device(&device_to_record(&device))
         .await
     {
-        return qid_http::error_response(error);
+        return inbound::scim_create_error(error, "Device");
     }
     (StatusCode::CREATED, Json(rfc_9944_device_response(device))).into_response()
 }
@@ -447,7 +447,7 @@ async fn create_event_subscription<R: Repository>(
         .upsert_scim_event_subscription(&event_subscription_to_record(&sub))
         .await
     {
-        return qid_http::error_response(error);
+        return inbound::scim_create_error(error, "EventSubscription");
     }
     (
         StatusCode::CREATED,

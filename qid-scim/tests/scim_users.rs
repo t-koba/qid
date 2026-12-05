@@ -1849,6 +1849,207 @@ async fn scim_bulk_failed_cycle_leaves_no_unresolved_references() {
 }
 
 #[tokio::test]
+async fn scim_bulk_cycle_finalization_failure_keeps_targets_resolved() {
+    use serde_json::json;
+
+    let fixture = SqliteTestDb::setup().await;
+    fixture
+        .repo
+        .create_realm(
+            &"tenant".into(),
+            &"corp".into(),
+            "https://corp.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+    let app = test_app(fixture.repo.clone());
+    let db_url = format!("sqlite:{}", fixture.dir.join("store.db").display());
+    let pool = sqlx::SqlitePool::connect(&db_url).await.unwrap();
+    let corp = qid_core::RealmId("corp".into());
+    let group = |alias: &str, name: &str, peer: &str| {
+        json!({
+            "method": "POST", "path": "/Groups", "bulkId": alias,
+            "data": {"realm": "corp", "displayName": name,
+                "members": [{"value": peer, "type": "Group"}]}
+        })
+    };
+    let assert_no_dangling = |groups: &[qid_core::models::ScimGroup],
+                              users: &[qid_core::models::ScimUser]| {
+        let group_ids: std::collections::HashSet<_> =
+            groups.iter().map(|group| group.id.as_str()).collect();
+        let user_ids: std::collections::HashSet<_> =
+            users.iter().map(|user| user.id.as_str()).collect();
+        for stored in groups {
+            for member in stored.members_json.as_array().into_iter().flatten() {
+                if let Some(value) = member.get("value").and_then(|value| value.as_str()) {
+                    assert!(!value.contains("bulkId:"), "{stored:?}");
+                    assert!(
+                        group_ids.contains(value),
+                        "persisted Group member must resolve to a Group: {stored:?}"
+                    );
+                }
+            }
+        }
+        for stored in users {
+            // `displayName` is free text; only manager reference fields resolve.
+            if let Some(manager) = stored.enterprise_json.get("manager") {
+                for field in ["value", "$ref"] {
+                    if let Some(value) = manager.get(field).and_then(|value| value.as_str()) {
+                        assert!(!value.contains("bulkId:"), "{stored:?}");
+                        let target = value.rsplit('/').next().unwrap_or(value);
+                        assert!(user_ids.contains(target), "{stored:?}");
+                    }
+                }
+            }
+        }
+    };
+
+    // Fail B's finalization after A has stored its link. Preserve B as a
+    // target, so A's successful 201 never points to a deleted resource.
+    sqlx::query(
+        "CREATE TRIGGER fail_cycle_finalize BEFORE UPDATE ON scim_groups \
+         WHEN NEW.display_name IN ('cycle-b', 'cycle-b2') \
+         BEGIN SELECT RAISE(ABORT, 'injected finalization failure'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let failed = version_test_bulk(
+        &app,
+        json!({"Operations": [
+            group("a", "cycle-a", "bulkId:b"),
+            group("b", "cycle-b", "bulkId:a"),
+        ]}),
+    )
+    .await;
+    let ops = failed["Operations"].as_array().unwrap();
+    assert_eq!(ops.len(), 2, "{ops:?}");
+    assert_eq!(ops[0]["bulkId"], "a", "{ops:?}");
+    assert_eq!(ops[0]["status"], "201", "{ops:?}");
+    assert_eq!(ops[1]["bulkId"], "b", "{ops:?}");
+    assert_eq!(ops[1]["status"], "503", "{ops:?}");
+    let groups = fixture.repo.list_scim_groups(&corp).await.unwrap();
+    let users = fixture.repo.list_scim_users(&corp).await.unwrap();
+    assert_eq!(groups.len(), 2, "{groups:?}");
+    let group_a = groups
+        .iter()
+        .find(|group| group.display_name == "cycle-a")
+        .unwrap();
+    let group_b = groups
+        .iter()
+        .find(|group| group.display_name == "cycle-b")
+        .unwrap();
+    assert_eq!(group_a.members_json[0]["value"], group_b.id);
+    assert!(group_b.members_json.as_array().unwrap().is_empty());
+    assert_no_dangling(&groups, &users);
+
+    // With failOnErrors=1, A succeeds and B fails; C remains staged as a
+    // target for A/B but is not finalized after the threshold is reached.
+    let stopped = version_test_bulk(
+        &app,
+        json!({"failOnErrors": 1, "Operations": [
+            group("a2", "cycle-a2", "bulkId:b2"),
+            group("b2", "cycle-b2", "bulkId:c2"),
+            group("c2", "cycle-c2", "bulkId:a2"),
+        ]}),
+    )
+    .await;
+    let ops = stopped["Operations"].as_array().unwrap();
+    assert_eq!(ops.len(), 2, "{ops:?}");
+    assert_eq!(ops[0]["bulkId"], "a2", "{ops:?}");
+    assert_eq!(ops[0]["status"], "201", "{ops:?}");
+    assert_eq!(ops[1]["bulkId"], "b2", "{ops:?}");
+    assert_eq!(ops[1]["status"], "503", "{ops:?}");
+    let groups = fixture.repo.list_scim_groups(&corp).await.unwrap();
+    let users = fixture.repo.list_scim_users(&corp).await.unwrap();
+    assert_eq!(groups.len(), 5, "{groups:?}");
+    let group_a = groups
+        .iter()
+        .find(|group| group.display_name == "cycle-a2")
+        .unwrap();
+    let group_b = groups
+        .iter()
+        .find(|group| group.display_name == "cycle-b2")
+        .unwrap();
+    let group_c = groups
+        .iter()
+        .find(|group| group.display_name == "cycle-c2")
+        .unwrap();
+    assert_eq!(group_a.members_json[0]["value"], group_b.id);
+    assert!(group_b.members_json.as_array().unwrap().is_empty());
+    assert!(group_c.members_json.as_array().unwrap().is_empty());
+    assert_no_dangling(&groups, &users);
+
+    sqlx::query("DROP TRIGGER fail_cycle_finalize")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ok = version_test_bulk(
+        &app,
+        json!({"Operations": [
+            group("ok-a", "cycle-ok-a", "bulkId:ok-b"),
+            group("ok-b", "cycle-ok-b", "bulkId:ok-a"),
+        ]}),
+    )
+    .await;
+    let ops = ok["Operations"].as_array().unwrap();
+    assert!(ops.iter().all(|op| op["status"] == "201"), "{ops:?}");
+    let groups = fixture.repo.list_scim_groups(&corp).await.unwrap();
+    let users = fixture.repo.list_scim_users(&corp).await.unwrap();
+    assert_eq!(groups.len(), 7, "{groups:?}");
+    assert_no_dangling(&groups, &users);
+
+    // The same failure order applies to User.manager references.
+    sqlx::query(
+        "CREATE TRIGGER fail_manager_finalize BEFORE UPDATE ON scim_users \
+         WHEN NEW.user_name = 'cycle-manager-b' \
+         BEGIN SELECT RAISE(ABORT, 'injected finalization failure'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let user = |alias: &str, name: &str, peer: &str| {
+        json!({
+            "method": "POST", "path": "/Users", "bulkId": alias,
+            "data": {
+                "realm": "corp", "userName": name,
+                ENTERPRISE_USER_SCHEMA: {"manager": {
+                    "value": peer, "$ref": peer, "displayName": peer
+                }}
+            }
+        })
+    };
+    let failed = version_test_bulk(
+        &app,
+        json!({"Operations": [
+            user("m1", "cycle-manager-a", "bulkId:m2"),
+            user("m2", "cycle-manager-b", "bulkId:m1"),
+        ]}),
+    )
+    .await;
+    let ops = failed["Operations"].as_array().unwrap();
+    assert_eq!(ops.len(), 2, "{ops:?}");
+    assert_eq!(ops[0]["bulkId"], "m1", "{ops:?}");
+    assert_eq!(ops[0]["status"], "201", "{ops:?}");
+    assert_eq!(ops[1]["bulkId"], "m2", "{ops:?}");
+    assert_eq!(ops[1]["status"], "503", "{ops:?}");
+    let groups = fixture.repo.list_scim_groups(&corp).await.unwrap();
+    let users = fixture.repo.list_scim_users(&corp).await.unwrap();
+    assert_eq!(groups.len(), 7, "{groups:?}");
+    assert_eq!(users.len(), 2, "{users:?}");
+    assert_no_dangling(&groups, &users);
+    sqlx::query("DROP TRIGGER fail_manager_finalize")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    pool.close().await;
+    drop(app);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
 async fn scim_bulk_resolves_user_manager_cycles() {
     use serde_json::json;
 

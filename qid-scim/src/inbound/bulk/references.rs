@@ -630,7 +630,22 @@ impl Cycle<'_> {
             self.discard_staged(state, staged).await;
             return;
         }
-        for item in staged {
+        // Once one link is stored, every staged ID may be a target of an
+        // earlier successful operation. Preserve the cohort on later write
+        // failures rather than deleting a target and leaving a dangling link.
+        let mut finalized_any = false;
+        let mut queue: std::collections::VecDeque<Staged> = staged.into_iter().collect();
+        while let Some(item) = queue.pop_front() {
+            if *self.budget == 0 {
+                let mut remaining = vec![item];
+                remaining.extend(queue.drain(..));
+                if finalized_any {
+                    self.clear_staged_ids(&remaining);
+                } else {
+                    self.discard_staged(state, remaining).await;
+                }
+                return;
+            }
             match item {
                 Staged::Group {
                     index: i,
@@ -638,20 +653,6 @@ impl Cycle<'_> {
                     group,
                     members,
                 } => {
-                    if *self.budget == 0 {
-                        // Never leave an empty staging record without a
-                        // response. No links have been stored yet for this
-                        // record, so removing it cannot dangle prior links.
-                        let _ = delete_group_record(
-                            state,
-                            &group.id,
-                            Some(stage_version(&group)),
-                            Some(&group.realm_id),
-                        )
-                        .await;
-                        self.ids[i] = None;
-                        continue;
-                    }
                     let condition = stage_version(&group);
                     let group_id = group.id.clone();
                     let group_realm = group.realm_id.clone();
@@ -670,29 +671,24 @@ impl Cycle<'_> {
                     )
                     .await
                     {
-                        Ok(group) => record(
-                            &mut self.results[i],
-                            self.budget,
-                            bulk_success(
-                                "POST".into(),
-                                alias,
-                                "201",
-                                Some(format!("/scim/v2/Groups/{}", group.id)),
-                                Some(scim_group(group)),
-                            ),
-                        ),
+                        Ok(group) => {
+                            record(
+                                &mut self.results[i],
+                                self.budget,
+                                bulk_success(
+                                    "POST".into(),
+                                    alias,
+                                    "201",
+                                    Some(format!("/scim/v2/Groups/{}", group.id)),
+                                    Some(scim_group(group)),
+                                ),
+                            );
+                            finalized_any = true;
+                        }
                         Err(error) => {
                             self.ids[i] = None;
-                            // A failed finalization must not leave an empty
-                            // staging record with incomplete linkage.
-                            let _ = delete_group_record(
-                                state,
-                                &group_id,
-                                Some(condition),
-                                Some(&group_realm),
-                            )
-                            .await;
-                            if matches!(error.status_code(), 404 | 412) {
+                            let conflict = matches!(error.status_code(), 404 | 412);
+                            if conflict {
                                 self.error(i, alias, circular_conflict().into());
                             } else {
                                 record(
@@ -701,6 +697,30 @@ impl Cycle<'_> {
                                     bulk_write_error(alias, error),
                                 );
                             }
+                            if conflict {
+                                // A stale/missing stage may have been changed
+                                // concurrently. Keep all remaining targets.
+                                let remaining: Vec<_> = queue.drain(..).collect();
+                                self.clear_staged_ids(&remaining);
+                                return;
+                            }
+                            if !finalized_any {
+                                // Nothing linked to the cohort yet, so a
+                                // conditional cleanup cannot leave dangling
+                                // references to an earlier cycle member.
+                                let _ = delete_group_record(
+                                    state,
+                                    &group_id,
+                                    Some(condition),
+                                    Some(&group_realm),
+                                )
+                                .await;
+                                let remaining: Vec<_> = queue.drain(..).collect();
+                                self.discard_staged(state, remaining).await;
+                                return;
+                            }
+                            // Earlier links remain valid because the failed
+                            // and not-yet-finalized records are retained.
                         }
                     }
                 }
@@ -711,20 +731,6 @@ impl Cycle<'_> {
                     manager,
                     projection,
                 } => {
-                    if *self.budget == 0 {
-                        let condition =
-                            Condition::new(user.realm_id.clone(), &user_version(state, &user));
-                        let _ = delete_user_record(
-                            state,
-                            &user.id,
-                            true,
-                            Some(condition),
-                            Some(&user.realm_id),
-                        )
-                        .await;
-                        self.ids[i] = None;
-                        continue;
-                    }
                     let condition =
                         Condition::new(user.realm_id.clone(), &user_version(state, &user));
                     let user_id = user.id.clone();
@@ -755,28 +761,24 @@ impl Cycle<'_> {
                     )
                     .await
                     {
-                        Ok(user) => record(
-                            &mut self.results[i],
-                            self.budget,
-                            bulk_success(
-                                "POST".into(),
-                                alias,
-                                "201",
-                                Some(format!("/scim/v2/Users/{}", user.id)),
-                                Some(user_response(state, user, &projection)),
-                            ),
-                        ),
+                        Ok(user) => {
+                            record(
+                                &mut self.results[i],
+                                self.budget,
+                                bulk_success(
+                                    "POST".into(),
+                                    alias,
+                                    "201",
+                                    Some(format!("/scim/v2/Users/{}", user.id)),
+                                    Some(user_response(state, user, &projection)),
+                                ),
+                            );
+                            finalized_any = true;
+                        }
                         Err(error) => {
                             self.ids[i] = None;
-                            let _ = delete_user_record(
-                                state,
-                                &user_id,
-                                true,
-                                Some(condition),
-                                Some(&user_realm),
-                            )
-                            .await;
-                            if matches!(error.status_code(), 404 | 412) {
+                            let conflict = matches!(error.status_code(), 404 | 412);
+                            if conflict {
                                 self.error(i, alias, circular_conflict().into());
                             } else {
                                 record(
@@ -785,10 +787,37 @@ impl Cycle<'_> {
                                     bulk_write_error(alias, error),
                                 );
                             }
+                            if conflict {
+                                let remaining: Vec<_> = queue.drain(..).collect();
+                                self.clear_staged_ids(&remaining);
+                                return;
+                            }
+                            if !finalized_any {
+                                let _ = delete_user_record(
+                                    state,
+                                    &user_id,
+                                    true,
+                                    Some(condition),
+                                    Some(&user_realm),
+                                )
+                                .await;
+                                let remaining: Vec<_> = queue.drain(..).collect();
+                                self.discard_staged(state, remaining).await;
+                                return;
+                            }
                         }
                     }
                 }
             }
+        }
+    }
+
+    fn clear_staged_ids(&mut self, staged: &[Staged]) {
+        for item in staged {
+            let index = match item {
+                Staged::Group { index, .. } | Staged::User { index, .. } => *index,
+            };
+            self.ids[index] = None;
         }
     }
 

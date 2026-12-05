@@ -7,6 +7,7 @@ use qid_core::{
     error::{QidError, QidResult},
     models::{ScimCustomAttributes, ScimUser},
     state::SharedState,
+    util::urn_lexically_eq,
 };
 use serde_json::{Map, Value};
 
@@ -38,31 +39,46 @@ pub(super) fn configured<'a, R>(state: &'a SharedState<R>, realm: &str) -> &'a S
     protocol(state, realm).map_or(&[], |scim| &scim.custom_schemas)
 }
 
-fn schema_for<'a>(schemas: &'a Schemas, id: &str) -> Option<&'a CustomScimSchemaConfig> {
+fn schema_by_id<'a>(schemas: &'a Schemas, id: &str) -> Option<&'a CustomScimSchemaConfig> {
     schemas
         .iter()
-        .find(|schema| schema.id.eq_ignore_ascii_case(id))
+        .find(|schema| urn_lexically_eq(id, &schema.id))
 }
 
 fn attribute_for<'a>(
     schema: &'a CustomScimSchemaConfig,
     name: &str,
-) -> QidResult<&'a CustomScimAttributeConfig> {
+) -> Option<&'a CustomScimAttributeConfig> {
     schema
         .attributes
         .iter()
         .find(|attr| attr.name.eq_ignore_ascii_case(name))
-        .ok_or_else(|| invalid("unknown SCIM custom attribute"))
+}
+
+fn qualified_attributes<'a>(
+    schemas: &'a Schemas,
+    path: &str,
+) -> impl Iterator<Item = (&'a CustomScimSchemaConfig, &'a CustomScimAttributeConfig)> {
+    let parts = path.rsplit_once(':');
+    schemas.iter().filter_map(move |schema| {
+        let (id, name) = parts?;
+        // RFC 7644 §3.10 folds the schema prefix too, but only in attribute paths.
+        if schema.id.eq_ignore_ascii_case(id) {
+            Some((schema, attribute_for(schema, name)?))
+        } else {
+            None
+        }
+    })
 }
 
 pub(crate) fn filter_attribute<'a>(
     schemas: &'a Schemas,
     path: &str,
 ) -> Option<(&'a CustomScimSchemaConfig, &'a CustomScimAttributeConfig)> {
-    let (id, name) = path.rsplit_once(':')?;
-    let schema = schema_for(schemas, id)?;
-    let attr = attribute_for(schema, name).ok()?;
-    (attr.returned() != "never" && attr.mutability() != "writeOnly").then_some((schema, attr))
+    let mut matches = qualified_attributes(schemas, path);
+    let (schema, attr) = matches.next()?;
+    (matches.next().is_none() && attr.returned() != "never" && attr.mutability() != "writeOnly")
+        .then_some((schema, attr))
 }
 
 fn invalid(message: &str) -> QidError {
@@ -87,16 +103,11 @@ fn validate_selection_path(path: &str, schemas: &Schemas) -> QidResult<()> {
     ]
     .iter()
     .any(|name| path.eq_ignore_ascii_case(name));
-    let extension_schema =
-        path.eq_ignore_ascii_case(ENTERPRISE_USER_SCHEMA) || schema_for(schemas, path).is_some();
-    let extension_attribute = path.rsplit_once(':').is_some_and(|(schema_id, name)| {
-        schema_for(schemas, schema_id).is_some_and(|schema| {
-            schema
-                .attributes
-                .iter()
-                .any(|attribute| attribute.name.eq_ignore_ascii_case(name))
-        })
-    });
+    let extension_schema = path.eq_ignore_ascii_case(ENTERPRISE_USER_SCHEMA)
+        || schemas
+            .iter()
+            .any(|schema| schema.id.eq_ignore_ascii_case(path));
+    let extension_attribute = qualified_attributes(schemas, path).next().is_some();
     if !core_attribute && !extension_schema && !extension_attribute {
         return Err(invalid("unsupported SCIM User attribute selection path"));
     }
@@ -118,13 +129,25 @@ impl Input {
             .unwrap_or_default();
         let keys: Vec<_> = object
             .keys()
-            .filter(|id| has_urn_scheme(id) && id.as_str() != ENTERPRISE_USER_SCHEMA)
+            .filter(|id| has_urn_scheme(id))
             .cloned()
             .collect();
-        let objects = keys
-            .into_iter()
-            .filter_map(|key| object.remove(&key).map(|value| (key, value)))
-            .collect();
+        let mut objects = Map::new();
+        let mut enterprise = None;
+        for key in keys {
+            if let Some(value) = object.remove(&key) {
+                if urn_lexically_eq(&key, ENTERPRISE_USER_SCHEMA) {
+                    if enterprise.replace(value).is_some() {
+                        return Err(invalid("duplicate SCIM Enterprise User extension"));
+                    }
+                } else {
+                    objects.insert(key, value);
+                }
+            }
+        }
+        if let Some(value) = enterprise {
+            object.insert(ENTERPRISE_USER_SCHEMA.to_owned(), value);
+        }
         Ok(Self { declared, objects })
     }
 
@@ -145,11 +168,11 @@ impl Input {
     ) -> QidResult<BTreeSet<&'a str>> {
         let mut written = BTreeSet::new();
         for (id, value) in self.objects {
-            let schema = schema_for(schemas, &id).ok_or_else(unsupported_schema_error)?;
+            let schema = schema_by_id(schemas, &id).ok_or_else(unsupported_schema_error)?;
             if !written.insert(schema.id.as_str()) {
                 return Err(invalid("duplicate SCIM custom extension"));
             }
-            let attrs = stored.entry(schema.id.to_ascii_lowercase()).or_default();
+            let attrs = stored.entry(schema.storage_key()).or_default();
             let provided = write_object(schema, attrs, value, patch_op)?;
             if patch_op.is_none() {
                 // POST and PUT must supply required attributes for each included
@@ -158,12 +181,14 @@ impl Input {
             }
         }
         for id in self.declared {
-            if id != CORE_USER_SCHEMA && id != ENTERPRISE_USER_SCHEMA {
-                let schema = schema_for(schemas, &id).ok_or_else(unsupported_schema_error)?;
+            if !urn_lexically_eq(&id, CORE_USER_SCHEMA)
+                && !urn_lexically_eq(&id, ENTERPRISE_USER_SCHEMA)
+            {
+                let schema = schema_by_id(schemas, &id).ok_or_else(unsupported_schema_error)?;
                 if written.insert(&schema.id) && patch_op.is_none() {
                     require_attributes(schema, |_| false)?;
                 }
-                stored.entry(schema.id.to_ascii_lowercase()).or_default();
+                stored.entry(schema.storage_key()).or_default();
             }
         }
         Ok(written)
@@ -181,15 +206,15 @@ pub(super) fn finish_write(
         .iter()
         .filter(|schema| written.contains(schema.id.as_str()))
     {
-        let key = schema.id.to_ascii_lowercase();
-        if let Some(attrs) = stored.get(&key) {
+        let storage = schema.storage_key();
+        if let Some(attrs) = stored.get(&storage) {
             require_attributes(schema, |attr| {
                 attrs
                     .get(&attr.name.to_ascii_lowercase())
                     .is_some_and(|value| valid_value(attr, value) && assigned(value))
             })?;
             if attrs.is_empty() {
-                stored.remove(&key);
+                stored.remove(&storage);
             }
         }
     }
@@ -233,25 +258,23 @@ pub(super) fn patch<'a>(
     path: &str,
     value: &mut Option<Value>,
 ) -> QidResult<bool> {
-    let schema = schema_for(schemas, path);
-    let (schema, attr) = if let Some(schema) = schema {
-        if !super::urn::lexically_eq(path, &schema.id) {
-            return Err(unsupported_schema_error());
-        }
+    let (schema, attr) = if let Some(schema) = schema_by_id(schemas, path) {
         (schema, None)
-    } else if let Some((schema, name)) = path
-        .rsplit_once(':')
-        .and_then(|(id, name)| Some((schema_for(schemas, id)?, name)))
-    {
-        (schema, Some(attribute_for(schema, name)?))
     } else {
-        return Ok(false);
+        let mut matches = qualified_attributes(schemas, path);
+        let Some((schema, attr)) = matches.next() else {
+            return Ok(false);
+        };
+        if matches.next().is_some() {
+            return Err(invalid("ambiguous SCIM custom attribute path"));
+        }
+        (schema, Some(attr))
     };
     if !matches!(op, "add" | "replace" | "remove") {
         return Err(super::unsupported_patch(op, path));
     }
     written.insert(&schema.id);
-    let key = schema.id.to_ascii_lowercase();
+    let key = schema.storage_key();
     if op == "remove" && value.is_some() {
         return Err(invalid("SCIM custom remove does not accept a value"));
     }
@@ -289,7 +312,8 @@ fn write_object<'a>(
     };
     let mut provided = BTreeSet::new();
     for (name, value) in object {
-        let attr = attribute_for(schema, &name)?;
+        let attr =
+            attribute_for(schema, &name).ok_or_else(|| invalid("unknown SCIM custom attribute"))?;
         if patch_op.is_none() && attr.mutability() == "readOnly" {
             continue;
         }
@@ -439,12 +463,8 @@ fn projection_query_parameter(name: &str) -> Option<&'static str> {
 }
 
 fn group_selection_path(path: &str) -> &str {
-    // Bare URN shorthand uses RFC 2141 §5 equivalence: only scheme and NID fold case.
-    const NSS_START: usize = "urn:ietf:".len();
-    if let Some((prefix, nss)) = path.split_at_checked(NSS_START)
-        && prefix.eq_ignore_ascii_case(&CORE_GROUP_SCHEMA[..NSS_START])
-        && nss == &CORE_GROUP_SCHEMA[NSS_START..]
-    {
+    // The bare Group shorthand keeps its lexical URN comparison.
+    if urn_lexically_eq(path, CORE_GROUP_SCHEMA) {
         return CORE_GROUP_SCHEMA;
     }
 
@@ -466,7 +486,8 @@ pub(crate) struct Projection {
     excluded: Option<String>,
     search_attributes: Option<Vec<String>>,
     search_excluded: Option<Vec<String>>,
-    written: BTreeSet<String>,
+    written_paths: BTreeSet<String>,
+    written_objects: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Projection {
@@ -662,10 +683,10 @@ impl Projection {
                 if name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("schemas") {
                     return true;
                 }
-                if name.eq_ignore_ascii_case(ENTERPRISE_USER_SCHEMA) {
+                if urn_lexically_eq(name, ENTERPRISE_USER_SCHEMA) {
                     return self.matches_attribute(ENTERPRISE_USER_SCHEMA, false);
                 }
-                if schema_for(schemas, name).is_some() {
+                if schema_by_id(schemas, name).is_some() {
                     // The custom projector has already applied field-level
                     // selection and retained only selected or always fields.
                     return true;
@@ -691,7 +712,7 @@ impl Projection {
                 .flatten()
                 .filter_map(Value::as_str)
                 .filter(|schema| {
-                    !schema.eq_ignore_ascii_case(CORE_USER_SCHEMA) && object.contains_key(*schema)
+                    !urn_lexically_eq(schema, CORE_USER_SCHEMA) && object.contains_key(*schema)
                 })
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
@@ -699,7 +720,7 @@ impl Projection {
             for schema in extension_schemas {
                 if !returned_schemas
                     .iter()
-                    .any(|returned| returned.eq_ignore_ascii_case(&schema))
+                    .any(|returned| urn_lexically_eq(returned, &schema))
                 {
                     returned_schemas.push(schema);
                 }
@@ -730,7 +751,7 @@ impl Projection {
                     if value.is_object() {
                         result.record_object(path, value);
                     } else {
-                        result.written.insert(path.to_ascii_lowercase());
+                        result.written_paths.insert(path.to_ascii_lowercase());
                     }
                 } else if let Some(object) = value.as_object() {
                     for (id, value) in object {
@@ -744,11 +765,10 @@ impl Projection {
 
     fn record_object(&mut self, schema: &str, value: &Value) {
         if let Some(object) = value.as_object() {
-            self.written.extend(
-                object
-                    .keys()
-                    .map(|name| format!("{schema}:{name}").to_ascii_lowercase()),
-            );
+            self.written_objects
+                .entry(schema.to_owned())
+                .or_default()
+                .extend(object.keys().map(|name| name.to_ascii_lowercase()));
         }
     }
 
@@ -758,12 +778,19 @@ impl Projection {
             return result;
         }
         for schema in schemas {
-            let Some(stored) = user.custom_attributes.get(&schema.id.to_ascii_lowercase()) else {
+            let Some(stored) = user.custom_attributes.get(&schema.storage_key()) else {
                 continue;
             };
+            let written = self
+                .written_objects
+                .iter()
+                .filter(|(id, _)| urn_lexically_eq(id, &schema.id))
+                .map(|(_, names)| names)
+                .collect::<Vec<_>>();
             let mut object = Map::new();
             for attr in &schema.attributes {
-                if let Some(value) = stored.get(&attr.name.to_ascii_lowercase()) {
+                let name = attr.name.to_ascii_lowercase();
+                if let Some(value) = stored.get(&name) {
                     let returned = attr.returned();
                     if returned == "never" {
                         continue;
@@ -772,7 +799,11 @@ impl Projection {
                     let selected = self.matches_custom_selection(&schema.id, &path, false);
                     let visible = match returned {
                         "always" => true,
-                        "request" => self.written.contains(&path.to_ascii_lowercase()) || selected,
+                        "request" => {
+                            selected
+                                || self.written_paths.contains(&path.to_ascii_lowercase())
+                                || written.iter().any(|names| names.contains(&name))
+                        }
                         "default" => !self.has_inclusion() || selected,
                         _ => false,
                     };

@@ -515,7 +515,7 @@ pub enum ScimUserFilter {
     ExternalIdSubstring(ScimSubstring, String),
     EnterpriseSubstring(ScimEnterpriseAttribute, ScimSubstring, String),
     Present(ScimUserAttribute),
-    /// Schema and attribute use the canonical lowercase storage keys.
+    /// Schema uses the configured storage key; attribute is ASCII-lowercase.
     Custom {
         schema: String,
         attribute: String,

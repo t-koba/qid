@@ -621,6 +621,9 @@ impl Default for ScimProtocolConfig {
 pub struct CustomScimSchemaConfig {
     /// The schema URN, e.g. "urn:ietf:params:scim:schemas:extension:custom:2.0:Profile"
     pub id: String,
+    /// Stable storage and filter key; defaults to the ASCII-lowercased schema URN.
+    #[serde(default)]
+    pub storage_key: Option<String>,
     /// Human-readable name.
     pub name: String,
     /// Brief description.
@@ -652,6 +655,15 @@ fn default_scim_attr_type() -> String {
     "string".to_string()
 }
 
+impl CustomScimSchemaConfig {
+    /// Storage/query key for [`crate::models::ScimCustomAttributes`].
+    pub fn storage_key(&self) -> String {
+        self.storage_key
+            .clone()
+            .unwrap_or_else(|| self.id.to_ascii_lowercase())
+    }
+}
+
 impl CustomScimAttributeConfig {
     pub fn mutability(&self) -> &str {
         if self.mutability.is_empty() {
@@ -674,11 +686,13 @@ impl CustomScimAttributeConfig {
 
 impl ScimProtocolConfig {
     pub(super) fn validate_custom_schemas(&self, realm: &str) -> crate::error::QidResult<()> {
-        use std::collections::{HashMap, HashSet};
+        use crate::util::urn_lexically_eq;
         let error = |detail: &str| crate::error::QidError::Config {
             message: format!("realm {realm} SCIM custom_schemas: {detail}"),
         };
-        let mut ids = HashMap::new();
+        // Group by the case-insensitive path prefix, but check identity within each group.
+        let mut ids: HashMap<_, Vec<&CustomScimSchemaConfig>> = HashMap::new();
+        let mut storage_keys = HashSet::new();
         for schema in &self.custom_schemas {
             let id = schema.id.to_ascii_lowercase();
             if !valid_scim_schema_urn(&id)
@@ -689,9 +703,30 @@ impl ScimProtocolConfig {
                     "urn:ietf:params:scim:schemas:extension:enterprise:2.0:user"
                         | "urn:ietf:params:scim:schemas:extension:device:2.0:device"
                 )
-                || ids.insert(id, schema).is_some()
             {
                 return Err(error("expected a unique, non-reserved schema URN"));
+            }
+            let variants = ids.entry(id).or_default();
+            if variants
+                .iter()
+                .any(|other| urn_lexically_eq(&schema.id, &other.id))
+            {
+                return Err(error("expected a unique, non-reserved schema URN"));
+            }
+            variants.push(schema);
+            let key = schema.storage_key();
+            // SQLite filters address these keys as quoted JSON path labels.
+            if key.is_empty()
+                || !key
+                    .bytes()
+                    .all(|ch| ch.is_ascii_graphic() && !matches!(ch, b'"' | b'\\'))
+            {
+                return Err(error(
+                    "expected a non-blank storage key using printable ASCII without spaces, double quotes, or backslashes",
+                ));
+            }
+            if !storage_keys.insert(key) {
+                return Err(error("expected a unique storage key"));
             }
             if schema.name.trim().is_empty() || schema.name.chars().any(char::is_control) {
                 return Err(error(
@@ -752,11 +787,13 @@ impl ScimProtocolConfig {
         }
         if ids.keys().any(|id| {
             id.rsplit_once(':').is_some_and(|(prefix, name)| {
-                ids.get(prefix).is_some_and(|schema| {
-                    schema
-                        .attributes
-                        .iter()
-                        .any(|attr| attr.name.eq_ignore_ascii_case(name))
+                ids.get(prefix).is_some_and(|schemas| {
+                    schemas.iter().any(|schema| {
+                        schema
+                            .attributes
+                            .iter()
+                            .any(|attr| attr.name.eq_ignore_ascii_case(name))
+                    })
                 })
             })
         }) {
@@ -1737,4 +1774,21 @@ fn default_device_code_ttl() -> u64 {
 }
 fn default_access_token_format() -> TokenFormat {
     TokenFormat::Jwt
+}
+
+#[cfg(test)]
+mod custom_storage_key_tests {
+    use super::CustomScimSchemaConfig;
+    use serde_json::json;
+
+    #[test]
+    fn custom_storage_key_defaults_to_legacy_lowercase_and_preserves_explicit_case() {
+        let mut config = json!({"id": "urn:example:Custom", "name": "Test", "description": ""});
+        let implicit: CustomScimSchemaConfig = serde_json::from_value(config.clone()).unwrap();
+        assert_eq!(implicit.storage_key(), "urn:example:custom");
+
+        config["storage_key"] = json!("Profile-v2");
+        let explicit: CustomScimSchemaConfig = serde_json::from_value(config).unwrap();
+        assert_eq!(explicit.storage_key(), "Profile-v2");
+    }
 }

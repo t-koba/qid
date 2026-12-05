@@ -104,6 +104,7 @@ fn custom_schema(
 ) -> qid_core::config::CustomScimSchemaConfig {
     qid_core::config::CustomScimSchemaConfig {
         id: id.to_string(),
+        storage_key: None,
         name: name.to_string(),
         description: format!("{name} description"),
         attributes: vec![qid_core::config::CustomScimAttributeConfig {
@@ -1673,7 +1674,7 @@ async fn scim_bulk_resolves_earlier_and_forward_references_in_request_order() {
             {"OP":"add", "PATH":"MeMbErS", "VALUE":{"value":"bulkId:manager"}}
         ]}},
         {"method":"POST", "path":"/Users", "bulkId":"later", "data":{
-            "userName":"later", ENTERPRISE_USER_SCHEMA: {"manager":{
+            "userName":"later", ENTERPRISE_ALIAS: {"manager":{
                 "value":"bulkId:manager", "$ref":"bulkId:manager", "displayName":"bulkId:manager"
             }}
         }},
@@ -3542,6 +3543,10 @@ async fn scim_enterprise_deprovisioned_at_is_server_owned() {
 }
 
 const CUSTOM_URN: &str = "urn:example:Custom";
+const LOWER_CUSTOM_URN: &str = "urn:example:custom";
+const LOWER_CUSTOM_STORAGE_KEY: &str = "custom-case-variant";
+const CUSTOM_ALIAS: &str = "URN:EXAMPLE:Custom";
+const ENTERPRISE_ALIAS: &str = "URN:IETF:params:scim:schemas:extension:enterprise:2.0:User";
 const CUSTOM_DISCOVERY_URN: &str = "urn:example:Profile/Region%2FUnit";
 const UNSUPPORTED_ERROR: &str = "unsupported SCIM schema extension";
 
@@ -3576,21 +3581,45 @@ fn scim_custom_schema_config_rejects_ambiguous_or_unsupported_definitions() {
     config.realms[0].issuer = "https://id.example.com/realms/corp".into();
     config.realms[0].protocols.scim.enabled = true;
     let valid = custom_schema(CUSTOM_URN, "Custom", "customAttr");
+    let lower = custom_schema(LOWER_CUSTOM_URN, "Other", "customAttr");
     config.realms[0].protocols.scim.custom_schemas = vec![
-        valid.clone(),
+        qid_core::config::CustomScimSchemaConfig {
+            storage_key: Some(LOWER_CUSTOM_URN.into()),
+            ..valid.clone()
+        },
+        qid_core::config::CustomScimSchemaConfig {
+            storage_key: Some(LOWER_CUSTOM_STORAGE_KEY.into()),
+            ..lower.clone()
+        },
         custom_schema(CUSTOM_DISCOVERY_URN, "Profile", "label"),
     ];
     config.validate().unwrap();
 
     // Disabled protocol configuration is still validated.
     config.realms[0].protocols.scim.enabled = false;
-    let mut invalid = Vec::new();
+    let mut invalid = vec![(vec![valid.clone(), lower], "unique storage key")];
+    let mut duplicate_key = custom_schema(CUSTOM_DISCOVERY_URN, "Profile", "label");
+    duplicate_key.storage_key = Some(LOWER_CUSTOM_URN.into());
+    invalid.push((vec![valid.clone(), duplicate_key], "unique storage key"));
+    for key in [
+        "",
+        " ",
+        "surrounding ",
+        "tab\tkey",
+        "quote\"key",
+        "slash\\key",
+    ] {
+        let mut schema = valid.clone();
+        schema.storage_key = Some(key.into());
+        invalid.push((vec![schema], "non-blank storage key"));
+    }
     for id in [
         "urn:x:bad",
         "urn:example:",
         "urn:example:bad%q",
         CORE_USER_SCHEMA,
         ENTERPRISE_USER_SCHEMA,
+        &ENTERPRISE_USER_SCHEMA.to_ascii_uppercase(),
     ] {
         invalid.push((
             vec![custom_schema(id, "Custom", "customAttr")],
@@ -3600,7 +3629,14 @@ fn scim_custom_schema_config_rejects_ambiguous_or_unsupported_definitions() {
     invalid.push((
         vec![
             valid.clone(),
-            custom_schema(&CUSTOM_URN.to_ascii_uppercase(), "Duplicate", "ok"),
+            custom_schema(CUSTOM_ALIAS, "Duplicate", "ok"),
+        ],
+        "schema URN",
+    ));
+    invalid.push((
+        vec![
+            custom_schema(CUSTOM_DISCOVERY_URN, "Profile", "label"),
+            custom_schema("urn:example:Profile/Region%2fUnit", "Duplicate", "ok"),
         ],
         "schema URN",
     ));
@@ -4037,10 +4073,10 @@ async fn assert_custom_search_selection(app: &Router) {
 
 fn custom_user_app<R: Repository>(
     repo: Arc<R>,
-    schema: qid_core::config::CustomScimSchemaConfig,
+    schemas: Vec<qid_core::config::CustomScimSchemaConfig>,
 ) -> Router {
     let mut config = scim_test_config();
-    config.realms[0].protocols.scim.custom_schemas = vec![schema];
+    config.realms[0].protocols.scim.custom_schemas = schemas;
     let signer = Arc::new(LocalSigner::from_secret("test", b"test-secret-for-tests"));
     qid_scim::scim_routes().with_state(Arc::new(
         SharedState::new(config, repo, signer, serde_json::json!({})).unwrap(),
@@ -4057,7 +4093,7 @@ async fn setup_custom_users(
             .unwrap(),
     );
     repo.migrate().await.unwrap();
-    let app = custom_user_app(repo.clone(), schema);
+    let app = custom_user_app(repo.clone(), vec![schema]);
     (app, repo, dir)
 }
 
@@ -4077,7 +4113,7 @@ async fn setup_custom_sql_users(
             .await
             .unwrap();
     }
-    let app = custom_user_app(fixture.repo.clone(), schema);
+    let app = custom_user_app(fixture.repo.clone(), vec![schema]);
     (app, fixture)
 }
 
@@ -4100,6 +4136,21 @@ async fn scim_discovery_custom_lookup_decodes_one_segment_in_the_authenticated_r
         serde_json::json!(["urn:ietf:params:scim:schemas:core:2.0:Schema"])
     );
     assert_eq!(&get_json(&app, &uri, Some("corp")).await, advertised);
+    assert_eq!(
+        &get_json(
+            &app,
+            "/scim/v2/Schemas/URN:EXAMPLE:Profile%2FRegion%252fUnit",
+            Some("corp")
+        )
+        .await,
+        advertised
+    );
+    for id in [
+        "urn:example:profile%2FRegion%252FUnit",
+        "urn:example:Profile%2FRegion%2FUnit",
+    ] {
+        assert_scim_discovery_not_found(&app, &format!("Schemas/{id}"), "corp").await;
+    }
     assert_scim_discovery_not_found(&app, &format!("{detail}?realm=corp"), "other").await;
 
     for realm in ["corp", "other"] {
@@ -4377,10 +4428,31 @@ async fn configured_custom_user_extensions_round_trip_and_obey_metadata() {
     .await;
     assert!(!other_discovery.to_string().contains(CUSTOM_URN));
 
-    let create = json!({"userName": "custom", "schemas": [CORE_USER_SCHEMA, CUSTOM_URN],
-        (CUSTOM_URN.to_ascii_uppercase()): {"LABEL": "Ops", "badges": [1, 2], "enabled": false, "score": 2.5,
+    let create = json!({"userName": "custom", "schemas": ["URN:IETF:params:scim:schemas:core:2.0:User", ENTERPRISE_ALIAS, CUSTOM_ALIAS],
+        (CUSTOM_ALIAS): {"LABEL": "Ops", "badges": [1, 2], "enabled": false, "score": 2.5,
           "expires": "2031-01-02T03:04:05Z", "picture": "-w", "link": "/Users/123", "key": "once",
-          "secret": "private", "memo": "by request"}, (ENTERPRISE_USER_SCHEMA): {"department": "Engineering"}});
+          "secret": "private", "memo": "by request"}, (ENTERPRISE_ALIAS): {"department": "Engineering"}});
+    for invalid in [
+        json!({"schemas": ["urn:example:custom"]}),
+        json!({"urn:example:custom": {"label": "wrong NSS"}}),
+        json!({(CUSTOM_URN): {"label": "duplicate"}}),
+        json!({(ENTERPRISE_USER_SCHEMA): {"department": "duplicate"}}),
+    ] {
+        let mut payload = create.clone();
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(invalid.as_object().unwrap().clone());
+        custom_user_request(
+            &app,
+            Method::POST,
+            USERS,
+            payload,
+            None,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
     custom_user_request(
         &other_scope,
         Method::POST,
@@ -4401,6 +4473,9 @@ async fn configured_custom_user_extensions_round_trip_and_obey_metadata() {
     );
     assert_eq!(created["meta"]["version"], tag);
     assert_eq!(created[CUSTOM_URN]["memo"], "by request");
+    assert_eq!(created[ENTERPRISE_USER_SCHEMA]["department"], "Engineering");
+    assert!(created.get(ENTERPRISE_ALIAS).is_none());
+    assert!(created.get(CUSTOM_ALIAS).is_none());
     assert!(created[CUSTOM_URN].get("secret").is_none());
     let (_, full) =
         custom_user_request(&app, Method::GET, &uri, Value::Null, None, StatusCode::OK).await;
@@ -4420,7 +4495,10 @@ async fn configured_custom_user_extensions_round_trip_and_obey_metadata() {
     let (_, list) = custom_user_request(
         &app,
         Method::GET,
-        &format!("{USERS}?filter={CUSTOM_URN}:label%20eq%20%22Ops%22"),
+        &format!(
+            "{USERS}?filter={}:LaBeL%20eq%20%22Ops%22",
+            CUSTOM_URN.to_ascii_uppercase()
+        ),
         Value::Null,
         None,
         StatusCode::OK,
@@ -4522,6 +4600,320 @@ async fn configured_custom_user_extensions_round_trip_and_obey_metadata() {
     assert_eq!(reopened.get_scim_user(id).await.unwrap(), Some(stored));
     drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn custom_user_schemas_with_distinct_nss_case_keep_separate_values() {
+    use serde_json::{Value, json};
+    const USERS: &str = "/scim/v2/Users";
+    let mut upper = custom_schema(CUSTOM_URN, "Upper", "label");
+    upper.storage_key = Some(LOWER_CUSTOM_URN.into());
+    upper.attributes[0].returned = "request".into();
+    let mut lower = upper.clone();
+    lower.id = LOWER_CUSTOM_URN.into();
+    lower.storage_key = Some(LOWER_CUSTOM_STORAGE_KEY.into());
+    lower.name = "Lower".into();
+    lower
+        .attributes
+        .extend(custom_schema(LOWER_CUSTOM_URN, "Lower", "region").attributes);
+    let (initial, repo, dir) = setup_custom_users(upper.clone()).await;
+    drop(initial);
+    let app = custom_user_app(repo.clone(), vec![upper, lower]);
+    let (_, created) = custom_user_request(
+        &app,
+        Method::POST,
+        USERS,
+        json!({"userName": "distinct", (CUSTOM_ALIAS): {"label": "upper"},
+               (LOWER_CUSTOM_URN): {"label": "lower", "region": "East"}}),
+        None,
+        StatusCode::CREATED,
+    )
+    .await;
+    let id = created["id"].as_str().unwrap();
+    let uri = format!("{USERS}/{id}");
+    let stored = repo.get_scim_user(id).await.unwrap().unwrap();
+    assert_eq!(stored.custom_attributes[LOWER_CUSTOM_URN]["label"], "upper");
+    assert_eq!(
+        stored.custom_attributes[LOWER_CUSTOM_STORAGE_KEY]["label"],
+        "lower"
+    );
+    let (_, replaced) = custom_user_request(
+        &app,
+        Method::PUT,
+        &uri,
+        json!({"userName": "distinct", (CUSTOM_ALIAS): {"label": "new"}}),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(replaced[CUSTOM_URN], json!({"label": "new"}));
+    assert_eq!(replaced[LOWER_CUSTOM_URN], json!({"region": "East"}));
+
+    let (_, selected) = custom_user_request(
+        &app,
+        Method::GET,
+        &format!("{uri}?attributes=URN:EXAMPLE:CUSTOM:LABEL"),
+        Value::Null,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        selected["schemas"],
+        json!([CORE_USER_SCHEMA, CUSTOM_URN, LOWER_CUSTOM_URN])
+    );
+    assert_eq!(selected[CUSTOM_URN], json!({"label": "new"}));
+    assert_eq!(selected[LOWER_CUSTOM_URN], json!({"label": "lower"}));
+    for (attr, status) in [
+        ("rEgIoN", StatusCode::OK),
+        ("LABEL", StatusCode::BAD_REQUEST),
+    ] {
+        custom_user_request(
+            &app, Method::PATCH, &uri,
+            json!({"Operations": [{"op": "replace", "path": format!("URN:EXAMPLE:CUSTOM:{attr}"), "value": "West"}]}),
+            None, status,
+        ).await;
+        let (_, page) = custom_user_request(
+            &app,
+            Method::GET,
+            &format!("{USERS}?filter=URN:EXAMPLE:CUSTOM:{attr}%20eq%20%22West%22"),
+            Value::Null,
+            None,
+            status,
+        )
+        .await;
+        if status == StatusCode::OK {
+            assert_eq!(page["totalResults"], 1);
+        }
+    }
+    drop((app, repo));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn legacy_lowercase_custom_storage_stays_visible_and_filterable() {
+    use qid_core::models::ScimUser;
+    use serde_json::{Value, json};
+    const USERS: &str = "/scim/v2/Users";
+    let schema = custom_schema(CUSTOM_URN, "Custom", "label");
+    let (app, repo, dir) = setup_custom_users(schema).await;
+    // A pre-change row stores the lowercased schema URN.
+    let legacy_key = CUSTOM_URN.to_ascii_lowercase();
+    assert_ne!(legacy_key, CUSTOM_URN);
+    repo.create_scim_user(&ScimUser {
+        id: "legacy-1".into(),
+        realm_id: "corp".into(),
+        user_name: "legacy".into(),
+        external_id: None,
+        name_json: json!({}),
+        emails_json: json!([]),
+        enterprise_json: json!({}),
+        custom_attributes: serde_json::from_value(
+            json!({(legacy_key.as_str()): {"label": "legacy"}}),
+        )
+        .unwrap(),
+        directory_provider_id: None,
+        deprovisioned_at: None,
+        active: true,
+    })
+    .await
+    .unwrap();
+    // The wire keeps the canonical spelling, not the storage key.
+    let (_, got) = custom_user_request(
+        &app,
+        Method::GET,
+        &format!("{USERS}/legacy-1"),
+        Value::Null,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(got[CUSTOM_URN]["label"], "legacy");
+    assert!(
+        got.get(&legacy_key).is_none(),
+        "SCIM output must use the canonical schema ID"
+    );
+    // Canonical and alias filter spellings both match the legacy row.
+    for filter in [
+        format!("{CUSTOM_URN}:label%20eq%20%22legacy%22"),
+        format!(
+            "{}:LABEL%20eq%20%22legacy%22",
+            CUSTOM_URN.to_ascii_uppercase()
+        ),
+    ] {
+        let (_, page) = custom_user_request(
+            &app,
+            Method::GET,
+            &format!("{USERS}?filter={filter}"),
+            Value::Null,
+            None,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(page["totalResults"], 1, "{filter}");
+        assert_eq!(page["Resources"][0]["id"], "legacy-1");
+        assert_eq!(page["Resources"][0][CUSTOM_URN]["label"], "legacy");
+    }
+    // New writes preserve the lowercase storage key for a unique spelling.
+    let (_, created) = custom_user_request(
+        &app,
+        Method::POST,
+        USERS,
+        json!({"userName": "fresh", (CUSTOM_URN): {"label": "fresh" }}),
+        None,
+        StatusCode::CREATED,
+    )
+    .await;
+    let fresh_id = created["id"].as_str().unwrap();
+    assert_eq!(created[CUSTOM_URN]["label"], "fresh");
+    let stored = repo.get_scim_user(fresh_id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.custom_attributes[&legacy_key]["label"], "fresh",
+        "single-schema writes must keep the legacy lowercase key"
+    );
+    assert!(
+        !stored.custom_attributes.contains_key(CUSTOM_URN),
+        "single-schema storage must not duplicate the canonical key"
+    );
+    drop((app, repo));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn custom_storage_keys_preserve_ownership_when_nss_case_variants_change() {
+    use serde_json::{Value, json};
+    const USERS: &str = "/scim/v2/Users";
+    let mut upper = custom_schema(CUSTOM_URN, "Upper", "label");
+    upper
+        .attributes
+        .extend(custom_schema(CUSTOM_URN, "Upper", "staffCode").attributes);
+    let (initial, fixture) = setup_custom_sql_users(upper.clone()).await;
+    // Write a row before configuring either explicit key.
+    let (_, legacy) = custom_user_request(
+        &initial,
+        Method::POST,
+        USERS,
+        json!({"userName": "legacy", (CUSTOM_URN): {"label": "legacy", "staffCode": "A1"}}),
+        None,
+        StatusCode::CREATED,
+    )
+    .await;
+    drop(initial);
+    let legacy_id = legacy["id"].as_str().unwrap();
+    let legacy_uri = format!("{USERS}/{legacy_id}");
+
+    upper.storage_key = Some(LOWER_CUSTOM_URN.into());
+    let upper_only = upper.clone();
+    // Share the label attribute so reading from the wrong storage key would expose it.
+    let mut lower = custom_schema(LOWER_CUSTOM_URN, "Lower", "label");
+    lower.storage_key = Some(LOWER_CUSTOM_STORAGE_KEY.into());
+    let app = custom_user_app(fixture.repo.clone(), vec![upper, lower.clone()]);
+    let (_, got) = custom_user_request(
+        &app,
+        Method::GET,
+        &legacy_uri,
+        Value::Null,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(got[CUSTOM_URN], legacy[CUSTOM_URN]);
+    assert!(got.get(LOWER_CUSTOM_URN).is_none(), "{got}");
+    // staffCode resolves only to Upper; the shared label path would be ambiguous.
+    let (_, page) = custom_user_request(
+        &app,
+        Method::GET,
+        &format!("{USERS}?filter={CUSTOM_URN}:staffCode%20eq%20%22A1%22"),
+        Value::Null,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(page["totalResults"], 1);
+    assert_eq!(page["Resources"][0]["id"], legacy_id);
+    assert_eq!(page["Resources"][0][CUSTOM_URN], legacy[CUSTOM_URN]);
+    assert!(page["Resources"][0].get(LOWER_CUSTOM_URN).is_none());
+
+    let (_, fresh) = custom_user_request(
+        &app,
+        Method::POST,
+        USERS,
+        json!({"userName": "fresh", (LOWER_CUSTOM_URN): {"label": "fresh"}}),
+        None,
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(fresh[LOWER_CUSTOM_URN]["label"], "fresh");
+    let (_, upper_fresh) = custom_user_request(
+        &app,
+        Method::POST,
+        USERS,
+        json!({"userName": "upper-fresh", (CUSTOM_URN): {"label": "upper", "staffCode": "B2"}}),
+        None,
+        StatusCode::CREATED,
+    )
+    .await;
+    drop(app);
+
+    // Removing Lower does not change Upper's explicit key or hide data written
+    // while both variants were configured.
+    let app = custom_user_app(fixture.repo.clone(), vec![upper_only]);
+    let upper_uri = format!("{USERS}/{}", upper_fresh["id"].as_str().unwrap());
+    let (_, got) = custom_user_request(
+        &app,
+        Method::GET,
+        &upper_uri,
+        Value::Null,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(got[CUSTOM_URN]["label"], "upper");
+    assert!(got.get(LOWER_CUSTOM_URN).is_none(), "{got}");
+    let (_, page) = custom_user_request(
+        &app,
+        Method::GET,
+        &format!("{USERS}?filter={CUSTOM_URN}:staffCode%20eq%20%22B2%22"),
+        Value::Null,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(page["totalResults"], 1);
+    assert_eq!(page["Resources"][0]["id"], upper_fresh["id"]);
+    drop(app);
+
+    // Remove Upper without changing Lower's configuration. The old key must not
+    // be inherited, and data written to Lower's explicit key must still match.
+    let app = custom_user_app(fixture.repo.clone(), vec![lower]);
+    let (_, got) = custom_user_request(
+        &app,
+        Method::GET,
+        &legacy_uri,
+        Value::Null,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(got.get(LOWER_CUSTOM_URN).is_none(), "{got}");
+    for (label, count) in [("legacy", 0), ("fresh", 1)] {
+        let (_, page) = custom_user_request(
+            &app,
+            Method::GET,
+            &format!("{USERS}?filter={LOWER_CUSTOM_URN}:label%20eq%20%22{label}%22"),
+            Value::Null,
+            None,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(page["totalResults"], count, "{label}: {page}");
+        if count == 1 {
+            assert_eq!(page["Resources"][0]["id"], fresh["id"]);
+            assert_eq!(page["Resources"][0][LOWER_CUSTOM_URN]["label"], "fresh");
+        }
+    }
+    drop(app);
+    fixture.cleanup().await;
 }
 
 #[tokio::test]
@@ -4749,8 +5141,8 @@ async fn scim_pathless_user_patch_combines_core_and_extension_attributes() {
         (
             "replace",
             json!({
-                "schemas": [CORE_USER_SCHEMA, ENTERPRISE_USER_SCHEMA, CUSTOM_URN],
-                (ENTERPRISE_USER_SCHEMA): {
+                "schemas": [CORE_USER_SCHEMA, ENTERPRISE_ALIAS, CUSTOM_ALIAS],
+                (ENTERPRISE_ALIAS): {
                     "Department": "Sales",
                     "Manager": {"DisplayName": "Bob"}
                 },
@@ -8433,6 +8825,7 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
     schema.attributes.extend([tags, hidden, write_only]);
     let mut config = scim_test_config();
     config.realms[0].protocols.scim.custom_schemas = vec![schema];
+    // Single-schema storage preserves the pre-RFC-2141 lowercase key.
     let key = SCHEMA.to_ascii_lowercase();
     let exact = "Ops ' OR '1'='1 \" \\\0tail 東京 Café";
     for realm in ["corp", "other"] {
@@ -8524,7 +8917,7 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
             name_json: json!({}),
             emails_json: json!([]),
             enterprise_json: json!({}),
-            custom_attributes: serde_json::from_value(json!({(&key): attrs})).unwrap(),
+            custom_attributes: serde_json::from_value(json!({(key.as_str()): attrs})).unwrap(),
             directory_provider_id: None,
             deprovisioned_at: None,
             active: true,

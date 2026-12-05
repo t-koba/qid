@@ -860,6 +860,7 @@ fn scim_custom_schemas_are_reported_as_supported_without_echoing_ids() {
     fn custom(id: &str) -> CustomScimSchemaConfig {
         CustomScimSchemaConfig {
             id: id.to_string(),
+            storage_key: None,
             name: "Custom".to_string(),
             description: "custom".to_string(),
             attributes: vec![CustomScimAttributeConfig {

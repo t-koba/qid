@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Client-owned values, keyed by normalized schema URN and attribute name.
+/// Client-owned values, keyed by storage schema key and ASCII-lowercase attribute name.
+///
+/// The schema key is the configured storage key, defaulting to the ASCII-lowercased
+/// schema URN. API output uses the configured schema ID instead.
 pub type ScimCustomAttributes = BTreeMap<String, BTreeMap<String, serde_json::Value>>;
 
 /// A SCIM user.

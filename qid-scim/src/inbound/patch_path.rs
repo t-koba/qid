@@ -1,7 +1,7 @@
 //! PATCH path comparison (RFC 7644 §§3.5.2, 3.10; RFC 2141 §5 for bare URNs).
 
-use super::urn;
 use crate::ENTERPRISE_USER_SCHEMA;
+use qid_core::util::urn_lexically_eq;
 
 pub(super) fn canonical(path: &str, names: &[&'static str]) -> Option<&'static str> {
     names
@@ -20,7 +20,7 @@ pub(super) fn qualified_attribute<'a>(path: &'a str, schema: &str) -> Option<&'a
 }
 
 pub(super) fn enterprise_container(path: &str) -> bool {
-    path.eq_ignore_ascii_case("enterprise") || urn::lexically_eq(path, ENTERPRISE_USER_SCHEMA)
+    path.eq_ignore_ascii_case("enterprise") || urn_lexically_eq(path, ENTERPRISE_USER_SCHEMA)
 }
 
 pub(super) fn enterprise_attribute(path: &str) -> Option<&str> {

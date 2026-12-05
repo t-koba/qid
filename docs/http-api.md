@@ -544,9 +544,27 @@ case-insensitive aliases, and values of the wrong type are rejected.
 
 `/Schemas` and the User entry in `/ResourceTypes` include Enterprise User and
 any [custom User extensions configured for the authenticated realm](configuration.md#scim-custom-user-schemas).
-Send each custom extension as an object under its schema URN. A multi-valued
-attribute takes an array of its configured type; other attributes take a single
-value. POST, PUT, PATCH and their Bulk equivalents reject undeclared schema IDs,
+Send each custom extension as an object under its schema URN. Standalone schema
+IDs in resource `schemas` arrays, extension object keys, and `/Schemas/{id}`
+lookups use RFC 2141 §5 lexical equivalence (RFC 7643 §10.2.1). The scheme and
+namespace identifier are ASCII case-insensitive. The namespace-specific string
+is case-sensitive except for hex digits in percent escapes, which are not
+decoded for comparison. For example, `URN:EXAMPLE:Profile%2fUnit` matches
+`urn:example:Profile%2FUnit`, but `urn:example:profile%2FUnit` does not. Custom
+and Enterprise User extension objects reject duplicate equivalent keys. qid
+returns each custom schema ID in its configured spelling.
+
+Writes, projection, and filter lookups use the schema's configured
+[`storage_key`](configuration.md#scim-custom-user-schemas), or its
+ASCII-lowercased URN by default. The key is not a wire ID or path alias. When
+adding an NSS-case variant, retain the old key on the existing schema and give
+the new variant a distinct key. Legacy values are returned and matched by
+filters only under the schema configured to use their stored key. Removing a
+variant does not change the other schema's key. Changing an effective key or
+reassigning a key that still holds data requires a reviewed data migration.
+
+A multi-valued attribute takes an array of its configured type; other attributes
+take a single value. POST, PUT, PATCH and their Bulk equivalents reject undeclared schema IDs,
 unknown extension attributes, and invalid writable values with HTTP 400. POST
 and PUT ignore client-supplied `readOnly` values; PUT preserves any stored
 `readOnly` values. Each extension included in POST or PUT (as an object or in
@@ -568,13 +586,12 @@ Unknown fields, malformed schema metadata, missing or empty operations, and
 non-object operation entries return HTTP 400 without mutation. Bulk PATCH uses
 the same data validation and path comparison.
 
-For supported PATCH paths, attribute and subattribute names are ASCII
-case-insensitive, as is the schema URN prefix of a fully qualified path such as
-`<schema-URN>:<attribute>` (RFC 7644 §§3.5.2, 3.10). A standalone extension URN
-uses RFC 2141 §5 lexical equivalence: the scheme and namespace identifier are
-ASCII case-insensitive, while the namespace-specific string is case-sensitive
-apart from hex digits in percent escapes (which are not decoded). Writes keep
-canonical schema and attribute names.
+Every facet of a fully qualified attribute path, including the schema URN
+prefix, is ASCII case-insensitive in PATCH, filters, and attribute projection
+(RFC 7644 §§3.5.2, 3.10). A bare schema URN used as a PATCH path instead follows
+the standalone ID rule above. If two custom schemas differ only in NSS case and
+define the same attribute, a projection selector can match both, but PATCH
+attribute paths and filters that match both are rejected as ambiguous.
 
 PATCH supports `add`, `replace`, and `remove` on an extension URN or a qualified
 extension attribute path. For Users and Groups, every `add` and

@@ -505,7 +505,7 @@ fn parse_user_predicate(filter: &str, schemas: &Schemas) -> QidResult<Option<Sci
         UserField::Custom(schema, attr, kind) => {
             let Some((comparison, literal)) = comparison else {
                 return Ok(Some(ScimUserFilter::Custom {
-                    schema: schema.id.to_ascii_lowercase(),
+                    schema: schema.storage_key(),
                     attribute: attr.name.to_ascii_lowercase(),
                     multi_valued: attr.multi_valued,
                     predicate: ScimCustomFilter::Present,
@@ -551,7 +551,7 @@ fn parse_user_predicate(filter: &str, schemas: &Schemas) -> QidResult<Option<Sci
                 _ => return Err(comparison.unsupported()),
             };
             return Ok(Some(ScimUserFilter::Custom {
-                schema: schema.id.to_ascii_lowercase(),
+                schema: schema.storage_key(),
                 attribute: attr.name.to_ascii_lowercase(),
                 multi_valued: attr.multi_valued,
                 predicate,

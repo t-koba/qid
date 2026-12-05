@@ -23,6 +23,7 @@ use qid_core::{
     error::{QidError, QidResult},
     models::{ScimGroup, ScimUser},
     state::SharedState,
+    util::urn_lexically_eq,
 };
 use qid_storage::{ScimCreate, prelude::Repository};
 
@@ -93,14 +94,14 @@ fn visit_references<'a>(
             }
         }
         (Resource::User, "POST", None) | (Resource::User, "PUT", Some(_)) => {
-            for extension in fields(data, ENTERPRISE_USER_SCHEMA) {
+            for extension in enterprise_fields(data) {
                 visit_manager(extension, &mut lookup);
             }
         }
         (Resource::User, "PATCH", Some(_)) => {
             for (path, value) in patch_values(data) {
                 if path.is_empty() {
-                    for extension in fields(value, ENTERPRISE_USER_SCHEMA) {
+                    for extension in enterprise_fields(value) {
                         visit_manager(extension, &mut lookup);
                     }
                     for extension in fields(value, "enterprise") {
@@ -124,10 +125,21 @@ fn visit_references<'a>(
 }
 
 fn fields<'a>(data: &'a mut Value, name: &'a str) -> impl Iterator<Item = &'a mut Value> {
+    matching_fields(data, move |key| key.eq_ignore_ascii_case(name))
+}
+
+fn enterprise_fields(data: &mut Value) -> impl Iterator<Item = &mut Value> {
+    matching_fields(data, |key| urn_lexically_eq(key, ENTERPRISE_USER_SCHEMA))
+}
+
+fn matching_fields(
+    data: &mut Value,
+    matches: impl Fn(&str) -> bool,
+) -> impl Iterator<Item = &mut Value> {
     data.as_object_mut()
         .into_iter()
         .flatten()
-        .filter_map(move |(key, value)| key.eq_ignore_ascii_case(name).then_some(value))
+        .filter_map(move |(key, value)| matches(key).then_some(value))
 }
 
 fn patch_values(data: &mut Value) -> impl Iterator<Item = (String, &mut Value)> {

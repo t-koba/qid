@@ -7,7 +7,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use qid_core::state::SharedState;
+use qid_core::{state::SharedState, util::urn_lexically_eq};
 use qid_storage::prelude::Repository;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -294,7 +294,7 @@ fn schema_definitions(
             },
         ),
     ];
-    let matches = move |id: &str| requested.is_none_or(|wanted| wanted == id);
+    let matches = move |id: &str| requested.is_none_or(|wanted| urn_lexically_eq(wanted, id));
     builtins
         .iter()
         .filter(move |(id, ..)| matches(id))

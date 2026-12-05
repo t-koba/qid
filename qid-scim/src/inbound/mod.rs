@@ -18,7 +18,6 @@ mod groups;
 mod list;
 mod patch_path;
 mod schemas;
-mod urn;
 mod users;
 mod write;
 
@@ -41,7 +40,7 @@ use axum::{
     http::StatusCode,
     response::Response,
 };
-use qid_core::error::QidError;
+use qid_core::{error::QidError, util::urn_lexically_eq};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -451,7 +450,7 @@ fn parse_patch(mut raw: Value, description: &str) -> Result<PatchRequest, QidErr
             entries.iter().any(|entry| {
                 !entry
                     .as_str()
-                    .is_some_and(|schema| urn::lexically_eq(schema, PATCH_OP_SCHEMA))
+                    .is_some_and(|schema| urn_lexically_eq(schema, PATCH_OP_SCHEMA))
             })
         })
     }) {
@@ -511,9 +510,10 @@ pub(crate) fn reject_unsupported_user_extensions(raw: &serde_json::Value) -> Res
             return Err(unsupported_schema_error());
         };
         for entry in entries {
-            let supported = entry
-                .as_str()
-                .is_some_and(|id| id == CORE_USER_SCHEMA || id == ENTERPRISE_USER_SCHEMA);
+            let supported = entry.as_str().is_some_and(|id| {
+                urn_lexically_eq(id, CORE_USER_SCHEMA)
+                    || urn_lexically_eq(id, ENTERPRISE_USER_SCHEMA)
+            });
             if !supported {
                 return Err(unsupported_schema_error());
             }
@@ -521,7 +521,7 @@ pub(crate) fn reject_unsupported_user_extensions(raw: &serde_json::Value) -> Res
     }
     if object
         .keys()
-        .any(|key| has_urn_scheme(key) && key != ENTERPRISE_USER_SCHEMA)
+        .any(|key| has_urn_scheme(key) && !urn_lexically_eq(key, ENTERPRISE_USER_SCHEMA))
     {
         return Err(unsupported_schema_error());
     }
@@ -577,7 +577,7 @@ pub(crate) fn reject_unsupported_schemas(
         return Ok(());
     };
     for entry in entries {
-        if !supported.contains(&entry.as_str()) {
+        if !supported.iter().any(|id| urn_lexically_eq(entry, id)) {
             return Err(unsupported_schema_error());
         }
     }

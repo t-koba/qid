@@ -1585,6 +1585,7 @@ async fn scim_bulk_resolves_earlier_and_forward_references_in_request_order() {
     );
     let stored = version_test_get(&app, ops[1]["location"].as_str().unwrap()).await;
     assert_eq!(stored["members"], json!([{"value":manager_id}]));
+    drop(app);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
@@ -1644,6 +1645,7 @@ async fn scim_bulk_resolves_group_cycles_and_rolls_back_conflicts() {
             .len(),
         2
     );
+    drop((app, repo));
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
@@ -1759,6 +1761,7 @@ async fn scim_bulk_group_member_type_constrains_reference_target() {
             }
         }
     }
+    drop((app, repo));
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
@@ -1994,6 +1997,7 @@ async fn scim_bulk_resolves_user_manager_cycles() {
         .await
         .unwrap();
     assert_eq!(users.len(), 2, "{users:?}");
+    drop((app, repo));
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
@@ -2043,6 +2047,7 @@ async fn scim_bulk_rejects_missing_and_failed_references() {
     let corp = qid_core::RealmId("corp".into());
     assert!(repo.list_scim_groups(&corp).await.unwrap().is_empty());
     assert_eq!(repo.list_scim_users(&corp).await.unwrap().len(), 1);
+    drop((app, repo));
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
@@ -2075,6 +2080,7 @@ async fn scim_bulk_reference_resolution_cannot_cross_realms() {
         .unwrap()
         .unwrap();
     assert_eq!(stored.realm_id, "corp");
+    drop((corp, repo));
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 

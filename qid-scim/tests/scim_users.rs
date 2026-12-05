@@ -8687,6 +8687,15 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
     }
     let config = get_json(app, "/scim/v2/ServiceProviderConfig", None).await;
     assert_eq!(config["sort"]["supported"], true);
+    assert_eq!(
+        config["authenticationSchemes"],
+        json!([{
+            "type": "oauthbearertoken",
+            "name": "OAuth Bearer Token",
+            "description": "OAuth 2.0 Bearer Token authentication as defined by RFC 6750.",
+            "specUri": "https://www.rfc-editor.org/rfc/rfc6750"
+        }])
+    );
 
     let mut renamed = repo.get_scim_user("a").await.unwrap().unwrap();
     renamed.user_name = "Aardvark".into(); // Case-insensitive sort does not change exact uniqueness.

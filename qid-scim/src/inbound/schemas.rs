@@ -113,7 +113,12 @@ pub(crate) async fn service_provider_config<R: Repository>(
         "changePassword": { "supported": false },
         "sort": { "supported": true },
         "etag": { "supported": true },
-        "authenticationSchemes": []
+        "authenticationSchemes": [{
+            "type": "oauthbearertoken",
+            "name": "OAuth Bearer Token",
+            "description": "OAuth 2.0 Bearer Token authentication as defined by RFC 6750.",
+            "specUri": "https://www.rfc-editor.org/rfc/rfc6750"
+        }]
     }))
 }
 

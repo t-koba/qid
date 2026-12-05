@@ -581,6 +581,74 @@ async fn scim_group_member_writes_reject_unadvertised_fields_and_wrong_types() {
 }
 
 #[tokio::test]
+async fn scim_group_member_field_names_are_case_insensitive_and_canonicalized() {
+    use serde_json::json;
+
+    let app = setup().await;
+    let response = realm_request(
+        &app,
+        Method::POST,
+        "Groups",
+        "corp",
+        json!({ "displayName": "case-members", "members": [{ "Value": "user-1" }] }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = response_json(response).await;
+    assert_eq!(created["members"], json!([{ "value": "user-1" }]));
+    let group_path = format!("Groups/{}", created["id"].as_str().unwrap());
+
+    let put = realm_request(
+        &app,
+        Method::PUT,
+        &group_path,
+        "corp",
+        json!({ "displayName": "case-members", "members": [{ "VALUE": "user-2" }] }),
+    )
+    .await;
+    assert_eq!(put.status(), StatusCode::OK);
+    let replaced = response_json(put).await;
+    assert_eq!(replaced["members"], json!([{ "value": "user-2" }]));
+
+    let add = realm_request(
+        &app,
+        Method::PATCH,
+        &group_path,
+        "corp",
+        json!({ "Operations": [{ "op": "add", "path": "members", "value": [{ "VaLuE": "user-3" }] }] }),
+    )
+    .await;
+    assert_eq!(add.status(), StatusCode::OK);
+    let added = response_json(add).await;
+    assert_eq!(
+        added["members"],
+        json!([{ "value": "user-2" }, { "value": "user-3" }])
+    );
+
+    let replace = realm_request(
+        &app,
+        Method::PATCH,
+        &group_path,
+        "corp",
+        json!({ "Operations": [{ "op": "replace", "path": "members", "value": [{ "vAlUe": "user-4" }] }] }),
+    )
+    .await;
+    assert_eq!(replace.status(), StatusCode::OK);
+    let replaced = response_json(replace).await;
+    assert_eq!(replaced["members"], json!([{ "value": "user-4" }]));
+
+    let duplicate = realm_request(
+        &app,
+        Method::POST,
+        "Groups",
+        "corp",
+        json!({ "displayName": "duplicate-member", "members": [{ "value": "one", "Value": "two" }] }),
+    )
+    .await;
+    assert_eq!(duplicate.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn scim_group_get_rejects_attribute_selection() {
     use serde_json::json;
 

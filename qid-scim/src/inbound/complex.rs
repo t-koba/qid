@@ -29,7 +29,7 @@ pub(crate) fn validate_user_complex(
 }
 
 /// Validate the supplied complex container of a Group write.
-pub(crate) fn validate_group_complex(members: Option<&Value>) -> Result<(), QidError> {
+pub(crate) fn validate_group_complex(members: Option<&mut Value>) -> Result<(), QidError> {
     if let Some(members) = members {
         validate_members(members)?;
     }
@@ -107,8 +107,8 @@ pub(crate) fn validate_enterprise(enterprise: Option<&Value>) -> Result<(), QidE
 }
 
 /// The `members` container is an array of member objects.
-pub(crate) fn validate_members(value: &Value) -> Result<(), QidError> {
-    let Some(items) = value.as_array() else {
+pub(crate) fn validate_members(value: &mut Value) -> Result<(), QidError> {
+    let Some(items) = value.as_array_mut() else {
         return Err(invalid("members", "an array"));
     };
     for item in items {
@@ -117,8 +117,32 @@ pub(crate) fn validate_members(value: &Value) -> Result<(), QidError> {
     Ok(())
 }
 
-/// A member uses only the advertised subattributes. PATCH `add` accepts one
-/// member or a list of them.
-pub(crate) fn validate_member(value: &Value) -> Result<(), QidError> {
-    validate_subattributes(value, "members", &MEMBER_SUBATTRIBUTES)
+/// Accept case-insensitive names from the advertised member schema and store
+/// their canonical spellings. PATCH `add` accepts one member or a list.
+pub(crate) fn validate_member(value: &mut Value) -> Result<(), QidError> {
+    let Some(object) = value.as_object() else {
+        return Err(invalid("members", "an object"));
+    };
+    let mut canonical = serde_json::Map::new();
+    for (name, item) in object {
+        let Some((canonical_name, ty)) = MEMBER_SUBATTRIBUTES
+            .iter()
+            .find(|(supported, _)| name.eq_ignore_ascii_case(supported))
+        else {
+            return Err(invalid(
+                &format!("members.{name}"),
+                "an advertised attribute",
+            ));
+        };
+        if canonical.contains_key(*canonical_name) {
+            return Err(invalid(
+                &format!("members.{canonical_name}"),
+                "specified at most once (case-insensitively)",
+            ));
+        }
+        validate_subattribute(ty, item, "members", canonical_name)?;
+        canonical.insert((*canonical_name).to_owned(), item.clone());
+    }
+    *value = Value::Object(canonical);
+    Ok(())
 }

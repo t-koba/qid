@@ -137,9 +137,9 @@ pub(crate) async fn create_group<R: Repository>(
 
 pub(crate) async fn create_group_record<R: Repository>(
     state: &SharedState<R>,
-    req: CreateGroup,
+    mut req: CreateGroup,
 ) -> QidResult<ScimGroup> {
-    super::complex::validate_group_complex(req.members.as_ref())?;
+    super::complex::validate_group_complex(req.members.as_mut())?;
     let group = ScimGroup {
         external_id: req.external_id,
         id: ulid::Ulid::new().to_string(),
@@ -205,8 +205,8 @@ pub(crate) async fn replace_group<R: Repository>(
     }
 }
 
-fn replace_group_value(existing: ScimGroup, req: CreateGroup) -> QidResult<ScimGroup> {
-    super::complex::validate_group_complex(req.members.as_ref())?;
+fn replace_group_value(existing: ScimGroup, mut req: CreateGroup) -> QidResult<ScimGroup> {
+    super::complex::validate_group_complex(req.members.as_mut())?;
     Ok(ScimGroup {
         external_id: req.external_id,
         id: existing.id.clone(),
@@ -306,14 +306,14 @@ fn apply_group_patch(group: &mut ScimGroup, op: PatchOperation) -> WriteResult<(
         ("add", "members") => {
             let mut members = group.members_json.as_array().cloned().unwrap_or_default();
             match value {
-                Some(serde_json::Value::Array(values)) => {
-                    for value in &values {
+                Some(serde_json::Value::Array(mut values)) => {
+                    for value in &mut values {
                         super::complex::validate_member(value)?;
                     }
                     members.extend(values);
                 }
-                Some(value) => {
-                    super::complex::validate_member(&value)?;
+                Some(mut value) => {
+                    super::complex::validate_member(&mut value)?;
                     members.push(value);
                 }
                 None => {}
@@ -321,8 +321,8 @@ fn apply_group_patch(group: &mut ScimGroup, op: PatchOperation) -> WriteResult<(
             group.members_json = serde_json::Value::Array(members);
         }
         ("replace", "members") => {
-            let value = value.unwrap_or(serde_json::json!([]));
-            super::complex::validate_members(&value)?;
+            let mut value = value.unwrap_or(serde_json::json!([]));
+            super::complex::validate_members(&mut value)?;
             group.members_json = value;
         }
         ("remove", "members") => group.members_json = serde_json::json!([]),

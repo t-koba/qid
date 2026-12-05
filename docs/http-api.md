@@ -568,8 +568,10 @@ Direct PATCH and Bulk PATCH accept one simple `eq` selector in these paths:
     `primary` to `true`, only the last matching record in array order remains
     primary.
 - **Groups:** `members[value eq "user-id"]` selects by a quoted JSON string.
-  Member objects accept only the optional string `value` subattribute; unknown
-  member fields and non-string `value` literals are rejected. Only `remove` of
+  Member objects accept only the optional string `value` subattribute. SCIM
+  attribute names are case-insensitive; accepted member keys are stored and
+  returned as `value`. Unknown keys, duplicate case-insensitive aliases, and
+  non-string `value` literals are rejected. Only `remove` of
   whole matching member records is supported, without a subattribute suffix. qid
   advertises only `members.value`, which is immutable;
   a filtered `add` cannot add a member. Filtered `replace` remains unsupported:

@@ -7887,6 +7887,199 @@ async fn scim_user_sort_routes_on_sqlite() {
     db.cleanup().await;
 }
 
+#[tokio::test]
+async fn scim_group_sort_routes_on_file() {
+    let (app, repo, path) = setup_with_store().await;
+    assert_group_sort_routes(&app, repo.as_ref()).await;
+    drop(app);
+    drop(repo);
+
+    let repo = Arc::new(FileRepository::new(path.to_str().unwrap()).await.unwrap());
+    let app = test_app(repo);
+    let page = get_json(&app, "/scim/v2/Groups?realm=corp&sortBy=externalId", None).await;
+    assert_sorted_page(&page, 6, 1, &["b", "d", "c", "a", "f", "h"]);
+    drop(app);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn scim_group_sort_routes_on_sqlite() {
+    let db = SqliteTestDb::setup().await;
+    let app = test_app(db.repo.clone());
+    assert_group_sort_routes(&app, db.repo.as_ref()).await;
+    drop(app);
+    db.cleanup().await;
+}
+
+async fn assert_group_sort_routes<R: Repository>(app: &Router, repo: &R) {
+    use qid_core::models::ScimGroup;
+    use qid_storage::ScimCreate;
+    use serde_json::json;
+
+    for realm in ["corp", "other"] {
+        repo.create_realm(
+            &"tenant".into(),
+            &realm.into(),
+            &format!("https://{realm}.example.com"),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let mut groups = [
+        ("a", "Zulu", None, "corp"),
+        ("b", "Éclair", Some("Straße"), "corp"),
+        ("c", "E\u{301}CLAIR", Some("STRASSE"), "corp"),
+        ("d", "alpha", Some("Éclair"), "corp"),
+        ("e", "Eclair", Some("Eclair"), "corp"),
+        ("f", "Banana", None, "corp"),
+        ("g", "alpha", Some("Eclair"), "other"),
+        ("h", "Delta", Some(""), "corp"),
+    ]
+    .map(|(id, name, external_id, realm)| ScimGroup {
+        id: id.into(),
+        realm_id: realm.into(),
+        display_name: name.into(),
+        external_id: external_id.map(str::to_owned),
+        members_json: json!([]),
+    });
+    repo.create_scim_group(&groups[0]).await.unwrap();
+    let creates: Vec<_> = groups[1..].iter().map(ScimCreate::Group).collect();
+    repo.create_scim_batch(&creates).await.unwrap();
+
+    let base = "/scim/v2/Groups?realm=corp";
+    let search = "Groups/.search?realm=corp";
+    let default = get_json(app, base, None).await;
+    assert_sorted_page(&default, 7, 1, &["a", "b", "c", "d", "e", "f", "h"]);
+    for (field, order, ids) in [
+        ("DISPLAYname", None, ["d", "f", "h", "e", "b", "c", "a"]),
+        (
+            "displayName",
+            Some("DeScEnDiNg"),
+            ["a", "b", "c", "e", "h", "f", "d"],
+        ),
+        (
+            "EXTERNALid",
+            Some("AsCeNdInG"),
+            ["h", "e", "d", "b", "c", "a", "f"],
+        ),
+        (
+            "externalId",
+            Some("descending"),
+            ["a", "f", "b", "c", "d", "e", "h"],
+        ),
+    ] {
+        let mut url = format!("{base}&sortBy={field}");
+        let mut body = json!({"schemas": [SEARCH_SCHEMA], "sortBy": field});
+        if let Some(order) = order {
+            url.push_str(&format!("&sortOrder={order}"));
+            body["sortOrder"] = json!(order);
+        }
+        assert_sorted_page(&get_json(app, &url, None).await, 7, 1, &ids);
+        let response = post_search(app, search, body.to_string()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_sorted_page(&response_json(response).await, 7, 1, &ids);
+    }
+
+    let page = get_json(
+        app,
+        &format!(
+            "{base}&sortBy=externalId&filter=externalId%20pr&startIndex=2&count=2&attributes=id"
+        ),
+        None,
+    )
+    .await;
+    assert_sorted_page(&page, 4, 2, &["d", "b"]);
+    assert!(page["Resources"][0].get("externalId").is_none());
+    let cursor = page["nextCursor"].as_str().unwrap();
+    let mut body = json!({
+        "schemas": [SEARCH_SCHEMA], "filter": "externalId pr",
+        "sortBy": "ExternalID", "sortOrder": "ASCENDING", "attributes": ["id"],
+    });
+    let next = post_search(app, &format!("{search}&cursor={cursor}"), body.to_string()).await;
+    assert_eq!(next.status(), StatusCode::OK);
+    let next = response_json(next).await;
+    assert_sorted_page(&next, 4, 4, &["c"]);
+    assert!(next["Resources"][0].get("externalId").is_none());
+    body["sortOrder"] = json!("descending");
+    let wrong_order =
+        post_search(app, &format!("{search}&cursor={cursor}"), body.to_string()).await;
+    assert_eq!(wrong_order.status(), StatusCode::BAD_REQUEST);
+    body["sortBy"] = json!("displayName");
+    body["sortOrder"] = json!("ascending");
+    let wrong_field =
+        post_search(app, &format!("{search}&cursor={cursor}"), body.to_string()).await;
+    assert_eq!(wrong_field.status(), StatusCode::BAD_REQUEST);
+
+    // Replace both sort values, then delete a row. Neither old key may remain indexed.
+    groups[1].display_name = "Aardvark".into();
+    groups[1].external_id = Some("alpha".to_owned());
+    groups[7].external_id = None;
+    repo.update_scim_group(&groups[1]).await.unwrap();
+    repo.update_scim_group(&groups[7]).await.unwrap();
+    repo.delete_scim_group("e", Some("corp"))
+        .await
+        .unwrap()
+        .unwrap();
+    let page = get_json(app, &format!("{base}&sortBy=displayName"), None).await;
+    assert_sorted_page(&page, 6, 1, &["b", "d", "f", "h", "c", "a"]);
+    let page = get_json(app, &format!("{base}&sortBy=externalId"), None).await;
+    assert_sorted_page(&page, 6, 1, &["b", "d", "c", "a", "f", "h"]);
+}
+
+#[tokio::test]
+async fn scim_group_sort_rejects_invalid_requests() {
+    let (app, repo, path) = setup_with_store().await;
+    for parameters in [
+        "sortOrder=ascending",
+        "sortBy=id",
+        "sortBy=userName",
+        "sortBy=displayName,externalId",
+        "sortBy=",
+        "sortBy=displayName&sortOrder=asc",
+        "sortBy=displayName&sortOrder=",
+        "sortBy=displayName&sortBy=externalId",
+        "sortBy=displayName&sortOrder=ascending&sortOrder=descending",
+        "SortBy=displayName",
+        "sortBy=displayName&sort_order=ascending",
+        "sortBy%5B%5D=displayName",
+        "sortOrder%5D=ascending",
+        "sortOrder.value=ascending",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/scim/v2/Groups?realm=corp&{parameters}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{parameters}");
+    }
+    for sort_fields in [
+        r#""sortOrder":"descending""#,
+        r#""sortBy":"members.value""#,
+        r#""sortBy":"externalId","sortOrder":"desc""#,
+        r#""sortBy":"externalId","sortOrder":null"#,
+        r#""sortBy":"externalId","sortOrder":"ascending","sortOrder":"descending""#,
+        r#""sortBy":"displayName","sortBy":"externalId""#,
+        r#""sortBy":["displayName"]"#,
+        r#""sort_by":"displayName""#,
+    ] {
+        let response = post_search(
+            &app,
+            "Groups/.search?realm=corp",
+            format!(r#"{{"schemas":["{SEARCH_SCHEMA}"],{sort_fields}}}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{sort_fields}");
+    }
+    drop(app);
+    drop(repo);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
 fn assert_sorted_page(page: &serde_json::Value, total: usize, start: usize, ids: &[&str]) {
     assert_eq!(page["totalResults"], total);
     assert_eq!(page["startIndex"], start);
@@ -8020,7 +8213,6 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
         ("Users", "sortBy=name.givenName"),
         ("Users", "sortBy=userName&sortBy=userName"),
         ("Users", "sortBy%5D=userName"),
-        ("Groups", "sortOrder%5D=ascending"),
         (
             "Users",
             "sortBy=userName&sortOrder=ascending&sortOrder=descending",
@@ -8029,11 +8221,7 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
             "Users",
             &format!("sortBy=userName&cursor={unsorted_cursor}"),
         ),
-        ("Groups", "sortBy=userName"),
-        ("Groups", "sortOrder=ascending"),
-        ("Groups", "sortBy%5B%5D=displayName"),
         ("Users", "sortBy.userName=userName"),
-        ("Groups", "sortOrder.value=ascending"),
     ] {
         let response = app
             .clone()
@@ -8057,8 +8245,6 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
         ("Users", r#""sortBy":"userName","sortOrder":null"#),
         ("Users", r#""sortBy":null"#),
         ("Users", r#""sortOrder":"ascending""#),
-        ("Groups", r#""sortBy":"displayName""#),
-        ("Groups", r#""sortOrder":"descending""#),
     ] {
         let response = post_search(
             app,

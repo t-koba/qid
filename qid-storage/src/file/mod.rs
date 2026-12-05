@@ -229,10 +229,10 @@ struct Store {
     device_authorization_grants: HashMap<String, DeviceAuthorizationGrant>,
     backchannel_authentication_grants: HashMap<String, BackchannelAuthenticationGrant>,
     // Keep ID order plus a derived per-realm username-order index for paging.
-    scim_users: scim::ScimUsers,
+    scim_users: scim::ScimRows<ScimUser>,
     #[serde(default)]
     hr_receipts: HashMap<String, HashMap<String, crate::HrReceipt>>,
-    scim_groups: BTreeMap<String, ScimGroup>,
+    scim_groups: scim::ScimRows<ScimGroup>,
     #[serde(default)]
     scim_devices: HashMap<String, ScimDeviceRecord>,
     #[serde(default)]

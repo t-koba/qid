@@ -500,6 +500,15 @@ pub enum ScimUserSort {
     UserNameDescending,
 }
 
+/// Group page order. Non-ID orders break ties by ascending ID and put
+/// unassigned external IDs last ascending and first descending.
+#[derive(Clone, Copy)]
+pub enum ScimGroupSort {
+    Id,
+    DisplayName { descending: bool },
+    ExternalId { descending: bool },
+}
+
 /// List predicates on stored SCIM user fields.
 #[derive(Debug)]
 pub enum ScimUserFilter {
@@ -716,6 +725,18 @@ pub trait ScimRepository: Send + Sync + 'static {
         &self,
         realm_id: &RealmId,
         filters: &ScimListFilter<ScimGroupFilter>,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimGroup>)> {
+        self.query_scim_groups(realm_id, Some(filters), ScimGroupSort::Id, offset, limit)
+            .await
+    }
+    /// Return the exact match count and one sorted page from the same view.
+    async fn query_scim_groups(
+        &self,
+        realm_id: &RealmId,
+        filter: Option<&ScimListFilter<ScimGroupFilter>>,
+        sort: ScimGroupSort,
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimGroup>)>;

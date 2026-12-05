@@ -185,9 +185,9 @@ async fn scim_external_id_index_migration_preserves_rows_and_serves_filtered_pag
 async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
     use crate::{
         ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimCustomSubstringFilter,
-        ScimEnterpriseAttribute, ScimGroupFilter, ScimListFilter, ScimNumericComparison,
-        ScimNumericFilter, ScimNumericKind, ScimRepository, ScimSubstring, ScimUserFilter,
-        ScimUserSort,
+        ScimEnterpriseAttribute, ScimGroupFilter, ScimGroupSort, ScimListFilter,
+        ScimNumericComparison, ScimNumericFilter, ScimNumericKind, ScimRepository, ScimSubstring,
+        ScimUserFilter, ScimUserSort,
     };
     use serde_json::json;
 
@@ -219,12 +219,8 @@ async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
         .execute(&repo.pool)
         .await
         .unwrap();
-    sqlx::query(
-        "INSERT INTO scim_groups (id, realm_id, display_name) VALUES ('g', 'realm', 'Maße Café')",
-    )
-    .execute(&repo.pool)
-    .await
-    .unwrap();
+    sqlx::query("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM ids WHERE i < 129) INSERT INTO scim_groups (id, realm_id, display_name, external_id, updated_at) SELECT printf('g%03d', i), 'realm', CASE WHEN i = 129 THEN 'Maße Café' ELSE 'z' || i END, CASE WHEN i = 128 THEN 'Straße' WHEN i = 129 THEN 'STRASSE' END, 42 FROM ids")
+        .execute(&repo.pool).await.unwrap();
     // Simulate interruptions after the first committed batches.
     MIGRATOR.run(&repo.pool).await.unwrap();
     for projection in [
@@ -253,6 +249,7 @@ async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
         .execute(&repo.pool)
         .await
         .unwrap();
+    assert_eq!(repo.backfill_group_sort_keys_batch().await.unwrap(), 128);
     for _ in 0..2 {
         repo.migrate().await.unwrap();
         let (total, page) = repo
@@ -289,6 +286,26 @@ async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
             .unwrap();
         assert_eq!(total, 1);
         assert_eq!(page[0].display_name, "Maße Café");
+        for (sort, expected) in [
+            (
+                ScimGroupSort::DisplayName { descending: false },
+                ["g129", "g001"],
+            ),
+            (
+                ScimGroupSort::ExternalId { descending: false },
+                ["g128", "g129"],
+            ),
+        ] {
+            let (total, page) = repo
+                .query_scim_groups(&"realm".into(), None, sort, 0, 2)
+                .await
+                .unwrap();
+            assert_eq!(total, 129);
+            assert_eq!(
+                page.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
+                expected
+            );
+        }
         let name = || {
             ScimCustomFilterValue::new(
                 ScimCustomFilterKind::CaselessString,
@@ -362,5 +379,7 @@ async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
             .await
             .unwrap();
     assert_eq!(raw, [(custom, 42), (numeric.into(), 42)]);
+    let (unchanged,): (i64,) = sqlx::query_as("SELECT count(*) FROM scim_groups WHERE updated_at = 42 AND display_name_sort_key IS NOT NULL").fetch_one(&repo.pool).await.unwrap();
+    assert_eq!(unchanged, 129);
     repo.close().await;
 }

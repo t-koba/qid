@@ -42,7 +42,7 @@ impl ScimSubstring {
 
 /// Root Unicode collation, ignoring case but retaining accent distinctions.
 /// Keep this projection separate from matching and account identity.
-pub(crate) fn user_name_sort_key(value: &str) -> Vec<u8> {
+pub(crate) fn caseless_sort_key(value: &str) -> Vec<u8> {
     use icu_collator::{
         Collator, CollatorBorrowed,
         options::{CollatorOptions, Strength},

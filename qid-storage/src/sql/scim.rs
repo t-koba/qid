@@ -5,10 +5,10 @@ use std::fmt::Write;
 use super::*;
 use crate::{
     ScimCreate, ScimCreateError, ScimCustomFilter, ScimEnterpriseAttribute, ScimGroupAttribute,
-    ScimGroupFilter, ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator, ScimSubstring,
-    ScimUserAttribute, ScimUserFilter, ScimUserSort,
+    ScimGroupFilter, ScimGroupSort, ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator,
+    ScimSubstring, ScimUserAttribute, ScimUserFilter, ScimUserSort,
     scim_filter::{
-        filter_keys, numeric_bounds, string_key, substring_keys, user_name_sort_key, value_shape,
+        caseless_sort_key, filter_keys, numeric_bounds, string_key, substring_keys, value_shape,
     },
 };
 
@@ -123,6 +123,7 @@ impl SqlRepository {
         while self.backfill_user_string_keys_batch().await? != 0 {}
         while self.backfill_group_string_keys_batch().await? != 0 {}
         while self.backfill_user_sort_keys_batch().await? != 0 {}
+        while self.backfill_group_sort_keys_batch().await? != 0 {}
         Ok(())
     }
 
@@ -215,13 +216,46 @@ impl SqlRepository {
         let count = pending.len();
         for (id, user_name) in pending {
             sqlx::query("UPDATE scim_users SET user_name_sort_key = $1 WHERE id = $2")
-                .bind(user_name_sort_key(&user_name))
+                .bind(caseless_sort_key(&user_name))
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
         }
         tx.commit().await?;
         Ok(count)
+    }
+
+    async fn backfill_group_sort_keys_batch(&self) -> Result<usize, MigrateError> {
+        let (mut tx, pending): (_, Vec<(String, String, Option<String>)>) = self
+            .scim_backfill_batch(
+                "SELECT id, display_name, external_id FROM scim_groups WHERE display_name_sort_key IS NULL",
+            )
+            .await?;
+        let count = pending.len();
+        for (id, display_name, external_id) in pending {
+            bind_scim_group_sort_keys(sqlx::query("UPDATE scim_groups SET display_name_sort_key = $1, external_id_sort_key = $2 WHERE id = $3"), &display_name, external_id.as_deref())
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(count)
+    }
+
+    fn scim_string_order(&self, column: &str, descending: bool, nullable: bool) -> String {
+        let direction = match (descending, nullable) {
+            (false, false) => "ASC",
+            (false, true) => "ASC NULLS LAST",
+            (true, false) => "DESC",
+            (true, true) => "DESC NULLS FIRST",
+        };
+        let id_collation = match self.database_kind {
+            SqlDatabaseKind::Sqlite => "BINARY",
+            SqlDatabaseKind::Postgres => r#""C""#,
+        };
+        format!(
+            "substr({column}, 1, 128) {direction}, {column} {direction}, id COLLATE {id_collation} ASC"
+        )
     }
 
     async fn filtered_scim_page<Row, T, F>(
@@ -631,7 +665,7 @@ pub(super) fn bind_scim_user_keys<'q>(
             )
         },
     )
-    .bind(user_name_sort_key(user_name))
+    .bind(caseless_sort_key(user_name))
 }
 
 fn encode_custom_attributes(user: &ScimUser) -> QidResult<String> {
@@ -741,6 +775,16 @@ async fn insert_scim_user<'e>(
     Ok(())
 }
 
+fn bind_scim_group_sort_keys<'q>(
+    query: sqlx::query::Query<'q, sqlx::Any, AnyArguments>,
+    display_name: &str,
+    external_id: Option<&str>,
+) -> sqlx::query::Query<'q, sqlx::Any, AnyArguments> {
+    query
+        .bind(caseless_sort_key(display_name))
+        .bind(external_id.map(caseless_sort_key))
+}
+
 async fn insert_scim_group<'e>(
     executor: impl Executor<'e, Database = Any>,
     group: &ScimGroup,
@@ -750,15 +794,15 @@ async fn insert_scim_group<'e>(
     // create-only refusal, so the failed insert changes no row. No
     // pre-read precedes the write; only a unique violation becomes a
     // conflict, every other storage error is preserved.
-    sqlx::query(
-        "INSERT INTO scim_groups (id, realm_id, display_name, members_json, external_id, display_name_filter_key) VALUES ($1, $2, $3, $4, $5, $6)",
+    bind_scim_group_sort_keys(sqlx::query(
+        "INSERT INTO scim_groups (id, realm_id, display_name, members_json, external_id, display_name_filter_key, display_name_sort_key, external_id_sort_key) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(&group.id)
     .bind(&group.realm_id)
     .bind(&group.display_name)
     .bind(group.members_json.to_string())
     .bind(&group.external_id)
-    .bind(scim_string_key(&group.display_name))
+    .bind(scim_string_key(&group.display_name)), &group.display_name, group.external_id.as_deref())
     .execute(executor)
     .await
     .map_err(|error| {
@@ -850,23 +894,17 @@ impl ScimRepository for SqlRepository {
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimUser>)> {
-        let order = match (sort, self.database_kind) {
-            (ScimUserSort::Id, _) => "id ASC",
-            (ScimUserSort::UserNameAscending, SqlDatabaseKind::Sqlite) => {
-                "substr(user_name_sort_key, 1, 128) ASC, user_name_sort_key ASC, id COLLATE BINARY ASC"
-            }
-            (ScimUserSort::UserNameAscending, SqlDatabaseKind::Postgres) => {
-                "substr(user_name_sort_key, 1, 128) ASC, user_name_sort_key ASC, id COLLATE \"C\" ASC"
-            }
-            (ScimUserSort::UserNameDescending, SqlDatabaseKind::Sqlite) => {
-                "substr(user_name_sort_key, 1, 128) DESC, user_name_sort_key DESC, id COLLATE BINARY ASC"
-            }
-            (ScimUserSort::UserNameDescending, SqlDatabaseKind::Postgres) => {
-                "substr(user_name_sort_key, 1, 128) DESC, user_name_sort_key DESC, id COLLATE \"C\" ASC"
-            }
+        let order = match sort {
+            ScimUserSort::Id => "id ASC".into(),
+            ScimUserSort::UserNameAscending | ScimUserSort::UserNameDescending => self
+                .scim_string_order(
+                    "user_name_sort_key",
+                    matches!(sort, ScimUserSort::UserNameDescending),
+                    false,
+                ),
         };
         self.filtered_scim_page::<ScimUserRow, _, _>(
-            ("scim_users", order),
+            ("scim_users", &order),
             filter,
             |filter, args| self.scim_user_predicate(filter, args),
             realm_id,
@@ -976,16 +1014,26 @@ impl ScimRepository for SqlRepository {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
-    async fn list_filtered_scim_groups(
+    async fn query_scim_groups(
         &self,
         realm_id: &RealmId,
-        filters: &ScimListFilter<ScimGroupFilter>,
+        filter: Option<&ScimListFilter<ScimGroupFilter>>,
+        sort: ScimGroupSort,
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimGroup>)> {
+        let order = match sort {
+            ScimGroupSort::Id => "id ASC".into(),
+            ScimGroupSort::DisplayName { descending } => {
+                self.scim_string_order("display_name_sort_key", descending, false)
+            }
+            ScimGroupSort::ExternalId { descending } => {
+                self.scim_string_order("external_id_sort_key", descending, true)
+            }
+        };
         self.filtered_scim_page::<ScimGroupRow, _, _>(
-            ("scim_groups", "id ASC"),
-            Some(filters),
+            ("scim_groups", &order),
+            filter,
             |filter, args| self.scim_group_predicate(filter, args),
             realm_id,
             offset,
@@ -1047,12 +1095,12 @@ impl ScimRepository for SqlRepository {
                         message: "serialized mutation cannot change resource identity".into(),
                     });
                 }
-                sqlx::query("UPDATE scim_groups SET display_name = $1, members_json = $2, updated_at = $3, external_id = $4, display_name_filter_key = $5 WHERE id = $6")
+                bind_scim_group_sort_keys(sqlx::query("UPDATE scim_groups SET display_name = $1, members_json = $2, updated_at = $3, external_id = $4, display_name_filter_key = $5, display_name_sort_key = $6, external_id_sort_key = $7 WHERE id = $8")
                     .bind(&replacement.display_name)
                     .bind(replacement.members_json.to_string())
                     .bind(qid_core::util::now_seconds() as i64)
                     .bind(&replacement.external_id)
-                    .bind(scim_string_key(&replacement.display_name))
+                    .bind(scim_string_key(&replacement.display_name)), &replacement.display_name, replacement.external_id.as_deref())
                     .bind(id)
                     .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
                 (replacement, true)

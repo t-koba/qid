@@ -5,77 +5,164 @@ use super::{
     *,
 };
 use crate::{
-    ScimCreate, ScimCreateError, ScimGroupAttribute, ScimGroupFilter, ScimListFilter, ScimMutation,
-    ScimMutationResult, ScimMutator, ScimUserAttribute, ScimUserFilter, ScimUserSort,
-    scim_filter::{matches_caseless, user_name_sort_key},
+    ScimCreate, ScimCreateError, ScimGroupAttribute, ScimGroupFilter, ScimGroupSort,
+    ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator, ScimUserAttribute,
+    ScimUserFilter, ScimUserSort,
+    scim_filter::{caseless_sort_key, matches_caseless},
 };
 
-type Names = BTreeMap<Vec<u8>, BTreeSet<String>>;
-
-/// Keep both traversal orders under the store lock. Persist only the rows;
-/// the per-realm sort index is derived on load and updated with each write.
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(transparent)]
-pub(super) struct ScimUsers {
-    rows: BTreeMap<String, ScimUser>,
-    #[serde(skip)]
-    by_name: BTreeMap<String, Names>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum SortField {
+    Name,
+    ExternalId,
 }
 
-impl<'de> Deserialize<'de> for ScimUsers {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let rows = BTreeMap::<String, ScimUser>::deserialize(deserializer)?;
-        let mut by_name = BTreeMap::new();
-        for (id, row) in &rows {
-            Self::index(&mut by_name, id, row);
-        }
-        Ok(Self { rows, by_name })
+// Declaration order puts a missing value after all assigned values in ASC.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum SortKey {
+    Value(Vec<u8>),
+    Missing,
+}
+
+type SortFields = BTreeMap<SortField, BTreeMap<SortKey, BTreeSet<String>>>;
+
+pub(super) trait SortableScimRow: InsertIdentity {
+    fn realm(&self) -> &str;
+    fn sort_values(&self) -> impl IntoIterator<Item = (SortField, Option<&str>)>;
+
+    fn sort_keys(&self) -> impl Iterator<Item = (SortField, SortKey)> {
+        self.sort_values().into_iter().map(|(field, value)| {
+            let key = value.map_or(SortKey::Missing, |value| {
+                SortKey::Value(caseless_sort_key(value))
+            });
+            (field, key)
+        })
     }
 }
 
-impl Deref for ScimUsers {
-    type Target = BTreeMap<String, ScimUser>;
+impl SortableScimRow for ScimUser {
+    fn realm(&self) -> &str {
+        &self.realm_id
+    }
+
+    fn sort_values(&self) -> impl IntoIterator<Item = (SortField, Option<&str>)> {
+        [(SortField::Name, Some(self.user_name.as_str()))]
+    }
+}
+
+impl SortableScimRow for ScimGroup {
+    fn realm(&self) -> &str {
+        &self.realm_id
+    }
+
+    fn sort_values(&self) -> impl IntoIterator<Item = (SortField, Option<&str>)> {
+        [
+            (SortField::Name, Some(self.display_name.as_str())),
+            (SortField::ExternalId, self.external_id.as_deref()),
+        ]
+    }
+}
+
+/// Persist only the rows; rebuild the per-realm sort indexes on load and
+/// update them with each write while holding the store lock.
+#[derive(Debug, Clone, Serialize)]
+#[serde(transparent)]
+pub(super) struct ScimRows<T> {
+    rows: BTreeMap<String, T>,
+    #[serde(skip)]
+    by_realm: BTreeMap<String, SortFields>,
+}
+
+impl<T> Default for ScimRows<T> {
+    fn default() -> Self {
+        Self {
+            rows: BTreeMap::new(),
+            by_realm: BTreeMap::new(),
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de> + SortableScimRow> Deserialize<'de> for ScimRows<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let rows = BTreeMap::<String, T>::deserialize(deserializer)?;
+        let mut by_realm = BTreeMap::new();
+        for (id, row) in &rows {
+            Self::index(&mut by_realm, id, row);
+        }
+        Ok(Self { rows, by_realm })
+    }
+}
+
+impl<T> Deref for ScimRows<T> {
+    type Target = BTreeMap<String, T>;
 
     fn deref(&self) -> &Self::Target {
         &self.rows
     }
 }
 
-impl ScimUsers {
-    fn index(by_name: &mut BTreeMap<String, Names>, id: &str, row: &ScimUser) {
-        by_name
-            .entry(row.realm_id.clone())
-            .or_default()
-            .entry(user_name_sort_key(&row.user_name))
-            .or_default()
-            .insert(id.to_owned());
+impl<T: SortableScimRow> ScimRows<T> {
+    fn index(by_realm: &mut BTreeMap<String, SortFields>, id: &str, row: &T) {
+        let fields = by_realm.entry(row.realm().to_owned()).or_default();
+        for (field, key) in row.sort_keys() {
+            fields
+                .entry(field)
+                .or_default()
+                .entry(key)
+                .or_default()
+                .insert(id.to_owned());
+        }
     }
 
     pub(super) fn delete_realm(&mut self, realm: &str) {
-        self.rows.retain(|_, row| row.realm_id != realm);
-        self.by_name.remove(realm);
+        self.rows.retain(|_, row| row.realm() != realm);
+        self.by_realm.remove(realm);
     }
 
-    fn sorted(&self, realm: &str, descending: bool) -> impl Iterator<Item = &ScimUser> {
-        let mut names = self
-            .by_name
+    fn sorted(&self, realm: &str, field: SortField, descending: bool) -> impl Iterator<Item = &T> {
+        let mut keys = self
+            .by_realm
             .get(realm)
+            .and_then(|fields| fields.get(&field))
             .into_iter()
             .flat_map(BTreeMap::values);
         // Only reverse the primary key; ties always use ID ascending.
         std::iter::from_fn(move || {
             if descending {
-                names.next_back()
+                keys.next_back()
             } else {
-                names.next()
+                keys.next()
             }
         })
         .flatten()
         .map(|id| &self.rows[id])
     }
+
+    fn remove(&mut self, id: &str) -> Option<T> {
+        let row = self.rows.remove(id)?;
+        if let Some(fields) = self.by_realm.get_mut(row.realm()) {
+            for (field, key) in row.sort_keys() {
+                if let Some(keys) = fields.get_mut(&field) {
+                    if let Some(ids) = keys.get_mut(&key) {
+                        ids.remove(id);
+                        if ids.is_empty() {
+                            keys.remove(&key);
+                        }
+                    }
+                    if keys.is_empty() {
+                        fields.remove(&field);
+                    }
+                }
+            }
+            if fields.is_empty() {
+                self.by_realm.remove(row.realm());
+            }
+        }
+        Some(row)
+    }
 }
 
-impl InsertMap<ScimUser> for ScimUsers {
+impl<T: SortableScimRow> InsertMap<T> for ScimRows<T> {
     fn contains_id(&self, id: &str) -> bool {
         self.rows.contains_id(id)
     }
@@ -84,58 +171,20 @@ impl InsertMap<ScimUser> for ScimUsers {
         self.rows.has_identity(identity)
     }
 
-    fn insert_record(&mut self, id: String, row: ScimUser) {
+    fn insert_record(&mut self, id: String, row: T) {
         self.remove(&id);
-        Self::index(&mut self.by_name, &id, &row);
+        Self::index(&mut self.by_realm, &id, &row);
         self.rows.insert(id, row);
-    }
-}
-
-trait ScimRows<T>: InsertMap<T> {
-    fn rows(&self) -> &BTreeMap<String, T>;
-    fn remove(&mut self, id: &str) -> Option<T>;
-}
-
-impl ScimRows<ScimUser> for ScimUsers {
-    fn rows(&self) -> &BTreeMap<String, ScimUser> {
-        &self.rows
-    }
-
-    fn remove(&mut self, id: &str) -> Option<ScimUser> {
-        let row = self.rows.remove(id)?;
-        if let Some(realm) = self.by_name.get_mut(&row.realm_id) {
-            let key = user_name_sort_key(&row.user_name);
-            if let Some(ids) = realm.get_mut(&key) {
-                ids.remove(id);
-                if ids.is_empty() {
-                    realm.remove(&key);
-                }
-            }
-            if realm.is_empty() {
-                self.by_name.remove(&row.realm_id);
-            }
-        }
-        Some(row)
-    }
-}
-
-impl ScimRows<ScimGroup> for BTreeMap<String, ScimGroup> {
-    fn rows(&self) -> &Self {
-        self
-    }
-
-    fn remove(&mut self, id: &str) -> Option<ScimGroup> {
-        BTreeMap::remove(self, id)
     }
 }
 
 // Undo only rows this batch inserted, while it still owns the store lock.
 fn rollback_scim_creates(store: &mut Store, users: &[String], groups: &[String]) {
     for id in users {
-        ScimRows::<ScimUser>::remove(&mut store.scim_users, id);
+        store.scim_users.remove(id);
     }
     for id in groups {
-        ScimRows::<ScimGroup>::remove(&mut store.scim_groups, id);
+        store.scim_groups.remove(id);
     }
 }
 
@@ -363,6 +412,7 @@ impl ScimRepository for FileRepository {
                 users
                     .sorted(
                         realm_id.as_str(),
+                        SortField::Name,
                         matches!(sort, ScimUserSort::UserNameDescending),
                     )
                     .filter(matches),
@@ -424,45 +474,69 @@ impl ScimRepository for FileRepository {
             .collect())
     }
 
-    async fn list_filtered_scim_groups(
+    async fn query_scim_groups(
         &self,
         realm_id: &RealmId,
-        filters: &ScimListFilter<ScimGroupFilter>,
+        filters: Option<&ScimListFilter<ScimGroupFilter>>,
+        sort: ScimGroupSort,
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimGroup>)> {
         let store = self.store.read().await;
-        let matches = store.scim_groups.values().filter(|g| {
-            g.realm_id == realm_id.0
-                && filters.matches(&|filter| match filter {
-                    ScimGroupFilter::DisplayName(value) => {
-                        matches_caseless(Some(&g.display_name), value, true)
+        let groups = &store.scim_groups;
+        let matches = |g: &&ScimGroup| {
+            if g.realm_id != realm_id.0 {
+                return false;
+            }
+            let Some(filter) = filters else {
+                return true;
+            };
+            filter.matches(&|filter| match filter {
+                ScimGroupFilter::DisplayName(value) => {
+                    matches_caseless(Some(&g.display_name), value, true)
+                }
+                ScimGroupFilter::ExternalId(value) => g.external_id.as_ref() == Some(value),
+                ScimGroupFilter::DisplayNameNotEqual(value) => {
+                    matches_caseless(Some(&g.display_name), value, false)
+                }
+                ScimGroupFilter::ExternalIdNotEqual(value) => g
+                    .external_id
+                    .as_ref()
+                    .is_some_and(|id| !id.is_empty() && id != value),
+                ScimGroupFilter::Substring(attribute, op, value) => match attribute {
+                    ScimGroupAttribute::DisplayName => {
+                        op.matches(Some(&g.display_name), false, value)
                     }
-                    ScimGroupFilter::ExternalId(value) => g.external_id.as_ref() == Some(value),
-                    ScimGroupFilter::DisplayNameNotEqual(value) => {
-                        matches_caseless(Some(&g.display_name), value, false)
+                    ScimGroupAttribute::ExternalId => {
+                        op.matches(g.external_id.as_deref(), true, value)
                     }
-                    ScimGroupFilter::ExternalIdNotEqual(value) => g
-                        .external_id
-                        .as_ref()
-                        .is_some_and(|id| !id.is_empty() && id != value),
-                    ScimGroupFilter::Substring(attribute, op, value) => match attribute {
-                        ScimGroupAttribute::DisplayName => {
-                            op.matches(Some(&g.display_name), false, value)
-                        }
-                        ScimGroupAttribute::ExternalId => {
-                            op.matches(g.external_id.as_deref(), true, value)
-                        }
-                    },
-                    ScimGroupFilter::Present(ScimGroupAttribute::DisplayName) => {
-                        !g.display_name.is_empty()
-                    }
-                    ScimGroupFilter::Present(ScimGroupAttribute::ExternalId) => {
-                        g.external_id.as_ref().is_some_and(|id| !id.is_empty())
-                    }
-                })
-        });
-        Ok(filtered_page(matches, offset, limit))
+                },
+                ScimGroupFilter::Present(ScimGroupAttribute::DisplayName) => {
+                    !g.display_name.is_empty()
+                }
+                ScimGroupFilter::Present(ScimGroupAttribute::ExternalId) => {
+                    g.external_id.as_ref().is_some_and(|id| !id.is_empty())
+                }
+            })
+        };
+        let (field, descending) = match sort {
+            ScimGroupSort::Id => {
+                return Ok(filtered_page(
+                    groups.values().filter(matches),
+                    offset,
+                    limit,
+                ));
+            }
+            ScimGroupSort::DisplayName { descending } => (SortField::Name, descending),
+            ScimGroupSort::ExternalId { descending } => (SortField::ExternalId, descending),
+        };
+        Ok(filtered_page(
+            groups
+                .sorted(realm_id.as_str(), field, descending)
+                .filter(matches),
+            offset,
+            limit,
+        ))
     }
 
     async fn count_scim_groups(&self, realm_id: &RealmId) -> QidResult<usize> {
@@ -601,49 +675,49 @@ impl ScimRepository for FileRepository {
 
 impl FileRepository {
     /// Apply the callback under the exclusive store lock and flush applied writes.
-    async fn mutate_resource<T: InsertIdentity, M: ScimRows<T>>(
+    async fn mutate_resource<T: SortableScimRow>(
         &self,
         id: &str,
         mutation: ScimMutator<'_, T>,
-        resources: fn(&mut Store) -> &mut M,
+        resources: fn(&mut Store) -> &mut ScimRows<T>,
     ) -> QidResult<Option<ScimMutationResult<T>>> {
         let mut store = self.store.write().await;
         let resources = resources(&mut store);
-        let Some(current) = resources.rows().get(id) else {
+        let Some(current) = resources.get(id) else {
             return Ok(None);
         };
-        let resource =
-            match mutation(current)? {
-                ScimMutation::Reject => return Ok(None),
-                ScimMutation::Unchanged => {
-                    return Ok(Some(ScimMutationResult {
-                        resource: current.clone(),
-                        changed: false,
-                    }));
+        let resource = match mutation(current)? {
+            ScimMutation::Reject => return Ok(None),
+            ScimMutation::Unchanged => {
+                return Ok(Some(ScimMutationResult {
+                    resource: current.clone(),
+                    changed: false,
+                }));
+            }
+            ScimMutation::Replace(replacement) => {
+                if current.id() != replacement.id()
+                    || current.identity().map(|(realm, _)| realm)
+                        != replacement.identity().map(|(realm, _)| realm)
+                {
+                    return Err(QidError::BadRequest {
+                        message: "serialized mutation cannot change resource identity".into(),
+                    });
                 }
-                ScimMutation::Replace(replacement) => {
-                    if current.id() != replacement.id()
-                        || current.identity().map(|(realm, _)| realm)
-                            != replacement.identity().map(|(realm, _)| realm)
-                    {
-                        return Err(QidError::BadRequest {
-                            message: "serialized mutation cannot change resource identity".into(),
-                        });
-                    }
-                    if resources.rows().iter().any(|(key, stored)| {
-                        key != id && stored.identity() == replacement.identity()
-                    }) {
-                        return Err(QidError::Storage {
-                            message: format!("{} already exists in realm", T::IDENTITY),
-                        });
-                    }
-                    resources.insert_record(id.to_string(), replacement.clone());
-                    replacement
+                if resources
+                    .iter()
+                    .any(|(key, stored)| key != id && stored.identity() == replacement.identity())
+                {
+                    return Err(QidError::Storage {
+                        message: format!("{} already exists in realm", T::IDENTITY),
+                    });
                 }
-                ScimMutation::Delete => resources.remove(id).ok_or_else(|| QidError::Internal {
-                    message: "SCIM row disappeared".into(),
-                })?,
-            };
+                resources.insert_record(id.to_string(), replacement.clone());
+                replacement
+            }
+            ScimMutation::Delete => resources.remove(id).ok_or_else(|| QidError::Internal {
+                message: "SCIM row disappeared".into(),
+            })?,
+        };
         drop(store);
         self.save().await?;
         Ok(Some(ScimMutationResult {

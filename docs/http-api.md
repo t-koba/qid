@@ -672,21 +672,26 @@ is qid's supported subset. qid does not claim that RFC 7644 mandates its matchin
 algorithm or that it fully conforms to RFC 7644 or the SCIM Interoperability
 Profile.
 
-### User list sorting
+### List sorting
 
-Use `sortBy=userName` on `GET <base>/Users` or `"sortBy": "userName"` in the
-JSON body of `POST <base>/Users/.search`. `sortOrder` is optional and accepts
-`ascending` (the default) or `descending`. Field and order values are
-case-insensitive. Sorting uses Unicode alphabetic order without locale tailoring
-and ignores case, not accents. Equal sort keys use ascending resource ID as the
-tie-breaker in either direction. Sorting applies after filtering and before
-pagination, independently of which attributes are returned. Omitting both sort
-parameters keeps the default ID order. Sorting does not change username write
-uniqueness, account lookup, or authentication.
+Lists support `sortBy=userName` for Users and `sortBy=displayName` or
+`sortBy=externalId` for Groups. Pass `sortBy` and `sortOrder` as query parameters
+on `GET <base>/Users` or `GET <base>/Groups`, or as JSON strings in the body of
+the corresponding `POST <base>/Users/.search` or `POST <base>/Groups/.search`.
+`sortOrder` accepts `ascending` (the default) or `descending`. Field and order
+values are case-insensitive.
 
-Either endpoint returns HTTP 400 for unsupported sort fields, malformed sort
-parameters, or `sortOrder` without `sortBy`. Both Group list endpoints reject
-all sorting. `ServiceProviderConfig` advertises sorting for this User subset.
+These fields sort in Unicode alphabetic order without locale tailoring,
+ignoring case but not accents. Groups without an assigned `externalId` sort
+last ascending and first descending. Equal keys use ascending resource ID in
+both directions. Sorting applies after filtering and before pagination,
+independently of which attributes are returned. Omitting both parameters keeps
+the default ID order. Sorting does not change write uniqueness, filtering,
+account lookup, or authentication.
+
+Both collections return HTTP 400 for unsupported sort fields, malformed or
+duplicate sort parameters, or `sortOrder` without `sortBy`.
+`ServiceProviderConfig` advertises sorting for these subsets.
 
 ### List filtering
 
@@ -709,8 +714,8 @@ parameter. On POST, send a JSON object, for example:
 The `schemas` array must contain one entry matching this URN. The optional body
 fields are `filter` (string) and `startIndex` and `count` (non-negative
 integers). User and Group Search also accept `attributes` and
-`excludedAttributes` (arrays of attribute-path strings). Only User Search
-accepts `sortBy` and `sortOrder` (strings).
+`excludedAttributes` (arrays of attribute-path strings), and `sortBy` and
+`sortOrder` (strings) for the list sorting subset above.
 For User Search, supported core attributes are `userName`, `externalId`,
 `active`, `name`, `emails`, `schemas`, and `meta`; `id` and the required,
 nonempty `schemas` array are always returned. `schemas` contains the core schema

@@ -9,7 +9,7 @@ use qid_core::{
     state::SharedState,
     util::urn_lexically_eq,
 };
-use qid_storage::{Repository, ScimUserSort};
+use qid_storage::{Repository, ScimGroupSort, ScimUserSort};
 use serde::{Deserialize, Deserializer, de::IgnoredAny};
 use std::collections::BTreeMap;
 
@@ -108,45 +108,87 @@ impl SearchRequest {
     }
 }
 
+pub(super) struct ListSort<T> {
+    pub order: T,
+    pub scope: Option<[&'static str; 2]>,
+}
+
+type SortField<T> = (&'static str, fn(bool) -> T);
+
 impl SortQuery {
-    pub(super) fn has_sort(&self) -> bool {
-        self.sort_by.is_some() || self.sort_order.is_some() || self.has_malformed_sort_key()
+    pub(super) fn user_sort(&self) -> QidResult<ListSort<ScimUserSort>> {
+        self.parse(
+            ScimUserSort::Id,
+            &[("userName", |descending| {
+                if descending {
+                    ScimUserSort::UserNameDescending
+                } else {
+                    ScimUserSort::UserNameAscending
+                }
+            })],
+            "User sortBy must be userName",
+        )
     }
 
-    fn has_malformed_sort_key(&self) -> bool {
-        self.other.keys().any(|key| {
+    pub(super) fn group_sort(&self) -> QidResult<ListSort<ScimGroupSort>> {
+        self.parse(
+            ScimGroupSort::Id,
+            &[
+                ("displayName", |descending| ScimGroupSort::DisplayName {
+                    descending,
+                }),
+                ("externalId", |descending| ScimGroupSort::ExternalId {
+                    descending,
+                }),
+            ],
+            "Group sortBy must be displayName or externalId",
+        )
+    }
+
+    fn parse<T>(
+        &self,
+        default: T,
+        fields: &[SortField<T>],
+        unsupported_field: &str,
+    ) -> QidResult<ListSort<T>> {
+        let bad_request = |message: &str| QidError::BadRequest {
+            message: message.into(),
+        };
+        if self.other.keys().any(|key| {
             let name = super::structured_query_key_base(key);
             ["sortBy", "sortOrder", "sort_by", "sort_order"]
                 .iter()
                 .any(|canonical| canonical.eq_ignore_ascii_case(name))
-        })
-    }
-
-    pub(super) fn user_sort(&self) -> QidResult<ScimUserSort> {
-        let bad_request = |message: &str| QidError::BadRequest {
-            message: message.into(),
-        };
-        if self.has_malformed_sort_key() {
+        }) {
             return Err(bad_request(
                 "sortBy and sortOrder must be single query parameters",
             ));
         }
-        match self.sort_by.as_deref() {
-            None if self.sort_order.is_none() => return Ok(ScimUserSort::Id),
-            None => return Err(bad_request("sortOrder requires sortBy")),
-            Some(field) if field.eq_ignore_ascii_case("userName") => {}
-            Some(_) => return Err(bad_request("User sortBy must be userName")),
-        }
-        match self.sort_order.as_deref() {
-            None => Ok(ScimUserSort::UserNameAscending),
-            Some(order) if order.eq_ignore_ascii_case("ascending") => {
-                Ok(ScimUserSort::UserNameAscending)
+        let Some(field) = self.sort_by.as_deref() else {
+            if self.sort_order.is_some() {
+                return Err(bad_request("sortOrder requires sortBy"));
             }
-            Some(order) if order.eq_ignore_ascii_case("descending") => {
-                Ok(ScimUserSort::UserNameDescending)
-            }
-            Some(_) => Err(bad_request("sortOrder must be ascending or descending")),
-        }
+            return Ok(ListSort {
+                order: default,
+                scope: None,
+            });
+        };
+        let Some(&(field, order)) = fields
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(field))
+        else {
+            return Err(bad_request(unsupported_field));
+        };
+        let (direction, descending) = match self.sort_order.as_deref() {
+            None => ("ascending", false),
+            Some(order) if order.eq_ignore_ascii_case("ascending") => ("ascending", false),
+            Some(order) if order.eq_ignore_ascii_case("descending") => ("descending", true),
+            Some(_) => return Err(bad_request("sortOrder must be ascending or descending")),
+        };
+        Ok(ListSort {
+            order: order(descending),
+            scope: Some([field, direction]),
+        })
     }
 }
 
@@ -163,14 +205,9 @@ impl Pagination {
         collection: &str,
         realm: &str,
         query: &ListQuery,
-        sort: ScimUserSort,
+        sort: Option<[&str; 2]>,
     ) -> QidResult<Self> {
         let secret = scim_cursor_secret(state, realm)?;
-        let sort = match sort {
-            ScimUserSort::Id => None,
-            ScimUserSort::UserNameAscending => Some(["userName", "ascending"]),
-            ScimUserSort::UserNameDescending => Some(["userName", "descending"]),
-        };
         let scope = cursor_scope_fingerprint(collection, realm, query.filter.as_deref(), sort);
         // RFC 9865 §4.2: cursors take precedence over startIndex/count.
         let (start, count) = if let Some(cursor) = query.cursor.as_deref() {

@@ -90,7 +90,7 @@ async fn users<R: Repository>(
     if let Err(error) = projection.validate_selection(schemas) {
         return qid_http::error_response(error);
     }
-    let pagination = match Pagination::new(state, "Users", &realm, &query, sort) {
+    let pagination = match Pagination::new(state, "Users", &realm, &query, sort.scope) {
         Ok(value) => value,
         Err(error) => return qid_http::error_response(error),
     };
@@ -109,7 +109,7 @@ async fn users<R: Repository>(
         .query_scim_users(
             &realm_id,
             filter.as_ref(),
-            sort,
+            sort.order,
             pagination.start,
             pagination.count,
         )

@@ -253,7 +253,7 @@ delegate!(ScimRepository {
     create_scim_group(&self, group: &qid_core::models::ScimGroup) -> QidResult<()>;
     list_scim_groups(&self, realm_id: &qid_core::tenant::RealmId) -> QidResult<Vec<qid_core::models::ScimGroup>>;
     list_scim_groups_page(&self, realm_id: &qid_core::tenant::RealmId, offset: usize, limit: usize) -> QidResult<Vec<qid_core::models::ScimGroup>>;
-    list_filtered_scim_groups(&self, realm_id: &qid_core::tenant::RealmId, filters: &ScimListFilter<ScimGroupFilter>, offset: usize, limit: usize) -> QidResult<(usize, Vec<qid_core::models::ScimGroup>)>;
+    query_scim_groups(&self, realm_id: &qid_core::tenant::RealmId, filter: Option<&ScimListFilter<ScimGroupFilter>>, sort: ScimGroupSort, offset: usize, limit: usize) -> QidResult<(usize, Vec<qid_core::models::ScimGroup>)>;
     count_scim_groups(&self, realm_id: &qid_core::tenant::RealmId) -> QidResult<usize>;
     get_scim_group(&self, id: &str) -> QidResult<Option<qid_core::models::ScimGroup>>;
     update_scim_group(&self, group: &qid_core::models::ScimGroup) -> QidResult<()>;

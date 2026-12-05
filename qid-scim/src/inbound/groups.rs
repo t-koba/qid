@@ -12,13 +12,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use qid_core::{
-    error::{QidError, QidResult},
-    models::ScimGroup,
-    state::SharedState,
-    tenant::RealmId,
-    web::JsonObject,
+    error::QidResult, models::ScimGroup, state::SharedState, tenant::RealmId, web::JsonObject,
 };
-use qid_storage::{ScimMutation, ScimMutationResult, ScimUserSort, prelude::*};
+use qid_storage::{ScimMutation, ScimMutationResult, prelude::*};
 use std::sync::Arc;
 
 use crate::{ScimRequestContext, filter, scoped_realm};
@@ -75,49 +71,41 @@ async fn groups<R: Repository>(
     projection: Projection,
 ) -> Response {
     metrics::counter!("qid_scim_operations_total", "operation" => "list_groups").increment(1);
-    if sort.has_sort() {
-        return qid_http::error_response(QidError::BadRequest {
-            message: "sorting is not supported for Groups".into(),
-        });
-    }
+    let sort = match sort.group_sort() {
+        Ok(sort) => sort,
+        Err(error) => return qid_http::error_response(error),
+    };
     if let Err(error) = projection.validate_group_selection() {
         return qid_http::error_response(error);
     }
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
-    let pagination = match Pagination::new(state, "Groups", &realm, &query, ScimUserSort::Id) {
+    let pagination = match Pagination::new(state, "Groups", &realm, &query, sort.scope) {
         Ok(value) => value,
         Err(error) => return qid_http::error_response(error),
     };
-    let (start, count) = (pagination.start, pagination.count);
-    let realm_id = RealmId(realm);
-    let (total, page) = if let Some(filter) = query.filter.as_deref() {
-        let filter = match filter::parse_group_filter(filter) {
-            Ok(qid_storage::ScimListFilter::False) => return pagination.response(0, Vec::new()),
-            Ok(filter) => filter,
-            Err(e) => return qid_http::error_response(e),
-        };
-        match state
-            .repo
-            .list_filtered_scim_groups(&realm_id, &filter, start, count)
-            .await
-        {
-            Ok(result) => result,
-            Err(e) => return qid_http::error_response(e),
-        }
-    } else {
-        let total = match state.repo.count_scim_groups(&realm_id).await {
-            Ok(total) => total,
-            Err(e) => return qid_http::error_response(e),
-        };
-        let page = match state
-            .repo
-            .list_scim_groups_page(&realm_id, start, count)
-            .await
-        {
-            Ok(groups) => groups,
-            Err(e) => return qid_http::error_response(e),
-        };
-        (total, page)
+    let filter = match query
+        .filter
+        .as_deref()
+        .map(filter::parse_group_filter)
+        .transpose()
+    {
+        Ok(Some(qid_storage::ScimListFilter::False)) => return pagination.response(0, Vec::new()),
+        Ok(filter) => filter,
+        Err(error) => return qid_http::error_response(error),
+    };
+    let (total, page) = match state
+        .repo
+        .query_scim_groups(
+            &RealmId(realm),
+            filter.as_ref(),
+            sort.order,
+            pagination.start,
+            pagination.count,
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => return qid_http::error_response(error),
     };
     let resources = page
         .into_iter()

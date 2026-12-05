@@ -942,7 +942,7 @@ async fn postgres_scim_filtered_pages_follow_field_comparison_rules() {
     use qid_storage::{
         ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimCustomSubstringFilter,
         ScimDeviceRecord, ScimEnterpriseAttribute, ScimEventSubscriptionRecord, ScimGroupAttribute,
-        ScimGroupFilter, ScimListFilter,
+        ScimGroupFilter, ScimGroupSort, ScimListFilter,
         ScimNumericComparison::{Ge, Gt, Le, Lt},
         ScimNumericFilter, ScimNumericKind,
         ScimSubstring::{Contains, EndsWith, StartsWith},
@@ -1546,6 +1546,31 @@ async fn postgres_scim_filtered_pages_follow_field_comparison_rules() {
         "Research-A"
     );
 
+    for (sort, expected) in [
+        (
+            ScimGroupSort::DisplayName { descending: true },
+            ["b", "a", "no-match"],
+        ),
+        (
+            ScimGroupSort::ExternalId { descending: false },
+            ["a", "b", "no-match"],
+        ),
+        (
+            ScimGroupSort::ExternalId { descending: true },
+            ["no-match", "a", "b"],
+        ),
+    ] {
+        let (total, page) = repo
+            .query_scim_groups(&realm, None, sort, 0, 3)
+            .await
+            .unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(
+            page.into_iter().map(|g| g.id).collect::<Vec<_>>(),
+            expected.map(|id| format!("{suffix}-group-{id}"))
+        );
+    }
+
     let mut updated_group = repo
         .get_scim_group(&format!("{suffix}-group-a"))
         .await
@@ -1797,6 +1822,26 @@ async fn postgres_scim_filtered_pages_follow_field_comparison_rules() {
         assert_eq!(page[0].id, expected, "{value:?}");
         assert_eq!(page[0].external_id.as_deref(), Some(value), "{value:?}");
     }
+
+    // Both external IDs share the indexed prefix; their full keys must decide
+    // the descending order instead of falling back to ID order.
+    let filter = ScimListFilter::Any(
+        [collision_a, collision_b]
+            .map(|id| ScimListFilter::Atom(ScimGroupFilter::ExternalId(id)))
+            .into(),
+    );
+    let (total, page) = repo
+        .query_scim_groups(
+            &realm,
+            Some(&filter),
+            ScimGroupSort::ExternalId { descending: true },
+            0,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(page[0].id, format!("{suffix}-group-collide-b"));
 
     let device = ScimDeviceRecord {
         id: format!("{suffix}-device"),

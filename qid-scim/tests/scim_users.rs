@@ -1264,45 +1264,46 @@ async fn scim_group_projection_selects_and_excludes_members() {
     without_values["members"] = types.clone();
     let mut without_members = created.clone();
     without_members.as_object_mut().unwrap().remove("members");
-    let qualified_members = format!("{CORE_GROUP_SCHEMA}:members");
-    let qualified_type = format!("{qualified_members}.type");
-    let qualified_value = format!("{qualified_members}.value");
+    let qualified_members = format!("{}:MEMBERS", CORE_GROUP_SCHEMA.to_ascii_lowercase());
+    let qualified_type = format!("{qualified_members}.Type");
+    let qualified_value = format!("{qualified_members}.value").to_ascii_uppercase();
+    let bare_schema = "URN:IETF:params:scim:schemas:core:2.0:Group";
 
     for (attributes, excluded, expected) in [
         (
-            Some(format!("{qualified_members},displayName").as_str()),
+            Some(format!("{qualified_members},DISPLAYNAME").as_str()),
             None,
             json!({
                 "id": created["id"], "schemas": [CORE_GROUP_SCHEMA],
                 "members": members, "displayName": "engineering",
             }),
         ),
-        (Some("members.value"), None, with_members(values.clone())),
+        (Some("mEmBeRs.VaLuE"), None, with_members(values.clone())),
         (Some(qualified_type.as_str()), None, with_members(types)),
         (
-            Some(format!("{qualified_value},members.type").as_str()),
+            Some(format!("{qualified_value},Members.TYPE").as_str()),
             None,
             with_members(members),
         ),
-        (None, Some("members.value"), without_values),
+        (None, Some("mEmBeRs.VaLuE"), without_values),
         (
             Some(qualified_members.as_str()),
-            Some("members.type"),
+            Some("MEMBERS.Type"),
             with_members(values),
         ),
         (
-            Some("members.value"),
+            Some("mEmBeRs.VaLuE"),
             Some(qualified_value.as_str()),
             with_members(json!([{}, {}])),
         ),
-        (None, Some("members,id,schemas"), without_members),
+        (None, Some("MEMBERS,ID,SCHEMAS"), without_members),
         (
-            Some("members.value"),
+            Some("mEmBeRs.VaLuE"),
             Some(qualified_members.as_str()),
             required.clone(),
         ),
-        (Some(CORE_GROUP_SCHEMA), None, created),
-        (None, Some(CORE_GROUP_SCHEMA), required),
+        (Some(bare_schema), None, created),
+        (None, Some(bare_schema), required),
     ] {
         let mut search = json!({ "schemas": [SEARCH_SCHEMA] });
         let query = [("attributes", attributes), ("excludedAttributes", excluded)]
@@ -1310,7 +1311,7 @@ async fn scim_group_projection_selects_and_excludes_members() {
             .filter_map(|(field, paths)| {
                 let paths = paths?;
                 search[field] = json!(paths.split(',').collect::<Vec<_>>());
-                // Query parameter names are case-insensitive, unlike selector values.
+                // Exercise case-insensitive query parameter names as well.
                 Some(format!("{}={paths}", field.to_ascii_uppercase()))
             })
             .collect::<Vec<_>>()
@@ -1323,7 +1324,7 @@ async fn scim_group_projection_selects_and_excludes_members() {
             json!(null),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::OK, "{query}");
         assert_eq!(response.headers()[ETAG], etag);
         assert_eq!(response_json(response).await, expected, "{query}");
 
@@ -1373,20 +1374,18 @@ async fn scim_group_projection_rejects_unsupported_paths() {
         }
     }
     for (field, value) in [
-        ("attributes", "Members"),
-        ("excludedAttributes", "ID"),
-        ("attributes", "members.Value"),
         ("excludedAttributes", "members.display"),
         ("attributes", "members.value.extra"),
         ("attributes", "members."),
         ("excludedAttributes", "userName"),
         ("attributes", "urn:example:Unknown:members"),
         ("excludedAttributes", &format!("{CORE_USER_SCHEMA}:members")),
+        ("attributes", "urn:ietf:params:scim:schemas:core:2.0:group"),
         (
-            "attributes",
-            "urn:ietf:params:scim:schemas:core:2.0:group:members",
+            "excludedAttributes",
+            "URN:IETF:PARAMS:scim:schemas:core:2.0:Group",
         ),
-        ("attributes", &format!("{CORE_GROUP_SCHEMA}:displayname")),
+        ("attributes", &format!("{CORE_GROUP_SCHEMA}:")),
         (
             "excludedAttributes",
             &format!("{CORE_GROUP_SCHEMA}:members..type"),

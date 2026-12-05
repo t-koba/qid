@@ -435,12 +435,26 @@ fn projection_query_parameter(name: &str) -> Option<&'static str> {
     }
 }
 
-// Split at the last colon so a qualified path must have exactly the Group URN as its prefix.
 fn group_selection_path(path: &str) -> &str {
+    // Bare URN shorthand uses RFC 2141 §5 equivalence: only scheme and NID fold case.
+    const NSS_START: usize = "urn:ietf:".len();
+    if let Some((prefix, nss)) = path.split_at_checked(NSS_START)
+        && prefix.eq_ignore_ascii_case(&CORE_GROUP_SCHEMA[..NSS_START])
+        && nss == &CORE_GROUP_SCHEMA[NSS_START..]
+    {
+        return CORE_GROUP_SCHEMA;
+    }
+
+    // RFC 7644 §3.10 folds every facet of a qualified attribute path.
     match path.rsplit_once(':') {
-        Some((CORE_GROUP_SCHEMA, attribute)) => attribute,
+        Some((schema, attribute)) if schema.eq_ignore_ascii_case(CORE_GROUP_SCHEMA) => attribute,
         _ => path,
     }
+}
+
+fn group_member_subattribute(path: &str) -> Option<&str> {
+    let (parent, child) = path.split_once('.')?;
+    parent.eq_ignore_ascii_case("members").then_some(child)
 }
 
 #[derive(Debug, Default)]
@@ -510,17 +524,29 @@ impl Projection {
     }
 
     pub(super) fn validate_group_selection(&self) -> QidResult<()> {
-        self.validate_paths(|path| match group_selection_path(path) {
-            CORE_GROUP_SCHEMA | "id" | "schemas" | "meta" | "externalId" | "displayName"
-            | "members" => Ok(()),
-            attribute
-                if attribute.strip_prefix("members.").is_some_and(|child| {
-                    MEMBER_SUBATTRIBUTES.iter().any(|(name, _)| *name == child)
-                }) =>
+        self.validate_paths(|path| {
+            let attribute = group_selection_path(path);
+            if attribute == CORE_GROUP_SCHEMA
+                || [
+                    "id",
+                    "schemas",
+                    "meta",
+                    "externalId",
+                    "displayName",
+                    "members",
+                ]
+                .iter()
+                .any(|name| attribute.eq_ignore_ascii_case(name))
+                || group_member_subattribute(attribute).is_some_and(|child| {
+                    MEMBER_SUBATTRIBUTES
+                        .iter()
+                        .any(|(name, _)| child.eq_ignore_ascii_case(name))
+                })
             {
                 Ok(())
+            } else {
+                Err(invalid("unsupported SCIM Group attribute selection path"))
             }
-            _ => Err(invalid("unsupported SCIM Group attribute selection path")),
         })
     }
 
@@ -575,7 +601,8 @@ impl Projection {
                 if matches!(name.as_str(), "id" | "schemas") {
                     return true;
                 }
-                let matches = |path: &str| path == name || path == CORE_GROUP_SCHEMA;
+                let matches =
+                    |path: &str| path.eq_ignore_ascii_case(name) || path == CORE_GROUP_SCHEMA;
                 if self.matches_group_selection(true, matches) {
                     return false;
                 }
@@ -593,7 +620,10 @@ impl Projection {
 
     fn project_group_members(&self, members: &mut Value, include_all: bool) -> bool {
         let fields = MEMBER_SUBATTRIBUTES.map(|(name, _)| {
-            let matches = |path: &str| path.strip_prefix("members.") == Some(name);
+            let matches = |path: &str| {
+                group_member_subattribute(path)
+                    .is_some_and(|child| child.eq_ignore_ascii_case(name))
+            };
             let included = !include_all && self.matches_group_selection(false, matches);
             let excluded = self.matches_group_selection(true, matches);
             (name, included, excluded)

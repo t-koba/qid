@@ -718,10 +718,16 @@ paths return HTTP 400 rather than silently returning a different projection.
 Group projection supports `id`, `schemas`, `meta`, `externalId`, `displayName`,
 `members`, `members.value`, and `members.type`. Prefix any path with
 `urn:ietf:params:scim:schemas:core:2.0:Group:` to qualify it, for example
-`urn:ietf:params:scim:schemas:core:2.0:Group:members.value`. Paths and schema
-URNs must use their exact canonical spelling. The bare Group schema URN
-selects or excludes the whole Group representation, including `meta`, except
-that `id` and `schemas` are always returned.
+`urn:ietf:params:scim:schemas:core:2.0:Group:members.value`. Attribute and
+subattribute names are ASCII case-insensitive (RFC 7643 §2.1), as is the schema
+URN prefix in a fully qualified path (RFC 7644 §3.10). Responses keep canonical
+JSON property names and schema identifiers.
+
+The bare Group schema URN selects or excludes the whole Group representation,
+including `meta`, except that `id` and `schemas` are always returned. For this
+shorthand, only the `urn` scheme and `ietf` namespace identifier are ASCII
+case-insensitive; the namespace-specific string (`params:scim:schemas:core:2.0:Group`)
+is case-sensitive (RFC 2141 §5; RFC 7643 §10.2.1 adds no other equivalence).
 
 For `GET <base>/Groups` and `GET <base>/Groups/{id}`, use comma-separated
 query parameters, for example `?attributes=displayName,members.value`. For
@@ -735,8 +741,8 @@ entry becomes empty. Excluding `members` removes the whole array.
 
 Omitting both selectors returns the default representation. `meta` follows
 selection, but a single-resource GET `ETag` always reflects the full resource
-version. Unknown schemas or paths, malformed selectors, and incorrectly cased
-paths return HTTP 400.
+version. Unknown schemas or paths (including a bare Group URN with different
+case in its namespace-specific string) and malformed selectors return HTTP 400.
 
 List filters accept Boolean expressions over the supported predicates. On
 User and Group collection GETs, malformed structured spellings of the `filter`

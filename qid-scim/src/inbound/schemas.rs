@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    extract::{Extension, Path, Query, State},
+    extract::{Extension, Path, Query, RawQuery, State},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -29,6 +29,22 @@ impl DiscoveryQuery {
     fn realm(self, context: Option<Extension<ScimRequestContext>>) -> String {
         scoped_realm(context.as_ref().map(|ext| &ext.0), self.realm)
     }
+}
+
+fn discovery_query_error(query: Option<&str>) -> Option<Response> {
+    let malformed_realm_key = url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+        .any(|(name, _)| {
+            let name = name.as_ref();
+            name != "realm"
+                && name.find(['[', '.', ']']).is_some()
+                && super::structured_query_key_base(name) == "realm"
+        });
+    malformed_realm_key.then(|| {
+        scim_error(
+            StatusCode::BAD_REQUEST,
+            "Malformed SCIM realm query parameter",
+        )
+    })
 }
 
 fn attr(name: &str, ty: &str, multi: bool, required: bool) -> Value {
@@ -98,20 +114,29 @@ pub(crate) async fn service_provider_config<R: Repository>(
 pub(crate) async fn schemas<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
+    RawQuery(raw): RawQuery,
     Query(query): Query<DiscoveryQuery>,
-) -> Json<Value> {
+) -> Response {
+    if let Some(error) = discovery_query_error(raw.as_deref()) {
+        return error;
+    }
     discovery_list(schema_definitions(
         custom::configured(&state, &query.realm(context)),
         None,
     ))
+    .into_response()
 }
 
 pub(crate) async fn get_schema<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
     Path(id): Path<String>,
+    RawQuery(raw): RawQuery,
     Query(query): Query<DiscoveryQuery>,
 ) -> Response {
+    if let Some(error) = discovery_query_error(raw.as_deref()) {
+        return error;
+    }
     // Path decodes the matched segment once, retaining any URI escapes in the schema ID.
     discovery_entry(
         schema_definitions(custom::configured(&state, &query.realm(context)), Some(&id)),
@@ -122,20 +147,29 @@ pub(crate) async fn get_schema<R: Repository>(
 pub(crate) async fn resource_types<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
+    RawQuery(raw): RawQuery,
     Query(query): Query<DiscoveryQuery>,
-) -> Json<Value> {
+) -> Response {
+    if let Some(error) = discovery_query_error(raw.as_deref()) {
+        return error;
+    }
     discovery_list(resource_type_definitions(
         custom::configured(&state, &query.realm(context)),
         None,
     ))
+    .into_response()
 }
 
 pub(crate) async fn get_resource_type<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
     Path(id): Path<String>,
+    RawQuery(raw): RawQuery,
     Query(query): Query<DiscoveryQuery>,
 ) -> Response {
+    if let Some(error) = discovery_query_error(raw.as_deref()) {
+        return error;
+    }
     discovery_entry(
         resource_type_definitions(custom::configured(&state, &query.realm(context)), Some(&id)),
         "SCIM resource type not found",

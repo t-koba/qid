@@ -3390,6 +3390,74 @@ async fn scim_discovery_custom_lookup_decodes_one_segment_in_the_authenticated_r
 }
 
 #[tokio::test]
+async fn scim_discovery_rejects_malformed_realm_query_keys() {
+    let (app, _, dir) =
+        setup_custom_users(custom_schema(CUSTOM_DISCOVERY_URN, "Profile", "label")).await;
+    let detail = "urn%3Aexample%3AProfile%2FRegion%252FUnit";
+
+    for path in [
+        "/scim/v2/Schemas?realm%5B%5D=other",
+        &format!("/scim/v2/Schemas/{detail}?realm.foo=other"),
+        "/scim/v2/ResourceTypes?realm%5D=other",
+        "/scim/v2/ResourceTypes/User?realm%5B=other",
+    ] {
+        custom_user_request(
+            &app,
+            Method::GET,
+            path,
+            serde_json::Value::Null,
+            None,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+
+    let (_, corp) = custom_user_request(
+        &app,
+        Method::GET,
+        "/scim/v2/Schemas?realm=corp",
+        serde_json::Value::Null,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(corp.to_string().contains(CUSTOM_DISCOVERY_URN));
+    let (_, other) = custom_user_request(
+        &app,
+        Method::GET,
+        "/scim/v2/Schemas?realm=other",
+        serde_json::Value::Null,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(!other.to_string().contains(CUSTOM_DISCOVERY_URN));
+    let (_, case_variant) = custom_user_request(
+        &app,
+        Method::GET,
+        "/scim/v2/Schemas?Realm%5B%5D=other",
+        serde_json::Value::Null,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(case_variant.to_string().contains(CUSTOM_DISCOVERY_URN));
+    let (_, unrelated) = custom_user_request(
+        &app,
+        Method::GET,
+        "/scim/v2/Schemas?trace=kept",
+        serde_json::Value::Null,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(unrelated.to_string().contains(CUSTOM_DISCOVERY_URN));
+
+    drop(app);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn scim_decimal_attributes_distinguish_objects_from_numbers() {
     use serde_json::{Value, json};
 

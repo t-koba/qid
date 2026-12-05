@@ -517,6 +517,10 @@ and PUT ignore client-supplied `readOnly` values; PUT preserves any stored
 `schemas`) must supply its required attributes, even if PUT would otherwise
 preserve a stored value. PUT preserves entirely omitted extensions and omitted
 optional attributes. Clients cannot change an assigned `immutable` value.
+Write responses include `returned:request` attributes only when explicitly
+written. An opaque resource version covers all stored custom values, so even a
+change to a non-returned value invalidates an earlier ETag. Directory and HR
+updates preserve client-owned custom attributes.
 
 PATCH supports `add`, `replace`, and `remove` on an extension URN or a qualified
 `<schema-URN>:<attribute>` path. For Users and Groups, every `add` and
@@ -629,9 +633,9 @@ parameter. On POST, send a JSON object, for example:
 ```
 
 The `schemas` array must contain exactly this one URN. The optional body
-fields are `filter` (string), `attributes` and `excludedAttributes` (arrays of
-attribute-path strings), `startIndex` and `count` (non-negative integers), and
-`sortBy` and `sortOrder` (strings; Users only).
+fields are `filter` (string) and `startIndex` and `count` (non-negative
+integers). User Search also accepts `attributes` and `excludedAttributes`
+(arrays of attribute-path strings) and `sortBy` and `sortOrder` (strings).
 For User Search, supported core attributes are `userName`, `externalId`,
 `active`, `name`, `emails`, `schemas`, and `meta`; `id` and the required,
 nonempty `schemas` array are always returned. `schemas` contains the core schema
@@ -642,13 +646,11 @@ fields plus `id`, `schemas`, and custom `returned:always` attributes instead of
 the default set. `excludedAttributes` removes named fields except `id`,
 `schemas`, and custom attributes with `returned:always`. `meta` follows
 selection and can be excluded; `never` and `writeOnly` attributes are not
-returned. Unknown
-attributes and unsupported subattribute paths return HTTP 400 rather than
-silently returning a different projection. Group Search rejects attribute
-selection. Malformed bodies, invalid schemas, wrong field types, unknown body
-fields, unsupported Group selection, and query parameters other than `realm`
-and `cursor` return HTTP 400. `realm` remains a query parameter, with the
-authenticated realm taking precedence.
+returned. Unknown attributes and unsupported subattribute paths return HTTP 400
+rather than silently returning a different projection. Malformed bodies,
+invalid schemas, wrong field types, unknown body fields, and query parameters
+other than `realm` and `cursor` return HTTP 400. `realm` remains a query
+parameter, with the authenticated realm taking precedence.
 
 For `GET <base>/Users` and `GET <base>/Users/{id}`, `attributes` and
 `excludedAttributes` are comma-separated query parameters, for example
@@ -665,6 +667,12 @@ selection and may be excluded. Custom `returned:request` attributes are
 included only when selected, and `never` and `writeOnly` attributes are never
 returned. Unknown attributes, malformed lists, and unsupported subattribute
 paths return HTTP 400 rather than silently returning a different projection.
+
+Groups do not support attribute selection. Both `GET <base>/Groups` and
+`GET <base>/Groups/{id}` return HTTP 400 if either `attributes` or
+`excludedAttributes` is supplied, even if empty, malformed, or repeated.
+`POST <base>/Groups/.search` also rejects either field with HTTP 400.
+Omit both to get the default Group representation.
 
 List filters accept Boolean expressions over the supported predicates. Combine
 predicates with `and` and `or` (with spaces on both sides), group expressions
@@ -766,17 +774,6 @@ realm, filter, and normalized sort. Pass `nextCursor` as `cursor` in the URL
 and repeat the filter and sort on the next request.
 Older, unscoped cursors return HTTP 400; restart pagination without a cursor.
 This is a limited subset, not general SCIM filter conformance.
-
-On User GET (single resource or list), URL query parameters `attributes` and
-`excludedAttributes` select custom attributes by qualified name or whole
-extension URN; they do not change the built-in User fields. For SearchRequest
-POST selection, see the supported attribute list above. `always` is returned
-regardless of selection, `never` and `writeOnly` are not returned, and `request`
-requires selection on reads or an explicit write of that attribute. Returned
-extensions appear under their URNs and in `schemas`. An opaque resource version
-covers all stored custom values, so even a change to a non-returned value
-invalidates an earlier ETag. Directory and HR updates preserve client-owned
-custom attributes.
 
 Every SCIM write body must be a JSON object; malformed or unknown fields in
 schema-validated complex containers cause HTTP 400 without applying the write.

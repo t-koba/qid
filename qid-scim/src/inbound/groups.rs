@@ -1,12 +1,16 @@
 use super::list::{Pagination, SearchQuery, SearchRequest, SortQuery};
 use super::write::{self, Condition, WriteError, WriteResult};
 use axum::{
-    extract::{Extension, Path, Query, State},
+    extract::{Extension, Path, Query, RawQuery, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use qid_core::{
-    error::QidResult, models::ScimGroup, state::SharedState, tenant::RealmId, web::JsonObject,
+    error::{QidError, QidResult},
+    models::ScimGroup,
+    state::SharedState,
+    tenant::RealmId,
+    web::JsonObject,
 };
 use qid_storage::{ScimMutation, ScimMutationResult, ScimUserSort, prelude::*};
 use std::sync::Arc;
@@ -22,8 +26,30 @@ pub(crate) async fn list_groups<R: Repository>(
     context: Option<Extension<ScimRequestContext>>,
     Query(query): Query<ListQuery>,
     Query(sort): Query<SortQuery>,
-) -> impl IntoResponse {
-    groups(&state, context, query, sort, false).await
+    RawQuery(raw): RawQuery,
+) -> Response {
+    groups(
+        &state,
+        context,
+        query,
+        sort,
+        has_query_selection(raw.as_deref()),
+    )
+    .await
+}
+
+fn has_query_selection(query: Option<&str>) -> bool {
+    url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()).any(|(key, _)| {
+        // Reject malformed structured keys as well as bare and repeated parameters.
+        let name = key.split(['[', '.']).next().unwrap_or_default();
+        name.eq_ignore_ascii_case("attributes") || name.eq_ignore_ascii_case("excludedAttributes")
+    })
+}
+
+fn unsupported_selection() -> Response {
+    qid_http::error_response(QidError::BadRequest {
+        message: "attribute selection is not supported for Groups".into(),
+    })
 }
 
 pub(crate) async fn search_groups<R: Repository>(
@@ -44,18 +70,16 @@ async fn groups<R: Repository>(
     context: Option<Extension<ScimRequestContext>>,
     query: ListQuery,
     sort: SortQuery,
-    has_search_selection: bool,
+    has_selection: bool,
 ) -> Response {
     metrics::counter!("qid_scim_operations_total", "operation" => "list_groups").increment(1);
     if sort.has_sort() {
-        return qid_http::error_response(qid_core::error::QidError::BadRequest {
+        return qid_http::error_response(QidError::BadRequest {
             message: "sorting is not supported for Groups".into(),
         });
     }
-    if has_search_selection {
-        return qid_http::error_response(qid_core::error::QidError::BadRequest {
-            message: "attribute selection is not supported for Group search".into(),
-        });
+    if has_selection {
+        return unsupported_selection();
     }
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
     let pagination = match Pagination::new(state, "Groups", &realm, &query, ScimUserSort::Id) {
@@ -131,8 +155,12 @@ pub(crate) async fn get_group<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
+    RawQuery(raw): RawQuery,
+) -> Response {
     metrics::counter!("qid_scim_operations_total", "operation" => "get_group").increment(1);
+    if has_query_selection(raw.as_deref()) {
+        return unsupported_selection();
+    }
     match super::write::checked_resource(
         state.repo.get_scim_group(&id).await,
         context.as_ref().map(|ctx| ctx.realm_id.as_str()),

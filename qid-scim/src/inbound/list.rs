@@ -20,8 +20,7 @@ pub(crate) struct SortQuery {
     sort_by: Option<String>,
     #[serde(rename = "sortOrder")]
     sort_order: Option<String>,
-    // Preserve existing treatment of unrelated query parameters (including
-    // Group attribute selection) without silently accepting malformed sort keys.
+    // Ignore unrelated query parameters without silently accepting malformed sort keys.
     #[serde(flatten)]
     other: BTreeMap<String, IgnoredAny>,
 }

@@ -523,6 +523,60 @@ async fn scim_group_can_be_created_patched_filtered_and_deleted() {
 }
 
 #[tokio::test]
+async fn scim_group_get_rejects_attribute_selection() {
+    use serde_json::json;
+
+    let (app, repo, path) = setup_with_store().await;
+    let members = json!([{ "value": "user-1" }]);
+    let response = realm_request(
+        &app,
+        Method::POST,
+        "Groups",
+        "corp",
+        json!({ "displayName": "engineering", "members": members }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = response_json(response).await;
+    let group_path = format!("Groups/{}", created["id"].as_str().unwrap());
+    let listed = get_json(&app, "/scim/v2/Groups", Some("corp")).await;
+    assert_eq!(listed["totalResults"], 1);
+    assert_eq!(listed["Resources"][0]["members"], members);
+    let group = get_json(&app, &format!("/scim/v2/{group_path}"), Some("corp")).await;
+    assert_eq!(group["members"], members);
+
+    for route in ["Groups", group_path.as_str(), "Groups/missing"] {
+        for query in [
+            "attributes=members",
+            "excludedAttributes=members",
+            "attributes=",
+            "excludedAttributes",
+            "attributes=members&attributes=displayName",
+            "excludedAttributes=members&excludedAttributes=displayName",
+            "attributes%5B%5D=members",
+            "excludedAttributes.value=members",
+        ] {
+            let response = realm_request(
+                &app,
+                Method::GET,
+                &format!("{route}?{query}"),
+                "corp",
+                json!(null),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{route}?{query}"
+            );
+        }
+    }
+    drop(app);
+    drop(repo);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn scim_group_patch_add_members_appends_instead_of_replacing() {
     let app = setup().await;
     let create_request = Request::builder()

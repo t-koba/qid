@@ -221,6 +221,17 @@ async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
         .unwrap();
     sqlx::query("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM ids WHERE i < 129) INSERT INTO scim_groups (id, realm_id, display_name, external_id, updated_at) SELECT printf('g%03d', i), 'realm', CASE WHEN i = 129 THEN 'Maße Café' ELSE 'z' || i END, CASE WHEN i = 128 THEN 'Straße' WHEN i = 129 THEN 'STRASSE' END, 42 FROM ids")
         .execute(&repo.pool).await.unwrap();
+    let emails = json!([
+        {"value":"MaßeCafé\0@example.test"}, {"value":"MASSECAFÉ\0@EXAMPLE.TEST"}, {"type":"work"}
+    ])
+    .to_string();
+    sqlx::query("UPDATE scim_users SET emails_json = $1 WHERE id IN ('u98', 'u99')")
+        .bind(&emails)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+    sqlx::query(r#"UPDATE scim_users SET emails_json = CASE id WHEN 'u2' THEN '[{"value":""},{"value":42}]' ELSE '[' END WHERE id IN ('u2', 'u3')"#)
+        .execute(&repo.pool).await.unwrap();
     let members = json!([{"value":"Maße Café\0"}, {"value":"MASSE CAFÉ\0"}]).to_string();
     sqlx::query("UPDATE scim_groups SET members_json = $1 WHERE id IN ('g001', 'g129')")
         .bind(&members)
@@ -262,9 +273,23 @@ async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
         128
     );
     assert_eq!(
-        repo.backfill_group_member_values_batch().await.unwrap(),
+        repo.backfill_complex_values_batch(&super::ComplexValueIndex::MEMBERS)
+            .await
+            .unwrap(),
         128
     );
+    assert_eq!(
+        repo.backfill_complex_values_batch(&super::ComplexValueIndex::EMAILS)
+            .await
+            .unwrap(),
+        128
+    );
+    let pending_users: Vec<(String,)> =
+        sqlx::query_as("SELECT id FROM scim_users WHERE emails_indexed IS NULL ORDER BY id")
+            .fetch_all(&repo.pool)
+            .await
+            .unwrap();
+    assert_eq!(pending_users, [("u99".into(),)]);
     let pending: Vec<(String,)> =
         sqlx::query_as("SELECT id FROM scim_groups WHERE members_indexed IS NULL ORDER BY id")
             .fetch_all(&repo.pool)
@@ -462,25 +487,84 @@ async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
             .await
             .unwrap();
     assert_eq!(remaining, 0);
-    assert_eq!(repo.backfill_group_member_values_batch().await.unwrap(), 0);
+    assert_eq!(
+        repo.backfill_complex_values_batch(&super::ComplexValueIndex::MEMBERS)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        repo.backfill_complex_values_batch(&super::ComplexValueIndex::EMAILS)
+            .await
+            .unwrap(),
+        0
+    );
     let realm = "realm".into();
     let filter = ScimGroupFilter::MemberValue("MASSE CAFE\u{301}\0".into());
-    let mut args = super::FilterArguments::default();
-    let predicate = repo.scim_group_predicate(&filter, &mut args);
-    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as_with(
-        sqlx::AssertSqlSafe(format!(
-            "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM scim_groups WHERE realm_id = $1 AND ({predicate})"
-        )),
-        args.bind(&realm).unwrap(),
-    )
-    .fetch_all(&repo.pool)
-    .await
-    .unwrap();
-    assert!(
-        plan.iter().any(|(_, _, _, detail)| detail
-            .contains("idx_scim_group_member_values_lookup (realm_id=? AND <expr>=?)")),
-        "{plan:?}"
-    );
+    let email_filter = ScimUserFilter::EmailValue("MASSECAFE\u{301}\0@EXAMPLE.TEST".into());
+    for (table, label) in [
+        ("scim_groups", "group_member"),
+        ("scim_users", "user_email"),
+    ] {
+        let mut args = super::FilterArguments::default();
+        let predicate = if table == "scim_groups" {
+            repo.scim_group_predicate(&filter, &mut args)
+        } else {
+            repo.scim_user_predicate(&email_filter, &mut args)
+        };
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as_with(
+            AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM {table} WHERE realm_id = $1 AND ({predicate})"
+            )),
+            args.bind(&realm).unwrap(),
+        )
+        .fetch_all(&repo.pool)
+        .await
+        .unwrap();
+        let lookup = format!("idx_scim_{label}_values_lookup (realm_id=? AND <expr>=?)");
+        assert!(
+            plan.iter()
+                .any(|(_, _, _, detail)| detail.contains(&lookup)),
+            "{plan:?}"
+        );
+    }
+    let (total, page) = repo
+        .query_scim_users(
+            &realm,
+            Some(&ScimListFilter::Atom(email_filter)),
+            ScimUserSort::Id,
+            1,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(page[0].id, "u99");
+    assert_eq!(page[0].emails_json.to_string(), emails);
+    let (total, page) = repo
+        .query_scim_users(
+            &realm,
+            Some(&ScimListFilter::Atom(ScimUserFilter::EmailValue(
+                String::new(),
+            ))),
+            ScimUserSort::Id,
+            0,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(page[0].id, "u2");
+    repo.delete_scim_user("u98", Some("realm"))
+        .await
+        .unwrap()
+        .unwrap();
+    let indexed: Vec<(String,)> =
+        sqlx::query_as("SELECT user_id FROM scim_user_email_values ORDER BY user_id")
+            .fetch_all(&repo.pool)
+            .await
+            .unwrap();
+    assert_eq!(indexed, [("u2".into(),), ("u99".into(),)]);
     let (total, page) = repo
         .query_scim_groups(
             &realm,

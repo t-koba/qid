@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use sqlx::{Any, Arguments, Executor, any::AnyArguments};
+use sqlx::{Arguments, any::AnyArguments};
 use std::{collections::BTreeSet, fmt::Write};
 
 use super::*;
@@ -8,7 +8,7 @@ use crate::{
     ScimGroupFilter, ScimGroupSort, ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator,
     ScimSubstring, ScimUserAttribute, ScimUserFilter, ScimUserSort,
     scim_filter::{
-        caseless_equality_key, caseless_sort_key, filter_keys, member_values, numeric_bounds,
+        caseless_equality_key, caseless_sort_key, complex_values, filter_keys, numeric_bounds,
         string_key, substring_keys, value_shape,
     },
 };
@@ -112,6 +112,101 @@ impl CustomProjection {
     }
 }
 
+/// Identifiers of one multi-valued string projection (all compile-time constants).
+struct ComplexValueIndex {
+    resource: &'static str,
+    json: &'static str,
+    indexed: &'static str,
+    table: &'static str,
+    id: &'static str,
+    key: &'static str,
+}
+
+impl ComplexValueIndex {
+    const EMAILS: Self = Self {
+        resource: "scim_users",
+        json: "emails_json",
+        indexed: "emails_indexed",
+        table: "scim_user_email_values",
+        id: "user_id",
+        key: "email_key",
+    };
+    const MEMBERS: Self = Self {
+        resource: "scim_groups",
+        json: "members_json",
+        indexed: "members_indexed",
+        table: "scim_group_member_values",
+        id: "group_id",
+        key: "member_key",
+    };
+
+    fn predicate(&self, value: &str, args: &mut FilterArguments) -> String {
+        let param = args.push(FilterValue::Bytes(caseless_equality_key(value)));
+        let Self { table, id, key, .. } = self;
+        // Both keys are non-null. Using IS NOT DISTINCT FROM for the
+        // full-key recheck keeps SQLite's prefix index seek: `=` lets
+        // it substitute the parameter into the indexed expression.
+        format!(
+            "id IN (SELECT {id} FROM {table} WHERE realm_id = $1 \
+             AND {key} IS NOT DISTINCT FROM ${param} \
+             AND COALESCE(substr({key}, 1, 128), {key}) = COALESCE(substr(${param}, 1, 128), ${param}))"
+        )
+    }
+
+    async fn insert(
+        &self,
+        conn: &mut AnyConnection,
+        id: &str,
+        realm_id: &str,
+        values: &serde_json::Value,
+    ) -> Result<(), sqlx::Error> {
+        let keys: BTreeSet<_> = complex_values(values).map(caseless_equality_key).collect();
+        if !keys.is_empty() {
+            let Self {
+                table,
+                id: id_column,
+                key,
+                ..
+            } = self;
+            let insert =
+                format!("INSERT INTO {table} ({id_column}, realm_id, {key}) VALUES ($1, $2, $3)");
+            for key in keys {
+                sqlx::query(AssertSqlSafe(insert.as_str()))
+                    .bind(id)
+                    .bind(realm_id)
+                    .bind(key)
+                    .execute(&mut *conn)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn replace(
+        &self,
+        conn: &mut AnyConnection,
+        id: &str,
+        realm_id: &str,
+        values: &serde_json::Value,
+    ) -> QidResult<()> {
+        let Self {
+            table,
+            id: id_column,
+            ..
+        } = self;
+        sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE {id_column} = $1"
+        )))
+        .bind(id)
+        .execute(&mut *conn)
+        .await
+        .map_err(storage_to_qid_error)?;
+        self.insert(conn, id, realm_id, values)
+            .await
+            .map_err(storage_to_qid_error)
+    }
+}
+
 impl SqlRepository {
     pub(super) async fn backfill_scim_projections(&self) -> Result<(), MigrateError> {
         // Each partial index contains only pending rows. Commit between batches
@@ -129,7 +224,9 @@ impl SqlRepository {
         while self.backfill_user_external_id_sort_keys_batch().await? != 0 {}
         while self.backfill_group_sort_keys_batch().await? != 0 {}
         while self.backfill_group_external_id_sort_keys_batch().await? != 0 {}
-        while self.backfill_group_member_values_batch().await? != 0 {}
+        for index in [ComplexValueIndex::MEMBERS, ComplexValueIndex::EMAILS] {
+            while self.backfill_complex_values_batch(&index).await? != 0 {}
+        }
         Ok(())
     }
 
@@ -323,18 +420,28 @@ impl SqlRepository {
         Ok(pending.len())
     }
 
-    async fn backfill_group_member_values_batch(&self) -> Result<usize, MigrateError> {
+    async fn backfill_complex_values_batch(
+        &self,
+        index: &ComplexValueIndex,
+    ) -> Result<usize, MigrateError> {
+        let ComplexValueIndex {
+            resource,
+            json,
+            indexed,
+            ..
+        } = index;
         let (mut tx, pending): (_, Vec<(String, String, String)>) = self
-            .scim_backfill_batch(
-                "SELECT id, realm_id, members_json FROM scim_groups WHERE members_indexed IS NULL",
-            )
+            .scim_backfill_batch(&format!(
+                "SELECT id, realm_id, {json} FROM {resource} WHERE {indexed} IS NULL"
+            ))
             .await?;
         let count = pending.len();
+        let mark = format!("UPDATE {resource} SET {indexed} = 1 WHERE id = $1");
         for (id, realm_id, json) in pending {
             // Match the row decoder's handling of legacy malformed JSON.
-            let members = serde_json::from_str(&json).unwrap_or_default();
-            insert_group_member_values(&mut tx, &id, &realm_id, &members).await?;
-            sqlx::query("UPDATE scim_groups SET members_indexed = 1 WHERE id = $1")
+            let values = serde_json::from_str(&json).unwrap_or_default();
+            index.insert(&mut tx, &id, &realm_id, &values).await?;
+            sqlx::query(AssertSqlSafe(mark.as_str()))
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
@@ -498,6 +605,7 @@ impl SqlRepository {
             ScimUserFilter::UserName(value) => {
                 caseless_predicate("user_name_filter_key", value, true, args)
             }
+            ScimUserFilter::EmailValue(value) => ComplexValueIndex::EMAILS.predicate(value, args),
             ScimUserFilter::ExternalId(value) => self.scim_external_id_predicate(value, true, args),
             ScimUserFilter::Active(value) => {
                 format!("(active <> 0) = ${}", args.push(FilterValue::Bool(*value)))
@@ -685,15 +793,7 @@ impl SqlRepository {
                 self.scim_external_id_predicate(value, true, args)
             }
             ScimGroupFilter::MemberValue(value) => {
-                let param = args.push(FilterValue::Bytes(caseless_equality_key(value)));
-                // Both keys are non-null. Using IS NOT DISTINCT FROM for the
-                // full-key recheck keeps SQLite's prefix index seek: `=` lets
-                // it substitute the parameter into the indexed expression.
-                format!(
-                    "id IN (SELECT group_id FROM scim_group_member_values WHERE realm_id = $1 \
-                     AND member_key IS NOT DISTINCT FROM ${param} \
-                     AND COALESCE(substr(member_key, 1, 128), member_key) = COALESCE(substr(${param}, 1, 128), ${param}))"
-                )
+                ComplexValueIndex::MEMBERS.predicate(value, args)
             }
             ScimGroupFilter::DisplayNameNotEqual(value) => {
                 caseless_predicate("display_name_filter_key", value, false, args)
@@ -856,10 +956,7 @@ impl From<ScimEventSubscriptionRow> for ScimEventSubscriptionRecord {
     }
 }
 
-async fn insert_scim_user<'e>(
-    executor: impl Executor<'e, Database = Any>,
-    user: &ScimUser,
-) -> QidResult<()> {
+async fn insert_scim_user(conn: &mut AnyConnection, user: &ScimUser) -> QidResult<()> {
     // The table holds the invariant: the record ID is the primary key
     // and (realm_id, user_name) is unique. Either violation is a
     // create-only refusal, so the failed insert changes no row. No
@@ -867,7 +964,7 @@ async fn insert_scim_user<'e>(
     // conflict, every other storage error is preserved.
     let deprovisioned_at = sqlite_deprovisioned_at(user.deprovisioned_at)?;
     let insert = sqlx::query(
-        "INSERT INTO scim_users (id, realm_id, external_id, user_name, name_json, emails_json, enterprise_json, directory_provider_id, deprovisioned_at, active, custom_attributes_json, custom_filter_keys_json, custom_numeric_bounds_json, custom_substring_keys_json, user_name_filter_key, department_filter_key, employee_number_filter_key, cost_center_filter_key, organization_filter_key, division_filter_key, user_name_sort_key, external_id_sort_key) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)",
+        "INSERT INTO scim_users (id, realm_id, external_id, user_name, name_json, emails_json, enterprise_json, directory_provider_id, deprovisioned_at, active, custom_attributes_json, custom_filter_keys_json, custom_numeric_bounds_json, custom_substring_keys_json, user_name_filter_key, department_filter_key, employee_number_filter_key, cost_center_filter_key, organization_filter_key, division_filter_key, user_name_sort_key, external_id_sort_key, emails_indexed) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, 1)",
     )
     .bind(&user.id)
     .bind(&user.realm_id)
@@ -884,7 +981,7 @@ async fn insert_scim_user<'e>(
     .bind(numeric_bounds(&user.custom_attributes))
     .bind(substring_keys(&user.custom_attributes));
     bind_scim_user_keys(insert, user)
-        .execute(executor)
+        .execute(&mut *conn)
         .await
         .map_err(|error| {
             unique_violation_to_qid_error(error, || QidError::Conflict {
@@ -894,7 +991,19 @@ async fn insert_scim_user<'e>(
                 ),
             })
         })?;
-    Ok(())
+    ComplexValueIndex::EMAILS
+        .insert(conn, &user.id, &user.realm_id, &user.emails_json)
+        .await
+        .map_err(storage_to_qid_error)
+}
+
+pub(super) async fn replace_scim_user_email_values(
+    conn: &mut AnyConnection,
+    user: &ScimUser,
+) -> QidResult<()> {
+    ComplexValueIndex::EMAILS
+        .replace(conn, &user.id, &user.realm_id, &user.emails_json)
+        .await
 }
 
 fn bind_scim_group_sort_keys<'q>(
@@ -932,27 +1041,10 @@ async fn insert_scim_group(conn: &mut AnyConnection, group: &ScimGroup) -> QidRe
             ),
         })
     })?;
-    insert_group_member_values(conn, &group.id, &group.realm_id, &group.members_json)
+    ComplexValueIndex::MEMBERS
+        .insert(conn, &group.id, &group.realm_id, &group.members_json)
         .await
         .map_err(storage_to_qid_error)
-}
-
-async fn insert_group_member_values(
-    conn: &mut AnyConnection,
-    id: &str,
-    realm_id: &str,
-    members: &serde_json::Value,
-) -> Result<(), sqlx::Error> {
-    let keys: BTreeSet<_> = member_values(members).map(caseless_equality_key).collect();
-    for key in keys {
-        sqlx::query("INSERT INTO scim_group_member_values (group_id, realm_id, member_key) VALUES ($1, $2, $3)")
-            .bind(id)
-            .bind(realm_id)
-            .bind(key)
-            .execute(&mut *conn)
-            .await?;
-    }
-    Ok(())
 }
 
 #[async_trait]
@@ -979,7 +1071,7 @@ impl ScimRepository for SqlRepository {
         let mut tx = self.pool.begin().await.map_err(batch_error)?;
         for (index, record) in records.iter().enumerate() {
             match record {
-                ScimCreate::User(user) => insert_scim_user(&mut *tx, user).await,
+                ScimCreate::User(user) => insert_scim_user(&mut tx, user).await,
                 ScimCreate::Group(group) => insert_scim_group(&mut tx, group).await,
             }
             .map_err(|error| ScimCreateError {
@@ -991,7 +1083,9 @@ impl ScimRepository for SqlRepository {
     }
 
     async fn create_scim_user(&self, user: &ScimUser) -> QidResult<()> {
-        insert_scim_user(&self.pool, user).await
+        let mut tx = self.pool.begin().await.map_err(storage_to_qid_error)?;
+        insert_scim_user(&mut tx, user).await?;
+        tx.commit().await.map_err(storage_to_qid_error)
     }
 
     async fn get_scim_user(&self, id: &str) -> QidResult<Option<ScimUser>> {
@@ -1100,7 +1194,7 @@ impl ScimRepository for SqlRepository {
                         message: "serialized mutation cannot change resource identity".into(),
                     });
                 }
-                let update = sqlx::query("UPDATE scim_users SET external_id = $1, user_name = $2, name_json = $3, emails_json = $4, enterprise_json = $5, directory_provider_id = $6, deprovisioned_at = $7, active = $8, updated_at = $9, custom_attributes_json = $10, custom_filter_keys_json = $11, custom_numeric_bounds_json = $12, custom_substring_keys_json = $13, user_name_filter_key = $14, department_filter_key = $15, employee_number_filter_key = $16, cost_center_filter_key = $17, organization_filter_key = $18, division_filter_key = $19, user_name_sort_key = $20, external_id_sort_key = $21 WHERE id = $22")
+                let update = sqlx::query("UPDATE scim_users SET external_id = $1, user_name = $2, name_json = $3, emails_json = $4, enterprise_json = $5, directory_provider_id = $6, deprovisioned_at = $7, active = $8, updated_at = $9, custom_attributes_json = $10, custom_filter_keys_json = $11, custom_numeric_bounds_json = $12, custom_substring_keys_json = $13, user_name_filter_key = $14, department_filter_key = $15, employee_number_filter_key = $16, cost_center_filter_key = $17, organization_filter_key = $18, division_filter_key = $19, user_name_sort_key = $20, external_id_sort_key = $21, emails_indexed = 1 WHERE id = $22")
                     .bind(&replacement.external_id)
                     .bind(&replacement.user_name)
                     .bind(replacement.name_json.to_string())
@@ -1119,6 +1213,7 @@ impl ScimRepository for SqlRepository {
                     .execute(&mut *tx)
                     .await
                     .map_err(storage_to_qid_error)?;
+                replace_scim_user_email_values(&mut tx, &replacement).await?;
                 (replacement, true)
             }
             ScimMutation::Delete => {
@@ -1247,19 +1342,14 @@ impl ScimRepository for SqlRepository {
                     .bind(caseless_equality_key(&replacement.display_name)), &replacement.display_name, replacement.external_id.as_deref())
                     .bind(id)
                     .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
-                sqlx::query("DELETE FROM scim_group_member_values WHERE group_id = $1")
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(storage_to_qid_error)?;
-                insert_group_member_values(
-                    &mut tx,
-                    id,
-                    &replacement.realm_id,
-                    &replacement.members_json,
-                )
-                .await
-                .map_err(storage_to_qid_error)?;
+                ComplexValueIndex::MEMBERS
+                    .replace(
+                        &mut tx,
+                        id,
+                        &replacement.realm_id,
+                        &replacement.members_json,
+                    )
+                    .await?;
                 (replacement, true)
             }
             ScimMutation::Delete => {

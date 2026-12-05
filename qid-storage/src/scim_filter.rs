@@ -19,13 +19,13 @@ pub(crate) fn string_key(case_exact: bool, text: &str) -> Cow<'_, str> {
     }
 }
 
-/// The stored membership JSON is authoritative; only string values contribute keys.
-pub(crate) fn member_values(members: &Value) -> impl Iterator<Item = &str> {
-    members
+/// Extract string `value` subattributes from the authoritative multi-valued JSON.
+pub(crate) fn complex_values(values: &Value) -> impl Iterator<Item = &str> {
+    values
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|member| member.get("value")?.as_str())
+        .filter_map(|item| item.get("value")?.as_str())
 }
 
 pub(crate) fn caseless_equality_key(value: &str) -> Vec<u8> {

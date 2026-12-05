@@ -1041,13 +1041,18 @@ async fn postgres_scim_filtered_pages_follow_field_comparison_rules() {
         let enterprise = value
             .map(|value| serde_json::json!({"department": value, "division": null, "costCenter": 42}))
             .unwrap_or_else(|| serde_json::json!({}));
+        let emails_json = if user_external_id.is_some() {
+            serde_json::json!([{"value":"alias@example.test"}, {"value":"MaßeCafé\0@example.test"}])
+        } else {
+            serde_json::json!([{"value":""}])
+        };
         repo.create_scim_user(&ScimUser {
             id: id.clone(),
             realm_id: owner.0.clone(),
             external_id: user_external_id,
             user_name: id,
             name_json: serde_json::json!({}),
-            emails_json: serde_json::json!([]),
+            emails_json,
             enterprise_json: enterprise,
             custom_attributes: serde_json::from_value(
                 serde_json::json!({"urn:example:profile": {"badge": 7}, (CUSTOM_SCHEMA): custom_fields}),
@@ -1059,6 +1064,18 @@ async fn postgres_scim_filtered_pages_follow_field_comparison_rules() {
         })
         .await
         .unwrap();
+    }
+    let email = |value: &str| ScimListFilter::Atom(ScimUserFilter::EmailValue(value.into()));
+    let folded_email = email("MASSECAFE\u{301}\0@EXAMPLE.TEST");
+    for (filter, offset, expected_total, expected_id) in
+        [(&folded_email, 1, 2, "b"), (&email(""), 0, 1, "no-match")]
+    {
+        let (total, page) = repo
+            .list_filtered_scim_users(&realm, filter, offset, 1)
+            .await
+            .unwrap();
+        assert_eq!(total, expected_total);
+        assert_eq!(page[0].id, format!("{suffix}-user-{expected_id}"));
     }
     assert_eq!(repo.count_scim_users(&realm).await.unwrap(), 3);
     let users = repo.list_scim_users_page(&realm, 0, 10).await.unwrap();
@@ -1333,7 +1350,14 @@ async fn postgres_scim_filtered_pages_follow_field_comparison_rules() {
         .unwrap()
         .unwrap();
     updated_user.active = false;
+    updated_user.emails_json = serde_json::json!([]);
     repo.update_scim_user(&updated_user).await.unwrap();
+    let (total, page) = repo
+        .list_filtered_scim_users(&realm, &folded_email, 0, 1)
+        .await
+        .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(page[0].id, format!("{suffix}-user-b"));
     assert!(
         !repo
             .get_scim_user(&updated_user.id)

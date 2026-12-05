@@ -56,17 +56,19 @@ async fn exercise(repo: &AnyRepository) {
     let mut a = user("a");
     a.external_id = Some("Zulu".into());
     a.enterprise_json = serde_json::json!({"department": "Maße Café"});
+    a.emails_json = serde_json::json!([{"value": "Maße@example.test"}]);
     let first = batch(1, "first", vec![a, user("b")]);
-    let list = |name: &str, department: &str| {
+    let list = |name: &str, department: &str, email: &str| {
         ScimListFilter::All(vec![
             ScimListFilter::Atom(ScimUserFilter::UserName(name.into())),
+            ScimListFilter::Atom(ScimUserFilter::EmailValue(email.into())),
             ScimListFilter::Atom(ScimUserFilter::Enterprise(
                 ScimEnterpriseAttribute::Department,
                 department.into(),
             )),
         ])
     };
-    let prior = list("A", "MASSE CAFE\u{301}");
+    let prior = list("A", "MASSE CAFE\u{301}", "MASSE@EXAMPLE.TEST");
     let gap = batch(2, "gap", vec![]);
     assert!(matches!(
         repo.apply_hr_batch(&gap).await,
@@ -125,6 +127,7 @@ async fn exercise(repo: &AnyRepository) {
         if c.user.id == "a" {
             c.user.user_name = "Former-A".into();
             c.user.enterprise_json = serde_json::json!({"department": "Alumni"});
+            c.user.emails_json = serde_json::json!([{"value": "alumni@example.test"}]);
         }
     }
     leaver.receipt.summary = HrSummary {
@@ -144,7 +147,14 @@ async fn exercise(repo: &AnyRepository) {
         .unwrap();
     assert_eq!(total, 2);
     assert_eq!(page[0].id, "b");
-    for (filter, expected) in [(prior, 0), (list("FORMER-A", "ALUMNI"), 1)] {
+    for (filter, expected) in [
+        (prior, 0),
+        (
+            ScimListFilter::Atom(ScimUserFilter::EmailValue("masse@example.test".into())),
+            0,
+        ),
+        (list("FORMER-A", "ALUMNI", "ALUMNI@EXAMPLE.TEST"), 1),
+    ] {
         assert_eq!(
             repo.list_filtered_scim_users(&"corp".into(), &filter, 0, 1)
                 .await

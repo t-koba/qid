@@ -8503,6 +8503,212 @@ async fn scim_user_sort_routes_on_sqlite() {
     db.cleanup().await;
 }
 
+const EMAIL_FILTER: &str = r#"emails.value eq "MaßeCafé@example.test""#;
+
+#[tokio::test]
+async fn scim_user_email_filters_on_file() {
+    let (app, repo, path) = setup_with_store().await;
+    assert_user_email_filters(&app, repo.as_ref()).await;
+    drop(app);
+    drop(repo);
+
+    let repo = Arc::new(FileRepository::new(path.to_str().unwrap()).await.unwrap());
+    let app = test_app(repo);
+    let page = get_json(&app, &list_filter_uri("Users", EMAIL_FILTER, ""), None).await;
+    assert_sorted_page(&page, 2, 1, &["a", "b"]);
+    drop(app);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn scim_user_email_filters_on_sqlite() {
+    let db = SqliteTestDb::setup().await;
+    let app = test_app(db.repo.clone());
+    assert_user_email_filters(&app, db.repo.as_ref()).await;
+    drop(app);
+    db.cleanup().await;
+}
+
+async fn assert_user_email_filters(app: &Router, repo: &impl Repository) {
+    use qid_core::models::ScimUser;
+    use serde_json::json;
+
+    for realm in ["corp", "other"] {
+        repo.create_realm(
+            &"tenant".into(),
+            &realm.into(),
+            &format!("https://{realm}.example.com"),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    for (id, realm, name, emails_json) in [
+        (
+            "a",
+            "corp",
+            "Zulu",
+            json!([{"value":"alias@example.test", "primary":true}, {"value":"MaßeCafé@example.test"}, {"value":"MASSECAFÉ@EXAMPLE.TEST"}]),
+        ),
+        (
+            "b",
+            "corp",
+            "Alpha",
+            json!([{"value":"massecafe\u{301}@example.test"}]),
+        ),
+        ("c", "corp", "Empty", json!([])),
+        (
+            "d",
+            "corp",
+            "Distinct",
+            json!([{"type":"work"}, {"value":"MaßeCafe@example.test"}]),
+        ),
+        (
+            "e",
+            "other",
+            "Foreign",
+            json!([{"value":"MaßeCafé@example.test"}]),
+        ),
+    ] {
+        repo.create_scim_user(&ScimUser {
+            id: id.into(),
+            realm_id: realm.into(),
+            user_name: name.into(),
+            emails_json,
+            active: id != "b",
+            external_id: None,
+            name_json: json!({}),
+            enterprise_json: json!({}),
+            custom_attributes: Default::default(),
+            directory_provider_id: None,
+            deprovisioned_at: None,
+        })
+        .await
+        .unwrap();
+    }
+    for (filter, ids) in [
+        (EMAIL_FILTER, &["a", "b"][..]),
+        (
+            r#"Emails.VALUE EQ "MASSECAFE\u0301@EXAMPLE.TEST""#,
+            &["a", "b"][..],
+        ),
+        (r#"emails.value eq "alias@example.test""#, &["a"][..]),
+        (r#"emails.value eq """#, &[][..]),
+        (r#"emails.value eq "Café@example.test""#, &[][..]),
+        ("emails.value eq true", &[][..]),
+        (
+            r#"(emails.value eq "MaßeCafé@example.test" and not (active eq true)) or not (emails.value eq "MaßeCafé@example.test" or emails.value eq "MaßeCafe@example.test")"#,
+            &["b", "c"][..],
+        ),
+    ] {
+        let get = get_json(app, &list_filter_uri("Users", filter, ""), None).await;
+        assert_sorted_page(&get, ids.len(), 1, ids);
+        let search = post_search(
+            app,
+            "Users/.search?realm=corp",
+            json!({"schemas":[SEARCH_SCHEMA], "filter":filter}).to_string(),
+        )
+        .await;
+        assert_eq!(search.status(), StatusCode::OK);
+        assert_eq!(response_json(search).await, get, "{filter}");
+    }
+    let uri = list_filter_uri(
+        "Users",
+        EMAIL_FILTER,
+        "&sortBy=userName&startIndex=2&count=1&attributes=id",
+    );
+    let get = get_json(app, &uri, None).await;
+    assert_sorted_page(&get, 2, 2, &["a"]);
+    let search = post_search(app, "Users/.search?realm=corp", json!({
+        "schemas":[SEARCH_SCHEMA], "filter":EMAIL_FILTER, "sortBy":"userName", "startIndex":2, "count":1, "attributes":["id"],
+    }).to_string()).await;
+    assert_eq!(search.status(), StatusCode::OK);
+    assert_eq!(response_json(search).await, get);
+    for filter in [
+        "emails.value pr",
+        r#"emails.value ne "a""#,
+        r#"emails.value co "a""#,
+    ] {
+        let get = app
+            .clone()
+            .oneshot(
+                Request::get(list_filter_uri("Users", filter, ""))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let search = post_search(
+            app,
+            "Users/.search?realm=corp",
+            json!({"schemas":[SEARCH_SCHEMA], "filter":filter}).to_string(),
+        )
+        .await;
+        assert_eq!(get.status(), StatusCode::BAD_REQUEST, "{filter}");
+        assert_eq!(search.status(), get.status());
+    }
+
+    for bulk in [false, true] {
+        let mut id = String::new();
+        let mut previous = None;
+        for (method, status, value) in [
+            (Method::POST, StatusCode::CREATED, Some("new@example.test")),
+            (
+                Method::PUT,
+                StatusCode::OK,
+                Some("replacement@example.test"),
+            ),
+            (Method::PATCH, StatusCode::OK, Some("patched@example.test")),
+            (
+                Method::DELETE,
+                StatusCode::NO_CONTENT,
+                Some("patched@example.test"),
+            ),
+            (Method::DELETE, StatusCode::NO_CONTENT, None),
+        ] {
+            let mut path = if id.is_empty() {
+                "Users".into()
+            } else {
+                format!("Users/{id}")
+            };
+            if method == Method::DELETE && value.is_none() {
+                path.push_str("?hard_delete=true");
+            }
+            let mut data = match method {
+                Method::PATCH => json!({"schemas":[PATCH_OP_SCHEMA], "Operations":[
+                    {"op":"replace", "path":r#"emails[value eq "replacement@example.test"].value"#, "value":value}
+                ]}),
+                Method::DELETE => json!(null),
+                _ => json!({"realm":"corp", "userName":"Mutation", "emails":[{"value":value}]}),
+            };
+            if bulk && method == Method::POST {
+                // Route this POST through Bulk's transactional reference cohort.
+                data[ENTERPRISE_ALIAS] = json!({"manager":{"value":"bulkId:self"}});
+            }
+            if let Some(created) =
+                filter_test_mutation(app, bulk, &method, &path, data, status).await
+            {
+                id = created;
+            }
+            let matched = [id.as_str()];
+            for (email, ids) in previous
+                .filter(|email| Some(*email) != value)
+                .map(|email| (email, &[][..]))
+                .into_iter()
+                .chain(value.map(|email| (email, &matched[..])))
+            {
+                let filter = format!("emails.value eq {email:?}");
+                let page = get_json(app, &list_filter_uri("Users", &filter, ""), None).await;
+                assert_sorted_page(&page, ids.len(), 1, ids);
+                if method == Method::DELETE && value.is_some() {
+                    assert_eq!(page["Resources"][0]["active"], false);
+                }
+            }
+            previous = value;
+        }
+    }
+}
+
 #[tokio::test]
 async fn scim_group_member_filters_on_file() {
     let (app, repo, path) = setup_with_store().await;
@@ -8527,14 +8733,13 @@ async fn scim_group_member_filters_on_sqlite() {
     db.cleanup().await;
 }
 
-async fn group_filter_page(app: &Router, filter: &str, query: &str) -> serde_json::Value {
+fn list_filter_uri(resource: &str, filter: &str, query: &str) -> String {
     let filter: String = url::form_urlencoded::byte_serialize(filter.as_bytes()).collect();
-    get_json(
-        app,
-        &format!("/scim/v2/Groups?realm=corp&filter={filter}{query}"),
-        None,
-    )
-    .await
+    format!("/scim/v2/{resource}?realm=corp&filter={filter}{query}")
+}
+
+async fn group_filter_page(app: &Router, filter: &str, query: &str) -> serde_json::Value {
+    get_json(app, &list_filter_uri("Groups", filter, query), None).await
 }
 
 async fn assert_group_member_filters(app: &Router, repo: &impl Repository) {
@@ -8654,26 +8859,10 @@ async fn assert_group_member_filters(app: &Router, repo: &impl Repository) {
                 Method::DELETE => json!(null),
                 _ => json!({"realm":"corp", "displayName":"Mutation", "members":members}),
             };
-            if bulk {
-                let mut op = json!({"method":method.as_str(), "path":format!("/{path}")});
-                if method != Method::DELETE {
-                    op["data"] = data;
-                }
-                if method == Method::POST {
-                    op["bulkId"] = json!("self");
-                }
-                let result = version_test_bulk(app, json!({"Operations":[op]})).await;
-                let op = &result["Operations"][0];
-                assert_eq!(op["status"], status.as_str(), "{op}");
-                if method == Method::POST {
-                    id = op["response"]["id"].as_str().unwrap().into();
-                }
-            } else {
-                let response = realm_request(app, method.clone(), &path, "corp", data).await;
-                assert_eq!(response.status(), status, "{method}");
-                if method == Method::POST {
-                    id = response_json(response).await["id"].as_str().unwrap().into();
-                }
+            if let Some(created) =
+                filter_test_mutation(app, bulk, &method, &path, data, status).await
+            {
+                id = created;
             }
             if !previous.is_empty() {
                 let page =
@@ -8687,6 +8876,38 @@ async fn assert_group_member_filters(app: &Router, repo: &impl Repository) {
                 assert_sorted_page(&page, 1, 1, &[&id]);
                 previous = indexed.into();
             }
+        }
+    }
+}
+
+async fn filter_test_mutation(
+    app: &Router,
+    bulk: bool,
+    method: &Method,
+    path: &str,
+    data: serde_json::Value,
+    status: StatusCode,
+) -> Option<String> {
+    use serde_json::json;
+    if bulk {
+        let mut op = json!({"method":method.as_str(), "path":format!("/{path}")});
+        if method != Method::DELETE {
+            op["data"] = data;
+        }
+        if method == Method::POST {
+            op["bulkId"] = json!("self");
+        }
+        let result = version_test_bulk(app, json!({"Operations":[op]})).await;
+        let op = &result["Operations"][0];
+        assert_eq!(op["status"], status.as_str(), "{op}");
+        (method == Method::POST).then(|| op["response"]["id"].as_str().unwrap().into())
+    } else {
+        let response = realm_request(app, method.clone(), path, "corp", data).await;
+        assert_eq!(response.status(), status, "{method}");
+        if method == Method::POST {
+            Some(response_json(response).await["id"].as_str().unwrap().into())
+        } else {
+            None
         }
     }
 }

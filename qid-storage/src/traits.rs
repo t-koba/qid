@@ -525,6 +525,7 @@ pub enum ScimGroupSort {
 #[derive(Debug)]
 pub enum ScimUserFilter {
     UserName(String),
+    EmailValue(String),
     ExternalId(String),
     Active(bool),
     Enterprise(ScimEnterpriseAttribute, String),

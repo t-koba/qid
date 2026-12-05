@@ -8,14 +8,14 @@ use crate::{
     ScimCreate, ScimCreateError, ScimGroupAttribute, ScimGroupFilter, ScimGroupSort,
     ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator, ScimUserAttribute,
     ScimUserFilter, ScimUserSort,
-    scim_filter::{caseless_equality_key, caseless_sort_key, matches_caseless, member_values},
+    scim_filter::{caseless_equality_key, caseless_sort_key, complex_values, matches_caseless},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum IndexField {
     Name,
     ExternalId,
-    MemberValue,
+    ComplexValue,
 }
 
 // Declaration order puts a missing value after all assigned values in ASC.
@@ -25,23 +25,32 @@ pub(super) enum IndexKey {
     Missing,
 }
 
+type BoundValueAtom<'a, F> = (&'a F, Option<&'a BTreeSet<String>>);
+
 type IndexFields = BTreeMap<IndexField, BTreeMap<IndexKey, BTreeSet<String>>>;
 
 pub(super) trait IndexedScimRow: InsertIdentity {
     fn realm(&self) -> &str;
-    fn index_values(&self) -> impl IntoIterator<Item = (IndexField, Option<&str>)>;
+    fn index_values(&self) -> (&str, Option<&str>, &serde_json::Value);
 
     fn index_keys(&self) -> impl Iterator<Item = (IndexField, IndexKey)> {
-        self.index_values().into_iter().map(|(field, value)| {
-            let key = value.map_or(IndexKey::Missing, |value| {
-                IndexKey::Value(match field {
-                    IndexField::Name => caseless_sort_key(value),
-                    IndexField::ExternalId => value.as_bytes().to_vec(),
-                    IndexField::MemberValue => caseless_equality_key(value),
-                })
-            });
-            (field, key)
-        })
+        let (name, external_id, values) = self.index_values();
+        [
+            (IndexField::Name, IndexKey::Value(caseless_sort_key(name))),
+            (
+                IndexField::ExternalId,
+                external_id.map_or(IndexKey::Missing, |id| {
+                    IndexKey::Value(id.as_bytes().to_vec())
+                }),
+            ),
+        ]
+        .into_iter()
+        .chain(complex_values(values).map(|value| {
+            (
+                IndexField::ComplexValue,
+                IndexKey::Value(caseless_equality_key(value)),
+            )
+        }))
     }
 }
 
@@ -50,11 +59,12 @@ impl IndexedScimRow for ScimUser {
         &self.realm_id
     }
 
-    fn index_values(&self) -> impl IntoIterator<Item = (IndexField, Option<&str>)> {
-        [
-            (IndexField::Name, Some(self.user_name.as_str())),
-            (IndexField::ExternalId, self.external_id.as_deref()),
-        ]
+    fn index_values(&self) -> (&str, Option<&str>, &serde_json::Value) {
+        (
+            &self.user_name,
+            self.external_id.as_deref(),
+            &self.emails_json,
+        )
     }
 }
 
@@ -63,14 +73,11 @@ impl IndexedScimRow for ScimGroup {
         &self.realm_id
     }
 
-    fn index_values(&self) -> impl IntoIterator<Item = (IndexField, Option<&str>)> {
-        [
-            (IndexField::Name, Some(self.display_name.as_str())),
-            (IndexField::ExternalId, self.external_id.as_deref()),
-        ]
-        .into_iter()
-        .chain(
-            member_values(&self.members_json).map(|value| (IndexField::MemberValue, Some(value))),
+    fn index_values(&self) -> (&str, Option<&str>, &serde_json::Value) {
+        (
+            &self.display_name,
+            self.external_id.as_deref(),
+            &self.members_json,
         )
     }
 }
@@ -131,11 +138,47 @@ impl<T: IndexedScimRow> ScimRows<T> {
         self.by_realm.remove(realm);
     }
 
-    fn member_ids(&self, realm: &str, value: &str) -> Option<&BTreeSet<String>> {
-        self.by_realm
-            .get(realm)?
-            .get(&IndexField::MemberValue)?
-            .get(&IndexKey::Value(caseless_equality_key(value)))
+    // Resolve each complex-value atom to its realm-local posting list once.
+    fn bind_complex_values<'a, F>(
+        &'a self,
+        realm: &str,
+        filter: Option<&'a ScimListFilter<F>>,
+        value: impl Fn(&F) -> Option<&str>,
+    ) -> Option<ScimListFilter<BoundValueAtom<'a, F>>> {
+        let keys = self
+            .by_realm
+            .get(realm)
+            .and_then(|fields| fields.get(&IndexField::ComplexValue));
+        filter.map(|filter| {
+            filter.map(&|atom| {
+                let ids = value(atom)
+                    .and_then(|value| keys?.get(&IndexKey::Value(caseless_equality_key(value))));
+                (atom, ids)
+            })
+        })
+    }
+
+    fn posting_page(
+        &self,
+        ids: Option<&BTreeSet<String>>,
+        offset: usize,
+        limit: usize,
+    ) -> (usize, Vec<T>)
+    where
+        T: Clone,
+    {
+        // Posting lists are already in ID order and contain only matches.
+        let Some(ids) = ids else {
+            return (0, Vec::new());
+        };
+        (
+            ids.len(),
+            ids.iter()
+                .skip(offset)
+                .take(limit)
+                .map(|id| self.rows[id].clone())
+                .collect(),
+        )
     }
 
     fn sorted(&self, realm: &str, field: IndexField, descending: bool) -> impl Iterator<Item = &T> {
@@ -361,11 +404,16 @@ impl ScimRepository for FileRepository {
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimUser>)> {
         let store = self.store.read().await;
+        let users = &store.scim_users;
+        let filter = users.bind_complex_values(realm_id.as_str(), filter, |atom| match atom {
+            ScimUserFilter::EmailValue(value) => Some(value),
+            _ => None,
+        });
         let matches = |u: &&ScimUser| {
             if u.realm_id != realm_id.0 {
                 return false;
             }
-            let Some(filter) = filter else {
+            let Some(filter) = &filter else {
                 return true;
             };
             let enterprise = |attribute: &crate::ScimEnterpriseAttribute| {
@@ -373,7 +421,8 @@ impl ScimRepository for FileRepository {
                     .get(attribute.key())
                     .and_then(serde_json::Value::as_str)
             };
-            filter.matches(&|filter| match filter {
+            filter.matches(&|(filter, ids)| match filter {
+                ScimUserFilter::EmailValue(_) => ids.is_some_and(|ids| ids.contains(&u.id)),
                 ScimUserFilter::UserName(value) => {
                     matches_caseless(Some(&u.user_name), value, true)
                 }
@@ -424,9 +473,11 @@ impl ScimRepository for FileRepository {
                     .is_some_and(|stored| predicate.matches(stored, *multi_valued)),
             })
         };
-        let users = &store.scim_users;
         let (field, descending) = match sort {
             ScimUserSort::Id => {
+                if let Some(ScimListFilter::Atom((ScimUserFilter::EmailValue(_), ids))) = &filter {
+                    return Ok(users.posting_page(*ids, offset, limit));
+                }
                 return Ok(filtered_page(users.values().filter(matches), offset, limit));
             }
             ScimUserSort::UserNameAscending => (IndexField::Name, false),
@@ -504,17 +555,9 @@ impl ScimRepository for FileRepository {
     ) -> QidResult<(usize, Vec<ScimGroup>)> {
         let store = self.store.read().await;
         let groups = &store.scim_groups;
-        // Resolve each membership atom to its realm-local posting list once.
-        let filters = filters.map(|filter| {
-            filter.map(&|atom| {
-                let ids = match atom {
-                    ScimGroupFilter::MemberValue(value) => {
-                        groups.member_ids(realm_id.as_str(), value)
-                    }
-                    _ => None,
-                };
-                (atom, ids)
-            })
+        let filters = groups.bind_complex_values(realm_id.as_str(), filters, |atom| match atom {
+            ScimGroupFilter::MemberValue(value) => Some(value),
+            _ => None,
         });
         let matches = |g: &&ScimGroup| {
             if g.realm_id != realm_id.0 {
@@ -558,20 +601,7 @@ impl ScimRepository for FileRepository {
             ScimGroupSort::Id => {
                 if let Some(ScimListFilter::Atom((ScimGroupFilter::MemberValue(_), ids))) = &filters
                 {
-                    // Posting lists are already in ID order and contain only matches.
-                    return Ok(ids.map_or_else(
-                        || (0, Vec::new()),
-                        |ids| {
-                            (
-                                ids.len(),
-                                ids.iter()
-                                    .skip(offset)
-                                    .take(limit)
-                                    .map(|id| groups[id].clone())
-                                    .collect(),
-                            )
-                        },
-                    ));
+                    return Ok(groups.posting_page(*ids, offset, limit));
                 }
                 return Ok(filtered_page(
                     groups.values().filter(matches),

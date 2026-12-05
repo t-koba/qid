@@ -10,6 +10,7 @@ use qid_core::{
 };
 use serde_json::{Map, Value};
 
+use super::schemas::{CORE_GROUP_SCHEMA, MEMBER_SUBATTRIBUTES};
 use super::{CORE_USER_SCHEMA, PatchRequest, has_urn_scheme, unsupported_schema_error};
 use crate::ENTERPRISE_USER_SCHEMA;
 
@@ -434,6 +435,14 @@ fn projection_query_parameter(name: &str) -> Option<&'static str> {
     }
 }
 
+// Split at the last colon so a qualified path must have exactly the Group URN as its prefix.
+fn group_selection_path(path: &str) -> &str {
+    match path.rsplit_once(':') {
+        Some((CORE_GROUP_SCHEMA, attribute)) => attribute,
+        _ => path,
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Projection {
     attributes: Option<String>,
@@ -501,8 +510,16 @@ impl Projection {
     }
 
     pub(super) fn validate_group_selection(&self) -> QidResult<()> {
-        self.validate_paths(|path| match path {
-            "id" | "schemas" | "meta" | "externalId" | "displayName" | "members" => Ok(()),
+        self.validate_paths(|path| match group_selection_path(path) {
+            CORE_GROUP_SCHEMA | "id" | "schemas" | "meta" | "externalId" | "displayName"
+            | "members" => Ok(()),
+            attribute
+                if attribute.strip_prefix("members.").is_some_and(|child| {
+                    MEMBER_SUBATTRIBUTES.iter().any(|(name, _)| *name == child)
+                }) =>
+            {
+                Ok(())
+            }
             _ => Err(invalid("unsupported SCIM Group attribute selection path")),
         })
     }
@@ -546,18 +563,61 @@ impl Projection {
         self.has_inclusion() || self.has_exclusion()
     }
 
+    fn matches_group_selection(&self, excluded: bool, matches: impl Fn(&str) -> bool) -> bool {
+        self.matches_selection(excluded, |path| matches(group_selection_path(path)))
+    }
+
     pub(crate) fn project_group(&self, mut resource: Value) -> Value {
         if self.has_resource_selection()
             && let Some(object) = resource.as_object_mut()
         {
-            object.retain(|name, _| {
-                matches!(name.as_str(), "id" | "schemas")
-                    || ((!self.has_inclusion()
-                        || self.matches_selection(false, |path| path == name))
-                        && !self.matches_selection(true, |path| path == name))
+            object.retain(|name, value| {
+                if matches!(name.as_str(), "id" | "schemas") {
+                    return true;
+                }
+                let matches = |path: &str| path == name || path == CORE_GROUP_SCHEMA;
+                if self.matches_group_selection(true, matches) {
+                    return false;
+                }
+                let include_all =
+                    !self.has_inclusion() || self.matches_group_selection(false, matches);
+                if name == "members" {
+                    self.project_group_members(value, include_all)
+                } else {
+                    include_all
+                }
             });
         }
         resource
+    }
+
+    fn project_group_members(&self, members: &mut Value, include_all: bool) -> bool {
+        let fields = MEMBER_SUBATTRIBUTES.map(|(name, _)| {
+            let matches = |path: &str| path.strip_prefix("members.") == Some(name);
+            let included = !include_all && self.matches_group_selection(false, matches);
+            let excluded = self.matches_group_selection(true, matches);
+            (name, included, excluded)
+        });
+        // A selected child keeps the container even if exclusion removes the last key.
+        if !include_all && !fields.iter().any(|&(_, included, _)| included) {
+            return false;
+        }
+        if include_all && !fields.iter().any(|&(_, _, excluded)| excluded) {
+            return true;
+        }
+        if let Some(members) = members.as_array_mut() {
+            for member in members.iter_mut().filter_map(Value::as_object_mut) {
+                member.retain(|name, _| {
+                    fields
+                        .iter()
+                        .find(|(field, ..)| field == name)
+                        .map_or(include_all, |&(_, included, excluded)| {
+                            (include_all || included) && !excluded
+                        })
+                });
+            }
+        }
+        true
     }
 
     pub(crate) fn project_resource(&self, mut resource: Value, schemas: &Schemas) -> Value {

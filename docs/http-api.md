@@ -607,13 +607,12 @@ Direct PATCH and Bulk PATCH accept one simple `eq` selector in these paths:
     `primary` to `true`, only the last matching record in array order remains
     primary.
 - **Groups:** `members[value eq "user-id"]` selects by a quoted JSON string.
-  Member objects accept only the optional string `value` subattribute. SCIM
-  attribute names are case-insensitive; accepted member keys are stored and
-  returned as `value`. Unknown keys, duplicate case-insensitive aliases, and
-  non-string `value` literals are rejected. Only `remove` of
-  whole matching member records is supported, without a subattribute suffix. qid
-  advertises only `members.value`, which is immutable;
-  a filtered `add` cannot add a member. Filtered `replace` remains unsupported:
+  Member objects have a string `value` and an optional string `type` (`User`
+  or `Group`). Member keys on writes are case-insensitive and stored with
+  canonical spellings. Unknown keys, duplicate case-insensitive aliases, and
+  non-string values are rejected. Only `remove` of whole matching member
+  records is supported, without a subattribute suffix. `members.value` is
+  immutable; a filtered `add` cannot add a member. Filtered `replace` is unsupported:
   no matching member returns `scimType: "noTarget"`, while replacing `.value`
   on a matching member returns `scimType: "mutability"`. Add members with
   collection-level `add` and a complete member object. To change a member, remove
@@ -714,18 +713,30 @@ included only when selected, and `never` and `writeOnly` attributes are never
 returned. Unknown attributes, malformed lists, and unsupported subattribute
 paths return HTTP 400 rather than silently returning a different projection.
 
-Group projection supports only the top-level fields `id`, `schemas`, `meta`,
-`externalId`, `displayName`, and `members`. Attribute paths must use exactly
-these spellings. For `GET <base>/Groups` and `GET <base>/Groups/{id}`, use the
-same comma-separated query parameters as for Users, for example
-`?attributes=displayName,members`. For `POST <base>/Groups/.search`, use arrays
-in the SearchRequest body, for example `"excludedAttributes": ["members"]`.
-`attributes` selects fields from the default representation and
-`excludedAttributes` removes fields from the result. `id` and `schemas` are
-always returned. `meta` may be omitted, but the single-resource GET `ETag`
-still reflects the full resource version. Omitting both selectors returns the
-default representation. Malformed selectors, unsupported paths such as
-`members.value`, and incorrectly cased paths return HTTP 400.
+### Group attribute projection
+
+Group projection supports `id`, `schemas`, `meta`, `externalId`, `displayName`,
+`members`, `members.value`, and `members.type`. Prefix any path with
+`urn:ietf:params:scim:schemas:core:2.0:Group:` to qualify it, for example
+`urn:ietf:params:scim:schemas:core:2.0:Group:members.value`. Paths and schema
+URNs must use their exact canonical spelling. The bare Group schema URN
+selects or excludes the whole Group representation, including `meta`, except
+that `id` and `schemas` are always returned.
+
+For `GET <base>/Groups` and `GET <base>/Groups/{id}`, use comma-separated
+query parameters, for example `?attributes=displayName,members.value`. For
+`POST <base>/Groups/.search`, use arrays in the SearchRequest body, for example
+`"excludedAttributes": ["members.type"]`. `attributes` limits the fields
+returned; `excludedAttributes` takes precedence. Selecting `members` includes
+all member fields; selecting `members.value` or `members.type` includes only
+the named fields in each member object. Excluding a member subattribute
+removes just that key, leaving the array and its entries in place, even if an
+entry becomes empty. Excluding `members` removes the whole array.
+
+Omitting both selectors returns the default representation. `meta` follows
+selection, but a single-resource GET `ETag` always reflects the full resource
+version. Unknown schemas or paths, malformed selectors, and incorrectly cased
+paths return HTTP 400.
 
 List filters accept Boolean expressions over the supported predicates. On
 User and Group collection GETs, malformed structured spellings of the `filter`

@@ -19,6 +19,7 @@ use tower::ServiceExt;
 
 const ENTERPRISE_USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
 const CORE_USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
+const CORE_GROUP_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
 const CORE_DEVICE_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Device";
 const BULK_REQUEST_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:BulkRequest";
 const PATCH_OP_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
@@ -1232,7 +1233,7 @@ async fn scim_group_projection_selects_and_excludes_members() {
     use serde_json::json;
 
     let (app, repo, path) = setup_with_store().await;
-    let members = json!([{ "value": "user-1" }]);
+    let members = json!([{ "value": "user-1", "type": "User" }, { "value": "user-2" }]);
     let response = realm_request(
         &app,
         Method::POST,
@@ -1251,24 +1252,69 @@ async fn scim_group_projection_selects_and_excludes_members() {
     let group = get_json(&app, &format!("/scim/v2/{group_path}"), Some("corp")).await;
     assert_eq!(group, created);
 
-    for (query, mut search, expected) in [
+    let required = json!({ "id": created["id"], "schemas": [CORE_GROUP_SCHEMA] });
+    let with_members = |members| {
+        let mut selected = required.clone();
+        selected["members"] = members;
+        selected
+    };
+    let values = json!([{ "value": "user-1" }, { "value": "user-2" }]);
+    let types = json!([{ "type": "User" }, {}]);
+    let mut without_values = created.clone();
+    without_values["members"] = types.clone();
+    let mut without_members = created.clone();
+    without_members.as_object_mut().unwrap().remove("members");
+    let qualified_members = format!("{CORE_GROUP_SCHEMA}:members");
+    let qualified_type = format!("{qualified_members}.type");
+    let qualified_value = format!("{qualified_members}.value");
+
+    for (attributes, excluded, expected) in [
         (
-            "ATTRIBUTES=members,displayName",
-            json!({ "attributes": ["members", "displayName"] }),
+            Some(format!("{qualified_members},displayName").as_str()),
+            None,
             json!({
-                "id": created["id"], "schemas": created["schemas"],
+                "id": created["id"], "schemas": [CORE_GROUP_SCHEMA],
                 "members": members, "displayName": "engineering",
             }),
         ),
+        (Some("members.value"), None, with_members(values.clone())),
+        (Some(qualified_type.as_str()), None, with_members(types)),
         (
-            "excludedAttributes=members,id,schemas",
-            json!({ "excludedAttributes": ["members", "id", "schemas"] }),
-            json!({
-                "id": created["id"], "schemas": created["schemas"],
-                "meta": created["meta"], "displayName": "engineering", "externalId": "eng",
-            }),
+            Some(format!("{qualified_value},members.type").as_str()),
+            None,
+            with_members(members),
         ),
+        (None, Some("members.value"), without_values),
+        (
+            Some(qualified_members.as_str()),
+            Some("members.type"),
+            with_members(values),
+        ),
+        (
+            Some("members.value"),
+            Some(qualified_value.as_str()),
+            with_members(json!([{}, {}])),
+        ),
+        (None, Some("members,id,schemas"), without_members),
+        (
+            Some("members.value"),
+            Some(qualified_members.as_str()),
+            required.clone(),
+        ),
+        (Some(CORE_GROUP_SCHEMA), None, created),
+        (None, Some(CORE_GROUP_SCHEMA), required),
     ] {
+        let mut search = json!({ "schemas": [SEARCH_SCHEMA] });
+        let query = [("attributes", attributes), ("excludedAttributes", excluded)]
+            .into_iter()
+            .filter_map(|(field, paths)| {
+                let paths = paths?;
+                search[field] = json!(paths.split(',').collect::<Vec<_>>());
+                // Query parameter names are case-insensitive, unlike selector values.
+                Some(format!("{}={paths}", field.to_ascii_uppercase()))
+            })
+            .collect::<Vec<_>>()
+            .join("&");
         let response = realm_request(
             &app,
             Method::GET,
@@ -1279,16 +1325,15 @@ async fn scim_group_projection_selects_and_excludes_members() {
         .await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[ETAG], etag);
-        assert_eq!(response_json(response).await, expected);
+        assert_eq!(response_json(response).await, expected, "{query}");
 
         let listed = get_json(&app, &format!("/scim/v2/Groups?{query}"), Some("corp")).await;
         assert_eq!(listed["totalResults"], 1);
-        assert_eq!(listed["Resources"], json!([expected]));
+        assert_eq!(listed["Resources"], json!([expected]), "{query}");
 
-        search["schemas"] = json!([SEARCH_SCHEMA]);
         let response = realm_request(&app, Method::POST, "Groups/.search", "corp", search).await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response_json(response).await, listed);
+        assert_eq!(response_json(response).await, listed, "{query}");
     }
 
     drop(app);
@@ -1304,10 +1349,6 @@ async fn scim_group_projection_rejects_unsupported_paths() {
     // A missing resource still returns 400, not 404, for invalid selectors.
     for route in ["Groups", "Groups/missing"] {
         for query in [
-            "attributes=Members",
-            "excludedAttributes=ID",
-            "attributes=members.value",
-            "excludedAttributes=userName",
             "attributes=",
             "excludedAttributes",
             "attributes=members,,displayName",
@@ -1334,12 +1375,29 @@ async fn scim_group_projection_rejects_unsupported_paths() {
     for (field, value) in [
         ("attributes", "Members"),
         ("excludedAttributes", "ID"),
-        ("attributes", "members.value"),
+        ("attributes", "members.Value"),
+        ("excludedAttributes", "members.display"),
+        ("attributes", "members.value.extra"),
+        ("attributes", "members."),
+        ("excludedAttributes", "userName"),
+        ("attributes", "urn:example:Unknown:members"),
+        ("excludedAttributes", &format!("{CORE_USER_SCHEMA}:members")),
+        (
+            "attributes",
+            "urn:ietf:params:scim:schemas:core:2.0:group:members",
+        ),
+        ("attributes", &format!("{CORE_GROUP_SCHEMA}:displayname")),
         (
             "excludedAttributes",
-            "urn:ietf:params:scim:schemas:core:2.0:Group:members",
+            &format!("{CORE_GROUP_SCHEMA}:members..type"),
         ),
     ] {
+        for route in ["Groups", "Groups/missing"] {
+            let request_path = format!("{route}?{field}={value}");
+            let response =
+                realm_request(&app, Method::GET, &request_path, "corp", json!(null)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{request_path}");
+        }
         let body = json!({ "schemas": [SEARCH_SCHEMA], (field): [value] });
         let response = post_search(&app, "Groups/.search", body.to_string()).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");

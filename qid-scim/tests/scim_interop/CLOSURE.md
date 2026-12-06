@@ -58,7 +58,14 @@ is not part of that dependency set.
 `run.py` uses the documented `scim2_tester.check_server` API through
 `scim2_client.engines.httpx2.SyncSCIMClient`, with fixed seed `20261206`,
 `resource_types=["User", "Group"]`, and `include_tags={"discovery", "crud"}`.
-Every selected `Outcome.FAILED` result fails the test, and at least one
+Before the check, it queries the published `/ResourceTypes` and `/Schemas` and
+composes the client provider from only the User and Group resource types and
+their referenced schemas, including extensions. This preserves real discovery
+responses while avoiding full-provider composition of qid's unrelated custom
+HTTPS schema IDs, which the pinned `scim2-models` release cannot compose. The
+`check_server` discovery and CRUD checks still run, but full service-description
+composition across every resource type is outside this fixture's evidence.
+Every returned `Outcome.FAILED` result fails the test, and at least one
 `Outcome.PASSED` `crud` check is required for each of `User` and `Group`;
 results and warnings are printed, with no expected-failure whitelist.
 

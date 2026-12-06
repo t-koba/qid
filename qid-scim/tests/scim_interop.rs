@@ -4,9 +4,13 @@
 //!
 //! The ignored [`pinned_scim2_tester_users_groups_smoke`] test serves the
 //! `qid-scim` routes on an ephemeral `127.0.0.1` port backed by a disposable
-//! [`FileRepository`], then drives them with `scim2-tester==0.6.6` using the
-//! documented `check_server` API (seed `20261206`, User/Group discovery and
-//! CRUD checks). Any `Outcome.FAILED` result fails with per-check diagnostics.
+//! [`FileRepository`]. Its `scim2-tester==0.6.6` runner composes a client
+//! provider from the published schemas referenced by User and Group, then
+//! calls the documented `check_server` API (seed `20261206`, discovery and
+//! CRUD checks). This keeps the client model scope aligned with the fixture;
+//! composing qid's unrelated custom HTTPS schema IDs is outside the pinned
+//! model builder's support. Any returned `Outcome.FAILED` result fails with
+//! per-check diagnostics, and both resources require a passed CRUD check.
 //!
 //! The daemon owns authentication, so this fixture injects a fixed test realm
 //! context instead of exercising qidd Bearer-token authentication or

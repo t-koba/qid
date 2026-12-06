@@ -39,6 +39,108 @@ def result(resource_type, outcome, tags):
     )
 
 
+class DiscoveryModels:
+    class ResourceType:
+        pass
+
+    class Schema:
+        pass
+
+    class ScimProvider:
+        @staticmethod
+        def from_discovery(schemas, resource_types):
+            return SimpleNamespace(schemas=schemas, resource_types=resource_types)
+
+
+def discovery_data():
+    user = SimpleNamespace(
+        name="User",
+        schema_="urn:ietf:params:scim:schemas:core:2.0:User",
+        schema_extensions=[
+            SimpleNamespace(
+                schema_="urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"
+            )
+        ],
+    )
+    group = SimpleNamespace(
+        name="Group",
+        schema_="urn:ietf:params:scim:schemas:core:2.0:Group",
+        schema_extensions=[],
+    )
+    device = SimpleNamespace(
+        name="Device",
+        schema_="urn:ietf:params:scim:schemas:core:2.0:Device",
+        schema_extensions=[
+            SimpleNamespace(schema_="https://example.test/scim/DeviceMetadata")
+        ],
+    )
+    schemas = [
+        SimpleNamespace(id="urn:ietf:params:scim:schemas:core:2.0:User"),
+        SimpleNamespace(id="urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"),
+        SimpleNamespace(id="urn:ietf:params:scim:schemas:core:2.0:Group"),
+        SimpleNamespace(id="urn:ietf:params:scim:schemas:core:2.0:Device"),
+        SimpleNamespace(id="https://example.test/scim/DeviceMetadata"),
+    ]
+    return [user, group, device], schemas
+
+
+class ScopedProviderTests(unittest.TestCase):
+    def test_provider_uses_only_schemas_referenced_by_user_and_group(self):
+        resource_types, schemas = discovery_data()
+
+        class Client:
+            def query(self, model):
+                if model is DiscoveryModels.ResourceType:
+                    return SimpleNamespace(resources=resource_types)
+                if model is DiscoveryModels.Schema:
+                    return SimpleNamespace(resources=schemas)
+                raise AssertionError(f"unexpected discovery model: {model!r}")
+
+        scim2_models = types.ModuleType("scim2_models")
+        scim2_models.ResourceType = DiscoveryModels.ResourceType
+        scim2_models.Schema = DiscoveryModels.Schema
+        scim2_models.ScimProvider = DiscoveryModels.ScimProvider
+        with patch.dict(sys.modules, {"scim2_models": scim2_models}):
+            provider = _RUNNER.client_provider_for_scope(Client())
+
+        self.assertEqual(
+            [resource_type.name for resource_type in provider.resource_types],
+            ["User", "Group"],
+        )
+        self.assertEqual(
+            {schema.id for schema in provider.schemas},
+            {
+                "urn:ietf:params:scim:schemas:core:2.0:User",
+                "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User",
+                "urn:ietf:params:scim:schemas:core:2.0:Group",
+            },
+        )
+
+    def test_missing_selected_schema_fails_closed(self):
+        resource_types, schemas = discovery_data()
+        schemas = [
+            schema
+            for schema in schemas
+            if schema.id != "urn:ietf:params:scim:schemas:core:2.0:Group"
+        ]
+
+        class Client:
+            def query(self, model):
+                if model is DiscoveryModels.ResourceType:
+                    return SimpleNamespace(resources=resource_types)
+                if model is DiscoveryModels.Schema:
+                    return SimpleNamespace(resources=schemas)
+                raise AssertionError(f"unexpected discovery model: {model!r}")
+
+        scim2_models = types.ModuleType("scim2_models")
+        scim2_models.ResourceType = DiscoveryModels.ResourceType
+        scim2_models.Schema = DiscoveryModels.Schema
+        scim2_models.ScimProvider = DiscoveryModels.ScimProvider
+        with patch.dict(sys.modules, {"scim2_models": scim2_models}):
+            with self.assertRaisesRegex(SystemExit, "Group"):
+                _RUNNER.client_provider_for_scope(Client())
+
+
 class ResultAccountingTests(unittest.TestCase):
     def run_with_results(self, results):
         class HttpClient:
@@ -48,9 +150,18 @@ class ResultAccountingTests(unittest.TestCase):
             def close(self):
                 pass
 
+        resource_types, schemas = discovery_data()
+
         class SCIMClient:
             def __init__(self, http_client):
                 self.http_client = http_client
+
+            def query(self, model):
+                if model is DiscoveryModels.ResourceType:
+                    return SimpleNamespace(resources=resource_types)
+                if model is DiscoveryModels.Schema:
+                    return SimpleNamespace(resources=schemas)
+                raise AssertionError(f"unexpected discovery model: {model!r}")
 
         httpx2 = types.ModuleType("httpx2")
         httpx2.Client = HttpClient
@@ -63,7 +174,12 @@ class ResultAccountingTests(unittest.TestCase):
         tester = types.ModuleType("scim2_tester")
         tester.Outcome = Outcome
         tester.check_server = lambda client, **kwargs: results
+        scim2_models = types.ModuleType("scim2_models")
+        scim2_models.ResourceType = DiscoveryModels.ResourceType
+        scim2_models.Schema = DiscoveryModels.Schema
+        scim2_models.ScimProvider = DiscoveryModels.ScimProvider
         modules = {
+            "scim2_models": scim2_models,
             "httpx2": httpx2,
             "scim2_client": scim2_client,
             "scim2_client.engines": engines,

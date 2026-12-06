@@ -36,6 +36,68 @@ def base_url_from(argv: list[str]) -> str:
     return value.rstrip("/")
 
 
+def client_provider_for_scope(client: object) -> object:
+    """Compose only the selected resource models from published discovery data.
+
+    The pinned scim2-models release cannot compose qid's unrelated custom
+    HTTPS schema IDs into its provider. Keep discovery requests real, but build
+    the client's model catalog only from schemas referenced by User and Group.
+    """
+    from scim2_models import ResourceType, Schema, ScimProvider
+
+    resource_types = client.query(ResourceType).resources or []
+    selected_types = [
+        resource_type
+        for resource_type in resource_types
+        if resource_type.name in RESOURCE_TYPES
+    ]
+    selected_names = [resource_type.name for resource_type in selected_types]
+    if (
+        len(selected_names) != len(RESOURCE_TYPES)
+        or set(selected_names) != set(RESOURCE_TYPES)
+    ):
+        raise SystemExit(
+            "SCIM discovery must publish exactly one resource type for each of "
+            f"{RESOURCE_TYPES}; found {selected_names!r}"
+        )
+
+    required_schema_ids: set[str] = set()
+    for resource_type in selected_types:
+        if resource_type.schema_ is None:
+            raise SystemExit(
+                f"SCIM resource type {resource_type.name!r} has no base schema URI"
+            )
+        required_schema_ids.add(str(resource_type.schema_))
+        for extension in resource_type.schema_extensions or []:
+            if extension.schema_ is None:
+                raise SystemExit(
+                    f"SCIM resource type {resource_type.name!r} has an extension "
+                    "without a schema URI"
+                )
+            required_schema_ids.add(str(extension.schema_))
+
+    schemas = client.query(Schema).resources or []
+    selected_schemas = [
+        schema
+        for schema in schemas
+        if schema.id is not None and str(schema.id) in required_schema_ids
+    ]
+    selected_schema_ids = {str(schema.id) for schema in selected_schemas}
+    missing_schema_ids = sorted(required_schema_ids - selected_schema_ids)
+    if missing_schema_ids:
+        raise SystemExit(
+            "SCIM discovery omitted schema(s) required by User/Group: "
+            + ", ".join(missing_schema_ids)
+        )
+
+    try:
+        return ScimProvider.from_discovery(selected_schemas, selected_types)
+    except Exception as error:
+        raise SystemExit(
+            f"cannot compose discovered User/Group schemas: {error}"
+        ) from error
+
+
 def assess_results(results: list[object], outcome_enum: object) -> tuple[int, int, set[str]]:
     """Count failures and successful CRUD coverage for the intended resources."""
     failures = 0
@@ -88,6 +150,12 @@ def main(argv: list[str]) -> int:
     http_client = Client(base_url=base_url)
     try:
         client = SyncSCIMClient(http_client)
+        client.provider = client_provider_for_scope(client)
+        print(
+            "client models composed from published discovery for "
+            f"resource_types={RESOURCE_TYPES}; unrelated resource schemas omitted",
+            flush=True,
+        )
         results = check_server(
             client,
             include_tags=INCLUDE_TAGS,

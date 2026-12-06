@@ -134,14 +134,20 @@ cargo test -p qid-storage --test sql_repository --locked -- --test-threads=1
 on an ephemeral `127.0.0.1` port with a disposable `FileRepository`, then
 drives them with the pinned `scim2-tester==0.6.6` runner in
 `qid-scim/tests/scim_interop/run.py` (`check_server` with fixed seed
-`20261206`, `resource_types=["User", "Group"]`,
+`20261206`, `resource_types=["User", "Group"],
 `include_tags={"discovery", "crud"}` through the documented `httpx2`
-`SyncSCIMClient` engine. It prints each result, fails on any
-`Outcome.FAILED`, and requires a passed `crud` check for each of User and
-Group (discovery-only passes and skipped resource checks do not count). The
-ignored Rust test always shuts the server down and removes the store directory,
-even when the tester fails. CI uses Python 3.12. Each run uploads the transitive
-closure and declared license metadata as the CI
+`SyncSCIMClient` engine. Before the check, the runner queries `/ResourceTypes`
+and `/Schemas` and composes the client provider from only User, Group, and their
+referenced schemas. This keeps client models aligned with the fixture while
+still using qid's discovery responses; full service-description composition
+across every resource type is not claimed because the pinned `scim2-models`
+release cannot compose qid's unrelated custom HTTPS schema IDs. The fixture
+prints each returned result, fails on any `Outcome.FAILED`, and requires a
+passed `crud` check for each of User and Group (discovery-only passes and
+skipped resource checks do not count). The ignored Rust test always shuts the
+server down and removes the store directory, even when the tester fails. CI
+uses Python 3.12. Each run uploads the transitive closure and declared license
+metadata as the CI
 `scim-interop-closure-<run>-<attempt>` artifact; see
 `qid-scim/tests/scim_interop/CLOSURE.md` for the full version lock and license
 inventory.

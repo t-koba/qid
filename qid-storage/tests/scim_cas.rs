@@ -7,16 +7,20 @@ use qid_core::{
 };
 use qid_storage::{
     AnyRepository, RealmRepository, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimMutation,
-    ScimRepository,
+    ScimRepository, SqlRepository,
 };
 
 // Both writers have read the same version before either mutation. No scheduler
 // ordering or sleeps are needed: exactly one changed replacement can succeed.
-async fn exercise_cas(repo: &AnyRepository) {
-    for realm in ["corp", "other"] {
+async fn exercise_cas(repo: &AnyRepository, prefix: &str) {
+    let tenant_name = format!("{prefix}-tenant");
+    let tenant = TenantId::from(tenant_name.as_str());
+    let corp = format!("{prefix}-corp");
+    let other = format!("{prefix}-other");
+    for realm in [&corp, &other] {
         repo.create_realm(
-            &TenantId::from("tenant"),
-            &RealmId::from(realm),
+            &tenant,
+            &RealmId::from(realm.as_str()),
             &format!("https://id.example.com/{realm}"),
             None,
         )
@@ -24,8 +28,8 @@ async fn exercise_cas(repo: &AnyRepository) {
         .unwrap();
     }
     let mut user = ScimUser {
-        id: "user".into(),
-        realm_id: "corp".into(),
+        id: format!("{prefix}-user"),
+        realm_id: corp.clone(),
         external_id: None,
         user_name: "alice".into(),
         name_json: serde_json::json!({}),
@@ -40,7 +44,7 @@ async fn exercise_cas(repo: &AnyRepository) {
         serde_json::from_value(serde_json::json!({"urn:example:profile": {"badge": 7}})).unwrap();
     repo.create_scim_user(&user).await.unwrap();
     assert!(
-        repo.delete_scim_user(&user.id, Some("other"))
+        repo.delete_scim_user(&user.id, Some(&other))
             .await
             .unwrap()
             .is_none()
@@ -50,11 +54,11 @@ async fn exercise_cas(repo: &AnyRepository) {
         serde_json::to_value(Some(&user)).unwrap()
     );
     assert_eq!(
-        serde_json::to_value(repo.delete_scim_user(&user.id, Some("corp")).await.unwrap()).unwrap(),
+        serde_json::to_value(repo.delete_scim_user(&user.id, Some(&corp)).await.unwrap()).unwrap(),
         serde_json::to_value(Some(&user)).unwrap()
     );
     assert!(
-        repo.delete_scim_user(&user.id, Some("corp"))
+        repo.delete_scim_user(&user.id, Some(&corp))
             .await
             .unwrap()
             .is_none()
@@ -74,7 +78,7 @@ async fn exercise_cas(repo: &AnyRepository) {
     );
     repo.create_scim_user(&user).await.unwrap();
     let mut wrong_owner = user.clone();
-    wrong_owner.realm_id = "other".into();
+    wrong_owner.realm_id = other.clone();
     wrong_owner.user_name = "intruder".into();
     assert!(repo.update_scim_user(&wrong_owner).await.is_err());
     assert_eq!(
@@ -105,7 +109,7 @@ async fn exercise_cas(repo: &AnyRepository) {
                 &user.id,
                 Box::new(|current| {
                     let mut changed = current.clone();
-                    changed.realm_id = "other".into();
+                    changed.realm_id = other.clone();
                     Ok(ScimMutation::Replace(changed))
                 })
             )
@@ -132,7 +136,7 @@ async fn exercise_cas(repo: &AnyRepository) {
         );
     }
     let mut occupied = user.clone();
-    occupied.id = "occupied".into();
+    occupied.id = format!("{prefix}-occupied-user");
     occupied.user_name = "taken".into();
     repo.create_scim_user(&occupied).await.unwrap();
     let mut collision = user.clone();
@@ -193,7 +197,7 @@ async fn exercise_cas(repo: &AnyRepository) {
     assert!(!cas_user(repo, &user, None).await.unwrap());
     // Same ID in a different realm must not satisfy the checked snapshot.
     let mut wrong_realm = winner.clone();
-    wrong_realm.realm_id = "other".into();
+    wrong_realm.realm_id = other.clone();
     assert!(!cas_user(repo, &wrong_realm, None).await.unwrap());
     // Server-owned changes must not be overwritten by an old SCIM snapshot.
     let mut lifecycle = winner.clone();
@@ -236,14 +240,14 @@ async fn exercise_cas(repo: &AnyRepository) {
 
     let group = ScimGroup {
         external_id: None,
-        id: "group".into(),
-        realm_id: "corp".into(),
+        id: format!("{prefix}-group"),
+        realm_id: corp.clone(),
         display_name: "Team".into(),
         members_json: serde_json::json!([]),
     };
     repo.create_scim_group(&group).await.unwrap();
     assert!(
-        repo.delete_scim_group(&group.id, Some("other"))
+        repo.delete_scim_group(&group.id, Some(&other))
             .await
             .unwrap()
             .is_none()
@@ -254,7 +258,7 @@ async fn exercise_cas(repo: &AnyRepository) {
     );
     assert_eq!(
         serde_json::to_value(
-            repo.delete_scim_group(&group.id, Some("corp"))
+            repo.delete_scim_group(&group.id, Some(&corp))
                 .await
                 .unwrap()
         )
@@ -262,7 +266,7 @@ async fn exercise_cas(repo: &AnyRepository) {
         serde_json::to_value(Some(&group)).unwrap()
     );
     assert!(
-        repo.delete_scim_group(&group.id, Some("corp"))
+        repo.delete_scim_group(&group.id, Some(&corp))
             .await
             .unwrap()
             .is_none()
@@ -282,7 +286,7 @@ async fn exercise_cas(repo: &AnyRepository) {
     );
     repo.create_scim_group(&group).await.unwrap();
     let mut wrong_owner = group.clone();
-    wrong_owner.realm_id = "other".into();
+    wrong_owner.realm_id = other.clone();
     wrong_owner.display_name = "intruder".into();
     wrong_owner.members_json = serde_json::json!([{"value": "intruder"}]);
     assert!(matches!(
@@ -302,7 +306,7 @@ async fn exercise_cas(repo: &AnyRepository) {
         serde_json::to_value(Some(&group)).unwrap()
     );
     let mut occupied = group.clone();
-    occupied.id = "occupied".into();
+    occupied.id = format!("{prefix}-occupied-group");
     occupied.display_name = "taken".into();
     repo.create_scim_group(&occupied).await.unwrap();
     let mut collision = group.clone();
@@ -356,7 +360,7 @@ async fn exercise_cas(repo: &AnyRepository) {
     );
     assert!(!cas_group(repo, &group, None).await.unwrap());
     let mut wrong_realm = winner.clone();
-    wrong_realm.realm_id = "other".into();
+    wrong_realm.realm_id = other.clone();
     assert!(!cas_group(repo, &wrong_realm, None).await.unwrap());
     let mut changed = winner.clone();
     changed.display_name = "changed again".into();
@@ -374,6 +378,13 @@ async fn exercise_cas(repo: &AnyRepository) {
     assert!(repo.get_scim_group(&group.id).await.unwrap().is_none());
     repo.update_scim_group(&winner).await.unwrap();
     assert!(repo.get_scim_group(&group.id).await.unwrap().is_none());
+
+    repo.delete_realm(&RealmId::from(corp.as_str()), &tenant)
+        .await
+        .unwrap();
+    repo.delete_realm(&RealmId::from(other.as_str()), &tenant)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -382,7 +393,8 @@ async fn file_scim_compare_and_mutate() {
     let repo = AnyRepository::connect(dir.join("store.json").to_str().unwrap())
         .await
         .unwrap();
-    exercise_cas(&repo).await;
+    let prefix = format!("file-{}", ulid::Ulid::new());
+    exercise_cas(&repo, &prefix).await;
     drop(repo);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -394,11 +406,37 @@ async fn sqlite_scim_compare_and_mutate() {
     let repo = AnyRepository::connect(&format!("sqlite:{}", dir.join("store.db").display()))
         .await
         .unwrap();
-    exercise_cas(&repo).await;
+    let prefix = format!("sqlite-{}", ulid::Ulid::new());
+    exercise_cas(&repo, &prefix).await;
     if let AnyRepository::Sql(repo) = repo {
         repo.close().await;
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn postgres_scim_compare_and_mutate() {
+    let url = match std::env::var("QID_TEST_POSTGRES_URL") {
+        Ok(url) => url,
+        Err(std::env::VarError::NotPresent) => {
+            eprintln!(
+                "skipping PostgreSQL SCIM compare-and-mutate: QID_TEST_POSTGRES_URL is unset"
+            );
+            return;
+        }
+        Err(_) => panic!("QID_TEST_POSTGRES_URL must be valid Unicode"),
+    };
+    assert!(
+        url.starts_with("postgres://") || url.starts_with("postgresql://"),
+        "QID_TEST_POSTGRES_URL must be a PostgreSQL URL"
+    );
+
+    let sql = SqlRepository::connect(&url).await.unwrap();
+    sql.migrate().await.unwrap();
+    let repo = AnyRepository::Sql(sql.clone());
+    let prefix = format!("postgres-{}", ulid::Ulid::new());
+    exercise_cas(&repo, &prefix).await;
+    sql.close().await;
 }
 
 // Exact-snapshot equality is just one possible caller predicate, not storage

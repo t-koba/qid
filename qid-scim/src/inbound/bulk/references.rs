@@ -89,6 +89,12 @@ fn visit_references<'a>(
         }
         (Resource::Group, "PATCH", Some(_)) => {
             for (path, value) in patch_values(data) {
+                let path = patch_path::qualified_core_attribute(
+                    &path,
+                    super::super::schemas::CORE_GROUP_SCHEMA,
+                    &["members"],
+                )
+                .unwrap_or(&path);
                 if path.eq_ignore_ascii_case("members") {
                     visit_members(value, &mut lookup);
                 }

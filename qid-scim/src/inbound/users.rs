@@ -425,10 +425,24 @@ fn owned_external_id_conflict(action: &str) -> QidError {
 
 fn apply_user_patch<'a>(
     user: &mut ScimUser,
-    op: PatchOperation,
+    mut op: PatchOperation,
     schemas: &'a custom::Schemas,
     written: &mut BTreeSet<&'a str>,
 ) -> WriteResult<()> {
+    if let Some(path) = op
+        .path
+        .as_deref()
+        .and_then(|path| {
+            patch_path::qualified_core_attribute(
+                path,
+                super::CORE_USER_SCHEMA,
+                &["userName", "externalId", "active", "name", "emails"],
+            )
+        })
+        .map(str::to_owned)
+    {
+        op.path = Some(path);
+    }
     let op_name = op.op.to_ascii_lowercase();
     let path = op.path.as_deref().unwrap_or_default();
     let filtered_add = op_name == "add" && path.contains(['[', ']']);

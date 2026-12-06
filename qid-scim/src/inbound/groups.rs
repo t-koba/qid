@@ -305,7 +305,21 @@ pub(crate) async fn patch_group_record<R: Repository>(
 
 const IMMUTABLE_MEMBER_VALUE: &str = "SCIM Group member value is immutable";
 
-fn apply_group_patch(group: &mut ScimGroup, op: PatchOperation) -> WriteResult<()> {
+fn apply_group_patch(group: &mut ScimGroup, mut op: PatchOperation) -> WriteResult<()> {
+    if let Some(path) = op
+        .path
+        .as_deref()
+        .and_then(|path| {
+            super::patch_path::qualified_core_attribute(
+                path,
+                super::schemas::CORE_GROUP_SCHEMA,
+                &["displayName", "externalId", "members"],
+            )
+        })
+        .map(str::to_owned)
+    {
+        op.path = Some(path);
+    }
     let op_name = op.op.to_ascii_lowercase();
     let path = op.path.as_deref().unwrap_or_default();
     if matches!(op_name.as_str(), "add" | "replace") && path.contains(['[', ']']) {

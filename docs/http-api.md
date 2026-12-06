@@ -626,14 +626,18 @@ define the same attribute, a projection selector can match both, but PATCH
 attribute paths and filters that match both are rejected as ambiguous.
 
 PATCH supports `add`, `replace`, and `remove` on an extension URN or a qualified
-extension attribute path. For Users and Groups, every `add` and
-`replace` operation requires a `value` member; omission returns HTTP 400 without
-mutation, while an explicit JSON `null` is still validated as supplied. An `add`
-appends to an
-existing multi-valued attribute; `replace` on an explicit whole custom extension
-clears omitted configured attributes. PATCH rejects explicit writes or removals of `readOnly`
-attributes. Neither replacement nor removal of a whole extension can clear a
-stored `readOnly` or assigned `immutable` value. Pathless `add` or `replace`
+extension attribute path. Supported User and Group core targets also accept the
+matching core-schema qualifier, including filtered paths such as
+`urn:ietf:params:scim:schemas:core:2.0:User:emails[value eq "a@example.test"].type`
+and `urn:ietf:params:scim:schemas:core:2.0:Group:members[value eq "u1"].type`;
+a qualifier for the other resource remains invalid. For Users and Groups, every
+`add` and `replace` operation requires a `value` member; omission returns HTTP
+400 without mutation, while an explicit JSON `null` is still validated as
+supplied. An `add` appends to an existing multi-valued attribute; `replace` on
+an explicit whole custom extension clears omitted configured attributes. PATCH
+rejects explicit writes or removals of `readOnly` attributes. Neither replacement
+nor removal of a whole extension can clear a stored `readOnly` or assigned
+`immutable` value. Pathless `add` or `replace`
 accepts a single object containing any combination of supported core User
 attributes, the Enterprise User extension, and configured custom extensions.
 Omitted Enterprise and custom extension attributes are preserved even on

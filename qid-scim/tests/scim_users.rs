@@ -6983,8 +6983,7 @@ async fn scim_patch_user_name_subattributes_direct_and_bulk() {
         for target in [
             "name.unknown".to_owned(),
             format!("{CORE_USER_SCHEMA}:name.unknown"),
-            format!("{CORE_USER_SCHEMA}:name"),
-            format!("{CORE_USER_SCHEMA}:userName"),
+            format!("{CORE_USER_SCHEMA}:displayName"),
             format!("{CORE_GROUP_SCHEMA}:name.givenName"),
         ] {
             invalid.push(json!({"op": "replace", "path": target, "value": "unsupported"}));
@@ -7422,6 +7421,226 @@ async fn patch_versioned_group(
             assert_eq!(tag.as_deref(), body["meta"]["version"].as_str());
         }
         body
+    }
+}
+
+#[tokio::test]
+async fn qualified_core_paths_dispatch_for_user_and_group_patch() {
+    use serde_json::{Value, json};
+
+    let app = setup()
+        .await
+        .layer(axum::Extension(qid_scim::ScimRequestContext {
+            realm_id: "corp".into(),
+        }));
+    let user_schema = CORE_USER_SCHEMA.to_ascii_uppercase();
+    let group_schema = CORE_GROUP_SCHEMA.to_ascii_uppercase();
+    for bulk in [false, true] {
+        let (_, created_user) = custom_user_request(
+            &app,
+            Method::POST,
+            "/scim/v2/Users",
+            json!({
+                "realm": "corp",
+                "userName": format!("qualified-patch-{bulk}@example.test"),
+                "active": true,
+                "name": {"familyName": "Before"},
+                "emails": [{"value": "keep@example.test", "type": "work"}]
+            }),
+            None,
+            StatusCode::CREATED,
+        )
+        .await;
+        let user_uri = format!("/scim/v2/Users/{}", created_user["id"].as_str().unwrap());
+        let patch_user = async |before: &Value, operations: Value, status: StatusCode| {
+            let version = before["meta"]["version"].as_str().unwrap();
+            let data = json!({"Operations": operations});
+            if bulk {
+                let result = version_test_bulk(
+                    &app,
+                    json!({"Operations": [{
+                        "method": "PATCH",
+                        "path": format!("/Users/{}", before["id"].as_str().unwrap()),
+                        "version": version,
+                        "data": data
+                    }]}),
+                )
+                .await;
+                let operation = &result["Operations"][0];
+                assert_eq!(operation["status"], status.as_str(), "{operation}");
+                operation["response"].clone()
+            } else {
+                custom_user_request(&app, Method::PATCH, &user_uri, data, Some(version), status)
+                    .await
+                    .1
+            }
+        };
+        let renamed_user = patch_user(
+            &created_user,
+            json!([{
+                "op": "replace",
+                "path": format!("{user_schema}:USERNAME"),
+                "value": format!("qualified-patch-renamed-{bulk}@example.test")
+            }]),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(
+            renamed_user["userName"],
+            format!("qualified-patch-renamed-{bulk}@example.test")
+        );
+        let mut user = patch_user(
+            &renamed_user,
+            json!([{"op": "replace", "path": format!("{user_schema}:ACTIVE"), "value": false}]),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(user["active"], false);
+        user = patch_user(
+            &user,
+            json!([{
+                "op": "replace",
+                "path": format!("{user_schema}:NAME"),
+                "value": {"givenName": "Ada"}
+            }]),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(
+            user["name"],
+            json!({"familyName": "Before", "givenName": "Ada"})
+        );
+        user = patch_user(
+            &user,
+            json!([{
+                "op": "replace",
+                "path": format!("{user_schema}:EMAILS[VALUE EQ \"keep@example.test\"].TYPE"),
+                "value": "home"
+            }]),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(user["emails"][0]["type"], "home");
+        patch_user(
+            &user,
+            json!([{
+                "op": "replace",
+                "path": format!("{group_schema}:ACTIVE"),
+                "value": true
+            }]),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        patch_user(
+            &user,
+            json!([{
+                "op": "replace",
+                "path": format!("{user_schema}:enterprise"),
+                "value": {"department": "wrong-resource-attribute"}
+            }]),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        let stored_user = version_test_get(&app, &user_uri).await;
+        assert_eq!(stored_user["active"], false);
+        assert_eq!(stored_user["emails"][0]["type"], "home");
+        assert!(
+            !stored_user["schemas"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(ENTERPRISE_USER_SCHEMA))
+        );
+
+        let (_, created_group) = custom_user_request(
+            &app,
+            Method::POST,
+            "/scim/v2/Groups",
+            json!({
+                "realm": "corp",
+                "displayName": format!("qualified-group-{bulk}"),
+                "members": [{"value": "member-1", "type": "User"}]
+            }),
+            None,
+            StatusCode::CREATED,
+        )
+        .await;
+        let mut group = patch_versioned_group(
+            &app,
+            bulk,
+            &created_group,
+            json!([{
+                "op": "replace",
+                "path": format!("{group_schema}:DISPLAYNAME"),
+                "value": format!("qualified-group-renamed-{bulk}")
+            }]),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(
+            group["displayName"],
+            format!("qualified-group-renamed-{bulk}")
+        );
+        group = patch_versioned_group(
+            &app,
+            bulk,
+            &group,
+            json!([{
+                "op": "replace",
+                "path": format!("{group_schema}:MEMBERS[VALUE EQ \"member-1\"].TYPE"),
+                "value": "Group"
+            }]),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(group["members"][0]["type"], "Group");
+        if bulk {
+            let bulk_result = version_test_bulk(
+                &app,
+                json!({"Operations": [
+                    {
+                        "method": "POST",
+                        "path": "/Users",
+                        "bulkId": "qualified-member",
+                        "data": {"userName": "qualified-bulk-member@example.test"}
+                    },
+                    {
+                        "method": "PATCH",
+                        "path": format!("/Groups/{}", group["id"].as_str().unwrap()),
+                        "version": group["meta"]["version"],
+                        "data": {"Operations": [{
+                            "op": "add",
+                            "path": format!("{group_schema}:members"),
+                            "value": {"value": "bulkId:qualified-member", "type": "User"}
+                        }]}
+                    }
+                ]}),
+            )
+            .await;
+            assert_eq!(bulk_result["Operations"][0]["status"], "201");
+            assert_eq!(bulk_result["Operations"][1]["status"], "200");
+            let created_id = bulk_result["Operations"][0]["response"]["id"].clone();
+            group = bulk_result["Operations"][1]["response"].clone();
+            assert_eq!(group["members"][1]["value"], created_id);
+        }
+        patch_versioned_group(
+            &app,
+            bulk,
+            &group,
+            json!([{
+                "op": "replace",
+                "path": format!("{user_schema}:DISPLAYNAME"),
+                "value": "wrong-resource"
+            }]),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        let group_uri = format!("/scim/v2/Groups/{}", group["id"].as_str().unwrap());
+        let stored_group = version_test_get(&app, &group_uri).await;
+        assert_eq!(
+            stored_group["displayName"],
+            format!("qualified-group-renamed-{bulk}")
+        );
+        assert_eq!(stored_group["members"][0]["type"], "Group");
     }
 }
 

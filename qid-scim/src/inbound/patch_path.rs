@@ -19,6 +19,19 @@ pub(super) fn qualified_attribute<'a>(path: &'a str, schema: &str) -> Option<&'a
     strip_prefix(path, schema)?.strip_prefix(':')
 }
 
+pub(super) fn qualified_core_attribute<'a>(
+    path: &'a str,
+    schema: &str,
+    names: &[&str],
+) -> Option<&'a str> {
+    let attribute = qualified_attribute(path, schema)?;
+    let root = attribute.split(['.', '[']).next().unwrap_or(attribute);
+    names
+        .iter()
+        .any(|name| root.eq_ignore_ascii_case(name))
+        .then_some(attribute)
+}
+
 pub(super) fn name_subattribute(path: &str) -> Option<(&'static str, &'static str)> {
     let path = qualified_attribute(path, super::CORE_USER_SCHEMA).unwrap_or(path);
     let key = strip_prefix(path, "name.")?;

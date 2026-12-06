@@ -158,6 +158,8 @@ sender-constrained resource-server checks in `qidd` do not run here. It
 claims nothing about Device reverse groups, EndpointApp, auxiliary filters,
 sorting, or PostgreSQL-backed SCIM (the store is file-backed only).
 
+The recorded passing smoke is CI run `47691299300`, check `Test / SCIM Interop Smoke` (job `146214160840`) on SHA `e979a209bd511dbb75ae8f1c12d50919e20be694`: 116 passed, 0 failed out of 131 checks, including CRUD coverage for both User and Group. This is evidence for this test-only fixture, not a general SCIM conformance claim.
+
 Run the standard-library result-accounting tests, then the smoke, with Python 3.12:
 
 ```sh

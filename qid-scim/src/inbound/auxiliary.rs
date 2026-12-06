@@ -251,10 +251,7 @@ impl AuxiliaryResource for ScimDeviceRecord {
     }
 
     fn apply(&mut self, path: &str, op: Op, value: Option<Value>) -> WriteResult<()> {
-        if let Some(field) = path
-            .strip_prefix(QID_DEVICE_METADATA_SCHEMA)
-            .and_then(|suffix| suffix.strip_prefix(':'))
-        {
+        if let Some(field) = patch_path::qualified_attribute(path, QID_DEVICE_METADATA_SCHEMA) {
             return device_field(self, field, value);
         }
         if path == QID_DEVICE_METADATA_SCHEMA {

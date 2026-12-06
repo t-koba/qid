@@ -254,6 +254,7 @@ async fn exercise_device_updates(app: &Router) {
     let (status, response, body) = request(app, Method::PATCH, DEVICE, "corp", Some(&tag), patch(json!([
         {"op": "Add", "value": {"displayName": "tablet", EXT: {"manufacturer": "Acme", "os": "Example OS"}}},
         {"op": "replace", "path": format!("{EXT}:osVersion"), "value": "release"},
+        {"op": "replace", "path": format!("{}:MoDeL", EXT.to_ascii_uppercase()), "value": "Two"},
         {"op": "replace", "path": "active", "value": true},
         {"op": "replace", "path": "externalId", "value": "inventory-2"},
         {"op": "remove", "path": "mudUrl"},
@@ -269,7 +270,7 @@ async fn exercise_device_updates(app: &Router) {
     assert!(body.get("mudUrl").is_none());
     assert_eq!(
         body[EXT],
-        json!({"manufacturer": "Acme", "model": "One", "os": "Example OS", "osVersion": "release"})
+        json!({"manufacturer": "Acme", "model": "Two", "os": "Example OS", "osVersion": "release"})
     );
     let tag = body["meta"]["version"].as_str().unwrap();
     let (status, _, error) = request(

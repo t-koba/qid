@@ -3792,7 +3792,8 @@ async fn scim_discovery_looks_up_builtin_definitions_by_id() {
                 assert_eq!(definition["name"], definition["id"]);
             }
             let id = definition["id"].as_str().unwrap();
-            let uri = format!("{prefix}/{id}");
+            let path_id = id.replace(':', "%3A").replace('/', "%2F");
+            let uri = format!("{prefix}/{path_id}");
             assert_eq!(
                 &get_json(&app, &uri, Some("corp")).await,
                 definition,
@@ -9076,7 +9077,7 @@ async fn scim_event_subscription_create_accepts_the_advertised_attribute_names()
         .uri("/scim/v2/EventSubscriptions")
         .header("Content-Type", "application/json")
         .body(Body::from(
-            r#"{"realm":"corp","callback":"https://events.example.com/hook","eventTypes":["user.created"],"enabled":true}"#,
+            r#"{"realm":"corp","schemas":["https://github.com/t-koba/qid/scim/schemas/EventSubscription"],"callback":"https://events.example.com/hook","eventTypes":["user.created"],"enabled":true}"#,
         ))
         .unwrap();
     let create_response = app.clone().oneshot(create_request).await.unwrap();

@@ -645,6 +645,16 @@ pub(crate) fn parse_user_patch(raw: serde_json::Value) -> Result<PatchRequest, Q
     parse_patch(raw, "user patch")
 }
 
+// RFC 2141's lexical equivalence applies only to URNs; other SCIM schema URIs
+// match their advertised identifier exactly.
+fn schema_id_matches(candidate: &str, known: &str) -> bool {
+    if has_urn_scheme(known) {
+        urn_lexically_eq(candidate, known)
+    } else {
+        candidate == known
+    }
+}
+
 /// Reject a `schemas` array that names a schema the endpoint does not
 /// implement, so an unsupported schema never reaches storage.
 pub(crate) fn reject_unsupported_schemas(
@@ -655,7 +665,7 @@ pub(crate) fn reject_unsupported_schemas(
         return Ok(());
     };
     for entry in entries {
-        if !supported.iter().any(|id| urn_lexically_eq(entry, id)) {
+        if !supported.iter().any(|id| schema_id_matches(entry, id)) {
             return Err(unsupported_schema_error());
         }
     }

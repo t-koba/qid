@@ -7,14 +7,14 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use qid_core::{state::SharedState, util::urn_lexically_eq};
+use qid_core::state::SharedState;
 use qid_storage::prelude::Repository;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 use super::{
     CORE_USER_SCHEMA, bulk::bulk_limits, custom, enterprise, malformed_scim_query_response,
-    scim_query,
+    schema_id_matches, scim_query,
 };
 use crate::{
     CORE_DEVICE_SCHEMA, ENTERPRISE_USER_SCHEMA, QID_EVENT_SUBSCRIPTION_SCHEMA,
@@ -326,7 +326,7 @@ fn schema_definitions(
             },
         ),
     ];
-    let matches = move |id: &str| requested.is_none_or(|wanted| urn_lexically_eq(wanted, id));
+    let matches = move |id: &str| requested.is_none_or(|wanted| schema_id_matches(wanted, id));
     builtins
         .iter()
         .filter(move |(id, ..)| matches(id))

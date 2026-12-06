@@ -42,8 +42,8 @@ pub(crate) const ENTERPRISE_USER_SCHEMA: &str =
     "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
 pub(crate) const CORE_DEVICE_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Device";
 pub const RFC_9944_DEVICE_SCHEMA: &str = "urn:ietf:params:scim:schemas:extension:device:2.0:Device";
-pub const RFC_9967_EVENT_SUBSCRIPTION_SCHEMA: &str =
-    "urn:ietf:params:scim:schemas:core:2.0:EventSubscription";
+pub const QID_EVENT_SUBSCRIPTION_SCHEMA: &str =
+    "https://github.com/t-koba/qid/scim/schemas/EventSubscription";
 
 #[derive(Debug, Clone)]
 pub struct ScimRequestContext {
@@ -123,7 +123,7 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
             &scim_path(&base_path, "/Devices/:id"),
             get(get_device::<R>).delete(delete_device::<R>),
         )
-        // RFC 9967: Event subscription endpoint.
+        // qid-defined EventSubscription resource.
         .route(
             &scim_path(&base_path, "/EventSubscriptions"),
             get(list_event_subscriptions::<R>).post(create_event_subscription::<R>),
@@ -216,8 +216,8 @@ pub(crate) struct ScimDevice {
     pub(crate) last_seen: Option<u64>,
 }
 
-/// The stored EventSubscription resource. The wire representation is the
-/// advertised attribute set, parsed by `inbound::parse_create_event_subscription`.
+/// The stored qid-defined EventSubscription resource. Its wire representation is
+/// parsed by `inbound::parse_create_event_subscription`.
 #[derive(Debug, Clone)]
 pub(crate) struct ScimEventSubscription {
     pub(crate) id: String,
@@ -386,10 +386,8 @@ async fn list_event_subscriptions<R: Repository>(
             .collect::<Vec<_>>(),
         Err(error) => return inbound::scim_backend_error(error),
     };
-    let resources: Vec<serde_json::Value> = subs
-        .iter()
-        .map(rfc_9967_subscription_response_ref)
-        .collect();
+    let resources: Vec<serde_json::Value> =
+        subs.iter().map(event_subscription_response_ref).collect();
     Json(serde_json::json!({
         "schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"],
         "totalResults": subs.len(),
@@ -444,11 +442,7 @@ async fn create_event_subscription<R: Repository>(
     {
         return inbound::scim_create_error(error, "EventSubscription");
     }
-    (
-        StatusCode::CREATED,
-        Json(rfc_9967_subscription_response(sub)),
-    )
-        .into_response()
+    (StatusCode::CREATED, Json(event_subscription_response(sub))).into_response()
 }
 
 async fn get_event_subscription<R: Repository>(
@@ -465,9 +459,9 @@ async fn get_event_subscription<R: Repository>(
                 .as_ref()
                 .is_none_or(|ctx| ctx.realm_id == sub.realm_id) =>
         {
-            Json(rfc_9967_subscription_response(
-                record_to_event_subscription(sub),
-            ))
+            Json(event_subscription_response(record_to_event_subscription(
+                sub,
+            )))
             .into_response()
         }
         Ok(Some(_)) | Ok(None) => inbound::scim_not_found_error(),
@@ -554,13 +548,13 @@ fn callback_host_matches(host: &str, allowed: &str) -> bool {
     }
 }
 
-fn rfc_9967_subscription_response_ref(sub: &ScimEventSubscription) -> serde_json::Value {
-    rfc_9967_subscription_response(sub.clone())
+fn event_subscription_response_ref(sub: &ScimEventSubscription) -> serde_json::Value {
+    event_subscription_response(sub.clone())
 }
 
-fn rfc_9967_subscription_response(sub: ScimEventSubscription) -> serde_json::Value {
+fn event_subscription_response(sub: ScimEventSubscription) -> serde_json::Value {
     serde_json::json!({
-        "schemas": [RFC_9967_EVENT_SUBSCRIPTION_SCHEMA],
+        "schemas": [QID_EVENT_SUBSCRIPTION_SCHEMA],
         "id": sub.id,
         "callback": sub.callback_url,
         "eventTypes": sub.event_types,

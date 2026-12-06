@@ -473,8 +473,13 @@ SCIM base path defaults to `/scim/v2` and can be configured per realm.
 | `POST` | `<base>/Bulk` | Bulk operation. |
 | `GET, POST` | `<base>/Devices` | SCIM Device resource. |
 | `GET, DELETE` | `<base>/Devices/:id` | Device resource. |
-| `GET, POST` | `<base>/EventSubscriptions` | SCIM EventSubscriptions. |
+| `GET, POST` | `<base>/EventSubscriptions` | qid-defined SCIM EventSubscriptions. |
 | `GET, DELETE` | `<base>/EventSubscriptions/:id` | EventSubscription resource. |
+
+EventSubscription uses the qid-defined schema URI
+`https://github.com/t-koba/qid/scim/schemas/EventSubscription`, advertised by
+`/Schemas` and `/ResourceTypes`. It is not an RFC 9967 resource schema: RFC 9967
+defines SCIM Security Event Tokens and asynchronous request capabilities.
 
 Groups accept optional string `externalId` on create, Bulk create, PUT and PATCH add/replace/remove, return it when assigned, and include it in ETags. PUT omission clears it. Group lists support realm-scoped [filters](#list-filtering), including `externalId eq`, `displayName eq`, and `members.value eq`. `externalId` is not unique; outbound lookup rejects ambiguous matches rather than falling back to a name. qid-to-qid group sync uses the source group ID as the target externalId, so repeat syncs reconcile the same target group. Legacy groups without it remain valid.
 
@@ -529,7 +534,8 @@ The `schemas` values in PatchOp, BulkRequest, and SearchRequest are compared
 with their standard message URNs using RFC 2141 §5 lexical equivalence. The
 leading `urn:` token, namespace identifier (`ietf`), and hex digits in percent
 escapes are ASCII case-insensitive. Escapes are not decoded, and all other
-namespace-specific bytes must match exactly. SCIM responses use canonical URNs.
+namespace-specific bytes must match exactly. Standard SCIM response schemas use
+canonical URNs; qid-defined resources use the URI advertised for their schema.
 
 ### Bulk limits
 

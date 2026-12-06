@@ -17,8 +17,8 @@ use super::{
     scim_query,
 };
 use crate::{
-    CORE_DEVICE_SCHEMA, ENTERPRISE_USER_SCHEMA, RFC_9944_DEVICE_SCHEMA,
-    RFC_9967_EVENT_SUBSCRIPTION_SCHEMA, ScimRequestContext, response::scim_error, scoped_realm,
+    CORE_DEVICE_SCHEMA, ENTERPRISE_USER_SCHEMA, QID_EVENT_SUBSCRIPTION_SCHEMA,
+    RFC_9944_DEVICE_SCHEMA, ScimRequestContext, response::scim_error, scoped_realm,
 };
 
 pub(super) const CORE_GROUP_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
@@ -313,7 +313,7 @@ fn schema_definitions(
             },
         ),
         (
-            RFC_9967_EVENT_SUBSCRIPTION_SCHEMA,
+            QID_EVENT_SUBSCRIPTION_SCHEMA,
             "EventSubscription",
             "Event subscription (implemented subset)",
             || {
@@ -387,7 +387,7 @@ fn resource_type_definitions(
         (
             "EventSubscription",
             "/EventSubscriptions",
-            RFC_9967_EVENT_SUBSCRIPTION_SCHEMA,
+            QID_EVENT_SUBSCRIPTION_SCHEMA,
             None,
         ),
     ]

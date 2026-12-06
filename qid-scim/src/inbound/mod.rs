@@ -713,7 +713,7 @@ pub(crate) fn parse_create_event_subscription(
     let req: CreateEventSubscription = parse_object(raw, "event subscription")?;
     reject_unsupported_schemas(
         req.schemas.as_deref(),
-        &[crate::RFC_9967_EVENT_SUBSCRIPTION_SCHEMA],
+        &[crate::QID_EVENT_SUBSCRIPTION_SCHEMA],
     )?;
     Ok(req)
 }

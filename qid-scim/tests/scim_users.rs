@@ -24,7 +24,8 @@ const CORE_DEVICE_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Device";
 const BULK_REQUEST_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:BulkRequest";
 const PATCH_OP_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
 const DEVICE_EXTENSION_SCHEMA: &str = "urn:ietf:params:scim:schemas:extension:device:2.0:Device";
-const EVENT_SUBSCRIPTION_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:EventSubscription";
+const EVENT_SUBSCRIPTION_SCHEMA: &str =
+    "https://github.com/t-koba/qid/scim/schemas/EventSubscription";
 
 static SQL_SCHEMA_TEMPLATE: tokio::sync::OnceCell<Vec<u8>> = tokio::sync::OnceCell::const_new();
 
@@ -3890,6 +3891,10 @@ async fn scim_resource_types_resolve_in_schemas_with_scoped_subset() {
             .unwrap()
             .contains("implemented subset"),
         "scoped device extension must not claim full conformance"
+    );
+    assert_eq!(
+        EVENT_SUBSCRIPTION_SCHEMA,
+        "https://github.com/t-koba/qid/scim/schemas/EventSubscription"
     );
     let subscription_schema = by_id(EVENT_SUBSCRIPTION_SCHEMA);
     assert_eq!(
@@ -9082,6 +9087,10 @@ async fn scim_event_subscription_create_accepts_the_advertised_attribute_names()
         !id.is_empty(),
         "the server assigns an id when none is supplied"
     );
+    assert_eq!(
+        created["schemas"],
+        serde_json::json!([EVENT_SUBSCRIPTION_SCHEMA])
+    );
     assert_eq!(created["callback"], "https://events.example.com/hook");
     assert_eq!(created["eventTypes"][0], "user.created");
     assert_eq!(created["enabled"], true);
@@ -9099,6 +9108,10 @@ async fn scim_event_subscription_create_accepts_the_advertised_attribute_names()
     let get_response = app.clone().oneshot(get_request).await.unwrap();
     assert_eq!(get_response.status(), StatusCode::OK);
     let fetched = response_json(get_response).await;
+    assert_eq!(
+        fetched["schemas"],
+        serde_json::json!([EVENT_SUBSCRIPTION_SCHEMA])
+    );
     assert_eq!(fetched["callback"], "https://events.example.com/hook");
     assert_eq!(fetched["eventTypes"][0], "user.created");
 }
@@ -9132,6 +9145,7 @@ async fn scim_event_subscription_create_rejects_invalid_payloads() {
         r#"{"realm":"corp","callback":"https://events.example.com/hook","eventTypes":["user.created"],"callBack":"https://events.example.com/other"}"#,
         r#"{"realm":"corp","callback":"https://events.example.com/hook","eventTypes":"user.created"}"#,
         r#"{"realm":"corp","callback":"https://events.example.com/hook","eventTypes":["user.created"],"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"]}"#,
+        r#"{"realm":"corp","callback":"https://events.example.com/hook","eventTypes":["user.created"],"schemas":["urn:ietf:params:scim:schemas:core:2.0:EventSubscription"]}"#,
         r#"{"realm":"corp","callback":"http://events.example.com/hook","eventTypes":["user.created"]}"#,
     ] {
         let request = Request::builder()

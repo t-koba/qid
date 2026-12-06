@@ -442,7 +442,7 @@ async fn scim_user_can_be_created_read_patched_and_deleted() {
         .method(Method::PATCH)
         .uri(format!("/scim/v2/Users/{id}"))
         .header("Content-Type", "application/json")
-        .header(IF_MATCH, created_version)
+        .header(IF_MATCH, created_version.as_str())
         .body(Body::from(
             r#"{"Operations":[{"op":"replace","path":"active","value":true}]}"#,
         ))
@@ -453,18 +453,41 @@ async fn scim_user_can_be_created_read_patched_and_deleted() {
         StatusCode::PRECONDITION_FAILED
     );
 
-    let delete_request = Request::builder()
+    // A stale conditional delete must not remove the resource.
+    let stale_delete_request = Request::builder()
         .method(Method::DELETE)
         .uri(format!("/scim/v2/Users/{id}"))
+        .header(IF_MATCH, created_version.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let stale_delete_response = app.clone().oneshot(stale_delete_request).await.unwrap();
+    assert_eq!(
+        stale_delete_response.status(),
+        StatusCode::PRECONDITION_FAILED
+    );
+
+    let still_present_request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/scim/v2/Users/{id}"))
+        .body(Body::empty())
+        .unwrap();
+    let still_present_response = app.clone().oneshot(still_present_request).await.unwrap();
+    assert_eq!(still_present_response.status(), StatusCode::OK);
+
+    // Explicit `hard_delete=false` keeps the qid-specific soft-deprovision behavior:
+    // the resource stays readable as inactive.
+    let soft_delete_request = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/scim/v2/Users/{id}?hard_delete=false"))
         .header(IF_MATCH, patched_version)
         .header(ACCEPT, "text/html")
         .body(Body::empty())
         .unwrap();
-    let delete_response = app.clone().oneshot(delete_request).await.unwrap();
-    assert_eq!(delete_response.status(), StatusCode::NO_CONTENT);
-    assert!(!delete_response.headers().contains_key(CONTENT_TYPE));
+    let soft_delete_response = app.clone().oneshot(soft_delete_request).await.unwrap();
+    assert_eq!(soft_delete_response.status(), StatusCode::NO_CONTENT);
+    assert!(!soft_delete_response.headers().contains_key(CONTENT_TYPE));
     assert!(
-        delete_response
+        soft_delete_response
             .into_body()
             .collect()
             .await
@@ -527,10 +550,54 @@ async fn scim_user_can_be_created_read_patched_and_deleted() {
     assert_eq!(unchanged["active"], false);
     assert_eq!(unchanged["meta"]["version"], soft_deleted_version);
 
+    // A stale conditional hard delete must not remove the soft-deleted row.
+    // `created_version` is genuinely stale: the later PATCH changed `userName`.
+    let stale_hard_delete_request = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/scim/v2/Users/{id}?hard_delete=true"))
+        .header(IF_MATCH, created_version.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let stale_hard_delete_response = app
+        .clone()
+        .oneshot(stale_hard_delete_request)
+        .await
+        .unwrap();
+    assert_eq!(
+        stale_hard_delete_response.status(),
+        StatusCode::PRECONDITION_FAILED
+    );
+
+    // Plain DELETE removes the SCIM resource by default.
+    let default_delete_request = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/scim/v2/Users/{id}?trace=kept"))
+        .header(IF_MATCH, soft_deleted_version)
+        .body(Body::empty())
+        .unwrap();
+    let default_delete_response = app.clone().oneshot(default_delete_request).await.unwrap();
+    assert_eq!(default_delete_response.status(), StatusCode::NO_CONTENT);
+
+    // Explicit `hard_delete=true` still hard-deletes.
+    let second_create_request = Request::builder()
+        .method(Method::POST)
+        .uri("/scim/v2/Users")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            r#"{"realm":"corp","userName":"alice-hard@example.com","active":true}"#,
+        ))
+        .unwrap();
+    let second_create_response = app.clone().oneshot(second_create_request).await.unwrap();
+    assert_eq!(second_create_response.status(), StatusCode::CREATED);
+    let second_created = response_json(second_create_response).await;
+    let second_id = second_created["id"].as_str().unwrap();
+    let second_version = second_created["meta"]["version"].as_str().unwrap();
     let hard_delete_request = Request::builder()
         .method(Method::DELETE)
-        .uri(format!("/scim/v2/Users/{id}?hard_delete=true&trace=kept"))
-        .header(IF_MATCH, soft_deleted_version)
+        .uri(format!(
+            "/scim/v2/Users/{second_id}?hard_delete=true&trace=kept"
+        ))
+        .header(IF_MATCH, second_version)
         .body(Body::empty())
         .unwrap();
     let hard_delete_response = app.clone().oneshot(hard_delete_request).await.unwrap();
@@ -541,8 +608,16 @@ async fn scim_user_can_be_created_read_patched_and_deleted() {
         .uri(format!("/scim/v2/Users/{id}"))
         .body(Body::empty())
         .unwrap();
-    let missing_response = app.oneshot(missing_request).await.unwrap();
+    let missing_response = app.clone().oneshot(missing_request).await.unwrap();
     assert_eq!(missing_response.status(), StatusCode::NOT_FOUND);
+
+    let second_missing_request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/scim/v2/Users/{second_id}"))
+        .body(Body::empty())
+        .unwrap();
+    let second_missing_response = app.oneshot(second_missing_request).await.unwrap();
+    assert_eq!(second_missing_response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -3694,14 +3769,15 @@ async fn scim_lifecycle_mutations_do_not_touch_login_records() {
     assert_eq!(patch_response.status(), StatusCode::OK);
     let delete_request = Request::builder()
         .method(Method::DELETE)
-        .uri(format!("/scim/v2/Users/{scim_id}"))
+        .uri(format!("/scim/v2/Users/{scim_id}?hard_delete=false"))
         .body(Body::empty())
         .unwrap();
     let delete_response = app.clone().oneshot(delete_request).await.unwrap();
     assert_eq!(delete_response.status(), StatusCode::NO_CONTENT);
 
-    // The SCIM registry reflects the lifecycle change (DELETE is a soft
-    // delete that deactivates but retains the record) ...
+    // The SCIM registry reflects the lifecycle change (explicit
+    // `hard_delete=false` is the qid-specific soft delete that deactivates
+    // but retains the record) ...
     let scim_user = repo.get_scim_user(&scim_id).await.unwrap().unwrap();
     assert!(!scim_user.active);
     // ... while the login identity, session, and token are untouched:
@@ -3758,16 +3834,19 @@ async fn scim_bulk_supports_patch_soft_delete_and_unlimited_failures() {
     assert_eq!(patched["Operations"][2]["status"], "404");
     assert_eq!(patched["Operations"][3]["status"], "201");
 
-    let delete_request = Request::builder()
+    // Explicit `hard_delete=false` keeps the qid-specific soft-deprovision behavior.
+    let soft_delete_request = Request::builder()
         .method(Method::POST)
         .uri("/scim/v2/Bulk")
         .header("Content-Type", "application/json")
         .body(Body::from(format!(
-            r#"{{"schemas":["{BULK_REQUEST_SCHEMA}"],"Operations":[{{"method":"DELETE","path":"/Users/{user_id}"}}]}}"#
+            r#"{{"schemas":["{BULK_REQUEST_SCHEMA}"],"Operations":[{{"method":"DELETE","path":"/Users/{user_id}?hard_delete=false"}}]}}"#
         )))
         .unwrap();
-    let delete_response = app.clone().oneshot(delete_request).await.unwrap();
-    assert_eq!(delete_response.status(), StatusCode::OK);
+    let soft_delete_response = app.clone().oneshot(soft_delete_request).await.unwrap();
+    assert_eq!(soft_delete_response.status(), StatusCode::OK);
+    let soft_deleted_op = response_json(soft_delete_response).await;
+    assert_eq!(soft_deleted_op["Operations"][0]["status"], "204");
 
     let get_soft_deleted_request = Request::builder()
         .method(Method::GET)
@@ -3807,20 +3886,100 @@ async fn scim_bulk_supports_patch_soft_delete_and_unlimited_failures() {
     assert_eq!(unchanged["active"], false);
     assert_eq!(unchanged["meta"]["version"], soft_deleted_version);
 
+    // A stale conditional Bulk delete must not remove the soft-deleted row.
+    let stale_bulk_delete_request = Request::builder()
+        .method(Method::POST)
+        .uri("/scim/v2/Bulk")
+        .header("Content-Type", "application/json")
+        .body(Body::from(format!(
+            r#"{{"schemas":["{BULK_REQUEST_SCHEMA}"],"Operations":[{{"method":"DELETE","path":"/Users/{user_id}","version":"\"stale\""}}]}}"#
+        )))
+        .unwrap();
+    let stale_bulk_delete_response = app
+        .clone()
+        .oneshot(stale_bulk_delete_request)
+        .await
+        .unwrap();
+    assert_eq!(stale_bulk_delete_response.status(), StatusCode::OK);
+    let stale_bulk_delete = response_json(stale_bulk_delete_response).await;
+    assert_eq!(stale_bulk_delete["Operations"][0]["status"], "412");
+
+    let still_soft_deleted_request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/scim/v2/Users/{user_id}"))
+        .body(Body::empty())
+        .unwrap();
+    let still_soft_deleted_response = app
+        .clone()
+        .oneshot(still_soft_deleted_request)
+        .await
+        .unwrap();
+    assert_eq!(still_soft_deleted_response.status(), StatusCode::OK);
+
+    // Plain Bulk DELETE removes the SCIM resource by default; unrelated query keys are ignored.
+    let default_delete_body = serde_json::json!({
+        "schemas": [BULK_REQUEST_SCHEMA],
+        "Operations": [{
+            "method": "DELETE",
+            "path": format!("/scim/v2/Users/{user_id}?trace=kept"),
+            "version": soft_deleted_version,
+        }],
+    });
+    let default_delete_request = Request::builder()
+        .method(Method::POST)
+        .uri("/scim/v2/Bulk")
+        .header("Content-Type", "application/json")
+        .body(Body::from(default_delete_body.to_string()))
+        .unwrap();
+    let default_delete_response = app.clone().oneshot(default_delete_request).await.unwrap();
+    assert_eq!(default_delete_response.status(), StatusCode::OK);
+    let default_deleted = response_json(default_delete_response).await;
+    assert_eq!(default_deleted["Operations"][0]["status"], "204");
+
+    let get_default_deleted_request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/scim/v2/Users/{user_id}"))
+        .body(Body::empty())
+        .unwrap();
+    let get_default_deleted_response = app
+        .clone()
+        .oneshot(get_default_deleted_request)
+        .await
+        .unwrap();
+    assert_eq!(get_default_deleted_response.status(), StatusCode::NOT_FOUND);
+
+    // Explicit `hard_delete=true` still hard-deletes.
+    let second_create_request = Request::builder()
+        .method(Method::POST)
+        .uri("/scim/v2/Bulk")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            r#"{"schemas":["urn:ietf:params:scim:api:messages:2.0:BulkRequest"],"Operations":[{"method":"POST","path":"/Users","bulkId":"u2","data":{"realm":"corp","userName":"bulk-hard@example.com","active":true}}]}"#,
+        ))
+        .unwrap();
+    let second_create_response = app.clone().oneshot(second_create_request).await.unwrap();
+    assert_eq!(second_create_response.status(), StatusCode::OK);
+    let second_created = response_json(second_create_response).await;
+    let second_location = second_created["Operations"][0]["location"]
+        .as_str()
+        .unwrap();
+    let second_user_id = second_location.trim_start_matches("/scim/v2/Users/");
     let hard_delete_request = Request::builder()
         .method(Method::POST)
         .uri("/scim/v2/Bulk")
         .header("Content-Type", "application/json")
         .body(Body::from(format!(
-            r#"{{"schemas":["{BULK_REQUEST_SCHEMA}"],"Operations":[{{"method":"DELETE","path":"/scim/v2/Users/{user_id}?hard_delete=true&trace=kept"}}]}}"#
+            r#"{{"schemas":["{BULK_REQUEST_SCHEMA}"],"Operations":[{{"method":"DELETE","path":"/scim/v2/Users/{second_user_id}?hard_delete=true&trace=kept"}}]}}"#
         )))
         .unwrap();
     let hard_delete_response = app.clone().oneshot(hard_delete_request).await.unwrap();
     assert_eq!(hard_delete_response.status(), StatusCode::OK);
+    let hard_deleted = response_json(hard_delete_response).await;
+    assert_eq!(hard_deleted["Operations"][0]["status"], "204");
 
     let get_hard_deleted_request = Request::builder()
         .method(Method::GET)
-        .uri(format!("/scim/v2/Users/{user_id}"))
+        .uri(format!("/scim/v2/Users/{second_user_id}"))
         .body(Body::empty())
         .unwrap();
     let get_hard_deleted_response = app.oneshot(get_hard_deleted_request).await.unwrap();
@@ -4163,6 +4322,7 @@ async fn sqlite_write_backend_failures_use_redacted_scim_errors() {
         "CREATE TRIGGER fail_scim_user_insert BEFORE INSERT ON scim_users BEGIN SELECT RAISE(ABORT, 'fault-injected backend secret'); END",
         "CREATE TRIGGER fail_scim_group_insert BEFORE INSERT ON scim_groups BEGIN SELECT RAISE(ABORT, 'fault-injected backend secret'); END",
         "CREATE TRIGGER fail_scim_user_update BEFORE UPDATE ON scim_users BEGIN SELECT RAISE(ABORT, 'fault-injected backend secret'); END",
+        "CREATE TRIGGER fail_scim_user_delete BEFORE DELETE ON scim_users BEGIN SELECT RAISE(ABORT, 'fault-injected backend secret'); END",
         "CREATE TRIGGER fail_scim_group_update BEFORE UPDATE ON scim_groups BEGIN SELECT RAISE(ABORT, 'fault-injected backend secret'); END",
         "CREATE TRIGGER fail_scim_group_delete BEFORE DELETE ON scim_groups BEGIN SELECT RAISE(ABORT, 'fault-injected backend secret'); END",
         "CREATE TRIGGER fail_scim_device_insert BEFORE INSERT ON scim_devices BEGIN SELECT RAISE(ABORT, 'fault-injected backend secret'); END",
@@ -8903,12 +9063,23 @@ async fn assert_conditional_user_and_group_routes(app: Router) {
                 "method": method, "path": path, "bulkId": "conditional",
                 "version": original_version, "data": data
             });
+            // Keep the loop's DELETE as the explicit qid-specific soft delete so the
+            // soft-deleted assertions below stay meaningful; default (plain) hard
+            // deletion is covered by the focused direct/Bulk tests.
+            if method == "DELETE" {
+                operation["path"] = serde_json::json!(format!("{path}?hard_delete=false"));
+            }
+            let direct_path = if method == "DELETE" {
+                format!("{path}?hard_delete=false")
+            } else {
+                path.to_string()
+            };
             let direct = app
                 .clone()
                 .oneshot(
                     Request::builder()
                         .method(method)
-                        .uri(path)
+                        .uri(direct_path)
                         .header("Content-Type", "application/json")
                         .header(IF_MATCH, original_version.as_str().unwrap())
                         .body(Body::from(operation["data"].to_string()))
@@ -11003,6 +11174,9 @@ async fn assert_user_email_filters(app: &Router, repo: &impl Repository) {
             } else {
                 format!("Users/{id}")
             };
+            if method == Method::DELETE && value.is_some() {
+                path.push_str("?hard_delete=false");
+            }
             if method == Method::DELETE && value.is_none() {
                 path.push_str("?hard_delete=true");
             }

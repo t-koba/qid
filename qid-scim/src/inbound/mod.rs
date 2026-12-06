@@ -234,6 +234,7 @@ pub(super) fn structured_query_key_base(name: &str) -> &str {
 }
 
 /// Parse the optional hard-delete flag without silently ignoring malformed aliases.
+/// Absent means hard-delete: the SCIM resource is removed.
 pub(crate) fn parse_hard_delete_query(query: Option<&str>) -> Result<bool, QidError> {
     let mut hard_delete = None;
     for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
@@ -259,7 +260,7 @@ pub(crate) fn parse_hard_delete_query(query: Option<&str>) -> Result<bool, QidEr
             });
         }
     }
-    Ok(hard_delete.unwrap_or(false))
+    Ok(hard_delete.unwrap_or(true))
 }
 
 #[derive(Debug)]

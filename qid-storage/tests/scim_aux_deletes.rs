@@ -2,12 +2,13 @@
 
 //! Cross-backend contract for SCIM Device and EventSubscription mutations.
 //!
-//! Deletes preserve optional realm checks, and conditional updates serialize
-//! against competing changes for both File and SQLite repositories.
+//! File and SQLite cover realm checks and conditional mutation interleavings.
+//! The same interleavings run on PostgreSQL when QID_TEST_POSTGRES_URL points
+//! to a disposable test database.
 
 use qid_storage::{
     AnyRepository, ScimDeleteOutcome, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimMutation,
-    ScimRepository,
+    ScimRepository, SqlRepository,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -336,8 +337,8 @@ async fn exercise_conditional_aux_deletes(repo: &AnyRepository) {
     );
 }
 
-async fn exercise_device_delete_update_interleaving(repo: Arc<AnyRepository>) {
-    let initial = device("racing-device", "corp");
+async fn exercise_device_delete_update_interleaving(repo: &Arc<AnyRepository>, id: &str) {
+    let initial = device(id, "corp");
     repo.upsert_scim_device(&initial).await.unwrap();
 
     let (condition_entered_tx, condition_entered_rx) = tokio::sync::oneshot::channel();
@@ -345,9 +346,10 @@ async fn exercise_device_delete_update_interleaving(repo: Arc<AnyRepository>) {
     let expected = initial.clone();
     let delete_repo = repo.clone();
     let delete_task = tokio::spawn(async move {
+        let id = expected.id.clone();
         delete_repo
             .delete_scim_device_if(
-                "racing-device",
+                &id,
                 Some("corp"),
                 Box::new(move |current| {
                     condition_entered_tx.send(current.clone()).unwrap();
@@ -376,9 +378,7 @@ async fn exercise_device_delete_update_interleaving(repo: Arc<AnyRepository>) {
         update_repo.upsert_scim_device(&updated).await.unwrap();
     });
     update_started_rx.await.unwrap();
-    // The start handshake ensures the update has polled its storage future.
-    // An unlocked check/delete lets it finish during this bounded pause; the
-    // atomic implementation keeps it pending until the condition is released.
+    // Give the competing update a bounded window to expose an unlocked delete.
     let update_before_release =
         tokio::time::timeout(Duration::from_secs(1), &mut update_task).await;
 
@@ -394,13 +394,14 @@ async fn exercise_device_delete_update_interleaving(repo: Arc<AnyRepository>) {
         "device update completed while the delete condition was held"
     );
     assert_eq!(
-        repo.get_scim_device("racing-device").await.unwrap(),
+        repo.get_scim_device(id).await.unwrap(),
         Some(expected_updated)
     );
+    assert!(repo.delete_scim_device(id, None).await.unwrap());
 }
 
-async fn exercise_subscription_delete_update_interleaving(repo: Arc<AnyRepository>) {
-    let initial = subscription("racing-sub", "corp");
+async fn exercise_subscription_delete_update_interleaving(repo: &Arc<AnyRepository>, id: &str) {
+    let initial = subscription(id, "corp");
     repo.upsert_scim_event_subscription(&initial).await.unwrap();
 
     let (condition_entered_tx, condition_entered_rx) = tokio::sync::oneshot::channel();
@@ -408,9 +409,10 @@ async fn exercise_subscription_delete_update_interleaving(repo: Arc<AnyRepositor
     let expected = initial.clone();
     let delete_repo = repo.clone();
     let delete_task = tokio::spawn(async move {
+        let id = expected.id.clone();
         delete_repo
             .delete_scim_event_subscription_if(
-                "racing-sub",
+                &id,
                 Some("corp"),
                 Box::new(move |current| {
                     condition_entered_tx.send(current.clone()).unwrap();
@@ -431,6 +433,7 @@ async fn exercise_subscription_delete_update_interleaving(repo: Arc<AnyRepositor
         callback_url: "https://events.example.com/newer".into(),
         ..initial
     };
+    let expected_updated = updated.clone();
     let update_repo = repo.clone();
     let (update_started_tx, update_started_rx) = tokio::sync::oneshot::channel();
     let mut update_task = tokio::spawn(async move {
@@ -441,9 +444,7 @@ async fn exercise_subscription_delete_update_interleaving(repo: Arc<AnyRepositor
             .unwrap();
     });
     update_started_rx.await.unwrap();
-    // The start handshake ensures the update has polled its storage future.
-    // An unlocked check/delete lets it finish during this bounded pause; the
-    // atomic implementation keeps it pending until the condition is released.
+    // Give the competing update a bounded window to expose an unlocked delete.
     let update_before_release =
         tokio::time::timeout(Duration::from_secs(1), &mut update_task).await;
 
@@ -457,18 +458,10 @@ async fn exercise_subscription_delete_update_interleaving(repo: Arc<AnyRepositor
         "subscription update completed while the delete condition was held"
     );
     assert_eq!(
-        repo.get_scim_event_subscription("racing-sub")
-            .await
-            .unwrap(),
-        Some(ScimEventSubscriptionRecord {
-            id: "racing-sub".into(),
-            realm_id: "corp".into(),
-            callback_url: "https://events.example.com/newer".into(),
-            event_types: vec!["user.created".into()],
-            enabled: true,
-            created_at: 1_000,
-        })
+        repo.get_scim_event_subscription(id).await.unwrap(),
+        Some(expected_updated)
     );
+    assert!(repo.delete_scim_event_subscription(id, None).await.unwrap());
 }
 
 // Hold the first callback while the second write starts, then let both finish.
@@ -542,8 +535,9 @@ macro_rules! exercise_update_race {
     }};
 }
 
-async fn exercise_conditional_updates(repo: &Arc<AnyRepository>) {
-    let initial = device("cas-device", "corp");
+async fn exercise_conditional_updates(repo: &Arc<AnyRepository>, prefix: &str) {
+    let device_id = format!("{prefix}cas-device");
+    let initial = device(&device_id, "corp");
     repo.create_scim_device(&initial).await.unwrap();
     let mut invalid = initial.clone();
     invalid.realm_id = "other".into();
@@ -560,8 +554,10 @@ async fn exercise_conditional_updates(repo: &Arc<AnyRepository>) {
         ..initial.clone()
     };
     exercise_update_race!(*repo, initial, next, mutate_scim_device, get_scim_device);
+    assert!(repo.delete_scim_device(&device_id, None).await.unwrap());
 
-    let initial = subscription("cas-subscription", "corp");
+    let sub_id = format!("{prefix}cas-subscription");
+    let initial = subscription(&sub_id, "corp");
     repo.create_scim_event_subscription(&initial).await.unwrap();
     for invalid in [
         ScimEventSubscriptionRecord {
@@ -569,7 +565,7 @@ async fn exercise_conditional_updates(repo: &Arc<AnyRepository>) {
             ..initial.clone()
         },
         ScimEventSubscriptionRecord {
-            id: "different".into(),
+            id: format!("{prefix}different"),
             ..initial.clone()
         },
     ] {
@@ -595,11 +591,16 @@ async fn exercise_conditional_updates(repo: &Arc<AnyRepository>) {
         mutate_scim_event_subscription,
         get_scim_event_subscription
     );
+    assert!(
+        repo.delete_scim_event_subscription(&sub_id, None)
+            .await
+            .unwrap()
+    );
 }
 
-async fn exercise_conditional_delete_update_interleavings(repo: Arc<AnyRepository>) {
-    exercise_device_delete_update_interleaving(repo.clone()).await;
-    exercise_subscription_delete_update_interleaving(repo).await;
+async fn exercise_conditional_delete_update_interleavings(repo: &Arc<AnyRepository>, prefix: &str) {
+    exercise_device_delete_update_interleaving(repo, &format!("{prefix}racing-device")).await;
+    exercise_subscription_delete_update_interleaving(repo, &format!("{prefix}racing-sub")).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -612,8 +613,8 @@ async fn file_scim_aux_deletes_preserve_realm_and_serialize_updates() {
     );
     exercise_aux_deletes(&repo).await;
     exercise_conditional_aux_deletes(&repo).await;
-    exercise_conditional_updates(&repo).await;
-    exercise_conditional_delete_update_interleavings(repo.clone()).await;
+    exercise_conditional_updates(&repo, "").await;
+    exercise_conditional_delete_update_interleavings(&repo, "").await;
     drop(repo);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -629,8 +630,8 @@ async fn sqlite_scim_aux_deletes_preserve_realm_and_serialize_updates() {
     );
     exercise_aux_deletes(&repo).await;
     exercise_conditional_aux_deletes(&repo).await;
-    exercise_conditional_updates(&repo).await;
-    exercise_conditional_delete_update_interleavings(repo.clone()).await;
+    exercise_conditional_updates(&repo, "").await;
+    exercise_conditional_delete_update_interleavings(&repo, "").await;
     let repo = match Arc::try_unwrap(repo) {
         Ok(repo) => repo,
         Err(_) => panic!("repository tasks remain after race tests"),
@@ -639,4 +640,30 @@ async fn sqlite_scim_aux_deletes_preserve_realm_and_serialize_updates() {
         repo.close().await;
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_scim_aux_mutations_serialize_updates() {
+    let url = match std::env::var("QID_TEST_POSTGRES_URL") {
+        Ok(url) => url,
+        Err(std::env::VarError::NotPresent) => {
+            eprintln!(
+                "skipping PostgreSQL SCIM auxiliary interleavings: QID_TEST_POSTGRES_URL is unset"
+            );
+            return;
+        }
+        Err(_) => panic!("QID_TEST_POSTGRES_URL must be valid Unicode"),
+    };
+    assert!(
+        url.starts_with("postgres://") || url.starts_with("postgresql://"),
+        "QID_TEST_POSTGRES_URL must be a PostgreSQL URL"
+    );
+    let sql = SqlRepository::connect(&url).await.unwrap();
+    sql.migrate().await.unwrap();
+    let repo = Arc::new(AnyRepository::Sql(sql.clone()));
+    let prefix = format!("qid-scim-aux-{}-", ulid::Ulid::new());
+    eprintln!("running live PostgreSQL SCIM auxiliary mutation interleavings");
+    exercise_conditional_updates(&repo, &prefix).await;
+    exercise_conditional_delete_update_interleavings(&repo, &prefix).await;
+    sql.close().await;
 }

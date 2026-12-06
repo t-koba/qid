@@ -22,6 +22,7 @@ pub use outbound::{
     plan_outbound_retry, plan_outbound_user_execution, plan_outbound_user_provisioning,
     render_outbound_user,
 };
+pub use response::negotiation::scim_auth_error_response;
 
 use axum::{
     Json, Router,

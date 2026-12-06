@@ -480,14 +480,18 @@ Groups accept optional string `externalId` on create, Bulk create, PUT and PATCH
 
 SCIM routes require a bearer token. Reads require `scim` or `scim.read`; writes
 require `scim` or `scim.write`. Users and Groups `/.search` endpoints are
-read-only POST operations and require the read scope. Malformed query values
-that fail SCIM query deserialization return HTTP 400 with the standard SCIM
-Error JSON envelope; its detail is generic and does not echo query text. POST,
-PUT, and PATCH requests require exactly one JSON `Content-Type`
-(`application/json` or `application/*+json`): a missing or unsupported media
-type returns HTTP 415, and duplicate or invalid header fields return HTTP 400,
-each with a SCIM Error JSON body. Invalid percent-encoded path parameters also
-return a generic HTTP 400 SCIM Error rather than Axum's plain-text rejection.
+read-only POST operations and require the read scope. Authorization failures
+return a SCIM Error (RFC 7644 §3.12) with generic detail, the original HTTP
+status, and any original `WWW-Authenticate` challenge.
+
+Malformed query values that fail SCIM query deserialization return HTTP 400
+with the standard SCIM Error JSON envelope; its detail is generic and does not
+echo query text. POST, PUT, and PATCH requests require exactly one JSON
+`Content-Type` (`application/json` or `application/*+json`). A missing or
+unsupported media type returns HTTP 415; duplicate or invalid header fields
+return HTTP 400. Both use the SCIM Error envelope. Invalid percent-encoded path
+parameters also return a generic HTTP 400 SCIM Error rather than Axum's
+plain-text rejection.
 Missing or realm-hidden resources return HTTP 404 with a generic SCIM Error
 detail that does not echo the requested identifier. Storage and internal errors
 from direct-resource lookups, User/Group writes, and collection reads return SCIM
@@ -502,9 +506,12 @@ SCIM JSON bodies, including discovery responses and SCIM Errors, default to
 `application/json`, request it in `Accept`. Both types support HTTP quality
 values and media ranges (`application/*` and `*/*`). The most specific matching
 range determines each type's quality; ties favor the more specific match, then
-`application/scim+json`. These responses include `Vary: Accept`. If neither
-representation is acceptable, the server returns HTTP 406 with a SCIM Error
-body in `application/scim+json`. Successful bodyless deletes are unaffected.
+`application/scim+json`. These responses include `Vary: Accept`. Authorization
+runs first: if `Accept` is absent or neither representation is acceptable, an
+authorization failure keeps its status and uses `application/scim+json`. Once
+authorized, a request for which neither representation is acceptable gets HTTP
+406 with a SCIM Error in `application/scim+json`. Successful bodyless deletes
+are unaffected.
 
 Discovery lookups return the same object as the corresponding collection entry.
 Use the schema URI exactly as advertised, encoded as one path segment (for

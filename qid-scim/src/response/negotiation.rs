@@ -31,6 +31,18 @@ pub(crate) async fn negotiate(request: Request, next: Next) -> Response {
     response
 }
 
+/// Render a rejection from the outer SCIM authorization boundary as a SCIM Error.
+/// Keep the original status and challenge headers, and fall back to SCIM JSON
+/// if negotiation fails rather than replacing the authorization result with 406.
+pub fn scim_auth_error_response(headers: &HeaderMap, mut response: Response) -> Response {
+    *response.body_mut() = scim_error(response.status(), "SCIM authorization failed").into_body();
+    set_representation(
+        &mut response,
+        preferred_media_type(headers).unwrap_or(SCIM_JSON),
+    );
+    response
+}
+
 fn not_acceptable() -> Response {
     let mut response = scim_error(
         StatusCode::NOT_ACCEPTABLE,

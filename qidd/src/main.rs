@@ -2,6 +2,7 @@ use anyhow::{Context, bail};
 use axum::{
     Json, Router,
     extract::{MatchedPath, State},
+    http::{HeaderMap, Method},
     middleware,
     response::{IntoResponse, Response},
     routing::get,
@@ -15,7 +16,7 @@ use qid_core::jwt::Signer;
 use qid_core::models::{Client, PolicyBundle};
 use qid_core::state::{SharedState, WorkloadCaMaterial};
 use qid_core::tenant::{RealmId, TenantId};
-use qid_core::{MemoryCache, QidResult, SharedCache};
+use qid_core::{MemoryCache, QidError, QidResult, SharedCache};
 use qid_crypto::jwk::{generate_eddsa, generate_es256};
 use qid_crypto::{
     KeyProtector, Keyring, PassphraseProtector, parse_encrypted_key, serialize_encrypted_key,
@@ -924,11 +925,7 @@ fn merge_optional_protocol_routes(
     app
 }
 
-fn scim_scope_denial(
-    method: &axum::http::Method,
-    path: &str,
-    scopes: &HashSet<&str>,
-) -> Option<&'static str> {
+fn scim_scope_denial(method: &Method, path: &str, scopes: &HashSet<&str>) -> Option<&'static str> {
     let has_scim = scopes.contains("scim");
     let path = path.trim_end_matches('/');
     // SearchRequest uses POST for a read; all other POST operations mutate.
@@ -952,54 +949,55 @@ async fn scim_resource_server_auth(
     State(state): State<AppState>,
     mut request: axum::http::Request<axum::body::Body>,
     next: middleware::Next,
-) -> Result<axum::response::Response, axum::response::Response> {
-    let method = request.method().clone();
-    let htu = format!(
-        "{}{}",
-        state.plan.public_base_url.trim_end_matches('/'),
-        request.uri().path()
-    );
-    let token = qid_oauth::endpoints::extract_bearer_token(request.headers())
-        .map_err(qid_http::error_response)?;
-    let decoded = qid_oauth::endpoints::decode_access_token(&state, token)
-        .await
-        .map_err(qid_http::error_response)?;
-    qid_oauth::endpoints::enforce_sender_constrained_access_token(
+) -> Response {
+    match authorize_scim_request(
         &state,
+        request.method(),
+        request.uri().path(),
         request.headers(),
-        &method,
-        &htu,
-        token,
-        &decoded,
     )
-    .map_err(qid_http::error_response)?;
+    .await
+    {
+        Ok(context) => {
+            request.extensions_mut().insert(context);
+            next.run(request).await
+        }
+        Err(error) => {
+            qid_scim::scim_auth_error_response(request.headers(), qid_http::error_response(error))
+        }
+    }
+}
+
+async fn authorize_scim_request(
+    state: &AppState,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> QidResult<qid_scim::ScimRequestContext> {
+    let htu = format!("{}{path}", state.plan.public_base_url.trim_end_matches('/'));
+    let token = qid_oauth::endpoints::extract_bearer_token(headers)?;
+    let decoded = qid_oauth::endpoints::decode_access_token(state, token).await?;
+    qid_oauth::endpoints::enforce_sender_constrained_access_token(
+        state, headers, method, &htu, token, &decoded,
+    )?;
     let realm = state
         .config
         .realms
         .iter()
         .find(|realm| realm.id == decoded.realm_id)
-        .ok_or_else(|| {
-            qid_http::error_response(qid_core::error::QidError::Unauthorized {
-                message: "SCIM token realm is not configured".to_string(),
-            })
+        .ok_or_else(|| QidError::Unauthorized {
+            message: "SCIM token realm is not configured".to_string(),
         })?;
     if !realm.protocols.scim.enabled {
-        return Err(qid_http::error_response(
-            qid_core::error::QidError::Unauthorized {
-                message: "SCIM is disabled for token realm".to_string(),
-            },
-        ));
+        return Err(QidError::Unauthorized {
+            message: "SCIM is disabled for token realm".to_string(),
+        });
     }
-    let scopes = decoded
-        .scope
-        .split_whitespace()
-        .collect::<std::collections::HashSet<_>>();
-    if let Some(message) = scim_scope_denial(&method, request.uri().path(), &scopes) {
-        return Err(qid_http::error_response(
-            qid_core::error::QidError::Unauthorized {
-                message: message.to_string(),
-            },
-        ));
+    let scopes = decoded.scope.split_whitespace().collect::<HashSet<_>>();
+    if let Some(message) = scim_scope_denial(method, path, &scopes) {
+        return Err(QidError::Unauthorized {
+            message: message.to_string(),
+        });
     }
     let bound_resource_server = realm.protocols.oauth.resource_servers.iter().any(|server| {
         let scope_allowed = server
@@ -1017,18 +1015,13 @@ async fn scim_resource_server_auth(
                     .any(|resource| server.resources.iter().any(|allowed| allowed == resource)))
     });
     if !bound_resource_server {
-        return Err(qid_http::error_response(
-            qid_core::error::QidError::Unauthorized {
-                message: "SCIM token is not bound to a configured SCIM resource server".to_string(),
-            },
-        ));
-    }
-    request
-        .extensions_mut()
-        .insert(qid_scim::ScimRequestContext {
-            realm_id: decoded.realm_id,
+        return Err(QidError::Unauthorized {
+            message: "SCIM token is not bound to a configured SCIM resource server".to_string(),
         });
-    Ok(next.run(request).await)
+    }
+    Ok(qid_scim::ScimRequestContext {
+        realm_id: decoded.realm_id,
+    })
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1912,6 +1905,138 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn scim_auth_rejections_use_scim_errors_before_accept_or_body_validation() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode, header},
+        };
+        use qid_core::models::{AccessToken, TokenFormat};
+        use qid_oauth::endpoints::encode_opaque_access_token;
+        use tower::ServiceExt;
+
+        let mut config = minimal_config();
+        let realm = &mut config.realms[0];
+        realm.protocols.scim.enabled = true;
+        realm.protocols.scim.cursor_secret = Some("0123456789abcdef0123456789abcdef".into());
+        realm.protocols.oauth.resource_servers = vec![
+            serde_json::from_value(json!({
+                "audience": "scim-api",
+                "scopes": ["scim.read", "scim.write"],
+            }))
+            .unwrap(),
+        ];
+
+        let (_state_dir, repo) = test_repo("scim-auth-error").await;
+        let now = qid_core::util::now_seconds();
+        repo.create_access_token(&AccessToken {
+            jti: "read-only".into(),
+            family_id: None,
+            user_id: "test-user".into(),
+            client_id: "test-client".into(),
+            realm_id: realm.id.clone(),
+            pairwise_subject: None,
+            scopes: vec!["scim.read".into()],
+            audience: vec!["scim-api".into()],
+            resource: Vec::new(),
+            authorization_details: None,
+            cnf: None,
+            auth_time: None,
+            acr: None,
+            amr: Vec::new(),
+            nonce: None,
+            sender_constraint: None,
+            token_format: TokenFormat::Opaque,
+            expires_at: now + 60,
+            revoked: false,
+            issued_at: now,
+        })
+        .await
+        .unwrap();
+        let signer = Arc::new(qid_crypto::LocalSigner::from_secret("test", b"test-secret"));
+        let state = Arc::new(SharedState::new(config.clone(), repo, signer, json!({})).unwrap());
+        let app = merge_optional_protocol_routes(Router::new(), &config, &state).with_state(state);
+
+        let unknown_bearer = format!("Bearer {}", encode_opaque_access_token("unknown"));
+        let read_bearer = format!("Bearer {}", encode_opaque_access_token("read-only"));
+        for (credential, accept, media_type, status, challenge_detail) in [
+            (
+                None,
+                Some("text/html"),
+                "application/scim+json",
+                StatusCode::UNAUTHORIZED,
+                Some("bearer access token is required"),
+            ),
+            (
+                Some(unknown_bearer.as_str()),
+                None,
+                "application/scim+json",
+                StatusCode::UNAUTHORIZED,
+                Some("token not found"),
+            ),
+            (
+                Some("Bearer malformed"),
+                Some("application/scim+json"),
+                "application/scim+json",
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
+            (
+                Some(read_bearer.as_str()),
+                Some("application/scim+json;q=0.5, application/json"),
+                "application/json",
+                StatusCode::UNAUTHORIZED,
+                Some("SCIM write requests require scim.write scope"),
+            ),
+        ] {
+            let mut request = Request::post("/scim/v2/Users");
+            if let Some(credential) = credential {
+                request = request.header(header::AUTHORIZATION, credential);
+            }
+            if let Some(accept) = accept {
+                request = request.header(header::ACCEPT, accept);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], media_type);
+            assert_eq!(response.headers()[header::VARY], "Accept");
+            let expected_challenge = challenge_detail.map(|message| {
+                qid_http::error_response(QidError::Unauthorized {
+                    message: message.into(),
+                })
+                .headers()[header::WWW_AUTHENTICATE]
+                    .clone()
+            });
+            assert_eq!(
+                response.headers().get(header::WWW_AUTHENTICATE),
+                expected_challenge.as_ref()
+            );
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(
+                body,
+                json!({
+                    "schemas": ["urn:ietf:params:scim:api:messages:2.0:Error"],
+                    "status": status.as_str(),
+                    "detail": "SCIM authorization failed",
+                })
+            );
+        }
+
+        let authorized_read = Request::get("/scim/v2/Users")
+            .header(header::AUTHORIZATION, read_bearer)
+            .header(header::ACCEPT, "text/html")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(authorized_read).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
     }
 
     fn configure_policy_bundle(config: &mut QidConfig, state_dir: &Path, mode: &str) {

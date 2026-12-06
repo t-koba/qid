@@ -22,6 +22,20 @@ use crate::{
     inbound::{custom::Projection, enterprise},
 };
 
+pub(crate) fn list_response_body(
+    total: usize,
+    offset: usize,
+    resources: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"],
+        "totalResults": total,
+        "startIndex": offset + 1,
+        "itemsPerPage": resources.len(),
+        "Resources": resources
+    })
+}
+
 /// RFC 9865 §4.2 opaque pagination cursor. The cursor encodes the
 /// index of the next page and a fingerprint of the collection, resolved
 /// realm, and filter. The cursor is HMAC-signed to prevent tampering.

@@ -268,6 +268,28 @@ fn filtered_page<'a, T: Clone + 'a>(
     (total, page)
 }
 
+fn aux_scim_page<'a, T: AuxScimRow + 'a>(
+    rows: impl Iterator<Item = &'a T>,
+    realm: &RealmId,
+    offset: usize,
+    limit: usize,
+) -> (usize, Vec<T>) {
+    let rows = rows.filter(|row| row.identity().1 == realm.as_str());
+    if limit == 0 {
+        return (rows.count(), Vec::new());
+    }
+    let mut rows: Vec<_> = rows.collect();
+    let total = rows.len();
+    if offset >= total {
+        return (total, Vec::new());
+    }
+    rows.sort_unstable_by(|a, b| a.identity().0.cmp(b.identity().0));
+    (
+        total,
+        rows.into_iter().skip(offset).take(limit).cloned().collect(),
+    )
+}
+
 #[async_trait]
 impl ScimRepository for FileRepository {
     async fn get_hr_receipt(
@@ -682,16 +704,19 @@ impl ScimRepository for FileRepository {
         Ok(self.map_get(|store| store.scim_devices.get(id)).await)
     }
 
-    async fn list_scim_devices(&self, realm_id: &RealmId) -> QidResult<Vec<ScimDeviceRecord>> {
+    async fn list_scim_devices_page(
+        &self,
+        realm_id: &RealmId,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimDeviceRecord>)> {
         let store = self.store.read().await;
-        let mut devices: Vec<_> = store
-            .scim_devices
-            .values()
-            .filter(|device| device.realm_id == realm_id.0)
-            .cloned()
-            .collect();
-        devices.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(devices)
+        Ok(aux_scim_page(
+            store.scim_devices.values(),
+            realm_id,
+            offset,
+            limit,
+        ))
     }
 
     async fn delete_scim_device(&self, id: &str, realm: Option<&str>) -> QidResult<bool> {
@@ -756,19 +781,19 @@ impl ScimRepository for FileRepository {
         Ok(store.scim_event_subscriptions.get(id).cloned())
     }
 
-    async fn list_scim_event_subscriptions(
+    async fn list_scim_event_subscriptions_page(
         &self,
         realm_id: &RealmId,
-    ) -> QidResult<Vec<ScimEventSubscriptionRecord>> {
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimEventSubscriptionRecord>)> {
         let store = self.store.read().await;
-        let mut subscriptions: Vec<_> = store
-            .scim_event_subscriptions
-            .values()
-            .filter(|subscription| subscription.realm_id == realm_id.0)
-            .cloned()
-            .collect();
-        subscriptions.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(subscriptions)
+        Ok(aux_scim_page(
+            store.scim_event_subscriptions.values(),
+            realm_id,
+            offset,
+            limit,
+        ))
     }
 
     async fn delete_scim_event_subscription(

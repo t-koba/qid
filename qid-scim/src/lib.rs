@@ -211,15 +211,6 @@ fn scim_path(base_path: &str, suffix: &str) -> String {
     format!("{base_path}{suffix}")
 }
 
-fn auxiliary_list_query(
-    query: Result<
-        axum::extract::Query<inbound::AuxiliaryListQuery>,
-        axum::extract::rejection::QueryRejection,
-    >,
-) -> Option<inbound::AuxiliaryListQuery> {
-    query.ok().map(|axum::extract::Query(query)| query)
-}
-
 fn malformed_auxiliary_query_response() -> Response {
     response::scim_error(
         StatusCode::BAD_REQUEST,
@@ -236,12 +227,17 @@ async fn list_devices<R: Repository>(
         axum::extract::rejection::QueryRejection,
     >,
 ) -> impl IntoResponse {
-    let Some(query) = auxiliary_list_query(query) else {
+    let Some(query) = inbound::scim_query(query) else {
         return malformed_auxiliary_query_response();
     };
+    let (offset, limit) = query.page();
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm);
-    let devices = match state.repo.list_scim_devices(&RealmId(realm)).await {
-        Ok(devices) => devices,
+    let (total, devices) = match state
+        .repo
+        .list_scim_devices_page(&RealmId(realm), offset, limit)
+        .await
+    {
+        Ok(page) => page,
         Err(error) => return inbound::scim_backend_error(error),
     };
     let resources: Vec<_> = devices
@@ -251,12 +247,7 @@ async fn list_devices<R: Repository>(
             scim_device_response(&record, &location).1
         })
         .collect();
-    Json(serde_json::json!({
-        "schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"],
-        "totalResults": resources.len(),
-        "Resources": resources
-    }))
-    .into_response()
+    Json(response::list_response_body(total, offset, resources)).into_response()
 }
 
 async fn create_device<R: Repository>(
@@ -421,16 +412,17 @@ async fn list_event_subscriptions<R: Repository>(
         axum::extract::rejection::QueryRejection,
     >,
 ) -> impl IntoResponse {
-    let Some(query) = auxiliary_list_query(query) else {
+    let Some(query) = inbound::scim_query(query) else {
         return malformed_auxiliary_query_response();
     };
+    let (offset, limit) = query.page();
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm);
-    let subs = match state
+    let (total, subs) = match state
         .repo
-        .list_scim_event_subscriptions(&RealmId(realm))
+        .list_scim_event_subscriptions_page(&RealmId(realm), offset, limit)
         .await
     {
-        Ok(subs) => subs,
+        Ok(page) => page,
         Err(error) => return inbound::scim_backend_error(error),
     };
     let resources: Vec<_> = subs
@@ -440,12 +432,7 @@ async fn list_event_subscriptions<R: Repository>(
             event_subscription_response(&record, &location).1
         })
         .collect();
-    Json(serde_json::json!({
-        "schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"],
-        "totalResults": resources.len(),
-        "Resources": resources
-    }))
-    .into_response()
+    Json(response::list_response_body(total, offset, resources)).into_response()
 }
 
 async fn create_event_subscription<R: Repository>(

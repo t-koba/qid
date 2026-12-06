@@ -858,7 +858,18 @@ pub trait ScimRepository: Send + Sync + 'static {
     /// realm must atomically return `QidError::Conflict` without changing the record.
     async fn upsert_scim_device(&self, device: &ScimDeviceRecord) -> QidResult<()>;
     async fn get_scim_device(&self, id: &str) -> QidResult<Option<ScimDeviceRecord>>;
-    async fn list_scim_devices(&self, realm_id: &RealmId) -> QidResult<Vec<ScimDeviceRecord>>;
+    async fn list_scim_devices(&self, realm_id: &RealmId) -> QidResult<Vec<ScimDeviceRecord>> {
+        self.list_scim_devices_page(realm_id, 0, usize::MAX)
+            .await
+            .map(|(_, rows)| rows)
+    }
+    /// Return the exact realm total and one ID-ordered page from the same view.
+    async fn list_scim_devices_page(
+        &self,
+        realm_id: &RealmId,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimDeviceRecord>)>;
     /// Apply a mutation to the existing row, as in `mutate_scim_user`,
     /// preserving ID, realm, and any server-owned creation timestamp.
     async fn mutate_scim_device(
@@ -898,7 +909,18 @@ pub trait ScimRepository: Send + Sync + 'static {
     async fn list_scim_event_subscriptions(
         &self,
         realm_id: &RealmId,
-    ) -> QidResult<Vec<ScimEventSubscriptionRecord>>;
+    ) -> QidResult<Vec<ScimEventSubscriptionRecord>> {
+        self.list_scim_event_subscriptions_page(realm_id, 0, usize::MAX)
+            .await
+            .map(|(_, rows)| rows)
+    }
+    /// Return the exact realm total and one ID-ordered page from the same view.
+    async fn list_scim_event_subscriptions_page(
+        &self,
+        realm_id: &RealmId,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimEventSubscriptionRecord>)>;
     /// Apply a mutation to the existing row, as in `mutate_scim_user`,
     /// preserving ID, realm, and any server-owned creation timestamp.
     async fn mutate_scim_event_subscription(

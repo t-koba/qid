@@ -88,6 +88,16 @@ fn write_filter<F>(
     }
 }
 
+fn scim_filter<F>(
+    filter: &ScimListFilter<F>,
+    predicate: impl Fn(&F, &mut FilterArguments) -> String,
+) -> (String, FilterArguments) {
+    let mut sql = String::new();
+    let mut args = FilterArguments::default();
+    write_filter(&mut sql, filter, &mut |atom| predicate(atom, &mut args));
+    (sql, args)
+}
+
 #[derive(Clone, Copy)]
 enum CustomProjection {
     Equality,
@@ -532,11 +542,10 @@ impl SqlRepository {
         format!("{prefix} {direction}, {column} {direction}, id COLLATE {id_collation} ASC")
     }
 
-    async fn filtered_scim_page<Row, T, F>(
+    async fn scim_page<Row, T>(
         &self,
         (source, order): (&str, &str),
-        filters: Option<&ScimListFilter<F>>,
-        predicate: impl Fn(&F, &mut FilterArguments) -> String,
+        filter: Option<(String, FilterArguments)>,
         realm: &RealmId,
         offset: usize,
         limit: usize,
@@ -547,11 +556,13 @@ impl SqlRepository {
         // The source and predicates come only from backend constants and typed
         // fields. All request values are bound separately.
         let mut scope = format!("FROM {source} WHERE realm_id = $1");
-        let mut args = FilterArguments::default();
-        if let Some(filters) = filters {
+        let args = if let Some((predicate, args)) = filter {
             scope.push_str(" AND ");
-            write_filter(&mut scope, filters, &mut |atom| predicate(atom, &mut args));
-        }
+            scope.push_str(&predicate);
+            args
+        } else {
+            FilterArguments::default()
+        };
         // Both queries must see the same snapshot, as when paging one list in memory.
         let mut tx = self
             .pool
@@ -1220,10 +1231,11 @@ impl ScimRepository for SqlRepository {
                 self.scim_string_order("external_id_sort_key", descending, true)
             }
         };
-        self.filtered_scim_page::<ScimUserRow, _, _>(
+        self.scim_page::<ScimUserRow, _>(
             ("scim_users", &order),
-            filter,
-            |filter, args| self.scim_user_predicate(filter, args),
+            filter.map(|filter| {
+                scim_filter(filter, |atom, args| self.scim_user_predicate(atom, args))
+            }),
             realm_id,
             offset,
             limit,
@@ -1351,10 +1363,11 @@ impl ScimRepository for SqlRepository {
                 self.scim_string_order("external_id_sort_key", descending, true)
             }
         };
-        self.filtered_scim_page::<ScimGroupRow, _, _>(
+        self.scim_page::<ScimGroupRow, _>(
             ("scim_groups", &order),
-            filter,
-            |filter, args| self.scim_group_predicate(filter, args),
+            filter.map(|filter| {
+                scim_filter(filter, |atom, args| self.scim_group_predicate(atom, args))
+            }),
             realm_id,
             offset,
             limit,
@@ -1471,6 +1484,22 @@ impl ScimRepository for SqlRepository {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
+    async fn list_scim_devices_page(
+        &self,
+        realm_id: &RealmId,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimDeviceRecord>)> {
+        self.scim_page::<ScimDeviceRow, _>(
+            ("scim_devices", "id ASC"),
+            None,
+            realm_id,
+            offset,
+            limit,
+        )
+        .await
+    }
+
     async fn delete_scim_device(&self, id: &str, realm: Option<&str>) -> QidResult<bool> {
         let result = sqlx::query(
             "DELETE FROM scim_devices WHERE id = $1 AND realm_id = COALESCE($2, realm_id)",
@@ -1545,6 +1574,22 @@ impl ScimRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    async fn list_scim_event_subscriptions_page(
+        &self,
+        realm_id: &RealmId,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimEventSubscriptionRecord>)> {
+        self.scim_page::<ScimEventSubscriptionRow, _>(
+            ("scim_event_subscriptions", "id ASC"),
+            None,
+            realm_id,
+            offset,
+            limit,
+        )
+        .await
     }
 
     async fn delete_scim_event_subscription(

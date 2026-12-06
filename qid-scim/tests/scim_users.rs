@@ -9266,98 +9266,89 @@ async fn scim_device_create_uses_a_supplied_id() {
     assert!(created.get(DEVICE_EXTENSION_SCHEMA).is_none());
 }
 
-#[tokio::test]
-async fn scim_auxiliary_collection_queries_are_strict_and_realm_scoped() {
-    let app = setup().await;
-    for (path, body) in [
+async fn exercise_auxiliary_collection_pagination(app: &Router) {
+    use serde_json::json;
+
+    for (path, template) in [
         (
             "/scim/v2/Devices",
-            r#"{"realm":"corp","id":"corp-device","active":true,"displayName":"Corp device"}"#,
-        ),
-        (
-            "/scim/v2/Devices",
-            r#"{"realm":"other","id":"other-device","active":true,"displayName":"Other device"}"#,
+            json!({"active": true, "displayName": "Lab device"}),
         ),
         (
             "/scim/v2/EventSubscriptions",
-            r#"{"realm":"corp","id":"corp-sub","callback":"https://events.example.com/hook","eventTypes":["user.created"]}"#,
-        ),
-        (
-            "/scim/v2/EventSubscriptions",
-            r#"{"realm":"other","id":"other-sub","callback":"https://events.example.com/hook","eventTypes":["user.created"]}"#,
+            json!({"callback": "https://events.example.com/hook", "eventTypes": ["user.created"]}),
         ),
     ] {
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri(path)
-            .header("Content-Type", "application/json")
-            .body(Body::from(body))
-            .unwrap();
-        let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::CREATED);
-    }
+        // Reverse insertion order and mix realms so neither insertion order
+        // nor the offset of a row in the unscoped collection gives the page.
+        for (realm, id) in std::iter::once(("other", "000-other".to_owned()))
+            .chain((0..201).rev().map(|i| ("corp", format!("{i:03}"))))
+        {
+            let mut body = template.clone();
+            body["id"] = json!(id);
+            body["realm"] = json!(realm);
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post(path)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED, "{path}: {id}");
+        }
 
-    for (path, corp_id, other_id) in [
-        ("/scim/v2/Devices", "corp-device", "other-device"),
-        ("/scim/v2/EventSubscriptions", "corp-sub", "other-sub"),
-    ] {
-        let default_request = Request::builder()
-            .method(Method::GET)
-            .uri(path)
-            .body(Body::empty())
-            .unwrap();
-        let default_response = app.clone().oneshot(default_request).await.unwrap();
-        assert_eq!(default_response.status(), StatusCode::OK);
-        let default_list = response_json(default_response).await;
-        assert_eq!(default_list["totalResults"], 1);
-        assert_eq!(default_list["Resources"][0]["id"], corp_id);
-        let listed_version = default_list["Resources"][0]["meta"]["version"]
-            .as_str()
-            .unwrap();
-        let item_response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri(format!("{path}/{corp_id}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(item_response.status(), StatusCode::OK);
-        assert_eq!(item_response.headers()[ETAG], listed_version);
+        for (query, start_index, expected_ids) in [
+            ("", 1, 0..100),
+            ("?startIndex=2&count=2", 2, 1..3),
+            ("?startIndex=201&count=2", 201, 200..201),
+            ("?startIndex=2&count=0", 2, 0..0),
+            ("?startIndex=-2&count=1", 1, 0..1),
+            ("?startIndex=0&count=-2", 1, 0..0),
+            ("?count=1000", 1, 0..200),
+            ("?startIndex=202", 202, 0..0),
+        ] {
+            let uri = format!("{path}{query}");
+            let page = get_json(app, &uri, None).await;
+            let resources = page["Resources"].as_array().unwrap();
+            assert_eq!(
+                page,
+                json!({
+                    "schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"],
+                    "totalResults": 201,
+                    "startIndex": start_index,
+                    "itemsPerPage": expected_ids.len(),
+                    "Resources": resources,
+                }),
+                "{uri}"
+            );
+            assert_eq!(
+                resources
+                    .iter()
+                    .map(|row| row["id"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                expected_ids.map(|i| format!("{i:03}")).collect::<Vec<_>>(),
+                "{uri}"
+            );
+        }
 
-        let other_request = Request::builder()
-            .method(Method::GET)
-            .uri(format!("{path}?realm=other"))
-            .body(Body::empty())
-            .unwrap();
-        let other_response = app.clone().oneshot(other_request).await.unwrap();
-        assert_eq!(other_response.status(), StatusCode::OK);
-        let other_list = response_json(other_response).await;
-        assert_eq!(other_list["totalResults"], 1);
-        assert_eq!(other_list["Resources"][0]["id"], other_id);
-
-        let context_request = Request::builder()
-            .method(Method::GET)
-            .uri(format!("{path}?realm=other"))
-            .extension(qid_scim::ScimRequestContext {
-                realm_id: "corp".into(),
-            })
-            .body(Body::empty())
-            .unwrap();
-        let context_response = app.clone().oneshot(context_request).await.unwrap();
-        assert_eq!(context_response.status(), StatusCode::OK);
-        let context_list = response_json(context_response).await;
-        assert_eq!(context_list["Resources"][0]["id"], corp_id);
+        let scoped_query = format!("{path}?realm=other&count=1");
+        let other = get_json(app, &scoped_query, None).await;
+        assert_eq!(other["totalResults"], 1);
+        assert_eq!(other["Resources"][0]["id"], "000-other");
+        let corp = get_json(app, &scoped_query, Some("corp")).await;
+        assert_eq!(corp["totalResults"], 201);
+        // Paging keeps the same resource representation, including meta.version
+        // and meta.location, as an item GET.
+        let item = get_json(app, &format!("{path}/000"), Some("corp")).await;
+        assert_eq!(corp["Resources"], json!([item]));
 
         let hidden_item = app
             .clone()
             .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri(format!("{path}/{other_id}"))
+                Request::get(format!("{path}/000-other"))
                     .extension(qid_scim::ScimRequestContext {
                         realm_id: "corp".into(),
                     })
@@ -9368,8 +9359,7 @@ async fn scim_auxiliary_collection_queries_are_strict_and_realm_scoped() {
             .await
             .unwrap();
         assert_eq!(hidden_item.status(), StatusCode::NOT_FOUND);
-        let hidden_error = response_json(hidden_item).await;
-        assert_eq!(hidden_error["status"], "404");
+        assert_eq!(response_json(hidden_item).await["status"], "404");
 
         for query in [
             "realm%5B%5D=other",
@@ -9378,29 +9368,46 @@ async fn scim_auxiliary_collection_queries_are_strict_and_realm_scoped() {
             "realm=corp&realm=other",
             "Realm=other",
             "filter=displayName%20eq%20%22Other%20device%22",
-            "count=1",
+            "sortBy=id",
             "cursor=opaque",
+            "start_index=2",
+            "startIndex=1.5",
+            "count=-2.5",
+            "count=1&count=2",
+            "count%5B%5D=1",
         ] {
-            let malformed_request = Request::builder()
-                .method(Method::GET)
-                .uri(format!("{path}?{query}"))
-                .body(Body::empty())
+            let uri = format!("{path}?{query}");
+            let response = app
+                .clone()
+                .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+                .await
                 .unwrap();
-            let malformed_response = app.clone().oneshot(malformed_request).await.unwrap();
-            assert_eq!(
-                malformed_response.status(),
-                StatusCode::BAD_REQUEST,
-                "unsupported collection query must fail: {path}?{query}"
-            );
-            let error = response_json(malformed_response).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+            let error = response_json(response).await;
             assert_eq!(
                 error["schemas"],
-                serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+                json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
             );
             assert_eq!(error["status"], "400");
-            assert_eq!(error["detail"], "Malformed SCIM collection query parameter");
         }
     }
+}
+
+#[tokio::test]
+async fn scim_auxiliary_collection_pagination_on_file() {
+    let (app, repo, path) = setup_with_store().await;
+    exercise_auxiliary_collection_pagination(&app).await;
+    drop((app, repo));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn scim_auxiliary_collection_pagination_on_sqlite() {
+    let db = SqliteTestDb::setup().await;
+    let app = test_app(db.repo.clone());
+    exercise_auxiliary_collection_pagination(&app).await;
+    drop(app);
+    db.cleanup().await;
 }
 
 #[tokio::test]

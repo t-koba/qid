@@ -1,7 +1,7 @@
-//! Shared SearchRequest, pagination, and list responses for Users and Groups.
+//! SCIM index pagination and Users/Groups search, sorting, and cursors.
 use super::custom::Projection;
 use super::{ListQuery, MAX_LIST_RESULTS, default_realm, users::scim_cursor_secret};
-use crate::response::{cursor_scope_fingerprint, decode_cursor, encode_cursor};
+use crate::response::{cursor_scope_fingerprint, decode_cursor, encode_cursor, list_response_body};
 use axum::Json;
 use axum::response::{IntoResponse, Response};
 use qid_core::{
@@ -235,6 +235,14 @@ impl SortQuery {
     }
 }
 
+/// Resolve the protocol's one-based index to a storage offset and bounded limit.
+pub(super) fn index_page(start_index: Option<usize>, count: Option<usize>) -> (usize, usize) {
+    (
+        start_index.unwrap_or(1).saturating_sub(1),
+        count.unwrap_or(100).min(MAX_LIST_RESULTS),
+    )
+}
+
 pub(super) struct Pagination {
     pub start: usize,
     pub count: usize,
@@ -261,10 +269,7 @@ impl Pagination {
             })?;
             (cursor.start, cursor.count.min(MAX_LIST_RESULTS))
         } else {
-            (
-                query.start_index.unwrap_or(1).saturating_sub(1),
-                query.count.unwrap_or(100).min(MAX_LIST_RESULTS),
-            )
+            index_page(query.start_index, query.count)
         };
         Ok(Self {
             start,
@@ -275,13 +280,7 @@ impl Pagination {
     }
 
     pub fn response(self, total: usize, resources: Vec<Value>) -> Response {
-        let mut body = serde_json::json!({
-            "schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"],
-            "totalResults": total,
-            "startIndex": self.start + 1,
-            "itemsPerPage": resources.len(),
-            "Resources": resources
-        });
+        let mut body = list_response_body(total, self.start, resources);
         let next = self.start.checked_add(self.count);
         if self.count > 0
             && let Some(next) = next

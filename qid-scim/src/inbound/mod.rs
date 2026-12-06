@@ -159,6 +159,20 @@ pub(crate) fn realm_opt(
 pub(crate) struct AuxiliaryListQuery {
     #[serde(default = "default_realm")]
     pub(crate) realm: String,
+    #[serde(
+        default,
+        rename = "startIndex",
+        deserialize_with = "list::query_page_integer"
+    )]
+    start_index: Option<usize>,
+    #[serde(default, deserialize_with = "list::query_page_integer")]
+    count: Option<usize>,
+}
+
+impl AuxiliaryListQuery {
+    pub(crate) fn page(&self) -> (usize, usize) {
+        list::index_page(self.start_index, self.count)
+    }
 }
 
 #[derive(Debug, Deserialize)]

@@ -1027,7 +1027,17 @@ precedence; supplied server-owned `id` and `meta` fields are ignored.
 
 Device and EventSubscription POSTs are create-only and return `201 Created` for a new ID. IDs are unique across realms within each resource type. Reusing an existing ID, even in the authenticated realm, returns a SCIM `409 Conflict` with `scimType: uniqueness` and leaves the existing resource unchanged. The authenticated context, not a supplied body realm, determines ownership.
 
-Device and EventSubscription collection GETs accept only the exact optional `realm` query key; filtering, pagination, cursors, malformed keys and other parameters return a SCIM Error with HTTP `400` instead of being ignored. Device and EventSubscription writes accept only the implemented attribute names; any other name is rejected with `400` instead of being dropped.
+Device and EventSubscription collection GETs accept only `realm`, `startIndex`,
+and `count`. Results are ordered by ID within the resolved realm; an authenticated
+realm takes precedence over the query parameter. `startIndex` defaults to 1 and
+values below 1 select the first result. `count` defaults to 100 and is capped at
+200. Zero or negative `count` returns an empty page with the full realm total.
+The SCIM ListResponse includes `schemas`, `totalResults`, `startIndex`,
+`itemsPerPage`, and `Resources`. Filtering, sorting, cursors, malformed values,
+and unsupported query keys return a SCIM Error with HTTP `400`.
+
+Device and EventSubscription writes accept only the implemented attribute names;
+any other name is rejected with `400` instead of being dropped.
 
 The Device resource advertises the implemented RFC 9944 core subset: required, mutable `active`, optional mutable `displayName` and `mudUrl`, and the common SCIM `externalId`. This SCIM `active` value is provisioning data only; it is not bound to QID authentication-device records or access enforcement. The resource does not advertise the read-only `groups` attribute or RFC 9944 protocol-specific extensions because they are not implemented. QID's optional `https://github.com/t-koba/qid/scim/schemas/DeviceMetadata` extension carries the existing `manufacturer`, `model`, `os`, `osVersion` and `lastSeen` values; those fields are not claimed as an RFC 9944 extension. `POST <base>/Devices` takes required `active`, optional `id` (the server assigns one when it is omitted), `externalId`, `displayName`, `mudUrl`, the optional QID metadata extension, and the `realm` scoping attribute the User and Group writes share. Responses include only set optional attributes; `active` is always returned, and the QID extension schema is listed only when at least one metadata attribute is present.
 

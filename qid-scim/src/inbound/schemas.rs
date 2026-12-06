@@ -76,7 +76,10 @@ fn mutable_default_attr(name: &str, ty: &str, required: bool, case_exact: Option
 /// A server-owned attribute: it is returned to clients, and a value supplied
 /// in a request is accepted and ignored.
 fn read_only_attr(name: &str, ty: &str, multi: bool, required: bool) -> Value {
-    json!({"name": name, "type": ty, "multiValued": multi, "required": required, "readOnly": true})
+    let mut definition = attr(name, ty, multi, required);
+    definition["mutability"] = "readOnly".into();
+    definition["returned"] = "default".into();
+    definition
 }
 
 /// The advertised `name` subattributes and their JSON types. This table owns

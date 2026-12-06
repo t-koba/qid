@@ -293,6 +293,7 @@ fn schema_definitions(
             let value = &mut members["subAttributes"][0];
             value["caseExact"] = false.into();
             value["mutability"] = "immutable".into();
+            members["subAttributes"][1]["canonicalValues"] = json!(["User", "Group", "Device"]);
             json!([
                 filter_string_attr("externalId", false, true),
                 filter_string_attr("displayName", true, false),

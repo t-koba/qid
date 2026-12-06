@@ -4401,7 +4401,10 @@ async fn scim_schema_discovery_advertises_only_supported_schemas() {
                 "name": "value", "type": "string", "multiValued": false, "required": false,
                 "caseExact": false, "mutability": "immutable"
             },
-            {"name": "type", "type": "string", "multiValued": false, "required": false}
+            {
+                "name": "type", "type": "string", "multiValued": false, "required": false,
+                "canonicalValues": ["User", "Group", "Device"]
+            }
         ])
     );
 }

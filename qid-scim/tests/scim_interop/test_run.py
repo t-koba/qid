@@ -195,7 +195,15 @@ class ResultAccountingTests(unittest.TestCase):
             )
         return exit_code, output.getvalue()
 
-    def test_discovery_pass_with_skipped_user_and_group_crud_fails(self):
+    @staticmethod
+    def complete_crud_results():
+        return [
+            result(resource_type, Outcome.PASSED, {f"crud:{operation}"})
+            for resource_type in _RUNNER.RESOURCE_TYPES
+            for operation in _RUNNER.CRUD_OPERATIONS
+        ]
+
+    def test_discovery_and_skips_do_not_satisfy_crud_coverage(self):
         results = [
             result(None, Outcome.PASSED, {"discovery"}),
             result("User", Outcome.SKIPPED, {"crud:create"}),
@@ -205,40 +213,67 @@ class ResultAccountingTests(unittest.TestCase):
         exit_code, output = self.run_with_results(results)
 
         self.assertEqual(exit_code, 1)
-        self.assertIn("no passed CRUD check for resource type(s): Group, User", output)
+        self.assertIn("User:create", output)
+        self.assertIn("Group:delete", output)
 
-    def test_passed_crud_check_for_each_resource_succeeds(self):
-        results = [
-            result("User", Outcome.PASSED, {"crud:create"}),
-            result("Group", Outcome.PASSED, {"crud:read"}),
-        ]
-
-        exit_code, output = self.run_with_results(results)
+    def test_all_user_and_group_crud_operations_succeed(self):
+        exit_code, output = self.run_with_results(self.complete_crud_results())
 
         self.assertEqual(exit_code, 0)
-        self.assertIn("CRUD coverage=['Group', 'User']", output)
+        self.assertIn("CRUD coverage={'User':", output)
+        self.assertIn("'Group':", output)
+        self.assertNotIn("no passed CRUD check", output)
 
-    def test_partial_resource_coverage_fails(self):
-        results = [
-            result("User", Outcome.PASSED, {"crud:create"}),
-            result("Group", Outcome.SKIPPED, {"crud:read"}),
-        ]
-
-        exit_code, output = self.run_with_results(results)
-
-        self.assertEqual(exit_code, 1)
-        self.assertIn("resource type(s): Group", output)
-
-    def test_any_failed_result_still_fails(self):
-        results = [
-            result("User", Outcome.PASSED, {"crud:create"}),
-            result("Group", Outcome.PASSED, {"crud:read"}),
-            result("User", Outcome.FAILED, {"crud:update"}),
-        ]
+    def test_nested_crud_tag_counts_for_its_operation(self):
+        results = self.complete_crud_results()
+        results[1] = result("User", Outcome.PASSED, {"crud:read:attributes"})
 
         exit_code, _ = self.run_with_results(results)
 
+        self.assertEqual(exit_code, 0)
+
+    def test_each_crud_pair_is_required_and_reported(self):
+        complete = self.complete_crud_results()
+        for resource_type in _RUNNER.RESOURCE_TYPES:
+            for operation in _RUNNER.CRUD_OPERATIONS:
+                with self.subTest(resource_type=resource_type, operation=operation):
+                    results = [
+                        item
+                        for item in complete
+                        if item.resource_type != resource_type
+                        or f"crud:{operation}" not in item.tags
+                    ]
+
+                    exit_code, output = self.run_with_results(results)
+
+                    self.assertEqual(exit_code, 1)
+                    self.assertIn(
+                        f"no passed CRUD check for resource/operation pair(s): "
+                        f"{resource_type}:{operation}",
+                        output,
+                    )
+
+    def test_skipped_crud_pair_is_missing(self):
+        results = self.complete_crud_results()
+        results[0] = result("User", Outcome.SKIPPED, {"crud:create"})
+
+        exit_code, output = self.run_with_results(results)
+
         self.assertEqual(exit_code, 1)
+        self.assertIn(
+            "no passed CRUD check for resource/operation pair(s): User:create",
+            output,
+        )
+
+    def test_any_failed_result_still_fails_with_complete_crud_coverage(self):
+        results = self.complete_crud_results()
+        results.append(result("User", Outcome.FAILED, {"crud:update"}))
+
+        exit_code, output = self.run_with_results(results)
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("8 passed, 1 failed", output)
+        self.assertNotIn("no passed CRUD check", output)
 
 
 if __name__ == "__main__":

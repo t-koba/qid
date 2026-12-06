@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 EXPECTED_TESTER_VERSION = "0.6.6"
 FIXED_SEED = 20261206
 RESOURCE_TYPES = ["User", "Group"]
+CRUD_OPERATIONS = ("create", "read", "update", "delete")
 INCLUDE_TAGS = {"discovery", "crud"}
 
 
@@ -98,22 +99,29 @@ def client_provider_for_scope(client: object) -> object:
         ) from error
 
 
-def assess_results(results: list[object], outcome_enum: object) -> tuple[int, int, set[str]]:
-    """Count failures and successful CRUD coverage for the intended resources."""
+def assess_results(
+    results: list[object], outcome_enum: object
+) -> tuple[int, int, dict[str, set[str]]]:
+    """Count failures and successful resource/CRUD-operation coverage."""
     failures = 0
     passed = 0
-    passed_crud_resources: set[str] = set()
+    passed_crud_operations = {resource_type: set() for resource_type in RESOURCE_TYPES}
     for result in results:
         outcome = result.status.outcome
         if outcome is outcome_enum.FAILED:
             failures += 1
         elif outcome is outcome_enum.PASSED:
             passed += 1
-            tags = result.tags or set()
-            has_crud_tag = any(tag == "crud" or tag.startswith("crud:") for tag in tags)
-            if has_crud_tag and result.resource_type in RESOURCE_TYPES:
-                passed_crud_resources.add(result.resource_type)
-    return failures, passed, passed_crud_resources
+            for tag in result.tags or set():
+                if not tag.startswith("crud:"):
+                    continue
+                operation = tag.removeprefix("crud:").split(":", 1)[0]
+                if (
+                    result.resource_type in passed_crud_operations
+                    and operation in CRUD_OPERATIONS
+                ):
+                    passed_crud_operations[result.resource_type].add(operation)
+    return failures, passed, passed_crud_operations
 
 
 def main(argv: list[str]) -> int:
@@ -177,21 +185,29 @@ def main(argv: list[str]) -> int:
             flush=True,
         )
 
-    failures, passed, passed_crud_resources = assess_results(results, Outcome)
-    missing_resources = sorted(set(RESOURCE_TYPES) - passed_crud_resources)
-    if missing_resources:
+    failures, passed, passed_crud_operations = assess_results(results, Outcome)
+    missing_pairs = [
+        f"{resource_type}:{operation}"
+        for resource_type in RESOURCE_TYPES
+        for operation in CRUD_OPERATIONS
+        if operation not in passed_crud_operations[resource_type]
+    ]
+    if missing_pairs:
         print(
-            "no passed CRUD check for resource type(s): "
-            + ", ".join(missing_resources),
+            "no passed CRUD check for resource/operation pair(s): "
+            + ", ".join(missing_pairs),
             flush=True,
         )
+    coverage = {
+        resource_type: sorted(passed_crud_operations[resource_type])
+        for resource_type in RESOURCE_TYPES
+    }
     print(
         f"scim2-tester: {passed} passed, {failures} failed; "
-        f"CRUD coverage={sorted(passed_crud_resources)} "
-        f"({len(results)} checks)",
+        f"CRUD coverage={coverage} ({len(results)} checks)",
         flush=True,
     )
-    return int(failures > 0 or bool(missing_resources))
+    return int(failures > 0 or bool(missing_pairs))
 
 
 if __name__ == "__main__":

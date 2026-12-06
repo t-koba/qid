@@ -142,10 +142,12 @@ referenced schemas. This keeps client models aligned with the fixture while
 still using qid's discovery responses; full service-description composition
 across every resource type is not claimed because the pinned `scim2-models`
 release cannot compose qid's unrelated custom HTTPS schema IDs. The fixture
-prints each returned result, fails on any `Outcome.FAILED`, and requires a
-passed `crud` check for each of User and Group (discovery-only passes and
-skipped resource checks do not count). The ignored Rust test always shuts the
-server down and removes the store directory, even when the tester fails. CI
+prints each returned result, fails on any `Outcome.FAILED`, and requires at
+least one passed result tagged for each of `crud:create`, `crud:read`,
+`crud:update`, and `crud:delete` on both User and Group. Hierarchical operation
+tags count under their CRUD operation; discovery-only passes or skipped/missing
+operation pairs do not. The ignored Rust test always shuts the server down and
+removes the store directory, even when the tester fails. CI
 uses Python 3.12. Each run uploads the transitive closure and declared license
 metadata as the CI
 `scim-interop-closure-<run>-<attempt>` artifact; see
@@ -158,7 +160,7 @@ sender-constrained resource-server checks in `qidd` do not run here. It
 claims nothing about Device reverse groups, EndpointApp, auxiliary filters,
 sorting, or PostgreSQL-backed SCIM (the store is file-backed only).
 
-The recorded passing smoke is CI run `47691299300`, check `Test / SCIM Interop Smoke` (job `146214160840`) on SHA `e979a209bd511dbb75ae8f1c12d50919e20be694`: 116 passed, 0 failed out of 131 checks, including CRUD coverage for both User and Group. This is evidence for this test-only fixture, not a general SCIM conformance claim.
+The recorded passing smoke is CI run `47691299300`, check `Test / SCIM Interop Smoke` (job `146214160840`) on SHA `e979a209bd511dbb75ae8f1c12d50919e20be694`: 116 passed, 0 failed out of 131 checks; that runner reported CRUD coverage for both User and Group, but did not enforce every operation pair. This is evidence for this test-only fixture, not a general SCIM conformance claim.
 
 Run the standard-library result-accounting tests, then the smoke, with Python 3.12:
 

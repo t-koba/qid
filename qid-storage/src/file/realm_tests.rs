@@ -12,6 +12,17 @@ const RETAINED: &[&str] = &[
     "relationship_tuples",
 ];
 
+#[test]
+fn legacy_scim_device_record_defaults_active_without_losing_optional_fields() {
+    let legacy = fixture("realm")["scim_devices"]["realm-record"].clone();
+    let device: ScimDeviceRecord = serde_json::from_value(legacy).unwrap();
+    assert!(device.active);
+    assert_eq!(device.display_name.as_deref(), Some("test"));
+    assert_eq!(device.external_id, None);
+    assert_eq!(device.mud_url, None);
+    assert_eq!(device.manufacturer, None);
+}
+
 fn fixture(realm: &str) -> Value {
     fn replace_values(value: &mut Value, realm: &str) {
         match value {

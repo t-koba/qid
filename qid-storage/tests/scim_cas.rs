@@ -587,6 +587,9 @@ async fn exercise_auxiliary_create_conflict(repo: &AnyRepository) {
     let device = ScimDeviceRecord {
         id: "shared-id".into(),
         realm_id: "corp".into(),
+        active: true,
+        external_id: None,
+        mud_url: None,
         display_name: Some("Original device".into()),
         manufacturer: None,
         model: None,

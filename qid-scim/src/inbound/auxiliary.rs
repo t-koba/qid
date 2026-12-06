@@ -8,7 +8,6 @@ use qid_core::{
     config::QidConfig,
     error::{QidError, QidResult},
     state::SharedState,
-    util::urn_lexically_eq,
 };
 use qid_storage::{
     Repository, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimMutation, ScimMutationResult,
@@ -18,15 +17,15 @@ use serde_json::Value;
 use std::{collections::HashSet, sync::Arc};
 
 use super::{
-    ScimJson, normalize_scim_attributes, parse_create_device, parse_create_event_subscription,
-    parse_patch, patch_path, require_patch_value, scim_path,
+    DEVICE_METADATA_FIELDS, ScimJson, normalize_scim_attributes, parse_create_device,
+    parse_create_event_subscription, parse_patch, patch_path, require_patch_value, scim_path,
     write::{WriteError, WriteResult, mutation_or_reject, patch_outcome, resolve_mutation},
 };
 use crate::{
-    CORE_DEVICE_SCHEMA, QID_EVENT_SUBSCRIPTION_SCHEMA, RFC_9944_DEVICE_SCHEMA, ScimRequestContext,
-    event_subscription_response,
+    CORE_DEVICE_SCHEMA, QID_DEVICE_METADATA_SCHEMA, QID_EVENT_SUBSCRIPTION_SCHEMA,
+    ScimRequestContext, event_subscription_response,
     response::{check_if_match, parent_path, resource_location, resource_response},
-    rfc_9944_device_response, validate_realm_callback,
+    scim_device_response, validate_realm_callback,
 };
 
 #[axum::async_trait]
@@ -168,7 +167,6 @@ fn apply_patch<T: AuxiliaryResource>(next: &mut T, raw: Value) -> WriteResult<()
 }
 
 const COMMON_READ_ONLY: &[&str] = &["id", "meta", "schemas", "realm"];
-const DEVICE_FIELDS: &[&str] = &["manufacturer", "model", "os", "osVersion", "lastSeen"];
 
 fn check_read_only<T: AuxiliaryResource>(path: &str) -> WriteResult<()> {
     let root = path.split(['.', '[']).next().unwrap_or(path);
@@ -207,7 +205,7 @@ fn device_field(
     value: Option<Value>,
 ) -> WriteResult<()> {
     let value = value.unwrap_or_default();
-    match patch_path::canonical(field, DEVICE_FIELDS) {
+    match patch_path::canonical(field, DEVICE_METADATA_FIELDS) {
         Some("manufacturer") => device.manufacturer = decode_patch(value, field)?,
         Some("model") => device.model = decode_patch(value, field)?,
         Some("os") => device.os = decode_patch(value, field)?,
@@ -220,51 +218,69 @@ fn device_field(
 
 #[axum::async_trait]
 impl AuxiliaryResource for ScimDeviceRecord {
-    const ATTRIBUTES: &'static [&'static str] = &["schemas", "displayName", RFC_9944_DEVICE_SCHEMA];
+    const ATTRIBUTES: &'static [&'static str] = &[
+        "schemas",
+        "active",
+        "externalId",
+        "displayName",
+        "mudUrl",
+        QID_DEVICE_METADATA_SCHEMA,
+    ];
     const READ_ONLY: &'static [&'static str] = COMMON_READ_ONLY;
 
     fn realm(&self) -> &str {
         &self.realm_id
     }
     fn render(&self, location: &str) -> (String, Value) {
-        rfc_9944_device_response(self, location)
+        scim_device_response(self, location)
     }
 
-    fn replace(&mut self, mut body: Value) -> QidResult<()> {
-        if let Some(extension) = body.get_mut(RFC_9944_DEVICE_SCHEMA) {
-            normalize_scim_attributes(extension, DEVICE_FIELDS, "device extension")?;
-        }
+    fn replace(&mut self, body: Value) -> QidResult<()> {
         let req = parse_create_device(body)?;
-        let ext = req.extension.unwrap_or_default();
+        let metadata = req.metadata.unwrap_or_default();
+        self.active = req.active;
+        self.external_id = req.external_id;
         self.display_name = req.display_name;
-        self.manufacturer = ext.manufacturer;
-        self.model = ext.model;
-        self.os = ext.os;
-        self.os_version = ext.os_version;
-        self.last_seen = ext.last_seen;
+        self.mud_url = req.mud_url;
+        self.manufacturer = metadata.manufacturer;
+        self.model = metadata.model;
+        self.os = metadata.os;
+        self.os_version = metadata.os_version;
+        self.last_seen = metadata.last_seen;
         Ok(())
     }
 
     fn apply(&mut self, path: &str, op: Op, value: Option<Value>) -> WriteResult<()> {
-        if let Some(field) = patch_path::qualified_attribute(path, RFC_9944_DEVICE_SCHEMA) {
+        if let Some(field) = path
+            .strip_prefix(QID_DEVICE_METADATA_SCHEMA)
+            .and_then(|suffix| suffix.strip_prefix(':'))
+        {
             return device_field(self, field, value);
         }
-        if urn_lexically_eq(path, RFC_9944_DEVICE_SCHEMA) {
+        if path == QID_DEVICE_METADATA_SCHEMA {
             match op {
                 Op::Remove => {
-                    for field in DEVICE_FIELDS {
+                    for field in DEVICE_METADATA_FIELDS {
                         device_field(self, field, None)?;
                     }
                     return Ok(());
                 }
                 Op::Add | Op::Replace => {
                     let Some(mut value) = value else {
-                        return Err(invalid_value("device extension must be a JSON object"));
+                        return Err(invalid_value(
+                            "device metadata extension must be a JSON object",
+                        ));
                     };
-                    normalize_scim_attributes(&mut value, DEVICE_FIELDS, "device extension")
-                        .map_err(WriteError::InvalidValue)?;
+                    normalize_scim_attributes(
+                        &mut value,
+                        DEVICE_METADATA_FIELDS,
+                        "device metadata",
+                    )
+                    .map_err(WriteError::InvalidValue)?;
                     let Value::Object(fields) = value else {
-                        return Err(invalid_value("device extension must be a JSON object"));
+                        return Err(invalid_value(
+                            "device metadata extension must be a JSON object",
+                        ));
                     };
                     if op == Op::Replace {
                         // Replacing the whole extension clears omitted optional fields;
@@ -283,11 +299,19 @@ impl AuxiliaryResource for ScimDeviceRecord {
             }
         }
         let path = patch_path::qualified_attribute(path, CORE_DEVICE_SCHEMA).unwrap_or(path);
+        let path = patch_path::canonical(path, super::DEVICE_ATTRIBUTES).unwrap_or(path);
         check_read_only::<Self>(path)?;
-        if !path.eq_ignore_ascii_case("displayName") {
-            return Err(invalid_path());
+        match path {
+            "active" => self.active = required(value, "active")?,
+            "externalId" => {
+                self.external_id = decode_patch(value.unwrap_or_default(), "externalId")?
+            }
+            "displayName" => {
+                self.display_name = decode_patch(value.unwrap_or_default(), "displayName")?
+            }
+            "mudUrl" => self.mud_url = decode_patch(value.unwrap_or_default(), "mudUrl")?,
+            _ => return Err(invalid_path()),
         }
-        self.display_name = decode_patch(value.unwrap_or_default(), "displayName")?;
         Ok(())
     }
 

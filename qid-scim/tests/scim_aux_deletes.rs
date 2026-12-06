@@ -51,6 +51,9 @@ fn device(id: &str, realm: &str) -> ScimDeviceRecord {
     ScimDeviceRecord {
         id: id.into(),
         realm_id: realm.into(),
+        active: true,
+        external_id: None,
+        mud_url: None,
         display_name: Some("phone".into()),
         manufacturer: None,
         model: None,
@@ -170,7 +173,7 @@ async fn scim_aux_deletes_enforce_realm() {
 
 const DEVICE: &str = "/scim/v2/Devices/item";
 const SUB: &str = "/scim/v2/EventSubscriptions/item";
-const EXT: &str = qid_scim::RFC_9944_DEVICE_SCHEMA;
+const EXT: &str = qid_scim::QID_DEVICE_METADATA_SCHEMA;
 
 async fn request(
     app: &Router,
@@ -236,18 +239,24 @@ async fn exercise_device_updates(app: &Router) {
         Some(initial[header::ETAG].to_str().unwrap()),
         json!({
             "id": "different", "realm": "other", "meta": {"version": "fake"},
+            "active": false, "externalId": "inventory-1", "mudUrl": "https://example.com/device.mud",
             EXT: {"Model":"One", "lastSeen":100},
         }),
     )
     .await;
     let tag = assert_canonical(app, DEVICE, status, response, &body).await;
     assert_ne!(tag, initial[header::ETAG]);
-    assert_eq!(body["displayName"], Value::Null);
-    assert_eq!(body[EXT]["model"], "One");
-    assert_eq!(body[EXT]["manufacturer"], Value::Null);
+    assert!(body.get("displayName").is_none());
+    assert_eq!(body["active"], false);
+    assert_eq!(body["externalId"], "inventory-1");
+    assert_eq!(body["mudUrl"], "https://example.com/device.mud");
+    assert_eq!(body[EXT], json!({"model": "One", "lastSeen": 100}));
     let (status, response, body) = request(app, Method::PATCH, DEVICE, "corp", Some(&tag), patch(json!([
         {"op": "Add", "value": {"displayName": "tablet", EXT: {"manufacturer": "Acme", "os": "Example OS"}}},
         {"op": "replace", "path": format!("{EXT}:osVersion"), "value": "release"},
+        {"op": "replace", "path": "active", "value": true},
+        {"op": "replace", "path": "externalId", "value": "inventory-2"},
+        {"op": "remove", "path": "mudUrl"},
         {"op": "remove", "path": format!("{EXT}:lastSeen")}
     ]))).await;
     assert_ne!(
@@ -255,10 +264,28 @@ async fn exercise_device_updates(app: &Router) {
         tag
     );
     assert_eq!(body["displayName"], "tablet");
+    assert_eq!(body["active"], true);
+    assert_eq!(body["externalId"], "inventory-2");
+    assert!(body.get("mudUrl").is_none());
     assert_eq!(
         body[EXT],
-        json!({"manufacturer": "Acme", "model": "One", "os": "Example OS", "osVersion": "release", "lastSeen": null})
+        json!({"manufacturer": "Acme", "model": "One", "os": "Example OS", "osVersion": "release"})
     );
+    let tag = body["meta"]["version"].as_str().unwrap();
+    let (status, _, error) = request(
+        app,
+        Method::PATCH,
+        DEVICE,
+        "corp",
+        Some(tag),
+        patch(json!([{"op": "remove", "path": "active"}])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["scimType"], "mutability");
+    let (_, headers, current) = request(app, Method::GET, DEVICE, "corp", None, Value::Null).await;
+    assert_eq!(headers[header::ETAG], tag);
+    assert_eq!(current["active"], true);
 }
 
 async fn exercise_subscription_updates(app: &Router) {
@@ -662,7 +689,7 @@ async fn scim_event_subscription_empty_event_types_are_rejected_without_mutation
 }
 
 #[tokio::test]
-async fn scim_device_extension_replace_clears_omitted_fields() {
+async fn scim_device_metadata_replace_clears_omitted_fields() {
     let dir = std::env::temp_dir().join(format!("qid-scim-aux-{}", ulid::Ulid::new()));
     let repo = Arc::new(
         FileRepository::new(dir.join("store.json").to_str().unwrap())
@@ -673,6 +700,9 @@ async fn scim_device_extension_replace_clears_omitted_fields() {
     repo.create_scim_device(&ScimDeviceRecord {
         id: "item".into(),
         realm_id: "corp".into(),
+        active: true,
+        external_id: None,
+        mud_url: None,
         display_name: Some("phone".into()),
         manufacturer: Some("Acme".into()),
         model: Some("One".into()),
@@ -712,8 +742,8 @@ async fn scim_device_extension_replace_clears_omitted_fields() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body[EXT],
-        json!({"manufacturer": null, "model": null, "os": "Replaced OS", "osVersion": null, "lastSeen": null}),
-        "replace must not preserve omitted extension values"
+        json!({"os": "Replaced OS"}),
+        "replace must not preserve omitted extension values or return nulls"
     );
 
     // `remove` on the whole extension clears it.
@@ -727,9 +757,10 @@ async fn scim_device_extension_replace_clears_omitted_fields() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get(EXT).is_none());
     assert_eq!(
-        body[EXT],
-        json!({"manufacturer": null, "model": null, "os": null, "osVersion": null, "lastSeen": null})
+        body["schemas"],
+        json!(["urn:ietf:params:scim:schemas:core:2.0:Device"])
     );
     drop(app);
     drop(repo);

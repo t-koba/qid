@@ -26,7 +26,7 @@ const CORE_GROUP_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
 const CORE_DEVICE_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Device";
 const BULK_REQUEST_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:BulkRequest";
 const PATCH_OP_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
-const DEVICE_EXTENSION_SCHEMA: &str = "urn:ietf:params:scim:schemas:extension:device:2.0:Device";
+const DEVICE_EXTENSION_SCHEMA: &str = "https://github.com/t-koba/qid/scim/schemas/DeviceMetadata";
 const EVENT_SUBSCRIPTION_SCHEMA: &str =
     "https://github.com/t-koba/qid/scim/schemas/EventSubscription";
 
@@ -3252,8 +3252,8 @@ async fn assert_auxiliary_create_only_contract<R: Repository>(repo: Arc<R>) {
         (
             "Devices",
             "Device",
-            json!({"displayName":"Original device", DEVICE_EXTENSION_SCHEMA:{"osVersion":"1"}}),
-            json!({"displayName":"Changed device", DEVICE_EXTENSION_SCHEMA:{"osVersion":"2"}}),
+            json!({"active":true,"displayName":"Original device", DEVICE_EXTENSION_SCHEMA:{"osVersion":"1"}}),
+            json!({"active":true,"displayName":"Changed device", DEVICE_EXTENSION_SCHEMA:{"osVersion":"2"}}),
         ),
         (
             "EventSubscriptions",
@@ -3511,7 +3511,7 @@ async fn sqlite_write_backend_failures_use_redacted_scim_errors() {
     for (resource, body) in [
         (
             "Devices",
-            serde_json::json!({"realm":"corp","id":"write-fault-device","displayName":"seed device"}),
+            serde_json::json!({"realm":"corp","id":"write-fault-device","active":true,"displayName":"seed device"}),
         ),
         (
             "EventSubscriptions",
@@ -3590,7 +3590,7 @@ async fn sqlite_write_backend_failures_use_redacted_scim_errors() {
         (
             Method::POST,
             "Devices".to_string(),
-            serde_json::json!({"realm":"corp","id":"failed-device","displayName":"failed create"}),
+            serde_json::json!({"realm":"corp","id":"failed-device","active":true,"displayName":"failed create"}),
         ),
         (
             Method::POST,
@@ -3693,6 +3693,7 @@ async fn scim_schema_discovery_advertises_only_supported_schemas() {
         assert!(ids.contains(&ENTERPRISE_USER_SCHEMA));
         assert!(ids.contains(&CORE_DEVICE_SCHEMA));
         assert!(ids.contains(&DEVICE_EXTENSION_SCHEMA));
+        assert!(!ids.contains(&"urn:ietf:params:scim:schemas:extension:device:2.0:Device"));
         assert!(ids.contains(&EVENT_SUBSCRIPTION_SCHEMA));
         assert!(
             !schemas.to_string().contains("example:"),
@@ -3887,13 +3888,45 @@ async fn scim_resource_types_resolve_in_schemas_with_scoped_subset() {
     assert_eq!(subscription["schema"], EVENT_SUBSCRIPTION_SCHEMA);
     assert!(subscription.get("schemaExtensions").is_none());
     let core_device = by_id(CORE_DEVICE_SCHEMA);
-    assert_eq!(names(&core_device), ["displayName".to_string()]);
+    assert_eq!(
+        names(&core_device),
+        [
+            "active".to_string(),
+            "displayName".to_string(),
+            "externalId".to_string(),
+            "mudUrl".to_string(),
+        ]
+    );
+    let core_attribute = |name: &str| {
+        core_device["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|attribute| attribute["name"] == name)
+            .unwrap_or_else(|| panic!("Device {name} is advertised"))
+            .clone()
+    };
+    let active = core_attribute("active");
+    assert_eq!(active["type"], "boolean");
+    assert_eq!(active["required"], true);
+    assert_eq!(active["mutability"], "readWrite");
+    assert_eq!(active["returned"], "default");
+    for name in ["displayName", "externalId", "mudUrl"] {
+        let attribute = core_attribute(name);
+        assert_eq!(attribute["type"], "string");
+        assert_eq!(attribute["required"], false);
+        assert_eq!(attribute["mutability"], "readWrite");
+        assert_eq!(attribute["returned"], "default");
+    }
+    assert_eq!(core_attribute("displayName")["caseExact"], false);
+    assert_eq!(core_attribute("externalId")["caseExact"], true);
+    assert_eq!(core_attribute("mudUrl")["caseExact"], true);
     assert!(
         core_device["description"]
             .as_str()
             .unwrap()
-            .contains("implemented subset"),
-        "scoped Device description must not claim full conformance"
+            .contains("RFC 9944 core subset"),
+        "scoped Device description must identify the implemented RFC core subset"
     );
     let extension = by_id(DEVICE_EXTENSION_SCHEMA);
     assert_eq!(
@@ -3910,9 +3943,14 @@ async fn scim_resource_types_resolve_in_schemas_with_scoped_subset() {
         extension["description"]
             .as_str()
             .unwrap()
-            .contains("implemented subset"),
-        "scoped device extension must not claim full conformance"
+            .contains("QID Device metadata"),
+        "QID metadata must not be advertised as an RFC 9944 extension"
     );
+    for attribute in extension["attributes"].as_array().unwrap() {
+        assert_eq!(attribute["required"], false);
+        assert_eq!(attribute["mutability"], "readWrite");
+        assert_eq!(attribute["returned"], "default");
+    }
     assert_eq!(
         EVENT_SUBSCRIPTION_SCHEMA,
         "https://github.com/t-koba/qid/scim/schemas/EventSubscription"
@@ -8996,7 +9034,7 @@ async fn scim_device_create_accepts_the_advertised_attribute_names() {
         .uri("/scim/v2/Devices")
         .header("Content-Type", "application/json")
         .body(Body::from(
-            r#"{"realm":"corp","displayName":"Lab device","urn:ietf:params:scim:schemas:extension:device:2.0:Device":{"manufacturer":"acme","model":"m1","os":"linux","osVersion":"13","lastSeen":1700000000}}"#,
+            r#"{"realm":"corp","active":true,"externalId":"inventory-1","displayName":"Lab device","mudUrl":"https://example.com/device.mud","https://github.com/t-koba/qid/scim/schemas/DeviceMetadata":{"manufacturer":"acme","model":"m1","os":"linux","osVersion":"13","lastSeen":1700000000}}"#,
         ))
         .unwrap();
     let create_response = app.clone().oneshot(create_request).await.unwrap();
@@ -9010,7 +9048,14 @@ async fn scim_device_create_accepts_the_advertised_attribute_names() {
         !id.is_empty(),
         "the server assigns an id when none is supplied"
     );
+    assert_eq!(created["active"], true);
+    assert_eq!(created["externalId"], "inventory-1");
     assert_eq!(created["displayName"], "Lab device");
+    assert_eq!(created["mudUrl"], "https://example.com/device.mud");
+    assert_eq!(
+        created["schemas"],
+        serde_json::json!([CORE_DEVICE_SCHEMA, DEVICE_EXTENSION_SCHEMA])
+    );
     assert_eq!(created[DEVICE_EXTENSION_SCHEMA]["manufacturer"], "acme");
     assert_eq!(created[DEVICE_EXTENSION_SCHEMA]["model"], "m1");
     assert_eq!(created[DEVICE_EXTENSION_SCHEMA]["os"], "linux");
@@ -9031,10 +9076,37 @@ async fn scim_device_create_accepts_the_advertised_attribute_names() {
     assert_eq!(get_response.headers()[ETAG], create_etag);
     let fetched = response_json(get_response).await;
     assert_eq!(fetched["meta"]["version"], create_etag.as_str());
+    assert_eq!(fetched["active"], true);
+    assert_eq!(fetched["externalId"], "inventory-1");
     assert_eq!(fetched["displayName"], "Lab device");
+    assert_eq!(fetched["mudUrl"], "https://example.com/device.mud");
     assert_eq!(fetched[DEVICE_EXTENSION_SCHEMA]["osVersion"], "13");
     assert_eq!(fetched[DEVICE_EXTENSION_SCHEMA]["lastSeen"], 1700000000);
     assert_auxiliary_if_none_match(&app, &format!("/scim/v2/Devices/{id}"), &create_etag).await;
+}
+
+#[tokio::test]
+async fn scim_device_create_canonicalizes_case_insensitive_attribute_names() {
+    let app = setup().await;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/scim/v2/Devices")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    r#"{"realm":"corp","AcTiVe":true,"displayname":"Lab","https://github.com/t-koba/qid/scim/schemas/DeviceMetadata":{"OSVERSION":"13"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = response_json(response).await;
+    assert_eq!(created["active"], true);
+    assert_eq!(created["displayName"], "Lab");
+    assert_eq!(created[DEVICE_EXTENSION_SCHEMA]["osVersion"], "13");
 }
 
 #[tokio::test]
@@ -9045,13 +9117,18 @@ async fn scim_device_create_uses_a_supplied_id() {
         .uri("/scim/v2/Devices")
         .header("Content-Type", "application/json")
         .body(Body::from(
-            r#"{"realm":"corp","id":"device-1","displayName":"Lab"}"#,
+            r#"{"realm":"corp","id":"device-1","active":true,"displayName":"Lab"}"#,
         ))
         .unwrap();
     let create_response = app.clone().oneshot(create_request).await.unwrap();
     assert_eq!(create_response.status(), StatusCode::CREATED);
     let created = response_json(create_response).await;
     assert_eq!(created["id"], "device-1");
+    assert_eq!(created["active"], true);
+    assert_eq!(created["schemas"], serde_json::json!([CORE_DEVICE_SCHEMA]));
+    assert!(created.get("externalId").is_none());
+    assert!(created.get("mudUrl").is_none());
+    assert!(created.get(DEVICE_EXTENSION_SCHEMA).is_none());
 }
 
 #[tokio::test]
@@ -9060,11 +9137,11 @@ async fn scim_auxiliary_collection_queries_are_strict_and_realm_scoped() {
     for (path, body) in [
         (
             "/scim/v2/Devices",
-            r#"{"realm":"corp","id":"corp-device","displayName":"Corp device"}"#,
+            r#"{"realm":"corp","id":"corp-device","active":true,"displayName":"Corp device"}"#,
         ),
         (
             "/scim/v2/Devices",
-            r#"{"realm":"other","id":"other-device","displayName":"Other device"}"#,
+            r#"{"realm":"other","id":"other-device","active":true,"displayName":"Other device"}"#,
         ),
         (
             "/scim/v2/EventSubscriptions",
@@ -9192,13 +9269,38 @@ async fn scim_auxiliary_collection_queries_are_strict_and_realm_scoped() {
 }
 
 #[tokio::test]
+async fn scim_device_create_requires_active_and_rejects_the_unimplemented_rfc_extension() {
+    let app = setup().await;
+    for body in [
+        r#"{"realm":"corp","displayName":"Lab device"}"#,
+        r#"{"realm":"corp","active":true,"schemas":["urn:ietf:params:scim:schemas:extension:device:2.0:Device"]}"#,
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/scim/v2/Devices")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_scim_bad_request(response, None).await;
+    }
+    let list = get_json(&app, "/scim/v2/Devices", None).await;
+    assert_eq!(list["totalResults"], 0);
+}
+
+#[tokio::test]
 async fn scim_device_create_rejects_unknown_attribute_names() {
     let app = setup().await;
     for body in [
-        r#"{"realm":"corp","displayname":"Lab device"}"#,
-        r#"{"realm":"corp","realm_id":"corp"}"#,
-        r#"{"realm":"corp","urn:ietf:params:scim:schemas:extension:device:2.0:Device":{"osversion":"13"}}"#,
-        r#"{"realm":"corp","schemas":["urn:ietf:params:scim:schemas:core:2.0:User"]}"#,
+        r#"{"realm":"corp","active":true,"display_name":"Lab device"}"#,
+        r#"{"realm":"corp","active":true,"realm_id":"corp"}"#,
+        r#"{"realm":"corp","active":true,"https://github.com/t-koba/qid/scim/schemas/DeviceMetadata":{"osVersionExtra":"13"}}"#,
+        r#"{"realm":"corp","active":true,"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"]}"#,
     ] {
         let request = Request::builder()
             .method(Method::POST)
@@ -9407,6 +9509,16 @@ async fn assert_auxiliary_delete_if_match(
         .unwrap();
     assert_eq!(current.status(), StatusCode::OK);
     assert_eq!(current.headers()[ETAG], current_etag);
+    let current_body = response_json(current).await;
+    if collection == "/scim/v2/Devices" {
+        assert_eq!(current_body["active"], false);
+        assert_eq!(current_body["externalId"], "inventory-2");
+        assert_eq!(
+            current_body["mudUrl"],
+            "https://example.com/updated-device.mud"
+        );
+        assert_eq!(current_body[DEVICE_EXTENSION_SCHEMA]["osVersion"], "13");
+    }
 
     let matching_delete = app
         .clone()
@@ -9459,7 +9571,10 @@ async fn scim_auxiliary_deletes_honor_if_match_on_file_and_sqlite() {
             "/scim/v2/Devices",
             serde_json::json!({
                 "realm": "corp",
+                "active": true,
+                "externalId": "inventory-1",
                 "displayName": "Lab device",
+                "mudUrl": "https://example.com/device.mud",
                 DEVICE_EXTENSION_SCHEMA: {
                     "manufacturer": "acme",
                     "model": "m1",
@@ -9470,7 +9585,10 @@ async fn scim_auxiliary_deletes_honor_if_match_on_file_and_sqlite() {
             }),
             serde_json::json!({
                 "realm": "corp",
+                "active": false,
+                "externalId": "inventory-2",
                 "displayName": "Updated lab device",
+                "mudUrl": "https://example.com/updated-device.mud",
                 DEVICE_EXTENSION_SCHEMA: {
                     "manufacturer": "acme",
                     "model": "m1",
@@ -9736,11 +9854,11 @@ async fn scim_write_bodies_must_be_json_objects() {
         ),
         (
             "/scim/v2/Devices",
-            r#"{"urn:ietf:params:scim:schemas:extension:device:2.0:Device":[]}"#,
+            r#"{"active":true,"https://github.com/t-koba/qid/scim/schemas/DeviceMetadata":[]}"#,
         ),
         (
             "/scim/v2/Devices",
-            r#"{"urn:ietf:params:scim:schemas:extension:device:2.0:Device":["acme","model-x"]}"#,
+            r#"{"active":true,"https://github.com/t-koba/qid/scim/schemas/DeviceMetadata":["acme","model-x"]}"#,
         ),
         (
             "/scim/v2/EventSubscriptions",
@@ -13342,7 +13460,7 @@ async fn scim_resource_locations_follow_default_and_custom_mounts() {
             ("Groups", json!({"displayName":base,"realm":"corp"}), None),
             (
                 "Devices",
-                json!({"id":format!("{supplied_id}{base}"),"displayName":"Test device","realm":"corp"}),
+                json!({"id":format!("{supplied_id}{base}"),"active":true,"displayName":"Test device","realm":"corp"}),
                 Some(format!("{encoded_id}{}", base.replace('/', "%2F"))),
             ),
             (

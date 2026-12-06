@@ -4898,6 +4898,9 @@ where
     let device = ScimDeviceRecord {
         id: "scim-device-shared".to_string(),
         realm_id: "realm-owner-a".to_string(),
+        active: true,
+        external_id: None,
+        mud_url: None,
         display_name: Some("Phone A".to_string()),
         manufacturer: Some("Acme".to_string()),
         model: Some("One".to_string()),

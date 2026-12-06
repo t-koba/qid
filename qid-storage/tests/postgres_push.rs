@@ -1902,6 +1902,9 @@ async fn postgres_scim_filtered_pages_follow_field_comparison_rules() {
     let device = ScimDeviceRecord {
         id: format!("{suffix}-device"),
         realm_id: realm.0.clone(),
+        active: true,
+        external_id: None,
+        mud_url: None,
         display_name: Some("SCIM test device".to_owned()),
         manufacturer: Some("Example".to_owned()),
         model: Some("Test".to_owned()),

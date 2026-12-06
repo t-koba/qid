@@ -16,6 +16,9 @@ fn device(id: &str, realm: &str) -> ScimDeviceRecord {
     ScimDeviceRecord {
         id: id.into(),
         realm_id: realm.into(),
+        active: true,
+        external_id: Some("inventory-device".into()),
+        mud_url: Some("https://example.com/device.mud".into()),
         display_name: Some("phone".into()),
         manufacturer: Some("Acme".into()),
         model: Some("One".into()),

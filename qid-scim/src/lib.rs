@@ -43,7 +43,8 @@ use response::{parent_path, resource_location, resource_response, versioned_scim
 pub(crate) const ENTERPRISE_USER_SCHEMA: &str =
     "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
 pub(crate) const CORE_DEVICE_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Device";
-pub const RFC_9944_DEVICE_SCHEMA: &str = "urn:ietf:params:scim:schemas:extension:device:2.0:Device";
+pub const QID_DEVICE_METADATA_SCHEMA: &str =
+    "https://github.com/t-koba/qid/scim/schemas/DeviceMetadata";
 pub const QID_EVENT_SUBSCRIPTION_SCHEMA: &str =
     "https://github.com/t-koba/qid/scim/schemas/EventSubscription";
 
@@ -247,7 +248,7 @@ async fn list_devices<R: Repository>(
         .into_iter()
         .map(|record| {
             let location = resource_location(uri.path(), &record.id);
-            rfc_9944_device_response(&record, &location).1
+            scim_device_response(&record, &location).1
         })
         .collect();
     Json(serde_json::json!({
@@ -268,7 +269,7 @@ async fn create_device<R: Repository>(
         Ok(req) => req,
         Err(error) => return inbound::scim_validation_error(error),
     };
-    let extension = req.extension.unwrap_or_default();
+    let metadata = req.metadata.unwrap_or_default();
     let device = ScimDeviceRecord {
         id: req
             .id
@@ -276,18 +277,21 @@ async fn create_device<R: Repository>(
             .unwrap_or_else(|| ulid::Ulid::new().to_string()),
         realm_id: inbound::realm_opt(context.as_ref().map(|ext| &ext.0), req.realm)
             .unwrap_or_else(inbound::default_realm),
+        active: req.active,
+        external_id: req.external_id,
         display_name: req.display_name,
-        manufacturer: extension.manufacturer,
-        model: extension.model,
-        os: extension.os,
-        os_version: extension.os_version,
-        last_seen: extension.last_seen,
+        mud_url: req.mud_url,
+        manufacturer: metadata.manufacturer,
+        model: metadata.model,
+        os: metadata.os,
+        os_version: metadata.os_version,
+        last_seen: metadata.last_seen,
     };
     if let Err(error) = state.repo.create_scim_device(&device).await {
         return inbound::scim_create_error(error, "Device");
     }
     let location = resource_location(uri.path(), &device.id);
-    let (etag, value) = rfc_9944_device_response(&device, &location);
+    let (etag, value) = scim_device_response(&device, &location);
     resource_response(StatusCode::CREATED, &location, etag, value)
 }
 
@@ -308,7 +312,7 @@ async fn get_device<R: Repository>(
                 .is_none_or(|ctx| ctx.realm_id == device.realm_id) =>
         {
             let location = resource_location(parent_path(uri.path()), &device.id);
-            let (etag, value) = rfc_9944_device_response(&device, &location);
+            let (etag, value) = scim_device_response(&device, &location);
             if headers.contains_key(header::IF_NONE_MATCH) {
                 match response::check_if_none_match(&headers, &etag) {
                     Ok(true) => return response::not_modified_response(&etag, &location),
@@ -342,7 +346,7 @@ async fn delete_device<R: Repository>(
                 &id,
                 realm,
                 Box::new(move |device| {
-                    let etag = rfc_9944_device_response(device, &location).0;
+                    let etag = scim_device_response(device, &location).0;
                     response::check_if_match(&headers, &etag)
                 }),
             )
@@ -367,23 +371,45 @@ fn conditional_auxiliary_delete_response(
     }
 }
 
-fn rfc_9944_device_response(
-    device: &ScimDeviceRecord,
-    location: &str,
-) -> (String, serde_json::Value) {
-    let value = serde_json::json!({
-        "schemas": [CORE_DEVICE_SCHEMA, RFC_9944_DEVICE_SCHEMA],
-        "id": device.id,
-        "displayName": device.display_name,
-        RFC_9944_DEVICE_SCHEMA: {
-            "manufacturer": device.manufacturer,
-            "model": device.model,
-            "os": device.os,
-            "osVersion": device.os_version,
-            "lastSeen": device.last_seen,
+fn scim_device_response(device: &ScimDeviceRecord, location: &str) -> (String, serde_json::Value) {
+    let mut schemas = vec![CORE_DEVICE_SCHEMA];
+    let mut resource = serde_json::Map::from_iter([
+        ("id".to_owned(), serde_json::json!(device.id)),
+        ("active".to_owned(), serde_json::json!(device.active)),
+    ]);
+    for (name, value) in [
+        ("externalId", device.external_id.as_ref()),
+        ("displayName", device.display_name.as_ref()),
+        ("mudUrl", device.mud_url.as_ref()),
+    ] {
+        if let Some(value) = value {
+            resource.insert(name.to_owned(), serde_json::json!(value));
         }
-    });
-    versioned_scim_resource(value, "Device", location)
+    }
+
+    let mut metadata = serde_json::Map::new();
+    for (name, value) in [
+        ("manufacturer", device.manufacturer.as_ref()),
+        ("model", device.model.as_ref()),
+        ("os", device.os.as_ref()),
+        ("osVersion", device.os_version.as_ref()),
+    ] {
+        if let Some(value) = value {
+            metadata.insert(name.to_owned(), serde_json::json!(value));
+        }
+    }
+    if let Some(value) = device.last_seen {
+        metadata.insert("lastSeen".to_owned(), serde_json::json!(value));
+    }
+    if !metadata.is_empty() {
+        schemas.push(QID_DEVICE_METADATA_SCHEMA);
+        resource.insert(
+            QID_DEVICE_METADATA_SCHEMA.to_owned(),
+            serde_json::Value::Object(metadata),
+        );
+    }
+    resource.insert("schemas".to_owned(), serde_json::json!(schemas));
+    versioned_scim_resource(serde_json::Value::Object(resource), "Device", location)
 }
 
 async fn list_event_subscriptions<R: Repository>(

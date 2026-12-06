@@ -17,8 +17,8 @@ use super::{
     schema_id_matches, scim_query,
 };
 use crate::{
-    CORE_DEVICE_SCHEMA, ENTERPRISE_USER_SCHEMA, QID_EVENT_SUBSCRIPTION_SCHEMA,
-    RFC_9944_DEVICE_SCHEMA, ScimRequestContext, response::scim_error, scoped_realm,
+    CORE_DEVICE_SCHEMA, ENTERPRISE_USER_SCHEMA, QID_DEVICE_METADATA_SCHEMA,
+    QID_EVENT_SUBSCRIPTION_SCHEMA, ScimRequestContext, response::scim_error, scoped_realm,
 };
 
 pub(super) const CORE_GROUP_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
@@ -60,6 +60,16 @@ fn attr(name: &str, ty: &str, multi: bool, required: bool) -> Value {
 fn filter_string_attr(name: &str, required: bool, case_exact: bool) -> Value {
     let mut definition = attr(name, "string", false, required);
     definition["caseExact"] = case_exact.into();
+    definition
+}
+
+fn mutable_default_attr(name: &str, ty: &str, required: bool, case_exact: Option<bool>) -> Value {
+    let mut definition = attr(name, ty, false, required);
+    definition["mutability"] = "readWrite".into();
+    definition["returned"] = "default".into();
+    if let Some(case_exact) = case_exact {
+        definition["caseExact"] = case_exact.into();
+    }
     definition
 }
 
@@ -295,20 +305,27 @@ fn schema_definitions(
         (
             CORE_DEVICE_SCHEMA,
             "Device",
-            "Device (implemented subset)",
-            || json!([attr("displayName", "string", false, false)]),
-        ),
-        (
-            RFC_9944_DEVICE_SCHEMA,
-            "DeviceExtension",
-            "Device extension (implemented subset)",
+            "Device (RFC 9944 core subset)",
             || {
                 json!([
-                    attr("manufacturer", "string", false, false),
-                    attr("model", "string", false, false),
-                    attr("os", "string", false, false),
-                    attr("osVersion", "string", false, false),
-                    attr("lastSeen", "integer", false, false),
+                    mutable_default_attr("active", "boolean", true, None),
+                    mutable_default_attr("displayName", "string", false, Some(false)),
+                    mutable_default_attr("externalId", "string", false, Some(true)),
+                    mutable_default_attr("mudUrl", "string", false, Some(true)),
+                ])
+            },
+        ),
+        (
+            QID_DEVICE_METADATA_SCHEMA,
+            "DeviceMetadata",
+            "QID Device metadata",
+            || {
+                json!([
+                    mutable_default_attr("manufacturer", "string", false, Some(false)),
+                    mutable_default_attr("model", "string", false, Some(false)),
+                    mutable_default_attr("os", "string", false, Some(false)),
+                    mutable_default_attr("osVersion", "string", false, Some(false)),
+                    mutable_default_attr("lastSeen", "integer", false, None),
                 ])
             },
         ),
@@ -385,7 +402,8 @@ fn resource_type_definitions(
             "Device",
             "/Devices",
             CORE_DEVICE_SCHEMA,
-            Some(RFC_9944_DEVICE_SCHEMA),
+            // This is a QID extension, not an RFC 9944 registered extension.
+            Some(QID_DEVICE_METADATA_SCHEMA),
         ),
         (
             "EventSubscription",

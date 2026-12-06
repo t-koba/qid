@@ -328,6 +328,19 @@ pub(crate) struct CreateGroup {
     pub(crate) members: Option<serde_json::Value>,
 }
 
+pub(super) const DEVICE_METADATA_FIELDS: &[&str] =
+    &["manufacturer", "model", "os", "osVersion", "lastSeen"];
+const DEVICE_ATTRIBUTES: &[&str] = &[
+    "id",
+    "realm",
+    "schemas",
+    "active",
+    "externalId",
+    "displayName",
+    "mudUrl",
+    crate::QID_DEVICE_METADATA_SCHEMA,
+];
+
 /// SCIM Device create payload. The attribute names are the ones the schema
 /// discovery advertises, and an unknown name is rejected instead of dropped.
 #[derive(Debug, Deserialize)]
@@ -340,19 +353,24 @@ pub(crate) struct CreateDevice {
     pub(crate) id: Option<String>,
     #[serde(default, rename = "schemas")]
     pub(crate) schemas: Option<Vec<String>>,
+    pub(crate) active: bool,
+    #[serde(default, rename = "externalId")]
+    pub(crate) external_id: Option<String>,
     #[serde(default, rename = "displayName")]
     pub(crate) display_name: Option<String>,
+    #[serde(default, rename = "mudUrl")]
+    pub(crate) mud_url: Option<String>,
     #[serde(
         default,
-        rename = "urn:ietf:params:scim:schemas:extension:device:2.0:Device"
+        rename = "https://github.com/t-koba/qid/scim/schemas/DeviceMetadata"
     )]
-    pub(crate) extension: Option<DeviceExtension>,
+    pub(crate) metadata: Option<DeviceMetadata>,
 }
 
-/// RFC 9944 device extension attributes.
+/// QID-defined optional Device metadata, distinct from RFC 9944 extensions.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct DeviceExtension {
+pub(crate) struct DeviceMetadata {
     #[serde(default)]
     pub(crate) manufacturer: Option<String>,
     #[serde(default)]
@@ -408,9 +426,9 @@ fn decode<T: serde::de::DeserializeOwned>(raw: Value, description: &str) -> Resu
     })
 }
 
-/// Canonicalize advertised top-level SCIM names and reject case-insensitive
-/// aliases before strict struct decoding. Unknown names remain for Serde to
-/// reject, while extension URNs retain their existing identifier semantics.
+/// Canonicalize advertised SCIM attribute names and reject case-insensitive
+/// aliases before strict struct decoding. Schema URI keys retain their
+/// identifier semantics; unknown names remain for Serde to reject.
 fn normalize_scim_attributes(
     raw: &mut Value,
     known: &[&str],
@@ -425,8 +443,8 @@ fn normalize_scim_attributes(
             .iter()
             .copied()
             .find(|supported| {
-                if has_urn_scheme(supported) {
-                    urn_lexically_eq(&name, supported)
+                if has_urn_scheme(supported) || supported.contains("://") {
+                    schema_id_matches(&name, supported)
                 } else {
                     name.eq_ignore_ascii_case(supported)
                 }
@@ -704,20 +722,20 @@ pub(crate) fn parse_create_group(mut raw: serde_json::Value) -> Result<CreateGro
 
 /// Validate the raw Device payload and deserialize it. The advertised
 /// attribute names are the only accepted ones.
-pub(crate) fn parse_create_device(raw: serde_json::Value) -> Result<CreateDevice, QidError> {
-    // The extension container is an object; a sequence would be mapped
-    // positionally onto its attributes.
-    if let Some(extension) = raw.get(crate::RFC_9944_DEVICE_SCHEMA)
-        && !extension.is_object()
-    {
-        return Err(QidError::BadRequest {
-            message: "device extension must be a JSON object".to_string(),
-        });
+pub(crate) fn parse_create_device(mut raw: serde_json::Value) -> Result<CreateDevice, QidError> {
+    normalize_scim_attributes(&mut raw, DEVICE_ATTRIBUTES, "device")?;
+    if let Some(metadata) = raw.get_mut(crate::QID_DEVICE_METADATA_SCHEMA) {
+        if !metadata.is_object() {
+            return Err(QidError::BadRequest {
+                message: "device metadata extension must be a JSON object".to_string(),
+            });
+        }
+        normalize_scim_attributes(metadata, DEVICE_METADATA_FIELDS, "device metadata")?;
     }
     let req: CreateDevice = parse_object(raw, "device")?;
     reject_unsupported_schemas(
         req.schemas.as_deref(),
-        &[crate::CORE_DEVICE_SCHEMA, crate::RFC_9944_DEVICE_SCHEMA],
+        &[crate::CORE_DEVICE_SCHEMA, crate::QID_DEVICE_METADATA_SCHEMA],
     )?;
     Ok(req)
 }

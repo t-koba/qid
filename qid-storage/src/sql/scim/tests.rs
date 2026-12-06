@@ -793,3 +793,39 @@ async fn scim_complex_value_mutations_write_only_the_posting_delta() {
     }
     repo.close().await;
 }
+
+#[tokio::test]
+async fn scim_device_core_attribute_migration_preserves_existing_rows() {
+    use std::borrow::Cow;
+
+    const DEVICE_CORE_VERSION: i64 = 20261206000013;
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let mut legacy = sqlx::migrate!("./migrations");
+    legacy.migrations = Cow::Owned(
+        MIGRATOR
+            .iter()
+            .filter(|migration| migration.version < DEVICE_CORE_VERSION)
+            .cloned()
+            .collect(),
+    );
+    legacy.run(&pool).await.unwrap();
+    sqlx::query("INSERT INTO scim_devices (id, realm_id, display_name, manufacturer, model, os, os_version, last_seen) VALUES ('legacy', 'realm', 'Old device', NULL, NULL, NULL, NULL, NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    MIGRATOR.run(&pool).await.unwrap();
+
+    let (active, external_id, mud_url): (i64, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT active, external_id, mud_url FROM scim_devices WHERE id = 'legacy'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(active, 1);
+    assert_eq!(external_id, None);
+    assert_eq!(mud_url, None);
+    pool.close().await;
+}

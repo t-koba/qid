@@ -970,7 +970,10 @@ fn sqlite_deprovisioned_at(value: Option<u64>) -> QidResult<Option<i64>> {
 struct ScimDeviceRow {
     id: String,
     realm_id: String,
+    active: i64,
+    external_id: Option<String>,
     display_name: Option<String>,
+    mud_url: Option<String>,
     manufacturer: Option<String>,
     model: Option<String>,
     os: Option<String>,
@@ -983,7 +986,10 @@ impl From<ScimDeviceRow> for ScimDeviceRecord {
         Self {
             id: row.id,
             realm_id: row.realm_id,
+            active: row.active != 0,
+            external_id: row.external_id,
             display_name: row.display_name,
+            mud_url: row.mud_url,
             manufacturer: row.manufacturer,
             model: row.model,
             os: row.os,
@@ -1599,12 +1605,15 @@ impl SqlRepository {
     ) -> QidResult<()> {
         let result = sqlx::query(scim_aux_insert_sql!(
             create_only,
-            "INSERT INTO scim_devices (id, realm_id, display_name, manufacturer, model, os, os_version, last_seen) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-            "display_name = excluded.display_name, manufacturer = excluded.manufacturer, model = excluded.model, os = excluded.os, os_version = excluded.os_version, last_seen = excluded.last_seen WHERE scim_devices.realm_id = excluded.realm_id",
+            "INSERT INTO scim_devices (id, realm_id, active, external_id, display_name, mud_url, manufacturer, model, os, os_version, last_seen) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            "active = excluded.active, external_id = excluded.external_id, display_name = excluded.display_name, mud_url = excluded.mud_url, manufacturer = excluded.manufacturer, model = excluded.model, os = excluded.os, os_version = excluded.os_version, last_seen = excluded.last_seen WHERE scim_devices.realm_id = excluded.realm_id",
         ))
         .bind(&device.id)
         .bind(&device.realm_id)
+        .bind(if device.active { 1_i64 } else { 0_i64 })
+        .bind(&device.external_id)
         .bind(&device.display_name)
+        .bind(&device.mud_url)
         .bind(&device.manufacturer)
         .bind(&device.model)
         .bind(&device.os)
@@ -1679,9 +1688,12 @@ impl SqlRepository {
 type AuxUpdateQuery<'a> = sqlx::query::Query<'a, sqlx::Any, sqlx::any::AnyArguments>;
 
 fn update_scim_device_query(device: &ScimDeviceRecord) -> AuxUpdateQuery<'_> {
-    sqlx::query("UPDATE scim_devices SET display_name = $2, manufacturer = $3, model = $4, os = $5, os_version = $6, last_seen = $7 WHERE id = $1")
+    sqlx::query("UPDATE scim_devices SET active = $2, external_id = $3, display_name = $4, mud_url = $5, manufacturer = $6, model = $7, os = $8, os_version = $9, last_seen = $10 WHERE id = $1")
         .bind(&device.id)
+        .bind(if device.active { 1_i64 } else { 0_i64 })
+        .bind(&device.external_id)
         .bind(&device.display_name)
+        .bind(&device.mud_url)
         .bind(&device.manufacturer)
         .bind(&device.model)
         .bind(&device.os)

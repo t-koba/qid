@@ -1021,7 +1021,11 @@ precedence; supplied server-owned `id` and `meta` fields are ignored.
 
 Device and EventSubscription POSTs are create-only and return `201 Created` for a new ID. IDs are unique across realms within each resource type. Reusing an existing ID, even in the authenticated realm, returns a SCIM `409 Conflict` with `scimType: uniqueness` and leaves the existing resource unchanged. The authenticated context, not a supplied body realm, determines ownership.
 
-Device and EventSubscription collection GETs accept only the exact optional `realm` query key; filtering, pagination, cursors, malformed keys and other parameters return a SCIM Error with HTTP `400` instead of being ignored. Device and EventSubscription writes accept only the implemented attribute names; any other name is rejected with `400` instead of being dropped. `POST <base>/Devices` takes `id` (optional; the server assigns one when it is omitted), `displayName`, the `realm` scoping attribute the User and Group writes share, and the device extension container `urn:ietf:params:scim:schemas:extension:device:2.0:Device` with `manufacturer`, `model`, `os`, `osVersion` and `lastSeen`. `POST <base>/EventSubscriptions` takes `id` (optional), `callback`, `eventTypes`, `enabled` (default `true`), the same `realm` scoping attribute, and `createdAt`, which is server-owned, so a supplied value is accepted and ignored. A `schemas` entry outside the implemented schemas is rejected the same way. Responses carry the advertised attributes only: the realm is not echoed, because ownership follows the authenticated token.
+Device and EventSubscription collection GETs accept only the exact optional `realm` query key; filtering, pagination, cursors, malformed keys and other parameters return a SCIM Error with HTTP `400` instead of being ignored. Device and EventSubscription writes accept only the implemented attribute names; any other name is rejected with `400` instead of being dropped.
+
+The Device resource advertises the implemented RFC 9944 core subset: required, mutable `active`, optional mutable `displayName` and `mudUrl`, and the common SCIM `externalId`. This SCIM `active` value is provisioning data only; it is not bound to QID authentication-device records or access enforcement. The resource does not advertise the read-only `groups` attribute or RFC 9944 protocol-specific extensions because they are not implemented. QID's optional `https://github.com/t-koba/qid/scim/schemas/DeviceMetadata` extension carries the existing `manufacturer`, `model`, `os`, `osVersion` and `lastSeen` values; those fields are not claimed as an RFC 9944 extension. `POST <base>/Devices` takes required `active`, optional `id` (the server assigns one when it is omitted), `externalId`, `displayName`, `mudUrl`, the optional QID metadata extension, and the `realm` scoping attribute the User and Group writes share. Responses include only set optional attributes; `active` is always returned, and the QID extension schema is listed only when at least one metadata attribute is present.
+
+`POST <base>/EventSubscriptions` takes `id` (optional), `callback`, `eventTypes`, `enabled` (default `true`), the same `realm` scoping attribute, and `createdAt`, which is server-owned, so a supplied value is accepted and ignored. A `schemas` entry outside the implemented schemas is rejected the same way. Responses do not echo `realm`, because ownership follows the authenticated token.
 
 Device and EventSubscription item PUT and PATCH update existing resources only
 and return `200 OK` with the same body, weak `ETag`, and `Content-Location` as
@@ -1030,10 +1034,13 @@ EventSubscription requires `callback` and `eventTypes`, and `enabled` defaults
 to `true`. The path ID and stored realm are preserved, as is a subscription's
 `createdAt`. Client-supplied values for those fields and `meta` are ignored on PUT.
 PATCH applies `add`, `replace`, and `remove` operations in order and rejects
-unsupported paths and attempts to modify server-owned fields. Device extension
-attributes can be addressed as `<extension-URN>:<attribute>` or in an extension
-object. Replacing the whole extension object clears omitted optional fields,
-while `add` merges the supplied object and `remove` clears the extension.
+unsupported paths and attempts to modify server-owned fields. Device core
+attributes can be addressed by their names or under the core Device schema URN;
+QID metadata attributes can be addressed as
+`https://github.com/t-koba/qid/scim/schemas/DeviceMetadata:<attribute>` or in
+the metadata object. Replacing the whole metadata object clears omitted
+optional fields, while `add` merges the supplied object and `remove` clears the
+metadata extension. Removing required `active` is rejected.
 For EventSubscription, `add` on `eventTypes` accepts one string or an array of
 strings and appends each value idempotently; event type identifiers are
 case-exact, matching delivery. `replace` on `eventTypes` sets the array (a

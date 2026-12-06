@@ -865,9 +865,12 @@ entry becomes empty. Excluding `members` removes the whole array.
 
 Omitting both selectors returns the default representation. `meta` follows
 selection, but a single-resource GET `ETag` always reflects the full resource
-version. User and Group item GETs honor `If-None-Match` with HTTP weak entity-tag
-comparison and `*`; a match returns an empty `304 Not Modified` with the current
-`ETag` and `Vary: Accept`. Stale tags return the normal projected response.
+version. User, Group, Device and EventSubscription item GETs honor
+`If-None-Match` with HTTP weak entity-tag comparison and `*`; a match returns an
+empty `304 Not Modified` with the current `ETag` and `Vary: Accept`. Device and
+EventSubscription create and list representations also carry `meta.version`, and
+create responses include the matching `ETag` header. Stale tags return the normal
+resource response.
 Accept negotiation still applies, and missing or realm-hidden resources return
 SCIM 404 before conditional evaluation. Malformed entity-tag lists return a
 generic SCIM 400. Unknown schemas or paths (including a bare Group URN with

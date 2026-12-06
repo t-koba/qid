@@ -147,6 +147,19 @@ pub(crate) fn scim_group_projected_response(
         .into_response()
 }
 
+/// Derive a stable weak validator from a SCIM representation before
+/// `meta.version` is added.
+pub(crate) fn scim_resource_etag(value: &serde_json::Value) -> String {
+    use sha2::Digest;
+
+    let body = value.to_string();
+    let digest = sha2::Sha256::digest(body.as_bytes());
+    format!(
+        "W/\"{}\"",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+    )
+}
+
 pub(crate) fn check_if_match(
     headers: &HeaderMap,
     current_version: &str,

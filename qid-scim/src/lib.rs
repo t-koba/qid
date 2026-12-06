@@ -27,7 +27,7 @@ pub use response::negotiation::scim_auth_error_response;
 use axum::{
     Json, Router,
     extract::{Extension, Path, Request, State, rejection::PathRejection},
-    http::{Method, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{any, get, post},
@@ -304,12 +304,14 @@ async fn create_device<R: Repository>(
     {
         return inbound::scim_create_error(error, "Device");
     }
-    (StatusCode::CREATED, Json(rfc_9944_device_response(device))).into_response()
+    let (etag, value) = rfc_9944_device_response(device);
+    (StatusCode::CREATED, [(header::ETAG, etag)], Json(value)).into_response()
 }
 
 async fn get_device<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
+    headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
 ) -> impl IntoResponse {
     let Some(id) = inbound::scim_path(path) else {
@@ -321,7 +323,15 @@ async fn get_device<R: Repository>(
                 .as_ref()
                 .is_none_or(|ctx| ctx.realm_id == device.realm_id) =>
         {
-            Json(rfc_9944_device_response(record_to_device(device))).into_response()
+            let (etag, value) = rfc_9944_device_response(record_to_device(device));
+            if headers.contains_key(header::IF_NONE_MATCH) {
+                match response::check_if_none_match(&headers, &etag) {
+                    Ok(true) => return response::not_modified_response(&etag),
+                    Ok(false) => {}
+                    Err(detail) => return response::scim_error(StatusCode::BAD_REQUEST, detail),
+                }
+            }
+            ([(header::ETAG, etag)], Json(value)).into_response()
         }
         Ok(Some(_)) | Ok(None) => inbound::scim_not_found_error(),
         Err(error) => inbound::scim_resource_error(error),
@@ -345,11 +355,11 @@ async fn delete_device<R: Repository>(
 }
 
 fn rfc_9944_device_response_ref(device: &ScimDevice) -> serde_json::Value {
-    rfc_9944_device_response(device.clone())
+    rfc_9944_device_response(device.clone()).1
 }
 
-fn rfc_9944_device_response(device: ScimDevice) -> serde_json::Value {
-    serde_json::json!({
+fn rfc_9944_device_response(device: ScimDevice) -> (String, serde_json::Value) {
+    let value = serde_json::json!({
         "schemas": [CORE_DEVICE_SCHEMA, RFC_9944_DEVICE_SCHEMA],
         "id": device.id,
         "displayName": device.display_name,
@@ -360,7 +370,8 @@ fn rfc_9944_device_response(device: ScimDevice) -> serde_json::Value {
             "osVersion": device.os_version,
             "lastSeen": device.last_seen,
         }
-    })
+    });
+    versioned_scim_resource(value, "Device")
 }
 
 async fn list_event_subscriptions<R: Repository>(
@@ -442,12 +453,14 @@ async fn create_event_subscription<R: Repository>(
     {
         return inbound::scim_create_error(error, "EventSubscription");
     }
-    (StatusCode::CREATED, Json(event_subscription_response(sub))).into_response()
+    let (etag, value) = event_subscription_response(sub);
+    (StatusCode::CREATED, [(header::ETAG, etag)], Json(value)).into_response()
 }
 
 async fn get_event_subscription<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
+    headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
 ) -> impl IntoResponse {
     let Some(id) = inbound::scim_path(path) else {
@@ -459,10 +472,15 @@ async fn get_event_subscription<R: Repository>(
                 .as_ref()
                 .is_none_or(|ctx| ctx.realm_id == sub.realm_id) =>
         {
-            Json(event_subscription_response(record_to_event_subscription(
-                sub,
-            )))
-            .into_response()
+            let (etag, value) = event_subscription_response(record_to_event_subscription(sub));
+            if headers.contains_key(header::IF_NONE_MATCH) {
+                match response::check_if_none_match(&headers, &etag) {
+                    Ok(true) => return response::not_modified_response(&etag),
+                    Ok(false) => {}
+                    Err(detail) => return response::scim_error(StatusCode::BAD_REQUEST, detail),
+                }
+            }
+            ([(header::ETAG, etag)], Json(value)).into_response()
         }
         Ok(Some(_)) | Ok(None) => inbound::scim_not_found_error(),
         Err(error) => inbound::scim_resource_error(error),
@@ -548,19 +566,30 @@ fn callback_host_matches(host: &str, allowed: &str) -> bool {
     }
 }
 
-fn event_subscription_response_ref(sub: &ScimEventSubscription) -> serde_json::Value {
-    event_subscription_response(sub.clone())
+fn versioned_scim_resource(
+    mut value: serde_json::Value,
+    resource_type: &str,
+) -> (String, serde_json::Value) {
+    value["meta"] = serde_json::json!({"resourceType": resource_type});
+    let etag = response::scim_resource_etag(&value);
+    value["meta"]["version"] = serde_json::Value::String(etag.clone());
+    (etag, value)
 }
 
-fn event_subscription_response(sub: ScimEventSubscription) -> serde_json::Value {
-    serde_json::json!({
+fn event_subscription_response_ref(sub: &ScimEventSubscription) -> serde_json::Value {
+    event_subscription_response(sub.clone()).1
+}
+
+fn event_subscription_response(sub: ScimEventSubscription) -> (String, serde_json::Value) {
+    let value = serde_json::json!({
         "schemas": [QID_EVENT_SUBSCRIPTION_SCHEMA],
         "id": sub.id,
         "callback": sub.callback_url,
         "eventTypes": sub.event_types,
         "enabled": sub.enabled,
         "createdAt": sub.created_at,
-    })
+    });
+    versioned_scim_resource(value, "EventSubscription")
 }
 
 fn device_to_record(device: &ScimDevice) -> ScimDeviceRecord {

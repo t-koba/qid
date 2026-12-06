@@ -8877,6 +8877,79 @@ async fn scim_user_patch_add_appends_emails_and_keeps_one_primary() {
     assert_eq!(after["meta"]["version"], before_version);
 }
 
+async fn assert_auxiliary_if_none_match(app: &Router, uri: &str, etag: &str) {
+    let strong_tag = etag.strip_prefix("W/").unwrap();
+    let matching = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .header(ACCEPT, "application/json")
+                .header(IF_NONE_MATCH, format!("W/\"stale\", {strong_tag}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(matching.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(matching.headers()[ETAG], etag);
+    assert_eq!(matching.headers()[VARY], "Accept");
+    assert!(matching.headers().get(CONTENT_TYPE).is_none());
+    assert!(
+        matching
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
+
+    let stale = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .header(IF_NONE_MATCH, "W/\"stale\"")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::OK);
+    assert_eq!(stale.headers()[ETAG], etag);
+
+    let wildcard = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .header(IF_NONE_MATCH, "*")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wildcard.status(), StatusCode::NOT_MODIFIED);
+
+    let malformed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .header(IF_NONE_MATCH, "not-an-entity-tag")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_scim_bad_request(malformed, Some("invalid If-None-Match header")).await;
+}
+
 #[tokio::test]
 async fn scim_device_create_accepts_the_advertised_attribute_names() {
     let app = setup().await;
@@ -8890,7 +8963,10 @@ async fn scim_device_create_accepts_the_advertised_attribute_names() {
         .unwrap();
     let create_response = app.clone().oneshot(create_request).await.unwrap();
     assert_eq!(create_response.status(), StatusCode::CREATED);
+    let create_etag = create_response.headers()[ETAG].to_str().unwrap().to_owned();
     let created = response_json(create_response).await;
+    assert_eq!(created["meta"]["resourceType"], "Device");
+    assert_eq!(created["meta"]["version"], create_etag.as_str());
     let id = created["id"].as_str().unwrap().to_string();
     assert!(
         !id.is_empty(),
@@ -8914,10 +8990,13 @@ async fn scim_device_create_accepts_the_advertised_attribute_names() {
         .unwrap();
     let get_response = app.clone().oneshot(get_request).await.unwrap();
     assert_eq!(get_response.status(), StatusCode::OK);
+    assert_eq!(get_response.headers()[ETAG], create_etag);
     let fetched = response_json(get_response).await;
+    assert_eq!(fetched["meta"]["version"], create_etag.as_str());
     assert_eq!(fetched["displayName"], "Lab device");
     assert_eq!(fetched[DEVICE_EXTENSION_SCHEMA]["osVersion"], "13");
     assert_eq!(fetched[DEVICE_EXTENSION_SCHEMA]["lastSeen"], 1700000000);
+    assert_auxiliary_if_none_match(&app, &format!("/scim/v2/Devices/{id}"), &create_etag).await;
 }
 
 #[tokio::test]
@@ -8982,6 +9061,22 @@ async fn scim_auxiliary_collection_queries_are_strict_and_realm_scoped() {
         let default_list = response_json(default_response).await;
         assert_eq!(default_list["totalResults"], 1);
         assert_eq!(default_list["Resources"][0]["id"], corp_id);
+        let listed_version = default_list["Resources"][0]["meta"]["version"]
+            .as_str()
+            .unwrap();
+        let item_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("{path}/{corp_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(item_response.status(), StatusCode::OK);
+        assert_eq!(item_response.headers()[ETAG], listed_version);
 
         let other_request = Request::builder()
             .method(Method::GET)
@@ -9006,6 +9101,25 @@ async fn scim_auxiliary_collection_queries_are_strict_and_realm_scoped() {
         assert_eq!(context_response.status(), StatusCode::OK);
         let context_list = response_json(context_response).await;
         assert_eq!(context_list["Resources"][0]["id"], corp_id);
+
+        let hidden_item = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("{path}/{other_id}"))
+                    .extension(qid_scim::ScimRequestContext {
+                        realm_id: "corp".into(),
+                    })
+                    .header(IF_NONE_MATCH, "*")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hidden_item.status(), StatusCode::NOT_FOUND);
+        let hidden_error = response_json(hidden_item).await;
+        assert_eq!(hidden_error["status"], "404");
 
         for query in [
             "realm%5B%5D=other",
@@ -9082,7 +9196,10 @@ async fn scim_event_subscription_create_accepts_the_advertised_attribute_names()
         .unwrap();
     let create_response = app.clone().oneshot(create_request).await.unwrap();
     assert_eq!(create_response.status(), StatusCode::CREATED);
+    let create_etag = create_response.headers()[ETAG].to_str().unwrap().to_owned();
     let created = response_json(create_response).await;
+    assert_eq!(created["meta"]["resourceType"], "EventSubscription");
+    assert_eq!(created["meta"]["version"], create_etag.as_str());
     let id = created["id"].as_str().unwrap().to_string();
     assert!(
         !id.is_empty(),
@@ -9108,13 +9225,21 @@ async fn scim_event_subscription_create_accepts_the_advertised_attribute_names()
         .unwrap();
     let get_response = app.clone().oneshot(get_request).await.unwrap();
     assert_eq!(get_response.status(), StatusCode::OK);
+    assert_eq!(get_response.headers()[ETAG], create_etag);
     let fetched = response_json(get_response).await;
+    assert_eq!(fetched["meta"]["version"], create_etag.as_str());
     assert_eq!(
         fetched["schemas"],
         serde_json::json!([EVENT_SUBSCRIPTION_SCHEMA])
     );
     assert_eq!(fetched["callback"], "https://events.example.com/hook");
     assert_eq!(fetched["eventTypes"][0], "user.created");
+    assert_auxiliary_if_none_match(
+        &app,
+        &format!("/scim/v2/EventSubscriptions/{id}"),
+        &create_etag,
+    )
+    .await;
 }
 
 #[tokio::test]

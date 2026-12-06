@@ -862,7 +862,7 @@ async fn scim_pagination_cursor_is_bound_to_collection_resolved_realm_and_filter
 }
 
 #[tokio::test]
-async fn scim_over_cap_index_count_is_capped_without_cursor() {
+async fn scim_over_cap_index_count_is_capped_with_followable_cursor() {
     use qid_core::models::{ScimGroup, ScimUser};
     use serde_json::json;
 
@@ -896,9 +896,10 @@ async fn scim_over_cap_index_count_is_capped_without_cursor() {
     }
 
     for resource in ["Users", "Groups"] {
-        // Without a cursor an over-cap count is capped: the first page holds
-        // 200 items and carries no nextCursor, so the remainder is read with
-        // startIndex.
+        // An over-cap index request returns a capped first page and a
+        // continuation carrying the original requested count, so a client
+        // that repeats its query can read the remainder without guessing a
+        // page size.
         let first = get_json(
             &app,
             &format!("/scim/v2/{resource}?realm=corp&count=201"),
@@ -912,17 +913,56 @@ async fn scim_over_cap_index_count_is_capped_without_cursor() {
             200,
             "{resource}"
         );
-        assert!(first.get("nextCursor").is_none(), "{resource}");
+        let cursor = first["nextCursor"]
+            .as_str()
+            .expect("over-cap index page must offer a cursor");
         let second = get_json(
             &app,
-            &format!("/scim/v2/{resource}?realm=corp&startIndex=201&count=200"),
+            &format!("/scim/v2/{resource}?realm=corp&cursor={cursor}&count=201"),
             None,
         )
         .await;
         assert_eq!(second["startIndex"], 201, "{resource}");
         assert_eq!(second["itemsPerPage"], 1, "{resource}");
         assert_eq!(second["Resources"][0]["id"], "page-200", "{resource}");
+        assert!(second.get("nextCursor").is_none(), "{resource}");
 
+        // RFC 9865 §4: a continuation must repeat the initial count.
+        for suffix in ["", "&count=200", "&count=0"] {
+            let uri = format!("/scim/v2/{resource}?realm=corp&cursor={cursor}{suffix}");
+            let response = realm_request(
+                &app,
+                Method::GET,
+                uri.strip_prefix("/scim/v2/").unwrap(),
+                "corp",
+                serde_json::json!({}),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(
+                response_json(response).await["scimType"],
+                "invalidCount",
+                "{uri}"
+            );
+        }
+        // An explicitly empty cursor is cursor mode, where an over-cap
+        // count remains invalid.
+        let empty = realm_request(
+            &app,
+            Method::GET,
+            &format!("{resource}?realm=corp&cursor=&count=201"),
+            "corp",
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(empty.status(), StatusCode::BAD_REQUEST, "{resource}");
+        assert_eq!(
+            response_json(empty).await["scimType"],
+            "invalidCount",
+            "{resource}"
+        );
+
+        // Search uses the same bounded cursor contract.
         let search = format!("{resource}/.search?realm=corp");
         let first_search = post_search(
             &app,
@@ -934,12 +974,28 @@ async fn scim_over_cap_index_count_is_capped_without_cursor() {
         let first_search = response_json(first_search).await;
         assert_eq!(first_search["totalResults"], 201, "{resource}");
         assert_eq!(first_search["itemsPerPage"], 200, "{resource}");
+        let search_cursor = first_search["nextCursor"]
+            .as_str()
+            .expect("over-cap search page must offer a cursor");
+        let second_search = post_search(
+            &app,
+            &search,
+            json!({
+                "schemas": [SEARCH_SCHEMA],
+                "count": 201,
+                "cursor": search_cursor,
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(second_search.status(), StatusCode::OK, "{resource}");
+        let second_search = response_json(second_search).await;
+        assert_eq!(second_search["startIndex"], 201, "{resource}");
+        assert_eq!(second_search["itemsPerPage"], 1, "{resource}");
         assert_eq!(
-            first_search["Resources"].as_array().unwrap().len(),
-            200,
+            second_search["Resources"][0]["id"], "page-200",
             "{resource}"
         );
-        assert!(first_search.get("nextCursor").is_none(), "{resource}");
         let cursor_over_cap = post_search(
             &app,
             &search,
@@ -956,21 +1012,24 @@ async fn scim_over_cap_index_count_is_capped_without_cursor() {
             "invalidCount",
             "{resource}"
         );
-        let second_search = post_search(
-            &app,
-            &search,
-            json!({"schemas": [SEARCH_SCHEMA], "startIndex": 201, "count": 200}).to_string(),
-        )
-        .await;
-        assert_eq!(second_search.status(), StatusCode::OK, "{resource}");
-        let second_search = response_json(second_search).await;
-        assert_eq!(second_search["startIndex"], 201, "{resource}");
-        assert_eq!(second_search["itemsPerPage"], 1, "{resource}");
-        assert_eq!(
-            second_search["Resources"][0]["id"], "page-200",
-            "{resource}"
-        );
     }
+
+    // A large requested count is capped but its continuation still works
+    // with the same count.
+    let first = get_json(&app, "/scim/v2/Users?realm=corp&count=1000", None).await;
+    assert_eq!(first["itemsPerPage"], 200);
+    let cursor = first["nextCursor"]
+        .as_str()
+        .expect("a large capped page must offer a cursor");
+    let second = get_json(
+        &app,
+        &format!("/scim/v2/Users?realm=corp&cursor={cursor}&count=1000"),
+        None,
+    )
+    .await;
+    assert_eq!(second["startIndex"], 201);
+    assert_eq!(second["itemsPerPage"], 1);
+    assert_eq!(second["Resources"][0]["id"], "page-200");
 
     drop((app, repo));
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();

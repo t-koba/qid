@@ -295,9 +295,12 @@ pub(crate) fn pagination_error(error: PaginationError) -> Response {
 pub(crate) struct Pagination {
     pub(crate) start: usize,
     pub(crate) count: usize,
+    /// Count a client must repeat when following `nextCursor`. For an
+    /// over-cap index request this is the original requested count; the
+    /// effective page size is capped separately.
+    requested_count: usize,
     secret: String,
     scope: String,
-    over_cap_index: bool,
 }
 
 impl Pagination {
@@ -308,42 +311,41 @@ impl Pagination {
         query: &ListQuery,
         sort: Option<[&str; 2]>,
     ) -> Result<Self, PaginationError> {
-        // Cursor continuations must repeat their encoded count, so an
-        // out-of-range count with a cursor present (empty or continuation)
-        // is rejected. Without a cursor the index page is capped instead,
-        // and its cursor is suppressed so the unchanged count is not
-        // offered as an unusable continuation.
-        let over_cap = query.count.is_some_and(|count| count > MAX_LIST_RESULTS);
-        if query.cursor.is_some() && over_cap {
-            return Err(PaginationError::InvalidCount);
-        }
         let secret = scim_cursor_secret(state, realm)?;
         let scope = cursor_scope_fingerprint(collection, realm, query.filter.as_deref(), sort);
         // RFC 9865 §4: cursors take precedence over startIndex; an empty
         // cursor starts cursor pagination. A nonempty cursor requires the
-        // effective count (the configured default page size) to equal the encoded count.
-        let (start, count, over_cap_index) = if let Some(cursor) = query.cursor.as_deref() {
-            if cursor.is_empty() {
-                (0, query.count.unwrap_or(DEFAULT_LIST_RESULTS), false)
-            } else {
-                let effective = query.count.unwrap_or(DEFAULT_LIST_RESULTS);
-                let cursor = decode_cursor(secret.as_bytes(), cursor, &scope)
-                    .ok_or(PaginationError::InvalidCursor)?;
-                if effective != cursor.count {
+        // repeated count to equal the count encoded in the cursor. An initial
+        // index query may exceed the page cap; its cursor repeats the
+        // requested count and the page is capped again on continuation.
+        let (start, count, requested_count) = match query.cursor.as_deref() {
+            Some("") => {
+                let requested = query.count.unwrap_or(DEFAULT_LIST_RESULTS);
+                if requested > MAX_LIST_RESULTS {
                     return Err(PaginationError::InvalidCount);
                 }
-                (cursor.start, cursor.count, false)
+                (0, requested, requested)
             }
-        } else {
-            let (start, count) = index_page(query.start_index, query.count);
-            (start, count, over_cap)
+            Some(cursor) => {
+                let requested = query.count.unwrap_or(DEFAULT_LIST_RESULTS);
+                let cursor = decode_cursor(secret.as_bytes(), cursor, &scope)
+                    .ok_or(PaginationError::InvalidCursor)?;
+                if requested != cursor.count {
+                    return Err(PaginationError::InvalidCount);
+                }
+                (cursor.start, cursor.count.min(MAX_LIST_RESULTS), requested)
+            }
+            None => {
+                let (start, count) = index_page(query.start_index, query.count);
+                (start, count, query.count.unwrap_or(DEFAULT_LIST_RESULTS))
+            }
         };
         Ok(Self {
             start,
             count,
+            requested_count,
             secret,
             scope,
-            over_cap_index,
         })
     }
 
@@ -360,13 +362,16 @@ impl Pagination {
     pub(crate) fn response(self, total: usize, resources: Vec<Value>) -> Response {
         let mut body = list_response_body(total, self.start, resources);
         let next = self.start.checked_add(self.count);
-        if !self.over_cap_index
-            && self.count > 0
+        if self.count > 0
             && let Some(next) = next
             && next < total
         {
-            let cursor = match encode_cursor(self.secret.as_bytes(), next, self.count, &self.scope)
-            {
+            let cursor = match encode_cursor(
+                self.secret.as_bytes(),
+                next,
+                self.requested_count,
+                &self.scope,
+            ) {
                 Ok(cursor) => cursor,
                 Err(error) => return qid_http::error_response(error),
             };

@@ -3,6 +3,7 @@ use super::custom::Projection;
 use super::{ListQuery, MAX_LIST_RESULTS, default_realm, users::scim_cursor_secret};
 use crate::response::{cursor_scope_fingerprint, decode_cursor, encode_cursor, list_response_body};
 use axum::Json;
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use qid_core::{
     error::{QidError, QidResult},
@@ -79,6 +80,8 @@ pub(crate) struct SearchRequest {
     start_index: Option<usize>,
     #[serde(default, deserialize_with = "json_page_integer")]
     count: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    cursor: Option<String>,
 }
 
 // Optional fields may be omitted, but a supplied value must have the declared type.
@@ -124,10 +127,21 @@ impl SearchRequest {
                 message: format!("schemas must contain exactly {SEARCH_REQUEST_SCHEMA}"),
             });
         }
+        let cursor = match (query.cursor, self.cursor) {
+            (Some(url), Some(body)) if url != body => {
+                return Err(QidError::BadRequest {
+                    message: "mismatched SCIM SearchRequest cursors".to_string(),
+                });
+            }
+            (Some(url), Some(_)) => Some(url),
+            (Some(url), None) => Some(url),
+            (None, Some(body)) => Some(body),
+            (None, None) => None,
+        };
         Ok((
             ListQuery {
                 realm: query.realm,
-                cursor: query.cursor,
+                cursor,
                 filter: self.filter,
                 start_index: self.start_index,
                 count: self.count,
@@ -243,6 +257,39 @@ pub(super) fn index_page(start_index: Option<usize>, count: Option<usize>) -> (u
     )
 }
 
+const INVALID_CURSOR_DETAIL: &str = "invalid or expired SCIM pagination cursor";
+const INVALID_COUNT_DETAIL: &str = "invalid SCIM pagination count";
+
+pub(super) enum PaginationError {
+    InvalidCursor,
+    InvalidCount,
+    Query(QidError),
+}
+
+impl From<QidError> for PaginationError {
+    fn from(error: QidError) -> Self {
+        Self::Query(error)
+    }
+}
+
+/// Map cursor pagination failures to SCIM errors with `scimType`.
+/// Other query failures keep the existing validation envelope.
+pub(super) fn pagination_error(error: PaginationError) -> Response {
+    match error {
+        PaginationError::InvalidCursor => crate::response::scim_error_with_type(
+            StatusCode::BAD_REQUEST,
+            INVALID_CURSOR_DETAIL,
+            Some("invalidCursor"),
+        ),
+        PaginationError::InvalidCount => crate::response::scim_error_with_type(
+            StatusCode::BAD_REQUEST,
+            INVALID_COUNT_DETAIL,
+            Some("invalidCount"),
+        ),
+        PaginationError::Query(error) => super::scim_validation_error(error),
+    }
+}
+
 pub(super) struct Pagination {
     pub start: usize,
     pub count: usize,
@@ -257,17 +304,31 @@ impl Pagination {
         realm: &str,
         query: &ListQuery,
         sort: Option<[&str; 2]>,
-    ) -> QidResult<Self> {
+    ) -> Result<Self, PaginationError> {
         let secret = scim_cursor_secret(state, realm)?;
         let scope = cursor_scope_fingerprint(collection, realm, query.filter.as_deref(), sort);
-        // RFC 9865 §4.2: cursors take precedence over startIndex/count.
+        // RFC 9865 §4: cursors take precedence over startIndex; an empty
+        // cursor starts cursor pagination. A nonempty cursor requires the
+        // effective count (default 100) to equal the encoded count.
         let (start, count) = if let Some(cursor) = query.cursor.as_deref() {
-            let cursor = decode_cursor(secret.as_bytes(), cursor, &scope).ok_or_else(|| {
-                QidError::BadRequest {
-                    message: "invalid or expired SCIM pagination cursor".to_string(),
+            if cursor.is_empty() {
+                let count = query.count.unwrap_or(100);
+                if count > MAX_LIST_RESULTS {
+                    return Err(PaginationError::InvalidCount);
                 }
-            })?;
-            (cursor.start, cursor.count.min(MAX_LIST_RESULTS))
+                (0, count)
+            } else {
+                let effective = query.count.unwrap_or(100);
+                if effective > MAX_LIST_RESULTS {
+                    return Err(PaginationError::InvalidCount);
+                }
+                let cursor = decode_cursor(secret.as_bytes(), cursor, &scope)
+                    .ok_or(PaginationError::InvalidCursor)?;
+                if effective != cursor.count {
+                    return Err(PaginationError::InvalidCount);
+                }
+                (cursor.start, cursor.count)
+            }
         } else {
             index_page(query.start_index, query.count)
         };

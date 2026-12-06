@@ -94,7 +94,7 @@ async fn groups<R: Repository>(
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
     let pagination = match Pagination::new(state, "Groups", &realm, &query, sort.scope) {
         Ok(value) => value,
-        Err(error) => return super::scim_validation_error(error),
+        Err(error) => return super::list::pagination_error(error),
     };
     let filter = match query
         .filter

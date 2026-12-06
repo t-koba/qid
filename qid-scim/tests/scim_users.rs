@@ -681,10 +681,11 @@ async fn scim_pagination_cursor_is_bound_to_collection_resolved_realm_and_filter
         .as_str()
         .expect("cursor for second page");
 
-    // The authenticated realm overrides the query realm. The cursor overrides both index parameters.
+    // The authenticated realm overrides the query realm. The cursor takes
+    // precedence over startIndex, and the effective count must match the cursor.
     let next = get_json(
         &app,
-        &format!("/scim/v2/Users?realm=other&filter={filter}&cursor={cursor}&startIndex=1&count=0"),
+        &format!("/scim/v2/Users?realm=other&filter={filter}&cursor={cursor}&startIndex=1&count=1"),
         Some("corp"),
     )
     .await;
@@ -699,6 +700,66 @@ async fn scim_pagination_cursor_is_bound_to_collection_resolved_realm_and_filter
     assert_eq!(next["itemsPerPage"], 1);
     assert_ne!(first["Resources"][0]["id"], next["Resources"][0]["id"]);
     assert!(next.get("nextCursor").is_none());
+    // RFC 9865 §4: continuing with a different effective count is rejected.
+    for uri in [
+        format!("/scim/v2/Users?realm=corp&filter={filter}&cursor={cursor}&count=0"),
+        format!("/scim/v2/Users?realm=corp&filter={filter}&cursor={cursor}"),
+        format!("/scim/v2/Users?realm=corp&filter={filter}&cursor={cursor}&count=201"),
+    ] {
+        let response = realm_request(
+            &app,
+            Method::GET,
+            uri.strip_prefix("/scim/v2/").unwrap(),
+            "corp",
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let body = response_json(response).await;
+        assert_eq!(body["scimType"], "invalidCount", "{uri}");
+    }
+    // Invalid or expired cursors report invalidCursor.
+    let bad_cursor = format!("/scim/v2/Users?realm=corp&filter={filter}&cursor=invalid&count=1");
+    let response = realm_request(
+        &app,
+        Method::GET,
+        bad_cursor.strip_prefix("/scim/v2/").unwrap(),
+        "corp",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response_json(response).await["scimType"], "invalidCursor");
+    // An explicitly empty cursor starts cursor pagination.
+    let empty_first = get_json(
+        &app,
+        &format!("/scim/v2/Users?realm=corp&filter={filter}&cursor=&count=1"),
+        Some("corp"),
+    )
+    .await;
+    assert_eq!(empty_first["startIndex"], 1);
+    assert_eq!(empty_first["itemsPerPage"], 1);
+    assert_eq!(empty_first["nextCursor"], first["nextCursor"]);
+    let empty_count = get_json(
+        &app,
+        &format!("/scim/v2/Users?realm=corp&filter={filter}&cursor=&count=0"),
+        Some("corp"),
+    )
+    .await;
+    assert_eq!(empty_count["totalResults"], 2);
+    assert_eq!(empty_count["itemsPerPage"], 0);
+    assert_eq!(empty_count["Resources"], serde_json::json!([]));
+    assert!(empty_count.get("nextCursor").is_none());
+    let too_many = realm_request(
+        &app,
+        Method::GET,
+        &format!("Users?realm=corp&filter={filter}&cursor=&count=201"),
+        "corp",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(too_many.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response_json(too_many).await["scimType"], "invalidCount");
 
     let mut statuses = Vec::new();
     for (resource, realm, filter) in [
@@ -723,6 +784,86 @@ async fn scim_pagination_cursor_is_bound_to_collection_resolved_realm_and_filter
         [StatusCode::BAD_REQUEST; 3],
         "cursor replay must fail across collection, resolved realm (even with equal keys), and filter"
     );
+}
+
+#[tokio::test]
+async fn scim_search_body_cursor_follows_rfc9865() {
+    use serde_json::json;
+    let (app, repo, path) = setup_with_store().await;
+    for resource in ["Users", "Groups"] {
+        for name in ["cursor-a", "cursor-b", "cursor-c"] {
+            let resource_body = if resource == "Users" {
+                json!({"userName": name})
+            } else {
+                json!({"displayName": name})
+            };
+            let response = realm_request(&app, Method::POST, resource, "corp", resource_body).await;
+            assert_eq!(response.status(), StatusCode::CREATED, "{resource}: {name}");
+        }
+        let search = format!("{resource}/.search");
+        let first_body = json!({"schemas": [SEARCH_SCHEMA], "count": 1});
+        let first = response_json(post_search(&app, &search, first_body.to_string()).await).await;
+        assert_eq!(first["totalResults"], 3, "{resource}");
+        let cursor = first["nextCursor"].as_str().expect("cursor").to_string();
+
+        // Body cursor continues the list when the effective count matches.
+        let continued_body = json!({"schemas": [SEARCH_SCHEMA], "count": 1, "cursor": cursor});
+        let continued = post_search(&app, &search, continued_body.to_string()).await;
+        assert_eq!(continued.status(), StatusCode::OK, "{resource}");
+        let continued = response_json(continued).await;
+        assert_eq!(continued["startIndex"], 2, "{resource}");
+
+        // URL cursor keeps working, and equal body+URL cursors are accepted.
+        let via_url = post_search(
+            &app,
+            &format!("{search}?cursor={cursor}"),
+            first_body.to_string(),
+        )
+        .await;
+        assert_eq!(via_url.status(), StatusCode::OK, "{resource}");
+        assert_eq!(response_json(via_url).await, continued, "{resource}");
+        let both = post_search(
+            &app,
+            &format!("{search}?cursor={cursor}"),
+            continued_body.to_string(),
+        )
+        .await;
+        assert_eq!(both.status(), StatusCode::OK, "{resource}");
+
+        // Differing body and URL cursors are rejected.
+        let mismatched = post_search(
+            &app,
+            &format!("{search}?cursor={cursor}"),
+            json!({"schemas": [SEARCH_SCHEMA], "count": 1, "cursor": "invalid"}).to_string(),
+        )
+        .await;
+        assert_eq!(mismatched.status(), StatusCode::BAD_REQUEST, "{resource}");
+
+        // Count mismatch and out-of-range counts are rejected for POST.
+        for body in [
+            json!({"schemas": [SEARCH_SCHEMA], "cursor": cursor}),
+            json!({"schemas": [SEARCH_SCHEMA], "count": 0, "cursor": cursor}),
+            json!({"schemas": [SEARCH_SCHEMA], "count": 201, "cursor": cursor}),
+        ] {
+            let rejected = post_search(&app, &search, body.to_string()).await;
+            assert_eq!(
+                rejected.status(),
+                StatusCode::BAD_REQUEST,
+                "{resource}: {body}"
+            );
+        }
+
+        // An explicitly empty body cursor starts cursor pagination.
+        let empty_body = json!({"schemas": [SEARCH_SCHEMA], "count": 1, "cursor": ""});
+        let empty = post_search(&app, &search, empty_body.to_string()).await;
+        assert_eq!(empty.status(), StatusCode::OK, "{resource}");
+        let empty = response_json(empty).await;
+        assert_eq!(empty["startIndex"], 1);
+        assert_eq!(empty["nextCursor"], first["nextCursor"]);
+    }
+
+    drop((app, repo));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 #[tokio::test]
@@ -10216,12 +10357,21 @@ async fn assert_search_pages(app: &Router, resource: &str, filter: &str) {
     assert_eq!(empty["Resources"], json!([]));
     assert!(empty.get("nextCursor").is_none());
 
-    // The cursor's index and count take precedence over those in the body.
+    // The cursor takes precedence over startIndex, but the effective count
+    // must equal the encoded count (RFC 9865 §4).
     filtered["startIndex"] = json!(1);
-    filtered["count"] = json!(0);
+    filtered["count"] = json!(1);
     let continued = post_search(app, &next_page, filtered.to_string()).await;
     assert_eq!(continued.status(), StatusCode::OK);
     assert_eq!(response_json(continued).await, second);
+    filtered["count"] = json!(0);
+    let mismatched = post_search(app, &next_page, filtered.to_string()).await;
+    assert_eq!(
+        mismatched.status(),
+        StatusCode::BAD_REQUEST,
+        "{resource}: count mismatch"
+    );
+    filtered["count"] = json!(1);
 
     let other_collection = if resource == "Users" {
         "Groups"
@@ -10849,7 +10999,7 @@ async fn assert_group_sort_routes<R: Repository>(app: &Router, repo: &R) {
     let mut body = json!({
         "schemas": [SEARCH_SCHEMA], "filter": "externalId pr",
         "sortBy": format!("{}:ExternalID", CORE_GROUP_SCHEMA.to_ascii_uppercase()),
-        "sortOrder": "ASCENDING", "attributes": ["id"],
+        "sortOrder": "ASCENDING", "attributes": ["id"], "count": 2,
     });
     let next = post_search(app, &format!("{search}&cursor={cursor}"), body.to_string()).await;
     assert_eq!(next.status(), StatusCode::OK);
@@ -11046,7 +11196,7 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
     let cursor = projected["nextCursor"].as_str().unwrap();
     let projected_search = json!({
         "schemas": [SEARCH_SCHEMA], "filter": "active eq true", "sortBy": "ExternalID",
-        "sortOrder": "ASCENDING", "attributes": ["id"],
+        "sortOrder": "ASCENDING", "attributes": ["id"], "count": 3,
     });
     let next = post_search(
         app,
@@ -11116,7 +11266,7 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
         (Some("externalId"), Some("ascending")),
         (None, None),
     ] {
-        let mut search = json!({"schemas": [SEARCH_SCHEMA], "filter": "active eq true", "startIndex": 50, "count": 1});
+        let mut search = json!({"schemas": [SEARCH_SCHEMA], "filter": "active eq true", "startIndex": 50, "count": 3});
         if let Some(sort_by) = sort_by {
             search["sortBy"] = json!(sort_by);
             search["sortOrder"] = json!(sort_order);
@@ -11129,7 +11279,9 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
             let cursor = second["nextCursor"].as_str().unwrap();
             let last = get_json(
                 app,
-                &format!("{base}&filter=active%20eq%20true&sortBy=userName&cursor={cursor}"),
+                &format!(
+                    "{base}&filter=active%20eq%20true&sortBy=userName&cursor={cursor}&count=3"
+                ),
                 None,
             )
             .await;
@@ -11371,7 +11523,7 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
             assert!(second.get("nextCursor").is_none());
             let cursor = first["nextCursor"].as_str().unwrap();
             assert_eq!(
-                get_json(&app, &format!("{uri}&cursor={cursor}&count=0"), None).await,
+                get_json(&app, &format!("{uri}&cursor={cursor}&count=1"), None).await,
                 second
             );
             let mismatched = realm_request(
@@ -11697,7 +11849,7 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
         assert_eq!(second["Resources"][0]["id"], "d");
         let cursor = first["nextCursor"].as_str().unwrap();
         assert_eq!(
-            get_json(&app, &format!("{uri}&cursor={cursor}&count=0"), None).await,
+            get_json(&app, &format!("{uri}&cursor={cursor}&count=1"), None).await,
             second
         );
         let mismatched = realm_request(
@@ -12283,7 +12435,7 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
                 &app,
                 "corp",
                 filter,
-                &[("cursor", cursor), ("count", "0")],
+                &[("cursor", cursor), ("count", "1")],
                 StatusCode::OK
             )
             .await,
@@ -12394,7 +12546,14 @@ async fn assert_custom_filters(repo: Arc<impl Repository>) {
     assert!(second.get("nextCursor").is_none());
     let cursor = first["nextCursor"].as_str().unwrap();
     assert_eq!(
-        request(&app, "corp", &split, &[("cursor", cursor)], StatusCode::OK).await,
+        request(
+            &app,
+            "corp",
+            &split,
+            &[("cursor", cursor), ("count", "1")],
+            StatusCode::OK
+        )
+        .await,
         second
     );
     request(

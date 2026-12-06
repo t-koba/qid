@@ -815,10 +815,10 @@ parameter. On POST, send a JSON object, for example:
 ```
 
 The `schemas` array must contain one entry matching this URN. The optional body
-fields are `filter` (string) and `startIndex` and `count` (non-negative
-integers). User and Group Search also accept `attributes` and
-`excludedAttributes` (arrays of attribute-path strings), and `sortBy` and
-`sortOrder` (strings) for the list sorting subset above.
+fields are `filter` (string), `cursor` (string, RFC 9865 §3), and `startIndex`
+and `count` (non-negative integers). User and Group Search also accept
+`attributes` and `excludedAttributes` (arrays of attribute-path strings), and
+`sortBy` and `sortOrder` (strings) for the list sorting subset above.
 For User Search, supported core attributes are `userName`, `externalId`,
 `active`, `name`, `emails`, `schemas`, and `meta`; `id` and the required,
 nonempty `schemas` array are always returned. `schemas` contains the core schema
@@ -833,7 +833,10 @@ returned. Unknown attributes and unsupported subattribute paths return HTTP 400
 rather than silently returning a different projection. Malformed bodies,
 invalid schemas, wrong field types, unknown body fields, and query parameters
 other than `realm` and `cursor` return HTTP 400. `realm` remains a query
-parameter, with the authenticated realm taking precedence.
+parameter, with the authenticated realm taking precedence. `cursor` may be sent
+as a URL query parameter (GET and POST) or as a JSON `cursor` in the
+SearchRequest body (POST); when both are present they must be equal, otherwise
+the request returns HTTP 400.
 
 For `GET <base>/Users` and `GET <base>/Users/{id}`, `attributes` and
 `excludedAttributes` are comma-separated query parameters, for example
@@ -1004,11 +1007,18 @@ Filtering does not change response projection. Lists return `totalResults`
 before paging, with `startIndex` defaulting to 1 and `count` defaulting to 100
 and capped at 200. Collection GETs return HTTP 400 for malformed structured
 spellings of `filter`, `startIndex`, `start_index`, `count`, or `cursor` (for
-example, `count[]`); unrelated query parameters are ignored. The cursor takes
-precedence over both values and can only continue a list for the original
-collection (`Users` or `Groups`), resolved realm, filter, and normalized sort.
-Pass `nextCursor` as `cursor` in the URL
-and repeat the filter and sort on the next request.
+example, `count[]`); unrelated query parameters are ignored. When no cursor is
+sent, index pagination applies. An explicitly empty `cursor` (`cursor=`) starts
+cursor pagination from the first result. A nonempty cursor takes precedence
+over `startIndex` and can only continue a list for the original collection
+(`Users` or `Groups`), resolved realm, filter, and normalized sort. Pass
+`nextCursor` as `cursor` in the URL or as JSON `cursor` in the SearchRequest
+body and repeat the filter, sort, and `count` on the next request. The
+effective `count` (default 100 when omitted) must be `0..=200` and equal the
+count encoded in the cursor; a mismatch or out-of-range value returns SCIM 400
+with `scimType: invalidCount` on GET (SCIM 400 on POST). An invalid or expired
+nonempty cursor returns SCIM 400 with `scimType: invalidCursor` on GET (SCIM
+400 on POST).
 Older, unscoped cursors return HTTP 400; restart pagination without a cursor.
 This is a limited subset, not general SCIM filter conformance.
 

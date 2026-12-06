@@ -106,7 +106,7 @@ async fn users<R: Repository>(
     }
     let pagination = match Pagination::new(state, "Users", &realm, &query, sort.scope) {
         Ok(value) => value,
-        Err(error) => return super::scim_validation_error(error),
+        Err(error) => return super::list::pagination_error(error),
     };
     let filter = match query
         .filter

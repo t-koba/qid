@@ -18,6 +18,7 @@ use crate::{
         parse_create_group, parse_create_user, patch_path,
         users::{build_user, publish_user_write},
     },
+    response::resource_location,
 };
 use qid_core::{
     error::{QidError, QidResult},
@@ -60,6 +61,7 @@ impl Resource {
 // custom attributes. Use the normal dispatcher to validate the actual write.
 fn visit_references<'a>(
     op: &mut BulkOperation,
+    base: &str,
     mut lookup: impl FnMut(&str, Option<Resource>) -> Option<&'a str>,
 ) {
     let (path, query) = normalize_bulk_path(&op.path);
@@ -82,7 +84,7 @@ fn visit_references<'a>(
         (Resource::Group, "POST", None) | (Resource::Group, "PUT", Some(_)) => {
             for value in fields(data, "members") {
                 if value.is_array() {
-                    visit_members(value, &mut lookup);
+                    visit_members(value, base, &mut lookup);
                 }
             }
         }
@@ -95,36 +97,36 @@ fn visit_references<'a>(
                 )
                 .unwrap_or(&path);
                 if path.eq_ignore_ascii_case("members") {
-                    visit_members(value, &mut lookup);
+                    visit_members(value, base, &mut lookup);
                 }
             }
         }
         (Resource::User, "POST", None) | (Resource::User, "PUT", Some(_)) => {
             for extension in enterprise_fields(data) {
-                visit_manager(extension, &mut lookup);
+                visit_manager(extension, base, &mut lookup);
             }
         }
         (Resource::User, "PATCH", Some(_)) => {
             for (path, value) in patch_values(data) {
                 if path.is_empty() {
                     for extension in enterprise_fields(value) {
-                        visit_manager(extension, &mut lookup);
+                        visit_manager(extension, base, &mut lookup);
                     }
                     for extension in fields(value, "enterprise") {
-                        visit_manager(extension, &mut lookup);
+                        visit_manager(extension, base, &mut lookup);
                     }
                 } else if patch_path::enterprise_container(&path) {
-                    visit_manager(value, &mut lookup);
+                    visit_manager(value, base, &mut lookup);
                 } else if let Some(attribute) = patch_path::enterprise_attribute(&path) {
                     if attribute.eq_ignore_ascii_case(enterprise::MANAGER) {
-                        manager_fields(value, &mut lookup);
+                        manager_fields(value, base, &mut lookup);
                     } else {
                         match enterprise::subattribute(attribute) {
                             Some(("value", _)) => {
-                                substitute(value, Some(Resource::User), false, &mut lookup)
+                                substitute(value, base, Some(Resource::User), false, &mut lookup)
                             }
                             Some(("$ref", _)) => {
-                                substitute(value, Some(Resource::User), true, &mut lookup)
+                                substitute(value, base, Some(Resource::User), true, &mut lookup)
                             }
                             _ => {}
                         }
@@ -174,6 +176,7 @@ fn patch_values(data: &mut Value) -> impl Iterator<Item = (String, &mut Value)> 
 
 fn visit_members<'a>(
     value: &mut Value,
+    base: &str,
     lookup: &mut impl FnMut(&str, Option<Resource>) -> Option<&'a str>,
 ) {
     let members = match value {
@@ -203,7 +206,7 @@ fn visit_members<'a>(
                 }
             });
         for field in fields(member, "value") {
-            substitute(field, expected, false, lookup);
+            substitute(field, base, expected, false, lookup);
         }
         // Group `$ref` stays unadvertised and rejected by validation, so a
         // `bulkId:` there can never be stored unresolved.
@@ -212,27 +215,30 @@ fn visit_members<'a>(
 
 fn visit_manager<'a>(
     extension: &mut Value,
+    base: &str,
     lookup: &mut impl FnMut(&str, Option<Resource>) -> Option<&'a str>,
 ) {
     for manager in fields(extension, enterprise::MANAGER) {
-        manager_fields(manager, lookup);
+        manager_fields(manager, base, lookup);
     }
 }
 
 fn manager_fields<'a>(
     manager: &mut Value,
+    base: &str,
     lookup: &mut impl FnMut(&str, Option<Resource>) -> Option<&'a str>,
 ) {
     for field in fields(manager, "value") {
-        substitute(field, Some(Resource::User), false, lookup);
+        substitute(field, base, Some(Resource::User), false, lookup);
     }
     for field in fields(manager, "$ref") {
-        substitute(field, Some(Resource::User), true, lookup);
+        substitute(field, base, Some(Resource::User), true, lookup);
     }
 }
 
 fn substitute<'a>(
     field: &mut Value,
+    base: &str,
     expected: Option<Resource>,
     uri: bool,
     lookup: &mut impl FnMut(&str, Option<Resource>) -> Option<&'a str>,
@@ -242,7 +248,7 @@ fn substitute<'a>(
         && let Some(id) = lookup(alias, expected)
     {
         *value = if uri {
-            format!("/scim/v2/Users/{id}")
+            resource_location(&format!("{base}/Users"), id)
         } else {
             id.to_owned()
         };
@@ -328,7 +334,7 @@ pub(super) async fn apply<R: Repository>(
             continue;
         }
         let mut realm = realms[i].clone();
-        visit_references(op, |alias, expected| {
+        visit_references(op, base, |alias, expected| {
             let target = aliases.get(alias).copied().flatten().filter(|&target| {
                 creates[target].is_some_and(|resource| expected.is_none_or(|kind| kind == resource))
             });
@@ -377,7 +383,7 @@ pub(super) async fn apply<R: Repository>(
             let result = if let Some(detail) = errors[i] {
                 bulk_error(Some(&op.method), op.bulk_id, "400", detail)
             } else if !edges[i].is_empty()
-                && !resolve(&mut op, |alias| lookup(&aliases, &ids, alias))
+                && !resolve(&mut op, base, |alias| lookup(&aliases, &ids, alias))
             {
                 bulk_error(
                     Some(&op.method),
@@ -421,9 +427,13 @@ pub(super) async fn apply<R: Repository>(
     results.into_iter().flatten().collect()
 }
 
-fn resolve<'a>(op: &mut BulkOperation, mut lookup: impl FnMut(&str) -> Option<&'a str>) -> bool {
+fn resolve<'a>(
+    op: &mut BulkOperation,
+    base: &str,
+    mut lookup: impl FnMut(&str) -> Option<&'a str>,
+) -> bool {
     let mut resolved = true;
-    visit_references(op, |alias, _| {
+    visit_references(op, base, |alias, _| {
         let id = lookup(alias);
         resolved &= id.is_some();
         id
@@ -570,7 +580,7 @@ impl Cycle<'_> {
         let prepared: Vec<_> = batch
             .into_iter()
             .map(|(i, resource, mut op)| {
-                let resolved = resolve(&mut op, |alias| {
+                let resolved = resolve(&mut op, base, |alias| {
                     let target = self.aliases.get(alias).copied().flatten()?;
                     provisional
                         .get(&target)

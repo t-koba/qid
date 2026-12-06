@@ -2221,6 +2221,54 @@ async fn scim_bulk_resolves_earlier_and_forward_member_and_manager_references_in
 }
 
 #[tokio::test]
+async fn scim_bulk_manager_reference_uses_custom_mount_location() {
+    use serde_json::json;
+
+    let (_, repo, path) = setup_with_store().await;
+    let base = "/directory/provisioning/scim";
+    let app = Router::new().nest(
+        "/directory",
+        qid_scim::scim_routes_at("/provisioning/scim").with_state(scim_test_state(repo.clone())),
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("{base}/Bulk"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"schemas":[BULK_REQUEST_SCHEMA],"Operations":[
+                        {"method":"POST", "path":"/Users", "bulkId":"manager", "data":{"userName":"bulk-manager"}},
+                        {"method":"POST", "path":"/Users", "bulkId":"report", "data":{
+                            "userName":"bulk-report", ENTERPRISE_ALIAS: {"manager":{
+                                "value":"bulkId:manager", "$ref":"bulkId:manager"
+                            }}
+                        }}
+                    ]}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let result = response_json(response).await;
+    let operations = result["Operations"].as_array().unwrap();
+    assert_eq!(operations[0]["status"], "201");
+    assert_eq!(operations[1]["status"], "201");
+    let manager_location = operations[0]["location"].as_str().unwrap();
+    let manager_ref = operations[1]["response"][ENTERPRISE_USER_SCHEMA]["manager"]["$ref"]
+        .as_str()
+        .unwrap();
+    assert!(manager_location.starts_with("/directory/provisioning/scim/Users/"));
+    assert_eq!(manager_ref, manager_location);
+
+    let report_id = operations[1]["response"]["id"].as_str().unwrap();
+    let stored = repo.get_scim_user(report_id).await.unwrap().unwrap();
+    assert_eq!(stored.enterprise_json["manager"]["$ref"], manager_location);
+    drop((app, repo));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn scim_bulk_resolves_group_cycles_and_rolls_back_conflicts() {
     use serde_json::json;
 

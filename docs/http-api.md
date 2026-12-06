@@ -516,7 +516,9 @@ runs first: if `Accept` is absent or neither representation is acceptable, an
 authorization failure keeps its status and uses `application/scim+json`. Once
 authorized, a request for which neither representation is acceptable gets HTTP
 406 with a SCIM Error in `application/scim+json`. Successful bodyless deletes
-are unaffected.
+are unaffected. A request without an Authorization header or using a non-Bearer scheme receives a
+401 challenge `Bearer realm="qid"` without an OAuth error code; invalid tokens and insufficient
+scopes retain their `invalid_token` and `insufficient_scope` challenge details.
 
 Discovery lookups return the same object as the corresponding collection entry.
 Use the schema URI exactly as advertised, encoded as one path segment (for

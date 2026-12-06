@@ -934,6 +934,7 @@ enum ScimScopeDenial {
 
 enum ScimAuthRejection {
     Auth(QidError),
+    MissingCredentials,
     Scope(ScimScopeDenial),
 }
 
@@ -945,23 +946,23 @@ impl From<QidError> for ScimAuthRejection {
 
 impl IntoResponse for ScimAuthRejection {
     fn into_response(self) -> Response {
-        let challenge = match self {
+        let (status, challenge) = match self {
             Self::Auth(error) => return qid_http::error_response(error),
-            Self::Scope(ScimScopeDenial::Missing) => {
-                r#"Bearer realm="qid", error="insufficient_scope""#
-            }
-            Self::Scope(ScimScopeDenial::Read) => {
-                r#"Bearer realm="qid", error="insufficient_scope", scope="scim.read""#
-            }
-            Self::Scope(ScimScopeDenial::Write) => {
-                r#"Bearer realm="qid", error="insufficient_scope", scope="scim.write""#
-            }
+            Self::MissingCredentials => (StatusCode::UNAUTHORIZED, r#"Bearer realm="qid""#),
+            Self::Scope(ScimScopeDenial::Missing) => (
+                StatusCode::FORBIDDEN,
+                r#"Bearer realm="qid", error="insufficient_scope""#,
+            ),
+            Self::Scope(ScimScopeDenial::Read) => (
+                StatusCode::FORBIDDEN,
+                r#"Bearer realm="qid", error="insufficient_scope", scope="scim.read""#,
+            ),
+            Self::Scope(ScimScopeDenial::Write) => (
+                StatusCode::FORBIDDEN,
+                r#"Bearer realm="qid", error="insufficient_scope", scope="scim.write""#,
+            ),
         };
-        (
-            StatusCode::FORBIDDEN,
-            [(header::WWW_AUTHENTICATE, challenge)],
-        )
-            .into_response()
+        (status, [(header::WWW_AUTHENTICATE, challenge)]).into_response()
     }
 }
 
@@ -1010,12 +1011,26 @@ async fn scim_resource_server_auth(
     }
 }
 
+fn has_bearer_authorization(headers: &HeaderMap) -> Result<bool, QidError> {
+    let value = qid_http::sole_header_value(headers, &header::AUTHORIZATION).map_err(|_| {
+        QidError::Unauthorized {
+            message: "ambiguous Authorization header".to_string(),
+        }
+    })?;
+    Ok(value
+        .and_then(|value| value.split_ascii_whitespace().next())
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("Bearer")))
+}
+
 async fn authorize_scim_request(
     state: &AppState,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
 ) -> Result<qid_scim::ScimRequestContext, ScimAuthRejection> {
+    if !has_bearer_authorization(headers)? {
+        return Err(ScimAuthRejection::MissingCredentials);
+    }
     let htu = format!("{}{path}", state.plan.public_base_url.trim_end_matches('/'));
     let token = qid_oauth::endpoints::extract_bearer_token(headers)?;
     let decoded = qid_oauth::endpoints::decode_access_token(state, token).await?;
@@ -2018,9 +2033,15 @@ mod tests {
                 Some("text/html"),
                 "application/scim+json",
                 StatusCode::UNAUTHORIZED,
-                Some(
-                    r#"Bearer realm="qid", error="invalid_token", error_description="unauthorized: bearer access token is required""#,
-                ),
+                Some(r#"Bearer realm="qid""#),
+            ),
+            (
+                Method::POST,
+                Some("Basic dGVzdDp0ZXN0".into()),
+                None,
+                "application/scim+json",
+                StatusCode::UNAUTHORIZED,
+                Some(r#"Bearer realm="qid""#),
             ),
             (
                 Method::POST,

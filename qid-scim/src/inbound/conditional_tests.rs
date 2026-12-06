@@ -11,6 +11,9 @@ use qid_core::{
 use qid_crypto::LocalSigner;
 use qid_storage::{AnyRepository, RealmRepository, ScimRepository};
 
+const USER_LOCATION: &str = "/scim/v2/Users/user";
+const GROUP_LOCATION: &str = "/scim/v2/Groups/group";
+
 fn patch(path: &str, value: &str) -> PatchRequest {
     super::super::parse_patch(
         serde_json::json!({"Operations": [{"op": "replace", "path": path, "value": value}]}),
@@ -108,16 +111,22 @@ async fn conditions_match_current_resources_on_both_backends() {
         // must reject every mutation after an intervening write or deletion.
         let version = format!(
             "W/\"other\", {}",
-            crate::response::scim_user_version(&user, None)
+            crate::response::scim_user_version(&user, None, USER_LOCATION)
         );
-        let checked_user = check_user_preconditions(&state, &user.id, Some("corp"), Some(&version))
-            .await
-            .unwrap();
-        let group_version = crate::response::scim_group_version(&group);
-        let checked_group =
-            check_group_preconditions(&state, &group.id, Some("corp"), Some(&group_version))
+        let checked_user =
+            check_user_preconditions(&state, &user.id, Some("corp"), Some(&version), "/scim/v2")
                 .await
                 .unwrap();
+        let group_version = crate::response::scim_group_version(&group, GROUP_LOCATION);
+        let checked_group = check_group_preconditions(
+            &state,
+            &group.id,
+            Some("corp"),
+            Some(&group_version),
+            "/scim/v2",
+        )
+        .await
+        .unwrap();
         patch_user_record(
             &state,
             &user.id,
@@ -234,28 +243,36 @@ async fn exercise_current_conditions(
                     _ => v1,
                 };
                 let uv = version(
-                    crate::response::scim_user_version(user, None),
-                    crate::response::scim_user_version(&v2, None),
+                    crate::response::scim_user_version(user, None, USER_LOCATION),
+                    crate::response::scim_user_version(&v2, None, USER_LOCATION),
                 );
                 let gv = version(
-                    crate::response::scim_group_version(group),
-                    crate::response::scim_group_version(&g2),
+                    crate::response::scim_group_version(group, GROUP_LOCATION),
+                    crate::response::scim_group_version(&g2, GROUP_LOCATION),
                 );
                 let mut headers = HeaderMap::new();
                 headers.insert(IF_MATCH, HeaderValue::from_str(&uv).unwrap());
                 crate::response::check_if_match(
                     &headers,
-                    &crate::response::scim_user_version(user, None),
+                    &crate::response::scim_user_version(user, None, USER_LOCATION),
                 )
                 .unwrap();
-                let uc = Condition::from_headers(user.realm_id.clone(), &headers).unwrap();
-                let gc = check_group_preconditions(state, &group.id, Some("corp"), Some(&gv))
-                    .await
+                let uc = Condition::from_headers(user.realm_id.clone(), &headers, USER_LOCATION)
                     .unwrap();
+                let gc = check_group_preconditions(
+                    state,
+                    &group.id,
+                    Some("corp"),
+                    Some(&gv),
+                    "/scim/v2",
+                )
+                .await
+                .unwrap();
                 // Also exercise Bulk's user precheck; the same condition is applied.
-                let bulk_uc = check_user_preconditions(state, &user.id, Some("corp"), Some(&uv))
-                    .await
-                    .unwrap();
+                let bulk_uc =
+                    check_user_preconditions(state, &user.id, Some("corp"), Some(&uv), "/scim/v2")
+                        .await
+                        .unwrap();
                 let uc = if operation == "put" { bulk_uc } else { uc };
                 state.repo.update_scim_user(&v2).await.unwrap();
                 state.repo.update_scim_group(&g2).await.unwrap();
@@ -376,12 +393,16 @@ async fn exercise_current_conditions(
         let mut unowned = user.clone();
         unowned.directory_provider_id = None;
         state.repo.update_scim_user(&unowned).await.unwrap();
-        let version = crate::response::scim_user_version(&unowned, None);
-        let condition = check_user_preconditions(state, &user.id, Some("corp"), Some(&version))
-            .await
-            .unwrap();
+        let version = crate::response::scim_user_version(&unowned, None, USER_LOCATION);
+        let condition =
+            check_user_preconditions(state, &user.id, Some("corp"), Some(&version), "/scim/v2")
+                .await
+                .unwrap();
         state.repo.update_scim_user(user).await.unwrap();
-        assert_eq!(version, crate::response::scim_user_version(user, None));
+        assert_eq!(
+            version,
+            crate::response::scim_user_version(user, None, USER_LOCATION)
+        );
         let result = if operation == "patch" {
             patch_user_record(
                 state,
@@ -407,6 +428,8 @@ async fn exercise_current_conditions(
 #[tokio::test]
 async fn conditional_put_rejects_explicit_realm_move_preserves_omitted() {
     use crate::inbound::write::Condition;
+    const USER_LOCATION: &str = "/scim/v2/Users/u-realm";
+    const GROUP_LOCATION: &str = "/scim/v2/Groups/g-realm";
     use axum::http::{HeaderMap, HeaderValue, header::IF_MATCH};
     for sql in [false, true] {
         let dir = std::env::temp_dir().join(format!("qid-scim-realm-{}", ulid::Ulid::new()));
@@ -482,15 +505,15 @@ async fn conditional_put_rejects_explicit_realm_move_preserves_omitted() {
         // Direct If-Match and Bulk version share the record path.
         for via_bulk in [false, true] {
             let before_user = repo.get_scim_user(&user.id).await.unwrap().unwrap();
-            let version = crate::response::scim_user_version(&before_user, None);
+            let version = crate::response::scim_user_version(&before_user, None, USER_LOCATION);
             let expected = if via_bulk {
-                check_user_preconditions(&state, &user.id, None, Some(&version))
+                check_user_preconditions(&state, &user.id, None, Some(&version), "/scim/v2")
                     .await
                     .unwrap()
             } else {
                 let mut headers = HeaderMap::new();
                 headers.insert(IF_MATCH, HeaderValue::from_str(&version).unwrap());
-                Condition::from_headers("other".to_string(), &headers).unwrap()
+                Condition::from_headers("other".to_string(), &headers, USER_LOCATION).unwrap()
             };
             let explicit = super::super::parse_create_user(
                 serde_json::json!({"realm": "corp", "userName": "moved"}),
@@ -506,15 +529,15 @@ async fn conditional_put_rejects_explicit_realm_move_preserves_omitted() {
             let stored = repo.get_scim_user(&user.id).await.unwrap().unwrap();
             assert_eq!(stored.realm_id, "other");
             assert_eq!(stored.user_name, before_user.user_name);
-            let version = crate::response::scim_user_version(&stored, None);
+            let version = crate::response::scim_user_version(&stored, None, USER_LOCATION);
             let expected = if via_bulk {
-                check_user_preconditions(&state, &user.id, None, Some(&version))
+                check_user_preconditions(&state, &user.id, None, Some(&version), "/scim/v2")
                     .await
                     .unwrap()
             } else {
                 let mut headers = HeaderMap::new();
                 headers.insert(IF_MATCH, HeaderValue::from_str(&version).unwrap());
-                Condition::from_headers("other".to_string(), &headers).unwrap()
+                Condition::from_headers("other".to_string(), &headers, USER_LOCATION).unwrap()
             };
             let omitted =
                 super::super::parse_create_user(serde_json::json!({"userName": "kept"})).unwrap();
@@ -525,15 +548,15 @@ async fn conditional_put_rejects_explicit_realm_move_preserves_omitted() {
             assert_eq!(kept.realm_id, "other");
             assert_eq!(kept.user_name, "kept");
             let before_group = repo.get_scim_group(&group.id).await.unwrap().unwrap();
-            let version = crate::response::scim_group_version(&before_group);
+            let version = crate::response::scim_group_version(&before_group, GROUP_LOCATION);
             let expected = if via_bulk {
-                check_group_preconditions(&state, &group.id, None, Some(&version))
+                check_group_preconditions(&state, &group.id, None, Some(&version), "/scim/v2")
                     .await
                     .unwrap()
             } else {
                 let mut headers = HeaderMap::new();
                 headers.insert(IF_MATCH, HeaderValue::from_str(&version).unwrap());
-                Condition::from_headers("other".to_string(), &headers).unwrap()
+                Condition::from_headers("other".to_string(), &headers, GROUP_LOCATION).unwrap()
             };
             let explicit = serde_json::from_value::<super::super::CreateGroup>(
                 serde_json::json!({"realm": "corp", "displayName": "moved"}),
@@ -549,15 +572,15 @@ async fn conditional_put_rejects_explicit_realm_move_preserves_omitted() {
             let stored = repo.get_scim_group(&group.id).await.unwrap().unwrap();
             assert_eq!(stored.realm_id, "other");
             assert_eq!(stored.display_name, before_group.display_name);
-            let version = crate::response::scim_group_version(&stored);
+            let version = crate::response::scim_group_version(&stored, GROUP_LOCATION);
             let expected = if via_bulk {
-                check_group_preconditions(&state, &group.id, None, Some(&version))
+                check_group_preconditions(&state, &group.id, None, Some(&version), "/scim/v2")
                     .await
                     .unwrap()
             } else {
                 let mut headers = HeaderMap::new();
                 headers.insert(IF_MATCH, HeaderValue::from_str(&version).unwrap());
-                Condition::from_headers("other".to_string(), &headers).unwrap()
+                Condition::from_headers("other".to_string(), &headers, GROUP_LOCATION).unwrap()
             };
             let omitted = serde_json::from_value::<super::super::CreateGroup>(
                 serde_json::json!({"displayName": "kept"}),
@@ -577,7 +600,12 @@ async fn conditional_put_rejects_explicit_realm_move_preserves_omitted() {
                 &state,
                 &user.id,
                 Some("other"),
-                Some(&crate::response::scim_user_version(&current, None)),
+                Some(&crate::response::scim_user_version(
+                    &current,
+                    None,
+                    USER_LOCATION,
+                )),
+                "/scim/v2",
             )
             .await
             .unwrap();
@@ -596,7 +624,11 @@ async fn conditional_put_rejects_explicit_realm_move_preserves_omitted() {
                 &state,
                 &group.id,
                 Some("other"),
-                Some(&crate::response::scim_group_version(&current)),
+                Some(&crate::response::scim_group_version(
+                    &current,
+                    GROUP_LOCATION,
+                )),
+                "/scim/v2",
             )
             .await
             .unwrap();
@@ -642,7 +674,7 @@ async fn exercise_unconditional_realms(
                 Some(&user.realm_id),
                 Some(&headers),
                 |u| &u.realm_id,
-                |user| crate::response::scim_user_version(user, None),
+                |user| crate::response::scim_user_version(user, None, USER_LOCATION),
             )
             .unwrap();
             let checked_group = checked_resource(
@@ -650,11 +682,15 @@ async fn exercise_unconditional_realms(
                 None,
                 Some(&headers),
                 |g| &g.realm_id,
-                crate::response::scim_group_version,
+                |group| crate::response::scim_group_version(group, GROUP_LOCATION),
             )
             .unwrap();
-            let uc = Condition::from_headers(checked_user.realm_id.clone(), &headers).unwrap();
-            let gc = Condition::from_headers(checked_group.realm_id.clone(), &headers).unwrap();
+            let uc =
+                Condition::from_headers(checked_user.realm_id.clone(), &headers, USER_LOCATION)
+                    .unwrap();
+            let gc =
+                Condition::from_headers(checked_group.realm_id.clone(), &headers, GROUP_LOCATION)
+                    .unwrap();
             assert!(uc.is_none() && gc.is_none());
             repo.delete_scim_user(&user.id, None).await.unwrap();
             repo.delete_scim_group(&group.id, None).await.unwrap();
@@ -815,13 +851,13 @@ fn condition_rejects_non_text_if_match_instead_of_dropping_it() {
     use axum::http::{HeaderMap, HeaderValue, header::IF_MATCH};
     let mut headers = HeaderMap::new();
     assert!(
-        Condition::from_headers("corp".into(), &headers)
+        Condition::from_headers("corp".into(), &headers, USER_LOCATION)
             .unwrap()
             .is_none()
     );
     headers.insert(IF_MATCH, HeaderValue::from_bytes(b"\xff").unwrap());
     assert!(matches!(
-        Condition::from_headers("corp".into(), &headers),
+        Condition::from_headers("corp".into(), &headers, USER_LOCATION),
         Err(WriteError::PreconditionFailed)
     ));
 }
@@ -844,25 +880,33 @@ fn split_if_match_field_lines_keep_every_candidate() {
         deprovisioned_at: None,
         active: true,
     };
-    let version = crate::response::scim_user_version(&user, None);
+    let version = crate::response::scim_user_version(&user, None, USER_LOCATION);
 
     let mut headers = HeaderMap::new();
     headers.append(IF_MATCH, HeaderValue::from_static("\"stale\""));
     headers.append(IF_MATCH, HeaderValue::from_str(&version).unwrap());
     assert!(crate::response::check_if_match(&headers, &version).is_ok());
-    let condition = Condition::from_headers("corp".into(), &headers)
+    let condition = Condition::from_headers("corp".into(), &headers, USER_LOCATION)
         .unwrap()
         .unwrap();
-    assert!(condition.matches_user(&user, || crate::response::scim_user_version(&user, None)));
+    assert!(
+        condition.matches_user(&user, |location| crate::response::scim_user_version(
+            &user, None, location
+        ))
+    );
 
     let mut stale = HeaderMap::new();
     stale.append(IF_MATCH, HeaderValue::from_static("\"one\""));
     stale.append(IF_MATCH, HeaderValue::from_static("\"two\""));
     assert!(crate::response::check_if_match(&stale, &version).is_err());
-    let condition = Condition::from_headers("corp".into(), &stale)
+    let condition = Condition::from_headers("corp".into(), &stale, USER_LOCATION)
         .unwrap()
         .unwrap();
-    assert!(!condition.matches_user(&user, || crate::response::scim_user_version(&user, None)));
+    assert!(
+        !condition.matches_user(&user, |location| crate::response::scim_user_version(
+            &user, None, location
+        ))
+    );
 
     let mut bad = HeaderMap::new();
     bad.append(IF_MATCH, HeaderValue::from_str(&version).unwrap());
@@ -872,7 +916,7 @@ fn split_if_match_field_lines_keep_every_candidate() {
         Err("invalid If-Match header")
     );
     assert!(matches!(
-        Condition::from_headers("corp".into(), &bad),
+        Condition::from_headers("corp".into(), &bad, USER_LOCATION),
         Err(WriteError::PreconditionFailed)
     ));
 }

@@ -6,7 +6,7 @@ use super::write::{self, Condition, WriteError, WriteResult};
 use super::{enterprise, patch_path};
 use axum::{
     extract::{
-        Extension, Path, Query, RawQuery, State,
+        Extension, OriginalUri, Path, Query, RawQuery, State,
         rejection::{PathRejection, QueryRejection},
     },
     http::{HeaderMap, StatusCode, header::IF_NONE_MATCH},
@@ -23,7 +23,11 @@ use qid_storage::{ScimMutation, ScimMutationResult, prelude::*};
 use serde_json::Value;
 use std::{collections::BTreeSet, sync::Arc};
 
-use crate::{ENTERPRISE_USER_SCHEMA, ScimRequestContext, filter, scoped_realm};
+use crate::{
+    ENTERPRISE_USER_SCHEMA, ScimRequestContext, filter,
+    response::{self, parent_path, resource_location},
+    scoped_realm,
+};
 
 use super::{
     CreateUser, ListQuery, PatchOperation, PatchRequest, ScimJson, bool_value,
@@ -33,6 +37,7 @@ use super::{
 
 pub(crate) async fn list_users<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
+    OriginalUri(uri): OriginalUri,
     context: Option<Extension<ScimRequestContext>>,
     query: Result<Query<ListQuery>, QueryRejection>,
     sort: Result<Query<SortQuery>, QueryRejection>,
@@ -51,11 +56,12 @@ pub(crate) async fn list_users<R: Repository>(
         Ok(projection) => projection,
         Err(error) => return super::scim_validation_error(error),
     };
-    users(&state, context, query, sort, projection).await
+    users(&state, uri.path(), context, query, sort, projection).await
 }
 
 pub(crate) async fn search_users<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
+    OriginalUri(uri): OriginalUri,
     context: Option<Extension<ScimRequestContext>>,
     query: Result<Query<SearchQuery>, QueryRejection>,
     ScimJson(body): ScimJson<SearchRequest>,
@@ -67,11 +73,20 @@ pub(crate) async fn search_users<R: Repository>(
         Ok(query) => query,
         Err(error) => return super::scim_validation_error(error),
     };
-    users(&state, context, query, sort, projection).await
+    users(
+        &state,
+        parent_path(uri.path()),
+        context,
+        query,
+        sort,
+        projection,
+    )
+    .await
 }
 
 async fn users<R: Repository>(
     state: &SharedState<R>,
+    collection: &str,
     context: Option<Extension<ScimRequestContext>>,
     query: ListQuery,
     sort: SortQuery,
@@ -120,8 +135,8 @@ async fn users<R: Repository>(
     let resources = page
         .into_iter()
         .map(|user| {
-            let resource = crate::response::scim_user(user, protocol, &projection);
-            projection.project_resource(resource, schemas)
+            let location = resource_location(collection, &user.id);
+            response::scim_user(user, protocol, &projection, &location).1
         })
         .collect();
     pagination.response(total, resources)
@@ -151,6 +166,7 @@ pub(crate) fn scim_cursor_secret<R: Repository>(
 
 pub(crate) async fn create_user<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
+    OriginalUri(uri): OriginalUri,
     context: Option<Extension<ScimRequestContext>>,
     ScimJson(raw): ScimJson<serde_json::Value>,
 ) -> impl IntoResponse {
@@ -159,7 +175,10 @@ pub(crate) async fn create_user<R: Repository>(
     req.realm = super::realm_opt(context.as_ref().map(|ext| &ext.0), req.realm);
     let projection = Projection::for_write(&req.custom);
     match create_user_record(&state, req).await {
-        Ok(user) => user_response(&state, StatusCode::CREATED, user, &projection),
+        Ok(user) => {
+            let location = resource_location(uri.path(), &user.id);
+            user_response(&state, StatusCode::CREATED, user, &projection, &location)
+        }
         Err(e) => super::scim_create_error(e, "User"),
     }
 }
@@ -209,6 +228,7 @@ pub(super) fn build_user<R: Repository>(
 
 pub(crate) async fn get_user<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
+    OriginalUri(uri): OriginalUri,
     context: Option<Extension<ScimRequestContext>>,
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
@@ -217,6 +237,7 @@ pub(crate) async fn get_user<R: Repository>(
     let Some(id) = super::scim_path(path) else {
         return super::malformed_scim_path_response();
     };
+    let location = resource_location(parent_path(uri.path()), &id);
     let projection = match Projection::from_query(raw.as_deref()) {
         Ok(projection) => projection,
         Err(error) => return super::scim_validation_error(error),
@@ -227,7 +248,7 @@ pub(crate) async fn get_user<R: Repository>(
         context.as_ref().map(|ctx| ctx.realm_id.as_str()),
         None,
         |value| &value.realm_id,
-        |user| user_version(&state, user),
+        |user| user_version(&state, user, &location),
     ) {
         Ok(value) => {
             if let Err(error) =
@@ -236,16 +257,16 @@ pub(crate) async fn get_user<R: Repository>(
                 return super::scim_validation_error(error);
             }
             if headers.contains_key(IF_NONE_MATCH) {
-                let version = user_version(&state, &value);
+                let version = user_version(&state, &value, &location);
                 match crate::response::check_if_none_match(&headers, &version) {
-                    Ok(true) => return crate::response::not_modified_response(&version),
+                    Ok(true) => return crate::response::not_modified_response(&version, &location),
                     Ok(false) => {}
                     Err(detail) => {
                         return crate::response::scim_error(StatusCode::BAD_REQUEST, detail);
                     }
                 }
             }
-            user_response(&state, StatusCode::OK, value, &projection)
+            user_response(&state, StatusCode::OK, value, &projection, &location)
         }
         Err(response) => *response,
     }
@@ -253,6 +274,7 @@ pub(crate) async fn get_user<R: Repository>(
 
 pub(crate) async fn replace_user<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
+    OriginalUri(uri): OriginalUri,
     context: Option<Extension<ScimRequestContext>>,
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
@@ -261,26 +283,27 @@ pub(crate) async fn replace_user<R: Repository>(
     let Some(id) = super::scim_path(path) else {
         return super::malformed_scim_path_response();
     };
+    let location = resource_location(parent_path(uri.path()), &id);
     metrics::counter!("qid_scim_operations_total", "operation" => "replace_user").increment(1);
     let existing = match super::write::checked_resource(
         state.repo.get_scim_user(&id).await,
         context.as_ref().map(|ctx| ctx.realm_id.as_str()),
         Some(&headers),
         |value| &value.realm_id,
-        |user| user_version(&state, user),
+        |user| user_version(&state, user, &location),
     ) {
         Ok(value) => value,
         Err(response) => return *response,
     };
     let mut req = parse_body!(raw, super::parse_create_user);
     req.realm = super::realm_opt(context.as_ref().map(|ext| &ext.0), req.realm);
-    let expected = match Condition::from_headers(existing.realm_id.clone(), &headers) {
+    let expected = match Condition::from_headers(existing.realm_id.clone(), &headers, &location) {
         Ok(expected) => expected,
         Err(error) => return error.into_response(),
     };
     let projection = Projection::for_write(&req.custom);
     match replace_user_record(&state, &id, req, expected, Some(&existing.realm_id)).await {
-        Ok(user) => user_response(&state, StatusCode::OK, user, &projection),
+        Ok(user) => user_response(&state, StatusCode::OK, user, &projection, &location),
         Err(e) => e.into_response(),
     }
 }
@@ -355,6 +378,7 @@ pub(crate) async fn replace_user_record<R: Repository>(
 
 pub(crate) async fn patch_user<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
+    OriginalUri(uri): OriginalUri,
     context: Option<Extension<ScimRequestContext>>,
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
@@ -363,6 +387,7 @@ pub(crate) async fn patch_user<R: Repository>(
     let Some(id) = super::scim_path(path) else {
         return super::malformed_scim_path_response();
     };
+    let location = resource_location(parent_path(uri.path()), &id);
     metrics::counter!("qid_scim_operations_total", "operation" => "patch_user").increment(1);
     let req = parse_body!(raw, super::parse_user_patch);
     let user = match super::write::checked_resource(
@@ -370,18 +395,18 @@ pub(crate) async fn patch_user<R: Repository>(
         context.as_ref().map(|ctx| ctx.realm_id.as_str()),
         Some(&headers),
         |value| &value.realm_id,
-        |user| user_version(&state, user),
+        |user| user_version(&state, user, &location),
     ) {
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let expected = match Condition::from_headers(user.realm_id.clone(), &headers) {
+    let expected = match Condition::from_headers(user.realm_id.clone(), &headers, &location) {
         Ok(expected) => expected,
         Err(error) => return error.into_response(),
     };
     let projection = Projection::for_patch(&req);
     match patch_user_record(&state, &id, req, expected, Some(&user.realm_id)).await {
-        Ok(user) => user_response(&state, StatusCode::OK, user, &projection),
+        Ok(user) => user_response(&state, StatusCode::OK, user, &projection, &location),
         Err(e) => e.into_response(),
     }
 }
@@ -921,6 +946,7 @@ fn apply_enterprise_patch(
 
 pub(crate) async fn delete_user<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
+    OriginalUri(uri): OriginalUri,
     context: Option<Extension<ScimRequestContext>>,
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
@@ -929,6 +955,7 @@ pub(crate) async fn delete_user<R: Repository>(
     let Some(id) = super::scim_path(path) else {
         return super::malformed_scim_path_response();
     };
+    let location = resource_location(parent_path(uri.path()), &id);
     let hard = match super::parse_hard_delete_query(raw.as_deref()) {
         Ok(value) => value,
         Err(error) => return super::scim_validation_error(error),
@@ -939,12 +966,12 @@ pub(crate) async fn delete_user<R: Repository>(
         context.as_ref().map(|ctx| ctx.realm_id.as_str()),
         Some(&headers),
         |value| &value.realm_id,
-        |user| user_version(&state, user),
+        |user| user_version(&state, user, &location),
     ) {
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let expected = match Condition::from_headers(user.realm_id.clone(), &headers) {
+    let expected = match Condition::from_headers(user.realm_id.clone(), &headers, &location) {
         Ok(expected) => expected,
         Err(error) => return error.into_response(),
     };
@@ -967,7 +994,9 @@ pub(crate) async fn delete_user_record<R: Repository>(
             .mutate_scim_user(
                 id,
                 Box::new(move |current| {
-                    if !condition.matches_user(current, || user_version(state, current)) {
+                    if !condition
+                        .matches_user(current, |location| user_version(state, current, location))
+                    {
                         return Ok(ScimMutation::Reject);
                     }
                     Ok(if hard_delete {
@@ -1023,10 +1052,9 @@ async fn write_user<R: Repository>(
         .mutate_scim_user(
             id,
             Box::new(move |current| {
-                if expected
-                    .as_ref()
-                    .is_some_and(|c| !c.matches_user(current, || user_version(state, current)))
-                    || (!conditional && realm.is_some_and(|r| r != current.realm_id))
+                if expected.as_ref().is_some_and(|c| {
+                    !c.matches_user(current, |location| user_version(state, current, location))
+                }) || (!conditional && realm.is_some_and(|r| r != current.realm_id))
                 {
                     return Ok(ScimMutation::Reject);
                 }
@@ -1037,8 +1065,12 @@ async fn write_user<R: Repository>(
     write::resolve_mutation(result, rejected, conditional, "scim user")
 }
 
-pub(super) fn user_version<R: Repository>(state: &SharedState<R>, user: &ScimUser) -> String {
-    crate::response::scim_user_version(user, custom::protocol(state, &user.realm_id))
+pub(super) fn user_version<R: Repository>(
+    state: &SharedState<R>,
+    user: &ScimUser,
+    location: &str,
+) -> String {
+    response::scim_user_version(user, custom::protocol(state, &user.realm_id), location)
 }
 
 fn user_response<R: Repository>(
@@ -1046,9 +1078,11 @@ fn user_response<R: Repository>(
     status: StatusCode,
     user: ScimUser,
     projection: &Projection,
+    location: &str,
 ) -> axum::response::Response {
     let protocol = custom::protocol(state, &user.realm_id);
-    crate::response::scim_user_response(status, user, protocol, projection)
+    let (etag, value) = response::scim_user(user, protocol, projection, location);
+    response::resource_response(status, location, etag, value)
 }
 
 pub(super) fn publish_user_write(user: &ScimUser, operation: &str) {

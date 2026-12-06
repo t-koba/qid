@@ -1,7 +1,7 @@
 use axum::{
     Json,
     body::to_bytes,
-    extract::{Extension, Request, State},
+    extract::{Extension, OriginalUri, Request, State},
     http::StatusCode,
     response::IntoResponse,
 };
@@ -23,7 +23,7 @@ use super::users::{
 use super::write::WriteError;
 use crate::{
     ScimRequestContext,
-    response::{scim_error, scim_error_body},
+    response::{self, parent_path, resource_location, scim_error, scim_error_body},
 };
 
 mod references;
@@ -155,6 +155,7 @@ fn parse_bulk_request(
 pub(crate) async fn bulk<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
+    OriginalUri(uri): OriginalUri,
     request: Request,
 ) -> impl IntoResponse {
     let context_realm = context.as_ref().map(|ext| ext.realm_id.as_str());
@@ -185,8 +186,14 @@ pub(crate) async fn bulk<R: Repository>(
         Ok(request) => request,
         Err((status, detail)) => return scim_error(status, &detail),
     };
-    let operations =
-        references::apply(&state, context_realm, request_operations, fail_on_errors).await;
+    let operations = references::apply(
+        &state,
+        parent_path(uri.path()),
+        context_realm,
+        request_operations,
+        fail_on_errors,
+    )
+    .await;
     Json(serde_json::json!({
         "schemas": ["urn:ietf:params:scim:api:messages:2.0:BulkResponse"],
         "Operations": operations
@@ -198,6 +205,7 @@ async fn apply_bulk_operation<R: Repository>(
     state: &SharedState<R>,
     context_realm: Option<&str>,
     op: BulkOperation,
+    base: &str,
 ) -> serde_json::Value {
     let method = op.method.to_ascii_uppercase();
     let (path, query) = normalize_bulk_path(&op.path);
@@ -226,6 +234,11 @@ async fn apply_bulk_operation<R: Repository>(
             "version is not applicable to create operations",
         );
     }
+    let version = op.version.as_deref();
+    let user_condition =
+        async |id| check_user_preconditions(state, id, context_realm, version, base).await;
+    let group_condition =
+        async |id| check_group_preconditions(state, id, context_realm, version, base).await;
     match (method.as_str(), path.as_str()) {
         (verb, path)
             if (verb == "POST" && matches!(path, "/Users" | "Users"))
@@ -236,9 +249,7 @@ async fn apply_bulk_operation<R: Repository>(
             };
             let id = (verb == "PUT").then(|| path.trim_start_matches("/Users/"));
             let expected = if let Some(id) = id {
-                match check_user_preconditions(state, id, context_realm, op.version.as_deref())
-                    .await
-                {
+                match user_condition(id).await {
                     Ok(expected) => expected,
                     Err((status, detail)) => {
                         return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
@@ -271,27 +282,21 @@ async fn apply_bulk_operation<R: Repository>(
             };
             let status = if id.is_some() { "200" } else { "201" };
             match result {
-                Ok(user) => bulk_success(
-                    method,
-                    op.bulk_id,
-                    status,
-                    Some(format!("/scim/v2/Users/{}", user.id)),
-                    Some(user_response(state, user, &projection)),
-                ),
+                Ok(user) => {
+                    let (location, response) = user_response(state, user, &projection, base);
+                    bulk_success(method, op.bulk_id, status, Some(location), Some(response))
+                }
                 Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
             }
         }
         ("PATCH", path) if path.starts_with("/Users/") => {
             let id = path.trim_start_matches("/Users/");
-            let expected =
-                match check_user_preconditions(state, id, context_realm, op.version.as_deref())
-                    .await
-                {
-                    Ok(expected) => expected,
-                    Err((status, detail)) => {
-                        return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
-                    }
-                };
+            let expected = match user_condition(id).await {
+                Ok(expected) => expected,
+                Err((status, detail)) => {
+                    return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
+                }
+            };
             let Some(data) = op.data else {
                 return bulk_error(Some(&method), op.bulk_id, "400", "data required");
             };
@@ -308,13 +313,10 @@ async fn apply_bulk_operation<R: Repository>(
             };
             let projection = Projection::for_patch(&req);
             match patch_user_record(state, id, req, expected, context_realm).await {
-                Ok(user) => bulk_success(
-                    method,
-                    op.bulk_id,
-                    "200",
-                    Some(format!("/scim/v2/Users/{}", user.id)),
-                    Some(user_response(state, user, &projection)),
-                ),
+                Ok(user) => {
+                    let (location, response) = user_response(state, user, &projection, base);
+                    bulk_success(method, op.bulk_id, "200", Some(location), Some(response))
+                }
                 Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
             }
         }
@@ -324,9 +326,7 @@ async fn apply_bulk_operation<R: Repository>(
         {
             let id = (verb == "PUT").then(|| path.trim_start_matches("/Groups/"));
             let expected = if let Some(id) = id {
-                match check_group_preconditions(state, id, context_realm, op.version.as_deref())
-                    .await
-                {
+                match group_condition(id).await {
                     Ok(expected) => expected,
                     Err((status, detail)) => {
                         return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
@@ -361,27 +361,21 @@ async fn apply_bulk_operation<R: Repository>(
             };
             let status = if id.is_some() { "200" } else { "201" };
             match result {
-                Ok(group) => bulk_success(
-                    method,
-                    op.bulk_id,
-                    status,
-                    Some(format!("/scim/v2/Groups/{}", group.id)),
-                    Some(crate::response::scim_group(group)),
-                ),
+                Ok(group) => {
+                    let (location, response) = group_response(group, base);
+                    bulk_success(method, op.bulk_id, status, Some(location), Some(response))
+                }
                 Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
             }
         }
         ("PATCH", path) if path.starts_with("/Groups/") => {
             let id = path.trim_start_matches("/Groups/");
-            let expected =
-                match check_group_preconditions(state, id, context_realm, op.version.as_deref())
-                    .await
-                {
-                    Ok(expected) => expected,
-                    Err((status, detail)) => {
-                        return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
-                    }
-                };
+            let expected = match group_condition(id).await {
+                Ok(expected) => expected,
+                Err((status, detail)) => {
+                    return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
+                }
+            };
             let Some(data) = op.data else {
                 return bulk_error(Some(&method), op.bulk_id, "400", "data required");
             };
@@ -397,13 +391,10 @@ async fn apply_bulk_operation<R: Repository>(
                 }
             };
             match patch_group_record(state, id, req, expected, context_realm).await {
-                Ok(group) => bulk_success(
-                    method,
-                    op.bulk_id,
-                    "200",
-                    Some(format!("/scim/v2/Groups/{}", group.id)),
-                    Some(crate::response::scim_group(group)),
-                ),
+                Ok(group) => {
+                    let (location, response) = group_response(group, base);
+                    bulk_success(method, op.bulk_id, "200", Some(location), Some(response))
+                }
                 Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
             }
         }
@@ -415,15 +406,12 @@ async fn apply_bulk_operation<R: Repository>(
                 }
             };
             let id = path.trim_start_matches("/Users/");
-            let expected =
-                match check_user_preconditions(state, id, context_realm, op.version.as_deref())
-                    .await
-                {
-                    Ok(expected) => expected,
-                    Err((status, detail)) => {
-                        return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
-                    }
-                };
+            let expected = match user_condition(id).await {
+                Ok(expected) => expected,
+                Err((status, detail)) => {
+                    return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
+                }
+            };
             match delete_user_record(state, id, hard_delete, expected, context_realm).await {
                 Ok(()) => bulk_success(method, op.bulk_id, "204", None, None),
                 Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
@@ -431,15 +419,12 @@ async fn apply_bulk_operation<R: Repository>(
         }
         ("DELETE", path) if path.starts_with("/Groups/") => {
             let id = path.trim_start_matches("/Groups/");
-            let expected =
-                match check_group_preconditions(state, id, context_realm, op.version.as_deref())
-                    .await
-                {
-                    Ok(expected) => expected,
-                    Err((status, detail)) => {
-                        return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
-                    }
-                };
+            let expected = match group_condition(id).await {
+                Ok(expected) => expected,
+                Err((status, detail)) => {
+                    return bulk_error(Some(&method), op.bulk_id, &status.to_string(), &detail);
+                }
+            };
             match delete_group_record(state, id, expected, context_realm).await {
                 Ok(()) => bulk_success(method, op.bulk_id, "204", None, None),
                 Err(e) => bulk_write_error(Some(&method), op.bulk_id, e),
@@ -454,14 +439,22 @@ async fn apply_bulk_operation<R: Repository>(
     }
 }
 
-// Carry the full condition into the serialized mutation for revalidation.
 fn user_response<R: Repository>(
     state: &SharedState<R>,
     user: qid_core::models::ScimUser,
     projection: &Projection,
-) -> serde_json::Value {
+    base: &str,
+) -> (String, Value) {
     let protocol = custom::protocol(state, &user.realm_id);
-    crate::response::scim_user(user, protocol, projection)
+    let location = resource_location(&format!("{base}/Users"), &user.id);
+    let value = response::scim_user(user, protocol, projection, &location).1;
+    (location, value)
+}
+
+fn group_response(group: qid_core::models::ScimGroup, base: &str) -> (String, Value) {
+    let location = resource_location(&format!("{base}/Groups"), &group.id);
+    let value = response::scim_group(group, &location).1;
+    (location, value)
 }
 
 async fn check_user_preconditions<R: Repository>(
@@ -469,6 +462,7 @@ async fn check_user_preconditions<R: Repository>(
     id: &str,
     context_realm: Option<&str>,
     version: Option<&str>,
+    base: &str,
 ) -> Result<Option<super::write::Condition>, (u16, String)> {
     if context_realm.is_none() && version.is_none() {
         return Ok(None);
@@ -482,11 +476,17 @@ async fn check_user_preconditions<R: Repository>(
     if context_realm.is_some_and(|realm_id| user.realm_id != realm_id) {
         return Err((404, "scim user not found".to_string()));
     }
-    if let Some(version) = version {
-        crate::response::check_resource_version(version, &user_version(state, &user))
-            .map_err(|detail| (412, detail.to_string()))?;
-    }
-    Ok(version.map(|version| super::write::Condition::new(user.realm_id, version)))
+    let Some(version) = version else {
+        return Ok(None);
+    };
+    let location = resource_location(&format!("{base}/Users"), &user.id);
+    crate::response::check_resource_version(version, &user_version(state, &user, &location))
+        .map_err(|detail| (412, detail.to_string()))?;
+    Ok(Some(super::write::Condition::new(
+        user.realm_id,
+        version,
+        &location,
+    )))
 }
 
 async fn check_group_preconditions<R: Repository>(
@@ -494,6 +494,7 @@ async fn check_group_preconditions<R: Repository>(
     id: &str,
     context_realm: Option<&str>,
     version: Option<&str>,
+    base: &str,
 ) -> Result<Option<super::write::Condition>, (u16, String)> {
     if context_realm.is_none() && version.is_none() {
         return Ok(None);
@@ -507,14 +508,20 @@ async fn check_group_preconditions<R: Repository>(
     if context_realm.is_some_and(|realm_id| group.realm_id != realm_id) {
         return Err((404, "scim group not found".to_string()));
     }
-    if let Some(version) = version {
-        crate::response::check_resource_version(
-            version,
-            &crate::response::scim_group_version(&group),
-        )
-        .map_err(|detail| (412, detail.to_string()))?;
-    }
-    Ok(version.map(|version| super::write::Condition::new(group.realm_id, version)))
+    let Some(version) = version else {
+        return Ok(None);
+    };
+    let location = resource_location(&format!("{base}/Groups"), &group.id);
+    crate::response::check_resource_version(
+        version,
+        &crate::response::scim_group_version(&group, &location),
+    )
+    .map_err(|detail| (412, detail.to_string()))?;
+    Ok(Some(super::write::Condition::new(
+        group.realm_id,
+        version,
+        &location,
+    )))
 }
 
 fn normalize_bulk_path(path: &str) -> (String, Option<String>) {
@@ -531,7 +538,7 @@ fn bulk_success(
     bulk_id: Option<String>,
     status: &str,
     location: Option<String>,
-    response: Option<serde_json::Value>,
+    response: Option<Value>,
 ) -> serde_json::Value {
     let mut item = serde_json::json!({ "method": method, "status": status });
     if let Some(bulk_id) = bulk_id {
@@ -603,6 +610,25 @@ fn bulk_error_item(
 #[cfg(test)]
 #[path = "conditional_tests.rs"]
 mod conditional_tests;
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    #[test]
+    fn bulk_operation_location_does_not_depend_on_projected_metadata() {
+        let body = serde_json::json!({"id": "resource"});
+        let response = bulk_success(
+            "POST".into(),
+            Some("create".into()),
+            "201",
+            Some("/custom/Users/resource".into()),
+            Some(body.clone()),
+        );
+        assert_eq!(response["location"], "/custom/Users/resource");
+        assert_eq!(response["response"], body);
+    }
+}
 
 #[cfg(test)]
 mod backend_error_tests {

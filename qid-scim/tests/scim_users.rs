@@ -5,7 +5,10 @@ use axum::{
     body::Body,
     http::{
         Method, Request, StatusCode,
-        header::{ACCEPT, ALLOW, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, VARY},
+        header::{
+            ACCEPT, ALLOW, CONTENT_LOCATION, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, LOCATION,
+            VARY,
+        },
     },
 };
 use http_body_util::BodyExt;
@@ -13251,4 +13254,191 @@ async fn scim_fallthrough_routes_merge_across_base_paths() {
     drop(app);
     drop(repo);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn scim_resource_locations_follow_default_and_custom_mounts() {
+    use serde_json::json;
+
+    let (default_app, repo, store) = setup_with_store().await;
+    let custom_app = Router::new().nest(
+        "/directory",
+        qid_scim::scim_routes_at("/provisioning/scim").with_state(scim_test_state(repo.clone())),
+    );
+    let encoded_id = "caf%C3%A9%2Fa%3Fb%23c%25%20d%2B";
+    let supplied_id = "café/a?b#c% d+";
+    for (app, base) in [
+        (&default_app, "/scim/v2"),
+        (&custom_app, "/directory/provisioning/scim"),
+    ] {
+        for (resource, body, encoded) in [
+            ("Users", json!({"userName":base,"realm":"corp"}), None),
+            ("Groups", json!({"displayName":base,"realm":"corp"}), None),
+            (
+                "Devices",
+                json!({"id":format!("{supplied_id}{base}"),"displayName":"Test device","realm":"corp"}),
+                Some(format!("{encoded_id}{}", base.replace('/', "%2F"))),
+            ),
+            (
+                "EventSubscriptions",
+                json!({"id":format!("{supplied_id}{base}"),"callback":"https://events.example.com/updates","eventTypes":["user.created"],"realm":"corp"}),
+                Some(format!("{encoded_id}{}", base.replace('/', "%2F"))),
+            ),
+        ] {
+            let collection = format!("{base}/{resource}");
+            let created = app
+                .clone()
+                .oneshot(
+                    Request::post(format!("https://request.example{collection}?ignored=1"))
+                        .header(CONTENT_TYPE, "application/scim+json")
+                        .header("host", "host.example")
+                        .header("forwarded", "host=forwarded.example;proto=https")
+                        .header("x-forwarded-host", "proxy.example")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(created.status(), StatusCode::CREATED, "{collection}");
+            let created_headers = created.headers().clone();
+            let body = response_json(created).await;
+            let id = body["id"].as_str().unwrap();
+            let location = format!("{collection}/{}", encoded.as_deref().unwrap_or(id));
+            let etag = created_headers[ETAG].to_str().unwrap();
+            assert_eq!(created_headers[LOCATION], location);
+            assert_eq!(created_headers[CONTENT_LOCATION], location);
+            assert_eq!(body["meta"]["location"], location);
+            assert_eq!(body["meta"]["version"], etag);
+
+            // Use noncanonical percent escapes on the item request; not the raw URI in the header.
+            let item_uri = format!("{}?realm=corp", location.replace("%2F", "%2f"));
+            let fetched = app
+                .clone()
+                .oneshot(Request::get(&item_uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(fetched.status(), StatusCode::OK);
+            assert_eq!(fetched.headers()[CONTENT_LOCATION], location);
+            assert!(!fetched.headers().contains_key(LOCATION));
+            assert_eq!(fetched.headers()[ETAG], etag);
+            assert_eq!(response_json(fetched).await["meta"], body["meta"]);
+            let not_modified = app
+                .clone()
+                .oneshot(
+                    Request::get(item_uri)
+                        .header(IF_NONE_MATCH, etag)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(not_modified.headers()[CONTENT_LOCATION], location);
+
+            let listed = get_json(app, &format!("{collection}?realm=corp"), None).await;
+            let listed = listed["Resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["id"] == id)
+                .unwrap();
+            assert_eq!(listed["meta"], body["meta"]);
+        }
+    }
+    drop((default_app, custom_app, repo));
+    std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn scim_resource_locations_match_search_mutation_and_bulk_bodies() {
+    use serde_json::json;
+
+    let (_, repo, store) = setup_with_store().await;
+    let base = "/provisioning";
+    let app = qid_scim::scim_routes_at(base).with_state(scim_test_state(repo.clone()));
+    // Exercise both Bulk renderers: an acyclic User and a self-referencing Group.
+    let bulk = |operations| {
+        Request::post(format!("{base}/Bulk"))
+            .header(CONTENT_TYPE, "application/scim+json")
+            .body(Body::from(
+                json!({"schemas":[BULK_REQUEST_SCHEMA],"Operations":operations}).to_string(),
+            ))
+            .unwrap()
+    };
+    let created = app.clone().oneshot(bulk(json!([
+        {"method":"POST","path":"/Users","bulkId":"user","data":{"realm":"corp","userName":"original"}},
+        {"method":"POST","path":"/Groups","bulkId":"group","data":{"realm":"corp","displayName":"original","members":[{"value":"bulkId:group"}]}}
+    ]))).await.unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+    assert!(!created.headers().contains_key(CONTENT_LOCATION));
+    let created = response_json(created).await;
+    for (index, (resource, attribute)) in [("Users", "userName"), ("Groups", "displayName")]
+        .into_iter()
+        .enumerate()
+    {
+        let op = &created["Operations"][index];
+        assert_eq!(op["status"], "201", "{op}");
+        let id = op["response"]["id"].as_str().unwrap();
+        let location = format!("{base}/{resource}/{id}");
+        let version = op["response"]["meta"]["version"].as_str().unwrap();
+        assert_eq!(op["location"], location);
+        assert_eq!(op["response"]["meta"]["location"], location);
+        let search = app
+            .clone()
+            .oneshot(
+                Request::post(format!("{base}/{resource}/.search?realm=corp"))
+                    .header(CONTENT_TYPE, "application/scim+json")
+                    .body(Body::from(json!({"schemas":[SEARCH_SCHEMA]}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(search.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(search).await["Resources"][0]["meta"],
+            op["response"]["meta"]
+        );
+
+        let patch = json!({"schemas":[PATCH_OP_SCHEMA], "Operations":[{"op":"replace","path":attribute,"value":"updated"}]});
+        let patched = app
+            .clone()
+            .oneshot(
+                Request::patch(&location)
+                    .header(CONTENT_TYPE, "application/scim+json")
+                    .header(IF_MATCH, version)
+                    .body(Body::from(patch.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patched.status(), StatusCode::OK);
+        assert_eq!(patched.headers()[CONTENT_LOCATION], location);
+        assert!(!patched.headers().contains_key(LOCATION));
+        let version = patched.headers()[ETAG].to_str().unwrap().to_owned();
+        let patched = response_json(patched).await;
+        assert_eq!(patched["meta"]["location"], location);
+        assert_eq!(patched["meta"]["version"], version);
+
+        let replaced = app
+            .clone()
+            .oneshot(bulk(json!([{
+                "method":"PUT", "path":format!("/{resource}/{id}"),"version":version,
+                "data":{"realm":"corp", (attribute):"replaced"}
+            }])))
+            .await
+            .unwrap();
+        assert_eq!(replaced.status(), StatusCode::OK);
+        let replaced = response_json(replaced).await;
+        let op = &replaced["Operations"][0];
+        assert_eq!(op["status"], "200", "{op}");
+        assert_eq!(op["location"], location);
+        assert_eq!(op["response"]["meta"]["location"], location);
+        assert_eq!(
+            get_json(&app, &location, None).await["meta"],
+            op["response"]["meta"]
+        );
+    }
+
+    drop((app, repo));
+    std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
 }

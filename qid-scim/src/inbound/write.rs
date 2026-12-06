@@ -127,22 +127,25 @@ pub(super) fn resolve_mutation<T>(
 pub(super) struct Condition {
     realm_id: String,
     version: String,
+    location: String,
 }
 
 impl Condition {
-    pub(super) fn new(realm_id: String, version: &str) -> Self {
+    pub(super) fn new(realm_id: String, version: &str, location: &str) -> Self {
         Self {
             realm_id,
             version: version.to_string(),
+            location: location.to_string(),
         }
     }
 
     pub(super) fn from_headers(
         realm_id: String,
         headers: &axum::http::HeaderMap,
+        location: &str,
     ) -> WriteResult<Option<Self>> {
         match qid_http::combined_header_value(headers, &axum::http::header::IF_MATCH, ", ") {
-            Ok(Some(version)) => Ok(Some(Self::new(realm_id, &version))),
+            Ok(Some(version)) => Ok(Some(Self::new(realm_id, &version, location))),
             Ok(None) => Ok(None),
             Err(_) => Err(WriteError::PreconditionFailed),
         }
@@ -151,17 +154,18 @@ impl Condition {
     pub(super) fn matches_user(
         &self,
         user: &qid_core::models::ScimUser,
-        version: impl FnOnce() -> String,
+        version: impl FnOnce(&str) -> String,
     ) -> bool {
         self.realm_id == user.realm_id
-            && crate::response::check_resource_version(&self.version, &version()).is_ok()
+            && crate::response::check_resource_version(&self.version, &version(&self.location))
+                .is_ok()
     }
 
     pub(super) fn matches_group(&self, group: &qid_core::models::ScimGroup) -> bool {
         self.realm_id == group.realm_id
             && crate::response::check_resource_version(
                 &self.version,
-                &crate::response::scim_group_version(group),
+                &crate::response::scim_group_version(group, &self.location),
             )
             .is_ok()
     }

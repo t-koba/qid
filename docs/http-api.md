@@ -457,6 +457,16 @@ details endpoint is independent of this binding state.
 
 SCIM base path defaults to `/scim/v2` and can be configured per realm.
 
+User, Group, Device, and EventSubscription representations carry the canonical
+resource path in `meta.location` when `meta` is returned, including in lists and
+Bulk response bodies, where it matches the operation's `location`.
+Single-resource responses use the same path in
+`Content-Location`, and direct creates (`201 Created`) also set `Location`
+([RFC 7643 §3.1](https://www.rfc-editor.org/rfc/rfc7643.html#section-3.1),
+[RFC 7644 §3.3](https://www.rfc-editor.org/rfc/rfc7644.html#section-3.3)). The path
+uses the request's SCIM mount and percent-encodes the ID as one segment. It does
+not include query parameters or an origin inferred from headers.
+
 | Method | Path | Notes |
 | --- | --- | --- |
 | `GET` | `<base>/ServiceProviderConfig` | SCIM service provider config. |

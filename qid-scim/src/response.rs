@@ -5,8 +5,8 @@ pub(crate) mod negotiation;
 use axum::{
     Json,
     http::{
-        HeaderMap, HeaderValue, StatusCode,
-        header::{ETAG, IF_MATCH, IF_NONE_MATCH, VARY},
+        HeaderMap, StatusCode,
+        header::{CONTENT_LOCATION, ETAG, IF_MATCH, IF_NONE_MATCH, LOCATION, VARY},
     },
     response::IntoResponse,
 };
@@ -114,50 +114,74 @@ pub(crate) fn cursor_scope_fingerprint(
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hasher.finalize())
 }
 
-pub(crate) fn scim_user_response(
+// Item, .search and Bulk requests use the same mount path as the collection.
+pub(crate) fn parent_path(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+pub(crate) fn resource_location(collection: &str, id: &str) -> String {
+    // Never emit a network-path reference, even with a mount starting with //.
+    let mut location = if collection.starts_with("//") {
+        format!("/.{collection}/")
+    } else {
+        format!("{collection}/")
+    };
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for (index, byte) in id.bytes().enumerate() {
+        // Encode dot segments and the literal .search route as resource IDs.
+        let literal_dot = byte == b'.' && !(index == 0 && matches!(id, "." | ".." | ".search"));
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'~') || literal_dot {
+            location.push(char::from(byte));
+        } else {
+            location.push('%');
+            location.push(char::from(HEX[usize::from(byte >> 4)]));
+            location.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    location
+}
+
+pub(crate) fn resource_response(
     status: StatusCode,
-    user: ScimUser,
-    protocol: Option<&ScimProtocolConfig>,
-    projection: &Projection,
+    location: &str,
+    etag: String,
+    value: serde_json::Value,
 ) -> axum::response::Response {
-    let (etag, value) = project_scim_user(user, protocol, projection);
-    let schemas = protocol.map_or(&[][..], |scim| scim.custom_schemas.as_slice());
-    let value = projection.project_resource(value, schemas);
-    (status, [(ETAG, etag)], Json(value)).into_response()
+    let headers = if status == StatusCode::CREATED {
+        Some([(LOCATION, location)])
+    } else {
+        None
+    };
+    (
+        status,
+        [(CONTENT_LOCATION, location), (ETAG, &etag)],
+        headers,
+        Json(value),
+    )
+        .into_response()
 }
 
 pub(crate) fn scim_group_response(
     status: StatusCode,
     group: ScimGroup,
-) -> axum::response::Response {
-    scim_group_projected_response(status, group, &Projection::default())
-}
-
-pub(crate) fn scim_group_projected_response(
-    status: StatusCode,
-    group: ScimGroup,
+    location: &str,
     projection: &Projection,
 ) -> axum::response::Response {
-    let (etag, value) = render_scim_group(group);
-    (
-        status,
-        [(ETAG, etag)],
-        Json(projection.project_group(value)),
-    )
-        .into_response()
+    let (etag, value) = scim_group(group, location);
+    resource_response(status, location, etag, projection.project_group(value))
 }
 
-/// Derive a stable weak validator from a SCIM representation before
+/// Derive a stable weak validator from the full representation before
 /// `meta.version` is added.
-pub(crate) fn scim_resource_etag(value: &serde_json::Value) -> String {
-    use sha2::Digest;
-
-    let body = value.to_string();
-    let digest = sha2::Sha256::digest(body.as_bytes());
-    format!(
-        "W/\"{}\"",
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
-    )
+pub(crate) fn versioned_scim_resource(
+    mut value: serde_json::Value,
+    resource_type: &str,
+    location: &str,
+) -> (String, serde_json::Value) {
+    value["meta"] = serde_json::json!({"resourceType": resource_type, "location": location});
+    let etag = weak_etag(&value);
+    value["meta"]["version"] = serde_json::Value::String(etag.clone());
+    (etag, value)
 }
 
 pub(crate) fn check_if_match(
@@ -197,15 +221,12 @@ fn weak_tag(tag: &str) -> &str {
     tag.strip_prefix("W/").unwrap_or(tag)
 }
 
-pub(crate) fn not_modified_response(etag: &str) -> axum::response::Response {
-    let Ok(etag) = HeaderValue::from_str(etag) else {
-        return scim_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
-    };
-    let mut response = StatusCode::NOT_MODIFIED.into_response();
-    let headers = response.headers_mut();
-    headers.insert(ETAG, etag);
-    headers.insert(VARY, HeaderValue::from_static("Accept"));
-    response
+pub(crate) fn not_modified_response(etag: &str, location: &str) -> axum::response::Response {
+    (
+        StatusCode::NOT_MODIFIED,
+        [(ETAG, etag), (CONTENT_LOCATION, location), (VARY, "Accept")],
+    )
+        .into_response()
 }
 
 /// Shared matching rules for individual If-Match and Bulk version preconditions.
@@ -355,16 +376,9 @@ pub(crate) fn scim_user(
     user: ScimUser,
     protocol: Option<&ScimProtocolConfig>,
     projection: &Projection,
-) -> serde_json::Value {
-    project_scim_user(user, protocol, projection).1
-}
-
-fn project_scim_user(
-    user: ScimUser,
-    protocol: Option<&ScimProtocolConfig>,
-    projection: &Projection,
+    location: &str,
 ) -> (String, serde_json::Value) {
-    let version = scim_user_version(&user, protocol);
+    let version = scim_user_version(&user, protocol, location);
     let extensions = protocol
         .map(|scim| projection.project(&scim.custom_schemas, &user))
         .unwrap_or_default();
@@ -376,7 +390,7 @@ fn project_scim_user(
         "active": user.active,
         "name": user.name_json,
         "emails": user.emails_json,
-        "meta": { "resourceType": "User", "version": version }
+        "meta": { "resourceType": "User", "version": version, "location": location }
     });
     if let Some(external_id) = user.external_id {
         value["externalId"] = serde_json::Value::String(external_id);
@@ -390,21 +404,18 @@ fn project_scim_user(
         schemas.push(schema);
     }
     value["schemas"] = serde_json::json!(schemas);
-    (version, value)
+    let schemas = protocol.map_or(&[][..], |scim| scim.custom_schemas.as_slice());
+    (version, projection.project_resource(value, schemas))
 }
 
-pub(crate) fn scim_group(group: ScimGroup) -> serde_json::Value {
-    render_scim_group(group).1
-}
-
-fn render_scim_group(group: ScimGroup) -> (String, serde_json::Value) {
-    let version = scim_group_version(&group);
+pub(crate) fn scim_group(group: ScimGroup, location: &str) -> (String, serde_json::Value) {
+    let version = scim_group_version(&group, location);
     let mut value = serde_json::json!({
         "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"],
         "id": group.id,
         "displayName": group.display_name,
         "members": group.members_json,
-        "meta": { "resourceType": "Group", "version": version }
+        "meta": { "resourceType": "Group", "version": version, "location": location }
     });
     if let Some(id) = group.external_id {
         value["externalId"] = serde_json::Value::String(id);
@@ -412,10 +423,16 @@ fn render_scim_group(group: ScimGroup) -> (String, serde_json::Value) {
     (version, value)
 }
 
-pub(crate) fn scim_user_version(user: &ScimUser, protocol: Option<&ScimProtocolConfig>) -> String {
+// User and Group validators also track non-projected state and the realm.
+pub(crate) fn scim_user_version(
+    user: &ScimUser,
+    protocol: Option<&ScimProtocolConfig>,
+    location: &str,
+) -> String {
     let material = serde_json::json!({
         "id": user.id,
         "realm_id": user.realm_id,
+        "location": location,
         "external_id": user.external_id,
         "user_name": user.user_name,
         "name": user.name_json,
@@ -435,10 +452,11 @@ pub(crate) fn scim_user_version(user: &ScimUser, protocol: Option<&ScimProtocolC
     weak_etag(&material)
 }
 
-pub(crate) fn scim_group_version(group: &ScimGroup) -> String {
+pub(crate) fn scim_group_version(group: &ScimGroup, location: &str) -> String {
     let material = serde_json::json!({
         "id": group.id,
         "realm_id": group.realm_id,
+        "location": location,
         "external_id": group.external_id,
         "display_name": group.display_name,
         "members": group.members_json
@@ -446,7 +464,7 @@ pub(crate) fn scim_group_version(group: &ScimGroup) -> String {
     weak_etag(&material)
 }
 
-pub(crate) fn weak_etag(value: &serde_json::Value) -> String {
+fn weak_etag(value: &serde_json::Value) -> String {
     format!(
         "W/\"{}\"",
         qid_core::util::sha256_base64url(value.to_string())
@@ -456,6 +474,8 @@ pub(crate) fn weak_etag(value: &serde_json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const USER: &str = "/scim/v2/Users/user-1";
 
     #[test]
     fn scim_user_response_never_exposes_directory_provider_id() {
@@ -475,7 +495,7 @@ mod tests {
             deprovisioned_at: None,
             active: true,
         };
-        let body = scim_user(user, None, &Default::default());
+        let body = scim_user(user, None, &Default::default(), USER).1;
         assert_eq!(body["userName"], "alice@example.com");
         // Server-owned ownership stays out of the wire projection, even when set.
         assert!(body.get("directory_provider_id").is_none());
@@ -531,7 +551,7 @@ mod tests {
             None,
             serde_json::json!({ "department": "Platform", "deprovisioned_at": 1_050 }),
         );
-        let body = scim_user(user, None, &Default::default());
+        let body = scim_user(user, None, &Default::default(), USER).1;
         let enterprise = &body[ENTERPRISE_USER_SCHEMA];
         assert_eq!(enterprise["department"], "Platform");
         assert!(enterprise.get("deprovisioned_at").is_none());
@@ -542,10 +562,12 @@ mod tests {
                 serde_json::json!({ "department": "Platform", "deprovisioned_at": 9_999 }),
             ),
             None,
+            USER,
         );
         let clean_version = scim_user_version(
             &lifecycle_user(None, serde_json::json!({ "department": "Platform" })),
             None,
+            USER,
         );
         assert_eq!(forged_version, clean_version);
     }
@@ -556,7 +578,7 @@ mod tests {
             Some(1_050),
             serde_json::json!({ "department": "Platform", "deprovisioned_at": 9_999 }),
         );
-        let body = scim_user(user, None, &Default::default());
+        let body = scim_user(user, None, &Default::default(), USER).1;
         let enterprise = &body[ENTERPRISE_USER_SCHEMA];
         assert_eq!(enterprise["department"], "Platform");
         assert_eq!(enterprise["deprovisioned_at"], 1_050);
@@ -564,10 +586,12 @@ mod tests {
         let some_version = scim_user_version(
             &lifecycle_user(Some(1_050), serde_json::json!({ "department": "Platform" })),
             None,
+            USER,
         );
         let none_version = scim_user_version(
             &lifecycle_user(None, serde_json::json!({ "department": "Platform" })),
             None,
+            USER,
         );
         assert_ne!(some_version, none_version);
     }

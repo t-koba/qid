@@ -5,7 +5,7 @@ use super::list::{
 use super::write::{self, Condition, WriteError, WriteResult};
 use axum::{
     extract::{
-        Extension, Path, Query, RawQuery, State,
+        Extension, OriginalUri, Path, Query, RawQuery, State,
         rejection::{PathRejection, QueryRejection},
     },
     http::{HeaderMap, StatusCode, header::IF_NONE_MATCH},
@@ -15,7 +15,11 @@ use qid_core::{error::QidResult, models::ScimGroup, state::SharedState, tenant::
 use qid_storage::{ScimMutation, ScimMutationResult, prelude::*};
 use std::sync::Arc;
 
-use crate::{ScimRequestContext, filter, scoped_realm};
+use crate::{
+    ScimRequestContext, filter,
+    response::{self, parent_path, resource_location},
+    scoped_realm,
+};
 
 use super::{
     CreateGroup, ListQuery, PatchOperation, PatchRequest, ScimJson, malformed_scim_query_response,
@@ -24,6 +28,7 @@ use super::{
 
 pub(crate) async fn list_groups<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
+    OriginalUri(uri): OriginalUri,
     context: Option<Extension<ScimRequestContext>>,
     query: Result<Query<ListQuery>, QueryRejection>,
     sort: Result<Query<SortQuery>, QueryRejection>,
@@ -42,11 +47,12 @@ pub(crate) async fn list_groups<R: Repository>(
         Ok(projection) => projection,
         Err(error) => return super::scim_validation_error(error),
     };
-    groups(&state, context, query, sort, projection).await
+    groups(&state, uri.path(), context, query, sort, projection).await
 }
 
 pub(crate) async fn search_groups<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
+    OriginalUri(uri): OriginalUri,
     context: Option<Extension<ScimRequestContext>>,
     query: Result<Query<SearchQuery>, QueryRejection>,
     ScimJson(body): ScimJson<SearchRequest>,
@@ -58,11 +64,20 @@ pub(crate) async fn search_groups<R: Repository>(
         Ok(query) => query,
         Err(error) => return super::scim_validation_error(error),
     };
-    groups(&state, context, query, sort, projection).await
+    groups(
+        &state,
+        parent_path(uri.path()),
+        context,
+        query,
+        sort,
+        projection,
+    )
+    .await
 }
 
 async fn groups<R: Repository>(
     state: &SharedState<R>,
+    collection: &str,
     context: Option<Extension<ScimRequestContext>>,
     query: ListQuery,
     sort: SortQuery,
@@ -107,13 +122,17 @@ async fn groups<R: Repository>(
     };
     let resources = page
         .into_iter()
-        .map(|group| projection.project_group(crate::response::scim_group(group)))
+        .map(|group| {
+            let location = resource_location(collection, &group.id);
+            projection.project_group(response::scim_group(group, &location).1)
+        })
         .collect();
     pagination.response(total, resources)
 }
 
 pub(crate) async fn create_group<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
+    OriginalUri(uri): OriginalUri,
     context: Option<Extension<ScimRequestContext>>,
     ScimJson(raw): ScimJson<serde_json::Value>,
 ) -> impl IntoResponse {
@@ -121,7 +140,15 @@ pub(crate) async fn create_group<R: Repository>(
     let mut req = parse_body!(raw, super::parse_create_group);
     req.realm = super::realm_opt(context.as_ref().map(|ext| &ext.0), req.realm);
     match create_group_record(&state, req).await {
-        Ok(group) => crate::response::scim_group_response(StatusCode::CREATED, group),
+        Ok(group) => {
+            let location = resource_location(uri.path(), &group.id);
+            response::scim_group_response(
+                StatusCode::CREATED,
+                group,
+                &location,
+                &Projection::default(),
+            )
+        }
         Err(e) => super::scim_create_error(e, "Group"),
     }
 }
@@ -148,6 +175,7 @@ pub(super) fn build_group(id: String, mut req: CreateGroup) -> QidResult<ScimGro
 
 pub(crate) async fn get_group<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
+    OriginalUri(uri): OriginalUri,
     context: Option<Extension<ScimRequestContext>>,
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
@@ -156,6 +184,7 @@ pub(crate) async fn get_group<R: Repository>(
     let Some(id) = super::scim_path(path) else {
         return super::malformed_scim_path_response();
     };
+    let location = resource_location(parent_path(uri.path()), &id);
     metrics::counter!("qid_scim_operations_total", "operation" => "get_group").increment(1);
     let projection = match Projection::from_query(raw.as_deref()).and_then(|projection| {
         projection.validate_group_selection()?;
@@ -169,20 +198,20 @@ pub(crate) async fn get_group<R: Repository>(
         context.as_ref().map(|ctx| ctx.realm_id.as_str()),
         None,
         |value| &value.realm_id,
-        crate::response::scim_group_version,
+        |group| response::scim_group_version(group, &location),
     ) {
         Ok(value) => {
             if headers.contains_key(IF_NONE_MATCH) {
-                let version = crate::response::scim_group_version(&value);
+                let version = response::scim_group_version(&value, &location);
                 match crate::response::check_if_none_match(&headers, &version) {
-                    Ok(true) => return crate::response::not_modified_response(&version),
+                    Ok(true) => return crate::response::not_modified_response(&version, &location),
                     Ok(false) => {}
                     Err(detail) => {
                         return crate::response::scim_error(StatusCode::BAD_REQUEST, detail);
                     }
                 }
             }
-            crate::response::scim_group_projected_response(StatusCode::OK, value, &projection)
+            response::scim_group_response(StatusCode::OK, value, &location, &projection)
         }
         Err(response) => *response,
     }
@@ -190,6 +219,7 @@ pub(crate) async fn get_group<R: Repository>(
 
 pub(crate) async fn replace_group<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
+    OriginalUri(uri): OriginalUri,
     context: Option<Extension<ScimRequestContext>>,
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
@@ -198,6 +228,7 @@ pub(crate) async fn replace_group<R: Repository>(
     let Some(id) = super::scim_path(path) else {
         return super::malformed_scim_path_response();
     };
+    let location = resource_location(parent_path(uri.path()), &id);
     metrics::counter!("qid_scim_operations_total", "operation" => "replace_group").increment(1);
     let mut req = parse_body!(raw, super::parse_create_group);
     let existing = match super::write::checked_resource(
@@ -205,18 +236,20 @@ pub(crate) async fn replace_group<R: Repository>(
         context.as_ref().map(|ctx| ctx.realm_id.as_str()),
         Some(&headers),
         |value| &value.realm_id,
-        crate::response::scim_group_version,
+        |group| response::scim_group_version(group, &location),
     ) {
         Ok(value) => value,
         Err(response) => return *response,
     };
     req.realm = super::realm_opt(context.as_ref().map(|ext| &ext.0), req.realm);
-    let expected = match Condition::from_headers(existing.realm_id.clone(), &headers) {
+    let expected = match Condition::from_headers(existing.realm_id.clone(), &headers, &location) {
         Ok(expected) => expected,
         Err(error) => return error.into_response(),
     };
     match replace_group_record(&state, &id, req, expected, Some(&existing.realm_id)).await {
-        Ok(group) => crate::response::scim_group_response(StatusCode::OK, group),
+        Ok(group) => {
+            response::scim_group_response(StatusCode::OK, group, &location, &Projection::default())
+        }
         Err(e) => e.into_response(),
     }
 }
@@ -255,6 +288,7 @@ pub(crate) async fn replace_group_record<R: Repository>(
 
 pub(crate) async fn patch_group<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
+    OriginalUri(uri): OriginalUri,
     context: Option<Extension<ScimRequestContext>>,
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
@@ -263,6 +297,7 @@ pub(crate) async fn patch_group<R: Repository>(
     let Some(id) = super::scim_path(path) else {
         return super::malformed_scim_path_response();
     };
+    let location = resource_location(parent_path(uri.path()), &id);
     metrics::counter!("qid_scim_operations_total", "operation" => "patch_group").increment(1);
     let req = parse_body!(raw, |body| super::parse_patch(body, "patch request"));
     let group = match super::write::checked_resource(
@@ -270,17 +305,19 @@ pub(crate) async fn patch_group<R: Repository>(
         context.as_ref().map(|ctx| ctx.realm_id.as_str()),
         Some(&headers),
         |value| &value.realm_id,
-        crate::response::scim_group_version,
+        |group| response::scim_group_version(group, &location),
     ) {
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let expected = match Condition::from_headers(group.realm_id.clone(), &headers) {
+    let expected = match Condition::from_headers(group.realm_id.clone(), &headers, &location) {
         Ok(expected) => expected,
         Err(error) => return error.into_response(),
     };
     match patch_group_record(&state, &id, req, expected, Some(&group.realm_id)).await {
-        Ok(group) => crate::response::scim_group_response(StatusCode::OK, group),
+        Ok(group) => {
+            response::scim_group_response(StatusCode::OK, group, &location, &Projection::default())
+        }
         Err(e) => e.into_response(),
     }
 }
@@ -462,6 +499,7 @@ fn patch_member_type(group: &mut ScimGroup, op: PatchOperation, add: bool) -> Wr
 
 pub(crate) async fn delete_group<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
+    OriginalUri(uri): OriginalUri,
     context: Option<Extension<ScimRequestContext>>,
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
@@ -469,18 +507,19 @@ pub(crate) async fn delete_group<R: Repository>(
     let Some(id) = super::scim_path(path) else {
         return super::malformed_scim_path_response();
     };
+    let location = resource_location(parent_path(uri.path()), &id);
     metrics::counter!("qid_scim_operations_total", "operation" => "delete_group").increment(1);
     let group = match super::write::checked_resource(
         state.repo.get_scim_group(&id).await,
         context.as_ref().map(|ctx| ctx.realm_id.as_str()),
         Some(&headers),
         |value| &value.realm_id,
-        crate::response::scim_group_version,
+        |group| response::scim_group_version(group, &location),
     ) {
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let expected = match Condition::from_headers(group.realm_id.clone(), &headers) {
+    let expected = match Condition::from_headers(group.realm_id.clone(), &headers, &location) {
         Ok(expected) => expected,
         Err(error) => return error.into_response(),
     };

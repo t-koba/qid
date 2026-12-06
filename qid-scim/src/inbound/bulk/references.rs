@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::{
     BulkOperation, apply_bulk_operation, bulk_error, bulk_success, bulk_write_error,
-    normalize_bulk_path, user_response,
+    group_response, normalize_bulk_path, user_response,
 };
 use crate::{
     ENTERPRISE_USER_SCHEMA,
@@ -18,7 +18,6 @@ use crate::{
         parse_create_group, parse_create_user, patch_path,
         users::{build_user, publish_user_write},
     },
-    response::scim_group,
 };
 use qid_core::{
     error::{QidError, QidResult},
@@ -252,6 +251,7 @@ fn substitute<'a>(
 
 pub(super) async fn apply<R: Repository>(
     state: &SharedState<R>,
+    base: &str,
     context_realm: Option<&str>,
     operations: Vec<Value>,
     fail_on_errors: usize,
@@ -393,7 +393,7 @@ pub(super) async fn apply<R: Repository>(
                 } else {
                     realms[i].as_deref()
                 };
-                apply_bulk_operation(state, realm, op).await
+                apply_bulk_operation(state, realm, op, base).await
             };
             if result["status"] == "201" && creates[i].is_some() {
                 ids[i] = result["response"]["id"].as_str().map(str::to_owned);
@@ -415,7 +415,7 @@ pub(super) async fn apply<R: Repository>(
                 results: &mut results,
                 budget: &mut budget,
             };
-            cycle.apply(state, context_realm, batch).await;
+            cycle.apply(state, base, context_realm, batch).await;
         }
     }
     results.into_iter().flatten().collect()
@@ -558,6 +558,7 @@ impl Cycle<'_> {
     async fn apply<R: Repository>(
         &mut self,
         state: &SharedState<R>,
+        base: &str,
         context_realm: Option<&str>,
         batch: Vec<(usize, Option<Resource>, BulkOperation)>,
     ) {
@@ -631,14 +632,13 @@ impl Cycle<'_> {
             let Ok(record) = result else {
                 unreachable!("only prepared records can be committed");
             };
-            let (id, collection, response) = match record {
-                Prepared::Group(group) => (group.id.clone(), "/Groups", scim_group(group)),
+            let (id, (location, response)) = match record {
+                Prepared::Group(group) => (group.id.clone(), group_response(group, base)),
                 Prepared::User(user, projection) => {
                     publish_user_write(&user, "created");
                     (
                         user.id.clone(),
-                        "/Users",
-                        user_response(state, user, &projection),
+                        user_response(state, user, &projection, base),
                     )
                 }
             };
@@ -646,7 +646,7 @@ impl Cycle<'_> {
                 "POST".into(),
                 alias,
                 "201",
-                Some(format!("/scim/v2{collection}/{id}")),
+                Some(location),
                 Some(response),
             ));
             self.ids[i] = Some(id);

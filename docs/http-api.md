@@ -490,8 +490,9 @@ each with a SCIM Error JSON body. Invalid percent-encoded path parameters also
 return a generic HTTP 400 SCIM Error rather than Axum's plain-text rejection.
 Missing or realm-hidden resources return HTTP 404 with a generic SCIM Error
 detail that does not echo the requested identifier. Storage and internal errors
-from direct-resource lookups and collection reads return SCIM Error JSON with
-HTTP 503 or 500 and a generic detail, without exposing backend messages.
+from direct-resource lookups, User/Group writes, and collection reads return SCIM
+Error JSON with HTTP 503 or 500 and a generic detail, without exposing backend
+messages.
 Direct User, Group, Device, and EventSubscription POST identity conflicts return
 HTTP 409 with a SCIM Error and `scimType: uniqueness`; their detail does not echo
 resource identifiers.

@@ -186,6 +186,7 @@ async fn assert_scim_backend_error_response(
     assert_eq!(body["detail"], expected_detail);
     assert!(body.get("error").is_none());
     assert!(!body.to_string().contains("no such table"));
+    assert!(!body.to_string().contains("fault-injected backend secret"));
 }
 
 fn assert_scim_error_body(body: &serde_json::Value, expected_detail: Option<&str>) {
@@ -3099,6 +3100,120 @@ async fn sqlite_backend_failures_use_scim_errors_at_resource_and_collection_rout
         );
         assert!(operation["response"].get("error").is_none());
         assert!(!operation.to_string().contains("no such table"));
+    }
+
+    drop(app);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn sqlite_write_backend_failures_use_redacted_scim_errors() {
+    let fixture = SqliteTestDb::setup().await;
+    fixture
+        .repo
+        .create_realm(
+            &"tenant".into(),
+            &"corp".into(),
+            "https://corp.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+    let app = test_app(fixture.repo.clone());
+
+    let (user_status, user) = post_user(
+        &app,
+        r#"{"realm":"corp","userName":"write-fault@example.test"}"#,
+    )
+    .await;
+    assert_eq!(
+        user_status,
+        StatusCode::CREATED,
+        "unexpected create error: {user}"
+    );
+    let user_id = user["id"].as_str().expect("created user id").to_string();
+    let group_response = realm_request(
+        &app,
+        Method::POST,
+        "Groups",
+        "corp",
+        serde_json::json!({"displayName":"write-fault-group"}),
+    )
+    .await;
+    assert_eq!(group_response.status(), StatusCode::CREATED);
+    let group = response_json(group_response).await;
+    let group_id = group["id"].as_str().expect("created group id").to_string();
+
+    let url = format!("sqlite:{}", fixture.dir.join("store.db").display());
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .expect("connect write fault-injection SQLite pool");
+    for statement in [
+        "CREATE TRIGGER fail_scim_user_insert BEFORE INSERT ON scim_users BEGIN SELECT RAISE(ABORT, 'fault-injected backend secret'); END",
+        "CREATE TRIGGER fail_scim_group_insert BEFORE INSERT ON scim_groups BEGIN SELECT RAISE(ABORT, 'fault-injected backend secret'); END",
+        "CREATE TRIGGER fail_scim_user_update BEFORE UPDATE ON scim_users BEGIN SELECT RAISE(ABORT, 'fault-injected backend secret'); END",
+        "CREATE TRIGGER fail_scim_group_update BEFORE UPDATE ON scim_groups BEGIN SELECT RAISE(ABORT, 'fault-injected backend secret'); END",
+        "CREATE TRIGGER fail_scim_group_delete BEFORE DELETE ON scim_groups BEGIN SELECT RAISE(ABORT, 'fault-injected backend secret'); END",
+    ] {
+        sqlx::query(statement)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|error| panic!("{statement} for fault injection: {error}"));
+    }
+    pool.close().await;
+
+    let requests = [
+        (
+            Method::POST,
+            "Users".to_string(),
+            serde_json::json!({"userName":"insert-fault@example.test"}),
+        ),
+        (
+            Method::POST,
+            "Groups".to_string(),
+            serde_json::json!({"displayName":"insert-fault-group"}),
+        ),
+        (
+            Method::PATCH,
+            format!("Users/{user_id}"),
+            serde_json::json!({"Operations":[{"op":"replace","path":"active","value":false}]}),
+        ),
+        (
+            Method::PUT,
+            format!("Users/{user_id}"),
+            serde_json::json!({"userName":"replace-fault@example.test"}),
+        ),
+        (
+            Method::DELETE,
+            format!("Users/{user_id}"),
+            serde_json::json!({}),
+        ),
+        (
+            Method::PATCH,
+            format!("Groups/{group_id}"),
+            serde_json::json!({"Operations":[{"op":"replace","path":"displayName","value":"patch-fault-group"}]}),
+        ),
+        (
+            Method::PUT,
+            format!("Groups/{group_id}"),
+            serde_json::json!({"displayName":"replace-fault-group"}),
+        ),
+        (
+            Method::DELETE,
+            format!("Groups/{group_id}"),
+            serde_json::json!({}),
+        ),
+    ];
+    for (method, path, body) in requests {
+        let response = realm_request(&app, method, &path, "corp", body).await;
+        assert_scim_backend_error_response(
+            response,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SCIM service temporarily unavailable",
+        )
+        .await;
     }
 
     drop(app);

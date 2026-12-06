@@ -62,7 +62,7 @@ pub(crate) fn scim_validation_error(error: QidError) -> Response {
         QidError::BadRequest { message } => {
             crate::response::scim_error(StatusCode::BAD_REQUEST, &message)
         }
-        error => qid_http::error_response(error),
+        error => scim_backend_error(error),
     }
 }
 
@@ -748,7 +748,7 @@ mod backend_error_tests {
         ];
 
         for (error, status, detail) in cases {
-            let response = scim_backend_error(error);
+            let response = scim_validation_error(error);
             assert_eq!(response.status(), status);
             let body = body_json(response).await;
             assert_eq!(

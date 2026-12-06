@@ -87,6 +87,10 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
             get(inbound::get_resource_type::<R>),
         )
         .route(
+            &scim_path(&base_path, "/.search"),
+            post(root_search_not_supported),
+        )
+        .route(
             &scim_path(&base_path, "/Users"),
             get(inbound::list_users::<R>).post(inbound::create_user::<R>),
         )
@@ -153,6 +157,14 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
 
 async fn scim_not_found() -> Response {
     response::scim_error(StatusCode::NOT_FOUND, "SCIM endpoint not found")
+}
+
+// RFC 7644 permits 501 when cross-resource search is not supported.
+async fn root_search_not_supported() -> Response {
+    response::scim_error(
+        StatusCode::NOT_IMPLEMENTED,
+        "Cross-resource SCIM Search is not supported",
+    )
 }
 
 async fn scim_method_not_allowed() -> Response {

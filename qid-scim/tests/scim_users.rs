@@ -14811,3 +14811,28 @@ async fn scim_enterprise_scoped_projection_selects_attributes() {
     drop((app, repo));
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
+
+#[tokio::test]
+async fn scim_root_search_reports_unsupported_cross_resource_search() {
+    use serde_json::json;
+
+    let app = setup().await;
+    let (_, error) = custom_user_request(
+        &app,
+        Method::POST,
+        "/scim/v2/.search",
+        json!({"schemas": [SEARCH_SCHEMA]}),
+        None,
+        StatusCode::NOT_IMPLEMENTED,
+    )
+    .await;
+    assert_eq!(
+        error["schemas"],
+        json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+    );
+    assert_eq!(error["status"], "501");
+    assert_eq!(
+        error["detail"],
+        "Cross-resource SCIM Search is not supported"
+    );
+}

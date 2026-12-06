@@ -474,6 +474,7 @@ not include query parameters or an origin inferred from headers.
 | `GET` | `<base>/Schemas/{schema-id}` | Get one schema by its advertised URI. |
 | `GET` | `<base>/ResourceTypes` | List resource type definitions for the authenticated realm. |
 | `GET` | `<base>/ResourceTypes/{id}` | Get one resource type by its advertised ID, such as `User`. |
+| `POST` | `<base>/.search` | Cross-resource SearchRequest is unsupported; returns HTTP 501. |
 | `GET, POST` | `<base>/Users` | List/create users. |
 | `POST` | `<base>/Users/.search` | List users with a JSON SearchRequest. |
 | `GET, PUT, PATCH, DELETE` | `<base>/Users/:id` | User resource. |
@@ -485,6 +486,10 @@ not include query parameters or an origin inferred from headers.
 | `GET, PUT, PATCH, DELETE` | `<base>/Devices/:id` | Device resource. |
 | `GET, POST` | `<base>/EventSubscriptions` | qid-defined SCIM EventSubscriptions. |
 | `GET, PUT, PATCH, DELETE` | `<base>/EventSubscriptions/:id` | EventSubscription resource. |
+
+Qid does not search multiple resource types in one request. `POST <base>/.search`
+returns HTTP 501 with a SCIM Error (RFC 7644 §3.12); clients can use the
+resource-scoped User and Group `/.search` endpoints instead.
 
 EventSubscription uses the qid-defined schema URI
 `https://github.com/t-koba/qid/scim/schemas/EventSubscription`, advertised by

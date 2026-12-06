@@ -591,8 +591,19 @@ impl Cycle<'_> {
             .map(|(_, _, result)| result.as_ref().map(Prepared::record))
             .collect::<Result<Vec<_>, _>>();
         let Ok(records) = records else {
+            let mut failures = Vec::new();
+            let mut peers = Vec::new();
             for (i, alias, result) in prepared {
-                self.error(i, alias, result.err().unwrap_or_else(circular_conflict));
+                match result {
+                    Err(error) => failures.push((i, alias, error)),
+                    Ok(_) => peers.push((i, alias)),
+                }
+            }
+            for (i, alias, error) in failures {
+                self.error(i, alias, error);
+            }
+            for (i, alias) in peers {
+                self.error(i, alias, circular_conflict());
             }
             return;
         };

@@ -2091,6 +2091,48 @@ async fn scim_bulk_group_member_type_constrains_reference_target() {
 }
 
 #[tokio::test]
+async fn scim_bulk_reports_later_cycle_preparation_failure_before_peer_conflicts() {
+    use serde_json::json;
+
+    let (app, repo, path) = setup_with_store().await;
+    let result = version_test_bulk(
+        &app,
+        json!({"failOnErrors": 1, "Operations": [
+            {
+                "method": "POST", "path": "/Groups", "bulkId": "valid",
+                "data": {"realm": "corp", "displayName": "valid-cycle-peer",
+                    "members": [{"value": "bulkId:invalid", "type": "Group"}]}
+            },
+            {
+                "method": "POST", "path": "/Groups", "bulkId": "invalid",
+                "data": {"realm": "corp",
+                    "members": [{"value": "bulkId:valid", "type": "Group"}]}
+            }
+        ]}),
+    )
+    .await;
+    let operations = result["Operations"].as_array().expect("Bulk operations");
+    assert_eq!(operations.len(), 1, "{operations:?}");
+    assert_eq!(operations[0]["bulkId"], "invalid", "{operations:?}");
+    assert_eq!(operations[0]["status"], "400", "{operations:?}");
+    assert!(
+        operations[0]["response"]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("display")),
+        "{operations:?}"
+    );
+    assert!(
+        repo.list_scim_groups(&qid_core::RealmId("corp".into()))
+            .await
+            .unwrap()
+            .is_empty(),
+        "failed cycle cohort must not persist records"
+    );
+    drop((app, repo));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn scim_bulk_rolls_back_group_and_manager_cycles_on_late_insert_failure() {
     use qid_core::event::{EventBus, EventKind, GLOBAL_EVENT_BUS};
     use serde_json::json;

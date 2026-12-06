@@ -5,9 +5,9 @@ use super::{
     *,
 };
 use crate::{
-    ScimCreate, ScimCreateError, ScimGroupAttribute, ScimGroupFilter, ScimGroupSort,
-    ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator, ScimUserAttribute,
-    ScimUserFilter, ScimUserSort,
+    ScimCreate, ScimCreateError, ScimDeleteCondition, ScimDeleteOutcome, ScimGroupAttribute,
+    ScimGroupFilter, ScimGroupSort, ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator,
+    ScimUserAttribute, ScimUserFilter, ScimUserSort,
     scim_filter::{caseless_equality_key, caseless_sort_key, complex_values, matches_caseless},
 };
 
@@ -695,6 +695,32 @@ impl ScimRepository for FileRepository {
         Ok(removed)
     }
 
+    async fn delete_scim_device_if(
+        &self,
+        id: &str,
+        realm: Option<&str>,
+        condition: ScimDeleteCondition<'_, ScimDeviceRecord>,
+    ) -> QidResult<ScimDeleteOutcome> {
+        let mut store = self.store.write().await;
+        let Some(current) = store.scim_devices.get(id) else {
+            return Ok(ScimDeleteOutcome::NotFound);
+        };
+        if realm.is_some_and(|realm| current.realm_id != realm) {
+            return Ok(ScimDeleteOutcome::NotFound);
+        }
+        if let Err(detail) = condition(current) {
+            return Ok(ScimDeleteOutcome::PreconditionFailed(detail));
+        }
+        let removed = store.scim_devices.remove(id).is_some();
+        drop(store);
+        if removed {
+            self.save().await?;
+            Ok(ScimDeleteOutcome::Deleted)
+        } else {
+            Ok(ScimDeleteOutcome::NotFound)
+        }
+    }
+
     async fn upsert_scim_event_subscription(
         &self,
         subscription: &ScimEventSubscriptionRecord,
@@ -752,6 +778,32 @@ impl ScimRepository for FileRepository {
             self.save().await?;
         }
         Ok(removed)
+    }
+
+    async fn delete_scim_event_subscription_if(
+        &self,
+        id: &str,
+        realm: Option<&str>,
+        condition: ScimDeleteCondition<'_, ScimEventSubscriptionRecord>,
+    ) -> QidResult<ScimDeleteOutcome> {
+        let mut store = self.store.write().await;
+        let Some(current) = store.scim_event_subscriptions.get(id) else {
+            return Ok(ScimDeleteOutcome::NotFound);
+        };
+        if realm.is_some_and(|realm| current.realm_id != realm) {
+            return Ok(ScimDeleteOutcome::NotFound);
+        }
+        if let Err(detail) = condition(current) {
+            return Ok(ScimDeleteOutcome::PreconditionFailed(detail));
+        }
+        let removed = store.scim_event_subscriptions.remove(id).is_some();
+        drop(store);
+        if removed {
+            self.save().await?;
+            Ok(ScimDeleteOutcome::Deleted)
+        } else {
+            Ok(ScimDeleteOutcome::NotFound)
+        }
     }
 }
 

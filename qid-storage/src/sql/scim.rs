@@ -4,9 +4,10 @@ use std::{collections::BTreeSet, fmt::Write};
 
 use super::*;
 use crate::{
-    ScimCreate, ScimCreateError, ScimCustomFilter, ScimEnterpriseAttribute, ScimGroupAttribute,
-    ScimGroupFilter, ScimGroupSort, ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator,
-    ScimSubstring, ScimUserAttribute, ScimUserFilter, ScimUserSort,
+    ScimCreate, ScimCreateError, ScimCustomFilter, ScimDeleteCondition, ScimDeleteOutcome,
+    ScimEnterpriseAttribute, ScimGroupAttribute, ScimGroupFilter, ScimGroupSort, ScimListFilter,
+    ScimMutation, ScimMutationResult, ScimMutator, ScimSubstring, ScimUserAttribute,
+    ScimUserFilter, ScimUserSort,
     scim_filter::{
         caseless_equality_key, caseless_sort_key, complex_values, filter_keys, numeric_bounds,
         string_key, substring_keys, value_shape,
@@ -1489,6 +1490,33 @@ impl ScimRepository for SqlRepository {
         Ok(result.rows_affected() == 1)
     }
 
+    async fn delete_scim_device_if(
+        &self,
+        id: &str,
+        realm: Option<&str>,
+        condition: ScimDeleteCondition<'_, ScimDeviceRecord>,
+    ) -> QidResult<ScimDeleteOutcome> {
+        let (mut tx, current) = self
+            .lock_scim_row::<ScimDeviceRow>(
+                "SELECT * FROM scim_devices WHERE id = $1",
+                "SELECT * FROM scim_devices WHERE id = $1 FOR UPDATE",
+                id,
+            )
+            .await?;
+        let Some(current) = current.map(ScimDeviceRecord::from) else {
+            return Ok(ScimDeleteOutcome::NotFound);
+        };
+        if realm.is_some_and(|realm| current.realm_id != realm) {
+            return Ok(ScimDeleteOutcome::NotFound);
+        }
+        if let Err(detail) = condition(&current) {
+            return Ok(ScimDeleteOutcome::PreconditionFailed(detail));
+        }
+        delete_scim_row(&mut *tx, "DELETE FROM scim_devices WHERE id = $1", id).await?;
+        tx.commit().await.map_err(storage_to_qid_error)?;
+        Ok(ScimDeleteOutcome::Deleted)
+    }
+
     async fn upsert_scim_event_subscription(
         &self,
         subscription: &ScimEventSubscriptionRecord,
@@ -1552,6 +1580,38 @@ impl ScimRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         Ok(result.rows_affected() == 1)
+    }
+
+    async fn delete_scim_event_subscription_if(
+        &self,
+        id: &str,
+        realm: Option<&str>,
+        condition: ScimDeleteCondition<'_, ScimEventSubscriptionRecord>,
+    ) -> QidResult<ScimDeleteOutcome> {
+        let (mut tx, current) = self
+            .lock_scim_row::<ScimEventSubscriptionRow>(
+                "SELECT * FROM scim_event_subscriptions WHERE id = $1",
+                "SELECT * FROM scim_event_subscriptions WHERE id = $1 FOR UPDATE",
+                id,
+            )
+            .await?;
+        let Some(current) = current.map(ScimEventSubscriptionRecord::from) else {
+            return Ok(ScimDeleteOutcome::NotFound);
+        };
+        if realm.is_some_and(|realm| current.realm_id != realm) {
+            return Ok(ScimDeleteOutcome::NotFound);
+        }
+        if let Err(detail) = condition(&current) {
+            return Ok(ScimDeleteOutcome::PreconditionFailed(detail));
+        }
+        delete_scim_row(
+            &mut *tx,
+            "DELETE FROM scim_event_subscriptions WHERE id = $1",
+            id,
+        )
+        .await?;
+        tx.commit().await.map_err(storage_to_qid_error)?;
+        Ok(ScimDeleteOutcome::Deleted)
     }
 }
 

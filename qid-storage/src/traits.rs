@@ -634,6 +634,17 @@ pub struct ScimMutationResult<T> {
 
 pub type ScimMutator<'a, T> = Box<dyn FnOnce(&T) -> QidResult<ScimMutation<T>> + Send + 'a>;
 
+/// A condition evaluated against the current row while storage serializes deletion.
+pub type ScimDeleteCondition<'a, T> = Box<dyn FnOnce(&T) -> Result<(), &'static str> + Send + 'a>;
+
+/// The outcome of an atomic SCIM delete with a caller-defined condition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScimDeleteOutcome {
+    NotFound,
+    PreconditionFailed(&'static str),
+    Deleted,
+}
+
 #[async_trait]
 pub trait ScimRepository: Send + Sync + 'static {
     async fn get_hr_receipt(
@@ -789,6 +800,13 @@ pub trait ScimRepository: Send + Sync + 'static {
     async fn get_scim_device(&self, id: &str) -> QidResult<Option<ScimDeviceRecord>>;
     async fn list_scim_devices(&self, realm_id: &RealmId) -> QidResult<Vec<ScimDeviceRecord>>;
     async fn delete_scim_device(&self, id: &str, realm: Option<&str>) -> QidResult<bool>;
+    /// Check a condition and delete the device at one storage serialization point.
+    async fn delete_scim_device_if(
+        &self,
+        id: &str,
+        realm: Option<&str>,
+        condition: ScimDeleteCondition<'_, ScimDeviceRecord>,
+    ) -> QidResult<ScimDeleteOutcome>;
     /// Insert or update within the owning realm, with the same atomic ID ownership
     /// contract as `upsert_scim_device`.
     async fn upsert_scim_event_subscription(
@@ -808,6 +826,13 @@ pub trait ScimRepository: Send + Sync + 'static {
         id: &str,
         realm: Option<&str>,
     ) -> QidResult<bool>;
+    /// Check a condition and delete the subscription at one storage serialization point.
+    async fn delete_scim_event_subscription_if(
+        &self,
+        id: &str,
+        realm: Option<&str>,
+        condition: ScimDeleteCondition<'_, ScimEventSubscriptionRecord>,
+    ) -> QidResult<ScimDeleteOutcome>;
 }
 
 #[async_trait]

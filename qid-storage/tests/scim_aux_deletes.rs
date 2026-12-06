@@ -6,7 +6,9 @@
 //! `None` is unrestricted administration; a supplied realm must match the
 //! incumbent or no row is removed. Missing and mismatched rows report `false`.
 
-use qid_storage::{AnyRepository, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimRepository};
+use qid_storage::{
+    AnyRepository, ScimDeleteOutcome, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimRepository,
+};
 
 fn device(id: &str, realm: &str) -> ScimDeviceRecord {
     ScimDeviceRecord {
@@ -197,6 +199,138 @@ async fn exercise_aux_deletes(repo: &AnyRepository) {
     );
 }
 
+async fn exercise_conditional_aux_deletes(repo: &AnyRepository) {
+    let initial_device = device("conditional-device", "corp");
+    repo.upsert_scim_device(&initial_device).await.unwrap();
+    let updated_device = ScimDeviceRecord {
+        display_name: Some("updated phone".into()),
+        ..initial_device.clone()
+    };
+    repo.upsert_scim_device(&updated_device).await.unwrap();
+
+    let stale_device = repo
+        .delete_scim_device_if(
+            "conditional-device",
+            Some("corp"),
+            Box::new(|current| {
+                if current.display_name.as_deref() == Some("phone") {
+                    Ok(())
+                } else {
+                    Err("SCIM resource version mismatch")
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stale_device,
+        ScimDeleteOutcome::PreconditionFailed("SCIM resource version mismatch")
+    );
+    assert_eq!(
+        repo.get_scim_device("conditional-device").await.unwrap(),
+        Some(updated_device.clone())
+    );
+
+    let hidden_device = repo
+        .delete_scim_device_if(
+            "conditional-device",
+            Some("other"),
+            Box::new(|_| Err("invalid If-Match header")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hidden_device, ScimDeleteOutcome::NotFound);
+    assert_eq!(
+        repo.delete_scim_device_if(
+            "conditional-device",
+            Some("corp"),
+            Box::new(|current| {
+                if current == &updated_device {
+                    Ok(())
+                } else {
+                    Err("SCIM resource version mismatch")
+                }
+            }),
+        )
+        .await
+        .unwrap(),
+        ScimDeleteOutcome::Deleted
+    );
+    assert_eq!(
+        repo.get_scim_device("conditional-device").await.unwrap(),
+        None
+    );
+
+    let initial_sub = subscription("conditional-sub", "corp");
+    repo.upsert_scim_event_subscription(&initial_sub)
+        .await
+        .unwrap();
+    let updated_sub = ScimEventSubscriptionRecord {
+        callback_url: "https://events.example.com/updated".into(),
+        ..initial_sub.clone()
+    };
+    repo.upsert_scim_event_subscription(&updated_sub)
+        .await
+        .unwrap();
+
+    let stale_sub = repo
+        .delete_scim_event_subscription_if(
+            "conditional-sub",
+            Some("corp"),
+            Box::new(|current| {
+                if current.callback_url == "https://events.example.com/hook" {
+                    Ok(())
+                } else {
+                    Err("SCIM resource version mismatch")
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stale_sub,
+        ScimDeleteOutcome::PreconditionFailed("SCIM resource version mismatch")
+    );
+    assert_eq!(
+        repo.get_scim_event_subscription("conditional-sub")
+            .await
+            .unwrap(),
+        Some(updated_sub.clone())
+    );
+
+    let hidden_sub = repo
+        .delete_scim_event_subscription_if(
+            "conditional-sub",
+            Some("other"),
+            Box::new(|_| Err("invalid If-Match header")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hidden_sub, ScimDeleteOutcome::NotFound);
+    assert_eq!(
+        repo.delete_scim_event_subscription_if(
+            "conditional-sub",
+            Some("corp"),
+            Box::new(|current| {
+                if current == &updated_sub {
+                    Ok(())
+                } else {
+                    Err("SCIM resource version mismatch")
+                }
+            }),
+        )
+        .await
+        .unwrap(),
+        ScimDeleteOutcome::Deleted
+    );
+    assert_eq!(
+        repo.get_scim_event_subscription("conditional-sub")
+            .await
+            .unwrap(),
+        None
+    );
+}
+
 #[tokio::test]
 async fn file_scim_aux_deletes_bind_realm() {
     let dir = std::env::temp_dir().join(format!("qid-scim-aux-{}", ulid::Ulid::new()));
@@ -204,6 +338,7 @@ async fn file_scim_aux_deletes_bind_realm() {
         .await
         .unwrap();
     exercise_aux_deletes(&repo).await;
+    exercise_conditional_aux_deletes(&repo).await;
     drop(repo);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -216,6 +351,7 @@ async fn sqlite_scim_aux_deletes_bind_realm() {
         .await
         .unwrap();
     exercise_aux_deletes(&repo).await;
+    exercise_conditional_aux_deletes(&repo).await;
     if let AnyRepository::Sql(repo) = repo {
         repo.close().await;
     }

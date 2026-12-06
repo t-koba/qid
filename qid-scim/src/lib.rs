@@ -35,7 +35,7 @@ use axum::{
 use qid_core::state::SharedState;
 use qid_core::{tenant::RealmId, web::is_json_media_type};
 use qid_http::sole_header_value;
-use qid_storage::{ScimDeviceRecord, ScimEventSubscriptionRecord, prelude::*};
+use qid_storage::{ScimDeleteOutcome, ScimDeviceRecord, ScimEventSubscriptionRecord, prelude::*};
 use std::sync::Arc;
 
 pub(crate) const ENTERPRISE_USER_SCHEMA: &str =
@@ -341,17 +341,47 @@ async fn get_device<R: Repository>(
 async fn delete_device<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
+    headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
 ) -> impl IntoResponse {
     let Some(id) = inbound::scim_path(path) else {
         return inbound::malformed_scim_path_response();
     };
     let realm = context.as_ref().map(|ext| ext.0.realm_id.as_str());
+    if headers.contains_key(header::IF_MATCH) {
+        let result = state
+            .repo
+            .delete_scim_device_if(
+                &id,
+                realm,
+                Box::new(move |device| {
+                    let etag = rfc_9944_device_etag(device);
+                    response::check_if_match(&headers, &etag)
+                }),
+            )
+            .await;
+        return conditional_auxiliary_delete_response(result);
+    }
     match state.repo.delete_scim_device(&id, realm).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => inbound::scim_not_found_error(),
         Err(error) => inbound::scim_resource_error(error),
     }
+}
+
+fn conditional_auxiliary_delete_response(
+    result: qid_core::error::QidResult<ScimDeleteOutcome>,
+) -> Response {
+    match result {
+        Ok(ScimDeleteOutcome::Deleted) => StatusCode::NO_CONTENT.into_response(),
+        Ok(ScimDeleteOutcome::NotFound) => inbound::scim_not_found_error(),
+        Ok(ScimDeleteOutcome::PreconditionFailed(detail)) => response::precondition_failed(detail),
+        Err(error) => inbound::scim_resource_error(error),
+    }
+}
+
+fn rfc_9944_device_etag(device: &ScimDeviceRecord) -> String {
+    rfc_9944_device_response(record_to_device(device.clone())).0
 }
 
 fn rfc_9944_device_response_ref(device: &ScimDevice) -> serde_json::Value {
@@ -490,12 +520,27 @@ async fn get_event_subscription<R: Repository>(
 async fn delete_event_subscription<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
+    headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
 ) -> impl IntoResponse {
     let Some(id) = inbound::scim_path(path) else {
         return inbound::malformed_scim_path_response();
     };
     let realm = context.as_ref().map(|ext| ext.0.realm_id.as_str());
+    if headers.contains_key(header::IF_MATCH) {
+        let result = state
+            .repo
+            .delete_scim_event_subscription_if(
+                &id,
+                realm,
+                Box::new(move |subscription| {
+                    let etag = event_subscription_etag(subscription);
+                    response::check_if_match(&headers, &etag)
+                }),
+            )
+            .await;
+        return conditional_auxiliary_delete_response(result);
+    }
     match state.repo.delete_scim_event_subscription(&id, realm).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => inbound::scim_not_found_error(),
@@ -574,6 +619,10 @@ fn versioned_scim_resource(
     let etag = response::scim_resource_etag(&value);
     value["meta"]["version"] = serde_json::Value::String(etag.clone());
     (etag, value)
+}
+
+fn event_subscription_etag(sub: &ScimEventSubscriptionRecord) -> String {
+    event_subscription_response(record_to_event_subscription(sub.clone())).0
 }
 
 fn event_subscription_response_ref(sub: &ScimEventSubscription) -> serde_json::Value {

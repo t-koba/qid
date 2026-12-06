@@ -9242,6 +9242,229 @@ async fn scim_event_subscription_create_accepts_the_advertised_attribute_names()
     .await;
 }
 
+async fn assert_scim_precondition_failed(
+    response: axum::response::Response,
+    expected_detail: &str,
+) {
+    assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+    let body = response_json(response).await;
+    assert_eq!(
+        body["schemas"],
+        serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+    );
+    assert_eq!(body["status"], "412");
+    assert_eq!(body["detail"], expected_detail);
+}
+
+async fn assert_auxiliary_delete_if_match(
+    app: &Router,
+    collection: &str,
+    initial: serde_json::Value,
+    mut updated: serde_json::Value,
+) {
+    let create_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(collection)
+                .header("Content-Type", "application/json")
+                .body(Body::from(initial.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_response.status(), StatusCode::CREATED);
+    let old_etag = create_response.headers()[ETAG].to_str().unwrap().to_owned();
+    let created = response_json(create_response).await;
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    updated["id"] = serde_json::json!(id);
+    let update_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(collection)
+                .header("Content-Type", "application/json")
+                .body(Body::from(updated.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(update_response.status(), StatusCode::CREATED);
+    let current_etag = update_response.headers()[ETAG].to_str().unwrap().to_owned();
+    assert_ne!(current_etag, old_etag);
+
+    let stale_delete = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("{collection}/{id}"))
+                .header(IF_MATCH, &old_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_scim_precondition_failed(stale_delete, "SCIM resource version mismatch").await;
+
+    let hidden_delete = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("{collection}/{id}"))
+                .header(IF_MATCH, "not-an-entity-tag")
+                .extension(qid_scim::ScimRequestContext {
+                    realm_id: "other".into(),
+                })
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_scim_not_found_response(hidden_delete, &id).await;
+
+    let malformed_delete = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("{collection}/{id}"))
+                .header(IF_MATCH, "not-an-entity-tag")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_scim_precondition_failed(malformed_delete, "invalid If-Match header").await;
+
+    let current = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("{collection}/{id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(current.status(), StatusCode::OK);
+    assert_eq!(current.headers()[ETAG], current_etag);
+
+    let matching_delete = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("{collection}/{id}"))
+                .header(IF_MATCH, &current_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(matching_delete.status(), StatusCode::NO_CONTENT);
+
+    let wildcard_create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(collection)
+                .header("Content-Type", "application/json")
+                .body(Body::from(initial.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wildcard_create.status(), StatusCode::CREATED);
+    let wildcard_created = response_json(wildcard_create).await;
+    let wildcard_id = wildcard_created["id"].as_str().unwrap();
+    let wildcard_delete = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("{collection}/{wildcard_id}"))
+                .header(IF_MATCH, "*")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wildcard_delete.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn scim_auxiliary_deletes_honor_if_match_on_file_and_sqlite() {
+    let cases = [
+        (
+            "/scim/v2/Devices",
+            serde_json::json!({
+                "realm": "corp",
+                "displayName": "Lab device",
+                DEVICE_EXTENSION_SCHEMA: {
+                    "manufacturer": "acme",
+                    "model": "m1",
+                    "os": "linux",
+                    "osVersion": "13",
+                    "lastSeen": 1700000000
+                }
+            }),
+            serde_json::json!({
+                "realm": "corp",
+                "displayName": "Updated lab device",
+                DEVICE_EXTENSION_SCHEMA: {
+                    "manufacturer": "acme",
+                    "model": "m1",
+                    "os": "linux",
+                    "osVersion": "13",
+                    "lastSeen": 1700000000
+                }
+            }),
+        ),
+        (
+            "/scim/v2/EventSubscriptions",
+            serde_json::json!({
+                "realm": "corp",
+                "schemas": [EVENT_SUBSCRIPTION_SCHEMA],
+                "callback": "https://events.example.com/hook",
+                "eventTypes": ["user.created"],
+                "enabled": true
+            }),
+            serde_json::json!({
+                "realm": "corp",
+                "schemas": [EVENT_SUBSCRIPTION_SCHEMA],
+                "callback": "https://events.example.com/hook-updated",
+                "eventTypes": ["user.created"],
+                "enabled": true
+            }),
+        ),
+    ];
+
+    let (file_app, file_repo, store_path) = setup_with_store().await;
+    for (collection, initial, updated) in &cases {
+        assert_auxiliary_delete_if_match(&file_app, collection, initial.clone(), updated.clone())
+            .await;
+    }
+    drop(file_app);
+    drop(file_repo);
+    std::fs::remove_dir_all(store_path.parent().unwrap()).unwrap();
+
+    let db = SqliteTestDb::setup().await;
+    let sql_app = test_app(db.repo.clone());
+    for (collection, initial, updated) in &cases {
+        assert_auxiliary_delete_if_match(&sql_app, collection, initial.clone(), updated.clone())
+            .await;
+    }
+    drop(sql_app);
+    db.cleanup().await;
+}
+
 #[tokio::test]
 async fn scim_event_subscription_created_at_is_server_owned() {
     let app = setup().await;

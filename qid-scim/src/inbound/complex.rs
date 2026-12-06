@@ -125,17 +125,20 @@ pub(crate) fn validate_member(value: &mut Value) -> Result<(), QidError> {
     if value.get("value").is_none() {
         return Err(invalid("members.value", "a string"));
     }
-    if let Some(kind) = value.get("type") {
+    if let Some(kind) = value.get_mut("type") {
         validate_member_type(kind)?;
     }
     Ok(())
 }
 
-pub(super) fn validate_member_type(kind: &Value) -> Result<(), QidError> {
-    if !kind.as_str().is_some_and(|value| {
-        value.eq_ignore_ascii_case("User") || value.eq_ignore_ascii_case("Group")
-    }) {
-        return Err(invalid("members.type", "User or Group"));
+pub(super) fn validate_member_type(kind: &mut Value) -> Result<(), QidError> {
+    let Some(value) = kind.as_str() else {
+        return Err(invalid("members.type", "User, Group, or Device"));
+    };
+    if value.eq_ignore_ascii_case("Device") {
+        *kind = Value::String("Device".into());
+    } else if !value.eq_ignore_ascii_case("User") && !value.eq_ignore_ascii_case("Group") {
+        return Err(invalid("members.type", "User, Group, or Device"));
     }
     Ok(())
 }

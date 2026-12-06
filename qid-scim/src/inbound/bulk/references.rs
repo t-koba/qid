@@ -32,6 +32,9 @@ use qid_storage::{ScimCreate, prelude::Repository};
 enum Resource {
     User,
     Group,
+    // Device members are valid SCIM references, but this Bulk endpoint does
+    // not expose Device operations, so no same-request Device alias can match.
+    Device,
 }
 
 impl Resource {
@@ -53,6 +56,7 @@ impl Resource {
         match self {
             Self::User => "/Users",
             Self::Group => "/Groups",
+            Self::Device => "/Devices",
         }
     }
 }
@@ -201,6 +205,8 @@ fn visit_members<'a>(
                     Some(Resource::User)
                 } else if kind.eq_ignore_ascii_case("Group") {
                     Some(Resource::Group)
+                } else if kind.eq_ignore_ascii_case("Device") {
+                    Some(Resource::Device)
                 } else {
                     None
                 }
@@ -546,6 +552,9 @@ impl Prepared {
                 let projection = Projection::for_write(&req.custom);
                 Ok(Self::User(build_user(state, id, req)?, projection))
             }
+            Resource::Device => Err(QidError::BadRequest {
+                message: "SCIM Bulk Device operations are not supported".into(),
+            }),
         }
     }
 

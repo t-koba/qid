@@ -1252,6 +1252,133 @@ async fn scim_group_member_writes_reject_unadvertised_fields_and_wrong_types() {
     }
 }
 
+async fn exercise_rfc9944_device_group_members(app: &Router) {
+    use serde_json::json;
+
+    let create = realm_request(
+        app,
+        Method::POST,
+        "Groups",
+        "corp",
+        json!({
+            "displayName": "device-members",
+            "members": [{ "value": "device-1", "type": "dEvIcE" }]
+        }),
+    )
+    .await;
+    let status = create.status();
+    let created = response_json(create).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(
+        created["members"],
+        json!([{ "value": "device-1", "type": "Device" }])
+    );
+    let group_path = format!("Groups/{}", created["id"].as_str().unwrap());
+
+    let put = realm_request(
+        app,
+        Method::PUT,
+        &group_path,
+        "corp",
+        json!({
+            "displayName": "device-members-put",
+            "members": [{ "value": "device-2", "type": "DEVICE" }]
+        }),
+    )
+    .await;
+    assert_eq!(put.status(), StatusCode::OK);
+    let replaced = response_json(put).await;
+    assert_eq!(
+        replaced["members"],
+        json!([{ "value": "device-2", "type": "Device" }])
+    );
+
+    let patch = realm_request(
+        app,
+        Method::PATCH,
+        &group_path,
+        "corp",
+        json!({
+            "Operations": [
+                { "op": "add", "path": "members", "value": { "value": "device-3", "type": "device" } },
+                { "op": "replace", "path": "members[value eq \"device-3\"].type", "value": "dEvIcE" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(patch.status(), StatusCode::OK);
+    let patched = response_json(patch).await;
+    assert_eq!(
+        patched["members"],
+        json!([
+            { "value": "device-2", "type": "Device" },
+            { "value": "device-3", "type": "Device" }
+        ])
+    );
+
+    for method in [Method::POST, Method::PUT] {
+        let path = if method == Method::POST {
+            "Groups"
+        } else {
+            &group_path
+        };
+        let invalid = realm_request(
+            app,
+            method,
+            path,
+            "corp",
+            json!({
+                "displayName": "unsupported-member-type",
+                "members": [{ "value": "unknown", "type": "EndpointApp" }]
+            }),
+        )
+        .await;
+        assert_scim_bad_request(invalid, None).await;
+    }
+    let invalid_patch = realm_request(
+        app,
+        Method::PATCH,
+        &group_path,
+        "corp",
+        json!({
+            "Operations": [{
+                "op": "add",
+                "path": "members",
+                "value": { "value": "unknown", "type": "EndpointApp" }
+            }]
+        }),
+    )
+    .await;
+    assert_scim_bad_request(invalid_patch, None).await;
+    assert_eq!(
+        get_json(app, &format!("/scim/v2/{group_path}"), Some("corp")).await,
+        patched,
+        "invalid member type writes must not mutate the Group"
+    );
+}
+
+#[tokio::test]
+async fn scim_group_members_accept_rfc9944_devices_on_file_and_sqlite() {
+    let (file_app, file_repo, file_path) = setup_with_store().await;
+    exercise_rfc9944_device_group_members(&file_app).await;
+    drop((file_app, file_repo));
+    std::fs::remove_dir_all(file_path.parent().unwrap()).unwrap();
+
+    let sqlite = SqliteTestDb::setup().await;
+    sqlite
+        .repo
+        .create_realm(
+            &"tenant".into(),
+            &"corp".into(),
+            "https://corp.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+    exercise_rfc9944_device_group_members(&test_app(sqlite.repo.clone())).await;
+    sqlite.cleanup().await;
+}
+
 #[tokio::test]
 async fn scim_group_member_field_names_are_case_insensitive_and_canonicalized() {
     use serde_json::json;
@@ -2333,7 +2460,8 @@ async fn scim_bulk_group_member_type_constrains_reference_target() {
     use serde_json::json;
 
     let (app, repo, path) = setup_with_store().await;
-    // Correct types resolve; free text in `display` is preserved verbatim.
+    // User and Group types resolve; Device types cannot resolve a User/Group bulkId.
+    // Free text in `display` is preserved verbatim.
     let result = version_test_bulk(
         &app,
         json!({"Operations": [
@@ -2346,9 +2474,13 @@ async fn scim_bulk_group_member_type_constrains_reference_target() {
                 {"value": "bulkId:u", "type": "User"},
                 {"value": "bulkId:g", "type": "Group"}
              ]}},
-            {"method": "POST", "path": "/Groups", "bulkId": "unsupported-type",
-             "data": {"realm": "corp", "displayName": "unsupported-type", "members": [
-                {"value": "bulkId:u", "type": "Device"}
+            {"method": "POST", "path": "/Groups", "bulkId": "device-type-mismatch",
+             "data": {"realm": "corp", "displayName": "device-type-mismatch", "members": [
+                {"value": "bulkId:u", "type": "dEvIcE"}
+             ]}},
+            {"method": "POST", "path": "/Groups", "bulkId": "device-group-mismatch",
+             "data": {"realm": "corp", "displayName": "device-group-mismatch", "members": [
+                {"value": "bulkId:g", "type": "DEVICE"}
              ]}}
         ]}),
     )
@@ -2358,15 +2490,18 @@ async fn scim_bulk_group_member_type_constrains_reference_target() {
         ops.iter()
             .map(|op| op["status"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["201", "201", "201", "400"],
+        ["201", "201", "201", "400", "400"],
         "{ops:?}"
     );
-    assert!(
-        ops[3]["response"]["detail"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("members.type")
-    );
+    for mismatch in &ops[3..] {
+        assert!(
+            mismatch["response"]["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("required type"),
+            "{ops:?}"
+        );
+    }
     let user_id = ops[0]["response"]["id"].as_str().unwrap();
     let group_id = ops[1]["response"]["id"].as_str().unwrap();
     // `displayName` free text preserves bulkId: verbatim; member `type`
@@ -7801,7 +7936,7 @@ async fn scim_patch_value_path_adds_group_member_type_direct_and_bulk() {
             ),
             (target, Some(Value::Null), "invalidValue"),
             (target, Some(json!(true)), "invalidValue"),
-            (target, Some(json!("Device")), "invalidValue"),
+            (target, Some(json!("EndpointApp")), "invalidValue"),
             (target, None, "invalidValue"),
         ] {
             let mut invalid = json!({"op": "add", "path": path});
@@ -7925,7 +8060,7 @@ async fn scim_patch_value_path_replaces_group_member_type_direct_and_bulk() {
                 Some(json!("User")),
                 "invalidPath",
             ),
-            (target, Some(json!("Device")), "invalidValue"),
+            (target, Some(json!("EndpointApp")), "invalidValue"),
             (target, Some(json!(true)), "invalidValue"),
             (target, Some(Value::Null), "invalidValue"),
             (target, None, "invalidValue"),

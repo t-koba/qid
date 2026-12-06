@@ -576,7 +576,9 @@ status and use a generic SCIM Error detail rather than exposing backend messages
 `bulkId` references are scoped to the same request and realm. Dependencies can
 bring a create forward; cycles among Group members or Enterprise User managers
 are created together or not at all. Failed cycles publish no aliases and
-return no successful creates. Results are returned in request order.
+return no successful creates. Results are returned in request order. Bulk
+resource operations remain limited to Users and Groups; a Device-typed Group
+member cannot resolve a User or Group `bulkId` alias.
 
 ### User extensions and write validation
 
@@ -721,12 +723,16 @@ Direct PATCH and Bulk PATCH accept one simple `eq` selector in these paths:
     `primary` to `true`, only the last matching record in array order remains
     primary.
 - **Groups:** `members[value eq "user-id"]` selects by a quoted JSON string.
-  Member objects have a string `value` and an optional string `type` (`User`
-  or `Group`). Member keys on writes are case-insensitive and stored with
-  canonical spellings. Unknown keys, duplicate case-insensitive aliases, and
+  Member objects have a string `value` and an optional string `type` (`User`,
+  `Group`, or RFC 9944 `Device`). Device type values are accepted case-insensitively
+  and returned as `Device`; User and Group values retain their existing behavior.
+  Device membership is stored as a Group member reference; QID does not expose
+  the optional read-only Device `groups` reverse link. Member keys on writes
+  are case-insensitive and stored with canonical spellings. Unknown keys,
+  duplicate case-insensitive aliases, and
   non-string values are rejected.
   - Filtered `add` and `replace` support `members[value eq "user-id"].type`.
-    Both set or overwrite `type` with `User` or `Group` (case-insensitive)
+    Both set or overwrite `type` with `User`, `Group`, or `Device` (case-insensitive)
     without adding members. `add` requires exactly one matching member;
     `replace` updates every matching member.
   - Filtered `remove` accepts selectors on `value` or `type`. With no suffix,

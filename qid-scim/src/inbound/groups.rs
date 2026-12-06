@@ -488,8 +488,8 @@ fn patch_member_type(group: &mut ScimGroup, op: PatchOperation, add: bool) -> Wr
             "SCIM Group PATCH add value path matched more than one member",
         ));
     }
-    let value = op.value.into_option().unwrap_or_default();
-    super::complex::validate_member_type(&value).map_err(WriteError::InvalidValue)?;
+    let mut value = op.value.into_option().unwrap_or_default();
+    super::complex::validate_member_type(&mut value).map_err(WriteError::InvalidValue)?;
     for member in matched {
         member["type"] = value.clone();
     }

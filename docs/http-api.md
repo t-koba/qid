@@ -755,7 +755,10 @@ Users support `sortBy=userName` or `sortBy=externalId`; Groups support
 query parameters on `GET <base>/Users` or `GET <base>/Groups`, or as JSON strings
 in the body of the corresponding `POST <base>/Users/.search` or
 `POST <base>/Groups/.search`. `sortOrder` accepts `ascending` (the default) or
-`descending`. Field and order values are case-insensitive.
+`descending`. Field and order values are case-insensitive. Matching core-schema-
+qualified fields, such as `urn:ietf:params:scim:schemas:core:2.0:User:userName`,
+are also accepted; wrong-resource qualifiers are rejected, and bare and
+qualified spellings share cursor scope.
 
 `userName` and `displayName` sort in Unicode alphabetic order without locale
 tailoring, ignoring case but not accents. `externalId` is case-exact and sorts

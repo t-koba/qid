@@ -10080,6 +10080,11 @@ async fn assert_group_sort_routes<R: Repository>(app: &Router, repo: &R) {
     for (field, order, ids) in [
         ("DISPLAYname", None, ["d", "f", "h", "e", "b", "c", "a"]),
         (
+            "URN:IETF:PARAMS:SCIM:SCHEMAS:CORE:2.0:GROUP:DISPLAYNAME",
+            None,
+            ["d", "f", "h", "e", "b", "c", "a"],
+        ),
+        (
             "displayName",
             Some("DeScEnDiNg"),
             ["a", "b", "c", "e", "h", "f", "d"],
@@ -10120,7 +10125,8 @@ async fn assert_group_sort_routes<R: Repository>(app: &Router, repo: &R) {
     let cursor = page["nextCursor"].as_str().unwrap();
     let mut body = json!({
         "schemas": [SEARCH_SCHEMA], "filter": "externalId pr",
-        "sortBy": "ExternalID", "sortOrder": "ASCENDING", "attributes": ["id"],
+        "sortBy": format!("{}:ExternalID", CORE_GROUP_SCHEMA.to_ascii_uppercase()),
+        "sortOrder": "ASCENDING", "attributes": ["id"],
     });
     let next = post_search(app, &format!("{search}&cursor={cursor}"), body.to_string()).await;
     assert_eq!(next.status(), StatusCode::OK);
@@ -10155,6 +10161,8 @@ async fn assert_group_sort_routes<R: Repository>(app: &Router, repo: &R) {
 
 #[tokio::test]
 async fn scim_group_sort_rejects_invalid_requests() {
+    use serde_json::json;
+
     let (app, repo, path) = setup_with_store().await;
     for parameters in [
         "sortOrder=ascending",
@@ -10182,6 +10190,28 @@ async fn scim_group_sort_rejects_invalid_requests() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{parameters}");
+    }
+    for sort_by in [
+        format!("{CORE_USER_SCHEMA}:userName"),
+        format!("{CORE_GROUP_SCHEMA}:id"),
+    ] {
+        let get = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/scim/v2/Groups?realm=corp&sortBy={sort_by}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get.status(), StatusCode::BAD_REQUEST, "{sort_by}");
+        let post = post_search(
+            &app,
+            "Groups/.search?realm=corp",
+            json!({"schemas": [SEARCH_SCHEMA], "sortBy": sort_by}).to_string(),
+        )
+        .await;
+        assert_eq!(post.status(), StatusCode::BAD_REQUEST, "{sort_by}");
     }
     for sort_fields in [
         r#""sortOrder":"descending""#,
@@ -10313,6 +10343,16 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
     )
     .await;
     assert_sorted_page(&unfiltered, 8, 2, &["d", "e", "b", "c", "h"]);
+    let qualified = get_json(
+        app,
+        &format!(
+            "{base}&sortBy={}:USERNAME&startIndex=2&count=5",
+            CORE_USER_SCHEMA.to_ascii_uppercase()
+        ),
+        None,
+    )
+    .await;
+    assert_sorted_page(&qualified, 8, 2, &["d", "e", "b", "c", "h"]);
     let zero = get_json(app, &format!("{base}&sortBy=userName&count=0"), None).await;
     assert_sorted_page(&zero, 8, 1, &[]);
     assert!(zero.get("nextCursor").is_none());
@@ -10345,6 +10385,10 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
     let search_path = format!("Users/.search?realm=corp&cursor={cursor}");
     for (sort_by, sort_order) in [
         (Some("USERNAME"), Some("ASCENDING")),
+        (
+            Some("urn:ietf:params:scim:schemas:core:2.0:User:USERNAME"),
+            Some("ASCENDING"),
+        ),
         (Some("userName"), Some("descending")),
         (Some("externalId"), Some("ascending")),
         (None, None),
@@ -10409,6 +10453,28 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
             StatusCode::BAD_REQUEST,
             "{path}: {parameters}"
         );
+    }
+    for sort_by in [
+        format!("{CORE_GROUP_SCHEMA}:displayName"),
+        format!("{CORE_USER_SCHEMA}:id"),
+    ] {
+        let get = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/scim/v2/Users?realm=corp&sortBy={sort_by}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get.status(), StatusCode::BAD_REQUEST, "{sort_by}");
+        let post = post_search(
+            app,
+            "Users/.search?realm=corp",
+            json!({"schemas": [SEARCH_SCHEMA], "sortBy": sort_by}).to_string(),
+        )
+        .await;
+        assert_eq!(post.status(), StatusCode::BAD_REQUEST, "{sort_by}");
     }
     for (path, sort_fields) in [
         ("Users", r#""sortBy":"displayName""#),

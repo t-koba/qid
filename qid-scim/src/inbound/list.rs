@@ -138,6 +138,7 @@ impl SortQuery {
                     descending,
                 }),
             ],
+            super::CORE_USER_SCHEMA,
             "User sortBy must be userName or externalId",
         )
     }
@@ -153,6 +154,7 @@ impl SortQuery {
                     descending,
                 }),
             ],
+            super::schemas::CORE_GROUP_SCHEMA,
             "Group sortBy must be displayName or externalId",
         )
     }
@@ -161,6 +163,7 @@ impl SortQuery {
         &self,
         default: T,
         fields: &[SortField<T>],
+        schema: &str,
         unsupported_field: &str,
     ) -> QidResult<ListSort<T>> {
         let bad_request = |message: &str| QidError::BadRequest {
@@ -185,6 +188,7 @@ impl SortQuery {
                 scope: None,
             });
         };
+        let field = super::patch_path::qualified_attribute(field, schema).unwrap_or(field);
         let Some(&(field, order)) = fields
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(field))

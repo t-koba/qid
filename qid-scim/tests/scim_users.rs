@@ -5,7 +5,7 @@ use axum::{
     body::Body,
     http::{
         Method, Request, StatusCode,
-        header::{ACCEPT, ALLOW, CONTENT_TYPE, ETAG, IF_MATCH, VARY},
+        header::{ACCEPT, ALLOW, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, VARY},
     },
 };
 use http_body_util::BodyExt;
@@ -734,6 +734,165 @@ async fn scim_pagination_extreme_start_index_is_safe_for_users_and_groups() {
         assert_eq!(page["itemsPerPage"], 0);
         assert!(page.get("nextCursor").is_none());
     }
+}
+
+#[tokio::test]
+async fn scim_item_get_honors_if_none_match_without_leaking_hidden_resources() {
+    let app = setup().await;
+    let user_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/scim/v2/Users")
+                .header(CONTENT_TYPE, "application/scim+json")
+                .body(Body::from(
+                    r#"{"realm":"corp","userName":"conditional@example.test"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(user_response.status(), StatusCode::CREATED);
+    let user_etag = user_response.headers()[ETAG].to_str().unwrap().to_owned();
+    let user = response_json(user_response).await;
+    let user_id = user["id"].as_str().unwrap();
+    let strong_tag = user_etag.strip_prefix("W/").unwrap();
+
+    let matching_user = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/scim/v2/Users/{user_id}"))
+                .header(ACCEPT, "application/json")
+                .header(IF_NONE_MATCH, format!("W/\"stale\", {strong_tag}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(matching_user.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(matching_user.headers()[ETAG], user_etag);
+    assert_eq!(matching_user.headers()[VARY], "Accept");
+    assert!(matching_user.headers().get(CONTENT_TYPE).is_none());
+    assert!(
+        matching_user
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
+
+    let stale_user = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/scim/v2/Users/{user_id}"))
+                .header(IF_NONE_MATCH, "W/\"stale\"")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_user.status(), StatusCode::OK);
+    assert_eq!(stale_user.headers()[ETAG], user_etag);
+
+    let wildcard_user = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/scim/v2/Users/{user_id}"))
+                .header(IF_NONE_MATCH, "*")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wildcard_user.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(wildcard_user.headers()[ETAG], user_etag);
+
+    let malformed_user = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/scim/v2/Users/{user_id}"))
+                .header(IF_NONE_MATCH, "not-an-entity-tag")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_scim_bad_request(malformed_user, Some("invalid If-None-Match header")).await;
+
+    let hidden_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/scim/v2/Users")
+                .header(CONTENT_TYPE, "application/scim+json")
+                .body(Body::from(
+                    r#"{"realm":"other","userName":"hidden-conditional@example.test"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hidden_response.status(), StatusCode::CREATED);
+    let hidden = response_json(hidden_response).await;
+    let hidden_id = hidden["id"].as_str().unwrap();
+    let mut hidden_get = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/scim/v2/Users/{hidden_id}"))
+        .header(IF_NONE_MATCH, "*")
+        .body(Body::empty())
+        .unwrap();
+    hidden_get
+        .extensions_mut()
+        .insert(qid_scim::ScimRequestContext {
+            realm_id: "corp".into(),
+        });
+    let hidden_response = app.clone().oneshot(hidden_get).await.unwrap();
+    assert!(hidden_response.headers().get(ETAG).is_none());
+    assert_scim_not_found_response(hidden_response, hidden_id).await;
+
+    let group_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/scim/v2/Groups")
+                .header(CONTENT_TYPE, "application/scim+json")
+                .body(Body::from(
+                    r#"{"realm":"corp","displayName":"conditional-group"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(group_response.status(), StatusCode::CREATED);
+    let group_etag = group_response.headers()[ETAG].clone();
+    let group = response_json(group_response).await;
+    let group_id = group["id"].as_str().unwrap();
+    let group_get = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/scim/v2/Groups/{group_id}"))
+                .header(IF_NONE_MATCH, group_etag.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(group_get.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(group_get.headers()[ETAG], group_etag);
 }
 
 #[tokio::test]

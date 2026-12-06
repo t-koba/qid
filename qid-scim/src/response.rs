@@ -5,8 +5,8 @@ pub(crate) mod negotiation;
 use axum::{
     Json,
     http::{
-        HeaderMap, StatusCode,
-        header::{ETAG, IF_MATCH},
+        HeaderMap, HeaderValue, StatusCode,
+        header::{ETAG, IF_MATCH, IF_NONE_MATCH, VARY},
     },
     response::IntoResponse,
 };
@@ -156,6 +156,43 @@ pub(crate) fn check_if_match(
         Ok(None) => Ok(()),
         Err(_) => Err("invalid If-Match header"),
     }
+}
+
+pub(crate) fn check_if_none_match(
+    headers: &HeaderMap,
+    current_version: &str,
+) -> Result<bool, &'static str> {
+    match qid_http::combined_header_value(headers, &IF_NONE_MATCH, ", ") {
+        Ok(Some(value)) => {
+            let value = value.trim();
+            if value == "*" {
+                return Ok(true);
+            }
+            let current_tag = weak_tag(current_version);
+            let candidates =
+                parse_entity_tag_list(value).map_err(|_| "invalid If-None-Match header")?;
+            Ok(candidates
+                .iter()
+                .any(|candidate| weak_tag(candidate) == current_tag))
+        }
+        Ok(None) => Ok(false),
+        Err(_) => Err("invalid If-None-Match header"),
+    }
+}
+
+fn weak_tag(tag: &str) -> &str {
+    tag.strip_prefix("W/").unwrap_or(tag)
+}
+
+pub(crate) fn not_modified_response(etag: &str) -> axum::response::Response {
+    let Ok(etag) = HeaderValue::from_str(etag) else {
+        return scim_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
+    };
+    let mut response = StatusCode::NOT_MODIFIED.into_response();
+    let headers = response.headers_mut();
+    headers.insert(ETAG, etag);
+    headers.insert(VARY, HeaderValue::from_static("Accept"));
+    response
 }
 
 /// Shared matching rules for individual If-Match and Bulk version preconditions.

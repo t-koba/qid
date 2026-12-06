@@ -8,7 +8,7 @@ use axum::{
         Extension, Path, Query, RawQuery, State,
         rejection::{PathRejection, QueryRejection},
     },
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header::IF_NONE_MATCH},
     response::{IntoResponse, Response},
 };
 use qid_core::{error::QidResult, models::ScimGroup, state::SharedState, tenant::RealmId};
@@ -149,6 +149,7 @@ pub(super) fn build_group(id: String, mut req: CreateGroup) -> QidResult<ScimGro
 pub(crate) async fn get_group<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
+    headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
     RawQuery(raw): RawQuery,
 ) -> Response {
@@ -171,6 +172,16 @@ pub(crate) async fn get_group<R: Repository>(
         crate::response::scim_group_version,
     ) {
         Ok(value) => {
+            if headers.contains_key(IF_NONE_MATCH) {
+                let version = crate::response::scim_group_version(&value);
+                match crate::response::check_if_none_match(&headers, &version) {
+                    Ok(true) => return crate::response::not_modified_response(&version),
+                    Ok(false) => {}
+                    Err(detail) => {
+                        return crate::response::scim_error(StatusCode::BAD_REQUEST, detail);
+                    }
+                }
+            }
             crate::response::scim_group_projected_response(StatusCode::OK, value, &projection)
         }
         Err(response) => *response,

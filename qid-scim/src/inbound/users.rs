@@ -9,7 +9,7 @@ use axum::{
         Extension, Path, Query, RawQuery, State,
         rejection::{PathRejection, QueryRejection},
     },
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header::IF_NONE_MATCH},
     response::{IntoResponse, Response},
 };
 use qid_core::{
@@ -210,6 +210,7 @@ pub(super) fn build_user<R: Repository>(
 pub(crate) async fn get_user<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     context: Option<Extension<ScimRequestContext>>,
+    headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
     RawQuery(raw): RawQuery,
 ) -> Response {
@@ -233,6 +234,16 @@ pub(crate) async fn get_user<R: Repository>(
                 projection.validate_selection(custom::configured(&state, &value.realm_id))
             {
                 return super::scim_validation_error(error);
+            }
+            if headers.contains_key(IF_NONE_MATCH) {
+                let version = user_version(&state, &value);
+                match crate::response::check_if_none_match(&headers, &version) {
+                    Ok(true) => return crate::response::not_modified_response(&version),
+                    Ok(false) => {}
+                    Err(detail) => {
+                        return crate::response::scim_error(StatusCode::BAD_REQUEST, detail);
+                    }
+                }
             }
             user_response(&state, StatusCode::OK, value, &projection)
         }

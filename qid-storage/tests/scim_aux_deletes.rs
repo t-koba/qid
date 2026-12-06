@@ -9,6 +9,8 @@
 use qid_storage::{
     AnyRepository, ScimDeleteOutcome, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimRepository,
 };
+use std::sync::Arc;
+use std::time::Duration;
 
 fn device(id: &str, realm: &str) -> ScimDeviceRecord {
     ScimDeviceRecord {
@@ -331,27 +333,177 @@ async fn exercise_conditional_aux_deletes(repo: &AnyRepository) {
     );
 }
 
-#[tokio::test]
-async fn file_scim_aux_deletes_bind_realm() {
+async fn exercise_device_delete_update_interleaving(repo: Arc<AnyRepository>) {
+    let initial = device("racing-device", "corp");
+    repo.upsert_scim_device(&initial).await.unwrap();
+
+    let (condition_entered_tx, condition_entered_rx) = tokio::sync::oneshot::channel();
+    let (release_condition_tx, release_condition_rx) = std::sync::mpsc::channel();
+    let expected = initial.clone();
+    let delete_repo = repo.clone();
+    let delete_task = tokio::spawn(async move {
+        delete_repo
+            .delete_scim_device_if(
+                "racing-device",
+                Some("corp"),
+                Box::new(move |current| {
+                    condition_entered_tx.send(current.clone()).unwrap();
+                    release_condition_rx.recv().unwrap();
+                    if current == &expected {
+                        Ok(())
+                    } else {
+                        Err("SCIM resource version mismatch")
+                    }
+                }),
+            )
+            .await
+            .unwrap()
+    });
+    assert_eq!(condition_entered_rx.await.unwrap(), initial);
+
+    let updated = ScimDeviceRecord {
+        display_name: Some("newer phone".into()),
+        ..initial
+    };
+    let expected_updated = updated.clone();
+    let update_repo = repo.clone();
+    let (update_started_tx, update_started_rx) = tokio::sync::oneshot::channel();
+    let mut update_task = tokio::spawn(async move {
+        update_started_tx.send(()).unwrap();
+        update_repo.upsert_scim_device(&updated).await.unwrap();
+    });
+    update_started_rx.await.unwrap();
+    // The start handshake ensures the update has polled its storage future.
+    // An unlocked check/delete lets it finish during this bounded pause; the
+    // atomic implementation keeps it pending until the condition is released.
+    let update_before_release =
+        tokio::time::timeout(Duration::from_secs(1), &mut update_task).await;
+
+    // Always release the condition before asserting so a broken implementation
+    // fails cleanly rather than leaving a blocked runtime worker.
+    let _ = release_condition_tx.send(());
+    assert_eq!(delete_task.await.unwrap(), ScimDeleteOutcome::Deleted);
+    if update_before_release.is_err() {
+        update_task.await.unwrap();
+    }
+    assert!(
+        update_before_release.is_err(),
+        "device update completed while the delete condition was held"
+    );
+    assert_eq!(
+        repo.get_scim_device("racing-device").await.unwrap(),
+        Some(expected_updated)
+    );
+}
+
+async fn exercise_subscription_delete_update_interleaving(repo: Arc<AnyRepository>) {
+    let initial = subscription("racing-sub", "corp");
+    repo.upsert_scim_event_subscription(&initial).await.unwrap();
+
+    let (condition_entered_tx, condition_entered_rx) = tokio::sync::oneshot::channel();
+    let (release_condition_tx, release_condition_rx) = std::sync::mpsc::channel();
+    let expected = initial.clone();
+    let delete_repo = repo.clone();
+    let delete_task = tokio::spawn(async move {
+        delete_repo
+            .delete_scim_event_subscription_if(
+                "racing-sub",
+                Some("corp"),
+                Box::new(move |current| {
+                    condition_entered_tx.send(current.clone()).unwrap();
+                    release_condition_rx.recv().unwrap();
+                    if current == &expected {
+                        Ok(())
+                    } else {
+                        Err("SCIM resource version mismatch")
+                    }
+                }),
+            )
+            .await
+            .unwrap()
+    });
+    assert_eq!(condition_entered_rx.await.unwrap(), initial);
+
+    let updated = ScimEventSubscriptionRecord {
+        callback_url: "https://events.example.com/newer".into(),
+        ..initial
+    };
+    let update_repo = repo.clone();
+    let (update_started_tx, update_started_rx) = tokio::sync::oneshot::channel();
+    let mut update_task = tokio::spawn(async move {
+        update_started_tx.send(()).unwrap();
+        update_repo
+            .upsert_scim_event_subscription(&updated)
+            .await
+            .unwrap();
+    });
+    update_started_rx.await.unwrap();
+    // The start handshake ensures the update has polled its storage future.
+    // An unlocked check/delete lets it finish during this bounded pause; the
+    // atomic implementation keeps it pending until the condition is released.
+    let update_before_release =
+        tokio::time::timeout(Duration::from_secs(1), &mut update_task).await;
+
+    let _ = release_condition_tx.send(());
+    assert_eq!(delete_task.await.unwrap(), ScimDeleteOutcome::Deleted);
+    if update_before_release.is_err() {
+        update_task.await.unwrap();
+    }
+    assert!(
+        update_before_release.is_err(),
+        "subscription update completed while the delete condition was held"
+    );
+    assert_eq!(
+        repo.get_scim_event_subscription("racing-sub")
+            .await
+            .unwrap(),
+        Some(ScimEventSubscriptionRecord {
+            id: "racing-sub".into(),
+            realm_id: "corp".into(),
+            callback_url: "https://events.example.com/newer".into(),
+            event_types: vec!["user.created".into()],
+            enabled: true,
+            created_at: 1_000,
+        })
+    );
+}
+
+async fn exercise_conditional_delete_update_interleavings(repo: Arc<AnyRepository>) {
+    exercise_device_delete_update_interleaving(repo.clone()).await;
+    exercise_subscription_delete_update_interleaving(repo).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_scim_aux_deletes_preserve_realm_and_serialize_updates() {
     let dir = std::env::temp_dir().join(format!("qid-scim-aux-{}", ulid::Ulid::new()));
-    let repo = AnyRepository::connect(dir.join("store.json").to_str().unwrap())
-        .await
-        .unwrap();
+    let repo = Arc::new(
+        AnyRepository::connect(dir.join("store.json").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
     exercise_aux_deletes(&repo).await;
     exercise_conditional_aux_deletes(&repo).await;
+    exercise_conditional_delete_update_interleavings(repo.clone()).await;
     drop(repo);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[tokio::test]
-async fn sqlite_scim_aux_deletes_bind_realm() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_scim_aux_deletes_preserve_realm_and_serialize_updates() {
     let dir = std::env::temp_dir().join(format!("qid-scim-aux-{}", ulid::Ulid::new()));
     std::fs::create_dir_all(&dir).unwrap();
-    let repo = AnyRepository::connect(&format!("sqlite:{}", dir.join("store.db").display()))
-        .await
-        .unwrap();
+    let repo = Arc::new(
+        AnyRepository::connect(&format!("sqlite:{}", dir.join("store.db").display()))
+            .await
+            .unwrap(),
+    );
     exercise_aux_deletes(&repo).await;
     exercise_conditional_aux_deletes(&repo).await;
+    exercise_conditional_delete_update_interleavings(repo.clone()).await;
+    let repo = match Arc::try_unwrap(repo) {
+        Ok(repo) => repo,
+        Err(_) => panic!("repository tasks remain after race tests"),
+    };
     if let AnyRepository::Sql(repo) = repo {
         repo.close().await;
     }

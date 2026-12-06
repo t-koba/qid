@@ -28,8 +28,8 @@ run-specific evidence, not a reproducibility lock.
 `scim2_client.engines.httpx2.SyncSCIMClient`, with fixed seed `20261206`,
 `resource_types=["User", "Group"]`, and `include_tags={"discovery", "crud"}`.
 Every selected `Outcome.FAILED` result fails the test, and at least one
-`Outcome.PASSED` check is required; results and warnings are printed, with no
-expected-failure whitelist.
+`Outcome.PASSED` `crud` check is required for each of `User` and `Group`;
+results and warnings are printed, with no expected-failure whitelist.
 
 The test hosts the `qid-scim` routes with a test-provided realm context; it does
 not exercise qidd Bearer-token authentication or sender-constrained resource

@@ -36,6 +36,24 @@ def base_url_from(argv: list[str]) -> str:
     return value.rstrip("/")
 
 
+def assess_results(results: list[object], outcome_enum: object) -> tuple[int, int, set[str]]:
+    """Count failures and successful CRUD coverage for the intended resources."""
+    failures = 0
+    passed = 0
+    passed_crud_resources: set[str] = set()
+    for result in results:
+        outcome = result.status.outcome
+        if outcome is outcome_enum.FAILED:
+            failures += 1
+        elif outcome is outcome_enum.PASSED:
+            passed += 1
+            tags = result.tags or set()
+            has_crud_tag = any(tag == "crud" or tag.startswith("crud:") for tag in tags)
+            if has_crud_tag and result.resource_type in RESOURCE_TYPES:
+                passed_crud_resources.add(result.resource_type)
+    return failures, passed, passed_crud_resources
+
+
 def main(argv: list[str]) -> int:
     base_url = base_url_from(argv)
     # This destructive tester is only for its ephemeral loopback fixture.
@@ -81,8 +99,6 @@ def main(argv: list[str]) -> int:
 
     if not results:
         raise SystemExit("scim2-tester check_server returned no checks")
-    failures = 0
-    passed = 0
     for result in results:
         status = result.status
         outcome = status.outcome
@@ -92,19 +108,22 @@ def main(argv: list[str]) -> int:
             f"attribute={result.attribute!r} reason={result.reason!r}",
             flush=True,
         )
-        if outcome is Outcome.FAILED:
-            failures += 1
-        elif outcome is Outcome.PASSED:
-            passed += 1
-    if passed == 0:
-        print("scim2-tester returned no passed checks", flush=True)
-        failures += 1
+
+    failures, passed, passed_crud_resources = assess_results(results, Outcome)
+    missing_resources = sorted(set(RESOURCE_TYPES) - passed_crud_resources)
+    if missing_resources:
+        print(
+            "no passed CRUD check for resource type(s): "
+            + ", ".join(missing_resources),
+            flush=True,
+        )
     print(
-        f"scim2-tester: {passed} passed, {failures} failure(s) "
-        f"in {len(results)} checks",
+        f"scim2-tester: {passed} passed, {failures} failed; "
+        f"CRUD coverage={sorted(passed_crud_resources)} "
+        f"({len(results)} checks)",
         flush=True,
     )
-    return int(failures > 0)
+    return int(failures > 0 or bool(missing_resources))
 
 
 if __name__ == "__main__":

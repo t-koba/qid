@@ -259,6 +259,10 @@ jobs:
       # Keep the tester and its closure outside qid's runtime dependencies.
       - name: Create an isolated SCIM interop virtualenv
         run: python3 -m venv "${RUNNER_TEMP}/scim-interop-venv"
+      - name: Test SCIM interop result accounting
+        run: |
+          "${RUNNER_TEMP}/scim-interop-venv/bin/python" -m unittest discover \
+            -s qid-scim/tests/scim_interop -p 'test_*.py'
       - name: Install the pinned SCIM interop client stack
         run: |
           set -euo pipefail

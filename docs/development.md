@@ -137,9 +137,10 @@ drives them with the pinned `scim2-tester==0.6.6` runner in
 `20261206`, `resource_types=["User", "Group"]`,
 `include_tags={"discovery", "crud"}` through the documented `httpx2`
 `SyncSCIMClient` engine. It prints each result, fails on any
-`Outcome.FAILED`, and requires at least one `Outcome.PASSED`. The ignored Rust
-test always shuts the server down and removes the store directory, even when
-the tester fails. CI uses Python 3.12. Each run uploads the transitive
+`Outcome.FAILED`, and requires a passed `crud` check for each of User and
+Group (discovery-only passes and skipped resource checks do not count). The
+ignored Rust test always shuts the server down and removes the store directory,
+even when the tester fails. CI uses Python 3.12. Each run uploads the transitive
 closure and declared license metadata as the CI
 `scim-interop-closure-<run>-<attempt>` artifact; see
 `qid-scim/tests/scim_interop/CLOSURE.md` for the direct pins and transitive
@@ -151,9 +152,10 @@ sender-constrained resource-server checks in `qidd` do not run here. It
 claims nothing about Device reverse groups, EndpointApp, auxiliary filters,
 sorting, or PostgreSQL-backed SCIM (the store is file-backed only).
 
-Run it with Python 3.12 and an isolated environment:
+Run the standard-library result-accounting tests, then the smoke, with Python 3.12:
 
 ```sh
+python3 -m unittest discover -s qid-scim/tests/scim_interop -p 'test_*.py'
 python3 -m venv /tmp/qid-scim-interop-venv
 /tmp/qid-scim-interop-venv/bin/python -m pip install \
   -r qid-scim/tests/scim_interop/requirements.txt

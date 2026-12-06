@@ -5,10 +5,11 @@ use super::{
     *,
 };
 use crate::{
-    ScimCreate, ScimCreateError, ScimDeleteCondition, ScimDeleteOutcome, ScimGroupAttribute,
-    ScimGroupFilter, ScimGroupSort, ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator,
-    ScimUserAttribute, ScimUserFilter, ScimUserSort,
+    ScimCreate, ScimCreateError, ScimGroupAttribute, ScimGroupFilter, ScimGroupSort,
+    ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator, ScimUserAttribute,
+    ScimUserFilter, ScimUserSort,
     scim_filter::{caseless_equality_key, caseless_sort_key, complex_values, matches_caseless},
+    traits::AuxScimRow,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -705,30 +706,13 @@ impl ScimRepository for FileRepository {
         Ok(removed)
     }
 
-    async fn delete_scim_device_if(
+    async fn mutate_scim_device(
         &self,
         id: &str,
-        realm: Option<&str>,
-        condition: ScimDeleteCondition<'_, ScimDeviceRecord>,
-    ) -> QidResult<ScimDeleteOutcome> {
-        let mut store = self.store.write().await;
-        let Some(current) = store.scim_devices.get(id) else {
-            return Ok(ScimDeleteOutcome::NotFound);
-        };
-        if realm.is_some_and(|realm| current.realm_id != realm) {
-            return Ok(ScimDeleteOutcome::NotFound);
-        }
-        if let Err(detail) = condition(current) {
-            return Ok(ScimDeleteOutcome::PreconditionFailed(detail));
-        }
-        let removed = store.scim_devices.remove(id).is_some();
-        drop(store);
-        if removed {
-            self.save().await?;
-            Ok(ScimDeleteOutcome::Deleted)
-        } else {
-            Ok(ScimDeleteOutcome::NotFound)
-        }
+        mutation: ScimMutator<'_, ScimDeviceRecord>,
+    ) -> QidResult<Option<ScimMutationResult<ScimDeviceRecord>>> {
+        self.mutate_aux_resource(id, mutation, |store| &mut store.scim_devices)
+            .await
     }
 
     async fn create_scim_event_subscription(
@@ -803,34 +787,52 @@ impl ScimRepository for FileRepository {
         Ok(removed)
     }
 
-    async fn delete_scim_event_subscription_if(
+    async fn mutate_scim_event_subscription(
         &self,
         id: &str,
-        realm: Option<&str>,
-        condition: ScimDeleteCondition<'_, ScimEventSubscriptionRecord>,
-    ) -> QidResult<ScimDeleteOutcome> {
-        let mut store = self.store.write().await;
-        let Some(current) = store.scim_event_subscriptions.get(id) else {
-            return Ok(ScimDeleteOutcome::NotFound);
-        };
-        if realm.is_some_and(|realm| current.realm_id != realm) {
-            return Ok(ScimDeleteOutcome::NotFound);
-        }
-        if let Err(detail) = condition(current) {
-            return Ok(ScimDeleteOutcome::PreconditionFailed(detail));
-        }
-        let removed = store.scim_event_subscriptions.remove(id).is_some();
-        drop(store);
-        if removed {
-            self.save().await?;
-            Ok(ScimDeleteOutcome::Deleted)
-        } else {
-            Ok(ScimDeleteOutcome::NotFound)
-        }
+        mutation: ScimMutator<'_, ScimEventSubscriptionRecord>,
+    ) -> QidResult<Option<ScimMutationResult<ScimEventSubscriptionRecord>>> {
+        self.mutate_aux_resource(id, mutation, |store| &mut store.scim_event_subscriptions)
+            .await
     }
 }
 
 impl FileRepository {
+    async fn mutate_aux_resource<T: AuxScimRow>(
+        &self,
+        id: &str,
+        mutation: ScimMutator<'_, T>,
+        resources: fn(&mut Store) -> &mut HashMap<String, T>,
+    ) -> QidResult<Option<ScimMutationResult<T>>> {
+        let mut store = self.store.write().await;
+        let std::collections::hash_map::Entry::Occupied(mut row) =
+            resources(&mut store).entry(id.into())
+        else {
+            return Ok(None);
+        };
+        let resource = match mutation(row.get())? {
+            ScimMutation::Reject => return Ok(None),
+            ScimMutation::Unchanged => {
+                return Ok(Some(ScimMutationResult {
+                    resource: row.get().clone(),
+                    changed: false,
+                }));
+            }
+            ScimMutation::Replace(replacement) => {
+                row.get().validate_replacement(&replacement)?;
+                row.insert(replacement.clone());
+                replacement
+            }
+            ScimMutation::Delete => row.remove(),
+        };
+        drop(store);
+        self.save().await?;
+        Ok(Some(ScimMutationResult {
+            resource,
+            changed: true,
+        }))
+    }
+
     /// Apply the callback under the exclusive store lock and flush applied writes.
     async fn mutate_resource<T: IndexedScimRow>(
         &self,

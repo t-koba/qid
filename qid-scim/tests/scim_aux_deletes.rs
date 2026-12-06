@@ -1,18 +1,17 @@
 #![cfg(test)]
 
-//! Route contract for realm-bound SCIM auxiliary deletes.
-//!
-//! The handlers pass the authenticated `ScimRequestContext` realm into
-//! storage and map a missing or wrong-owner delete to 404.
+//! Route contract for non-creating Device and EventSubscription writes.
 
 use axum::{
     Router,
     body::Body,
-    http::{Method, Request, StatusCode},
+    http::{HeaderMap, Method, Request, StatusCode, header},
 };
+use http_body_util::BodyExt;
 use qid_core::{state::SharedState, test_helpers};
 use qid_crypto::LocalSigner;
 use qid_storage::{FileRepository, ScimDeviceRecord, ScimEventSubscriptionRecord, prelude::*};
+use serde_json::{Value, json};
 use std::sync::Arc;
 use tower::ServiceExt;
 
@@ -25,6 +24,7 @@ fn scim_test_config() -> qid_core::config::QidConfig {
         vec!["events.example.com".into()];
     let mut other = config.realms[0].clone();
     other.id = "other".into();
+    other.protocols.scim.event_callback_allowed_hosts = vec!["other.example.com".into()];
     config.realms.push(other);
     config
 }
@@ -163,6 +163,574 @@ async fn scim_aux_deletes_enforce_realm() {
         StatusCode::NO_CONTENT
     );
 
+    drop(app);
+    drop(repo);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+const DEVICE: &str = "/scim/v2/Devices/item";
+const SUB: &str = "/scim/v2/EventSubscriptions/item";
+const EXT: &str = qid_scim::RFC_9944_DEVICE_SCHEMA;
+
+async fn request(
+    app: &Router,
+    method: Method,
+    url: &str,
+    realm: &str,
+    tag: Option<&str>,
+    body: Value,
+) -> (StatusCode, HeaderMap, Value) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(url)
+        .extension(qid_scim::ScimRequestContext {
+            realm_id: realm.into(),
+        })
+        .header(header::CONTENT_TYPE, "application/scim+json");
+    if let Some(tag) = tag {
+        req = req.header(header::IF_MATCH, tag);
+    }
+    let response = app
+        .clone()
+        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let (parts, body) = response.into_parts();
+    let data = serde_json::from_slice(&body.collect().await.unwrap().to_bytes()).unwrap();
+    (parts.status, parts.headers, data)
+}
+
+fn patch(operations: Value) -> Value {
+    json!({"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], "Operations": operations})
+}
+
+async fn assert_canonical(
+    app: &Router,
+    path: &str,
+    status: StatusCode,
+    headers: HeaderMap,
+    body: &Value,
+) -> String {
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let tag = headers[header::ETAG].to_str().unwrap();
+    assert!(tag.starts_with("W/\""));
+    assert_eq!(headers[header::CONTENT_LOCATION], path);
+    assert_eq!(body["id"], "item");
+    assert_eq!(body["meta"]["location"], path);
+    assert_eq!(body["meta"]["version"], tag);
+    let (status, current, current_body) =
+        request(app, Method::GET, path, "corp", None, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(current[header::ETAG], tag);
+    assert_eq!(&current_body, body);
+    tag.to_owned()
+}
+
+async fn exercise_device_updates(app: &Router) {
+    let (_, initial, _) = request(app, Method::GET, DEVICE, "corp", None, Value::Null).await;
+    let (status, response, body) = request(
+        app,
+        Method::PUT,
+        DEVICE,
+        "corp",
+        Some(initial[header::ETAG].to_str().unwrap()),
+        json!({
+            "id": "different", "realm": "other", "meta": {"version": "fake"},
+            EXT: {"Model":"One", "lastSeen":100},
+        }),
+    )
+    .await;
+    let tag = assert_canonical(app, DEVICE, status, response, &body).await;
+    assert_ne!(tag, initial[header::ETAG]);
+    assert_eq!(body["displayName"], Value::Null);
+    assert_eq!(body[EXT]["model"], "One");
+    assert_eq!(body[EXT]["manufacturer"], Value::Null);
+    let (status, response, body) = request(app, Method::PATCH, DEVICE, "corp", Some(&tag), patch(json!([
+        {"op": "Add", "value": {"displayName": "tablet", EXT: {"manufacturer": "Acme", "os": "Example OS"}}},
+        {"op": "replace", "path": format!("{EXT}:osVersion"), "value": "release"},
+        {"op": "remove", "path": format!("{EXT}:lastSeen")}
+    ]))).await;
+    assert_ne!(
+        assert_canonical(app, DEVICE, status, response, &body).await,
+        tag
+    );
+    assert_eq!(body["displayName"], "tablet");
+    assert_eq!(
+        body[EXT],
+        json!({"manufacturer": "Acme", "model": "One", "os": "Example OS", "osVersion": "release", "lastSeen": null})
+    );
+}
+
+async fn exercise_subscription_updates(app: &Router) {
+    let (_, initial, before) = request(app, Method::GET, SUB, "corp", None, Value::Null).await;
+    let (status, response, body) = request(app, Method::PUT, SUB, "corp", Some("*"), json!({
+        "id": "different", "realm": "other", "createdAt": 999,
+        "callback": "https://events.example.com/new", "eventTypes": ["user.updated", "user.removed"],
+    })).await;
+    let tag = assert_canonical(app, SUB, status, response, &body).await;
+    assert_ne!(tag, initial[header::ETAG]);
+    assert_eq!(body["createdAt"], before["createdAt"]);
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["callback"], "https://events.example.com/new");
+    let (status, response, body) = request(app, Method::PATCH, SUB, "corp", Some(&tag), patch(json!([
+        {"op": "add", "path": "eventTypes", "value": "group.created"},
+        {"op": "add", "path": "eventTypes", "value": ["user.updated", "group.created"]},
+        {"op": "replace", "value": {"ENABLED": false, "callback": "https://events.example.com/patched"}},
+        {"op": "replace", "path": "eventTypes", "value": ["user.updated", "group.created"]}
+    ]))).await;
+    assert_ne!(
+        assert_canonical(app, SUB, status, response, &body).await,
+        tag
+    );
+    assert_eq!(body["createdAt"], before["createdAt"]);
+    assert_eq!(body["eventTypes"], json!(["user.updated", "group.created"]));
+    assert_eq!(body["callback"], "https://events.example.com/patched");
+    assert_eq!(body["enabled"], false);
+
+    let (status, _, body) = request(
+        app,
+        Method::PATCH,
+        SUB,
+        "corp",
+        None,
+        patch(json!([{"op": "remove", "path": "enabled"}])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["eventTypes"], json!(["user.updated", "group.created"]));
+}
+
+async fn assert_write_rejections(
+    app: &Router,
+    path: &str,
+    read_only: &str,
+    put: Value,
+    first_patch: Value,
+) {
+    let (_, original_headers, original_body) =
+        request(app, Method::GET, path, "corp", None, Value::Null).await;
+    let valid_patch = patch(json!([first_patch]));
+    for (method, payload) in [(Method::PUT, put), (Method::PATCH, valid_patch)] {
+        for (realm, tag, expected) in [
+            ("other", "invalid", StatusCode::NOT_FOUND),
+            ("corp", r#"W/"stale""#, StatusCode::PRECONDITION_FAILED),
+            ("corp", "invalid", StatusCode::PRECONDITION_FAILED),
+        ] {
+            let (status, _, error) =
+                request(app, method.clone(), path, realm, Some(tag), payload.clone()).await;
+            assert_eq!(status, expected, "{error}");
+            assert_eq!(error["status"], expected.as_str());
+        }
+        let missing = path.replace("/item", "/missing");
+        let (status, _, _) = request(app, method, &missing, "corp", None, payload).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    for (path_name, scim_type) in [(read_only, "mutability"), ("unsupported", "invalidPath")] {
+        let (status, _, error) = request(
+            app,
+            Method::PATCH,
+            path,
+            "corp",
+            None,
+            patch(json!([
+                first_patch, {"op": "replace", "path": path_name, "value": "invalid"}
+            ])),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["scimType"], scim_type);
+    }
+    let (_, current, body) = request(app, Method::GET, path, "corp", None, Value::Null).await;
+    assert_eq!(current[header::ETAG], original_headers[header::ETAG]);
+    assert_eq!(body, original_body);
+}
+
+#[tokio::test]
+async fn scim_aux_put_and_patch_preserve_identity_and_enforce_conditions() {
+    let dir = std::env::temp_dir().join(format!("qid-scim-aux-{}", ulid::Ulid::new()));
+    let repo = Arc::new(
+        FileRepository::new(dir.join("store.json").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    repo.create_scim_device(&ScimDeviceRecord {
+        manufacturer: Some("Old manufacturer".into()),
+        ..device("item", "corp")
+    })
+    .await
+    .unwrap();
+    repo.create_scim_event_subscription(&ScimEventSubscriptionRecord {
+        enabled: false,
+        ..subscription("item", "corp")
+    })
+    .await
+    .unwrap();
+    let app = test_app(repo.clone());
+
+    assert_write_rejections(
+        &app,
+        DEVICE,
+        "id",
+        json!({"displayName": "invalid"}),
+        json!({"op":"replace", "path":"displayName", "value":"invalid"}),
+    )
+    .await;
+    assert_write_rejections(
+        &app,
+        SUB,
+        "createdAt",
+        json!({"callback":"https://events.example.com/unused", "eventTypes":["uncommitted"]}),
+        json!({"op":"replace", "path":"enabled", "value":true}),
+    )
+    .await;
+    exercise_device_updates(&app).await;
+    exercise_subscription_updates(&app).await;
+
+    let (_, before, initial) = request(&app, Method::GET, SUB, "corp", None, Value::Null).await;
+    for (method, body) in [
+        (
+            Method::PUT,
+            json!({"realm":"other", "callback":"https://other.example.com/hook", "eventTypes":["user.created"]}),
+        ),
+        (
+            Method::PATCH,
+            patch(
+                json!([{"op":"replace", "path":"callback", "value":"https://other.example.com/hook"}]),
+            ),
+        ),
+    ] {
+        let (status, _, error) = request(&app, method, SUB, "corp", None, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["status"], "400");
+    }
+    let (_, current, body) = request(&app, Method::GET, SUB, "corp", None, Value::Null).await;
+    assert_eq!(current[header::ETAG], before[header::ETAG]);
+    assert_eq!(body, initial);
+    assert_eq!(
+        repo.get_scim_device("item")
+            .await
+            .unwrap()
+            .unwrap()
+            .realm_id,
+        "corp"
+    );
+    assert_eq!(
+        repo.get_scim_event_subscription("item")
+            .await
+            .unwrap()
+            .unwrap()
+            .realm_id,
+        "corp"
+    );
+    drop(app);
+    drop(repo);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn scim_event_subscription_value_path_selectors_are_invalid_path() {
+    let dir = std::env::temp_dir().join(format!("qid-scim-aux-{}", ulid::Ulid::new()));
+    let repo = Arc::new(
+        FileRepository::new(dir.join("store.json").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    repo.migrate().await.unwrap();
+    repo.create_scim_event_subscription(&subscription("item", "corp"))
+        .await
+        .unwrap();
+    let app = test_app(repo.clone());
+    let (_, before_headers, before_body) =
+        request(&app, Method::GET, SUB, "corp", None, Value::Null).await;
+
+    // `eventTypes` is a multi-valued string (see Schemas), not a complex
+    // attribute, so RFC 7644 §3.5.2 value-path selectors do not apply.
+    for path in [
+        "eventTypes[value eq \"user.created\"]".to_string(),
+        "eventTypes[value eq \"missing\"]".to_string(),
+        format!(
+            "{}:eventTypes[value eq \"user.created\"]",
+            qid_scim::QID_EVENT_SUBSCRIPTION_SCHEMA
+        ),
+    ] {
+        for (op, value) in [
+            ("add", Some(json!(["user.updated"]))),
+            ("replace", Some(json!(["user.updated"]))),
+            ("remove", None),
+        ] {
+            let mut operation = json!({"op": op, "path": path});
+            if let Some(value) = value {
+                operation["value"] = value;
+            }
+            let (status, _, error) = request(
+                &app,
+                Method::PATCH,
+                SUB,
+                "corp",
+                None,
+                patch(json!([operation])),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{error} for {path} {op}");
+            assert_eq!(error["scimType"], "invalidPath", "{error}");
+        }
+    }
+
+    let (_, current_headers, current_body) =
+        request(&app, Method::GET, SUB, "corp", None, Value::Null).await;
+    assert_eq!(current_headers[header::ETAG], before_headers[header::ETAG]);
+    assert_eq!(current_body, before_body);
+    drop(app);
+    drop(repo);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn scim_event_subscription_add_accepts_single_string_idempotently() {
+    let dir = std::env::temp_dir().join(format!("qid-scim-aux-{}", ulid::Ulid::new()));
+    let repo = Arc::new(
+        FileRepository::new(dir.join("store.json").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    repo.migrate().await.unwrap();
+    repo.create_scim_event_subscription(&subscription("item", "corp"))
+        .await
+        .unwrap();
+    let app = test_app(repo.clone());
+
+    // A single string appends one entry.
+    let (status, _, body) = request(
+        &app,
+        Method::PATCH,
+        SUB,
+        "corp",
+        None,
+        patch(json!([{"op": "add", "path": "eventTypes", "value": "user.updated"}])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["eventTypes"], json!(["user.created", "user.updated"]));
+
+    // Adding the same string again is a no-op duplicate that still succeeds.
+    let (status, _, duplicate) = request(
+        &app,
+        Method::PATCH,
+        SUB,
+        "corp",
+        None,
+        patch(json!([{"op": "add", "path": "eventTypes", "value": "user.created"}])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{duplicate}");
+    assert_eq!(
+        duplicate["eventTypes"],
+        json!(["user.created", "user.updated"])
+    );
+
+    // An array with a duplicate is also idempotent.
+    let (status, _, body) = request(
+        &app,
+        Method::PATCH,
+        SUB,
+        "corp",
+        None,
+        patch(json!([{"op": "add", "path": "eventTypes", "value": ["user.updated", "group.created"]}])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["eventTypes"],
+        json!(["user.created", "user.updated", "group.created"])
+    );
+
+    // Event type identifiers are case-exact, as advertised by the schema.
+    let (status, _, body) = request(
+        &app,
+        Method::PATCH,
+        SUB,
+        "corp",
+        None,
+        patch(json!([{"op": "add", "path": "eventTypes", "value": "User.Created"}])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["eventTypes"],
+        json!([
+            "user.created",
+            "user.updated",
+            "group.created",
+            "User.Created"
+        ])
+    );
+
+    // A non-string entry is `invalidValue`.
+    let (status, _, error) = request(
+        &app,
+        Method::PATCH,
+        SUB,
+        "corp",
+        None,
+        patch(json!([{"op": "add", "path": "eventTypes", "value": [42]}])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["scimType"], "invalidValue");
+    drop(app);
+    drop(repo);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn scim_event_subscription_empty_event_types_are_rejected_without_mutation() {
+    let dir = std::env::temp_dir().join(format!("qid-scim-aux-{}", ulid::Ulid::new()));
+    let repo = Arc::new(
+        FileRepository::new(dir.join("store.json").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    repo.migrate().await.unwrap();
+    repo.create_scim_event_subscription(&subscription("item", "corp"))
+        .await
+        .unwrap();
+    let app = test_app(repo.clone());
+    let (_, _before_headers, before_body) =
+        request(&app, Method::GET, SUB, "corp", None, Value::Null).await;
+    let created_at = before_body["createdAt"].clone();
+
+    // PUT with an empty array is a validation error, not a stored empty.
+    let (status, _, error) = request(
+        &app,
+        Method::PUT,
+        SUB,
+        "corp",
+        None,
+        json!({"callback": "https://events.example.com/hook", "eventTypes": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert!(error.get("scimType").is_none(), "{error}");
+
+    // PUT without `enabled` still defaults to true while preserving `createdAt`.
+    let (status, put_headers, body) = request(
+        &app,
+        Method::PUT,
+        SUB,
+        "corp",
+        None,
+        json!({"callback": "https://events.example.com/patched-hook", "eventTypes": ["user.created"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["createdAt"], created_at);
+    assert_eq!(body["callback"], "https://events.example.com/patched-hook");
+    let put_tag = put_headers[header::ETAG].to_str().unwrap().to_owned();
+
+    for patch_body in [
+        patch(json!([{"op": "replace", "path": "eventTypes", "value": []}])),
+        patch(json!([{"op": "replace", "value": {"eventTypes": []}}])),
+        patch(
+            json!([{"op": "replace", "value": {"callback": "https://events.example.com/hook", "eventTypes": []}}]),
+        ),
+    ] {
+        let (status, _, error) = request(&app, Method::PATCH, SUB, "corp", None, patch_body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert!(error.get("scimType").is_none(), "{error}");
+    }
+
+    let (_, current_headers, current_body) =
+        request(&app, Method::GET, SUB, "corp", None, Value::Null).await;
+    assert_eq!(current_body["eventTypes"], json!(["user.created"]));
+    assert_eq!(current_body["createdAt"], created_at);
+    assert_eq!(current_body["enabled"], true);
+    assert_eq!(
+        current_body["callback"],
+        "https://events.example.com/patched-hook"
+    );
+    assert_eq!(
+        current_headers[header::ETAG].to_str().unwrap(),
+        current_body["meta"]["version"].as_str().unwrap()
+    );
+    // The rejected PATCH batch left the last successful PUT intact.
+    assert_eq!(current_headers[header::ETAG].to_str().unwrap(), put_tag);
+    drop(app);
+    drop(repo);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn scim_device_extension_replace_clears_omitted_fields() {
+    let dir = std::env::temp_dir().join(format!("qid-scim-aux-{}", ulid::Ulid::new()));
+    let repo = Arc::new(
+        FileRepository::new(dir.join("store.json").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    repo.migrate().await.unwrap();
+    repo.create_scim_device(&ScimDeviceRecord {
+        id: "item".into(),
+        realm_id: "corp".into(),
+        display_name: Some("phone".into()),
+        manufacturer: Some("Acme".into()),
+        model: Some("One".into()),
+        os: Some("Example OS".into()),
+        os_version: Some("1".into()),
+        last_seen: Some(100),
+    })
+    .await
+    .unwrap();
+    let app = test_app(repo.clone());
+
+    // `add` merges the supplied extension object.
+    let (status, _, body) = request(
+        &app,
+        Method::PATCH,
+        DEVICE,
+        "corp",
+        None,
+        patch(json!([{"op": "add", "path": EXT, "value": {"os": "Merged OS"}}])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body[EXT]["manufacturer"], "Acme");
+    assert_eq!(body[EXT]["model"], "One");
+    assert_eq!(body[EXT]["os"], "Merged OS");
+
+    // `replace` on the whole extension clears omitted old values.
+    let (status, _, body) = request(
+        &app,
+        Method::PATCH,
+        DEVICE,
+        "corp",
+        None,
+        patch(json!([{"op": "replace", "path": EXT, "value": {"os": "Replaced OS"}}])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body[EXT],
+        json!({"manufacturer": null, "model": null, "os": "Replaced OS", "osVersion": null, "lastSeen": null}),
+        "replace must not preserve omitted extension values"
+    );
+
+    // `remove` on the whole extension clears it.
+    let (status, _, body) = request(
+        &app,
+        Method::PATCH,
+        DEVICE,
+        "corp",
+        None,
+        patch(json!([{"op": "remove", "path": EXT}])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body[EXT],
+        json!({"manufacturer": null, "model": null, "os": null, "osVersion": null, "lastSeen": null})
+    );
     drop(app);
     drop(repo);
     std::fs::remove_dir_all(dir).unwrap();

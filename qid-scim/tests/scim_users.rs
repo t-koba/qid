@@ -3927,6 +3927,24 @@ async fn scim_resource_types_resolve_in_schemas_with_scoped_subset() {
             "eventTypes".to_string()
         ]
     );
+    assert_eq!(
+        subscription_schema["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|attribute| attribute["name"] == "eventTypes")
+            .unwrap()["caseExact"],
+        true
+    );
+    assert_eq!(
+        subscription_schema["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|attribute| attribute["name"] == "enabled")
+            .unwrap()["required"],
+        false
+    );
     assert!(
         subscription_schema["description"]
             .as_str()

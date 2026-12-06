@@ -317,10 +317,13 @@ fn schema_definitions(
             "EventSubscription",
             "Event subscription (implemented subset)",
             || {
+                let mut event_types = attr("eventTypes", "string", true, true);
+                // Event names are identifiers matched exactly by delivery.
+                event_types["caseExact"] = true.into();
                 json!([
                     attr("callback", "string", false, true),
-                    attr("eventTypes", "string", true, true),
-                    attr("enabled", "boolean", false, true),
+                    event_types,
+                    attr("enabled", "boolean", false, false),
                     read_only_attr("createdAt", "integer", false, false),
                 ])
             },

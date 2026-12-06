@@ -123,7 +123,10 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
         )
         .route(
             &scim_path(&base_path, "/Devices/:id"),
-            get(get_device::<R>).delete(delete_device::<R>),
+            get(get_device::<R>)
+                .put(inbound::auxiliary::update::<R, ScimDeviceRecord>)
+                .patch(inbound::auxiliary::update::<R, ScimDeviceRecord>)
+                .delete(delete_device::<R>),
         )
         // qid-defined EventSubscription resource.
         .route(
@@ -132,7 +135,10 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
         )
         .route(
             &scim_path(&base_path, "/EventSubscriptions/:id"),
-            get(get_event_subscription::<R>).delete(delete_event_subscription::<R>),
+            get(get_event_subscription::<R>)
+                .put(inbound::auxiliary::update::<R, ScimEventSubscriptionRecord>)
+                .patch(inbound::auxiliary::update::<R, ScimEventSubscriptionRecord>)
+                .delete(delete_event_subscription::<R>),
         )
         .layer(middleware::from_fn(require_json_media_type));
     let fallthrough: Router<Arc<SharedState<R>>> = Router::new()
@@ -204,32 +210,6 @@ fn scim_path(base_path: &str, suffix: &str) -> String {
     format!("{base_path}{suffix}")
 }
 
-/// The stored Device resource. The wire representation is the advertised
-/// attribute set, parsed by `inbound::parse_create_device`.
-#[derive(Debug, Clone)]
-pub(crate) struct ScimDevice {
-    pub(crate) id: String,
-    pub(crate) realm_id: String,
-    pub(crate) display_name: Option<String>,
-    pub(crate) manufacturer: Option<String>,
-    pub(crate) model: Option<String>,
-    pub(crate) os: Option<String>,
-    pub(crate) os_version: Option<String>,
-    pub(crate) last_seen: Option<u64>,
-}
-
-/// The stored qid-defined EventSubscription resource. Its wire representation is
-/// parsed by `inbound::parse_create_event_subscription`.
-#[derive(Debug, Clone)]
-pub(crate) struct ScimEventSubscription {
-    pub(crate) id: String,
-    pub(crate) realm_id: String,
-    pub(crate) callback_url: String,
-    pub(crate) event_types: Vec<String>,
-    pub(crate) enabled: bool,
-    pub(crate) created_at: u64,
-}
-
 fn auxiliary_list_query(
     query: Result<
         axum::extract::Query<inbound::AuxiliaryListQuery>,
@@ -267,7 +247,7 @@ async fn list_devices<R: Repository>(
         .into_iter()
         .map(|record| {
             let location = resource_location(uri.path(), &record.id);
-            rfc_9944_device_response(record_to_device(record), &location).1
+            rfc_9944_device_response(&record, &location).1
         })
         .collect();
     Json(serde_json::json!({
@@ -289,7 +269,7 @@ async fn create_device<R: Repository>(
         Err(error) => return inbound::scim_validation_error(error),
     };
     let extension = req.extension.unwrap_or_default();
-    let device = ScimDevice {
+    let device = ScimDeviceRecord {
         id: req
             .id
             .filter(|id| !id.is_empty())
@@ -303,15 +283,11 @@ async fn create_device<R: Repository>(
         os_version: extension.os_version,
         last_seen: extension.last_seen,
     };
-    if let Err(error) = state
-        .repo
-        .create_scim_device(&device_to_record(&device))
-        .await
-    {
+    if let Err(error) = state.repo.create_scim_device(&device).await {
         return inbound::scim_create_error(error, "Device");
     }
     let location = resource_location(uri.path(), &device.id);
-    let (etag, value) = rfc_9944_device_response(device, &location);
+    let (etag, value) = rfc_9944_device_response(&device, &location);
     resource_response(StatusCode::CREATED, &location, etag, value)
 }
 
@@ -332,7 +308,7 @@ async fn get_device<R: Repository>(
                 .is_none_or(|ctx| ctx.realm_id == device.realm_id) =>
         {
             let location = resource_location(parent_path(uri.path()), &device.id);
-            let (etag, value) = rfc_9944_device_response(record_to_device(device), &location);
+            let (etag, value) = rfc_9944_device_response(&device, &location);
             if headers.contains_key(header::IF_NONE_MATCH) {
                 match response::check_if_none_match(&headers, &etag) {
                     Ok(true) => return response::not_modified_response(&etag, &location),
@@ -366,8 +342,7 @@ async fn delete_device<R: Repository>(
                 &id,
                 realm,
                 Box::new(move |device| {
-                    let etag =
-                        rfc_9944_device_response(record_to_device(device.clone()), &location).0;
+                    let etag = rfc_9944_device_response(device, &location).0;
                     response::check_if_match(&headers, &etag)
                 }),
             )
@@ -392,7 +367,10 @@ fn conditional_auxiliary_delete_response(
     }
 }
 
-fn rfc_9944_device_response(device: ScimDevice, location: &str) -> (String, serde_json::Value) {
+fn rfc_9944_device_response(
+    device: &ScimDeviceRecord,
+    location: &str,
+) -> (String, serde_json::Value) {
     let value = serde_json::json!({
         "schemas": [CORE_DEVICE_SCHEMA, RFC_9944_DEVICE_SCHEMA],
         "id": device.id,
@@ -433,7 +411,7 @@ async fn list_event_subscriptions<R: Repository>(
         .into_iter()
         .map(|record| {
             let location = resource_location(uri.path(), &record.id);
-            event_subscription_response(record_to_event_subscription(record), &location).1
+            event_subscription_response(&record, &location).1
         })
         .collect();
     Json(serde_json::json!({
@@ -456,23 +434,10 @@ async fn create_event_subscription<R: Repository>(
     };
     let realm_id = inbound::realm_opt(context.as_ref().map(|ext| &ext.0), req.realm)
         .unwrap_or_else(inbound::default_realm);
-    let allowed_hosts = match state
-        .config
-        .realms
-        .iter()
-        .find(|realm| realm.id == realm_id)
-    {
-        Some(realm) => &realm.protocols.scim.event_callback_allowed_hosts,
-        None => {
-            return qid_http::error_response(qid_core::error::QidError::Unauthorized {
-                message: "SCIM token realm is not configured".to_string(),
-            });
-        }
-    };
-    if let Err(error) = validate_callback_url(&req.callback_url, allowed_hosts) {
+    if let Err(error) = validate_realm_callback(&state.config, &realm_id, &req.callback_url) {
         return inbound::scim_validation_error(error);
     }
-    let sub = ScimEventSubscription {
+    let sub = ScimEventSubscriptionRecord {
         id: req
             .id
             .filter(|id| !id.is_empty())
@@ -484,15 +449,11 @@ async fn create_event_subscription<R: Repository>(
         // Server-owned: a client-supplied `createdAt` is ignored.
         created_at: qid_core::util::now_seconds(),
     };
-    if let Err(error) = state
-        .repo
-        .create_scim_event_subscription(&event_subscription_to_record(&sub))
-        .await
-    {
+    if let Err(error) = state.repo.create_scim_event_subscription(&sub).await {
         return inbound::scim_create_error(error, "EventSubscription");
     }
     let location = resource_location(uri.path(), &sub.id);
-    let (etag, value) = event_subscription_response(sub, &location);
+    let (etag, value) = event_subscription_response(&sub, &location);
     resource_response(StatusCode::CREATED, &location, etag, value)
 }
 
@@ -513,8 +474,7 @@ async fn get_event_subscription<R: Repository>(
                 .is_none_or(|ctx| ctx.realm_id == sub.realm_id) =>
         {
             let location = resource_location(parent_path(uri.path()), &sub.id);
-            let (etag, value) =
-                event_subscription_response(record_to_event_subscription(sub), &location);
+            let (etag, value) = event_subscription_response(&sub, &location);
             if headers.contains_key(header::IF_NONE_MATCH) {
                 match response::check_if_none_match(&headers, &etag) {
                     Ok(true) => return response::not_modified_response(&etag, &location),
@@ -548,11 +508,7 @@ async fn delete_event_subscription<R: Repository>(
                 &id,
                 realm,
                 Box::new(move |subscription| {
-                    let etag = event_subscription_response(
-                        record_to_event_subscription(subscription.clone()),
-                        &location,
-                    )
-                    .0;
+                    let etag = event_subscription_response(subscription, &location).0;
                     response::check_if_match(&headers, &etag)
                 }),
             )
@@ -564,6 +520,24 @@ async fn delete_event_subscription<R: Repository>(
         Ok(false) => inbound::scim_not_found_error(),
         Err(error) => inbound::scim_resource_error(error),
     }
+}
+
+fn validate_realm_callback(
+    config: &qid_core::config::QidConfig,
+    realm_id: &str,
+    callback_url: &str,
+) -> qid_core::error::QidResult<()> {
+    let realm = config
+        .realms
+        .iter()
+        .find(|realm| realm.id == realm_id)
+        .ok_or_else(|| qid_core::error::QidError::Unauthorized {
+            message: "SCIM token realm is not configured".to_string(),
+        })?;
+    validate_callback_url(
+        callback_url,
+        &realm.protocols.scim.event_callback_allowed_hosts,
+    )
 }
 
 fn validate_callback_url(
@@ -630,7 +604,7 @@ fn callback_host_matches(host: &str, allowed: &str) -> bool {
 }
 
 fn event_subscription_response(
-    sub: ScimEventSubscription,
+    sub: &ScimEventSubscriptionRecord,
     location: &str,
 ) -> (String, serde_json::Value) {
     let value = serde_json::json!({
@@ -642,56 +616,6 @@ fn event_subscription_response(
         "createdAt": sub.created_at,
     });
     versioned_scim_resource(value, "EventSubscription", location)
-}
-
-fn device_to_record(device: &ScimDevice) -> ScimDeviceRecord {
-    ScimDeviceRecord {
-        id: device.id.clone(),
-        realm_id: device.realm_id.clone(),
-        display_name: device.display_name.clone(),
-        manufacturer: device.manufacturer.clone(),
-        model: device.model.clone(),
-        os: device.os.clone(),
-        os_version: device.os_version.clone(),
-        last_seen: device.last_seen,
-    }
-}
-
-fn record_to_device(record: ScimDeviceRecord) -> ScimDevice {
-    ScimDevice {
-        id: record.id,
-        realm_id: record.realm_id,
-        display_name: record.display_name,
-        manufacturer: record.manufacturer,
-        model: record.model,
-        os: record.os,
-        os_version: record.os_version,
-        last_seen: record.last_seen,
-    }
-}
-
-fn event_subscription_to_record(
-    subscription: &ScimEventSubscription,
-) -> ScimEventSubscriptionRecord {
-    ScimEventSubscriptionRecord {
-        id: subscription.id.clone(),
-        realm_id: subscription.realm_id.clone(),
-        callback_url: subscription.callback_url.clone(),
-        event_types: subscription.event_types.clone(),
-        enabled: subscription.enabled,
-        created_at: subscription.created_at,
-    }
-}
-
-fn record_to_event_subscription(record: ScimEventSubscriptionRecord) -> ScimEventSubscription {
-    ScimEventSubscription {
-        id: record.id,
-        realm_id: record.realm_id,
-        callback_url: record.callback_url,
-        event_types: record.event_types,
-        enabled: record.enabled,
-        created_at: record.created_at,
-    }
 }
 
 #[cfg(test)]

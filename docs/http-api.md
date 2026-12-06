@@ -482,9 +482,9 @@ not include query parameters or an origin inferred from headers.
 | `GET, PUT, PATCH, DELETE` | `<base>/Groups/:id` | Group resource. |
 | `POST` | `<base>/Bulk` | Bulk operation. |
 | `GET, POST` | `<base>/Devices` | SCIM Device resource. |
-| `GET, DELETE` | `<base>/Devices/:id` | Device resource. |
+| `GET, PUT, PATCH, DELETE` | `<base>/Devices/:id` | Device resource. |
 | `GET, POST` | `<base>/EventSubscriptions` | qid-defined SCIM EventSubscriptions. |
-| `GET, DELETE` | `<base>/EventSubscriptions/:id` | EventSubscription resource. |
+| `GET, PUT, PATCH, DELETE` | `<base>/EventSubscriptions/:id` | EventSubscription resource. |
 
 EventSubscription uses the qid-defined schema URI
 `https://github.com/t-koba/qid/scim/schemas/EventSubscription`, advertised by
@@ -880,8 +880,8 @@ version. User, Group, Device and EventSubscription item GETs honor
 empty `304 Not Modified` with the current `ETag` and `Vary: Accept`. Device and
 EventSubscription create and list representations also carry `meta.version`, and
 create responses include the matching `ETag` header. Stale tags return the normal
-resource response. User and Group PUT, PATCH and DELETE, and Device and
-EventSubscription DELETE honor `If-Match` as atomic preconditions. A matching
+resource response. User, Group, Device and EventSubscription PUT, PATCH and DELETE honor
+`If-Match` as atomic preconditions. A matching
 weak entity-tag or `*` permits the operation; omitting `If-Match` preserves the
 existing unconditional behavior, while stale or malformed conditions return
 SCIM 412. Device and EventSubscription DELETE remain bodyless 204 responses.
@@ -1022,6 +1022,29 @@ precedence; supplied server-owned `id` and `meta` fields are ignored.
 Device and EventSubscription POSTs are create-only and return `201 Created` for a new ID. IDs are unique across realms within each resource type. Reusing an existing ID, even in the authenticated realm, returns a SCIM `409 Conflict` with `scimType: uniqueness` and leaves the existing resource unchanged. The authenticated context, not a supplied body realm, determines ownership.
 
 Device and EventSubscription collection GETs accept only the exact optional `realm` query key; filtering, pagination, cursors, malformed keys and other parameters return a SCIM Error with HTTP `400` instead of being ignored. Device and EventSubscription writes accept only the implemented attribute names; any other name is rejected with `400` instead of being dropped. `POST <base>/Devices` takes `id` (optional; the server assigns one when it is omitted), `displayName`, the `realm` scoping attribute the User and Group writes share, and the device extension container `urn:ietf:params:scim:schemas:extension:device:2.0:Device` with `manufacturer`, `model`, `os`, `osVersion` and `lastSeen`. `POST <base>/EventSubscriptions` takes `id` (optional), `callback`, `eventTypes`, `enabled` (default `true`), the same `realm` scoping attribute, and `createdAt`, which is server-owned, so a supplied value is accepted and ignored. A `schemas` entry outside the implemented schemas is rejected the same way. Responses carry the advertised attributes only: the realm is not echoed, because ownership follows the authenticated token.
+
+Device and EventSubscription item PUT and PATCH update existing resources only
+and return `200 OK` with the same body, weak `ETag`, and `Content-Location` as
+GET. PUT replaces writable state: omitted Device fields are cleared;
+EventSubscription requires `callback` and `eventTypes`, and `enabled` defaults
+to `true`. The path ID and stored realm are preserved, as is a subscription's
+`createdAt`. Client-supplied values for those fields and `meta` are ignored on PUT.
+PATCH applies `add`, `replace`, and `remove` operations in order and rejects
+unsupported paths and attempts to modify server-owned fields. Device extension
+attributes can be addressed as `<extension-URN>:<attribute>` or in an extension
+object. Replacing the whole extension object clears omitted optional fields,
+while `add` merges the supplied object and `remove` clears the extension.
+For EventSubscription, `add` on `eventTypes` accepts one string or an array of
+strings and appends each value idempotently; event type identifiers are
+case-exact, matching delivery. `replace` on `eventTypes` sets the array (a
+single string counts as a one-element array). Removing optional `enabled`
+resets it to its create default, `true`; required `callback` and `eventTypes`
+cannot be removed. An empty `eventTypes` is rejected on PUT and every PATCH
+form, including `replace` with `[]` and pathless `replace`, without partial
+mutation. Value-path selectors such as
+`eventTypes[value eq "user.created"]` are rejected with `invalidPath` because
+`eventTypes` is a multi-valued string, not a complex attribute (RFC 7644 §3.5.2).
+Callback URLs must pass the owning realm's HTTPS callback allowlist checks on both methods.
 
 Inbound SCIM is an isolated provisioning registry: setting `active` to false or deleting a user affects only the SCIM record. Plain DELETE is a soft delete that deactivates but retains the record; direct and Bulk User DELETE use the single boolean query parameter `hard_delete=true` for hard deletion. Malformed structured keys, duplicate values, and non-boolean values return HTTP 400 without changing the record; unrelated query parameters are ignored. There is no binding from a SCIM user to a login identity, so SCIM mutations do not revoke sessions or tokens — suspension policy must define that binding explicitly before it can act on login state.
 

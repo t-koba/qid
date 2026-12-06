@@ -1,13 +1,13 @@
 #![cfg(test)]
 
-//! Cross-backend contract for realm-bound SCIM auxiliary deletes.
+//! Cross-backend contract for SCIM Device and EventSubscription mutations.
 //!
-//! Device and EventSubscription deletion carries an optional expected realm.
-//! `None` is unrestricted administration; a supplied realm must match the
-//! incumbent or no row is removed. Missing and mismatched rows report `false`.
+//! Deletes preserve optional realm checks, and conditional updates serialize
+//! against competing changes for both File and SQLite repositories.
 
 use qid_storage::{
-    AnyRepository, ScimDeleteOutcome, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimRepository,
+    AnyRepository, ScimDeleteOutcome, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimMutation,
+    ScimRepository,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -468,6 +468,132 @@ async fn exercise_subscription_delete_update_interleaving(repo: Arc<AnyRepositor
     );
 }
 
+// Hold the first callback while the second write starts, then let both finish.
+// The second callback must observe the winner, not the shared original snapshot.
+macro_rules! exercise_update_race {
+    ($repo:expr, $initial:expr, $next:expr, $mutate:ident, $get:ident) => {{
+        let repo = &$repo;
+        let initial = $initial;
+        let next = $next;
+        let winner_repo = Arc::clone(repo);
+        let expected = initial.clone();
+        let replacement = next.clone();
+        let (inside_tx, inside_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let winner = tokio::spawn(async move {
+            let id = expected.id.clone();
+            winner_repo
+                .$mutate(
+                    &id,
+                    Box::new(move |current| {
+                        if current != &expected {
+                            return Ok(ScimMutation::Reject);
+                        }
+                        inside_tx.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        Ok(ScimMutation::Replace(replacement))
+                    }),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(5), inside_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let loser_repo = Arc::clone(repo);
+        let id = initial.id.clone();
+        let loser = async move {
+            let expected = initial.clone();
+            let mut update = std::pin::pin!(loser_repo.$mutate(
+                &id,
+                Box::new(move |current| {
+                    Ok(if current == &expected {
+                        ScimMutation::Replace(initial)
+                    } else {
+                        ScimMutation::Reject
+                    })
+                })
+            ));
+            // Hand off only after the competing write has polled storage.
+            let first_poll =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(update.as_mut().poll(cx))).await;
+            release_tx.send(()).unwrap();
+            match first_poll {
+                std::task::Poll::Ready(result) => result,
+                std::task::Poll::Pending => update.await,
+            }
+            .unwrap()
+        };
+        let (winner, loser) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(winner, loser)
+        })
+        .await
+        .unwrap();
+        let winner = winner.unwrap();
+        assert!(winner.changed);
+        assert_eq!(winner.resource, next);
+        assert!(loser.is_none());
+        assert_eq!(repo.$get(&next.id).await.unwrap(), Some(next));
+    }};
+}
+
+async fn exercise_conditional_updates(repo: &Arc<AnyRepository>) {
+    let initial = device("cas-device", "corp");
+    repo.create_scim_device(&initial).await.unwrap();
+    let mut invalid = initial.clone();
+    invalid.realm_id = "other".into();
+    assert!(matches!(
+        repo.mutate_scim_device(
+            &initial.id,
+            Box::new(|_| Ok(ScimMutation::Replace(invalid)))
+        )
+        .await,
+        Err(qid_core::error::QidError::BadRequest { .. })
+    ));
+    let next = ScimDeviceRecord {
+        model: Some("updated model".into()),
+        ..initial.clone()
+    };
+    exercise_update_race!(*repo, initial, next, mutate_scim_device, get_scim_device);
+
+    let initial = subscription("cas-subscription", "corp");
+    repo.create_scim_event_subscription(&initial).await.unwrap();
+    for invalid in [
+        ScimEventSubscriptionRecord {
+            created_at: 9_000,
+            ..initial.clone()
+        },
+        ScimEventSubscriptionRecord {
+            id: "different".into(),
+            ..initial.clone()
+        },
+    ] {
+        assert!(matches!(
+            repo.mutate_scim_event_subscription(
+                &initial.id,
+                Box::new(|_| Ok(ScimMutation::Replace(invalid)))
+            )
+            .await,
+            Err(qid_core::error::QidError::BadRequest { .. })
+        ));
+    }
+    let next = ScimEventSubscriptionRecord {
+        callback_url: "https://events.example.com/changed".into(),
+        event_types: vec!["user.deleted".into()],
+        enabled: false,
+        ..initial.clone()
+    };
+    exercise_update_race!(
+        *repo,
+        initial,
+        next,
+        mutate_scim_event_subscription,
+        get_scim_event_subscription
+    );
+}
+
 async fn exercise_conditional_delete_update_interleavings(repo: Arc<AnyRepository>) {
     exercise_device_delete_update_interleaving(repo.clone()).await;
     exercise_subscription_delete_update_interleaving(repo).await;
@@ -483,6 +609,7 @@ async fn file_scim_aux_deletes_preserve_realm_and_serialize_updates() {
     );
     exercise_aux_deletes(&repo).await;
     exercise_conditional_aux_deletes(&repo).await;
+    exercise_conditional_updates(&repo).await;
     exercise_conditional_delete_update_interleavings(repo.clone()).await;
     drop(repo);
     std::fs::remove_dir_all(dir).unwrap();
@@ -499,6 +626,7 @@ async fn sqlite_scim_aux_deletes_preserve_realm_and_serialize_updates() {
     );
     exercise_aux_deletes(&repo).await;
     exercise_conditional_aux_deletes(&repo).await;
+    exercise_conditional_updates(&repo).await;
     exercise_conditional_delete_update_interleavings(repo.clone()).await;
     let repo = match Arc::try_unwrap(repo) {
         Ok(repo) => repo,

@@ -4,14 +4,14 @@ use std::{collections::BTreeSet, fmt::Write};
 
 use super::*;
 use crate::{
-    ScimCreate, ScimCreateError, ScimCustomFilter, ScimDeleteCondition, ScimDeleteOutcome,
-    ScimEnterpriseAttribute, ScimGroupAttribute, ScimGroupFilter, ScimGroupSort, ScimListFilter,
-    ScimMutation, ScimMutationResult, ScimMutator, ScimSubstring, ScimUserAttribute,
-    ScimUserFilter, ScimUserSort,
+    ScimCreate, ScimCreateError, ScimCustomFilter, ScimEnterpriseAttribute, ScimGroupAttribute,
+    ScimGroupFilter, ScimGroupSort, ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator,
+    ScimSubstring, ScimUserAttribute, ScimUserFilter, ScimUserSort,
     scim_filter::{
         caseless_equality_key, caseless_sort_key, complex_values, filter_keys, numeric_bounds,
         string_key, substring_keys, value_shape,
     },
+    traits::AuxScimRow,
 };
 
 const SCIM_BACKFILL_BATCH_SIZE: usize = 128;
@@ -1477,31 +1477,26 @@ impl ScimRepository for SqlRepository {
         Ok(result.rows_affected() == 1)
     }
 
-    async fn delete_scim_device_if(
+    async fn mutate_scim_device(
         &self,
         id: &str,
-        realm: Option<&str>,
-        condition: ScimDeleteCondition<'_, ScimDeviceRecord>,
-    ) -> QidResult<ScimDeleteOutcome> {
-        let (mut tx, current) = self
+        mutation: ScimMutator<'_, ScimDeviceRecord>,
+    ) -> QidResult<Option<ScimMutationResult<ScimDeviceRecord>>> {
+        let (tx, current) = self
             .lock_scim_row::<ScimDeviceRow>(
                 "SELECT * FROM scim_devices WHERE id = $1",
                 "SELECT * FROM scim_devices WHERE id = $1 FOR UPDATE",
                 id,
             )
             .await?;
-        let Some(current) = current.map(ScimDeviceRecord::from) else {
-            return Ok(ScimDeleteOutcome::NotFound);
-        };
-        if realm.is_some_and(|realm| current.realm_id != realm) {
-            return Ok(ScimDeleteOutcome::NotFound);
-        }
-        if let Err(detail) = condition(&current) {
-            return Ok(ScimDeleteOutcome::PreconditionFailed(detail));
-        }
-        delete_scim_row(&mut *tx, "DELETE FROM scim_devices WHERE id = $1", id).await?;
-        tx.commit().await.map_err(storage_to_qid_error)?;
-        Ok(ScimDeleteOutcome::Deleted)
+        finish_aux_mutation(
+            tx,
+            current.map(ScimDeviceRecord::from),
+            mutation,
+            update_scim_device_query,
+            "DELETE FROM scim_devices WHERE id = $1",
+        )
+        .await
     }
 
     async fn create_scim_event_subscription(
@@ -1562,36 +1557,26 @@ impl ScimRepository for SqlRepository {
         Ok(result.rows_affected() == 1)
     }
 
-    async fn delete_scim_event_subscription_if(
+    async fn mutate_scim_event_subscription(
         &self,
         id: &str,
-        realm: Option<&str>,
-        condition: ScimDeleteCondition<'_, ScimEventSubscriptionRecord>,
-    ) -> QidResult<ScimDeleteOutcome> {
-        let (mut tx, current) = self
+        mutation: ScimMutator<'_, ScimEventSubscriptionRecord>,
+    ) -> QidResult<Option<ScimMutationResult<ScimEventSubscriptionRecord>>> {
+        let (tx, current) = self
             .lock_scim_row::<ScimEventSubscriptionRow>(
                 "SELECT * FROM scim_event_subscriptions WHERE id = $1",
                 "SELECT * FROM scim_event_subscriptions WHERE id = $1 FOR UPDATE",
                 id,
             )
             .await?;
-        let Some(current) = current.map(ScimEventSubscriptionRecord::from) else {
-            return Ok(ScimDeleteOutcome::NotFound);
-        };
-        if realm.is_some_and(|realm| current.realm_id != realm) {
-            return Ok(ScimDeleteOutcome::NotFound);
-        }
-        if let Err(detail) = condition(&current) {
-            return Ok(ScimDeleteOutcome::PreconditionFailed(detail));
-        }
-        delete_scim_row(
-            &mut *tx,
+        finish_aux_mutation(
+            tx,
+            current.map(ScimEventSubscriptionRecord::from),
+            mutation,
+            update_scim_event_subscription_query,
             "DELETE FROM scim_event_subscriptions WHERE id = $1",
-            id,
         )
-        .await?;
-        tx.commit().await.map_err(storage_to_qid_error)?;
-        Ok(ScimDeleteOutcome::Deleted)
+        .await
     }
 }
 
@@ -1689,6 +1674,57 @@ impl SqlRepository {
         .map_err(storage_to_qid_error)?;
         Ok((tx, current))
     }
+}
+
+type AuxUpdateQuery<'a> = sqlx::query::Query<'a, sqlx::Any, sqlx::any::AnyArguments>;
+
+fn update_scim_device_query(device: &ScimDeviceRecord) -> AuxUpdateQuery<'_> {
+    sqlx::query("UPDATE scim_devices SET display_name = $2, manufacturer = $3, model = $4, os = $5, os_version = $6, last_seen = $7 WHERE id = $1")
+        .bind(&device.id)
+        .bind(&device.display_name)
+        .bind(&device.manufacturer)
+        .bind(&device.model)
+        .bind(&device.os)
+        .bind(&device.os_version)
+        .bind(device.last_seen.map(|value| value as i64))
+}
+
+fn update_scim_event_subscription_query(sub: &ScimEventSubscriptionRecord) -> AuxUpdateQuery<'_> {
+    sqlx::query("UPDATE scim_event_subscriptions SET callback_url = $2, event_types_json = $3, enabled = $4 WHERE id = $1")
+        .bind(&sub.id)
+        .bind(&sub.callback_url)
+        .bind(serde_json::to_string(&sub.event_types).unwrap_or_default())
+        .bind(sub.enabled as i64)
+}
+
+async fn finish_aux_mutation<T: AuxScimRow>(
+    mut tx: sqlx::Transaction<'_, sqlx::Any>,
+    current: Option<T>,
+    mutation: ScimMutator<'_, T>,
+    update: fn(&T) -> AuxUpdateQuery<'_>,
+    delete_sql: &'static str,
+) -> QidResult<Option<ScimMutationResult<T>>> {
+    let Some(current) = current else {
+        return Ok(None);
+    };
+    let (resource, changed) = match mutation(&current)? {
+        ScimMutation::Reject => return Ok(None),
+        ScimMutation::Unchanged => (current, false),
+        ScimMutation::Replace(replacement) => {
+            current.validate_replacement(&replacement)?;
+            update(&replacement)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage_to_qid_error)?;
+            (replacement, true)
+        }
+        ScimMutation::Delete => {
+            delete_scim_row(&mut *tx, delete_sql, current.identity().0).await?;
+            (current, true)
+        }
+    };
+    tx.commit().await.map_err(storage_to_qid_error)?;
+    Ok(Some(ScimMutationResult { resource, changed }))
 }
 
 async fn delete_scim_row<'e>(

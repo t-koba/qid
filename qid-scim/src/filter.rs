@@ -100,14 +100,21 @@ impl ValuePath<'_> {
             return false;
         };
         match &self.selector.value {
-            EqFilterValue::String(expected) => value.as_str().is_some_and(|actual| {
-                if actual.is_ascii() && expected.is_ascii() {
-                    actual.eq_ignore_ascii_case(expected)
-                } else {
-                    actual.chars().canonical_caseless_match(expected.chars())
-                }
-            }),
+            EqFilterValue::String(_) => value
+                .as_str()
+                .is_some_and(|actual| self.matches_string(actual)),
             EqFilterValue::Bool(expected) => value.as_bool() == Some(*expected),
+        }
+    }
+
+    pub(crate) fn matches_string(&self, actual: &str) -> bool {
+        let EqFilterValue::String(expected) = &self.selector.value else {
+            return false;
+        };
+        if actual.is_ascii() && expected.is_ascii() {
+            actual.eq_ignore_ascii_case(expected)
+        } else {
+            actual.chars().canonical_caseless_match(expected.chars())
         }
     }
 }

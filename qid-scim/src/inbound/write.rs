@@ -10,7 +10,7 @@ use qid_storage::ScimMutation;
 pub(super) type WriteResult<T> = Result<T, WriteError>;
 
 #[derive(Debug)]
-pub(super) enum WriteError {
+pub(crate) enum WriteError {
     PreconditionFailed,
     NoTarget,
     InvalidPath(&'static str),

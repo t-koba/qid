@@ -1,0 +1,411 @@
+//! Non-creating writes for Device and EventSubscription.
+use axum::{
+    extract::{Extension, OriginalUri, Path, State, rejection::PathRejection},
+    http::{HeaderMap, Method, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use qid_core::{
+    config::QidConfig,
+    error::{QidError, QidResult},
+    state::SharedState,
+    util::urn_lexically_eq,
+};
+use qid_storage::{
+    Repository, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimMutation, ScimMutationResult,
+    ScimMutator,
+};
+use serde_json::Value;
+use std::{collections::HashSet, sync::Arc};
+
+use super::{
+    ScimJson, normalize_scim_attributes, parse_create_device, parse_create_event_subscription,
+    parse_patch, patch_path, require_patch_value, scim_path,
+    write::{WriteError, WriteResult, mutation_or_reject, patch_outcome, resolve_mutation},
+};
+use crate::{
+    CORE_DEVICE_SCHEMA, QID_EVENT_SUBSCRIPTION_SCHEMA, RFC_9944_DEVICE_SCHEMA, ScimRequestContext,
+    event_subscription_response,
+    response::{check_if_match, parent_path, resource_location, resource_response},
+    rfc_9944_device_response, validate_realm_callback,
+};
+
+#[axum::async_trait]
+pub(crate) trait AuxiliaryResource: Clone + PartialEq + Send + Sync + 'static {
+    const ATTRIBUTES: &'static [&'static str];
+    const READ_ONLY: &'static [&'static str];
+
+    fn realm(&self) -> &str;
+    fn render(&self, location: &str) -> (String, Value);
+    fn replace(&mut self, body: Value) -> QidResult<()>;
+    fn apply(&mut self, path: &str, op: Op, value: Option<Value>) -> WriteResult<()>;
+    fn validate(&self, _: &QidConfig) -> QidResult<()> {
+        Ok(())
+    }
+    async fn mutate<R: Repository>(
+        repo: &R,
+        id: &str,
+        mutation: ScimMutator<'_, Self>,
+    ) -> QidResult<Option<ScimMutationResult<Self>>>;
+}
+
+pub(crate) async fn update<R: Repository, T: AuxiliaryResource>(
+    State(state): State<Arc<SharedState<R>>>,
+    OriginalUri(uri): OriginalUri,
+    context: Option<Extension<ScimRequestContext>>,
+    method: Method,
+    headers: HeaderMap,
+    path: Result<Path<String>, PathRejection>,
+    ScimJson(raw): ScimJson<Value>,
+) -> Response {
+    let Some(id) = scim_path(path) else {
+        return super::malformed_scim_path_response();
+    };
+    let location = resource_location(parent_path(uri.path()), &id);
+    let mut rejection = None;
+    let result = T::mutate(
+        state.repo.as_ref(),
+        &id,
+        Box::new(|current| {
+            if context
+                .as_ref()
+                .is_some_and(|ctx| ctx.realm_id != current.realm())
+            {
+                return Ok(ScimMutation::Reject);
+            }
+            let decide = || {
+                if headers.contains_key(header::IF_MATCH) {
+                    check_if_match(&headers, &current.render(&location).0)
+                        .map_err(|_| WriteError::PreconditionFailed)?;
+                }
+                let mut next = current.clone();
+                if method == Method::PUT {
+                    next.replace(put_attributes::<T>(raw)?)?;
+                } else {
+                    apply_patch(&mut next, raw)?;
+                }
+                next.validate(&state.config)?;
+                Ok(patch_outcome(current, next))
+            };
+            mutation_or_reject(decide(), &mut rejection)
+        }),
+    )
+    .await;
+    let resource = match result {
+        Ok(row) => match resolve_mutation(
+            row.map(|row| row.resource),
+            rejection,
+            false,
+            "SCIM resource",
+        ) {
+            Ok(resource) => resource,
+            Err(error) => return error.into_response(),
+        },
+        Err(error) => return WriteError::from(error).into_response(),
+    };
+    let (etag, value) = resource.render(&location);
+    resource_response(StatusCode::OK, &location, etag, value)
+}
+
+fn put_attributes<T: AuxiliaryResource>(mut raw: Value) -> QidResult<Value> {
+    normalize_scim_attributes(&mut raw, T::ATTRIBUTES, "SCIM PUT")?;
+    if let Some(object) = raw.as_object_mut() {
+        object.retain(|key, _| {
+            key == "schemas"
+                || !T::READ_ONLY
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(key))
+        });
+    }
+    Ok(raw)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Op {
+    Add,
+    Replace,
+    Remove,
+}
+
+fn apply_patch<T: AuxiliaryResource>(next: &mut T, raw: Value) -> WriteResult<()> {
+    for operation in parse_patch(raw, "SCIM patch")?.operations {
+        require_patch_value(&operation).map_err(WriteError::InvalidValue)?;
+        let op = match operation.op.to_ascii_lowercase().as_str() {
+            "add" => Op::Add,
+            "replace" => Op::Replace,
+            "remove" => Op::Remove,
+            _ => {
+                return Err(super::unsupported_patch(
+                    &operation.op,
+                    operation.path.as_deref().unwrap_or_default(),
+                )
+                .into());
+            }
+        };
+        let value = operation.value.into_option();
+        if let Some(path) = operation.path {
+            next.apply(&path, op, if op == Op::Remove { None } else { value })?;
+        } else if op == Op::Remove {
+            return Err(WriteError::NoTarget);
+        } else {
+            let mut value = value.unwrap_or_default();
+            normalize_scim_attributes(&mut value, T::ATTRIBUTES, "SCIM PATCH")
+                .map_err(WriteError::InvalidValue)?;
+            let Value::Object(fields) = value else {
+                return Err(invalid_value(
+                    "SCIM PATCH without a path requires an object",
+                ));
+            };
+            for (key, value) in fields {
+                check_read_only::<T>(&key)?;
+                if !T::ATTRIBUTES.contains(&key.as_str()) {
+                    return Err(invalid_path());
+                }
+                next.apply(&key, op, Some(value))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+const COMMON_READ_ONLY: &[&str] = &["id", "meta", "schemas", "realm"];
+const DEVICE_FIELDS: &[&str] = &["manufacturer", "model", "os", "osVersion", "lastSeen"];
+
+fn check_read_only<T: AuxiliaryResource>(path: &str) -> WriteResult<()> {
+    let root = path.split(['.', '[']).next().unwrap_or(path);
+    if patch_path::canonical(root, T::READ_ONLY).is_some() {
+        return Err(WriteError::Mutability(
+            "SCIM PATCH cannot modify server-owned attributes",
+        ));
+    }
+    Ok(())
+}
+
+fn invalid_path() -> WriteError {
+    WriteError::InvalidPath("unsupported SCIM PATCH path")
+}
+
+fn invalid_value(message: &str) -> WriteError {
+    WriteError::InvalidValue(QidError::BadRequest {
+        message: message.into(),
+    })
+}
+
+fn decode_patch<T: serde::de::DeserializeOwned>(value: Value, field: &str) -> WriteResult<T> {
+    super::decode(value, field).map_err(WriteError::InvalidValue)
+}
+
+fn required<T: serde::de::DeserializeOwned>(value: Option<Value>, field: &str) -> WriteResult<T> {
+    let value = value.ok_or(WriteError::Mutability(
+        "SCIM PATCH cannot remove required attributes",
+    ))?;
+    decode_patch(value, field)
+}
+
+fn device_field(
+    device: &mut ScimDeviceRecord,
+    field: &str,
+    value: Option<Value>,
+) -> WriteResult<()> {
+    let value = value.unwrap_or_default();
+    match patch_path::canonical(field, DEVICE_FIELDS) {
+        Some("manufacturer") => device.manufacturer = decode_patch(value, field)?,
+        Some("model") => device.model = decode_patch(value, field)?,
+        Some("os") => device.os = decode_patch(value, field)?,
+        Some("osVersion") => device.os_version = decode_patch(value, field)?,
+        Some("lastSeen") => device.last_seen = decode_patch(value, field)?,
+        _ => return Err(invalid_path()),
+    }
+    Ok(())
+}
+
+#[axum::async_trait]
+impl AuxiliaryResource for ScimDeviceRecord {
+    const ATTRIBUTES: &'static [&'static str] = &["schemas", "displayName", RFC_9944_DEVICE_SCHEMA];
+    const READ_ONLY: &'static [&'static str] = COMMON_READ_ONLY;
+
+    fn realm(&self) -> &str {
+        &self.realm_id
+    }
+    fn render(&self, location: &str) -> (String, Value) {
+        rfc_9944_device_response(self, location)
+    }
+
+    fn replace(&mut self, mut body: Value) -> QidResult<()> {
+        if let Some(extension) = body.get_mut(RFC_9944_DEVICE_SCHEMA) {
+            normalize_scim_attributes(extension, DEVICE_FIELDS, "device extension")?;
+        }
+        let req = parse_create_device(body)?;
+        let ext = req.extension.unwrap_or_default();
+        self.display_name = req.display_name;
+        self.manufacturer = ext.manufacturer;
+        self.model = ext.model;
+        self.os = ext.os;
+        self.os_version = ext.os_version;
+        self.last_seen = ext.last_seen;
+        Ok(())
+    }
+
+    fn apply(&mut self, path: &str, op: Op, value: Option<Value>) -> WriteResult<()> {
+        if let Some(field) = patch_path::qualified_attribute(path, RFC_9944_DEVICE_SCHEMA) {
+            return device_field(self, field, value);
+        }
+        if urn_lexically_eq(path, RFC_9944_DEVICE_SCHEMA) {
+            match op {
+                Op::Remove => {
+                    for field in DEVICE_FIELDS {
+                        device_field(self, field, None)?;
+                    }
+                    return Ok(());
+                }
+                Op::Add | Op::Replace => {
+                    let Some(mut value) = value else {
+                        return Err(invalid_value("device extension must be a JSON object"));
+                    };
+                    normalize_scim_attributes(&mut value, DEVICE_FIELDS, "device extension")
+                        .map_err(WriteError::InvalidValue)?;
+                    let Value::Object(fields) = value else {
+                        return Err(invalid_value("device extension must be a JSON object"));
+                    };
+                    if op == Op::Replace {
+                        // Replacing the whole extension clears omitted optional fields;
+                        // `add` merges the supplied object.
+                        self.manufacturer = None;
+                        self.model = None;
+                        self.os = None;
+                        self.os_version = None;
+                        self.last_seen = None;
+                    }
+                    for (field, value) in fields {
+                        device_field(self, &field, Some(value))?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let path = patch_path::qualified_attribute(path, CORE_DEVICE_SCHEMA).unwrap_or(path);
+        check_read_only::<Self>(path)?;
+        if !path.eq_ignore_ascii_case("displayName") {
+            return Err(invalid_path());
+        }
+        self.display_name = decode_patch(value.unwrap_or_default(), "displayName")?;
+        Ok(())
+    }
+
+    async fn mutate<R: Repository>(
+        repo: &R,
+        id: &str,
+        mutation: ScimMutator<'_, Self>,
+    ) -> QidResult<Option<ScimMutationResult<Self>>> {
+        repo.mutate_scim_device(id, mutation).await
+    }
+}
+
+#[axum::async_trait]
+impl AuxiliaryResource for ScimEventSubscriptionRecord {
+    const ATTRIBUTES: &'static [&'static str] = &["schemas", "callback", "eventTypes", "enabled"];
+    const READ_ONLY: &'static [&'static str] = &["id", "meta", "schemas", "realm", "createdAt"];
+
+    fn realm(&self) -> &str {
+        &self.realm_id
+    }
+    fn render(&self, location: &str) -> (String, Value) {
+        event_subscription_response(self, location)
+    }
+
+    fn replace(&mut self, body: Value) -> QidResult<()> {
+        let req = parse_create_event_subscription(body)?;
+        self.callback_url = req.callback_url;
+        self.event_types = req.event_types;
+        self.enabled = req.enabled;
+        Ok(())
+    }
+
+    fn apply(&mut self, path: &str, op: Op, value: Option<Value>) -> WriteResult<()> {
+        let path = path
+            .strip_prefix(QID_EVENT_SUBSCRIPTION_SCHEMA)
+            .and_then(|suffix| suffix.strip_prefix(':'))
+            .unwrap_or(path);
+        check_read_only::<Self>(path)?;
+        match patch_path::canonical(path, Self::ATTRIBUTES) {
+            Some("callback") => self.callback_url = required(value, "callback")?,
+            Some("enabled") => {
+                self.enabled = if op == Op::Remove {
+                    // Match the create default because the stored representation
+                    // always carries the optional attribute.
+                    true
+                } else {
+                    required(value, "enabled")?
+                };
+            }
+            Some("eventTypes") => {
+                // `eventTypes` is a multi-valued string, not a complex attribute, so
+                // RFC 7644 §3.5.2 value-path selectors do not apply. Any path with
+                // a selector falls through to `invalidPath` below.
+                if op == Op::Remove {
+                    return Err(WriteError::Mutability(
+                        "SCIM PATCH cannot remove required attributes",
+                    ));
+                }
+                let value = value.ok_or(WriteError::Mutability(
+                    "SCIM PATCH cannot remove required attributes",
+                ))?;
+                let types = decode_event_types(value)?;
+                if op == Op::Add {
+                    add_event_types(&mut self.event_types, types);
+                } else {
+                    self.event_types = types;
+                }
+            }
+            // RFC 7644 §3.5.2 reserves `valuePath` for values of a complex
+            // multi-valued attribute. `eventTypes` holds plain strings, so a
+            // selector such as `eventTypes[value eq "x"]` is `invalidPath`.
+            _ => return Err(invalid_path()),
+        }
+        Ok(())
+    }
+
+    fn validate(&self, config: &QidConfig) -> QidResult<()> {
+        if self.event_types.is_empty() {
+            return Err(QidError::BadRequest {
+                message: "eventTypes must not be empty".into(),
+            });
+        }
+        validate_realm_callback(config, &self.realm_id, &self.callback_url)
+    }
+
+    async fn mutate<R: Repository>(
+        repo: &R,
+        id: &str,
+        mutation: ScimMutator<'_, Self>,
+    ) -> QidResult<Option<ScimMutationResult<Self>>> {
+        repo.mutate_scim_event_subscription(id, mutation).await
+    }
+}
+
+fn add_event_types(current: &mut Vec<String>, added: Vec<String>) {
+    let mut existing: HashSet<_> = current.iter().cloned().collect();
+    current.extend(
+        added
+            .into_iter()
+            .filter(|event| existing.insert(event.clone())),
+    );
+}
+
+/// PATCH `eventTypes` accepts one string or an array of strings. Any other
+/// shape is `invalidValue`; an empty result is rejected by validation.
+fn decode_event_types(value: Value) -> WriteResult<Vec<String>> {
+    match value {
+        Value::String(single) => Ok(vec![single]),
+        Value::Array(items) => items
+            .into_iter()
+            .map(|item| {
+                item.as_str().map(str::to_owned).ok_or_else(|| {
+                    invalid_value("eventTypes must be a string or an array of strings")
+                })
+            })
+            .collect(),
+        _ => Err(invalid_value(
+            "eventTypes must be a string or an array of strings",
+        )),
+    }
+}

@@ -11,6 +11,7 @@ macro_rules! parse_body {
     };
 }
 
+pub(crate) mod auxiliary;
 mod bulk;
 mod complex;
 pub(crate) mod custom;
@@ -423,7 +424,13 @@ fn normalize_scim_attributes(
         let canonical = known
             .iter()
             .copied()
-            .find(|supported| name.eq_ignore_ascii_case(supported))
+            .find(|supported| {
+                if has_urn_scheme(supported) {
+                    urn_lexically_eq(&name, supported)
+                } else {
+                    name.eq_ignore_ascii_case(supported)
+                }
+            })
             .unwrap_or(name.as_str());
         if normalized.contains_key(canonical) {
             return Err(QidError::BadRequest {

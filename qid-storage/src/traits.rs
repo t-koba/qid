@@ -645,6 +645,53 @@ pub enum ScimDeleteOutcome {
     Deleted,
 }
 
+pub(crate) trait AuxScimRow: Clone + Send + Sync {
+    fn identity(&self) -> (&str, &str, Option<u64>);
+
+    fn validate_replacement(&self, replacement: &Self) -> QidResult<()> {
+        if self.identity() != replacement.identity() {
+            return Err(QidError::BadRequest {
+                message: "serialized mutation cannot change server-owned resource fields".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl AuxScimRow for ScimDeviceRecord {
+    fn identity(&self) -> (&str, &str, Option<u64>) {
+        (&self.id, &self.realm_id, None)
+    }
+}
+
+impl AuxScimRow for ScimEventSubscriptionRecord {
+    fn identity(&self) -> (&str, &str, Option<u64>) {
+        (&self.id, &self.realm_id, Some(self.created_at))
+    }
+}
+
+fn aux_delete_mutator<'a, T: AuxScimRow + 'a>(
+    realm: Option<&'a str>,
+    condition: ScimDeleteCondition<'a, T>,
+    outcome: &'a mut ScimDeleteOutcome,
+) -> ScimMutator<'a, T> {
+    Box::new(move |current| {
+        if realm.is_some_and(|realm| current.identity().1 != realm) {
+            return Ok(ScimMutation::Reject);
+        }
+        match condition(current) {
+            Ok(()) => {
+                *outcome = ScimDeleteOutcome::Deleted;
+                Ok(ScimMutation::Delete)
+            }
+            Err(detail) => {
+                *outcome = ScimDeleteOutcome::PreconditionFailed(detail);
+                Ok(ScimMutation::Reject)
+            }
+        }
+    })
+}
+
 #[async_trait]
 pub trait ScimRepository: Send + Sync + 'static {
     async fn get_hr_receipt(
@@ -802,6 +849,13 @@ pub trait ScimRepository: Send + Sync + 'static {
     async fn upsert_scim_device(&self, device: &ScimDeviceRecord) -> QidResult<()>;
     async fn get_scim_device(&self, id: &str) -> QidResult<Option<ScimDeviceRecord>>;
     async fn list_scim_devices(&self, realm_id: &RealmId) -> QidResult<Vec<ScimDeviceRecord>>;
+    /// Apply a mutation to the existing row, as in `mutate_scim_user`,
+    /// preserving ID, realm, and any server-owned creation timestamp.
+    async fn mutate_scim_device(
+        &self,
+        id: &str,
+        mutation: ScimMutator<'_, ScimDeviceRecord>,
+    ) -> QidResult<Option<ScimMutationResult<ScimDeviceRecord>>>;
     async fn delete_scim_device(&self, id: &str, realm: Option<&str>) -> QidResult<bool>;
     /// Check a condition and delete the device at one storage serialization point.
     async fn delete_scim_device_if(
@@ -809,7 +863,12 @@ pub trait ScimRepository: Send + Sync + 'static {
         id: &str,
         realm: Option<&str>,
         condition: ScimDeleteCondition<'_, ScimDeviceRecord>,
-    ) -> QidResult<ScimDeleteOutcome>;
+    ) -> QidResult<ScimDeleteOutcome> {
+        let mut outcome = ScimDeleteOutcome::NotFound;
+        self.mutate_scim_device(id, aux_delete_mutator(realm, condition, &mut outcome))
+            .await?;
+        Ok(outcome)
+    }
     /// Atomically insert a new subscription, with the same duplicate-ID contract
     /// as `create_scim_device`.
     async fn create_scim_event_subscription(
@@ -830,6 +889,13 @@ pub trait ScimRepository: Send + Sync + 'static {
         &self,
         realm_id: &RealmId,
     ) -> QidResult<Vec<ScimEventSubscriptionRecord>>;
+    /// Apply a mutation to the existing row, as in `mutate_scim_user`,
+    /// preserving ID, realm, and any server-owned creation timestamp.
+    async fn mutate_scim_event_subscription(
+        &self,
+        id: &str,
+        mutation: ScimMutator<'_, ScimEventSubscriptionRecord>,
+    ) -> QidResult<Option<ScimMutationResult<ScimEventSubscriptionRecord>>>;
     async fn delete_scim_event_subscription(
         &self,
         id: &str,
@@ -841,7 +907,12 @@ pub trait ScimRepository: Send + Sync + 'static {
         id: &str,
         realm: Option<&str>,
         condition: ScimDeleteCondition<'_, ScimEventSubscriptionRecord>,
-    ) -> QidResult<ScimDeleteOutcome>;
+    ) -> QidResult<ScimDeleteOutcome> {
+        let mut outcome = ScimDeleteOutcome::NotFound;
+        self.mutate_scim_event_subscription(id, aux_delete_mutator(realm, condition, &mut outcome))
+            .await?;
+        Ok(outcome)
+    }
 }
 
 #[async_trait]

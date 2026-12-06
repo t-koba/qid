@@ -5,6 +5,14 @@ use std::borrow::Cow;
 const INDEX_VERSION: i64 = 20261201000001;
 const AUX_PAGE_INDEX_VERSION: i64 = 20261206000014;
 
+#[test]
+fn scim_resource_id_batch_uses_portable_positional_placeholders() {
+    assert_eq!(
+        super::scim_id_batch_statement("scim_users", 3),
+        "SELECT * FROM scim_users WHERE realm_id = $1 AND id IN ($2, $3, $4)"
+    );
+}
+
 #[tokio::test]
 async fn scim_aux_page_indexes_match_realm_and_id_order() {
     let pool = SqlitePoolOptions::new()

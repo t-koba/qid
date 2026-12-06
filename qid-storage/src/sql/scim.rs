@@ -19,6 +19,19 @@ const SCIM_BACKFILL_BATCH_SIZE: usize = 128;
 // request page in a handful of batched queries rather than one query per row.
 const SCIM_RESOURCE_ID_BATCH_SIZE: usize = 500;
 
+fn scim_id_batch_statement(table: &'static str, id_count: usize) -> String {
+    let mut statement = format!("SELECT * FROM {table} WHERE realm_id = $1 AND id IN (");
+    for index in 0..id_count {
+        if index > 0 {
+            statement.push_str(", ");
+        }
+        statement.push('$');
+        statement.push_str(&(index + 2).to_string());
+    }
+    statement.push(')');
+    statement
+}
+
 async fn scim_rows_for_ids<Row>(
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     table: &'static str,
@@ -28,23 +41,22 @@ async fn scim_rows_for_ids<Row>(
 where
     Row: for<'r> sqlx::FromRow<'r, sqlx::any::AnyRow> + Send + Unpin,
 {
+    let encode_error = |error| storage_to_qid_error(sqlx::Error::Encode(error));
     let mut rows = Vec::with_capacity(ids.len());
     for ids in ids.chunks(SCIM_RESOURCE_ID_BATCH_SIZE) {
-        let mut query = sqlx::QueryBuilder::<sqlx::Any>::new(format!(
-            "SELECT * FROM {table} WHERE realm_id = "
-        ));
-        query.push_bind(realm).push(" AND id IN (");
-        let mut separated = query.separated(", ");
+        let mut args = AnyArguments::default();
+        args.add(realm).map_err(encode_error)?;
         for id in ids {
-            separated.push_bind(id);
+            args.add(id.as_str()).map_err(encode_error)?;
         }
-        separated.push_unseparated(")");
         rows.extend(
-            query
-                .build_query_as::<Row>()
-                .fetch_all(&mut **tx)
-                .await
-                .map_err(storage_to_qid_error)?,
+            sqlx::query_as_with(
+                AssertSqlSafe(scim_id_batch_statement(table, ids.len())),
+                args,
+            )
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(storage_to_qid_error)?,
         );
     }
     Ok(rows)

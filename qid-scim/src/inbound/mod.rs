@@ -84,9 +84,16 @@ pub(crate) fn scim_backend_failure(error: &QidError) -> Option<(StatusCode, &'st
 
 /// Keep backend failures in the SCIM Error envelope without exposing internals.
 pub(crate) fn scim_backend_error(error: QidError) -> Response {
-    match scim_backend_failure(&error) {
-        Some((status, detail)) => crate::response::scim_error(status, detail),
-        None => qid_http::error_response(error),
+    match error {
+        QidError::UniqueViolation { .. } => crate::response::scim_error_with_type(
+            StatusCode::CONFLICT,
+            "SCIM resource name already exists",
+            Some("uniqueness"),
+        ),
+        error => match scim_backend_failure(&error) {
+            Some((status, detail)) => crate::response::scim_error(status, detail),
+            None => qid_http::error_response(error),
+        },
     }
 }
 

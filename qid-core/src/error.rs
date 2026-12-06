@@ -95,6 +95,8 @@ pub enum QidError {
     AttemptBudgetSpent { message: String },
     #[error("conflict: {message}")]
     Conflict { message: String },
+    #[error("unique constraint violation: {message}")]
+    UniqueViolation { message: String },
     #[error("bad request: {message}")]
     DpopNonce { message: String },
 }
@@ -119,7 +121,7 @@ impl QidError {
             QidError::Internal { .. } => ErrorCode::ServerError,
             QidError::TooManyRequests { .. } => ErrorCode::TooManyRequests,
             QidError::AttemptBudgetSpent { .. } => ErrorCode::TooManyRequests,
-            QidError::Conflict { .. } => ErrorCode::Conflict,
+            QidError::Conflict { .. } | QidError::UniqueViolation { .. } => ErrorCode::Conflict,
             QidError::DpopNonce { .. } => ErrorCode::UseDpopNonce,
         }
     }
@@ -139,7 +141,7 @@ impl QidError {
             QidError::Internal { .. } => 500,
             QidError::TooManyRequests { .. } => 429,
             QidError::AttemptBudgetSpent { .. } => 429,
-            QidError::Conflict { .. } => 409,
+            QidError::Conflict { .. } | QidError::UniqueViolation { .. } => 409,
             QidError::DpopNonce { .. } => 400,
         }
     }

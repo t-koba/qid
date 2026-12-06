@@ -214,7 +214,8 @@ pub(crate) fn oauth_error_code(error: &QidError) -> &'static str {
         | QidError::Internal { .. }
         | QidError::TooManyRequests { .. }
         | QidError::AttemptBudgetSpent { .. }
-        | QidError::Conflict { .. } => "server_error",
+        | QidError::Conflict { .. }
+        | QidError::UniqueViolation { .. } => "server_error",
     }
 }
 

@@ -62,6 +62,7 @@ pub(crate) fn directory_fetch_error(err: QidError) -> QidError {
         QidError::TooManyRequests { .. } => QidError::TooManyRequests { message },
         QidError::AttemptBudgetSpent { .. } => QidError::AttemptBudgetSpent { message },
         QidError::Conflict { .. } => QidError::Conflict { message },
+        QidError::UniqueViolation { .. } => QidError::UniqueViolation { message },
         QidError::DpopNonce { .. } => QidError::DpopNonce { message },
     }
 }

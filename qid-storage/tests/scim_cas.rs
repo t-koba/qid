@@ -139,7 +139,7 @@ async fn exercise_cas(repo: &AnyRepository) {
     collision.user_name = occupied.user_name.clone();
     assert!(matches!(
         repo.update_scim_user(&collision).await,
-        Err(QidError::Storage { .. })
+        Err(QidError::UniqueViolation { .. })
     ));
     for expected in [&user, &occupied] {
         assert_eq!(
@@ -150,7 +150,7 @@ async fn exercise_cas(repo: &AnyRepository) {
     for _ in 0..12 {
         // A uniqueness rejection, not just a callback error, must release
         // the writer lock before the next attempt.
-        assert!(
+        assert!(matches!(
             repo.mutate_scim_user(
                 &user.id,
                 Box::new(|current| {
@@ -159,9 +159,9 @@ async fn exercise_cas(repo: &AnyRepository) {
                     Ok(ScimMutation::Replace(changed))
                 })
             )
-            .await
-            .is_err()
-        );
+            .await,
+            Err(QidError::UniqueViolation { .. })
+        ));
         for expected in [&user, &occupied] {
             assert_eq!(
                 serde_json::to_value(repo.get_scim_user(&expected.id).await.unwrap()).unwrap(),
@@ -309,7 +309,7 @@ async fn exercise_cas(repo: &AnyRepository) {
     collision.display_name = occupied.display_name.clone();
     assert!(matches!(
         repo.update_scim_group(&collision).await,
-        Err(QidError::Storage { .. })
+        Err(QidError::UniqueViolation { .. })
     ));
     for expected in [&group, &occupied] {
         assert_eq!(
@@ -318,7 +318,7 @@ async fn exercise_cas(repo: &AnyRepository) {
         );
     }
     for _ in 0..12 {
-        assert!(
+        assert!(matches!(
             repo.mutate_scim_group(
                 &group.id,
                 Box::new(|current| {
@@ -327,9 +327,9 @@ async fn exercise_cas(repo: &AnyRepository) {
                     Ok(ScimMutation::Replace(changed))
                 })
             )
-            .await
-            .is_err()
-        );
+            .await,
+            Err(QidError::UniqueViolation { .. })
+        ));
         for expected in [&group, &occupied] {
             assert_eq!(
                 serde_json::to_value(repo.get_scim_group(&expected.id).await.unwrap()).unwrap(),

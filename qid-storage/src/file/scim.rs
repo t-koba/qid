@@ -891,8 +891,8 @@ impl FileRepository {
                     .iter()
                     .any(|(key, stored)| key != id && stored.identity() == replacement.identity())
                 {
-                    return Err(QidError::Storage {
-                        message: format!("{} already exists in realm", T::IDENTITY),
+                    return Err(QidError::UniqueViolation {
+                        message: "SCIM identity already exists".into(),
                     });
                 }
                 resources.insert_record(id.to_string(), replacement.clone());

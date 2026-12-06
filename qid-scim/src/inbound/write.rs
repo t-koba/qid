@@ -42,6 +42,7 @@ impl WriteError {
             Self::InvalidPath(_) => Some("invalidPath"),
             Self::InvalidValue(_) => Some("invalidValue"),
             Self::Mutability(_) => Some("mutability"),
+            Self::Other(QidError::UniqueViolation { .. }) => Some("uniqueness"),
             _ => None,
         }
     }

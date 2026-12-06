@@ -586,9 +586,12 @@ fn bulk_write_error(
 }
 
 fn bulk_error_detail(error: &QidError) -> String {
-    super::scim_backend_failure(error)
-        .map(|(_, detail)| detail.to_string())
-        .unwrap_or_else(|| error.message())
+    match error {
+        QidError::UniqueViolation { .. } => "SCIM resource name already exists".to_string(),
+        error => super::scim_backend_failure(error)
+            .map(|(_, detail)| detail.to_string())
+            .unwrap_or_else(|| error.message()),
+    }
 }
 
 fn bulk_error_item(

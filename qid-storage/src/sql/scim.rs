@@ -16,6 +16,14 @@ use crate::{
 
 const SCIM_BACKFILL_BATCH_SIZE: usize = 128;
 
+// User/group row updates can violate only the realm-scoped name constraint;
+// auxiliary indexes are updated separately and keep their own storage errors.
+fn scim_identity_mutation_error(error: sqlx::Error) -> QidError {
+    unique_violation_to_qid_error(error, || QidError::UniqueViolation {
+        message: "SCIM identity already exists".into(),
+    })
+}
+
 enum FilterValue {
     Text(String),
     Bytes(Vec<u8>),
@@ -1305,7 +1313,7 @@ impl ScimRepository for SqlRepository {
                     .bind(id)
                     .execute(&mut *tx)
                     .await
-                    .map_err(storage_to_qid_error)?;
+                    .map_err(scim_identity_mutation_error)?;
                 update_scim_user_email_values(&mut tx, Some(&current), &replacement).await?;
                 (replacement, true)
             }
@@ -1435,7 +1443,7 @@ impl ScimRepository for SqlRepository {
                     .bind(&replacement.external_id)
                     .bind(caseless_equality_key(&replacement.display_name)), &replacement.display_name, replacement.external_id.as_deref())
                     .bind(id)
-                    .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
+                    .execute(&mut *tx).await.map_err(scim_identity_mutation_error)?;
                 ComplexValueIndex::MEMBERS
                     .update(
                         &mut tx,

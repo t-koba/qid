@@ -14093,3 +14093,195 @@ async fn scim_resource_locations_match_search_mutation_and_bulk_bodies() {
     drop((app, repo));
     std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
 }
+
+async fn create_scim_test_resource(
+    app: &Router,
+    resource: &str,
+    realm: &str,
+    body: serde_json::Value,
+) -> serde_json::Value {
+    let response = realm_request(app, Method::POST, resource, realm, body).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    response_json(response).await
+}
+
+async fn assert_scim_rename_conflicts<R: Repository>(app: &Router, repo: &R) {
+    use serde_json::json;
+
+    for realm in ["corp", "other"] {
+        repo.create_realm(
+            &"tenant".into(),
+            &realm.into(),
+            &format!("https://id.example.com/{realm}"),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    let user_target = create_scim_test_resource(
+        app,
+        "Users",
+        "corp",
+        json!({"schemas": [CORE_USER_SCHEMA], "userName": "target-user"}),
+    )
+    .await;
+    let user_owner = create_scim_test_resource(
+        app,
+        "Users",
+        "corp",
+        json!({"schemas": [CORE_USER_SCHEMA], "userName": "taken-user"}),
+    )
+    .await;
+    let group_target = create_scim_test_resource(
+        app,
+        "Groups",
+        "corp",
+        json!({"schemas": [CORE_GROUP_SCHEMA], "displayName": "target-group"}),
+    )
+    .await;
+    let group_owner = create_scim_test_resource(
+        app,
+        "Groups",
+        "corp",
+        json!({"schemas": [CORE_GROUP_SCHEMA], "displayName": "taken-group"}),
+    )
+    .await;
+    let user_id = user_target["id"].as_str().unwrap();
+    let group_id = group_target["id"].as_str().unwrap();
+
+    for (method, path, body) in [
+        (
+            Method::PUT,
+            format!("Users/{user_id}"),
+            json!({"schemas": [CORE_USER_SCHEMA], "userName": "taken-user"}),
+        ),
+        (
+            Method::PATCH,
+            format!("Users/{user_id}"),
+            json!({
+                "schemas": [PATCH_OP_SCHEMA],
+                "Operations": [{"op": "replace", "path": "userName", "value": "taken-user"}]
+            }),
+        ),
+        (
+            Method::PUT,
+            format!("Groups/{group_id}"),
+            json!({"schemas": [CORE_GROUP_SCHEMA], "displayName": "taken-group"}),
+        ),
+        (
+            Method::PATCH,
+            format!("Groups/{group_id}"),
+            json!({
+                "schemas": [PATCH_OP_SCHEMA],
+                "Operations": [{"op": "replace", "path": "displayName", "value": "taken-group"}]
+            }),
+        ),
+    ] {
+        let response = realm_request(app, method, &path, "corp", body).await;
+        assert_scim_uniqueness_conflict(response, "SCIM resource name already exists").await;
+    }
+
+    let bulk = realm_request(
+        app,
+        Method::POST,
+        "Bulk",
+        "corp",
+        json!({
+            "schemas": [BULK_REQUEST_SCHEMA],
+            "Operations": [
+                {"method": "PUT", "path": format!("/Users/{user_id}"), "bulkId": "user-put",
+                    "data": {"schemas": [CORE_USER_SCHEMA], "userName": "taken-user"}},
+                {"method": "PATCH", "path": format!("/Users/{user_id}"), "bulkId": "user-patch",
+                    "data": {"schemas": [PATCH_OP_SCHEMA], "Operations": [{"op": "replace", "path": "userName", "value": "taken-user"}]}},
+                {"method": "PUT", "path": format!("/Groups/{group_id}"), "bulkId": "group-put",
+                    "data": {"schemas": [CORE_GROUP_SCHEMA], "displayName": "taken-group"}},
+                {"method": "PATCH", "path": format!("/Groups/{group_id}"), "bulkId": "group-patch",
+                    "data": {"schemas": [PATCH_OP_SCHEMA], "Operations": [{"op": "replace", "path": "displayName", "value": "taken-group"}]}}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(bulk.status(), StatusCode::OK);
+    let operations = response_json(bulk).await["Operations"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(operations.len(), 4);
+    for operation in operations {
+        assert_eq!(operation["status"], "409", "{operation}");
+        assert_eq!(operation["response"]["status"], "409", "{operation}");
+        assert_eq!(
+            operation["response"]["scimType"], "uniqueness",
+            "{operation}"
+        );
+        assert_eq!(
+            operation["response"]["detail"], "SCIM resource name already exists",
+            "{operation}"
+        );
+    }
+
+    let reused_user = create_scim_test_resource(
+        app,
+        "Users",
+        "other",
+        json!({"schemas": [CORE_USER_SCHEMA], "userName": "taken-user"}),
+    )
+    .await;
+    let reused_group = create_scim_test_resource(
+        app,
+        "Groups",
+        "other",
+        json!({"schemas": [CORE_GROUP_SCHEMA], "displayName": "taken-group"}),
+    )
+    .await;
+    assert_eq!(reused_user["userName"], "taken-user");
+    assert_eq!(reused_group["displayName"], "taken-group");
+
+    assert_eq!(
+        repo.get_scim_user(user_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .user_name,
+        "target-user"
+    );
+    assert_eq!(
+        repo.get_scim_user(user_owner["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .user_name,
+        "taken-user"
+    );
+    assert_eq!(
+        repo.get_scim_group(group_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .display_name,
+        "target-group"
+    );
+    assert_eq!(
+        repo.get_scim_group(group_owner["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .display_name,
+        "taken-group"
+    );
+}
+
+#[tokio::test]
+async fn scim_rename_collisions_are_scim_uniqueness_conflicts_on_file_and_sql() {
+    let (app, repo, path) = setup_with_store().await;
+    assert_scim_rename_conflicts(&app, repo.as_ref()).await;
+    drop((app, repo));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+
+    let fixture = SqliteTestDb::setup().await;
+    let app = test_app(fixture.repo.clone());
+    assert_scim_rename_conflicts(&app, fixture.repo.as_ref()).await;
+    drop(app);
+    fixture.cleanup().await;
+}

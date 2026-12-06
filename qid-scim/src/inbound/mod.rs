@@ -21,6 +21,8 @@ mod list;
 mod patch_path;
 mod schemas;
 mod users;
+
+pub(crate) use list::{Pagination, PaginationError, pagination_error};
 mod write;
 
 pub(crate) use bulk::bulk;
@@ -175,11 +177,28 @@ pub(crate) struct AuxiliaryListQuery {
     start_index: Option<usize>,
     #[serde(default, deserialize_with = "list::query_page_integer")]
     count: Option<usize>,
+    /// RFC 9865 §4.2 cursor; when present, `startIndex` is ignored.
+    #[serde(default)]
+    cursor: Option<String>,
 }
 
 impl AuxiliaryListQuery {
+    pub(crate) fn is_cursor_mode(&self) -> bool {
+        self.cursor.is_some()
+    }
+
     pub(crate) fn page(&self) -> (usize, usize) {
         list::index_page(self.start_index, self.count)
+    }
+
+    fn to_list_query(&self, realm: String) -> ListQuery {
+        ListQuery {
+            realm,
+            start_index: self.start_index,
+            count: self.count,
+            filter: None,
+            cursor: self.cursor.clone(),
+        }
     }
 }
 

@@ -226,12 +226,24 @@ async fn list_devices<R: Repository>(
         axum::extract::Query<inbound::AuxiliaryListQuery>,
         axum::extract::rejection::QueryRejection,
     >,
-) -> impl IntoResponse {
+) -> Response {
     let Some(query) = inbound::scim_query(query) else {
         return malformed_auxiliary_query_response();
     };
-    let (offset, limit) = query.page();
-    let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm);
+    let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
+    let pagination = if query.is_cursor_mode() {
+        let pagination_result: Result<_, inbound::PaginationError> =
+            inbound::Pagination::new_auxiliary(&state, "Devices", &realm, &query);
+        match pagination_result {
+            Ok(pagination) => Some(pagination),
+            Err(error) => return inbound::pagination_error(error),
+        }
+    } else {
+        None
+    };
+    let (offset, limit) = pagination
+        .as_ref()
+        .map_or_else(|| query.page(), |page| (page.start, page.count));
     let (total, devices) = match state
         .repo
         .list_scim_devices_page(&RealmId(realm), offset, limit)
@@ -247,7 +259,10 @@ async fn list_devices<R: Repository>(
             scim_device_response(&record, &location).1
         })
         .collect();
-    Json(response::list_response_body(total, offset, resources)).into_response()
+    match pagination {
+        Some(pagination) => pagination.response(total, resources),
+        None => Json(response::list_response_body(total, offset, resources)).into_response(),
+    }
 }
 
 async fn create_device<R: Repository>(
@@ -411,12 +426,24 @@ async fn list_event_subscriptions<R: Repository>(
         axum::extract::Query<inbound::AuxiliaryListQuery>,
         axum::extract::rejection::QueryRejection,
     >,
-) -> impl IntoResponse {
+) -> Response {
     let Some(query) = inbound::scim_query(query) else {
         return malformed_auxiliary_query_response();
     };
-    let (offset, limit) = query.page();
-    let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm);
+    let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
+    let pagination = if query.is_cursor_mode() {
+        let pagination_result: Result<_, inbound::PaginationError> =
+            inbound::Pagination::new_auxiliary(&state, "EventSubscriptions", &realm, &query);
+        match pagination_result {
+            Ok(pagination) => Some(pagination),
+            Err(error) => return inbound::pagination_error(error),
+        }
+    } else {
+        None
+    };
+    let (offset, limit) = pagination
+        .as_ref()
+        .map_or_else(|| query.page(), |page| (page.start, page.count));
     let (total, subs) = match state
         .repo
         .list_scim_event_subscriptions_page(&RealmId(realm), offset, limit)
@@ -432,7 +459,10 @@ async fn list_event_subscriptions<R: Repository>(
             event_subscription_response(&record, &location).1
         })
         .collect();
-    Json(response::list_response_body(total, offset, resources)).into_response()
+    match pagination {
+        Some(pagination) => pagination.response(total, resources),
+        None => Json(response::list_response_body(total, offset, resources)).into_response(),
+    }
 }
 
 async fn create_event_subscription<R: Repository>(

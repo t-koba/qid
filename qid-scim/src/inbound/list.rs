@@ -262,7 +262,7 @@ pub(super) fn index_page(start_index: Option<usize>, count: Option<usize>) -> (u
 const INVALID_CURSOR_DETAIL: &str = "invalid or expired SCIM pagination cursor";
 const INVALID_COUNT_DETAIL: &str = "invalid SCIM pagination count";
 
-pub(super) enum PaginationError {
+pub(crate) enum PaginationError {
     InvalidCursor,
     InvalidCount,
     Query(QidError),
@@ -276,7 +276,7 @@ impl From<QidError> for PaginationError {
 
 /// Map cursor pagination failures to SCIM errors with `scimType`.
 /// Other query failures keep the existing validation envelope.
-pub(super) fn pagination_error(error: PaginationError) -> Response {
+pub(crate) fn pagination_error(error: PaginationError) -> Response {
     match error {
         PaginationError::InvalidCursor => crate::response::scim_error_with_type(
             StatusCode::BAD_REQUEST,
@@ -292,16 +292,16 @@ pub(super) fn pagination_error(error: PaginationError) -> Response {
     }
 }
 
-pub(super) struct Pagination {
-    pub start: usize,
-    pub count: usize,
+pub(crate) struct Pagination {
+    pub(crate) start: usize,
+    pub(crate) count: usize,
     secret: String,
     scope: String,
     over_cap_index: bool,
 }
 
 impl Pagination {
-    pub fn new<R: Repository>(
+    pub(super) fn new<R: Repository>(
         state: &SharedState<R>,
         collection: &str,
         realm: &str,
@@ -347,7 +347,17 @@ impl Pagination {
         })
     }
 
-    pub fn response(self, total: usize, resources: Vec<Value>) -> Response {
+    pub(crate) fn new_auxiliary<R: Repository>(
+        state: &SharedState<R>,
+        collection: &str,
+        realm: &str,
+        query: &super::AuxiliaryListQuery,
+    ) -> Result<Self, PaginationError> {
+        let list_query = query.to_list_query(realm.to_owned());
+        Self::new(state, collection, realm, &list_query, None)
+    }
+
+    pub(crate) fn response(self, total: usize, resources: Vec<Value>) -> Response {
         let mut body = list_response_body(total, self.start, resources);
         let next = self.start.checked_add(self.count);
         if !self.over_cap_index

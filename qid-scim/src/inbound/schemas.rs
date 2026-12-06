@@ -148,7 +148,7 @@ pub(crate) async fn service_provider_config<R: Repository>(
         "bulk": { "supported": true, "maxOperations": max_operations, "maxPayloadSize": max_payload_size },
         "filter": { "supported": true, "maxResults": MAX_LIST_RESULTS },
         // RFC 9865 capabilities are provider-wide: cursors are implemented for
-        // Users/Groups; the auxiliary collections remain index-only.
+        // Users/Groups as well as the auxiliary Device/EventSubscription lists.
         "pagination": {
             "cursor": true,
             "index": true,

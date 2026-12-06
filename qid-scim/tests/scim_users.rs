@@ -3185,6 +3185,19 @@ async fn sqlite_write_backend_failures_use_redacted_scim_errors() {
     assert_eq!(group_response.status(), StatusCode::CREATED);
     let group = response_json(group_response).await;
     let group_id = group["id"].as_str().expect("created group id").to_string();
+    for (resource, body) in [
+        (
+            "Devices",
+            serde_json::json!({"realm":"corp","id":"write-fault-device","displayName":"seed device"}),
+        ),
+        (
+            "EventSubscriptions",
+            serde_json::json!({"realm":"corp","id":"write-fault-sub","callback":"https://events.example.com/hook","eventTypes":["user.created"]}),
+        ),
+    ] {
+        let response = realm_request(&app, Method::POST, resource, "corp", body).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
 
     let url = format!("sqlite:{}", fixture.dir.join("store.db").display());
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -3198,6 +3211,10 @@ async fn sqlite_write_backend_failures_use_redacted_scim_errors() {
         "CREATE TRIGGER fail_scim_user_update BEFORE UPDATE ON scim_users BEGIN SELECT RAISE(ABORT, 'fault-injected backend secret'); END",
         "CREATE TRIGGER fail_scim_group_update BEFORE UPDATE ON scim_groups BEGIN SELECT RAISE(ABORT, 'fault-injected backend secret'); END",
         "CREATE TRIGGER fail_scim_group_delete BEFORE DELETE ON scim_groups BEGIN SELECT RAISE(ABORT, 'fault-injected backend secret'); END",
+        "CREATE TRIGGER fail_scim_device_insert BEFORE INSERT ON scim_devices BEGIN SELECT RAISE(ABORT, 'fault-injected backend secret'); END",
+        "CREATE TRIGGER fail_scim_device_delete BEFORE DELETE ON scim_devices BEGIN SELECT RAISE(ABORT, 'fault-injected backend secret'); END",
+        "CREATE TRIGGER fail_scim_event_subscription_insert BEFORE INSERT ON scim_event_subscriptions BEGIN SELECT RAISE(ABORT, 'fault-injected backend secret'); END",
+        "CREATE TRIGGER fail_scim_event_subscription_delete BEFORE DELETE ON scim_event_subscriptions BEGIN SELECT RAISE(ABORT, 'fault-injected backend secret'); END",
     ] {
         sqlx::query(statement)
             .execute(&pool)
@@ -3247,6 +3264,26 @@ async fn sqlite_write_backend_failures_use_redacted_scim_errors() {
             format!("Groups/{group_id}"),
             serde_json::json!({}),
         ),
+        (
+            Method::POST,
+            "Devices".to_string(),
+            serde_json::json!({"realm":"corp","id":"failed-device","displayName":"failed create"}),
+        ),
+        (
+            Method::POST,
+            "EventSubscriptions".to_string(),
+            serde_json::json!({"realm":"corp","id":"failed-sub","callback":"https://events.example.com/hook","eventTypes":["user.created"]}),
+        ),
+        (
+            Method::DELETE,
+            "Devices/write-fault-device".to_string(),
+            serde_json::json!({}),
+        ),
+        (
+            Method::DELETE,
+            "EventSubscriptions/write-fault-sub".to_string(),
+            serde_json::json!({}),
+        ),
     ];
     for (method, path, body) in requests {
         let response = realm_request(&app, method, &path, "corp", body).await;
@@ -3257,6 +3294,24 @@ async fn sqlite_write_backend_failures_use_redacted_scim_errors() {
         )
         .await;
     }
+    assert!(
+        fixture
+            .repo
+            .get_scim_device("write-fault-device")
+            .await
+            .unwrap()
+            .is_some(),
+        "a failed device deletion must retain the record"
+    );
+    assert!(
+        fixture
+            .repo
+            .get_scim_event_subscription("write-fault-sub")
+            .await
+            .unwrap()
+            .is_some(),
+        "a failed subscription deletion must retain the record"
+    );
 
     drop(app);
     fixture.cleanup().await;

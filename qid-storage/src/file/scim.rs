@@ -92,6 +92,8 @@ pub(super) struct ScimRows<T> {
     rows: BTreeMap<String, T>,
     #[serde(skip)]
     by_realm: BTreeMap<String, IndexFields>,
+    #[serde(skip)]
+    by_realm_ids: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl<T> Default for ScimRows<T> {
@@ -99,6 +101,7 @@ impl<T> Default for ScimRows<T> {
         Self {
             rows: BTreeMap::new(),
             by_realm: BTreeMap::new(),
+            by_realm_ids: BTreeMap::new(),
         }
     }
 }
@@ -107,10 +110,19 @@ impl<'de, T: Deserialize<'de> + IndexedScimRow> Deserialize<'de> for ScimRows<T>
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let rows = BTreeMap::<String, T>::deserialize(deserializer)?;
         let mut by_realm = BTreeMap::new();
+        let mut by_realm_ids: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (id, row) in &rows {
             Self::index(&mut by_realm, id, row);
+            by_realm_ids
+                .entry(row.realm().to_owned())
+                .or_default()
+                .insert(id.clone());
         }
-        Ok(Self { rows, by_realm })
+        Ok(Self {
+            rows,
+            by_realm,
+            by_realm_ids,
+        })
     }
 }
 
@@ -136,8 +148,12 @@ impl<T: IndexedScimRow> ScimRows<T> {
     }
 
     pub(super) fn delete_realm(&mut self, realm: &str) {
-        self.rows.retain(|_, row| row.realm() != realm);
         self.by_realm.remove(realm);
+        if let Some(ids) = self.by_realm_ids.remove(realm) {
+            for id in ids {
+                self.rows.remove(&id);
+            }
+        }
     }
 
     // Resolve each complex-value atom to its realm-local posting list once.
@@ -204,7 +220,15 @@ impl<T: IndexedScimRow> ScimRows<T> {
 
     fn remove(&mut self, id: &str) -> Option<T> {
         let row = self.rows.remove(id)?;
-        if let Some(fields) = self.by_realm.get_mut(row.realm()) {
+        let realm = row.realm().to_owned();
+        let realm_ids_empty = self.by_realm_ids.get_mut(&realm).is_some_and(|ids| {
+            ids.remove(id);
+            ids.is_empty()
+        });
+        if realm_ids_empty {
+            self.by_realm_ids.remove(&realm);
+        }
+        if let Some(fields) = self.by_realm.get_mut(&realm) {
             for (field, key) in row.index_keys() {
                 if let Some(keys) = fields.get_mut(&field) {
                     if let Some(ids) = keys.get_mut(&key) {
@@ -219,10 +243,32 @@ impl<T: IndexedScimRow> ScimRows<T> {
                 }
             }
             if fields.is_empty() {
-                self.by_realm.remove(row.realm());
+                self.by_realm.remove(&realm);
             }
         }
         Some(row)
+    }
+
+    /// Total and page use the same realm-local, ID-ordered index.
+    fn id_page(&self, realm: &str, offset: usize, limit: usize) -> (usize, Vec<T>)
+    where
+        T: Clone,
+    {
+        let Some(ids) = self.by_realm_ids.get(realm) else {
+            return (0, Vec::new());
+        };
+        let total = ids.len();
+        if limit == 0 || offset >= total {
+            return (total, Vec::new());
+        }
+        (
+            total,
+            ids.iter()
+                .skip(offset)
+                .take(limit)
+                .map(|id| self.rows[id].clone())
+                .collect(),
+        )
     }
 }
 
@@ -237,7 +283,12 @@ impl<T: IndexedScimRow> InsertMap<T> for ScimRows<T> {
 
     fn insert_record(&mut self, id: String, row: T) {
         self.remove(&id);
+        let realm = row.realm().to_owned();
         Self::index(&mut self.by_realm, &id, &row);
+        self.by_realm_ids
+            .entry(realm)
+            .or_default()
+            .insert(id.clone());
         self.rows.insert(id, row);
     }
 }
@@ -504,14 +555,7 @@ impl ScimRepository for FileRepository {
         limit: usize,
     ) -> QidResult<Vec<ScimUser>> {
         let store = self.store.read().await;
-        Ok(store
-            .scim_users
-            .values()
-            .filter(|u| u.realm_id == realm_id.0)
-            .skip(offset)
-            .take(limit)
-            .cloned()
-            .collect())
+        Ok(store.scim_users.id_page(realm_id.as_str(), offset, limit).1)
     }
 
     async fn query_scim_users(
@@ -656,12 +700,8 @@ impl ScimRepository for FileRepository {
         let store = self.store.read().await;
         Ok(store
             .scim_groups
-            .values()
-            .filter(|g| g.realm_id == realm_id.0)
-            .skip(offset)
-            .take(limit)
-            .cloned()
-            .collect())
+            .id_page(realm_id.as_str(), offset, limit)
+            .1)
     }
 
     async fn query_scim_groups(
@@ -932,18 +972,10 @@ impl ScimRepository for FileRepository {
         // from this guard, and only the requested page is cloned.
         let store = self.store.read().await;
         let realm = realm_id.as_str();
-        // Users/groups iterate their already ID-ordered maps while filtering
-        // the realm, counting without materializing any rows.
-        let user_total = store
-            .scim_users
-            .values()
-            .filter(|user| user.realm_id == realm)
-            .count();
-        let group_total = store
-            .scim_groups
-            .values()
-            .filter(|group| group.realm_id == realm)
-            .count();
+        // Primary and auxiliary totals/pages use their realm-local ID indexes;
+        // unrelated realms are not visited under the global read lock.
+        let user_total = store.scim_users.id_page(realm, 0, 0).0;
+        let group_total = store.scim_groups.id_page(realm, 0, 0).0;
         // Auxiliary totals reuse the ID-ordered index without cloning rows.
         let device_total = store.scim_devices.page(realm, 0, 0).0;
         let subscription_total = store.scim_event_subscriptions.page(realm, 0, 0).0;
@@ -965,11 +997,9 @@ impl ScimRepository for FileRepository {
                 page.extend(
                     store
                         .scim_users
-                        .values()
-                        .filter(|user| user.realm_id == realm)
-                        .skip(local_offset)
-                        .take(local_limit)
-                        .cloned()
+                        .id_page(realm, local_offset, local_limit)
+                        .1
+                        .into_iter()
                         .map(ScimResource::User),
                 );
                 remaining_limit -= local_limit;
@@ -985,11 +1015,9 @@ impl ScimRepository for FileRepository {
                 page.extend(
                     store
                         .scim_groups
-                        .values()
-                        .filter(|group| group.realm_id == realm)
-                        .skip(local_offset)
-                        .take(local_limit)
-                        .cloned()
+                        .id_page(realm, local_offset, local_limit)
+                        .1
+                        .into_iter()
                         .map(ScimResource::Group),
                 );
                 remaining_limit -= local_limit;
@@ -1129,6 +1157,68 @@ mod aux_page_tests {
     use super::super::persistence_tests::TestFile;
     use super::*;
     use crate::{RealmRepository, ScimRepository};
+
+    fn user(id: &str, realm: &str) -> ScimUser {
+        ScimUser {
+            id: id.to_owned(),
+            realm_id: realm.to_owned(),
+            external_id: None,
+            user_name: format!("user-{id}"),
+            name_json: serde_json::json!({}),
+            emails_json: serde_json::json!([]),
+            enterprise_json: serde_json::json!({}),
+            custom_attributes: Default::default(),
+            directory_provider_id: None,
+            deprovisioned_at: None,
+            active: true,
+        }
+    }
+
+    #[test]
+    fn primary_id_pages_are_realm_local_and_indexes_rebuild() {
+        let mut rows = ScimRows::<ScimUser>::default();
+        for (id, realm) in [
+            ("u3", "realm-a"),
+            ("u1", "realm-a"),
+            ("v2", "realm-b"),
+            ("u2", "realm-a"),
+        ] {
+            rows.insert_record(id.to_owned(), user(id, realm));
+        }
+
+        let (total, page) = rows.id_page("realm-a", 0, 2);
+        assert_eq!(total, 3);
+        assert_eq!(
+            page.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            ["u1", "u2"]
+        );
+        let (total, page) = rows.id_page("realm-a", 2, 2);
+        assert_eq!(total, 3);
+        assert_eq!(page[0].id, "u3");
+        assert_eq!(rows.id_page("realm-a", 0, 0), (3, Vec::new()));
+        assert_eq!(rows.id_page("missing", 0, 10), (0, Vec::new()));
+        assert_eq!(rows.id_page("realm-a", 10, 1), (3, Vec::new()));
+
+        // Derived indexes stay out of the persisted, ID-keyed map and rebuild
+        // when a store is reopened.
+        let persisted = serde_json::to_value(&rows).unwrap();
+        assert_eq!(persisted.as_object().unwrap().len(), 4);
+        let mut restored: ScimRows<ScimUser> = serde_json::from_value(persisted).unwrap();
+        assert_eq!(restored.id_page("realm-b", 0, 10).0, 1);
+        assert_eq!(restored.id_page("realm-a", 1, 1).1[0].id, "u2");
+
+        // Replacement removes/reinserts the ID, and deletion updates the count.
+        let mut replacement = user("u2", "realm-a");
+        replacement.user_name = "renamed".to_owned();
+        restored.insert_record("u2".to_owned(), replacement);
+        assert_eq!(restored.id_page("realm-a", 1, 1).1[0].user_name, "renamed");
+        assert_eq!(restored.remove("u1").unwrap().id, "u1");
+        assert_eq!(restored.id_page("realm-a", 0, 10).0, 2);
+
+        restored.delete_realm("realm-a");
+        assert_eq!(restored.id_page("realm-a", 0, 10), (0, Vec::new()));
+        assert_eq!(restored.id_page("realm-b", 0, 10).1[0].id, "v2");
+    }
 
     fn device(id: &str, realm: &str) -> ScimDeviceRecord {
         ScimDeviceRecord {

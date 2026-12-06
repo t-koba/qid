@@ -880,9 +880,11 @@ version. User, Group, Device and EventSubscription item GETs honor
 empty `304 Not Modified` with the current `ETag` and `Vary: Accept`. Device and
 EventSubscription create and list representations also carry `meta.version`, and
 create responses include the matching `ETag` header. Stale tags return the normal
-resource response. Device and EventSubscription DELETE also honor `If-Match` as
-an atomic precondition; a matching tag or `*` permits the bodyless 204 delete,
-while a failed or malformed condition returns SCIM 412.
+resource response. User and Group PUT, PATCH and DELETE, and Device and
+EventSubscription DELETE honor `If-Match` as atomic preconditions. A matching
+weak entity-tag or `*` permits the operation; omitting `If-Match` preserves the
+existing unconditional behavior, while stale or malformed conditions return
+SCIM 412. Device and EventSubscription DELETE remain bodyless 204 responses.
 Accept negotiation still applies, and missing or realm-hidden resources return
 SCIM 404 before conditional evaluation. Malformed `If-None-Match` lists return a
 generic SCIM 400. Unknown schemas or paths (including a bare Group URN with

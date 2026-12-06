@@ -5,7 +5,7 @@ use axum::{
     body::Body,
     http::{
         Method, Request, StatusCode,
-        header::{ETAG, IF_MATCH},
+        header::{ACCEPT, ALLOW, CONTENT_TYPE, ETAG, IF_MATCH, VARY},
     },
 };
 use http_body_util::BodyExt;
@@ -248,21 +248,153 @@ async fn assert_scim_uniqueness_conflict(
 }
 
 #[tokio::test]
+async fn scim_discovery_negotiates_response_media_type() {
+    let app = setup().await;
+    let scim = "application/scim+json";
+    let json = "application/json";
+    let mut default_body = None;
+    for (accept, expected) in [
+        (&[][..], scim),
+        (&["*/*"], scim),
+        (&["application/*"], scim),
+        (&[scim], scim),
+        (&["Application/JSON"], json),
+        (&["application/json, */*"], json),
+        (
+            &["application/json;q=0.701", "application/scim+json;q=0.700"],
+            json,
+        ),
+        (
+            &["application/json;q=0.3, application/scim+json;q=0.6"],
+            scim,
+        ),
+        (
+            &["application/scim+json;q=0, application/*;q=0.5, */*"],
+            json,
+        ),
+        (&["application/*;q=0, application/json;q=0.1"], json),
+    ] {
+        let mut request = Request::builder().uri("/scim/v2/ServiceProviderConfig");
+        for value in accept {
+            request = request.header(ACCEPT, *value);
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{accept:?}");
+        assert_eq!(response.headers()[CONTENT_TYPE], expected, "{accept:?}");
+        assert_eq!(response.headers()[VARY], "Accept");
+        let body = response_json(response).await;
+        assert_eq!(
+            body["schemas"][0],
+            "urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"
+        );
+        assert_eq!(default_body.get_or_insert_with(|| body.clone()), &body);
+    }
+}
+
+#[tokio::test]
+async fn scim_negotiates_error_responses() {
+    let app = setup().await;
+    for (method, path, accept, status, content_type) in [
+        (
+            Method::GET,
+            "Users/missing",
+            None,
+            StatusCode::NOT_FOUND,
+            "application/scim+json",
+        ),
+        (
+            Method::POST,
+            "Users",
+            Some("application/json"),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "application/json",
+        ),
+        (
+            Method::GET,
+            "Schemas",
+            Some("text/html"),
+            StatusCode::NOT_ACCEPTABLE,
+            "application/scim+json",
+        ),
+        (
+            Method::GET,
+            "Schemas",
+            Some("application/json;q=0, application/*;q=0, */*"),
+            StatusCode::NOT_ACCEPTABLE,
+            "application/scim+json",
+        ),
+        (
+            Method::GET,
+            "Schemas",
+            Some(r#"text/html;note=",application/json,""#),
+            StatusCode::NOT_ACCEPTABLE,
+            "application/scim+json",
+        ),
+    ] {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(format!("/scim/v2/{path}"));
+        if let Some(accept) = accept {
+            request = request.header(ACCEPT, accept);
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{path}, {accept:?}");
+        assert_eq!(response.headers()[CONTENT_TYPE], content_type);
+        let body = response_json(response).await;
+        assert_eq!(
+            body["schemas"],
+            serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+        );
+        assert_eq!(body["status"], status.as_str());
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|detail| !detail.is_empty())
+        );
+    }
+}
+
+#[tokio::test]
 async fn scim_user_can_be_created_read_patched_and_deleted() {
     let app = setup().await;
-    let create_request = Request::builder()
+    let create_request = |accept| {
+        Request::builder()
         .method(Method::POST)
         .uri("/scim/v2/Users")
-        .header("Content-Type", "application/json")
+        .header(CONTENT_TYPE, "application/json")
+        .header(ACCEPT, accept)
         .body(Body::from(
             r#"{"realm":"corp","externalId":"hr-1","userName":"alice@example.com","name":{"givenName":"Alice"},"emails":[{"value":"alice@example.com"}],"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User":{"department":"Engineering","employeeNumber":"E123"},"active":true}"#,
         ))
+        .unwrap()
+    };
+    let rejected = app
+        .clone()
+        .oneshot(create_request("text/html"))
+        .await
         .unwrap();
-    let create_response = app.clone().oneshot(create_request).await.unwrap();
+    assert_eq!(rejected.status(), StatusCode::NOT_ACCEPTABLE);
+    // A rejected write must not reserve the username or external ID.
+    let create_response = app
+        .clone()
+        .oneshot(create_request("application/json"))
+        .await
+        .unwrap();
     assert_eq!(create_response.status(), StatusCode::CREATED);
+    assert_eq!(create_response.headers()[CONTENT_TYPE], "application/json");
+    let create_etag = create_response.headers()[ETAG].clone();
     let created = response_json(create_response).await;
     let id = created["id"].as_str().unwrap();
     let created_version = created["meta"]["version"].as_str().unwrap().to_string();
+    assert_eq!(create_etag, created_version.as_str());
     assert!(
         created["schemas"]
             .as_array()
@@ -321,10 +453,21 @@ async fn scim_user_can_be_created_read_patched_and_deleted() {
         .method(Method::DELETE)
         .uri(format!("/scim/v2/Users/{id}"))
         .header(IF_MATCH, patched_version)
+        .header(ACCEPT, "text/html")
         .body(Body::empty())
         .unwrap();
     let delete_response = app.clone().oneshot(delete_request).await.unwrap();
     assert_eq!(delete_response.status(), StatusCode::NO_CONTENT);
+    assert!(!delete_response.headers().contains_key(CONTENT_TYPE));
+    assert!(
+        delete_response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
 
     let soft_deleted_request = Request::builder()
         .method(Method::GET)
@@ -12243,15 +12386,7 @@ async fn scim_router_fallthrough_errors_use_the_error_envelope() {
         .await
         .unwrap();
     assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        not_found
-            .headers()
-            .get("content-type")
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        "application/json"
-    );
+    assert_eq!(not_found.headers()[CONTENT_TYPE], "application/scim+json");
     let not_found_body = response_json(not_found).await;
     assert_eq!(not_found_body["status"], "404");
     assert_eq!(not_found_body["detail"], "SCIM endpoint not found");
@@ -12264,16 +12399,14 @@ async fn scim_router_fallthrough_errors_use_the_error_envelope() {
         .clone()
         .oneshot(
             Request::post("/scim/v2/Unknown")
+                .header(ACCEPT, "application/json")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(unknown_write.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        unknown_write.headers().get("content-type").unwrap(),
-        "application/json"
-    );
+    assert_eq!(unknown_write.headers()[CONTENT_TYPE], "application/json");
     assert_eq!(response_json(unknown_write).await["status"], "404");
 
     let not_allowed = app
@@ -12281,23 +12414,16 @@ async fn scim_router_fallthrough_errors_use_the_error_envelope() {
             Request::builder()
                 .method(Method::PUT)
                 .uri("/scim/v2/ServiceProviderConfig")
-                .header("Content-Type", "application/json")
+                .header(CONTENT_TYPE, "application/json")
+                .header(ACCEPT, "application/json")
                 .body(Body::from("{}"))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(not_allowed.status(), StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(not_allowed.headers().get("allow").unwrap(), "GET,HEAD");
-    assert_eq!(
-        not_allowed
-            .headers()
-            .get("content-type")
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        "application/json"
-    );
+    assert_eq!(not_allowed.headers()[ALLOW], "GET,HEAD");
+    assert_eq!(not_allowed.headers()[CONTENT_TYPE], "application/json");
     let not_allowed_body = response_json(not_allowed).await;
     assert_eq!(not_allowed_body["status"], "405");
     assert_eq!(
@@ -12327,10 +12453,7 @@ async fn scim_fallthrough_routes_merge_across_base_paths() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert_eq!(
-            response.headers().get("content-type").unwrap(),
-            "application/json"
-        );
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/scim+json");
         assert_eq!(response_json(response).await["status"], "404");
     }
 

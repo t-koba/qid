@@ -497,6 +497,15 @@ Direct User, Group, Device, and EventSubscription POST identity conflicts return
 HTTP 409 with a SCIM Error and `scimType: uniqueness`; their detail does not echo
 resource identifiers.
 
+SCIM JSON bodies, including discovery responses and SCIM Errors, default to
+`Content-Type: application/scim+json` (RFC 7644 §3.8). To receive
+`application/json`, request it in `Accept`. Both types support HTTP quality
+values and media ranges (`application/*` and `*/*`). The most specific matching
+range determines each type's quality; ties favor the more specific match, then
+`application/scim+json`. These responses include `Vary: Accept`. If neither
+representation is acceptable, the server returns HTTP 406 with a SCIM Error
+body in `application/scim+json`. Successful bodyless deletes are unaffected.
+
 Discovery lookups return the same object as the corresponding collection entry.
 Use the schema URI exactly as advertised, encoded as one path segment (for
 example, `/` as `%2F`; encode any literal `%` in the URI as `%25`). An unknown

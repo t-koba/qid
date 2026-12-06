@@ -1,5 +1,7 @@
 //! SCIM 2.0 response helpers.
 
+pub(crate) mod negotiation;
+
 use axum::{
     Json,
     http::{

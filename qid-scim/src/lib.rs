@@ -138,6 +138,7 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
     routes
         .merge(fallthrough)
         .method_not_allowed_fallback(scim_method_not_allowed)
+        .route_layer(middleware::from_fn(response::negotiation::negotiate))
 }
 
 async fn scim_not_found() -> Response {

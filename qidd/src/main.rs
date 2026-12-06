@@ -1874,7 +1874,7 @@ mod tests {
         RealmConfig, RotationConfig, ServerConfig, ServerPaths, SignerConfig, StaticClientConfig,
         StorageConfig,
     };
-    use qid_core::models::{ClientType, User};
+    use qid_core::models::{AccessToken, ClientType, TokenFormat, User};
     use qid_network::server::RadiusAccessRequestContext;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use tempfile::TempDir;
@@ -1970,21 +1970,11 @@ mod tests {
             body::{Body, to_bytes},
             http::{Request, StatusCode, header},
         };
-        use qid_core::models::{AccessToken, TokenFormat};
         use qid_oauth::endpoints::encode_opaque_access_token;
         use tower::ServiceExt;
 
-        let mut config = minimal_config();
-        let realm = &mut config.realms[0];
-        realm.protocols.scim.enabled = true;
-        realm.protocols.scim.cursor_secret = Some("0123456789abcdef0123456789abcdef".into());
-        realm.protocols.oauth.resource_servers = vec![
-            serde_json::from_value(json!({
-                "audience": "scim-api",
-                "scopes": ["scim.read", "scim.write"],
-            }))
-            .unwrap(),
-        ];
+        let config = scim_auth_test_config();
+        let realm = &config.realms[0];
 
         let (_state_dir, repo) = test_repo("scim-auth-error").await;
         let now = qid_core::util::now_seconds();
@@ -1995,30 +1985,8 @@ mod tests {
             ("unbound", "scim.read", "another-api"),
             ("unbound-openid", "openid", "another-api"),
         ] {
-            repo.create_access_token(&AccessToken {
-                jti: jti.into(),
-                family_id: None,
-                user_id: "test-user".into(),
-                client_id: "test-client".into(),
-                realm_id: realm.id.clone(),
-                pairwise_subject: None,
-                scopes: vec![scope.into()],
-                audience: vec![audience.into()],
-                resource: Vec::new(),
-                authorization_details: None,
-                cnf: None,
-                auth_time: None,
-                acr: None,
-                amr: Vec::new(),
-                nonce: None,
-                sender_constraint: None,
-                token_format: TokenFormat::Opaque,
-                expires_at: now + 60,
-                revoked: false,
-                issued_at: now,
-            })
-            .await
-            .unwrap();
+            let token = scim_test_access_token(jti, &realm.id, &[scope], audience, now, 60);
+            repo.create_access_token(&token).await.unwrap();
         }
         let signer = Arc::new(qid_crypto::LocalSigner::from_secret("test", b"test-secret"));
         let state = Arc::new(SharedState::new(config.clone(), repo, signer, json!({})).unwrap());
@@ -2160,6 +2128,83 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
     }
 
+    #[tokio::test]
+    async fn scim_valid_bearer_requests_are_bound_to_token_realm() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode, header},
+        };
+        use qid_oauth::endpoints::encode_opaque_access_token;
+        use tower::ServiceExt;
+
+        let mut config = scim_auth_test_config();
+        let mut partner = config.realms[0].clone();
+        partner.id = "partner".to_string();
+        partner.issuer = "https://id.example.com/realms/partner".to_string();
+        config.realms.push(partner);
+
+        let (_state_dir, repo) = test_repo("scim-auth-realm").await;
+        let tenant_id = TenantId::from("default");
+        for realm in &config.realms {
+            let realm_id = RealmId::from(realm.id.clone());
+            repo.create_realm(&tenant_id, &realm_id, &realm.issuer, None)
+                .await
+                .unwrap();
+        }
+
+        let now = qid_core::util::now_seconds();
+        for (jti, realm_id) in [("scim-corp", "corp"), ("scim-partner", "partner")] {
+            let token = scim_test_access_token(
+                jti,
+                realm_id,
+                &["scim.read", "scim.write"],
+                "scim-api",
+                now,
+                3600,
+            );
+            repo.create_access_token(&token).await.unwrap();
+        }
+
+        let signer = Arc::new(qid_crypto::LocalSigner::from_secret("test", b"test-secret"));
+        let state = Arc::new(SharedState::new(config.clone(), repo, signer, json!({})).unwrap());
+        let app = merge_optional_protocol_routes(Router::new(), &config, &state).with_state(state);
+        let bearer = |jti| format!("Bearer {}", encode_opaque_access_token(jti));
+        let create = Request::post("/scim/v2/Users")
+            .header(header::AUTHORIZATION, bearer("scim-corp"))
+            .header(header::CONTENT_TYPE, "application/scim+json")
+            .header(header::ACCEPT, "application/scim+json")
+            .body(Body::from(
+                json!({"userName": "realm-bound@example.test"}).to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(create).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(created["userName"], "realm-bound@example.test");
+        let user_id = created["id"].as_str().expect("created user id");
+
+        for (jti, expected_status) in [
+            ("scim-corp", StatusCode::OK),
+            ("scim-partner", StatusCode::NOT_FOUND),
+        ] {
+            let request = Request::get(format!("/scim/v2/Users/{user_id}"))
+                .header(header::AUTHORIZATION, bearer(jti))
+                .header(header::ACCEPT, "application/scim+json")
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected_status, "token realm: {jti}");
+            if expected_status == StatusCode::OK {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap())
+                        .unwrap();
+                assert_eq!(body["id"], user_id);
+                assert_eq!(body["userName"], "realm-bound@example.test");
+            }
+        }
+    }
+
     fn configure_policy_bundle(config: &mut QidConfig, state_dir: &Path, mode: &str) {
         std::fs::create_dir_all(state_dir.join("policies")).expect("policy directory");
         std::fs::write(
@@ -2241,6 +2286,53 @@ mod tests {
                 .expect("repository should initialize"),
         );
         (state_dir, repo)
+    }
+
+    fn scim_auth_test_config() -> QidConfig {
+        let mut config = minimal_config();
+        let realm = &mut config.realms[0];
+        realm.protocols.scim.enabled = true;
+        realm.protocols.scim.cursor_secret = Some("0123456789abcdef0123456789abcdef".into());
+        realm.protocols.oauth.resource_servers = vec![
+            serde_json::from_value(json!({
+                "audience": "scim-api",
+                "scopes": ["scim.read", "scim.write"],
+            }))
+            .unwrap(),
+        ];
+        config
+    }
+
+    fn scim_test_access_token(
+        jti: &str,
+        realm_id: &str,
+        scopes: &[&str],
+        audience: &str,
+        now: u64,
+        lifetime_seconds: u64,
+    ) -> AccessToken {
+        AccessToken {
+            jti: jti.into(),
+            family_id: None,
+            user_id: "test-user".into(),
+            client_id: "test-client".into(),
+            realm_id: realm_id.into(),
+            pairwise_subject: None,
+            scopes: scopes.iter().map(|scope| (*scope).into()).collect(),
+            audience: vec![audience.into()],
+            resource: Vec::new(),
+            authorization_details: None,
+            cnf: None,
+            auth_time: None,
+            acr: None,
+            amr: Vec::new(),
+            nonce: None,
+            sender_constraint: None,
+            token_format: TokenFormat::Opaque,
+            expires_at: now + lifetime_seconds,
+            revoked: false,
+            issued_at: now,
+        }
     }
 
     #[tokio::test]

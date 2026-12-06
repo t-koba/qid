@@ -480,9 +480,14 @@ Groups accept optional string `externalId` on create, Bulk create, PUT and PATCH
 
 SCIM routes require a bearer token. Reads require `scim` or `scim.read`; writes
 require `scim` or `scim.write`. Users and Groups `/.search` endpoints are
-read-only POST operations and require the read scope. Authorization failures
-return a SCIM Error (RFC 7644 §3.12) with generic detail, the original HTTP
-status, and any original `WWW-Authenticate` challenge.
+read-only POST operations and require the read scope. A valid token denied by
+these scope checks gets HTTP 403 with `WWW-Authenticate: Bearer realm="qid",
+error="insufficient_scope"`. If the token has only the opposite SCIM scope,
+the challenge adds `scope="scim.read"` or `scope="scim.write"` for the attempted
+operation. If the token has no SCIM scope, the challenge omits `scope`.
+Authorization failures return a SCIM Error (RFC 7644 §3.12) with generic detail
+and preserve the HTTP status and any `WWW-Authenticate` challenge from the
+rejection. Missing and invalid tokens are not treated as scope denials.
 
 Malformed query values that fail SCIM query deserialization return HTTP 400
 with the standard SCIM Error JSON envelope; its detail is generic and does not

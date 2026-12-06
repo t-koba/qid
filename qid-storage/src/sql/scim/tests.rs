@@ -3,6 +3,67 @@ use sqlx::{AssertSqlSafe, sqlite::SqlitePoolOptions};
 use std::borrow::Cow;
 
 const INDEX_VERSION: i64 = 20261201000001;
+const AUX_PAGE_INDEX_VERSION: i64 = 20261206000014;
+
+#[tokio::test]
+async fn scim_aux_page_indexes_match_realm_and_id_order() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let mut legacy = sqlx::migrate!("./migrations");
+    legacy.migrations = Cow::Owned(
+        MIGRATOR
+            .iter()
+            .filter(|migration| migration.version < AUX_PAGE_INDEX_VERSION)
+            .cloned()
+            .collect(),
+    );
+    legacy.run(&pool).await.unwrap();
+    MIGRATOR.run(&pool).await.unwrap();
+
+    for (table, index, old_index) in [
+        (
+            "scim_devices",
+            "idx_scim_devices_realm_id_sort",
+            "idx_scim_devices_realm",
+        ),
+        (
+            "scim_event_subscriptions",
+            "idx_scim_event_subscriptions_realm_id_sort",
+            "idx_scim_event_subscriptions_realm",
+        ),
+    ] {
+        let plan = sqlx::query_as::<_, (i64, i64, i64, String)>(AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN SELECT * FROM {table} WHERE realm_id = ? ORDER BY id ASC LIMIT ? OFFSET ?"
+        )))
+        .bind("realm")
+        .bind(1_i64)
+        .bind(0_i64)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(
+            plan.iter().any(|(_, _, _, detail)| detail.contains(index)),
+            "{table}: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .all(|(_, _, _, detail)| !detail.contains("USE TEMP B-TREE FOR ORDER BY")),
+            "{table}: {plan:?}"
+        );
+        let old_index_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?",
+        )
+        .bind(old_index)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(old_index_count, 0, "{old_index}");
+    }
+    pool.close().await;
+}
 
 #[tokio::test]
 async fn scim_external_id_index_migration_preserves_rows_and_serves_filtered_pages() {

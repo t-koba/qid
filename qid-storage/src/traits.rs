@@ -702,6 +702,51 @@ fn aux_delete_mutator<'a, T: AuxScimRow + 'a>(
     })
 }
 
+/// One SCIM resource for cross-resource paging.
+///
+/// Global page order is User, Group, Device, EventSubscription, with ascending
+/// ID within each type. The same ID string in different types names distinct
+/// resources and never collapses.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScimResource {
+    User(ScimUser),
+    Group(ScimGroup),
+    Device(ScimDeviceRecord),
+    EventSubscription(ScimEventSubscriptionRecord),
+}
+
+impl ScimResource {
+    /// Stable resource type name in the page order.
+    pub fn resource_type(&self) -> &'static str {
+        match self {
+            Self::User(_) => "User",
+            Self::Group(_) => "Group",
+            Self::Device(_) => "Device",
+            Self::EventSubscription(_) => "EventSubscription",
+        }
+    }
+
+    /// The resource ID within its own type namespace.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::User(user) => &user.id,
+            Self::Group(group) => &group.id,
+            Self::Device(device) => &device.id,
+            Self::EventSubscription(subscription) => &subscription.id,
+        }
+    }
+
+    /// The owning realm of the resource.
+    pub fn realm_id(&self) -> &str {
+        match self {
+            Self::User(user) => &user.realm_id,
+            Self::Group(group) => &group.realm_id,
+            Self::Device(device) => &device.realm_id,
+            Self::EventSubscription(subscription) => &subscription.realm_id,
+        }
+    }
+}
+
 #[async_trait]
 pub trait ScimRepository: Send + Sync + 'static {
     async fn get_hr_receipt(
@@ -945,6 +990,16 @@ pub trait ScimRepository: Send + Sync + 'static {
             .await?;
         Ok(outcome)
     }
+    /// Return the exact realm-only total and one globally ordered page
+    /// (User, Group, Device, EventSubscription; ascending ID within each type)
+    /// from one same-view snapshot. A zero limit or an out-of-range offset
+    /// returns the exact total and an empty page.
+    async fn query_scim_resources_page(
+        &self,
+        realm_id: &RealmId,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimResource>)>;
 }
 
 #[async_trait]

@@ -155,9 +155,8 @@ impl Store {
         self.hr_receipts.remove(realm);
         self.scim_users.delete_realm(realm);
         self.scim_groups.delete_realm(realm);
-        self.scim_devices.retain(|_, value| value.realm_id != realm);
-        self.scim_event_subscriptions
-            .retain(|_, value| value.realm_id != realm);
+        self.scim_devices.delete_realm(realm);
+        self.scim_event_subscriptions.delete_realm(realm);
         self.fedcm_identities
             .retain(|_, value| value.realm_id != realm);
         self.workload_identities

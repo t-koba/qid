@@ -234,9 +234,9 @@ struct Store {
     hr_receipts: HashMap<String, HashMap<String, crate::HrReceipt>>,
     scim_groups: scim::ScimRows<ScimGroup>,
     #[serde(default)]
-    scim_devices: HashMap<String, ScimDeviceRecord>,
+    scim_devices: scim::AuxScimRows<ScimDeviceRecord>,
     #[serde(default)]
-    scim_event_subscriptions: HashMap<String, ScimEventSubscriptionRecord>,
+    scim_event_subscriptions: scim::AuxScimRows<ScimEventSubscriptionRecord>,
     fedcm_identities: HashMap<String, FedCmIdentity>,
     #[serde(default)]
     ciam_consent_grants: HashMap<String, CiamConsentGrant>,

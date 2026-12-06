@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use serde::de::Error as _;
 
 use super::{
     insert::{InsertIdentity, InsertMap, insert_new_record},
@@ -6,7 +7,7 @@ use super::{
 };
 use crate::{
     ScimCreate, ScimCreateError, ScimGroupAttribute, ScimGroupFilter, ScimGroupSort,
-    ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator, ScimUserAttribute,
+    ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator, ScimResource, ScimUserAttribute,
     ScimUserFilter, ScimUserSort,
     scim_filter::{caseless_equality_key, caseless_sort_key, complex_values, matches_caseless},
     traits::AuxScimRow,
@@ -241,6 +242,123 @@ impl<T: IndexedScimRow> InsertMap<T> for ScimRows<T> {
     }
 }
 
+/// Persist only the rows; rebuild the per-realm ID-ordered index on load and
+/// update it with each write while holding the store lock.
+#[derive(Debug, Clone, Serialize)]
+#[serde(transparent)]
+pub(super) struct AuxScimRows<T> {
+    rows: HashMap<String, T>,
+    #[serde(skip)]
+    by_realm: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl<T> Default for AuxScimRows<T> {
+    fn default() -> Self {
+        Self {
+            rows: HashMap::new(),
+            by_realm: BTreeMap::new(),
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de> + AuxScimRow> Deserialize<'de> for AuxScimRows<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let rows = HashMap::<String, T>::deserialize(deserializer)?;
+        let mut by_realm: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (id, row) in &rows {
+            if id != row.identity().0 {
+                return Err(D::Error::custom(
+                    "SCIM auxiliary map key does not match record ID",
+                ));
+            }
+            by_realm
+                .entry(row.identity().1.to_owned())
+                .or_default()
+                .insert(id.clone());
+        }
+        Ok(Self { rows, by_realm })
+    }
+}
+
+impl<T: AuxScimRow> AuxScimRows<T> {
+    fn index_row(by_realm: &mut BTreeMap<String, BTreeSet<String>>, id: &str, row: &T) {
+        by_realm
+            .entry(row.identity().1.to_owned())
+            .or_default()
+            .insert(id.to_owned());
+    }
+
+    fn unindex_row(by_realm: &mut BTreeMap<String, BTreeSet<String>>, id: &str, row: &T) {
+        if let Some(ids) = by_realm.get_mut(row.identity().1) {
+            ids.remove(id);
+            if ids.is_empty() {
+                by_realm.remove(row.identity().1);
+            }
+        }
+    }
+
+    pub(super) fn contains_key(&self, id: &str) -> bool {
+        self.rows.contains_key(id)
+    }
+
+    pub(super) fn get(&self, id: &str) -> Option<&T> {
+        self.rows.get(id)
+    }
+
+    pub(super) fn insert_indexed(&mut self, id: String, row: T) {
+        if let Some(old) = self.rows.get(&id) {
+            let old_realm = old.identity().1.to_owned();
+            let new_realm = row.identity().1.to_owned();
+            if old_realm != new_realm
+                && let Some(ids) = self.by_realm.get_mut(&old_realm)
+            {
+                ids.remove(&id);
+                if ids.is_empty() {
+                    self.by_realm.remove(&old_realm);
+                }
+            }
+        }
+        Self::index_row(&mut self.by_realm, &id, &row);
+        self.rows.insert(id, row);
+    }
+
+    pub(super) fn remove(&mut self, id: &str) -> Option<T> {
+        let row = self.rows.remove(id)?;
+        Self::unindex_row(&mut self.by_realm, id, &row);
+        Some(row)
+    }
+
+    pub(super) fn delete_realm(&mut self, realm: &str) {
+        if let Some(ids) = self.by_realm.remove(realm) {
+            for id in ids {
+                self.rows.remove(&id);
+            }
+        }
+    }
+
+    /// Total covers the same realm; only the page is cloned in ID order.
+    pub(super) fn page(&self, realm: &str, offset: usize, limit: usize) -> (usize, Vec<T>)
+    where
+        T: Clone,
+    {
+        let Some(ids) = self.by_realm.get(realm) else {
+            return (0, Vec::new());
+        };
+        let total = ids.len();
+        if limit == 0 || offset >= total {
+            return (total, Vec::new());
+        }
+        (
+            total,
+            ids.iter()
+                .skip(offset)
+                .take(limit)
+                .map(|id| self.rows[id].clone())
+                .collect(),
+        )
+    }
+}
+
 // Undo only rows this batch inserted, while it still owns the store lock.
 fn rollback_scim_creates(store: &mut Store, users: &[String], groups: &[String]) {
     for id in users {
@@ -266,28 +384,6 @@ fn filtered_page<'a, T: Clone + 'a>(
         total += 1;
     }
     (total, page)
-}
-
-fn aux_scim_page<'a, T: AuxScimRow + 'a>(
-    rows: impl Iterator<Item = &'a T>,
-    realm: &RealmId,
-    offset: usize,
-    limit: usize,
-) -> (usize, Vec<T>) {
-    let rows = rows.filter(|row| row.identity().1 == realm.as_str());
-    if limit == 0 {
-        return (rows.count(), Vec::new());
-    }
-    let mut rows: Vec<_> = rows.collect();
-    let total = rows.len();
-    if offset >= total {
-        return (total, Vec::new());
-    }
-    rows.sort_unstable_by(|a, b| a.identity().0.cmp(b.identity().0));
-    (
-        total,
-        rows.into_iter().skip(offset).take(limit).cloned().collect(),
-    )
 }
 
 #[async_trait]
@@ -676,13 +772,17 @@ impl ScimRepository for FileRepository {
     }
 
     async fn create_scim_device(&self, device: &ScimDeviceRecord) -> QidResult<()> {
-        self.insert_id_if_absent(
-            |store| &mut store.scim_devices,
-            device.id.clone(),
-            device.clone(),
-            || "SCIM device ID already exists".to_string(),
-        )
-        .await
+        let mut store = self.store.write().await;
+        if store.scim_devices.contains_key(&device.id) {
+            return Err(QidError::Conflict {
+                message: "SCIM device ID already exists".to_string(),
+            });
+        }
+        store
+            .scim_devices
+            .insert_indexed(device.id.clone(), device.clone());
+        drop(store);
+        self.save().await
     }
 
     async fn upsert_scim_device(&self, device: &ScimDeviceRecord) -> QidResult<()> {
@@ -695,7 +795,9 @@ impl ScimRepository for FileRepository {
             &device.realm_id,
             || "SCIM device ID belongs to another realm".to_string(),
         )?;
-        store.scim_devices.insert(device.id.clone(), device.clone());
+        store
+            .scim_devices
+            .insert_indexed(device.id.clone(), device.clone());
         drop(store);
         self.save().await
     }
@@ -711,12 +813,7 @@ impl ScimRepository for FileRepository {
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimDeviceRecord>)> {
         let store = self.store.read().await;
-        Ok(aux_scim_page(
-            store.scim_devices.values(),
-            realm_id,
-            offset,
-            limit,
-        ))
+        Ok(store.scim_devices.page(realm_id.as_str(), offset, limit))
     }
 
     async fn delete_scim_device(&self, id: &str, realm: Option<&str>) -> QidResult<bool> {
@@ -744,13 +841,20 @@ impl ScimRepository for FileRepository {
         &self,
         subscription: &ScimEventSubscriptionRecord,
     ) -> QidResult<()> {
-        self.insert_id_if_absent(
-            |store| &mut store.scim_event_subscriptions,
-            subscription.id.clone(),
-            subscription.clone(),
-            || "SCIM event subscription ID already exists".to_string(),
-        )
-        .await
+        let mut store = self.store.write().await;
+        if store
+            .scim_event_subscriptions
+            .contains_key(&subscription.id)
+        {
+            return Err(QidError::Conflict {
+                message: "SCIM event subscription ID already exists".to_string(),
+            });
+        }
+        store
+            .scim_event_subscriptions
+            .insert_indexed(subscription.id.clone(), subscription.clone());
+        drop(store);
+        self.save().await
     }
 
     async fn upsert_scim_event_subscription(
@@ -768,7 +872,7 @@ impl ScimRepository for FileRepository {
         subscription.created_at = existing.map_or(subscription.created_at, |s| s.created_at);
         store
             .scim_event_subscriptions
-            .insert(subscription.id.clone(), subscription);
+            .insert_indexed(subscription.id.clone(), subscription);
         drop(store);
         self.save().await
     }
@@ -788,12 +892,9 @@ impl ScimRepository for FileRepository {
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimEventSubscriptionRecord>)> {
         let store = self.store.read().await;
-        Ok(aux_scim_page(
-            store.scim_event_subscriptions.values(),
-            realm_id,
-            offset,
-            limit,
-        ))
+        Ok(store
+            .scim_event_subscriptions
+            .page(realm_id.as_str(), offset, limit))
     }
 
     async fn delete_scim_event_subscription(
@@ -820,6 +921,114 @@ impl ScimRepository for FileRepository {
         self.mutate_aux_resource(id, mutation, |store| &mut store.scim_event_subscriptions)
             .await
     }
+
+    async fn query_scim_resources_page(
+        &self,
+        realm_id: &RealmId,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimResource>)> {
+        // One read guard is the same-view snapshot: totals and the page come
+        // from this guard, and only the requested page is cloned.
+        let store = self.store.read().await;
+        let realm = realm_id.as_str();
+        // Users/groups iterate their already ID-ordered maps while filtering
+        // the realm, counting without materializing any rows.
+        let user_total = store
+            .scim_users
+            .values()
+            .filter(|user| user.realm_id == realm)
+            .count();
+        let group_total = store
+            .scim_groups
+            .values()
+            .filter(|group| group.realm_id == realm)
+            .count();
+        // Auxiliary totals reuse the ID-ordered index without cloning rows.
+        let device_total = store.scim_devices.page(realm, 0, 0).0;
+        let subscription_total = store.scim_event_subscriptions.page(realm, 0, 0).0;
+        let total = user_total
+            .saturating_add(group_total)
+            .saturating_add(device_total)
+            .saturating_add(subscription_total);
+        if limit == 0 || offset >= total {
+            return Ok((total, Vec::new()));
+        }
+        let mut remaining_offset = offset;
+        let mut remaining_limit = limit;
+        let mut page = Vec::new();
+        if remaining_limit > 0 {
+            if remaining_offset < user_total {
+                let local_offset = remaining_offset;
+                remaining_offset = 0;
+                let local_limit = (user_total - local_offset).min(remaining_limit);
+                page.extend(
+                    store
+                        .scim_users
+                        .values()
+                        .filter(|user| user.realm_id == realm)
+                        .skip(local_offset)
+                        .take(local_limit)
+                        .cloned()
+                        .map(ScimResource::User),
+                );
+                remaining_limit -= local_limit;
+            } else {
+                remaining_offset -= user_total;
+            }
+        }
+        if remaining_limit > 0 {
+            if remaining_offset < group_total {
+                let local_offset = remaining_offset;
+                remaining_offset = 0;
+                let local_limit = (group_total - local_offset).min(remaining_limit);
+                page.extend(
+                    store
+                        .scim_groups
+                        .values()
+                        .filter(|group| group.realm_id == realm)
+                        .skip(local_offset)
+                        .take(local_limit)
+                        .cloned()
+                        .map(ScimResource::Group),
+                );
+                remaining_limit -= local_limit;
+            } else {
+                remaining_offset -= group_total;
+            }
+        }
+        if remaining_limit > 0 {
+            if remaining_offset < device_total {
+                let local_offset = remaining_offset;
+                remaining_offset = 0;
+                let local_limit = (device_total - local_offset).min(remaining_limit);
+                page.extend(
+                    store
+                        .scim_devices
+                        .page(realm, local_offset, local_limit)
+                        .1
+                        .into_iter()
+                        .map(ScimResource::Device),
+                );
+                remaining_limit -= local_limit;
+            } else {
+                remaining_offset -= device_total;
+            }
+        }
+        if remaining_limit > 0 && remaining_offset < subscription_total {
+            let local_offset = remaining_offset;
+            let local_limit = (subscription_total - local_offset).min(remaining_limit);
+            page.extend(
+                store
+                    .scim_event_subscriptions
+                    .page(realm, local_offset, local_limit)
+                    .1
+                    .into_iter()
+                    .map(ScimResource::EventSubscription),
+            );
+        }
+        Ok((total, page))
+    }
 }
 
 impl FileRepository {
@@ -827,28 +1036,32 @@ impl FileRepository {
         &self,
         id: &str,
         mutation: ScimMutator<'_, T>,
-        resources: fn(&mut Store) -> &mut HashMap<String, T>,
+        resources: fn(&mut Store) -> &mut AuxScimRows<T>,
     ) -> QidResult<Option<ScimMutationResult<T>>> {
         let mut store = self.store.write().await;
-        let std::collections::hash_map::Entry::Occupied(mut row) =
-            resources(&mut store).entry(id.into())
-        else {
+        let Some(current) = resources(&mut store).get(id).cloned() else {
             return Ok(None);
         };
-        let resource = match mutation(row.get())? {
+        let resource = match mutation(&current)? {
             ScimMutation::Reject => return Ok(None),
             ScimMutation::Unchanged => {
                 return Ok(Some(ScimMutationResult {
-                    resource: row.get().clone(),
+                    resource: current,
                     changed: false,
                 }));
             }
             ScimMutation::Replace(replacement) => {
-                row.get().validate_replacement(&replacement)?;
-                row.insert(replacement.clone());
+                current.validate_replacement(&replacement)?;
+                resources(&mut store).insert_indexed(id.to_owned(), replacement.clone());
                 replacement
             }
-            ScimMutation::Delete => row.remove(),
+            ScimMutation::Delete => {
+                resources(&mut store)
+                    .remove(id)
+                    .ok_or_else(|| QidError::Internal {
+                        message: "SCIM row disappeared".into(),
+                    })?
+            }
         };
         drop(store);
         self.save().await?;
@@ -908,5 +1121,356 @@ impl FileRepository {
             resource,
             changed: true,
         }))
+    }
+}
+
+#[cfg(test)]
+mod aux_page_tests {
+    use super::super::persistence_tests::TestFile;
+    use super::*;
+    use crate::{RealmRepository, ScimRepository};
+
+    fn device(id: &str, realm: &str) -> ScimDeviceRecord {
+        ScimDeviceRecord {
+            id: id.to_owned(),
+            realm_id: realm.to_owned(),
+            active: true,
+            external_id: None,
+            display_name: Some(format!("dev-{id}")),
+            mud_url: None,
+            manufacturer: None,
+            model: None,
+            os: None,
+            os_version: None,
+            last_seen: None,
+        }
+    }
+
+    fn subscription(id: &str, realm: &str, created_at: u64) -> ScimEventSubscriptionRecord {
+        ScimEventSubscriptionRecord {
+            id: id.to_owned(),
+            realm_id: realm.to_owned(),
+            callback_url: "https://example.com/hook".to_owned(),
+            event_types: vec!["urn:ietf:params:scim:event:create".to_owned()],
+            enabled: true,
+            created_at,
+        }
+    }
+
+    #[tokio::test]
+    async fn aux_pages_are_id_ordered_with_total_and_realm_isolation() {
+        let (_file, repo) = TestFile::new().await;
+        let a: RealmId = "realm-a".into();
+        let b: RealmId = "realm-b".into();
+        for id in ["d3", "d1", "d2"] {
+            repo.create_scim_device(&device(id, "realm-a"))
+                .await
+                .unwrap();
+        }
+        for id in ["e2", "e1"] {
+            repo.create_scim_device(&device(id, "realm-b"))
+                .await
+                .unwrap();
+        }
+        for (id, created_at) in [("s3", 3), ("s1", 1), ("s2", 2)] {
+            repo.create_scim_event_subscription(&subscription(id, "realm-a", created_at))
+                .await
+                .unwrap();
+        }
+        repo.create_scim_event_subscription(&subscription("t1", "realm-b", 9))
+            .await
+            .unwrap();
+
+        let (total, page) = repo.list_scim_devices_page(&a, 0, 10).await.unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(
+            page.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["d1", "d2", "d3"]
+        );
+        let (total, first) = repo.list_scim_devices_page(&a, 0, 2).await.unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(
+            first.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["d1", "d2"]
+        );
+        let (total, second) = repo.list_scim_devices_page(&a, 2, 2).await.unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(
+            second.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["d3"]
+        );
+        let (total, empty) = repo.list_scim_devices_page(&a, 3, 2).await.unwrap();
+        assert_eq!((total, empty.len()), (3, 0));
+        let (total, empty) = repo.list_scim_devices_page(&a, 0, 0).await.unwrap();
+        assert_eq!((total, empty.len()), (3, 0));
+
+        let (total, page) = repo.list_scim_devices_page(&b, 0, 10).await.unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(
+            page.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["e1", "e2"]
+        );
+
+        let (total, page) = repo
+            .list_scim_event_subscriptions_page(&a, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(
+            page.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["s1", "s2", "s3"]
+        );
+        let (total, page) = repo
+            .list_scim_event_subscriptions_page(&a, 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(
+            page.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["s2"]
+        );
+        let (total, page) = repo
+            .list_scim_event_subscriptions_page(&b, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(page[0].id, "t1");
+        let (total, page) = repo
+            .list_scim_event_subscriptions_page(&"missing".into(), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!((total, page.len()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn aux_mutation_and_delete_update_index() {
+        let (_file, repo) = TestFile::new().await;
+        let realm: RealmId = "realm-a".into();
+        for id in ["d1", "d2", "d3"] {
+            repo.create_scim_device(&device(id, "realm-a"))
+                .await
+                .unwrap();
+        }
+        for (id, created_at) in [("s1", 1), ("s2", 2)] {
+            repo.create_scim_event_subscription(&subscription(id, "realm-a", created_at))
+                .await
+                .unwrap();
+        }
+
+        let mut replacement = device("d2", "realm-a");
+        replacement.display_name = Some("renamed".to_owned());
+        let result = repo
+            .mutate_scim_device(
+                "d2",
+                Box::new(move |_| Ok(ScimMutation::Replace(replacement))),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.changed);
+        assert_eq!(result.resource.display_name.as_deref(), Some("renamed"));
+        let (total, page) = repo.list_scim_devices_page(&realm, 0, 10).await.unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(
+            page.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["d1", "d2", "d3"]
+        );
+
+        let deleted = repo
+            .mutate_scim_device("d1", Box::new(|_| Ok(ScimMutation::Delete)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(deleted.changed);
+        assert_eq!(deleted.resource.id, "d1");
+        let (total, page) = repo.list_scim_devices_page(&realm, 0, 10).await.unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(
+            page.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["d2", "d3"]
+        );
+
+        assert!(
+            repo.delete_scim_device("d3", Some("realm-a"))
+                .await
+                .unwrap()
+        );
+        let (total, page) = repo.list_scim_devices_page(&realm, 0, 10).await.unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(page[0].id, "d2");
+
+        let mut upserted = device("d2", "realm-a");
+        upserted.display_name = Some("upserted".to_owned());
+        repo.upsert_scim_device(&upserted).await.unwrap();
+        let (total, page) = repo.list_scim_devices_page(&realm, 0, 10).await.unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(page[0].display_name.as_deref(), Some("upserted"));
+        let fresh = device("d9", "realm-a");
+        repo.upsert_scim_device(&fresh).await.unwrap();
+        let (total, page) = repo.list_scim_devices_page(&realm, 0, 10).await.unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(
+            page.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["d2", "d9"]
+        );
+
+        let mut updated = subscription("s1", "realm-a", 1);
+        updated.callback_url = "https://example.com/changed".to_owned();
+        let result = repo
+            .mutate_scim_event_subscription(
+                "s1",
+                Box::new(move |_| Ok(ScimMutation::Replace(updated))),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.changed);
+        assert_eq!(result.resource.callback_url, "https://example.com/changed");
+        let mut upserted_sub = subscription("s1", "realm-a", 99);
+        upserted_sub.callback_url = "https://example.com/upserted".to_owned();
+        repo.upsert_scim_event_subscription(&upserted_sub)
+            .await
+            .unwrap();
+        let stored = repo
+            .get_scim_event_subscription("s1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.created_at, 1);
+        assert_eq!(stored.callback_url, "https://example.com/upserted");
+        assert!(
+            repo.delete_scim_event_subscription("s2", Some("realm-a"))
+                .await
+                .unwrap()
+        );
+        let (total, page) = repo
+            .list_scim_event_subscriptions_page(&realm, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(page[0].id, "s1");
+    }
+
+    #[test]
+    fn aux_index_rejects_mismatched_persisted_ids() {
+        let value = serde_json::json!({
+            "map-id": serde_json::to_value(device("record-id", "realm-a")).unwrap()
+        });
+        assert!(serde_json::from_value::<AuxScimRows<ScimDeviceRecord>>(value).is_err());
+    }
+
+    #[tokio::test]
+    async fn aux_index_survives_reopen_realm_delete_and_json_shape() {
+        let (file, repo) = TestFile::new().await;
+        repo.create_realm(
+            &"tenant".into(),
+            &"realm-a".into(),
+            "https://issuer-a.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+        repo.create_realm(
+            &"tenant".into(),
+            &"realm-b".into(),
+            "https://issuer-b.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+        for id in ["d2", "d1"] {
+            repo.create_scim_device(&device(id, "realm-a"))
+                .await
+                .unwrap();
+        }
+        repo.create_scim_device(&device("e1", "realm-b"))
+            .await
+            .unwrap();
+        repo.create_scim_event_subscription(&subscription("s2", "realm-a", 2))
+            .await
+            .unwrap();
+        repo.create_scim_event_subscription(&subscription("s1", "realm-a", 1))
+            .await
+            .unwrap();
+
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file.0).unwrap()).unwrap();
+        assert!(persisted["scim_devices"]["d1"].is_object());
+        assert!(persisted["scim_devices"]["d2"].is_object());
+        assert!(persisted["scim_event_subscriptions"]["s1"].is_object());
+
+        drop(repo);
+        let repo = file.reopen().await;
+        let (total, page) = repo
+            .list_scim_devices_page(&"realm-a".into(), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(
+            page.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["d1", "d2"]
+        );
+        let (total, page) = repo
+            .list_scim_event_subscriptions_page(&"realm-a".into(), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(
+            page.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["s1", "s2"]
+        );
+
+        repo.upsert_scim_device(&device("d3", "realm-a"))
+            .await
+            .unwrap();
+        let (total, _) = repo
+            .list_scim_devices_page(&"realm-a".into(), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(total, 3);
+        drop(repo);
+        let repo = file.reopen().await;
+        let (total, page) = repo
+            .list_scim_devices_page(&"realm-a".into(), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(
+            page.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["d1", "d2", "d3"]
+        );
+
+        repo.delete_realm(&"realm-a".into(), &"tenant".into())
+            .await
+            .unwrap();
+        let (total, page) = repo
+            .list_scim_devices_page(&"realm-a".into(), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!((total, page.len()), (0, 0));
+        let (total, page) = repo
+            .list_scim_event_subscriptions_page(&"realm-a".into(), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!((total, page.len()), (0, 0));
+        let (total, page) = repo
+            .list_scim_devices_page(&"realm-b".into(), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(page[0].id, "e1");
+        drop(repo);
+        let repo = file.reopen().await;
+        let (total, _) = repo
+            .list_scim_devices_page(&"realm-a".into(), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(total, 0);
+        let (total, page) = repo
+            .list_scim_devices_page(&"realm-b".into(), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(page[0].id, "e1");
     }
 }

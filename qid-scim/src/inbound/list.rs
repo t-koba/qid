@@ -8,9 +8,11 @@ use qid_core::{
     error::{QidError, QidResult},
     state::SharedState,
     util::urn_lexically_eq,
+    web::deserialize_preserved_value,
 };
 use qid_storage::{Repository, ScimGroupSort, ScimUserSort};
-use serde::{Deserialize, Deserializer, de::IgnoredAny};
+use serde::{Deserialize, Deserializer, de};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 const SEARCH_REQUEST_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:SearchRequest";
@@ -23,7 +25,7 @@ pub(crate) struct SortQuery {
     sort_order: Option<String>,
     // Ignore unrelated query parameters without silently accepting malformed sort keys.
     #[serde(flatten)]
-    other: BTreeMap<String, IgnoredAny>,
+    other: BTreeMap<String, de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -73,9 +75,9 @@ pub(crate) struct SearchRequest {
     sort_by: Option<String>,
     #[serde(default, deserialize_with = "present")]
     sort_order: Option<String>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "json_page_integer")]
     start_index: Option<usize>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "json_page_integer")]
     count: Option<usize>,
 }
 
@@ -84,6 +86,31 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     value: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(value).map(Some)
+}
+
+pub(super) fn query_page_integer<'de, D: Deserializer<'de>>(
+    value: D,
+) -> Result<Option<usize>, D::Error> {
+    parse_page_integer(&String::deserialize(value)?)
+}
+
+fn json_page_integer<'de, D: Deserializer<'de>>(value: D) -> Result<Option<usize>, D::Error> {
+    let Value::Number(number) = deserialize_preserved_value(value)? else {
+        return Err(de::Error::custom("expected a pagination integer"));
+    };
+    parse_page_integer(number.as_str())
+}
+
+fn parse_page_integer<E: de::Error>(value: &str) -> Result<Option<usize>, E> {
+    // RFC 7644 §3.4.2.4: negatives are equivalent to zero (which selects
+    // the first result for startIndex). Their magnitude need not fit in usize.
+    if let Some(digits) = value.strip_prefix('-')
+        && !digits.is_empty()
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Ok(Some(0));
+    }
+    value.parse().map(Some).map_err(E::custom)
 }
 
 impl SearchRequest {
@@ -247,7 +274,7 @@ impl Pagination {
         })
     }
 
-    pub fn response(self, total: usize, resources: Vec<serde_json::Value>) -> Response {
+    pub fn response(self, total: usize, resources: Vec<Value>) -> Response {
         let mut body = serde_json::json!({
             "schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"],
             "totalResults": total,

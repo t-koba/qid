@@ -167,9 +167,14 @@ pub(crate) struct ListQuery {
     pub(crate) realm: String,
     /// RFC 7644 §3.4.2.4: `startIndex` is the contract; the former
     /// snake-case spelling stays accepted so no client is silently re-paged.
-    #[serde(default, rename = "startIndex", alias = "start_index")]
+    #[serde(
+        default,
+        rename = "startIndex",
+        alias = "start_index",
+        deserialize_with = "list::query_page_integer"
+    )]
     pub(crate) start_index: Option<usize>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "list::query_page_integer")]
     pub(crate) count: Option<usize>,
     #[serde(default)]
     pub(crate) filter: Option<String>,

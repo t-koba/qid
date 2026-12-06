@@ -10071,6 +10071,27 @@ async fn scim_start_index_wire_name_pages_users_and_groups() {
             "{resource} page two must differ from page one"
         );
 
+        for start_index in ["0", "-2", "-18446744073709551616"] {
+            let page = get_json(
+                &app,
+                &format!("/scim/v2/{resource}?realm=corp&startIndex={start_index}&count=1"),
+                None,
+            )
+            .await;
+            assert_eq!(page, first, "{resource}: startIndex={start_index}");
+        }
+        let empty = get_json(
+            &app,
+            &format!("/scim/v2/{resource}?realm=corp&startIndex=2&count=-1"),
+            None,
+        )
+        .await;
+        assert_eq!(empty["startIndex"], 2);
+        assert_eq!(empty["totalResults"], 2);
+        assert_eq!(empty["itemsPerPage"], 0);
+        assert_eq!(empty["Resources"], serde_json::json!([]));
+        assert!(empty.get("nextCursor").is_none());
+
         // A cursor still takes precedence over the index.
         let cursor = first["nextCursor"].as_str().unwrap().to_string();
         let paged = get_json(
@@ -10083,6 +10104,9 @@ async fn scim_start_index_wire_name_pages_users_and_groups() {
         assert_eq!(paged["Resources"], second["Resources"]);
 
         for malformed in [
+            "startIndex=invalid",
+            "count=-1.5",
+            "count=-",
             "startIndex[]=2",
             "start_index[]=2",
             "count[]=1",
@@ -10164,6 +10188,27 @@ async fn assert_search_pages(app: &Router, resource: &str, filter: &str) {
     let indexed = post_search(app, &path, filtered.to_string()).await;
     assert_eq!(indexed.status(), StatusCode::OK);
     assert_eq!(response_json(indexed).await, second);
+    for start_index in [0, -2, -18446744073709551616_i128] {
+        filtered["startIndex"] = json!(start_index);
+        let page = post_search(app, &path, filtered.to_string()).await;
+        assert_eq!(page.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(page).await,
+            first,
+            "{resource}: startIndex={start_index}"
+        );
+    }
+    filtered["startIndex"] = json!(2);
+    filtered["count"] = json!(-1);
+    let empty = post_search(app, &path, filtered.to_string()).await;
+    assert_eq!(empty.status(), StatusCode::OK);
+    let empty = response_json(empty).await;
+    assert_eq!(empty["startIndex"], 2);
+    assert_eq!(empty["totalResults"], 2);
+    assert_eq!(empty["itemsPerPage"], 0);
+    assert_eq!(empty["Resources"], json!([]));
+    assert!(empty.get("nextCursor").is_none());
+
     // The cursor's index and count take precedence over those in the body.
     filtered["startIndex"] = json!(1);
     filtered["count"] = json!(0);
@@ -10216,7 +10261,9 @@ async fn assert_search_pages(app: &Router, resource: &str, filter: &str) {
         ("excludedAttributes", json!([null])),
         ("start_index", json!(2)),
         ("startIndex", json!("2")),
-        ("count", json!(-1)),
+        ("count", json!(-1.0)),
+        ("count", json!(null)),
+        ("count", json!({})),
         ("filter", json!(null)),
         (
             "filter",

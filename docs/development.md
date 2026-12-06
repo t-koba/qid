@@ -128,6 +128,49 @@ cargo test -p qid-saml --locked -- --test-threads=1
 cargo test -p qid-storage --test sql_repository --locked -- --test-threads=1
 ```
 
+### SCIM interop smoke (scim2-tester 0.6.6, Users and Groups only)
+
+`qid-scim/tests/scim_interop.rs` (ignored) serves the real `qid-scim` routes
+on an ephemeral `127.0.0.1` port with a disposable `FileRepository`, then
+drives them with the pinned `scim2-tester==0.6.6` runner in
+`qid-scim/tests/scim_interop/run.py` (`check_server` with fixed seed
+`20261206`, `resource_types=["User", "Group"]`,
+`include_tags={"discovery", "crud"}` through the documented `httpx2`
+`SyncSCIMClient` engine. It prints each result, fails on any
+`Outcome.FAILED`, and requires at least one `Outcome.PASSED`. The ignored Rust
+test always shuts the server down and removes the store directory, even when
+the tester fails. CI uses Python 3.12. Each run uploads the transitive
+closure and declared license metadata as the CI
+`scim-interop-closure-<run>-<attempt>` artifact; see
+`qid-scim/tests/scim_interop/CLOSURE.md` for the direct pins and transitive
+closure status.
+
+This fixture exercises the SCIM protocol routes with a test-provided realm
+context, not qidd auth: requests carry no Bearer token, so the
+sender-constrained resource-server checks in `qidd` do not run here. It
+claims nothing about Device reverse groups, EndpointApp, auxiliary filters,
+sorting, or PostgreSQL-backed SCIM (the store is file-backed only).
+
+Run it with Python 3.12 and an isolated environment:
+
+```sh
+python3 -m venv /tmp/qid-scim-interop-venv
+/tmp/qid-scim-interop-venv/bin/python -m pip install \
+  -r qid-scim/tests/scim_interop/requirements.txt
+bash ./scripts/check-rust-test-selection.sh pinned_scim2_tester_users_groups_smoke \
+  -p qid-scim --locked --offline --test scim_interop pinned_scim2_tester_users_groups_smoke
+QID_PYTHON=/tmp/qid-scim-interop-venv/bin/python \
+  cargo test -p qid-scim --locked --offline --test scim_interop \
+  pinned_scim2_tester_users_groups_smoke -- --ignored --exact --nocapture
+```
+
+`QID_PYTHON` overrides the `python3` used to launch the runner. For a manual
+run against a fixture server, pass the base URL directly:
+
+```sh
+QID_SCIM_BASE_URL=http://127.0.0.1:<port>/scim/v2 python3 qid-scim/tests/scim_interop/run.py
+```
+
 ## Formatting, Linting, Docs
 
 ```sh

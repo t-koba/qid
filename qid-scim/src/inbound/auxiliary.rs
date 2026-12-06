@@ -342,10 +342,8 @@ impl AuxiliaryResource for ScimEventSubscriptionRecord {
     }
 
     fn apply(&mut self, path: &str, op: Op, value: Option<Value>) -> WriteResult<()> {
-        let path = path
-            .strip_prefix(QID_EVENT_SUBSCRIPTION_SCHEMA)
-            .and_then(|suffix| suffix.strip_prefix(':'))
-            .unwrap_or(path);
+        let path =
+            patch_path::qualified_attribute(path, QID_EVENT_SUBSCRIPTION_SCHEMA).unwrap_or(path);
         check_read_only::<Self>(path)?;
         match patch_path::canonical(path, Self::ATTRIBUTES) {
             Some("callback") => self.callback_url = required(value, "callback")?,

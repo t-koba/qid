@@ -306,27 +306,44 @@ async fn exercise_subscription_updates(app: &Router) {
         {"op": "replace", "value": {"ENABLED": false, "callback": "https://events.example.com/patched"}},
         {"op": "replace", "path": "eventTypes", "value": ["user.updated", "group.created"]}
     ]))).await;
-    assert_ne!(
-        assert_canonical(app, SUB, status, response, &body).await,
-        tag
-    );
+    let mut next_tag = assert_canonical(app, SUB, status, response, &body).await;
+    assert_ne!(next_tag, tag);
     assert_eq!(body["createdAt"], before["createdAt"]);
     assert_eq!(body["eventTypes"], json!(["user.updated", "group.created"]));
     assert_eq!(body["callback"], "https://events.example.com/patched");
     assert_eq!(body["enabled"], false);
 
-    let (status, _, body) = request(
-        app,
-        Method::PATCH,
-        SUB,
-        "corp",
-        None,
-        patch(json!([{"op": "remove", "path": "enabled"}])),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["enabled"], true);
-    assert_eq!(body["eventTypes"], json!(["user.updated", "group.created"]));
+    let schema = qid_scim::QID_EVENT_SUBSCRIPTION_SCHEMA;
+    for (operation, enabled) in [
+        (json!({"op": "remove", "path": "enabled"}), true),
+        (
+            json!({"op": "replace", "path": format!("{schema}:enabled"), "value": false}),
+            false,
+        ),
+        (
+            json!({
+                "op": "replace",
+                "path": "hTtPs://github.com/t-koba/qid/scim/ScHeMaS/eVeNtSuBsCrIpTiOn:eNaBlEd",
+                "value": true,
+            }),
+            true,
+        ),
+    ] {
+        let (status, response, body) = request(
+            app,
+            Method::PATCH,
+            SUB,
+            "corp",
+            Some(&next_tag),
+            patch(json!([operation])),
+        )
+        .await;
+        let tag = assert_canonical(app, SUB, status, response, &body).await;
+        assert_ne!(tag, next_tag);
+        assert_eq!(body["enabled"], enabled);
+        assert_eq!(body["eventTypes"], json!(["user.updated", "group.created"]));
+        next_tag = tag;
+    }
 }
 
 async fn assert_write_rejections(

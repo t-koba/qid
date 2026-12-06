@@ -3169,28 +3169,6 @@ async fn realm_request(
         .unwrap()
 }
 
-/// The advertised wire payload for a stored device or subscription record.
-/// The fixture keeps the stored-record shape, so the request body is derived
-/// from the names the schema discovery advertises.
-fn advertised_body(resource: &str, stored: &serde_json::Value) -> serde_json::Value {
-    let mut body = serde_json::json!({"id": stored["id"], "realm": stored["realm_id"]});
-    if resource == "Devices" {
-        body["displayName"] = stored["display_name"].clone();
-        body[DEVICE_EXTENSION_SCHEMA] = serde_json::json!({
-            "manufacturer": stored["manufacturer"],
-            "model": stored["model"],
-            "os": stored["os"],
-            "osVersion": stored["os_version"],
-            "lastSeen": stored["last_seen"],
-        });
-    } else {
-        body["callback"] = stored["callback_url"].clone();
-        body["eventTypes"] = stored["event_types"].clone();
-        body["enabled"] = stored["enabled"].clone();
-    }
-    body
-}
-
 async fn stored_resource<R: Repository>(repo: &R, resource: &str) -> serde_json::Value {
     if resource == "Devices" {
         serde_json::to_value(repo.get_scim_device("shared-id").await.unwrap().unwrap()).unwrap()
@@ -3205,7 +3183,9 @@ async fn stored_resource<R: Repository>(repo: &R, resource: &str) -> serde_json:
     }
 }
 
-async fn assert_realm_upsert_contract<R: Repository>(repo: Arc<R>) {
+async fn assert_auxiliary_create_only_contract<R: Repository>(repo: Arc<R>) {
+    use serde_json::{Value, json};
+
     for realm in ["corp", "other"] {
         repo.create_realm(
             &"tenant".into(),
@@ -3217,67 +3197,56 @@ async fn assert_realm_upsert_contract<R: Repository>(repo: Arc<R>) {
         .unwrap();
     }
     let app = test_app(repo.clone());
-    let cases: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/upserts.json")).unwrap();
-    for case in cases.as_array().unwrap() {
-        let resource = case["resource"].as_str().unwrap();
-        let initial = advertised_body(resource, &case["initial"]);
-        let mut changed = advertised_body(resource, &case["changed"]);
+    for (resource, error_resource, mut initial, mut changed) in [
+        (
+            "Devices",
+            "Device",
+            json!({"displayName":"Original device", DEVICE_EXTENSION_SCHEMA:{"osVersion":"1"}}),
+            json!({"displayName":"Changed device", DEVICE_EXTENSION_SCHEMA:{"osVersion":"2"}}),
+        ),
+        (
+            "EventSubscriptions",
+            "EventSubscription",
+            json!({"callback":"https://events.example.com/original","eventTypes":["user.created"]}),
+            json!({"callback":"https://events.example.com/changed","eventTypes":["user.deleted"],"enabled":false}),
+        ),
+    ] {
+        initial["id"] = "shared-id".into();
+        initial["realm"] = "other".into();
         let response = realm_request(&app, Method::POST, resource, "corp", initial).await;
         assert_eq!(response.status(), StatusCode::CREATED);
+        let etag = response.headers()[ETAG].to_str().unwrap().to_owned();
+        let created = response_json(response).await;
+        assert_eq!(created["id"], "shared-id");
+        assert_eq!(created["meta"]["version"], etag);
         let incumbent = stored_resource(repo.as_ref(), resource).await;
         assert_eq!(incumbent["realm_id"], "corp");
-        // A body claiming the incumbent realm must not override the other context.
-        changed["realm"] = "corp".into();
-        let response = realm_request(&app, Method::POST, resource, "other", changed.clone()).await;
-        let error_resource = if resource == "Devices" {
-            "Device"
-        } else {
-            "EventSubscription"
-        };
-        assert_scim_uniqueness_conflict(
-            response,
-            &format!("SCIM {error_resource} identifier already exists"),
-        )
-        .await;
-        assert_eq!(stored_resource(repo.as_ref(), resource).await, incumbent);
-        let path = format!("{resource}/shared-id");
-        let response =
-            realm_request(&app, Method::GET, &path, "other", serde_json::Value::Null).await;
-        assert_scim_not_found_response(response, "shared-id").await;
-        let response = realm_request(
-            &app,
-            Method::DELETE,
-            &path,
-            "other",
-            serde_json::Value::Null,
-        )
-        .await;
-        assert_scim_not_found_response(response, "shared-id").await;
-        assert_eq!(stored_resource(repo.as_ref(), resource).await, incumbent);
-        for method in [Method::GET, Method::DELETE] {
-            let missing_path = format!("{resource}/missing-id");
+
+        changed["id"] = "shared-id".into();
+        for (realm, body_realm) in [("corp", "other"), ("other", "corp")] {
+            changed["realm"] = body_realm.into();
             let response =
-                realm_request(&app, method, &missing_path, "corp", serde_json::Value::Null).await;
+                realm_request(&app, Method::POST, resource, realm, changed.clone()).await;
+            assert_scim_uniqueness_conflict(
+                response,
+                &format!("SCIM {error_resource} identifier already exists"),
+            )
+            .await;
+            assert_eq!(stored_resource(repo.as_ref(), resource).await, incumbent);
+        }
+
+        let path = format!("{resource}/shared-id");
+        for method in [Method::GET, Method::DELETE] {
+            let response = realm_request(&app, method.clone(), &path, "other", Value::Null).await;
+            assert_scim_not_found_response(response, "shared-id").await;
+            let missing_path = format!("{resource}/missing-id");
+            let response = realm_request(&app, method, &missing_path, "corp", Value::Null).await;
             assert_scim_not_found_response(response, "missing-id").await;
         }
-        let response =
-            realm_request(&app, Method::GET, &path, "corp", serde_json::Value::Null).await;
+        let response = realm_request(&app, Method::GET, &path, "corp", Value::Null).await;
         assert_eq!(response.status(), StatusCode::OK);
-        // Same-realm POST remains an intentional update, even with a spoofed body realm.
-        changed["realm"] = "other".into();
-        let response = realm_request(&app, Method::POST, resource, "corp", changed.clone()).await;
-        assert_eq!(response.status(), StatusCode::CREATED);
-        let updated = stored_resource(repo.as_ref(), resource).await;
-        assert_ne!(updated, incumbent);
-        for (key, value) in case["changed"].as_object().unwrap() {
-            if key != "created_at" {
-                assert_eq!(&updated[key], value, "{resource}.{key}");
-            }
-        }
-        // An identical same-realm upsert is still successful (not a no-op conflict).
-        let response = realm_request(&app, Method::POST, resource, "corp", changed).await;
-        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.headers()[ETAG], etag);
+        assert_eq!(response_json(response).await, created);
     }
 }
 
@@ -3621,16 +3590,16 @@ async fn sqlite_write_backend_failures_use_redacted_scim_errors() {
 }
 
 #[tokio::test]
-async fn file_scim_upserts_preserve_realm_ownership() {
+async fn file_scim_auxiliary_posts_are_create_only() {
     let (_, repo, path) = setup_with_store().await;
-    assert_realm_upsert_contract(repo).await;
+    assert_auxiliary_create_only_contract(repo).await;
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 #[tokio::test]
-async fn sql_scim_upserts_preserve_realm_ownership() {
+async fn sqlite_scim_auxiliary_posts_are_create_only() {
     let fixture = SqliteTestDb::setup().await;
-    assert_realm_upsert_contract(fixture.repo.clone()).await;
+    assert_auxiliary_create_only_contract(fixture.repo.clone()).await;
     fixture.cleanup().await;
 }
 
@@ -9279,8 +9248,23 @@ async fn assert_auxiliary_delete_if_match(
     let created = response_json(create_response).await;
     let id = created["id"].as_str().unwrap().to_owned();
 
+    // Recreate the ID with new attributes so the original ETag is stale.
+    let deleted = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("{collection}/{id}"))
+                .header(IF_MATCH, &old_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+
     updated["id"] = serde_json::json!(id);
-    let update_response = app
+    let recreated = app
         .clone()
         .oneshot(
             Request::builder()
@@ -9292,8 +9276,8 @@ async fn assert_auxiliary_delete_if_match(
         )
         .await
         .unwrap();
-    assert_eq!(update_response.status(), StatusCode::CREATED);
-    let current_etag = update_response.headers()[ETAG].to_str().unwrap().to_owned();
+    assert_eq!(recreated.status(), StatusCode::CREATED);
+    let current_etag = recreated.headers()[ETAG].to_str().unwrap().to_owned();
     assert_ne!(current_etag, old_etag);
 
     let stale_delete = app

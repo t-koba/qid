@@ -652,6 +652,16 @@ impl ScimRepository for FileRepository {
             .await
     }
 
+    async fn create_scim_device(&self, device: &ScimDeviceRecord) -> QidResult<()> {
+        self.insert_id_if_absent(
+            |store| &mut store.scim_devices,
+            device.id.clone(),
+            device.clone(),
+            || "SCIM device ID already exists".to_string(),
+        )
+        .await
+    }
+
     async fn upsert_scim_device(&self, device: &ScimDeviceRecord) -> QidResult<()> {
         let mut store = self.store.write().await;
         crate::ownership::ensure_same_binding(
@@ -719,6 +729,19 @@ impl ScimRepository for FileRepository {
         } else {
             Ok(ScimDeleteOutcome::NotFound)
         }
+    }
+
+    async fn create_scim_event_subscription(
+        &self,
+        subscription: &ScimEventSubscriptionRecord,
+    ) -> QidResult<()> {
+        self.insert_id_if_absent(
+            |store| &mut store.scim_event_subscriptions,
+            subscription.id.clone(),
+            subscription.clone(),
+            || "SCIM event subscription ID already exists".to_string(),
+        )
+        .await
     }
 
     async fn upsert_scim_event_subscription(

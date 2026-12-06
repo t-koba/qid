@@ -299,7 +299,7 @@ async fn create_device<R: Repository>(
     };
     if let Err(error) = state
         .repo
-        .upsert_scim_device(&device_to_record(&device))
+        .create_scim_device(&device_to_record(&device))
         .await
     {
         return inbound::scim_create_error(error, "Device");
@@ -478,7 +478,7 @@ async fn create_event_subscription<R: Repository>(
     };
     if let Err(error) = state
         .repo
-        .upsert_scim_event_subscription(&event_subscription_to_record(&sub))
+        .create_scim_event_subscription(&event_subscription_to_record(&sub))
         .await
     {
         return inbound::scim_create_error(error, "EventSubscription");

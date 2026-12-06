@@ -794,6 +794,9 @@ pub trait ScimRepository: Send + Sync + 'static {
         id: &str,
         mutation: ScimMutator<'_, ScimGroup>,
     ) -> QidResult<Option<ScimMutationResult<ScimGroup>>>;
+    /// Atomically insert a new device. An existing ID in any realm returns
+    /// `QidError::Conflict` without changing the incumbent.
+    async fn create_scim_device(&self, device: &ScimDeviceRecord) -> QidResult<()>;
     /// Insert or update within the owning realm. A globally colliding ID from another
     /// realm must atomically return `QidError::Conflict` without changing the record.
     async fn upsert_scim_device(&self, device: &ScimDeviceRecord) -> QidResult<()>;
@@ -807,6 +810,12 @@ pub trait ScimRepository: Send + Sync + 'static {
         realm: Option<&str>,
         condition: ScimDeleteCondition<'_, ScimDeviceRecord>,
     ) -> QidResult<ScimDeleteOutcome>;
+    /// Atomically insert a new subscription, with the same duplicate-ID contract
+    /// as `create_scim_device`.
+    async fn create_scim_event_subscription(
+        &self,
+        subscription: &ScimEventSubscriptionRecord,
+    ) -> QidResult<()>;
     /// Insert or update within the owning realm, with the same atomic ID ownership
     /// contract as `upsert_scim_device`.
     async fn upsert_scim_event_subscription(

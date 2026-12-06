@@ -1438,25 +1438,12 @@ impl ScimRepository for SqlRepository {
         Ok(Some(ScimMutationResult { resource, changed }))
     }
 
+    async fn create_scim_device(&self, device: &ScimDeviceRecord) -> QidResult<()> {
+        self.write_scim_device(device, true).await
+    }
+
     async fn upsert_scim_device(&self, device: &ScimDeviceRecord) -> QidResult<()> {
-        let result = sqlx::query(
-            "INSERT INTO scim_devices (id, realm_id, display_name, manufacturer, model, os, os_version, last_seen) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-             ON CONFLICT(id) DO UPDATE SET display_name = excluded.display_name, manufacturer = excluded.manufacturer, model = excluded.model, os = excluded.os, os_version = excluded.os_version, last_seen = excluded.last_seen WHERE scim_devices.realm_id = excluded.realm_id",
-        )
-        .bind(&device.id)
-        .bind(&device.realm_id)
-        .bind(&device.display_name)
-        .bind(&device.manufacturer)
-        .bind(&device.model)
-        .bind(&device.os)
-        .bind(&device.os_version)
-        .bind(device.last_seen.map(|value| value as i64))
-        .execute(&self.pool)
-        .await
-        .map_err(storage_to_qid_error)?;
-        crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            "SCIM device ID belongs to another realm".to_string()
-        })
+        self.write_scim_device(device, false).await
     }
 
     async fn get_scim_device(&self, id: &str) -> QidResult<Option<ScimDeviceRecord>> {
@@ -1517,26 +1504,19 @@ impl ScimRepository for SqlRepository {
         Ok(ScimDeleteOutcome::Deleted)
     }
 
+    async fn create_scim_event_subscription(
+        &self,
+        subscription: &ScimEventSubscriptionRecord,
+    ) -> QidResult<()> {
+        self.write_scim_event_subscription(subscription, true).await
+    }
+
     async fn upsert_scim_event_subscription(
         &self,
         subscription: &ScimEventSubscriptionRecord,
     ) -> QidResult<()> {
-        let result = sqlx::query(
-            "INSERT INTO scim_event_subscriptions (id, realm_id, callback_url, event_types_json, enabled, created_at) VALUES ($1, $2, $3, $4, $5, $6) \
-             ON CONFLICT(id) DO UPDATE SET callback_url = excluded.callback_url, event_types_json = excluded.event_types_json, enabled = excluded.enabled WHERE scim_event_subscriptions.realm_id = excluded.realm_id",
-        )
-        .bind(&subscription.id)
-        .bind(&subscription.realm_id)
-        .bind(&subscription.callback_url)
-        .bind(serde_json::to_string(&subscription.event_types).unwrap_or_default())
-        .bind(subscription.enabled as i64)
-        .bind(subscription.created_at as i64)
-        .execute(&self.pool)
-        .await
-        .map_err(storage_to_qid_error)?;
-        crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
-            "SCIM event subscription ID belongs to another realm".to_string()
-        })
+        self.write_scim_event_subscription(subscription, false)
+            .await
     }
 
     async fn get_scim_event_subscription(
@@ -1615,7 +1595,78 @@ impl ScimRepository for SqlRepository {
     }
 }
 
+// Share each resource's INSERT and bindings without giving creates an update action.
+macro_rules! scim_aux_insert_sql {
+    ($create_only:expr, $insert:literal, $update:literal $(,)?) => {
+        if $create_only {
+            concat!($insert, " ON CONFLICT(id) DO NOTHING")
+        } else {
+            concat!($insert, " ON CONFLICT(id) DO UPDATE SET ", $update)
+        }
+    };
+}
+
 impl SqlRepository {
+    async fn write_scim_device(
+        &self,
+        device: &ScimDeviceRecord,
+        create_only: bool,
+    ) -> QidResult<()> {
+        let result = sqlx::query(scim_aux_insert_sql!(
+            create_only,
+            "INSERT INTO scim_devices (id, realm_id, display_name, manufacturer, model, os, os_version, last_seen) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            "display_name = excluded.display_name, manufacturer = excluded.manufacturer, model = excluded.model, os = excluded.os, os_version = excluded.os_version, last_seen = excluded.last_seen WHERE scim_devices.realm_id = excluded.realm_id",
+        ))
+        .bind(&device.id)
+        .bind(&device.realm_id)
+        .bind(&device.display_name)
+        .bind(&device.manufacturer)
+        .bind(&device.model)
+        .bind(&device.os)
+        .bind(&device.os_version)
+        .bind(device.last_seen.map(|value| value as i64))
+        .execute(&self.pool)
+        .await
+        .map_err(storage_to_qid_error)?;
+        crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
+            if create_only {
+                "SCIM device ID already exists"
+            } else {
+                "SCIM device ID belongs to another realm"
+            }
+            .to_string()
+        })
+    }
+
+    async fn write_scim_event_subscription(
+        &self,
+        subscription: &ScimEventSubscriptionRecord,
+        create_only: bool,
+    ) -> QidResult<()> {
+        let result = sqlx::query(scim_aux_insert_sql!(
+            create_only,
+            "INSERT INTO scim_event_subscriptions (id, realm_id, callback_url, event_types_json, enabled, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
+            "callback_url = excluded.callback_url, event_types_json = excluded.event_types_json, enabled = excluded.enabled WHERE scim_event_subscriptions.realm_id = excluded.realm_id",
+        ))
+        .bind(&subscription.id)
+        .bind(&subscription.realm_id)
+        .bind(&subscription.callback_url)
+        .bind(serde_json::to_string(&subscription.event_types).unwrap_or_default())
+        .bind(subscription.enabled as i64)
+        .bind(subscription.created_at as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(storage_to_qid_error)?;
+        crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
+            if create_only {
+                "SCIM event subscription ID already exists"
+            } else {
+                "SCIM event subscription ID belongs to another realm"
+            }
+            .to_string()
+        })
+    }
+
     /// Lock before reading; Transaction's Drop rolls back early returns,
     /// callback/conversion/query errors, panics and cancellation.
     async fn lock_scim_row<T>(

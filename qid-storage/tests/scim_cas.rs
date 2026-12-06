@@ -5,7 +5,10 @@ use qid_core::{
     models::{ScimGroup, ScimUser},
     tenant::{RealmId, TenantId},
 };
-use qid_storage::{AnyRepository, RealmRepository, ScimMutation, ScimRepository};
+use qid_storage::{
+    AnyRepository, RealmRepository, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimMutation,
+    ScimRepository,
+};
 
 // Both writers have read the same version before either mutation. No scheduler
 // ordering or sleeps are needed: exactly one changed replacement can succeed.
@@ -574,6 +577,84 @@ async fn sqlite_scim_create_user_conflict() {
         .await
         .unwrap();
     exercise_create_user_conflict(&repo).await;
+    if let AnyRepository::Sql(repo) = repo {
+        repo.close().await;
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+async fn exercise_auxiliary_create_conflict(repo: &AnyRepository) {
+    let device = ScimDeviceRecord {
+        id: "shared-id".into(),
+        realm_id: "corp".into(),
+        display_name: Some("Original device".into()),
+        manufacturer: None,
+        model: None,
+        os: None,
+        os_version: None,
+        last_seen: Some(1_000),
+    };
+    let sub = ScimEventSubscriptionRecord {
+        id: device.id.clone(),
+        realm_id: device.realm_id.clone(),
+        callback_url: "https://events.example.com/original".into(),
+        event_types: vec!["user.created".into()],
+        enabled: true,
+        created_at: 1_000,
+    };
+    repo.create_scim_device(&device).await.unwrap();
+    repo.create_scim_event_subscription(&sub).await.unwrap();
+    for realm in ["corp", "other"] {
+        let duplicate_device = ScimDeviceRecord {
+            realm_id: realm.into(),
+            display_name: Some("Replacement device".into()),
+            last_seen: None,
+            ..device.clone()
+        };
+        assert_create_conflict(repo.create_scim_device(&duplicate_device).await);
+        assert_eq!(
+            repo.get_scim_device(&device.id).await.unwrap().as_ref(),
+            Some(&device)
+        );
+
+        let duplicate_sub = ScimEventSubscriptionRecord {
+            realm_id: realm.into(),
+            callback_url: "https://events.example.com/replacement".into(),
+            event_types: vec!["user.deleted".into()],
+            enabled: false,
+            created_at: 2_000,
+            ..sub.clone()
+        };
+        assert_create_conflict(repo.create_scim_event_subscription(&duplicate_sub).await);
+        assert_eq!(
+            repo.get_scim_event_subscription(&sub.id)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&sub)
+        );
+    }
+}
+
+#[tokio::test]
+async fn file_scim_auxiliary_create_conflict() {
+    let dir = std::env::temp_dir().join(format!("qid-scim-aux-create-{}", ulid::Ulid::new()));
+    let repo = AnyRepository::connect(dir.join("store.json").to_str().unwrap())
+        .await
+        .unwrap();
+    exercise_auxiliary_create_conflict(&repo).await;
+    drop(repo);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_scim_auxiliary_create_conflict() {
+    let dir = std::env::temp_dir().join(format!("qid-scim-aux-create-{}", ulid::Ulid::new()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let repo = AnyRepository::connect(&format!("sqlite:{}", dir.join("store.db").display()))
+        .await
+        .unwrap();
+    exercise_auxiliary_create_conflict(&repo).await;
     if let AnyRepository::Sql(repo) = repo {
         repo.close().await;
     }

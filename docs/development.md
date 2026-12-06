@@ -143,8 +143,8 @@ ignored Rust test always shuts the server down and removes the store directory,
 even when the tester fails. CI uses Python 3.12. Each run uploads the transitive
 closure and declared license metadata as the CI
 `scim-interop-closure-<run>-<attempt>` artifact; see
-`qid-scim/tests/scim_interop/CLOSURE.md` for the direct pins and transitive
-closure status.
+`qid-scim/tests/scim_interop/CLOSURE.md` for the full version lock and license
+inventory.
 
 This fixture exercises the SCIM protocol routes with a test-provided realm
 context, not qidd auth: requests carry no Bearer token, so the
@@ -158,6 +158,7 @@ Run the standard-library result-accounting tests, then the smoke, with Python 3.
 python3 -m unittest discover -s qid-scim/tests/scim_interop -p 'test_*.py'
 python3 -m venv /tmp/qid-scim-interop-venv
 /tmp/qid-scim-interop-venv/bin/python -m pip install \
+  --constraint qid-scim/tests/scim_interop/requirements.lock \
   -r qid-scim/tests/scim_interop/requirements.txt
 bash ./scripts/check-rust-test-selection.sh pinned_scim2_tester_users_groups_smoke \
   -p qid-scim --locked --offline --test scim_interop pinned_scim2_tester_users_groups_smoke

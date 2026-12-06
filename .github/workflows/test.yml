@@ -268,13 +268,14 @@ jobs:
           set -euo pipefail
           "${RUNNER_TEMP}/scim-interop-venv/bin/python" -m pip install \
             --disable-pip-version-check \
+            --constraint qid-scim/tests/scim_interop/requirements.lock \
             -r qid-scim/tests/scim_interop/requirements.txt
           echo "QID_PYTHON=${RUNNER_TEMP}/scim-interop-venv/bin/python" >> "$GITHUB_ENV"
       - name: Record the SCIM interop dependency closure
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/scim-interop-closure"
-          "${RUNNER_TEMP}/scim-interop-venv/bin/python" -m pip freeze | sort \
+          "${RUNNER_TEMP}/scim-interop-venv/bin/python" -m pip freeze | LC_ALL=C sort \
             > "${RUNNER_TEMP}/scim-interop-closure/pip-freeze.txt"
           cat "${RUNNER_TEMP}/scim-interop-closure/pip-freeze.txt"
           "${RUNNER_TEMP}/scim-interop-venv/bin/python" - > "${RUNNER_TEMP}/scim-interop-closure/distributions.json" <<'PY'
@@ -307,6 +308,12 @@ jobs:
           path: ${{ runner.temp }}/scim-interop-closure/
           retention-days: 90
           if-no-files-found: error
+      - name: Verify locked SCIM interop dependency closure
+        run: |
+          set -euo pipefail
+          diff -u qid-scim/tests/scim_interop/requirements.lock \
+            "${RUNNER_TEMP}/scim-interop-closure/pip-freeze.txt"
+          "${RUNNER_TEMP}/scim-interop-venv/bin/python" -m pip check
       - name: Check exact SCIM interop test selection
         env:
           RUSTFLAGS: "-D warnings"

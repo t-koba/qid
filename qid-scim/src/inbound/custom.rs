@@ -12,7 +12,7 @@ use qid_core::{
 use serde_json::{Map, Value};
 
 use super::schemas::{CORE_GROUP_SCHEMA, MEMBER_SUBATTRIBUTES};
-use super::{CORE_USER_SCHEMA, PatchRequest, has_urn_scheme, unsupported_schema_error};
+use super::{CORE_USER_SCHEMA, PatchRequest, enterprise, has_urn_scheme, unsupported_schema_error};
 use crate::ENTERPRISE_USER_SCHEMA;
 
 type Attributes = BTreeMap<String, Value>;
@@ -87,6 +87,59 @@ fn invalid(message: &str) -> QidError {
     }
 }
 
+const ENTERPRISE_ATTRIBUTES: &[&str] = &[
+    "employeeNumber",
+    "costCenter",
+    "organization",
+    "division",
+    "department",
+    "manager",
+];
+
+fn enterprise_suffix(path: &str) -> Option<&str> {
+    let prefix = path.get(..ENTERPRISE_USER_SCHEMA.len())?;
+    if !prefix.eq_ignore_ascii_case(ENTERPRISE_USER_SCHEMA)
+        || path.as_bytes().get(ENTERPRISE_USER_SCHEMA.len()) != Some(&b':')
+    {
+        return None;
+    }
+    path.get(ENTERPRISE_USER_SCHEMA.len() + 1..)
+}
+
+fn parse_enterprise_suffix(suffix: &str) -> Option<(usize, Option<usize>)> {
+    if suffix.is_empty() || suffix.contains(':') || suffix.contains(',') {
+        return None;
+    }
+    let (attr_name, sub_name) = match suffix.split_once('.') {
+        Some((attr, sub)) => (attr, Some(sub)),
+        None => (suffix, None),
+    };
+    if sub_name.is_some_and(|sub| sub.is_empty() || sub.contains('.')) {
+        return None;
+    }
+    let attr_idx = ENTERPRISE_ATTRIBUTES
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(attr_name))?;
+    if let Some(sub) = sub_name {
+        if !ENTERPRISE_ATTRIBUTES[attr_idx].eq_ignore_ascii_case(enterprise::MANAGER) {
+            return None;
+        }
+        let sub_idx = enterprise::FIELDS
+            .iter()
+            .position(|(name, _)| name.eq_ignore_ascii_case(sub))?;
+        Some((attr_idx, Some(sub_idx)))
+    } else {
+        Some((attr_idx, None))
+    }
+}
+
+fn is_enterprise_selection(path: &str) -> bool {
+    if path.eq_ignore_ascii_case(ENTERPRISE_USER_SCHEMA) {
+        return true;
+    }
+    enterprise_suffix(path).is_some_and(|suffix| parse_enterprise_suffix(suffix).is_some())
+}
+
 fn validate_selection_path(path: &str, schemas: &Schemas) -> QidResult<()> {
     if path.is_empty() || path.contains(',') {
         return Err(invalid("invalid SCIM attribute selection path"));
@@ -108,7 +161,11 @@ fn validate_selection_path(path: &str, schemas: &Schemas) -> QidResult<()> {
             .iter()
             .any(|schema| schema.id.eq_ignore_ascii_case(path));
     let extension_attribute = qualified_attributes(schemas, path).next().is_some();
-    if !core_attribute && !extension_schema && !extension_attribute {
+    if !core_attribute
+        && !extension_schema
+        && !extension_attribute
+        && !is_enterprise_selection(path)
+    {
         return Err(invalid("unsupported SCIM User attribute selection path"));
     }
     Ok(())
@@ -674,6 +731,180 @@ impl Projection {
         true
     }
 
+    fn enterprise_whole_selected(&self, excluded: bool) -> bool {
+        self.matches_selection(excluded, |candidate| {
+            candidate.eq_ignore_ascii_case(ENTERPRISE_USER_SCHEMA)
+        })
+    }
+
+    fn enterprise_attr_selected(&self, attr: &str, excluded: bool) -> bool {
+        self.matches_selection(excluded, |candidate| {
+            if candidate.eq_ignore_ascii_case(ENTERPRISE_USER_SCHEMA) {
+                return true;
+            }
+            enterprise_suffix(candidate).is_some_and(|suffix| {
+                match parse_enterprise_suffix(suffix) {
+                    Some((idx, _)) => ENTERPRISE_ATTRIBUTES[idx].eq_ignore_ascii_case(attr),
+                    None => false,
+                }
+            })
+        })
+    }
+
+    fn enterprise_manager_whole_selected(&self, excluded: bool) -> bool {
+        self.matches_selection(excluded, |candidate| {
+            if candidate.eq_ignore_ascii_case(ENTERPRISE_USER_SCHEMA) {
+                return true;
+            }
+            enterprise_suffix(candidate).is_some_and(|suffix| {
+                match parse_enterprise_suffix(suffix) {
+                    Some((idx, None)) => {
+                        ENTERPRISE_ATTRIBUTES[idx].eq_ignore_ascii_case(enterprise::MANAGER)
+                    }
+                    _ => false,
+                }
+            })
+        })
+    }
+
+    fn enterprise_manager_sub_selected(&self, sub: &str, excluded: bool) -> bool {
+        self.matches_selection(excluded, |candidate| {
+            if candidate.eq_ignore_ascii_case(ENTERPRISE_USER_SCHEMA) {
+                return true;
+            }
+            enterprise_suffix(candidate).is_some_and(|suffix| {
+                match parse_enterprise_suffix(suffix) {
+                    Some((idx, None)) => {
+                        ENTERPRISE_ATTRIBUTES[idx].eq_ignore_ascii_case(enterprise::MANAGER)
+                    }
+                    Some((idx, Some(sidx))) => {
+                        ENTERPRISE_ATTRIBUTES[idx].eq_ignore_ascii_case(enterprise::MANAGER)
+                            && enterprise::FIELDS[sidx].0.eq_ignore_ascii_case(sub)
+                    }
+                    None => false,
+                }
+            })
+        })
+    }
+
+    fn filter_enterprise_inclusion(&self, enterprise: &mut Value) {
+        let Some(object) = enterprise.as_object_mut() else {
+            return;
+        };
+        let selected: Vec<String> = object
+            .keys()
+            .filter(|key| {
+                if key.eq_ignore_ascii_case("deprovisioned_at") {
+                    return false;
+                }
+                match ENTERPRISE_ATTRIBUTES
+                    .iter()
+                    .find(|attr| attr.eq_ignore_ascii_case(key))
+                {
+                    Some(canonical) => self.enterprise_attr_selected(canonical, false),
+                    None => false,
+                }
+            })
+            .cloned()
+            .collect();
+        object.retain(|key, _| selected.iter().any(|keep| keep == key));
+        if !self.enterprise_manager_whole_selected(false)
+            && let Some(manager_key) = object
+                .keys()
+                .find(|key| key.eq_ignore_ascii_case(enterprise::MANAGER))
+                .cloned()
+        {
+            let remove_manager = if let Some(manager) =
+                object.get_mut(&manager_key).and_then(Value::as_object_mut)
+            {
+                let keep: Vec<String> = manager
+                    .keys()
+                    .filter(|key| {
+                        enterprise::FIELDS
+                            .iter()
+                            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                            .is_some_and(|(canonical, _)| {
+                                self.enterprise_manager_sub_selected(canonical, false)
+                            })
+                    })
+                    .cloned()
+                    .collect();
+                manager.retain(|key, _| keep.iter().any(|name| name == key));
+                manager.is_empty()
+            } else {
+                false
+            };
+            if remove_manager {
+                object.remove(&manager_key);
+            }
+        }
+    }
+
+    fn filter_enterprise_exclusion(&self, enterprise: &mut Value) {
+        let Some(object) = enterprise.as_object_mut() else {
+            return;
+        };
+        let manager_whole_excluded = self.matches_selection(true, |candidate| {
+            enterprise_suffix(candidate).is_some_and(|suffix| {
+                matches!(parse_enterprise_suffix(suffix), Some((idx, None)) if ENTERPRISE_ATTRIBUTES[idx].eq_ignore_ascii_case(enterprise::MANAGER))
+            })
+        });
+        let mut remove_top: Vec<String> = Vec::new();
+        for key in object.keys() {
+            if key.eq_ignore_ascii_case("deprovisioned_at") {
+                continue;
+            }
+            if key.eq_ignore_ascii_case(enterprise::MANAGER) {
+                if manager_whole_excluded {
+                    remove_top.push(key.clone());
+                }
+                continue;
+            }
+            let excluded = self.matches_selection(true, |candidate| {
+                enterprise_suffix(candidate).is_some_and(|suffix| {
+                    matches!(parse_enterprise_suffix(suffix), Some((idx, None)) if ENTERPRISE_ATTRIBUTES[idx].eq_ignore_ascii_case(key))
+                })
+            });
+            if excluded {
+                remove_top.push(key.clone());
+            }
+        }
+        for key in remove_top {
+            object.remove(&key);
+        }
+        if !manager_whole_excluded
+            && let Some(manager_key) = object
+                .keys()
+                .find(|key| key.eq_ignore_ascii_case(enterprise::MANAGER))
+                .cloned()
+            && let Some(manager) = object.get_mut(&manager_key).and_then(Value::as_object_mut)
+        {
+            let mut remove_subs: Vec<String> = Vec::new();
+            for key in manager.keys() {
+                let excluded = self.matches_selection(true, |candidate| {
+                    enterprise_suffix(candidate).is_some_and(
+                        |suffix| match parse_enterprise_suffix(suffix) {
+                            Some((idx, Some(sidx))) => {
+                                ENTERPRISE_ATTRIBUTES[idx].eq_ignore_ascii_case(enterprise::MANAGER)
+                                    && enterprise::FIELDS[sidx].0.eq_ignore_ascii_case(key)
+                            }
+                            _ => false,
+                        },
+                    )
+                });
+                if excluded {
+                    remove_subs.push(key.clone());
+                }
+            }
+            for key in remove_subs {
+                manager.remove(&key);
+            }
+            if manager.is_empty() {
+                object.remove(&manager_key);
+            }
+        }
+    }
+
     pub(crate) fn project_resource(&self, mut resource: Value, schemas: &Schemas) -> Value {
         let Some(object) = resource.as_object_mut() else {
             return resource;
@@ -684,7 +915,12 @@ impl Projection {
                     return true;
                 }
                 if urn_lexically_eq(name, ENTERPRISE_USER_SCHEMA) {
-                    return self.matches_attribute(ENTERPRISE_USER_SCHEMA, false);
+                    if self.enterprise_whole_selected(false) {
+                        return true;
+                    }
+                    return ENTERPRISE_ATTRIBUTES
+                        .iter()
+                        .any(|attr| self.enterprise_attr_selected(attr, false));
                 }
                 if schema_by_id(schemas, name).is_some() {
                     // The custom projector has already applied field-level
@@ -693,10 +929,23 @@ impl Projection {
                 }
                 self.matches_attribute(name, false)
             });
+            if !self.enterprise_whole_selected(false)
+                && let Some(enterprise) = object.get_mut(ENTERPRISE_USER_SCHEMA)
+            {
+                self.filter_enterprise_inclusion(enterprise);
+                if enterprise.as_object().is_some_and(|map| map.is_empty()) {
+                    object.remove(ENTERPRISE_USER_SCHEMA);
+                }
+            }
         }
         if self.has_exclusion() {
             if self.matches_attribute(ENTERPRISE_USER_SCHEMA, true) {
                 object.remove(ENTERPRISE_USER_SCHEMA);
+            } else if let Some(enterprise) = object.get_mut(ENTERPRISE_USER_SCHEMA) {
+                self.filter_enterprise_exclusion(enterprise);
+                if enterprise.as_object().is_some_and(|map| map.is_empty()) {
+                    object.remove(ENTERPRISE_USER_SCHEMA);
+                }
             }
             for name in ["meta", "userName", "externalId", "active", "name", "emails"] {
                 if self.matches_attribute(name, true) {

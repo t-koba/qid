@@ -787,6 +787,125 @@ async fn scim_pagination_cursor_is_bound_to_collection_resolved_realm_and_filter
 }
 
 #[tokio::test]
+async fn scim_over_cap_index_count_is_rejected_before_page() {
+    use qid_core::models::{ScimGroup, ScimUser};
+    use serde_json::json;
+
+    let (app, repo, path) = setup_with_store().await;
+    for index in 0..201 {
+        let id = format!("page-{index:03}");
+        repo.create_scim_user(&ScimUser {
+            id: id.clone(),
+            realm_id: "corp".into(),
+            user_name: format!("User-{index:03}"),
+            external_id: None,
+            name_json: json!({}),
+            emails_json: json!([]),
+            enterprise_json: json!({}),
+            custom_attributes: Default::default(),
+            directory_provider_id: None,
+            deprovisioned_at: None,
+            active: true,
+        })
+        .await
+        .unwrap();
+        repo.create_scim_group(&ScimGroup {
+            id,
+            realm_id: "corp".into(),
+            display_name: format!("Group-{index:03}"),
+            external_id: None,
+            members_json: json!([]),
+        })
+        .await
+        .unwrap();
+    }
+
+    for resource in ["Users", "Groups"] {
+        let get = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/scim/v2/{resource}?realm=corp&count=201"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get.status(), StatusCode::BAD_REQUEST, "{resource}");
+        assert_eq!(
+            response_json(get).await["scimType"],
+            "invalidCount",
+            "{resource}"
+        );
+
+        let first = get_json(
+            &app,
+            &format!("/scim/v2/{resource}?realm=corp&count=200"),
+            None,
+        )
+        .await;
+        assert_eq!(first["totalResults"], 201, "{resource}");
+        assert_eq!(first["itemsPerPage"], 200, "{resource}");
+        assert!(first.get("nextCursor").is_some(), "{resource}");
+        let second = get_json(
+            &app,
+            &format!("/scim/v2/{resource}?realm=corp&startIndex=201&count=200"),
+            None,
+        )
+        .await;
+        assert_eq!(second["startIndex"], 201, "{resource}");
+        assert_eq!(second["itemsPerPage"], 1, "{resource}");
+        assert_eq!(second["Resources"][0]["id"], "page-200", "{resource}");
+
+        let search = format!("{resource}/.search?realm=corp");
+        let search_over_cap = post_search(
+            &app,
+            &search,
+            json!({"schemas": [SEARCH_SCHEMA], "count": 201}).to_string(),
+        )
+        .await;
+        assert_eq!(
+            search_over_cap.status(),
+            StatusCode::BAD_REQUEST,
+            "{resource}"
+        );
+        assert_eq!(
+            response_json(search_over_cap).await["scimType"],
+            "invalidCount",
+            "{resource}"
+        );
+
+        let first_search = post_search(
+            &app,
+            &search,
+            json!({"schemas": [SEARCH_SCHEMA], "count": 200}).to_string(),
+        )
+        .await;
+        assert_eq!(first_search.status(), StatusCode::OK, "{resource}");
+        let first_search = response_json(first_search).await;
+        assert_eq!(first_search["totalResults"], 201, "{resource}");
+        assert_eq!(first_search["itemsPerPage"], 200, "{resource}");
+        assert!(first_search.get("nextCursor").is_some(), "{resource}");
+        let second_search = post_search(
+            &app,
+            &search,
+            json!({"schemas": [SEARCH_SCHEMA], "startIndex": 201, "count": 200}).to_string(),
+        )
+        .await;
+        assert_eq!(second_search.status(), StatusCode::OK, "{resource}");
+        let second_search = response_json(second_search).await;
+        assert_eq!(second_search["startIndex"], 201, "{resource}");
+        assert_eq!(second_search["itemsPerPage"], 1, "{resource}");
+        assert_eq!(
+            second_search["Resources"][0]["id"], "page-200",
+            "{resource}"
+        );
+    }
+
+    drop((app, repo));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn scim_search_body_cursor_follows_rfc9865() {
     use serde_json::json;
     let (app, repo, path) = setup_with_store().await;

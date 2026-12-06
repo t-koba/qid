@@ -305,6 +305,11 @@ impl Pagination {
         query: &ListQuery,
         sort: Option<[&str; 2]>,
     ) -> Result<Self, PaginationError> {
+        // A capped first index page could emit a cursor whose continuation
+        // must repeat the original, now out-of-range count. Reject it first.
+        if query.count.is_some_and(|count| count > MAX_LIST_RESULTS) {
+            return Err(PaginationError::InvalidCount);
+        }
         let secret = scim_cursor_secret(state, realm)?;
         let scope = cursor_scope_fingerprint(collection, realm, query.filter.as_deref(), sort);
         // RFC 9865 §4: cursors take precedence over startIndex; an empty
@@ -312,16 +317,9 @@ impl Pagination {
         // effective count (default 100) to equal the encoded count.
         let (start, count) = if let Some(cursor) = query.cursor.as_deref() {
             if cursor.is_empty() {
-                let count = query.count.unwrap_or(100);
-                if count > MAX_LIST_RESULTS {
-                    return Err(PaginationError::InvalidCount);
-                }
-                (0, count)
+                (0, query.count.unwrap_or(100))
             } else {
                 let effective = query.count.unwrap_or(100);
-                if effective > MAX_LIST_RESULTS {
-                    return Err(PaginationError::InvalidCount);
-                }
                 let cursor = decode_cursor(secret.as_bytes(), cursor, &scope)
                     .ok_or(PaginationError::InvalidCursor)?;
                 if effective != cursor.count {

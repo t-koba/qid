@@ -11493,6 +11493,17 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
     let config = get_json(app, "/scim/v2/ServiceProviderConfig", None).await;
     assert_eq!(config["sort"]["supported"], true);
     assert_eq!(
+        config["pagination"],
+        json!({
+            "cursor": true,
+            "index": true,
+            "defaultPaginationMethod": "index",
+            "defaultPageSize": 100,
+            "maxPageSize": 200
+        })
+    );
+    assert!(config["pagination"].get("cursorTimeout").is_none());
+    assert_eq!(
         config["authenticationSchemes"],
         json!([{
             "type": "oauthbearertoken",

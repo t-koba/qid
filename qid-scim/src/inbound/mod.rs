@@ -46,6 +46,7 @@ use qid_core::{error::QidError, util::urn_lexically_eq};
 use serde::Deserialize;
 use serde_json::Value;
 
+pub(crate) const DEFAULT_LIST_RESULTS: usize = 100;
 pub(crate) const MAX_LIST_RESULTS: usize = 200;
 
 /// Extract a parsed SCIM query, discarding Axum's non-SCIM rejection body.

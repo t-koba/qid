@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 use super::{
-    CORE_USER_SCHEMA, bulk::bulk_limits, custom, enterprise, malformed_scim_query_response,
-    schema_id_matches, scim_query,
+    CORE_USER_SCHEMA, DEFAULT_LIST_RESULTS, MAX_LIST_RESULTS, bulk::bulk_limits, custom,
+    enterprise, malformed_scim_query_response, schema_id_matches, scim_query,
 };
 use crate::{
     CORE_DEVICE_SCHEMA, ENTERPRISE_USER_SCHEMA, QID_DEVICE_METADATA_SCHEMA,
@@ -146,7 +146,16 @@ pub(crate) async fn service_provider_config<R: Repository>(
         "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"],
         "patch": { "supported": true },
         "bulk": { "supported": true, "maxOperations": max_operations, "maxPayloadSize": max_payload_size },
-        "filter": { "supported": true, "maxResults": 200 },
+        "filter": { "supported": true, "maxResults": MAX_LIST_RESULTS },
+        // RFC 9865 capabilities are provider-wide: cursors are implemented for
+        // Users/Groups; the auxiliary collections remain index-only.
+        "pagination": {
+            "cursor": true,
+            "index": true,
+            "defaultPaginationMethod": "index",
+            "defaultPageSize": DEFAULT_LIST_RESULTS,
+            "maxPageSize": MAX_LIST_RESULTS
+        },
         "changePassword": { "supported": false },
         "sort": { "supported": true },
         "etag": { "supported": true },

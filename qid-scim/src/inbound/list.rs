@@ -1,6 +1,8 @@
 //! SCIM index pagination and Users/Groups search, sorting, and cursors.
 use super::custom::Projection;
-use super::{ListQuery, MAX_LIST_RESULTS, default_realm, users::scim_cursor_secret};
+use super::{
+    DEFAULT_LIST_RESULTS, ListQuery, MAX_LIST_RESULTS, default_realm, users::scim_cursor_secret,
+};
 use crate::response::{cursor_scope_fingerprint, decode_cursor, encode_cursor, list_response_body};
 use axum::Json;
 use axum::http::StatusCode;
@@ -253,7 +255,7 @@ impl SortQuery {
 pub(super) fn index_page(start_index: Option<usize>, count: Option<usize>) -> (usize, usize) {
     (
         start_index.unwrap_or(1).saturating_sub(1),
-        count.unwrap_or(100).min(MAX_LIST_RESULTS),
+        count.unwrap_or(DEFAULT_LIST_RESULTS).min(MAX_LIST_RESULTS),
     )
 }
 
@@ -314,12 +316,12 @@ impl Pagination {
         let scope = cursor_scope_fingerprint(collection, realm, query.filter.as_deref(), sort);
         // RFC 9865 §4: cursors take precedence over startIndex; an empty
         // cursor starts cursor pagination. A nonempty cursor requires the
-        // effective count (default 100) to equal the encoded count.
+        // effective count (the configured default page size) to equal the encoded count.
         let (start, count) = if let Some(cursor) = query.cursor.as_deref() {
             if cursor.is_empty() {
-                (0, query.count.unwrap_or(100))
+                (0, query.count.unwrap_or(DEFAULT_LIST_RESULTS))
             } else {
-                let effective = query.count.unwrap_or(100);
+                let effective = query.count.unwrap_or(DEFAULT_LIST_RESULTS);
                 let cursor = decode_cursor(secret.as_bytes(), cursor, &scope)
                     .ok_or(PaginationError::InvalidCursor)?;
                 if effective != cursor.count {

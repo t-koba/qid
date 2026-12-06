@@ -787,7 +787,7 @@ async fn scim_pagination_cursor_is_bound_to_collection_resolved_realm_and_filter
 }
 
 #[tokio::test]
-async fn scim_over_cap_index_count_is_rejected_before_page() {
+async fn scim_over_cap_index_count_is_capped_without_cursor() {
     use qid_core::models::{ScimGroup, ScimUser};
     use serde_json::json;
 
@@ -821,31 +821,23 @@ async fn scim_over_cap_index_count_is_rejected_before_page() {
     }
 
     for resource in ["Users", "Groups"] {
-        let get = app
-            .clone()
-            .oneshot(
-                Request::get(format!("/scim/v2/{resource}?realm=corp&count=201"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(get.status(), StatusCode::BAD_REQUEST, "{resource}");
-        assert_eq!(
-            response_json(get).await["scimType"],
-            "invalidCount",
-            "{resource}"
-        );
-
+        // Without a cursor an over-cap count is capped: the first page holds
+        // 200 items and carries no nextCursor, so the remainder is read with
+        // startIndex.
         let first = get_json(
             &app,
-            &format!("/scim/v2/{resource}?realm=corp&count=200"),
+            &format!("/scim/v2/{resource}?realm=corp&count=201"),
             None,
         )
         .await;
         assert_eq!(first["totalResults"], 201, "{resource}");
         assert_eq!(first["itemsPerPage"], 200, "{resource}");
-        assert!(first.get("nextCursor").is_some(), "{resource}");
+        assert_eq!(
+            first["Resources"].as_array().unwrap().len(),
+            200,
+            "{resource}"
+        );
+        assert!(first.get("nextCursor").is_none(), "{resource}");
         let second = get_json(
             &app,
             &format!("/scim/v2/{resource}?realm=corp&startIndex=201&count=200"),
@@ -857,34 +849,38 @@ async fn scim_over_cap_index_count_is_rejected_before_page() {
         assert_eq!(second["Resources"][0]["id"], "page-200", "{resource}");
 
         let search = format!("{resource}/.search?realm=corp");
-        let search_over_cap = post_search(
-            &app,
-            &search,
-            json!({"schemas": [SEARCH_SCHEMA], "count": 201}).to_string(),
-        )
-        .await;
-        assert_eq!(
-            search_over_cap.status(),
-            StatusCode::BAD_REQUEST,
-            "{resource}"
-        );
-        assert_eq!(
-            response_json(search_over_cap).await["scimType"],
-            "invalidCount",
-            "{resource}"
-        );
-
         let first_search = post_search(
             &app,
             &search,
-            json!({"schemas": [SEARCH_SCHEMA], "count": 200}).to_string(),
+            json!({"schemas": [SEARCH_SCHEMA], "count": 201}).to_string(),
         )
         .await;
         assert_eq!(first_search.status(), StatusCode::OK, "{resource}");
         let first_search = response_json(first_search).await;
         assert_eq!(first_search["totalResults"], 201, "{resource}");
         assert_eq!(first_search["itemsPerPage"], 200, "{resource}");
-        assert!(first_search.get("nextCursor").is_some(), "{resource}");
+        assert_eq!(
+            first_search["Resources"].as_array().unwrap().len(),
+            200,
+            "{resource}"
+        );
+        assert!(first_search.get("nextCursor").is_none(), "{resource}");
+        let cursor_over_cap = post_search(
+            &app,
+            &search,
+            json!({"schemas": [SEARCH_SCHEMA], "count": 201, "cursor": ""}).to_string(),
+        )
+        .await;
+        assert_eq!(
+            cursor_over_cap.status(),
+            StatusCode::BAD_REQUEST,
+            "{resource}"
+        );
+        assert_eq!(
+            response_json(cursor_over_cap).await["scimType"],
+            "invalidCount",
+            "{resource}"
+        );
         let second_search = post_search(
             &app,
             &search,

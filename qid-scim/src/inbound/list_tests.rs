@@ -9,6 +9,7 @@ async fn response_omits_next_cursor_for_overflow_zero_count_and_past_end() {
             count,
             secret: "test-secret".to_string(),
             scope: "scope".to_string(),
+            over_cap_index: false,
         }
         .response(total, Vec::new());
         let bytes = response

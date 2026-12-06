@@ -297,6 +297,7 @@ pub(super) struct Pagination {
     pub count: usize,
     secret: String,
     scope: String,
+    over_cap_index: bool,
 }
 
 impl Pagination {
@@ -307,9 +308,13 @@ impl Pagination {
         query: &ListQuery,
         sort: Option<[&str; 2]>,
     ) -> Result<Self, PaginationError> {
-        // A capped first index page could emit a cursor whose continuation
-        // must repeat the original, now out-of-range count. Reject it first.
-        if query.count.is_some_and(|count| count > MAX_LIST_RESULTS) {
+        // Cursor continuations must repeat their encoded count, so an
+        // out-of-range count with a cursor present (empty or continuation)
+        // is rejected. Without a cursor the index page is capped instead,
+        // and its cursor is suppressed so the unchanged count is not
+        // offered as an unusable continuation.
+        let over_cap = query.count.is_some_and(|count| count > MAX_LIST_RESULTS);
+        if query.cursor.is_some() && over_cap {
             return Err(PaginationError::InvalidCount);
         }
         let secret = scim_cursor_secret(state, realm)?;
@@ -317,9 +322,9 @@ impl Pagination {
         // RFC 9865 §4: cursors take precedence over startIndex; an empty
         // cursor starts cursor pagination. A nonempty cursor requires the
         // effective count (the configured default page size) to equal the encoded count.
-        let (start, count) = if let Some(cursor) = query.cursor.as_deref() {
+        let (start, count, over_cap_index) = if let Some(cursor) = query.cursor.as_deref() {
             if cursor.is_empty() {
-                (0, query.count.unwrap_or(DEFAULT_LIST_RESULTS))
+                (0, query.count.unwrap_or(DEFAULT_LIST_RESULTS), false)
             } else {
                 let effective = query.count.unwrap_or(DEFAULT_LIST_RESULTS);
                 let cursor = decode_cursor(secret.as_bytes(), cursor, &scope)
@@ -327,23 +332,26 @@ impl Pagination {
                 if effective != cursor.count {
                     return Err(PaginationError::InvalidCount);
                 }
-                (cursor.start, cursor.count)
+                (cursor.start, cursor.count, false)
             }
         } else {
-            index_page(query.start_index, query.count)
+            let (start, count) = index_page(query.start_index, query.count);
+            (start, count, over_cap)
         };
         Ok(Self {
             start,
             count,
             secret,
             scope,
+            over_cap_index,
         })
     }
 
     pub fn response(self, total: usize, resources: Vec<Value>) -> Response {
         let mut body = list_response_body(total, self.start, resources);
         let next = self.start.checked_add(self.count);
-        if self.count > 0
+        if !self.over_cap_index
+            && self.count > 0
             && let Some(next) = next
             && next < total
         {

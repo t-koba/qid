@@ -704,9 +704,11 @@ fn aux_delete_mutator<'a, T: AuxScimRow + 'a>(
 
 /// One SCIM resource for cross-resource paging.
 ///
-/// Global page order is User, Group, Device, EventSubscription, with ascending
-/// ID within each type. The same ID string in different types names distinct
-/// resources and never collapses.
+/// The same ID string in different types names distinct resources and never
+/// collapses. `ScimResourceSort::TypeThenId` pages User, Group, Device,
+/// EventSubscription with ascending ID within each type; `ScimResourceSort::Id`
+/// pages all types in global ascending ID order with the same type rank as a
+/// deterministic tie-break.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScimResource {
     User(ScimUser),
@@ -745,6 +747,26 @@ impl ScimResource {
             Self::EventSubscription(subscription) => &subscription.realm_id,
         }
     }
+
+    /// Deterministic type rank used as the global-ID tie-break
+    /// (User < Group < Device < EventSubscription).
+    pub fn resource_type_rank(&self) -> u8 {
+        match self {
+            Self::User(_) => 0,
+            Self::Group(_) => 1,
+            Self::Device(_) => 2,
+            Self::EventSubscription(_) => 3,
+        }
+    }
+}
+
+/// Cross-resource page order for `query_scim_resources_page`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScimResourceSort {
+    /// User, Group, Device, EventSubscription with ascending ID in each type.
+    TypeThenId,
+    /// Global ascending ID with resource type rank as deterministic tie-break.
+    Id,
 }
 
 #[async_trait]
@@ -990,13 +1012,17 @@ pub trait ScimRepository: Send + Sync + 'static {
             .await?;
         Ok(outcome)
     }
-    /// Return the exact realm-only total and one globally ordered page
-    /// (User, Group, Device, EventSubscription; ascending ID within each type)
-    /// from one same-view snapshot. A zero limit or an out-of-range offset
-    /// returns the exact total and an empty page.
+    /// Return the exact realm-only filtered total and one ordered page from one
+    /// same-view snapshot. `sort` selects the default resource-type-then-ID
+    /// order or global ID-ascending order with resource type rank as the
+    /// deterministic tie-break; `id_filter` optionally keeps only the exact
+    /// common `id eq` string. A zero limit or an out-of-range offset returns
+    /// the exact (filtered) total and an empty page.
     async fn query_scim_resources_page(
         &self,
         realm_id: &RealmId,
+        sort: ScimResourceSort,
+        id_filter: Option<&str>,
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimResource>)>;

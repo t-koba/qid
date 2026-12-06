@@ -2,9 +2,10 @@
 
 //! Cross-resource SCIM paging contract.
 //!
-//! File and SQLite cover stable User/Group/Device/EventSubscription order,
-//! realm isolation, zero/out-of-range pages, tie IDs and snapshot-consistent
-//! churn. PostgreSQL uses the same snapshot transaction
+//! File and SQLite cover default resource-type-then-ID order, global
+//! ID-ascending order with type rank tie-break, exact `id eq` filtering,
+//! cross-type same-ID ties, offset/count boundaries, cross-realm isolation and
+//! snapshot-consistent churn. PostgreSQL uses the same snapshot transaction
 //! (`REPEATABLE READ READ ONLY`) but has no local database here, so no
 //! PostgreSQL coverage is claimed.
 
@@ -14,7 +15,7 @@ use qid_core::{
 };
 use qid_storage::{
     AnyRepository, RealmRepository, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimRepository,
-    ScimResource,
+    ScimResource, ScimResourceSort,
 };
 use std::sync::Arc;
 
@@ -72,21 +73,29 @@ fn subscription(id: &str, realm: &str) -> ScimEventSubscriptionRecord {
 }
 
 fn kind_rank(resource: &ScimResource) -> u8 {
-    match resource {
-        ScimResource::User(_) => 0,
-        ScimResource::Group(_) => 1,
-        ScimResource::Device(_) => 2,
-        ScimResource::EventSubscription(_) => 3,
-    }
+    resource.resource_type_rank()
 }
 
-fn assert_global_order(page: &[ScimResource]) {
+fn assert_default_order(page: &[ScimResource]) {
     let mut last = (0u8, String::new());
     let mut first = true;
     for resource in page {
         let key = (kind_rank(resource), resource.id().to_owned());
         if !first {
-            assert!(last <= key, "cross-resource page is not in stable order");
+            assert!(last <= key, "default page is not in type-then-ID order");
+        }
+        first = false;
+        last = key;
+    }
+}
+
+fn assert_id_order(page: &[ScimResource]) {
+    let mut last = (String::new(), 255u8);
+    let mut first = true;
+    for resource in page {
+        let key = (resource.id().to_owned(), kind_rank(resource));
+        if !first {
+            assert!(last <= key, "global page is not in (id, rank) order");
         }
         first = false;
         last = key;
@@ -108,7 +117,6 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
         .unwrap();
     }
     let (a, b) = (realm_a.0.as_str(), realm_b.0.as_str());
-    // Same suffix across types proves tie IDs stay separate and order by type.
     for suffix in ["a", "b"] {
         repo.create_scim_user(&user(
             &format!("{prefix}-u-{suffix}"),
@@ -149,7 +157,6 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
                 .unwrap(),
         }
     }
-    // Other-realm noise must never leak into realm-only totals/pages.
     repo.create_scim_user(&user(&format!("{prefix}-u-x"), b, "user-x"))
         .await
         .unwrap();
@@ -163,15 +170,15 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
         .await
         .unwrap();
 
+    // Default resource-type-then-ID order.
     let (total, full) = repo
-        .query_scim_resources_page(&realm_a, 0, usize::MAX)
+        .query_scim_resources_page(&realm_a, ScimResourceSort::TypeThenId, None, 0, usize::MAX)
         .await
         .unwrap();
     assert_eq!(total, 12);
     assert_eq!(full.len(), 12);
     assert!(full.iter().all(|r| r.realm_id() == a));
-    assert_global_order(&full);
-    // Type-major blocks with ascending IDs inside each type.
+    assert_default_order(&full);
     let kinds: Vec<u8> = full.iter().map(kind_rank).collect();
     assert_eq!(kinds, vec![0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3]);
     for window in full.windows(2) {
@@ -179,7 +186,6 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
             assert!(window[0].id() < window[1].id());
         }
     }
-    // Tie ID appears once per type, in type order.
     let ties: Vec<_> = full
         .iter()
         .filter(|r| r.id() == format!("{prefix}-tie"))
@@ -190,42 +196,254 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
     assert!(matches!(ties[2], ScimResource::Device(_)));
     assert!(matches!(ties[3], ScimResource::EventSubscription(_)));
 
-    // Every slice of the full order is addressable, including across boundaries.
     for (offset, limit) in [(0, 5), (2, 6), (5, 4), (11, 5), (3, 1), (0, 12)] {
         let (paged_total, page) = repo
-            .query_scim_resources_page(&realm_a, offset, limit)
+            .query_scim_resources_page(&realm_a, ScimResourceSort::TypeThenId, None, offset, limit)
             .await
             .unwrap();
         assert_eq!(paged_total, total);
         assert_eq!(page, full[offset..(offset + limit).min(full.len())]);
     }
-    // Zero limit and out-of-range offsets return the exact total and no rows.
     for offset in [0, total, total + 10] {
         let (t, page) = repo
-            .query_scim_resources_page(&realm_a, offset, 0)
+            .query_scim_resources_page(&realm_a, ScimResourceSort::TypeThenId, None, offset, 0)
             .await
             .unwrap();
         assert_eq!((t, page.len()), (total, 0));
     }
     for offset in [total, total + 7] {
         let (t, page) = repo
-            .query_scim_resources_page(&realm_a, offset, 5)
+            .query_scim_resources_page(&realm_a, ScimResourceSort::TypeThenId, None, offset, 5)
             .await
             .unwrap();
         assert_eq!((t, page.len()), (total, 0));
     }
     let (other_total, other) = repo
-        .query_scim_resources_page(&realm_b, 0, usize::MAX)
+        .query_scim_resources_page(&realm_b, ScimResourceSort::TypeThenId, None, 0, usize::MAX)
         .await
         .unwrap();
     assert_eq!(other_total, 4);
     assert_eq!(other.len(), 4);
-    assert_global_order(&other);
+    assert_default_order(&other);
     let (missing_total, missing) = repo
-        .query_scim_resources_page(&RealmId::from("missing"), 0, usize::MAX)
+        .query_scim_resources_page(
+            &RealmId::from("missing"),
+            ScimResourceSort::TypeThenId,
+            None,
+            0,
+            usize::MAX,
+        )
         .await
         .unwrap();
     assert_eq!((missing_total, missing.len()), (0, 0));
+
+    // Global ID-ascending order with type rank tie-break.
+    let (id_total, id_full) = repo
+        .query_scim_resources_page(&realm_a, ScimResourceSort::Id, None, 0, usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(id_total, total);
+    assert_eq!(id_full.len(), total);
+    assert!(id_full.iter().all(|r| r.realm_id() == a));
+    assert_id_order(&id_full);
+    // Same multiset as the default order, sorted globally.
+    let mut by_default: Vec<(String, u8)> = full
+        .iter()
+        .map(|r| (r.id().to_owned(), kind_rank(r)))
+        .collect();
+    by_default.sort();
+    let by_global: Vec<(String, u8)> = id_full
+        .iter()
+        .map(|r| (r.id().to_owned(), kind_rank(r)))
+        .collect();
+    assert_eq!(by_global, by_default);
+    // Tie ID still appears once per type in rank order.
+    let id_ties: Vec<_> = id_full
+        .iter()
+        .filter(|r| r.id() == format!("{prefix}-tie"))
+        .collect();
+    assert_eq!(id_ties.len(), 4);
+    assert!(matches!(id_ties[0], ScimResource::User(_)));
+    assert!(matches!(id_ties[1], ScimResource::Group(_)));
+    assert!(matches!(id_ties[2], ScimResource::Device(_)));
+    assert!(matches!(id_ties[3], ScimResource::EventSubscription(_)));
+    for (offset, limit) in [(0, 5), (2, 6), (5, 4), (11, 5), (3, 1), (0, 12)] {
+        let (paged_total, page) = repo
+            .query_scim_resources_page(&realm_a, ScimResourceSort::Id, None, offset, limit)
+            .await
+            .unwrap();
+        assert_eq!(paged_total, total);
+        assert_eq!(page, id_full[offset..(offset + limit).min(id_full.len())]);
+    }
+    for offset in [0, total, total + 10] {
+        let (t, page) = repo
+            .query_scim_resources_page(&realm_a, ScimResourceSort::Id, None, offset, 0)
+            .await
+            .unwrap();
+        assert_eq!((t, page.len()), (total, 0));
+    }
+    for offset in [total, total + 7] {
+        let (t, page) = repo
+            .query_scim_resources_page(&realm_a, ScimResourceSort::Id, None, offset, 5)
+            .await
+            .unwrap();
+        assert_eq!((t, page.len()), (total, 0));
+    }
+    let (other_id_total, other_id) = repo
+        .query_scim_resources_page(&realm_b, ScimResourceSort::Id, None, 0, usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(other_id_total, 4);
+    assert_id_order(&other_id);
+
+    // Exact `id eq` filtering.
+    let tie = format!("{prefix}-tie");
+    for sort in [ScimResourceSort::TypeThenId, ScimResourceSort::Id] {
+        let (t, page) = repo
+            .query_scim_resources_page(&realm_a, sort, Some(tie.as_str()), 0, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(t, 4, "tie filter total for {sort:?}");
+        assert_eq!(page.len(), 4);
+        assert!(matches!(page[0], ScimResource::User(_)));
+        assert!(matches!(page[1], ScimResource::Group(_)));
+        assert!(matches!(page[2], ScimResource::Device(_)));
+        assert!(matches!(page[3], ScimResource::EventSubscription(_)));
+        if sort == ScimResourceSort::Id {
+            assert_id_order(&page);
+        } else {
+            assert_default_order(&page);
+        }
+        // Offset/count boundaries on the filtered view.
+        let (ft, fp) = repo
+            .query_scim_resources_page(&realm_a, sort, Some(tie.as_str()), 1, 2)
+            .await
+            .unwrap();
+        assert_eq!((ft, fp.len()), (4, 2));
+        assert_eq!(fp, page[1..3]);
+        let (ft, fp) = repo
+            .query_scim_resources_page(&realm_a, sort, Some(tie.as_str()), 4, 5)
+            .await
+            .unwrap();
+        assert_eq!((ft, fp.len()), (4, 0));
+        let (ft, fp) = repo
+            .query_scim_resources_page(&realm_a, sort, Some(tie.as_str()), 0, 0)
+            .await
+            .unwrap();
+        assert_eq!((ft, fp.len()), (4, 0));
+    }
+    // Single-type hit.
+    let single = format!("{prefix}-u-a");
+    for sort in [ScimResourceSort::TypeThenId, ScimResourceSort::Id] {
+        let (t, page) = repo
+            .query_scim_resources_page(&realm_a, sort, Some(single.as_str()), 0, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!((t, page.len()), (1, 1));
+        assert!(matches!(page[0], ScimResource::User(_)));
+        assert_eq!(page[0].id(), single);
+    }
+    // Missing ID and cross-realm isolation for the filter.
+    for sort in [ScimResourceSort::TypeThenId, ScimResourceSort::Id] {
+        let (t, page) = repo
+            .query_scim_resources_page(&realm_a, sort, Some("no-such-id"), 0, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!((t, page.len()), (0, 0));
+        // Other-realm ID must not leak into this realm.
+        let other_id = format!("{prefix}-u-x");
+        let (t, page) = repo
+            .query_scim_resources_page(&realm_a, sort, Some(other_id.as_str()), 0, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!((t, page.len()), (0, 0));
+        // ... but it is visible in its own realm.
+        let (t, page) = repo
+            .query_scim_resources_page(&realm_b, sort, Some(other_id.as_str()), 0, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!((t, page.len()), (1, 1));
+        assert!(matches!(page[0], ScimResource::User(_)));
+        // Same-ID-different-type isolation: the tie exists in realm A only.
+        let (t, _) = repo
+            .query_scim_resources_page(&realm_b, sort, Some(tie.as_str()), 0, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(t, 0);
+    }
+
+    // Interleaved IDs prove global order differs from type-major order.
+    let inter = RealmId::from(format!("{prefix}-inter").as_str());
+    repo.create_realm(
+        &tenant,
+        &inter,
+        &format!("https://id.example.com/{}", inter.0),
+        None,
+    )
+    .await
+    .unwrap();
+    let ri = inter.0.as_str();
+    repo.create_scim_user(&user(&format!("{prefix}-i-a"), ri, "i-user"))
+        .await
+        .unwrap();
+    repo.create_scim_group(&group(&format!("{prefix}-i-A"), ri, "i-group"))
+        .await
+        .unwrap();
+    repo.create_scim_device(&device(&format!("{prefix}-i-_"), ri))
+        .await
+        .unwrap();
+    repo.create_scim_event_subscription(&subscription(&format!("{prefix}-i-0"), ri))
+        .await
+        .unwrap();
+    let (_, default_page) = repo
+        .query_scim_resources_page(&inter, ScimResourceSort::TypeThenId, None, 0, usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        default_page
+            .iter()
+            .map(|r| r.id().to_owned())
+            .collect::<Vec<_>>(),
+        vec![
+            format!("{prefix}-i-a"),
+            format!("{prefix}-i-A"),
+            format!("{prefix}-i-_"),
+            format!("{prefix}-i-0"),
+        ]
+    );
+    let (_, global_page) = repo
+        .query_scim_resources_page(&inter, ScimResourceSort::Id, None, 0, usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        global_page
+            .iter()
+            .map(|r| r.id().to_owned())
+            .collect::<Vec<_>>(),
+        vec![
+            format!("{prefix}-i-0"),
+            format!("{prefix}-i-A"),
+            format!("{prefix}-i-_"),
+            format!("{prefix}-i-a"),
+        ]
+    );
+    assert!(matches!(global_page[0], ScimResource::EventSubscription(_)));
+    assert!(matches!(global_page[1], ScimResource::Group(_)));
+    assert!(matches!(global_page[2], ScimResource::Device(_)));
+    assert!(matches!(global_page[3], ScimResource::User(_)));
+    // Filtered single hit in the interleaved realm.
+    let (t, page) = repo
+        .query_scim_resources_page(
+            &inter,
+            ScimResourceSort::Id,
+            Some(&format!("{prefix}-i-A")),
+            0,
+            usize::MAX,
+        )
+        .await
+        .unwrap();
+    assert_eq!((t, page.len()), (1, 1));
+    assert!(matches!(page[0], ScimResource::Group(_)));
 }
 
 // Deterministic churn: writers only insert; each read asserts its own
@@ -233,7 +451,7 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
 async fn exercise_churn(repo: Arc<AnyRepository>, prefix: &str) {
     let realm = RealmId::from(format!("{prefix}-corp").as_str());
     let (initial, _) = repo
-        .query_scim_resources_page(&realm, 0, usize::MAX)
+        .query_scim_resources_page(&realm, ScimResourceSort::TypeThenId, None, 0, usize::MAX)
         .await
         .unwrap();
     let writers = (0..4).map(|worker| {
@@ -267,26 +485,43 @@ async fn exercise_churn(repo: Arc<AnyRepository>, prefix: &str) {
     // Concurrent reads: every response is internally exact, whatever interleaves.
     for _ in 0..20 {
         let (total, full) = repo
-            .query_scim_resources_page(&realm, 0, usize::MAX)
+            .query_scim_resources_page(&realm, ScimResourceSort::TypeThenId, None, 0, usize::MAX)
             .await
             .unwrap();
         assert_eq!(full.len(), total);
         assert!(total >= initial);
-        assert_global_order(&full);
-        let (page_total, page) = repo.query_scim_resources_page(&realm, 1, 3).await.unwrap();
+        assert_default_order(&full);
+        let (page_total, page) = repo
+            .query_scim_resources_page(&realm, ScimResourceSort::TypeThenId, None, 1, 3)
+            .await
+            .unwrap();
         assert_eq!(page.len(), page_total.saturating_sub(1).min(3));
-        assert_global_order(&page);
+        assert_default_order(&page);
+        let (id_total, id_full) = repo
+            .query_scim_resources_page(&realm, ScimResourceSort::Id, None, 0, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(id_full.len(), id_total);
+        assert_id_order(&id_full);
+        assert_eq!(id_total, total);
     }
     for writer in writers {
         writer.await.unwrap();
     }
     let (total, full) = repo
-        .query_scim_resources_page(&realm, 0, usize::MAX)
+        .query_scim_resources_page(&realm, ScimResourceSort::TypeThenId, None, 0, usize::MAX)
         .await
         .unwrap();
     assert_eq!(total, initial + 20);
     assert_eq!(full.len(), total);
-    assert_global_order(&full);
+    assert_default_order(&full);
+    let (id_total, id_full) = repo
+        .query_scim_resources_page(&realm, ScimResourceSort::Id, None, 0, usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(id_total, total);
+    assert_eq!(id_full.len(), total);
+    assert_id_order(&id_full);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

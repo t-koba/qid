@@ -7,8 +7,8 @@ use super::{
 };
 use crate::{
     ScimCreate, ScimCreateError, ScimGroupAttribute, ScimGroupFilter, ScimGroupSort,
-    ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator, ScimResource, ScimUserAttribute,
-    ScimUserFilter, ScimUserSort,
+    ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator, ScimResource, ScimResourceSort,
+    ScimUserAttribute, ScimUserFilter, ScimUserSort,
     scim_filter::{caseless_equality_key, caseless_sort_key, complex_values, matches_caseless},
     traits::AuxScimRow,
 };
@@ -965,18 +965,197 @@ impl ScimRepository for FileRepository {
     async fn query_scim_resources_page(
         &self,
         realm_id: &RealmId,
+        sort: ScimResourceSort,
+        id_filter: Option<&str>,
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimResource>)> {
-        // One read guard is the same-view snapshot: totals and the page come
-        // from this guard, and only the requested page is cloned.
+        // One read guard is the same-view snapshot.
         let store = self.store.read().await;
         let realm = realm_id.as_str();
-        // Primary and auxiliary totals/pages use their realm-local ID indexes;
-        // unrelated realms are not visited under the global read lock.
+        if let Some(target) = id_filter {
+            let user_hit = store
+                .scim_users
+                .by_realm_ids
+                .get(realm)
+                .is_some_and(|ids| ids.contains(target));
+            let group_hit = store
+                .scim_groups
+                .by_realm_ids
+                .get(realm)
+                .is_some_and(|ids| ids.contains(target));
+            let device_hit = store
+                .scim_devices
+                .by_realm
+                .get(realm)
+                .is_some_and(|ids| ids.contains(target));
+            let subscription_hit = store
+                .scim_event_subscriptions
+                .by_realm
+                .get(realm)
+                .is_some_and(|ids| ids.contains(target));
+            let mut ranks = Vec::new();
+            if user_hit {
+                ranks.push(0u8);
+            }
+            if group_hit {
+                ranks.push(1u8);
+            }
+            if device_hit {
+                ranks.push(2u8);
+            }
+            if subscription_hit {
+                ranks.push(3u8);
+            }
+            if sort == ScimResourceSort::Id {
+                ranks.sort_unstable();
+            }
+            let total = ranks.len();
+            if limit == 0 || offset >= total {
+                return Ok((total, Vec::new()));
+            }
+            let mut page = Vec::new();
+            for rank in ranks.into_iter().skip(offset).take(limit) {
+                match rank {
+                    0 => {
+                        if let Some(record) = store.scim_users.get(target).cloned() {
+                            page.push(ScimResource::User(record));
+                        }
+                    }
+                    1 => {
+                        if let Some(record) = store.scim_groups.get(target).cloned() {
+                            page.push(ScimResource::Group(record));
+                        }
+                    }
+                    2 => {
+                        if let Some(record) = store.scim_devices.get(target).cloned() {
+                            page.push(ScimResource::Device(record));
+                        }
+                    }
+                    _ => {
+                        if let Some(record) = store.scim_event_subscriptions.get(target).cloned() {
+                            page.push(ScimResource::EventSubscription(record));
+                        }
+                    }
+                }
+            }
+            return Ok((total, page));
+        }
+        if sort == ScimResourceSort::Id {
+            let user_ids = store.scim_users.by_realm_ids.get(realm);
+            let group_ids = store.scim_groups.by_realm_ids.get(realm);
+            let device_ids = store.scim_devices.by_realm.get(realm);
+            let subscription_ids = store.scim_event_subscriptions.by_realm.get(realm);
+            let total = user_ids
+                .map_or(0, |ids| ids.len())
+                .saturating_add(group_ids.map_or(0, |ids| ids.len()))
+                .saturating_add(device_ids.map_or(0, |ids| ids.len()))
+                .saturating_add(subscription_ids.map_or(0, |ids| ids.len()));
+            if limit == 0 || offset >= total {
+                return Ok((total, Vec::new()));
+            }
+            let mut users = user_ids
+                .map(|ids| ids.iter())
+                .unwrap_or_default()
+                .peekable();
+            let mut groups = group_ids
+                .map(|ids| ids.iter())
+                .unwrap_or_default()
+                .peekable();
+            let mut devices = device_ids
+                .map(|ids| ids.iter())
+                .unwrap_or_default()
+                .peekable();
+            let mut subscriptions = subscription_ids
+                .map(|ids| ids.iter())
+                .unwrap_or_default()
+                .peekable();
+            let mut skipped = 0usize;
+            while skipped < offset {
+                let mut best: Option<(u8, &String)> = None;
+                for (rank, head) in [
+                    (0u8, users.peek()),
+                    (1u8, groups.peek()),
+                    (2u8, devices.peek()),
+                    (3u8, subscriptions.peek()),
+                ] {
+                    if let Some(id) = head
+                        && best
+                            .is_none_or(|(best_rank, best_id)| (*id, rank) < (best_id, best_rank))
+                    {
+                        best = Some((rank, id));
+                    }
+                }
+                let Some((rank, _)) = best else {
+                    break;
+                };
+                match rank {
+                    0 => {
+                        users.next();
+                    }
+                    1 => {
+                        groups.next();
+                    }
+                    2 => {
+                        devices.next();
+                    }
+                    _ => {
+                        subscriptions.next();
+                    }
+                }
+                skipped += 1;
+            }
+            let mut page = Vec::new();
+            while page.len() < limit {
+                let mut best: Option<(u8, String)> = None;
+                for (rank, head) in [
+                    (0u8, users.peek()),
+                    (1u8, groups.peek()),
+                    (2u8, devices.peek()),
+                    (3u8, subscriptions.peek()),
+                ] {
+                    if let Some(id) = head
+                        && best
+                            .as_ref()
+                            .is_none_or(|existing| (*id, rank) < (&existing.1, existing.0))
+                    {
+                        best = Some((rank, (*id).clone()));
+                    }
+                }
+                let Some((rank, id)) = best else {
+                    break;
+                };
+                match rank {
+                    0 => {
+                        users.next();
+                        if let Some(record) = store.scim_users.get(&id).cloned() {
+                            page.push(ScimResource::User(record));
+                        }
+                    }
+                    1 => {
+                        groups.next();
+                        if let Some(record) = store.scim_groups.get(&id).cloned() {
+                            page.push(ScimResource::Group(record));
+                        }
+                    }
+                    2 => {
+                        devices.next();
+                        if let Some(record) = store.scim_devices.get(&id).cloned() {
+                            page.push(ScimResource::Device(record));
+                        }
+                    }
+                    _ => {
+                        subscriptions.next();
+                        if let Some(record) = store.scim_event_subscriptions.get(&id).cloned() {
+                            page.push(ScimResource::EventSubscription(record));
+                        }
+                    }
+                }
+            }
+            return Ok((total, page));
+        }
         let user_total = store.scim_users.id_page(realm, 0, 0).0;
         let group_total = store.scim_groups.id_page(realm, 0, 0).0;
-        // Auxiliary totals reuse the ID-ordered index without cloning rows.
         let device_total = store.scim_devices.page(realm, 0, 0).0;
         let subscription_total = store.scim_event_subscriptions.page(realm, 0, 0).0;
         let total = user_total

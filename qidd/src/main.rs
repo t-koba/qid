@@ -2321,6 +2321,40 @@ mod tests {
             assert_eq!(groups, expected_group.into_iter().collect());
         }
 
+        for credential in [None, Some(bearer("unknown"))] {
+            let mut request = Request::post("/scim/v2/.search");
+            if let Some(credential) = credential {
+                request = request.header(header::AUTHORIZATION, credential);
+            }
+            let request = request
+                .header(header::CONTENT_TYPE, "application/scim+json")
+                .header(header::ACCEPT, "application/scim+json")
+                .body(Body::from(search_body.clone()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        let filtered_body = json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:SearchRequest"],
+            "filter": "meta.resourceType eq \"Group\"",
+        })
+        .to_string();
+        let request = Request::post("/scim/v2/.search?realm=partner")
+            .header(header::AUTHORIZATION, bearer("corp-read"))
+            .header(header::CONTENT_TYPE, "application/scim+json")
+            .header(header::ACCEPT, "application/scim+json")
+            .body(Body::from(filtered_body))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(body["totalResults"], 1);
+        let resources = body["Resources"].as_array().expect("SCIM resources");
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0]["displayName"], "corp-search-group");
+
         let denied_search = Request::post("/scim/v2/.search")
             .header(header::AUTHORIZATION, bearer("corp-write"))
             .header(header::CONTENT_TYPE, "application/scim+json")

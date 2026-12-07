@@ -1425,6 +1425,7 @@ async fn oid4vci_jwt_vc_json_wallet_issues_verifies_and_revokes() {
     state_mut
         .vc_issuer_signers
         .insert("test".into(), issuer_signer);
+    state_mut.plan.realms[0].vc_max_credential_lifetime_seconds = 1800;
     state_mut.jwks = serde_json::json!({ "keys": [issuer_key.public_jwk] });
     let state = Arc::new(state_mut);
     let app = Router::new()
@@ -1609,6 +1610,11 @@ async fn oid4vci_jwt_vc_json_wallet_issues_verifies_and_revokes() {
     let issued_at = credential_payload["nbf"].as_u64().unwrap();
     let expires_at = credential_payload["exp"].as_u64().unwrap();
     assert!(expires_at > issued_at);
+    assert_eq!(
+        expires_at - issued_at,
+        1800,
+        "a positive sub-hour realm maximum must still permit issuance"
+    );
     let vc = &credential_payload["vc"];
     assert!(
         vc.get("visible_claims").is_none(),

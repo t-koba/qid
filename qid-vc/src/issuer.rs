@@ -394,7 +394,7 @@ pub async fn issue_jwt_vc_json_from_bearer<R: Repository>(
         })
         .collect();
     let claims = credential_claims_for_user(&user, &effective_claim_names)?;
-    let lifetime_seconds = 3600;
+    let lifetime_seconds = 3600.min(realm.vc_max_credential_lifetime_seconds);
     if lifetime_seconds == 0 {
         return Err(bad_request("Credential lifetime must be greater than zero"));
     }

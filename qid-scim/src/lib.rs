@@ -235,7 +235,7 @@ async fn list_devices<R: Repository>(
         return malformed_auxiliary_query_response();
     };
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
-    let pagination = if query.is_cursor_mode() {
+    let pagination = if query.uses_signed_pagination() {
         let pagination_result: Result<_, inbound::PaginationError> =
             inbound::Pagination::new_auxiliary(&state, "Devices", &realm, &query);
         match pagination_result {
@@ -438,7 +438,7 @@ async fn list_event_subscriptions<R: Repository>(
         return malformed_auxiliary_query_response();
     };
     let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
-    let pagination = if query.is_cursor_mode() {
+    let pagination = if query.uses_signed_pagination() {
         let pagination_result: Result<_, inbound::PaginationError> =
             inbound::Pagination::new_auxiliary(&state, "EventSubscriptions", &realm, &query);
         match pagination_result {

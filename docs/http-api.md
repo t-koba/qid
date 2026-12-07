@@ -1064,9 +1064,12 @@ HTTP 400 for malformed structured spellings of `filter`, `startIndex`,
 parameters are ignored.
 
 Pagination mode depends on `cursor`. Without a cursor, index pagination applies:
-an explicit `count` above 200 is capped for that page. User/Group and Root Search
+an explicit `count` above 200 is capped at 200 for that page. User/Group and Root Search
 index responses include `nextCursor` when `count` is nonzero and more results
-remain. Device and EventSubscription index responses never include one. An
+remain. Device and EventSubscription index responses with `count` omitted or at most
+200 never include one; an index request with `count` above 200 is capped at 200 but
+includes `nextCursor` when more results remain, which clients follow with the original
+requested `count`. An
 issued cursor records the original requested `count`. To continue, repeat that
 exact count; each page remains capped at 200, even when the encoded count exceeds
 200. An explicitly empty `cursor` (`cursor=`) starts cursor pagination at the
@@ -1076,8 +1079,9 @@ resolved realm; User/Group cursors also bind the filter and normalized sort,
 while Root cursors bind the raw filter and normalized sort. Pass `nextCursor` as
 `cursor` in the URL or JSON SearchRequest body and repeat the filter and sort
 where applicable, plus the encoded `count` (default 100 if omitted). A `count`
-above 200 on an empty cursor or a different count on continuation returns HTTP
-400 with `scimType: invalidCount`. Invalid, expired, or older unscoped cursors
+above 200 on an empty cursor, or a continuation without the exact encoded count
+(including when `count` is omitted), returns HTTP 400 with `scimType: invalidCount`.
+Invalid, expired, or older unscoped cursors
 return HTTP 400 with `scimType: invalidCursor`; GET and POST use the same SCIM
 Error shapes.
 This is a limited subset, not general SCIM filter conformance.
@@ -1101,12 +1105,17 @@ Device and EventSubscription collection GETs accept only `realm`, `startIndex`,
 `count`, and `cursor`. Results are ordered by ID within the resolved realm; an
 authenticated realm takes precedence over the query parameter. `startIndex` defaults
 to 1; values below 1 select the first result. Pagination uses
-the shared count and cursor rules above, but index responses never carry
-`nextCursor`; use `cursor=` to start cursor mode, and a cursor-mode response
-includes `nextCursor` only when results remain. Zero or negative counts on an
+the shared count and cursor rules above: an ordinary index request (`count` omitted or
+at most 200) never carries `nextCursor`, while an over-cap index request (`count` above
+200, no `cursor`) is capped at 200 and carries `nextCursor` when more results remain;
+clients follow it with the original `count`. Use `cursor=` to start cursor mode, and a
+cursor-mode response includes `nextCursor` only when results remain. An explicitly empty
+`cursor` with `count` above 200 returns HTTP 400 with `scimType: invalidCount`; a
+continuation must repeat the exact encoded `count`, so an omitted or different count also
+returns `invalidCount`. Zero or negative counts on an
 index request or empty-cursor first page return an empty page with the full realm
 total. The SCIM ListResponse includes `schemas`, `totalResults`, `startIndex`,
-`itemsPerPage`, and `Resources` (plus `nextCursor` in cursor mode only).
+`itemsPerPage`, and `Resources` (plus `nextCursor` when a cursor is issued).
 Filtering, sorting, malformed values, and unsupported query keys return a SCIM
 Error with HTTP `400`; invalid cursors report `invalidCursor`.
 

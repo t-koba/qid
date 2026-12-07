@@ -189,6 +189,10 @@ impl AuxiliaryListQuery {
         self.cursor.is_some()
     }
 
+    pub(crate) fn uses_signed_pagination(&self) -> bool {
+        self.is_cursor_mode() || self.count.is_some_and(|count| count > MAX_LIST_RESULTS)
+    }
+
     pub(crate) fn page(&self) -> (usize, usize) {
         list::index_page(self.start_index, self.count)
     }

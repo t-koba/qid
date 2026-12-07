@@ -1,9 +1,10 @@
 //! Cross-resource SCIM Search (`POST <base>/.search`).
 //!
-//! Deliberately documented subset: no filter, exact `id eq`, or exact `externalId eq`,
-//! no `sortBy` (type-then-ID) or `sortBy=id` with ascending global order,
-//! bounded index/cursor pagination bound to the resolved realm, raw filter,
-//! and normalized sort.
+//! Deliberately documented subset: no filter, exact `id eq`, exact
+//! `externalId eq`, or exact `meta.resourceType eq`, no `sortBy`
+//! (type-then-ID) or `sortBy=id` with ascending global order, bounded
+//! index/cursor pagination bound to the resolved realm, raw filter, and
+//! normalized sort.
 
 use super::custom::{self, Projection};
 use super::list::{Pagination, SearchQuery, SearchRequest};
@@ -114,12 +115,17 @@ fn parse_root_search_filter(filter_value: Option<&str>) -> QidResult<Option<Scim
     let Some(raw) = filter_value else {
         return Ok(None);
     };
-    let parsed = filter::parse_eq_filter(raw, &["id", "externalId"])?;
+    let parsed = filter::parse_eq_filter(raw, &["id", "externalId", "meta.resourceType"])?;
     let filter = match parsed.value {
         filter::EqFilterValue::String(value) if parsed.attribute.eq_ignore_ascii_case("id") => {
             ScimResourceFilter::Id(value)
         }
-        filter::EqFilterValue::String(value) => ScimResourceFilter::ExternalId(value),
+        filter::EqFilterValue::String(value)
+            if parsed.attribute.eq_ignore_ascii_case("externalId") =>
+        {
+            ScimResourceFilter::ExternalId(value)
+        }
+        filter::EqFilterValue::String(value) => ScimResourceFilter::ResourceType(value),
         filter::EqFilterValue::Bool(_) => {
             return Err(QidError::BadRequest {
                 message: "SCIM filter value must be a quoted string".to_string(),

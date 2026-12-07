@@ -784,6 +784,23 @@ pub enum ScimResourceFilter {
     Id(String),
     /// Match the case-exact common SCIM externalId attribute.
     ExternalId(String),
+    /// Match one canonical `meta.resourceType` value (`User`, `Group`,
+    /// `Device`, or `EventSubscription`, case-sensitive). Any other quoted
+    /// string matches nothing.
+    ResourceType(String),
+}
+
+impl ScimResourceFilter {
+    /// Deterministic type rank for a canonical `meta.resourceType` value.
+    pub(crate) fn resource_type_rank_for(value: &str) -> Option<u8> {
+        match value {
+            "User" => Some(0),
+            "Group" => Some(1),
+            "Device" => Some(2),
+            "EventSubscription" => Some(3),
+            _ => None,
+        }
+    }
 }
 
 /// Cross-resource page order for `query_scim_resources_page`.

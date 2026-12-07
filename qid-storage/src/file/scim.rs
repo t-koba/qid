@@ -589,6 +589,26 @@ fn resource_from_key(store: &super::Store, rank: u8, id: &str) -> Option<ScimRes
     }
 }
 
+fn resource_type_selection<'a>(
+    store: &'a super::Store,
+    realm: &str,
+    target: &str,
+) -> Option<[Option<&'a BTreeSet<String>>; 4]> {
+    let rank = ScimResourceFilter::resource_type_rank_for(target)?;
+    let (users, groups, devices, subscriptions) = match rank {
+        0 => (store.scim_users.by_realm_ids.get(realm), None, None, None),
+        1 => (None, store.scim_groups.by_realm_ids.get(realm), None, None),
+        2 => (None, None, store.scim_devices.by_realm.get(realm), None),
+        _ => (
+            None,
+            None,
+            None,
+            store.scim_event_subscriptions.by_realm.get(realm),
+        ),
+    };
+    Some([users, groups, devices, subscriptions])
+}
+
 fn resources_from_keys(store: &super::Store, keys: Vec<(u8, String)>) -> Vec<ScimResource> {
     keys.into_iter()
         .filter_map(|(rank, id)| resource_from_key(store, rank, &id))
@@ -1166,6 +1186,21 @@ impl ScimRepository for FileRepository {
                 resources_from_keys(&store, resource_page_keys(ids, sort, offset, None, limit));
             return Ok((total, page));
         }
+        if let Some(ScimResourceFilter::ResourceType(target)) = filter {
+            let Some(ids) = resource_type_selection(&store, realm, target) else {
+                return Ok((0, Vec::new()));
+            };
+            let total = ids
+                .iter()
+                .map(|ids| ids.map_or(0, BTreeSet::len))
+                .fold(0usize, usize::saturating_add);
+            if limit == 0 || offset >= total {
+                return Ok((total, Vec::new()));
+            }
+            let page =
+                resources_from_keys(&store, resource_page_keys(ids, sort, offset, None, limit));
+            return Ok((total, page));
+        }
         if let Some(ScimResourceFilter::Id(target)) = filter {
             let user_hit = store
                 .scim_users
@@ -1452,6 +1487,20 @@ impl ScimRepository for FileRepository {
                 store.scim_devices.exact_external_id_ids(realm, target),
                 None,
             ];
+            let total = ids
+                .iter()
+                .map(|ids| ids.map_or(0, BTreeSet::len))
+                .fold(0usize, usize::saturating_add);
+            let page =
+                resources_from_keys(&store, resource_page_keys(ids, sort, 0, Some(after), limit));
+            return Ok((total, page));
+        }
+        if let Some(ScimResourceFilter::ResourceType(target)) = filter {
+            let store = self.store.read().await;
+            let realm = realm_id.as_str();
+            let Some(ids) = resource_type_selection(&store, realm, target) else {
+                return Ok((0, Vec::new()));
+            };
             let total = ids
                 .iter()
                 .map(|ids| ids.map_or(0, BTreeSet::len))

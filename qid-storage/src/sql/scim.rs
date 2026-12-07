@@ -780,6 +780,118 @@ impl SqlRepository {
         }
     }
 
+    fn scim_resource_type_table(resource_type: &str) -> Option<(&'static str, u8)> {
+        let rank = ScimResourceFilter::resource_type_rank_for(resource_type)?;
+        let table = match rank {
+            0 => "scim_users",
+            1 => "scim_groups",
+            2 => "scim_devices",
+            3 => "scim_event_subscriptions",
+            _ => return None,
+        };
+        Some((table, rank))
+    }
+
+    async fn query_scim_resource_type_page(
+        &self,
+        realm_id: &RealmId,
+        sort: ScimResourceSort,
+        resource_type: &str,
+        offset: usize,
+        after: Option<&ScimResourceCursor>,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimResource>)> {
+        let Some((table, rank)) = Self::scim_resource_type_table(resource_type) else {
+            return Ok((0, Vec::new()));
+        };
+        // One snapshot transaction is the same-view snapshot: the filtered
+        // COUNT and the bounded page read the same snapshot, and only the
+        // requested page keys plus their rows are fetched with
+        // database-bounded LIMIT/OFFSET.
+        let mut tx = self
+            .pool
+            .begin_with(match self.database_kind {
+                SqlDatabaseKind::Sqlite => "BEGIN",
+                SqlDatabaseKind::Postgres => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            })
+            .await
+            .map_err(storage_to_qid_error)?;
+        let realm = realm_id.as_str();
+        let (total,): (i64,) = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {table} WHERE realm_id = $1"
+        )))
+        .bind(realm)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage_to_qid_error)?;
+        let total = total.max(0) as usize;
+        if limit == 0 || (after.is_none() && offset >= total) {
+            tx.commit().await.map_err(storage_to_qid_error)?;
+            return Ok((total, Vec::new()));
+        }
+        // Single-type pages keep ID-ascending order under both sorts; the
+        // cursor tuple only decides the seek bound for the selected rank.
+        let id_collation = self.scim_id_collation();
+        let condition = match (sort, after) {
+            (ScimResourceSort::TypeThenId, Some(cursor)) if rank < cursor.type_rank => {
+                tx.commit().await.map_err(storage_to_qid_error)?;
+                return Ok((total, Vec::new()));
+            }
+            (ScimResourceSort::TypeThenId, Some(cursor)) if rank > cursor.type_rank => {
+                String::new()
+            }
+            (ScimResourceSort::Id, Some(cursor)) if rank > cursor.type_rank => {
+                " AND id COLLATE ".to_owned() + id_collation + " >= $2 COLLATE " + id_collation
+            }
+            (_, Some(_)) => {
+                " AND id COLLATE ".to_owned() + id_collation + " > $2 COLLATE " + id_collation
+            }
+            _ => String::new(),
+        };
+        // A TypeThenId continuation from a lower-rank type needs no anchor
+        // predicate; keep positional parameters dense so PostgreSQL never
+        // sees a LIMIT $3 without a $2.
+        let has_anchor = after.is_some() && !condition.is_empty();
+        let (limit_param, offset_clause) = if has_anchor {
+            (3usize, String::new())
+        } else if after.is_some() {
+            (2usize, String::new())
+        } else {
+            (2usize, " OFFSET $3".to_owned())
+        };
+        let statement = AssertSqlSafe(format!(
+            "SELECT id, {rank} AS resource_type_rank FROM {table} WHERE realm_id = $1{condition} ORDER BY id COLLATE {id_collation} ASC LIMIT ${limit_param}{offset_clause}"
+        ));
+        let keys: Vec<(String, i64)> = if has_anchor {
+            let anchor = after.map(|cursor| cursor.id.as_str()).unwrap_or("");
+            sqlx::query_as(statement)
+                .bind(realm)
+                .bind(anchor)
+                .bind(page_bound(limit))
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(storage_to_qid_error)?
+        } else if after.is_some() {
+            sqlx::query_as(statement)
+                .bind(realm)
+                .bind(page_bound(limit))
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(storage_to_qid_error)?
+        } else {
+            sqlx::query_as(statement)
+                .bind(realm)
+                .bind(page_bound(limit))
+                .bind(page_bound(offset))
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(storage_to_qid_error)?
+        };
+        let page = scim_resources_for_keys(&mut tx, realm, keys).await?;
+        tx.commit().await.map_err(storage_to_qid_error)?;
+        Ok((total, page))
+    }
+
     async fn query_scim_external_id_page(
         &self,
         realm_id: &RealmId,
@@ -1908,6 +2020,11 @@ impl ScimRepository for SqlRepository {
                 .query_scim_external_id_page(realm_id, sort, external_id, offset, None, limit)
                 .await;
         }
+        if let Some(ScimResourceFilter::ResourceType(resource_type)) = filter {
+            return self
+                .query_scim_resource_type_page(realm_id, sort, resource_type, offset, None, limit)
+                .await;
+        }
         let id_filter = match filter {
             Some(ScimResourceFilter::Id(id)) => Some(id.as_str()),
             _ => None,
@@ -2227,6 +2344,11 @@ impl ScimRepository for SqlRepository {
         if let Some(ScimResourceFilter::ExternalId(external_id)) = filter {
             return self
                 .query_scim_external_id_page(realm_id, sort, external_id, 0, Some(after), limit)
+                .await;
+        }
+        if let Some(ScimResourceFilter::ResourceType(resource_type)) = filter {
+            return self
+                .query_scim_resource_type_page(realm_id, sort, resource_type, 0, Some(after), limit)
                 .await;
         }
         if let Some(ScimResourceFilter::Id(_)) = filter {

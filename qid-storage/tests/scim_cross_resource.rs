@@ -599,6 +599,195 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
     assert_eq!((t, page.len()), (1, 1));
     assert!(matches!(page[0], ScimResource::Group(_)));
 
+    // Canonical `resourceType` selection: each canonical value selects exactly
+    // its own type with an exact total, realm isolation, offset boundaries and
+    // keyset continuation under both sorts; unknown values match nothing.
+    for (value, expected_rank) in [
+        ("User", 0u8),
+        ("Group", 1u8),
+        ("Device", 2u8),
+        ("EventSubscription", 3u8),
+    ] {
+        let filter = ScimResourceFilter::ResourceType(value.to_owned());
+        for sort in [ScimResourceSort::TypeThenId, ScimResourceSort::Id] {
+            let (total, full) = repo
+                .query_scim_resources_page(&realm_a, sort, Some(&filter), 0, 32)
+                .await
+                .unwrap();
+            assert_eq!(total, 3, "{value} total for {sort:?}");
+            assert_eq!(full.len(), 3, "{value} page for {sort:?}");
+            assert!(
+                full.iter()
+                    .all(|r| r.resource_type_rank() == expected_rank && r.realm_id() == a),
+                "{value} selection for {sort:?}"
+            );
+            for window in full.windows(2) {
+                assert!(
+                    window[0].id() <= window[1].id(),
+                    "{value} page is not ID-ascending for {sort:?}"
+                );
+            }
+            assert_keyset_pages(repo, &realm_a, sort, Some(&filter)).await;
+            // Exercise continuation from an actual mid-page cursor in this
+            // single-type result, including on the environment-gated PG path.
+            let (first_total, first_page) = repo
+                .query_scim_resources_page(&realm_a, sort, Some(&filter), 0, 1)
+                .await
+                .unwrap();
+            assert_eq!(
+                (first_total, first_page.len()),
+                (3, 1),
+                "{value} first cursor page for {sort:?}"
+            );
+            assert_eq!(
+                first_page.as_slice(),
+                &full[..1],
+                "{value} first cursor item for {sort:?}"
+            );
+            let cursor = resource_cursor(&first_page[0]);
+            let (next_total, next_page) = repo
+                .query_scim_resources_page_after(&realm_a, sort, Some(&filter), &cursor, 2)
+                .await
+                .unwrap();
+            assert_eq!(next_total, 3, "{value} continuation total for {sort:?}");
+            assert_eq!(
+                next_page,
+                full[1..],
+                "{value} cursor continuation for {sort:?}"
+            );
+            let (ft, fp) = repo
+                .query_scim_resources_page(&realm_a, sort, Some(&filter), 1, 1)
+                .await
+                .unwrap();
+            assert_eq!((ft, fp.len()), (3, 1), "{value} index page for {sort:?}");
+            assert_eq!(fp, full[1..2], "{value} index slice for {sort:?}");
+            let (ft, fp) = repo
+                .query_scim_resources_page(&realm_a, sort, Some(&filter), 3, 5)
+                .await
+                .unwrap();
+            assert_eq!(
+                (ft, fp.len()),
+                (3, 0),
+                "{value} past-end index for {sort:?}"
+            );
+            let (ft, fp) = repo
+                .query_scim_resources_page(&realm_a, sort, Some(&filter), 0, 0)
+                .await
+                .unwrap();
+            assert_eq!((ft, fp.len()), (3, 0), "{value} empty limit for {sort:?}");
+            let (t, page) = repo
+                .query_scim_resources_page(&realm_b, sort, Some(&filter), 0, 32)
+                .await
+                .unwrap();
+            assert_eq!(
+                (t, page.len()),
+                (1, 1),
+                "{value} other-realm total for {sort:?}"
+            );
+            assert_eq!(page[0].resource_type_rank(), expected_rank);
+            assert_eq!(page[0].realm_id(), b);
+        }
+        let (t, page) = repo
+            .query_scim_resources_page(
+                &RealmId::from("missing"),
+                ScimResourceSort::TypeThenId,
+                Some(&filter),
+                0,
+                32,
+            )
+            .await
+            .unwrap();
+        assert_eq!((t, page.len()), (0, 0), "{value} missing realm");
+    }
+    // Unknown `resourceType` values are case-sensitive and match nothing on
+    // both the index and cursor paths under both sorts.
+    for unknown in ["user", "Bogus"] {
+        let filter = ScimResourceFilter::ResourceType(unknown.to_owned());
+        for sort in [ScimResourceSort::TypeThenId, ScimResourceSort::Id] {
+            let (t, page) = repo
+                .query_scim_resources_page(&realm_a, sort, Some(&filter), 0, 32)
+                .await
+                .unwrap();
+            assert_eq!((t, page.len()), (0, 0), "unknown {unknown:?} for {sort:?}");
+            let (t, page) = repo
+                .query_scim_resources_page_after(
+                    &realm_a,
+                    sort,
+                    Some(&filter),
+                    &ScimResourceCursor {
+                        id: format!("{prefix}-u-a"),
+                        type_rank: 0,
+                    },
+                    10,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                (t, page.len()),
+                (0, 0),
+                "unknown {unknown:?} cursor for {sort:?}"
+            );
+        }
+    }
+    // Lower-rank `TypeThenId` cursors resume the whole selected later type
+    // with no anchor predicate; this is the continuation that previously left
+    // a positional-parameter hole in the PostgreSQL single-type query.
+    let device_filter = ScimResourceFilter::ResourceType("Device".to_owned());
+    let before = ScimResourceCursor {
+        id: format!("{prefix}-u-a"),
+        type_rank: 0,
+    };
+    let (total, page) = repo
+        .query_scim_resources_page_after(
+            &realm_a,
+            ScimResourceSort::TypeThenId,
+            Some(&device_filter),
+            &before,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(total, 3, "lower-rank device total");
+    assert_eq!(page.len(), 3, "lower-rank device page");
+    assert!(page.iter().all(|r| r.resource_type_rank() == 2));
+    for window in page.windows(2) {
+        assert!(window[0].id() < window[1].id());
+    }
+    // Global-ID cursors from a lower rank still bound the single type by ID.
+    let (total, page) = repo
+        .query_scim_resources_page_after(
+            &realm_a,
+            ScimResourceSort::Id,
+            Some(&device_filter),
+            &ScimResourceCursor {
+                id: String::new(),
+                type_rank: 0,
+            },
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(total, 3, "lower-rank global device total");
+    assert_eq!(page.len(), 3, "lower-rank global device page");
+    assert!(page.iter().all(|r| r.resource_type_rank() == 2));
+    // A cursor past the selected type preserves the total but returns nothing.
+    let user_filter = ScimResourceFilter::ResourceType("User".to_owned());
+    let past = ScimResourceCursor {
+        id: "zzz".to_owned(),
+        type_rank: 3,
+    };
+    let (total, page) = repo
+        .query_scim_resources_page_after(
+            &realm_a,
+            ScimResourceSort::TypeThenId,
+            Some(&user_filter),
+            &past,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!((total, page.len()), (3, 0), "past-type user cursor");
+
     for sort in [ScimResourceSort::TypeThenId, ScimResourceSort::Id] {
         assert_keyset_pages(repo, &realm_a, sort, None).await;
     }

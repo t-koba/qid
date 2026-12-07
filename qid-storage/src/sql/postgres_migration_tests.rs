@@ -36,6 +36,16 @@ fn postgres_migrations_adapt_sqlite_expressions_and_keep_source_checksums() {
             "ON {table} (realm_id, substr(external_id, 1, 128) COLLATE \"C\", id);"
         )));
     }
+    let device_external_id_index = postgres
+        .iter()
+        .find(|migration| migration.version == 20261207000001)
+        .expect("SCIM Device external ID index migration exists");
+    assert!(
+        device_external_id_index
+            .sql
+            .as_str()
+            .contains("ON scim_devices (realm_id, substr(external_id, 1, 128) COLLATE \"C\", id);")
+    );
     let original = MIGRATOR
         .iter()
         .find(|migration| {

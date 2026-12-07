@@ -1,6 +1,6 @@
 //! Cross-resource SCIM Search (`POST <base>/.search`).
 //!
-//! Deliberately documented subset: no filter or exactly `id eq "<string>"`,
+//! Deliberately documented subset: no filter, exact `id eq`, or exact `externalId eq`,
 //! no `sortBy` (type-then-ID) or `sortBy=id` with ascending global order,
 //! bounded index/cursor pagination bound to the resolved realm, raw filter,
 //! and normalized sort.
@@ -16,7 +16,7 @@ use qid_core::{
     state::SharedState,
     tenant::RealmId,
 };
-use qid_storage::{Repository, ScimResource, ScimResourceCursor};
+use qid_storage::{Repository, ScimResource, ScimResourceCursor, ScimResourceFilter};
 use std::sync::Arc;
 
 use crate::{ScimRequestContext, filter, response};
@@ -50,7 +50,7 @@ pub(crate) async fn search_root<R: Repository>(
         Ok(value) => value,
         Err(error) => return super::list::pagination_error(error),
     };
-    let id_filter = match parse_id_filter(query.filter.as_deref()) {
+    let filter = match parse_root_search_filter(query.filter.as_deref()) {
         Ok(filter) => filter,
         Err(error) => return super::scim_validation_error(error),
     };
@@ -66,7 +66,7 @@ pub(crate) async fn search_root<R: Repository>(
             .query_scim_resources_page_after(
                 &RealmId(realm.clone()),
                 sort.order,
-                id_filter.as_deref(),
+                filter.as_ref(),
                 after,
                 page_limit,
             )
@@ -77,7 +77,7 @@ pub(crate) async fn search_root<R: Repository>(
             .query_scim_resources_page(
                 &RealmId(realm.clone()),
                 sort.order,
-                id_filter.as_deref(),
+                filter.as_ref(),
                 pagination.start,
                 pagination.count,
             )
@@ -110,17 +110,23 @@ pub(crate) async fn search_root<R: Repository>(
     pagination.response_root(total, resources, after, has_more)
 }
 
-fn parse_id_filter(filter: Option<&str>) -> QidResult<Option<String>> {
-    let Some(raw) = filter else {
+fn parse_root_search_filter(filter_value: Option<&str>) -> QidResult<Option<ScimResourceFilter>> {
+    let Some(raw) = filter_value else {
         return Ok(None);
     };
-    let parsed = filter::parse_eq_filter(raw, &["id"])?;
-    match parsed.value {
-        filter::EqFilterValue::String(value) => Ok(Some(value)),
-        filter::EqFilterValue::Bool(_) => Err(QidError::BadRequest {
-            message: "SCIM filter value must be a quoted string".to_string(),
-        }),
-    }
+    let parsed = filter::parse_eq_filter(raw, &["id", "externalId"])?;
+    let filter = match parsed.value {
+        filter::EqFilterValue::String(value) if parsed.attribute.eq_ignore_ascii_case("id") => {
+            ScimResourceFilter::Id(value)
+        }
+        filter::EqFilterValue::String(value) => ScimResourceFilter::ExternalId(value),
+        filter::EqFilterValue::Bool(_) => {
+            return Err(QidError::BadRequest {
+                message: "SCIM filter value must be a quoted string".to_string(),
+            });
+        }
+    };
+    Ok(Some(filter))
 }
 
 fn render_root_resource(

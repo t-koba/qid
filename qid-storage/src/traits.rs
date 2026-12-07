@@ -658,6 +658,10 @@ pub enum ScimDeleteOutcome {
 pub(crate) trait AuxScimRow: Clone + Send + Sync {
     fn identity(&self) -> (&str, &str, Option<u64>);
 
+    fn external_id(&self) -> Option<&str> {
+        None
+    }
+
     fn validate_replacement(&self, replacement: &Self) -> QidResult<()> {
         if self.identity() != replacement.identity() {
             return Err(QidError::BadRequest {
@@ -671,6 +675,10 @@ pub(crate) trait AuxScimRow: Clone + Send + Sync {
 impl AuxScimRow for ScimDeviceRecord {
     fn identity(&self) -> (&str, &str, Option<u64>) {
         (&self.id, &self.realm_id, None)
+    }
+
+    fn external_id(&self) -> Option<&str> {
+        self.external_id.as_deref()
     }
 }
 
@@ -767,6 +775,15 @@ pub struct ScimResourceCursor {
     pub id: String,
     /// Deterministic type rank (User=0, Group=1, Device=2, EventSubscription=3).
     pub type_rank: u8,
+}
+
+/// Exact root Search predicate applied before cross-resource pagination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScimResourceFilter {
+    /// Match the server-assigned SCIM resource ID.
+    Id(String),
+    /// Match the case-exact common SCIM externalId attribute.
+    ExternalId(String),
 }
 
 /// Cross-resource page order for `query_scim_resources_page`.
@@ -1024,14 +1041,14 @@ pub trait ScimRepository: Send + Sync + 'static {
     /// Return the exact realm-only filtered total and one ordered page from one
     /// same-view snapshot. `sort` selects the default resource-type-then-ID
     /// order or global ID-ascending order with resource type rank as the
-    /// deterministic tie-break; `id_filter` optionally keeps only the exact
-    /// common `id eq` string. A zero limit or an out-of-range offset returns
+    /// deterministic tie-break; an optional exact `id` or `externalId`
+    /// predicate is applied before pagination. A zero limit or an out-of-range offset returns
     /// the exact (filtered) total and an empty page.
     async fn query_scim_resources_page(
         &self,
         realm_id: &RealmId,
         sort: ScimResourceSort,
-        id_filter: Option<&str>,
+        filter: Option<&ScimResourceFilter>,
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimResource>)>;
@@ -1043,7 +1060,7 @@ pub trait ScimRepository: Send + Sync + 'static {
         &self,
         realm_id: &RealmId,
         sort: ScimResourceSort,
-        id_filter: Option<&str>,
+        filter: Option<&ScimResourceFilter>,
         after: &ScimResourceCursor,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimResource>)>;

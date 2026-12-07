@@ -8,7 +8,8 @@ use super::{
 use crate::{
     ScimCreate, ScimCreateError, ScimGroupAttribute, ScimGroupFilter, ScimGroupSort,
     ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator, ScimResource,
-    ScimResourceCursor, ScimResourceSort, ScimUserAttribute, ScimUserFilter, ScimUserSort,
+    ScimResourceCursor, ScimResourceFilter, ScimResourceSort, ScimUserAttribute, ScimUserFilter,
+    ScimUserSort,
     scim_filter::{caseless_equality_key, caseless_sort_key, complex_values, matches_caseless},
     traits::AuxScimRow,
 };
@@ -250,6 +251,13 @@ impl<T: IndexedScimRow> ScimRows<T> {
     }
 
     /// Total and page use the same realm-local, ID-ordered index.
+    fn exact_external_id_ids(&self, realm: &str, external_id: &str) -> Option<&BTreeSet<String>> {
+        self.by_realm
+            .get(realm)?
+            .get(&IndexField::ExternalId)?
+            .get(&IndexKey::Value(external_id.as_bytes().to_vec()))
+    }
+
     fn id_page(&self, realm: &str, offset: usize, limit: usize) -> (usize, Vec<T>)
     where
         T: Clone,
@@ -301,6 +309,8 @@ pub(super) struct AuxScimRows<T> {
     rows: HashMap<String, T>,
     #[serde(skip)]
     by_realm: BTreeMap<String, BTreeSet<String>>,
+    #[serde(skip)]
+    by_realm_external_id: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
 }
 
 impl<T> Default for AuxScimRows<T> {
@@ -308,6 +318,7 @@ impl<T> Default for AuxScimRows<T> {
         Self {
             rows: HashMap::new(),
             by_realm: BTreeMap::new(),
+            by_realm_external_id: BTreeMap::new(),
         }
     }
 }
@@ -316,34 +327,70 @@ impl<'de, T: Deserialize<'de> + AuxScimRow> Deserialize<'de> for AuxScimRows<T> 
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let rows = HashMap::<String, T>::deserialize(deserializer)?;
         let mut by_realm: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut by_realm_external_id: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> =
+            BTreeMap::new();
         for (id, row) in &rows {
             if id != row.identity().0 {
                 return Err(D::Error::custom(
                     "SCIM auxiliary map key does not match record ID",
                 ));
             }
-            by_realm
-                .entry(row.identity().1.to_owned())
-                .or_default()
-                .insert(id.clone());
+            Self::index_row(&mut by_realm, &mut by_realm_external_id, id, row);
         }
-        Ok(Self { rows, by_realm })
+        Ok(Self {
+            rows,
+            by_realm,
+            by_realm_external_id,
+        })
     }
 }
 
 impl<T: AuxScimRow> AuxScimRows<T> {
-    fn index_row(by_realm: &mut BTreeMap<String, BTreeSet<String>>, id: &str, row: &T) {
+    fn index_row(
+        by_realm: &mut BTreeMap<String, BTreeSet<String>>,
+        by_realm_external_id: &mut BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+        id: &str,
+        row: &T,
+    ) {
+        let (_, realm, _) = row.identity();
         by_realm
-            .entry(row.identity().1.to_owned())
+            .entry(realm.to_owned())
             .or_default()
             .insert(id.to_owned());
+        if let Some(external_id) = row.external_id() {
+            by_realm_external_id
+                .entry(realm.to_owned())
+                .or_default()
+                .entry(external_id.to_owned())
+                .or_default()
+                .insert(id.to_owned());
+        }
     }
 
-    fn unindex_row(by_realm: &mut BTreeMap<String, BTreeSet<String>>, id: &str, row: &T) {
-        if let Some(ids) = by_realm.get_mut(row.identity().1) {
+    fn unindex_row(
+        by_realm: &mut BTreeMap<String, BTreeSet<String>>,
+        by_realm_external_id: &mut BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+        id: &str,
+        row: &T,
+    ) {
+        let (_, realm, _) = row.identity();
+        if let Some(ids) = by_realm.get_mut(realm) {
             ids.remove(id);
             if ids.is_empty() {
-                by_realm.remove(row.identity().1);
+                by_realm.remove(realm);
+            }
+        }
+        if let Some(external_id) = row.external_id()
+            && let Some(values) = by_realm_external_id.get_mut(realm)
+        {
+            if let Some(ids) = values.get_mut(external_id) {
+                ids.remove(id);
+                if ids.is_empty() {
+                    values.remove(external_id);
+                }
+            }
+            if values.is_empty() {
+                by_realm_external_id.remove(realm);
             }
         }
     }
@@ -358,33 +405,34 @@ impl<T: AuxScimRow> AuxScimRows<T> {
 
     pub(super) fn insert_indexed(&mut self, id: String, row: T) {
         if let Some(old) = self.rows.get(&id) {
-            let old_realm = old.identity().1.to_owned();
-            let new_realm = row.identity().1.to_owned();
-            if old_realm != new_realm
-                && let Some(ids) = self.by_realm.get_mut(&old_realm)
-            {
-                ids.remove(&id);
-                if ids.is_empty() {
-                    self.by_realm.remove(&old_realm);
-                }
-            }
+            Self::unindex_row(&mut self.by_realm, &mut self.by_realm_external_id, &id, old);
         }
-        Self::index_row(&mut self.by_realm, &id, &row);
+        Self::index_row(
+            &mut self.by_realm,
+            &mut self.by_realm_external_id,
+            &id,
+            &row,
+        );
         self.rows.insert(id, row);
     }
 
     pub(super) fn remove(&mut self, id: &str) -> Option<T> {
         let row = self.rows.remove(id)?;
-        Self::unindex_row(&mut self.by_realm, id, &row);
+        Self::unindex_row(&mut self.by_realm, &mut self.by_realm_external_id, id, &row);
         Some(row)
     }
 
     pub(super) fn delete_realm(&mut self, realm: &str) {
+        self.by_realm_external_id.remove(realm);
         if let Some(ids) = self.by_realm.remove(realm) {
             for id in ids {
                 self.rows.remove(&id);
             }
         }
+    }
+
+    fn exact_external_id_ids(&self, realm: &str, external_id: &str) -> Option<&BTreeSet<String>> {
+        self.by_realm_external_id.get(realm)?.get(external_id)
     }
 
     /// Total covers the same realm; only the page is cloned in ID order.
@@ -451,6 +499,100 @@ fn resource_key_after(
         ScimResourceSort::TypeThenId => (rank, id) > (after.type_rank, after.id.as_str()),
         ScimResourceSort::Id => (id, rank) > (after.id.as_str(), after.type_rank),
     }
+}
+
+type ResourceIdIterator<'a> = std::iter::Peekable<Box<dyn Iterator<Item = &'a String> + 'a>>;
+
+fn resource_id_iterator<'a>(
+    ids: Option<&'a BTreeSet<String>>,
+    rank: u8,
+    sort: ScimResourceSort,
+    after: Option<&ScimResourceCursor>,
+) -> ResourceIdIterator<'a> {
+    let ids: Box<dyn Iterator<Item = &'a String> + 'a> = if let Some(after) = after {
+        Box::new(
+            resource_ids_after(ids, rank, sort, after)
+                .into_iter()
+                .flatten(),
+        )
+    } else {
+        Box::new(ids.into_iter().flat_map(BTreeSet::iter))
+    };
+    ids.peekable()
+}
+
+fn next_resource_id(
+    iterators: &mut [ResourceIdIterator<'_>; 4],
+    sort: ScimResourceSort,
+) -> Option<(u8, String)> {
+    let mut best: Option<(u8, String)> = None;
+    for (rank, ids) in iterators.iter_mut().enumerate() {
+        if let Some(id) = ids.peek() {
+            let rank = rank as u8;
+            let before = best.as_ref().is_none_or(|(best_rank, best_id)| match sort {
+                ScimResourceSort::TypeThenId => {
+                    (rank, id.as_str()) < (*best_rank, best_id.as_str())
+                }
+                ScimResourceSort::Id => (id.as_str(), rank) < (best_id.as_str(), *best_rank),
+            });
+            if before {
+                best = Some((rank, (*id).clone()));
+            }
+        }
+    }
+    let (rank, id) = best?;
+    iterators[rank as usize].next();
+    Some((rank, id))
+}
+
+fn resource_page_keys<'a>(
+    ids: [Option<&'a BTreeSet<String>>; 4],
+    sort: ScimResourceSort,
+    offset: usize,
+    after: Option<&ScimResourceCursor>,
+    limit: usize,
+) -> Vec<(u8, String)> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut iterators =
+        std::array::from_fn(|rank| resource_id_iterator(ids[rank], rank as u8, sort, after));
+    for _ in 0..offset {
+        if next_resource_id(&mut iterators, sort).is_none() {
+            return Vec::new();
+        }
+    }
+    let mut page = Vec::with_capacity(limit);
+    while page.len() < limit {
+        let Some(key) = next_resource_id(&mut iterators, sort) else {
+            break;
+        };
+        page.push(key);
+    }
+    page
+}
+
+fn resource_from_key(store: &super::Store, rank: u8, id: &str) -> Option<ScimResource> {
+    match rank {
+        0 => store.scim_users.get(id).cloned().map(ScimResource::User),
+        1 => store.scim_groups.get(id).cloned().map(ScimResource::Group),
+        2 => store
+            .scim_devices
+            .get(id)
+            .cloned()
+            .map(ScimResource::Device),
+        _ => store
+            .scim_event_subscriptions
+            .get(id)
+            .cloned()
+            .map(ScimResource::EventSubscription),
+    }
+}
+
+fn resources_from_keys(store: &super::Store, keys: Vec<(u8, String)>) -> Vec<ScimResource> {
+    keys.into_iter()
+        .filter_map(|(rank, id)| resource_from_key(store, rank, &id))
+        .collect()
 }
 
 /// The input is already in the requested order. Count every match, cloning only the page.
@@ -999,14 +1141,32 @@ impl ScimRepository for FileRepository {
         &self,
         realm_id: &RealmId,
         sort: ScimResourceSort,
-        id_filter: Option<&str>,
+        filter: Option<&ScimResourceFilter>,
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimResource>)> {
         // One read guard is the same-view snapshot.
         let store = self.store.read().await;
         let realm = realm_id.as_str();
-        if let Some(target) = id_filter {
+        if let Some(ScimResourceFilter::ExternalId(target)) = filter {
+            let ids = [
+                store.scim_users.exact_external_id_ids(realm, target),
+                store.scim_groups.exact_external_id_ids(realm, target),
+                store.scim_devices.exact_external_id_ids(realm, target),
+                None,
+            ];
+            let total = ids
+                .iter()
+                .map(|ids| ids.map_or(0, BTreeSet::len))
+                .fold(0usize, usize::saturating_add);
+            if limit == 0 || offset >= total {
+                return Ok((total, Vec::new()));
+            }
+            let page =
+                resources_from_keys(&store, resource_page_keys(ids, sort, offset, None, limit));
+            return Ok((total, page));
+        }
+        if let Some(ScimResourceFilter::Id(target)) = filter {
             let user_hit = store
                 .scim_users
                 .by_realm_ids
@@ -1274,7 +1434,7 @@ impl ScimRepository for FileRepository {
         &self,
         realm_id: &RealmId,
         sort: ScimResourceSort,
-        id_filter: Option<&str>,
+        filter: Option<&ScimResourceFilter>,
         after: &ScimResourceCursor,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimResource>)> {
@@ -1283,11 +1443,29 @@ impl ScimRepository for FileRepository {
                 message: "invalid cross-resource cursor key".into(),
             });
         }
-        if let Some(target) = id_filter {
+        if let Some(ScimResourceFilter::ExternalId(target)) = filter {
+            let store = self.store.read().await;
+            let realm = realm_id.as_str();
+            let ids = [
+                store.scim_users.exact_external_id_ids(realm, target),
+                store.scim_groups.exact_external_id_ids(realm, target),
+                store.scim_devices.exact_external_id_ids(realm, target),
+                None,
+            ];
+            let total = ids
+                .iter()
+                .map(|ids| ids.map_or(0, BTreeSet::len))
+                .fold(0usize, usize::saturating_add);
+            let page =
+                resources_from_keys(&store, resource_page_keys(ids, sort, 0, Some(after), limit));
+            return Ok((total, page));
+        }
+        if let Some(ScimResourceFilter::Id(target)) = filter {
             // Exact-ID Search can match at most one row per type; fetch this
             // bounded set once and apply the cursor tuple locally.
+            let exact_id = ScimResourceFilter::Id(target.clone());
             let (total, resources) = self
-                .query_scim_resources_page(realm_id, sort, Some(target), 0, 4)
+                .query_scim_resources_page(realm_id, sort, Some(&exact_id), 0, 4)
                 .await?;
             let page = resources
                 .into_iter()
@@ -1762,6 +1940,58 @@ mod aux_page_tests {
     }
 
     #[test]
+    fn device_external_id_index_tracks_replacement_removal_and_reopen() {
+        let mut rows = AuxScimRows::<ScimDeviceRecord>::default();
+        let mut first = device("d1", "realm-a");
+        first.external_id = Some("ref".to_owned());
+        rows.insert_indexed(first.id.clone(), first);
+        let mut second = device("d2", "realm-a");
+        second.external_id = Some("ref".to_owned());
+        rows.insert_indexed(second.id.clone(), second);
+        assert_eq!(
+            rows.exact_external_id_ids("realm-a", "ref")
+                .unwrap()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["d1", "d2"]
+        );
+
+        let persisted = serde_json::to_value(&rows).unwrap();
+        let mut restored: AuxScimRows<ScimDeviceRecord> =
+            serde_json::from_value(persisted).unwrap();
+        let mut replacement = device("d1", "realm-a");
+        replacement.external_id = Some("new-ref".to_owned());
+        restored.insert_indexed(replacement.id.clone(), replacement);
+        assert!(
+            restored
+                .exact_external_id_ids("realm-a", "ref")
+                .unwrap()
+                .contains("d2")
+        );
+        assert!(
+            !restored
+                .exact_external_id_ids("realm-a", "ref")
+                .unwrap()
+                .contains("d1")
+        );
+        assert!(
+            restored
+                .exact_external_id_ids("realm-a", "new-ref")
+                .unwrap()
+                .contains("d1")
+        );
+        restored.remove("d2");
+        assert!(restored.exact_external_id_ids("realm-a", "ref").is_none());
+        restored.delete_realm("realm-a");
+        assert!(
+            restored
+                .exact_external_id_ids("realm-a", "new-ref")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn aux_index_rejects_mismatched_persisted_ids() {
         let value = serde_json::json!({
             "map-id": serde_json::to_value(device("record-id", "realm-a")).unwrap()
@@ -1857,11 +2087,12 @@ mod aux_page_tests {
             id: "id-0510".into(),
             type_rank: 0,
         };
+        let id_filter = ScimResourceFilter::Id("id-0510".into());
         let (total, page) = repo
             .query_scim_resources_page_after(
                 &realm,
                 ScimResourceSort::TypeThenId,
-                Some("id-0510"),
+                Some(&id_filter),
                 &filtered_after,
                 10,
             )

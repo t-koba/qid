@@ -218,7 +218,7 @@ async fn seed_mixed<R: Repository>(repo: &R) {
     repo.create_scim_user(&ScimUser {
         id: "other-user".into(),
         realm_id: "other".into(),
-        external_id: None,
+        external_id: Some("ext-shared".into()),
         user_name: "other@example.test".into(),
         name_json: serde_json::json!({}),
         emails_json: serde_json::json!([]),
@@ -234,7 +234,7 @@ async fn seed_mixed<R: Repository>(repo: &R) {
         id: "other-dev".into(),
         realm_id: "other".into(),
         active: true,
-        external_id: None,
+        external_id: Some("ext-shared".into()),
         display_name: Some("other-shared".into()),
         mud_url: None,
         manufacturer: None,
@@ -765,9 +765,12 @@ async fn assert_mixed_contract<R: Repository>(repo: Arc<R>) {
         serde_json::json!({"schemas": [SEARCH_SCHEMA], "count": "1"}),
         serde_json::json!({"schemas": [SEARCH_SCHEMA], "filter": "userName eq \"a\""}),
         serde_json::json!({"schemas": [SEARCH_SCHEMA], "filter": "id ne \"shared\""}),
+        serde_json::json!({"schemas": [SEARCH_SCHEMA], "filter": "externalId ne \"shared\""}),
+        serde_json::json!({"schemas": [SEARCH_SCHEMA], "filter": "externalId pr"}),
         serde_json::json!({"schemas": [SEARCH_SCHEMA], "filter": "id pr"}),
         serde_json::json!({"schemas": [SEARCH_SCHEMA], "filter": "id co \"s\""}),
         serde_json::json!({"schemas": [SEARCH_SCHEMA], "filter": "id eq true"}),
+        serde_json::json!({"schemas": [SEARCH_SCHEMA], "filter": "externalId eq true"}),
         serde_json::json!({"schemas": [SEARCH_SCHEMA], "filter": "id eq shared"}),
         serde_json::json!({"schemas": [SEARCH_SCHEMA], "filter": "id eq \"a\" and id eq \"b\""}),
         serde_json::json!({"schemas": [SEARCH_SCHEMA], "sortBy": "userName"}),
@@ -900,6 +903,212 @@ async fn sql_root_search_caps_over_cap_index_with_followable_cursor() {
     let fixture = SqliteTestDb::setup().await;
     assert_over_cap(fixture.repo.clone()).await;
     fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn file_root_search_filters_external_id_across_types_and_pages() {
+    let dir = std::env::temp_dir().join(format!("qid-root-external-{}", ulid::Ulid::new()));
+    let path = dir.join("store.json");
+    let repo = Arc::new(FileRepository::new(path.to_str().unwrap()).await.unwrap());
+    repo.migrate().await.unwrap();
+    assert_external_id_search(repo).await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn sql_root_search_filters_external_id_across_types_and_pages() {
+    let fixture = SqliteTestDb::setup().await;
+    assert_external_id_search(fixture.repo.clone()).await;
+    fixture.cleanup().await;
+}
+
+async fn assert_external_id_search<R: Repository>(repo: Arc<R>) {
+    seed_mixed(repo.as_ref()).await;
+    repo.create_scim_group(&ScimGroup {
+        id: "a-group".into(),
+        realm_id: "corp".into(),
+        external_id: Some("global".into()),
+        display_name: "external group".into(),
+        members_json: serde_json::json!([]),
+    })
+    .await
+    .unwrap();
+    repo.create_scim_device(&ScimDeviceRecord {
+        id: "m-device".into(),
+        realm_id: "corp".into(),
+        active: true,
+        external_id: Some("global".into()),
+        display_name: Some("external device".into()),
+        mud_url: None,
+        manufacturer: None,
+        model: None,
+        os: None,
+        os_version: None,
+        last_seen: None,
+    })
+    .await
+    .unwrap();
+    repo.create_scim_user(&ScimUser {
+        id: "z-user".into(),
+        realm_id: "corp".into(),
+        external_id: Some("global".into()),
+        user_name: "external@example.test".into(),
+        name_json: serde_json::json!({}),
+        emails_json: serde_json::json!([]),
+        enterprise_json: serde_json::json!({}),
+        custom_attributes: Default::default(),
+        directory_provider_id: None,
+        deprovisioned_at: None,
+        active: true,
+    })
+    .await
+    .unwrap();
+    let app = test_app(repo.clone());
+
+    let filter = r#"externalId EQ "ext-shared""#;
+    let response = root_post(
+        &app,
+        "",
+        search_body(serde_json::json!({"filter": filter, "count": 1})),
+        Some("corp"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let first = response_json(response).await;
+    assert_eq!(first["totalResults"], 3);
+    assert_eq!(first["Resources"][0]["id"], "shared");
+    assert_eq!(first["Resources"][0]["externalId"], "ext-shared");
+    assert!(first["schemas"].as_array().is_some());
+    let cursor = first["nextCursor"]
+        .as_str()
+        .expect("next cursor")
+        .to_owned();
+    let response = root_post(
+        &app,
+        "",
+        search_body(serde_json::json!({
+            "filter": "externalId eq \"ext-shared\"",
+            "cursor": cursor,
+            "count": 1
+        })),
+        Some("corp"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        repo.delete_scim_user("shared", Some("corp"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let cursor = first["nextCursor"]
+        .as_str()
+        .expect("next cursor")
+        .to_owned();
+    let response = root_post(
+        &app,
+        "",
+        search_body(serde_json::json!({"filter": filter, "cursor": cursor, "count": 1})),
+        Some("corp"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let second = response_json(response).await;
+    assert_eq!(second["totalResults"], 2);
+    assert_eq!(resource_key(&second["Resources"][0]), ("shared".into(), 1));
+    let cursor = second["nextCursor"]
+        .as_str()
+        .expect("third resource cursor")
+        .to_owned();
+
+    let response = root_post(
+        &app,
+        "",
+        search_body(serde_json::json!({"filter": filter, "cursor": cursor, "count": 1})),
+        Some("corp"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let third = response_json(response).await;
+    assert_eq!(third["totalResults"], 2);
+    assert_eq!(resource_key(&third["Resources"][0]), ("shared".into(), 2));
+    assert!(third.get("nextCursor").is_none());
+
+    // Global ID order differs from the default resource-type order.
+    let global_filter = "externalID eq \"global\"";
+    let response = root_post(
+        &app,
+        "",
+        search_body(serde_json::json!({
+            "filter": global_filter,
+            "sortBy": "id",
+            "count": 1
+        })),
+        Some("corp"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let global_first = response_json(response).await;
+    assert_eq!(global_first["totalResults"], 3);
+    assert_eq!(
+        resource_key(&global_first["Resources"][0]),
+        ("a-group".into(), 1)
+    );
+    let mut cursor = global_first["nextCursor"]
+        .as_str()
+        .expect("global cursor")
+        .to_owned();
+    for expected in [("m-device", 2), ("z-user", 0)] {
+        let response = root_post(
+            &app,
+            "",
+            search_body(serde_json::json!({
+                "filter": global_filter,
+                "sortBy": "id",
+                "cursor": cursor,
+                "count": 1
+            })),
+            Some("corp"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let page = response_json(response).await;
+        assert_eq!(
+            resource_key(&page["Resources"][0]),
+            (expected.0.into(), expected.1)
+        );
+        if expected.0 == "m-device" {
+            cursor = page["nextCursor"]
+                .as_str()
+                .expect("last global cursor")
+                .to_owned();
+        } else {
+            assert!(page.get("nextCursor").is_none());
+        }
+    }
+
+    for value in ["EXT-SHARED", "unassigned"] {
+        let response = root_post(
+            &app,
+            "",
+            search_body(serde_json::json!({"filter": format!("externalId eq \"{value}\"")})),
+            Some("corp"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["totalResults"], 0);
+        assert!(body["Resources"].as_array().unwrap().is_empty());
+    }
+    let response = root_post(
+        &app,
+        "",
+        search_body(serde_json::json!({"filter": filter})),
+        Some("other"),
+    )
+    .await;
+    assert_eq!(response_json(response).await["totalResults"], 2);
 }
 
 #[tokio::test]

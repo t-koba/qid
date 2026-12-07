@@ -275,8 +275,8 @@ delegate!(ScimRepository {
     mutate_scim_event_subscription(&self, id: &str, mutation: ScimMutator<'_, crate::traits::ScimEventSubscriptionRecord>) -> QidResult<Option<ScimMutationResult<crate::traits::ScimEventSubscriptionRecord>>>;
     delete_scim_event_subscription(&self, id: &str, realm: Option<&str>) -> QidResult<bool>;
     delete_scim_event_subscription_if(&self, id: &str, realm: Option<&str>, condition: ScimDeleteCondition<'_, crate::traits::ScimEventSubscriptionRecord>) -> QidResult<ScimDeleteOutcome>;
-    query_scim_resources_page(&self, realm_id: &qid_core::tenant::RealmId, sort: crate::traits::ScimResourceSort, id_filter: Option<&str>, offset: usize, limit: usize) -> QidResult<(usize, Vec<crate::traits::ScimResource>)>;
-    query_scim_resources_page_after(&self, realm_id: &qid_core::tenant::RealmId, sort: crate::traits::ScimResourceSort, id_filter: Option<&str>, after: &crate::traits::ScimResourceCursor, limit: usize) -> QidResult<(usize, Vec<crate::traits::ScimResource>)>;
+    query_scim_resources_page(&self, realm_id: &qid_core::tenant::RealmId, sort: crate::traits::ScimResourceSort, filter: Option<&crate::traits::ScimResourceFilter>, offset: usize, limit: usize) -> QidResult<(usize, Vec<crate::traits::ScimResource>)>;
+    query_scim_resources_page_after(&self, realm_id: &qid_core::tenant::RealmId, sort: crate::traits::ScimResourceSort, filter: Option<&crate::traits::ScimResourceFilter>, after: &crate::traits::ScimResourceCursor, limit: usize) -> QidResult<(usize, Vec<crate::traits::ScimResource>)>;
 });
 
 delegate!(FedCmRepository {

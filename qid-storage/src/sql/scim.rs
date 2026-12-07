@@ -6,8 +6,8 @@ use super::*;
 use crate::{
     ScimCreate, ScimCreateError, ScimCustomFilter, ScimEnterpriseAttribute, ScimGroupAttribute,
     ScimGroupFilter, ScimGroupSort, ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator,
-    ScimResource, ScimResourceCursor, ScimResourceSort, ScimSubstring, ScimUserAttribute,
-    ScimUserFilter, ScimUserSort,
+    ScimResource, ScimResourceCursor, ScimResourceFilter, ScimResourceSort, ScimSubstring,
+    ScimUserAttribute, ScimUserFilter, ScimUserSort,
     scim_filter::{
         caseless_equality_key, caseless_sort_key, complex_values, filter_keys, numeric_bounds,
         string_key, substring_keys, value_shape,
@@ -778,6 +778,125 @@ impl SqlRepository {
         } else {
             format!("octet_length(external_id) > 0 AND external_id COLLATE {collation} <> ${param}")
         }
+    }
+
+    async fn query_scim_external_id_page(
+        &self,
+        realm_id: &RealmId,
+        sort: ScimResourceSort,
+        external_id: &str,
+        offset: usize,
+        after: Option<&ScimResourceCursor>,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimResource>)> {
+        // PostgreSQL text cannot contain NUL, matching the existing per-type
+        // externalId equality predicate's no-match behavior for this value.
+        if self.database_kind == SqlDatabaseKind::Postgres && external_id.contains('\0') {
+            return Ok((0, Vec::new()));
+        }
+        let mut tx = self
+            .pool
+            .begin_with(match self.database_kind {
+                SqlDatabaseKind::Sqlite => "BEGIN",
+                SqlDatabaseKind::Postgres => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            })
+            .await
+            .map_err(storage_to_qid_error)?;
+        let id_collation = self.scim_id_collation();
+        let sources = [("scim_users", 0u8), ("scim_groups", 1), ("scim_devices", 2)];
+
+        let mut count_args = FilterArguments::default();
+        let count_predicate = self.scim_external_id_predicate(external_id, true, &mut count_args);
+        let count_sources = sources.map(|(table, _)| {
+            format!("SELECT id FROM {table} WHERE realm_id = $1 AND {count_predicate}")
+        });
+        let (total,): (i64,) = sqlx::query_as_with(
+            AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM ({}) AS scim_external_id_matches",
+                count_sources.join(" UNION ALL ")
+            )),
+            count_args.bind(realm_id)?,
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage_to_qid_error)?;
+        let total = total.max(0) as usize;
+        if limit == 0 || (after.is_none() && offset >= total) {
+            tx.commit().await.map_err(storage_to_qid_error)?;
+            return Ok((total, Vec::new()));
+        }
+
+        let mut page_args = FilterArguments::default();
+        let page_predicate = self.scim_external_id_predicate(external_id, true, &mut page_args);
+        let anchor_parameter = if after.is_some() { 3 } else { 0 };
+        let mut selects = Vec::with_capacity(sources.len());
+        for (table, rank) in sources {
+            if after.is_some()
+                && sort == ScimResourceSort::TypeThenId
+                && rank < after.unwrap().type_rank
+            {
+                continue;
+            }
+            let condition = match (sort, after) {
+                (ScimResourceSort::TypeThenId, Some(cursor)) if rank == cursor.type_rank => {
+                    format!(
+                        " AND id COLLATE {id_collation} > ${anchor_parameter} COLLATE {id_collation}"
+                    )
+                }
+                (ScimResourceSort::Id, Some(cursor)) if rank > cursor.type_rank => {
+                    format!(
+                        " AND id COLLATE {id_collation} >= ${anchor_parameter} COLLATE {id_collation}"
+                    )
+                }
+                (ScimResourceSort::Id, Some(_)) => {
+                    format!(
+                        " AND id COLLATE {id_collation} > ${anchor_parameter} COLLATE {id_collation}"
+                    )
+                }
+                _ => String::new(),
+            };
+            selects.push(format!(
+                "SELECT id, {rank} AS resource_type_rank FROM {table} WHERE realm_id = $1 AND {page_predicate}{condition}"
+            ));
+        }
+        if selects.is_empty() {
+            tx.commit().await.map_err(storage_to_qid_error)?;
+            return Ok((total, Vec::new()));
+        }
+        let order_by = match sort {
+            ScimResourceSort::TypeThenId => {
+                format!("resource_type_rank ASC, id COLLATE {id_collation} ASC")
+            }
+            ScimResourceSort::Id => {
+                format!("id COLLATE {id_collation} ASC, resource_type_rank ASC")
+            }
+        };
+        let limit_parameter = if after.is_some() { 4 } else { 3 };
+        let offset_clause = if after.is_some() {
+            String::new()
+        } else {
+            " OFFSET $4".to_owned()
+        };
+        let statement = AssertSqlSafe(format!(
+            "SELECT id, resource_type_rank FROM ({}) ORDER BY {order_by} LIMIT ${limit_parameter}{offset_clause}",
+            selects.join(" UNION ALL "),
+        ));
+        let encode_error = |error| storage_to_qid_error(sqlx::Error::Encode(error));
+        let mut args = page_args.bind(realm_id)?;
+        if let Some(cursor) = after {
+            args.add(cursor.id.as_str()).map_err(encode_error)?;
+        }
+        args.add(page_bound(limit)).map_err(encode_error)?;
+        if after.is_none() {
+            args.add(page_bound(offset)).map_err(encode_error)?;
+        }
+        let keys: Vec<(String, i64)> = sqlx::query_as_with(statement, args)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(storage_to_qid_error)?;
+        let page = scim_resources_for_keys(&mut tx, realm_id.as_str(), keys).await?;
+        tx.commit().await.map_err(storage_to_qid_error)?;
+        Ok((total, page))
     }
 
     fn scim_text_bytes(&self, text: &str) -> String {
@@ -1780,10 +1899,19 @@ impl ScimRepository for SqlRepository {
         &self,
         realm_id: &RealmId,
         sort: ScimResourceSort,
-        id_filter: Option<&str>,
+        filter: Option<&ScimResourceFilter>,
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimResource>)> {
+        if let Some(ScimResourceFilter::ExternalId(external_id)) = filter {
+            return self
+                .query_scim_external_id_page(realm_id, sort, external_id, offset, None, limit)
+                .await;
+        }
+        let id_filter = match filter {
+            Some(ScimResourceFilter::Id(id)) => Some(id.as_str()),
+            _ => None,
+        };
         // One snapshot transaction is the same-view snapshot: the filtered
         // COUNT and the bounded page read the same snapshot, and only the
         // requested page rows are fetched with database-bounded LIMIT/OFFSET.
@@ -2087,7 +2215,7 @@ impl ScimRepository for SqlRepository {
         &self,
         realm_id: &RealmId,
         sort: ScimResourceSort,
-        id_filter: Option<&str>,
+        filter: Option<&ScimResourceFilter>,
         after: &ScimResourceCursor,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimResource>)> {
@@ -2096,11 +2224,16 @@ impl ScimRepository for SqlRepository {
                 message: "invalid cross-resource cursor key".into(),
             });
         }
-        if let Some(target) = id_filter {
+        if let Some(ScimResourceFilter::ExternalId(external_id)) = filter {
+            return self
+                .query_scim_external_id_page(realm_id, sort, external_id, 0, Some(after), limit)
+                .await;
+        }
+        if let Some(ScimResourceFilter::Id(_)) = filter {
             // Exact ID filters can match no more than four resources; fetch
             // that fixed-size set and apply the same cursor tuple locally.
             let (total, resources) = self
-                .query_scim_resources_page(realm_id, sort, Some(target), 0, 4)
+                .query_scim_resources_page(realm_id, sort, filter, 0, 4)
                 .await?;
             let page = resources
                 .into_iter()

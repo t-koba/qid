@@ -251,6 +251,64 @@ async fn scim_external_id_index_migration_preserves_rows_and_serves_filtered_pag
 }
 
 #[tokio::test]
+async fn scim_device_external_id_index_supports_exact_count_and_page() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    MIGRATOR.run(&pool).await.unwrap();
+    sqlx::query("INSERT INTO realms (id, tenant_id, issuer) VALUES ('realm', 'tenant', 'https://example.com')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    for index in 0..2_000 {
+        let external_id = if index < 3 {
+            "match".to_owned()
+        } else {
+            format!("filler-{index:04}")
+        };
+        sqlx::query(
+            "INSERT INTO scim_devices (id, realm_id, active, external_id) VALUES (?, ?, 1, ?)",
+        )
+        .bind(format!("device-{index:04}"))
+        .bind("realm")
+        .bind(external_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    sqlx::query("ANALYZE").execute(&pool).await.unwrap();
+
+    for (select, tail) in [
+        ("COUNT(*)", ""),
+        ("id", " ORDER BY id ASC LIMIT ? OFFSET ?"),
+    ] {
+        let mut query = sqlx::query_as::<_, (i64, i64, i64, String)>(AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN SELECT {select} FROM scim_devices WHERE realm_id = ? AND substr(external_id, 1, 128) COLLATE BINARY = substr(?, 1, 128) AND external_id COLLATE BINARY = ?{tail}"
+        )))
+        .bind("realm")
+        .bind("match")
+        .bind("match");
+        if !tail.is_empty() {
+            query = query.bind(2_i64).bind(0_i64);
+        }
+        let plan = query.fetch_all(&pool).await.unwrap();
+        assert!(
+            plan.iter().any(|(_, _, _, detail)| {
+                detail.starts_with("SEARCH ")
+                    && detail.contains("idx_scim_devices_realm_external_id")
+                    && detail.contains("(realm_id=? AND <expr>=?)")
+            }),
+            "{plan:?}"
+        );
+    }
+    pool.close().await;
+}
+
+#[tokio::test]
 async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
     use crate::{
         ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimCustomSubstringFilter,

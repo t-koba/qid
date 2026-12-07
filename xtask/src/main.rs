@@ -650,10 +650,64 @@ fn extract_path_constants(source: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+// Route literals in inline `#[cfg(test)]` modules are test fixtures, not
+// endpoints installed by qidd. Mask those modules while retaining production
+// code that may follow them in the same source file.
+fn strip_cfg_test_modules(source: &str) -> String {
+    let mut filtered = String::with_capacity(source.len());
+    let mut pending_test_module_indent = None;
+    let mut test_module_indent = None;
+
+    for line in source.split_inclusive('\n') {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        let trimmed = content.trim();
+        let indent = content.len() - content.trim_start().len();
+
+        if let Some(module_indent) = test_module_indent {
+            if indent == module_indent && trimmed == "}" {
+                test_module_indent = None;
+            }
+            if line.ends_with('\n') {
+                filtered.push('\n');
+            }
+            continue;
+        }
+
+        if let Some(attribute_indent) = pending_test_module_indent {
+            if trimmed.is_empty() {
+                if line.ends_with('\n') {
+                    filtered.push('\n');
+                }
+                continue;
+            }
+            if indent == attribute_indent && trimmed.starts_with("mod ") && trimmed.ends_with('{') {
+                test_module_indent = Some(attribute_indent);
+                if line.ends_with('\n') {
+                    filtered.push('\n');
+                }
+                continue;
+            }
+            pending_test_module_indent = None;
+        }
+
+        if trimmed == "#[cfg(test)]" {
+            pending_test_module_indent = Some(indent);
+            if line.ends_with('\n') {
+                filtered.push('\n');
+            }
+        } else {
+            filtered.push_str(line);
+        }
+    }
+
+    filtered
+}
+
 fn extract_route_literals_from_source(
     source: &str,
     path_constants: &BTreeMap<String, String>,
 ) -> BTreeSet<String> {
+    let source = strip_cfg_test_modules(source);
     let lines = source.lines().collect::<Vec<_>>();
     let mut routes = BTreeSet::new();
     for (idx, line) in lines.iter().enumerate() {
@@ -903,6 +957,22 @@ mod tests {
             &constants,
         );
         assert!(routes.contains("/api/v1/:realm/captive-portal/bind"));
+    }
+
+    #[test]
+    fn docs_routes_ignore_inline_test_modules_but_keep_later_routes() {
+        let source = r#"
+Router::new().route("/public", get(handler));
+#[cfg(test)]
+mod tests {
+    Router::new().route("/test-only", get(handler));
+}
+Router::new().route("/also-public", get(handler));
+"#;
+        let routes = extract_route_literals_from_source(source, &BTreeMap::new());
+        assert!(routes.contains("/public"));
+        assert!(!routes.contains("/test-only"));
+        assert!(routes.contains("/also-public"));
     }
 
     #[test]

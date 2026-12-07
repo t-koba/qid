@@ -860,7 +860,7 @@ impl SqlRepository {
             (2usize, " OFFSET $3".to_owned())
         };
         let statement = AssertSqlSafe(format!(
-            "SELECT id, {rank} AS resource_type_rank FROM {table} WHERE realm_id = $1{condition} ORDER BY id COLLATE {id_collation} ASC LIMIT ${limit_param}{offset_clause}"
+            "SELECT id, CAST({rank} AS BIGINT) AS resource_type_rank FROM {table} WHERE realm_id = $1{condition} ORDER BY id COLLATE {id_collation} ASC LIMIT ${limit_param}{offset_clause}"
         ));
         let keys: Vec<(String, i64)> = if has_anchor {
             let anchor = after.map(|cursor| cursor.id.as_str()).unwrap_or("");

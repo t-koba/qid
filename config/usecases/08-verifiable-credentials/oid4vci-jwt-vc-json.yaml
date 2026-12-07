@@ -3,7 +3,7 @@ profile: vc
 storage:
   primary:
     type: file
-    url: "config/usecases/data/runtime/08-verifiable-credentials/oid4vci-haip.json"
+    url: "config/usecases/data/runtime/08-verifiable-credentials/oid4vci-jwt-vc-json.json"
 
 server:
   listen: "0.0.0.0:8443"

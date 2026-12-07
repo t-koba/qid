@@ -878,6 +878,7 @@ async fn file_root_search_serves_documented_subset() {
         page["Resources"][0]["meta"]["location"],
         "/provisioning/scim/Users/a1"
     );
+    drop(repo);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

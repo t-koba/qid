@@ -53,26 +53,35 @@ The client/test packages declare permissive licenses. The lock contains 17
 client/test distributions; the separately recorded `pip` bootstrap distribution
 is not part of that dependency set.
 
-## Fixture API and scope
+## Fixture API, gate, and scope
 
 `run.py` uses the documented `scim2_tester.check_server` API through
 `scim2_client.engines.httpx2.SyncSCIMClient`, with fixed seed `20261206`,
 `resource_types=["User", "Group"]`, and `include_tags={"discovery", "crud"}`.
 Before the check, it queries the published `/ResourceTypes` and `/Schemas` and
-composes the client provider from only the User and Group resource types and
-their referenced schemas, including extensions. This preserves real discovery
-responses while avoiding full-provider composition of qid's unrelated custom
-HTTPS schema IDs, which the pinned `scim2-models` release cannot compose. The
-`check_server` discovery and CRUD checks still run, but full service-description
-composition across every resource type is outside this fixture's evidence.
-Every returned `Outcome.FAILED` result fails the test, and at least one
-`Outcome.PASSED` `crud` check is required for each of `User` and `Group`;
-results and warnings are printed, with no expected-failure whitelist.
+composes the client provider from only User, Group, and their referenced
+schemas, including extensions. Full service-description composition across all
+resource types is outside this fixture because the pinned `scim2-models`
+release cannot compose qid's unrelated custom HTTPS schema IDs.
 
-The test hosts the `qid-scim` routes with a test-provided realm context; it does
+The gate requires at least one passed `crud:create`, `crud:read`,
+`crud:update`, and `crud:delete` result for **each** of User and Group (eight
+resource/operation pairs). Any `Outcome.FAILED` fails the test; hierarchical
+operation tags count under their CRUD operation, while discovery-only passes,
+skipped results, or missing pairs do not satisfy the gate. Results and warnings
+are printed, with no expected-failure whitelist.
+
+The current exact-SHA evidence is Test / SCIM Interop Smoke, run
+[47805014924](https://github.com/t-koba/qid/actions/runs/47805014924), job
+`146580573306`, on SHA
+`8857550b1d0d67568ca429dd9528569f6946aef2`: 144 passed, 0 failed out of 155
+checks, with all eight required pairs covered. Earlier smoke evidence did not
+enforce every pair and is not cited as current-gate evidence.
+
+The fixture hosts `qid-scim` routes with a test-provided realm context; it does
 not exercise qidd Bearer-token authentication or sender-constrained resource
-checks. Storage is disposable and file-backed. The fixture makes no claim about
-Device reverse groups, EndpointApp, auxiliary filters/sorting, PostgreSQL SCIM,
-or full SCIM conformance. The dependency artifact is not an interoperability
-result; any interop statement must be tied to a passing `SCIM Interop Smoke`
-job on its exact published SHA.
+checks. Storage is disposable and file-backed. It makes no claim about Device
+reverse groups, EndpointApp, auxiliary filters/sorting, PostgreSQL SCIM, or full
+SCIM conformance. The dependency artifact is not an interoperability result;
+interop statements must be tied to a passing smoke job on its exact published
+SHA.

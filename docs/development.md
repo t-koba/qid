@@ -128,41 +128,17 @@ cargo test -p qid-saml --locked -- --test-threads=1
 cargo test -p qid-storage --test sql_repository --locked -- --test-threads=1
 ```
 
-### SCIM interop smoke (scim2-tester 0.6.6, Users and Groups only)
+### SCIM interop smoke (scim2-tester 0.6.6; User and Group)
 
-`qid-scim/tests/scim_interop.rs` (ignored) serves the real `qid-scim` routes
-on an ephemeral `127.0.0.1` port with a disposable `FileRepository`, then
-drives them with the pinned `scim2-tester==0.6.6` runner in
-`qid-scim/tests/scim_interop/run.py` (`check_server` with fixed seed
-`20261206`, `resource_types=["User", "Group"],
-`include_tags={"discovery", "crud"}` through the documented `httpx2`
-`SyncSCIMClient` engine. Before the check, the runner queries `/ResourceTypes`
-and `/Schemas` and composes the client provider from only User, Group, and their
-referenced schemas. This keeps client models aligned with the fixture while
-still using qid's discovery responses; full service-description composition
-across every resource type is not claimed because the pinned `scim2-models`
-release cannot compose qid's unrelated custom HTTPS schema IDs. The fixture
-prints each returned result, fails on any `Outcome.FAILED`, and requires at
-least one passed result tagged for each of `crud:create`, `crud:read`,
-`crud:update`, and `crud:delete` on both User and Group. Hierarchical operation
-tags count under their CRUD operation; discovery-only passes or skipped/missing
-operation pairs do not. The ignored Rust test always shuts the server down and
-removes the store directory, even when the tester fails. CI
-uses Python 3.12. Each run uploads the transitive closure and declared license
-metadata as the CI
-`scim-interop-closure-<run>-<attempt>` artifact; see
-`qid-scim/tests/scim_interop/CLOSURE.md` for the full version lock and license
-inventory.
+The ignored `qid-scim/tests/scim_interop.rs` fixture serves real `qid-scim`
+routes on an ephemeral loopback port with a disposable file-backed store and
+runs the pinned Python client from `qid-scim/tests/scim_interop/run.py`.
+`qid-scim/tests/scim_interop/CLOSURE.md` is the single source for the smoke
+gate, fixture boundaries, dependency/license inventory, and current exact-SHA
+CI evidence; do not infer general SCIM conformance from this fixture.
 
-This fixture exercises the SCIM protocol routes with a test-provided realm
-context, not qidd auth: requests carry no Bearer token, so the
-sender-constrained resource-server checks in `qidd` do not run here. It
-claims nothing about Device reverse groups, EndpointApp, auxiliary filters,
-sorting, or PostgreSQL-backed SCIM (the store is file-backed only).
-
-The recorded passing smoke is CI run `47691299300`, check `Test / SCIM Interop Smoke` (job `146214160840`) on SHA `e979a209bd511dbb75ae8f1c12d50919e20be694`: 116 passed, 0 failed out of 131 checks; that runner reported CRUD coverage for both User and Group, but did not enforce every operation pair. This is evidence for this test-only fixture, not a general SCIM conformance claim.
-
-Run the standard-library result-accounting tests, then the smoke, with Python 3.12:
+Run the standard-library result-accounting tests, then the smoke, with Python
+3.12:
 
 ```sh
 python3 -m unittest discover -s qid-scim/tests/scim_interop -p 'test_*.py'

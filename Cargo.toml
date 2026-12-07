@@ -74,7 +74,7 @@ p256 = { version = "0.14", features = ["pem", "ecdsa", "pkcs8"] }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["arbitrary_precision"] }
+serde_json = { version = "1.0.157", features = ["arbitrary_precision"] }
 sha2 = "0.10"
 sigstore-tsa = { version = "0.11", default-features = false }
 spki = "0.7"

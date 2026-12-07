@@ -460,8 +460,9 @@ pub(crate) mod test_support {
     /// token request with fixed iss/aud/sub, and the matching public JWKS is
     /// returned for the test provider configuration. Loopback only, no new
     /// dependencies.
-    pub(crate) async fn id_token_provider_stub(token_kid: &str)
-    -> (String, serde_json::Value, tokio::task::JoinHandle<()>) {
+    pub(crate) async fn id_token_provider_stub(
+        token_kid: &str,
+    ) -> (String, serde_json::Value, tokio::task::JoinHandle<()>) {
         let pair =
             qid_crypto::jwk::generate_es256(LOOPBACK_ID_TOKEN_KID).expect("loopback ES256 key");
         let public = serde_json::to_value(&pair.public_jwk).expect("jwk json");

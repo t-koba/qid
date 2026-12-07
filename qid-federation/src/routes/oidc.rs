@@ -1058,7 +1058,8 @@ mod tests {
 
     #[tokio::test]
     async fn oidc_callback_verifies_loopback_id_token_and_links_subject() {
-        let (base_url, jwks, server) = tx_test::id_token_provider_stub(tx_test::LOOPBACK_ID_TOKEN_KID).await;
+        let (base_url, jwks, server) =
+            tx_test::id_token_provider_stub(tx_test::LOOPBACK_ID_TOKEN_KID).await;
         let fixture = tx_test::fixture_with_jwks("corp-oidc", "oidc", &base_url, jwks).await;
         let (proof, cookie) = tx_test::issue_transaction(&fixture.state, "test", "corp-oidc").await;
 

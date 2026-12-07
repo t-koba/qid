@@ -3673,6 +3673,113 @@ fn federation_transaction_ttl_defaults_to_a_positive_policy() {
 }
 
 #[test]
+fn federation_jwks_fetch_defaults_match_documented_policy() {
+    let config = minimal_config();
+    let fetch = &config.realms[0].protocols.federation.jwks_fetch;
+    assert_eq!(
+        fetch.timeout_seconds,
+        DEFAULT_FEDERATION_JWKS_FETCH_TIMEOUT_SECONDS
+    );
+    assert_eq!(
+        fetch.timeout_seconds, 30,
+        "documented jwks_fetch timeout default is 30 seconds"
+    );
+    assert_eq!(
+        fetch.max_response_bytes,
+        DEFAULT_FEDERATION_JWKS_FETCH_MAX_RESPONSE_BYTES
+    );
+    assert_eq!(
+        fetch.max_response_bytes, 1_048_576,
+        "documented jwks_fetch response bound is 1 MiB"
+    );
+    assert_eq!(
+        fetch.cache_ttl_seconds,
+        DEFAULT_FEDERATION_JWKS_FETCH_CACHE_TTL_SECONDS
+    );
+    assert_eq!(
+        fetch.cache_ttl_seconds, 300,
+        "documented jwks_fetch cache TTL default is 300 seconds"
+    );
+
+    let parsed: FederationProtocolConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert_eq!(parsed.jwks_fetch, FederationJwksFetchConfig::default());
+}
+
+#[test]
+fn federation_jwks_fetch_rejects_out_of_range_values() {
+    for (mutate, expected) in [
+        (
+            (Box::new(|fetch: &mut FederationJwksFetchConfig| fetch.timeout_seconds = 0)
+                as Box<dyn Fn(&mut FederationJwksFetchConfig)>),
+            "timeout_seconds must be 1..=60",
+        ),
+        (
+            (Box::new(|fetch: &mut FederationJwksFetchConfig| fetch.timeout_seconds = 61)
+                as Box<dyn Fn(&mut FederationJwksFetchConfig)>),
+            "timeout_seconds must be 1..=60",
+        ),
+        (
+            (Box::new(|fetch: &mut FederationJwksFetchConfig| fetch.max_response_bytes = 0)
+                as Box<dyn Fn(&mut FederationJwksFetchConfig)>),
+            "max_response_bytes must be 1..=16777216",
+        ),
+        (
+            (Box::new(|fetch: &mut FederationJwksFetchConfig| {
+                fetch.max_response_bytes = 16 * 1024 * 1024 + 1
+            }) as Box<dyn Fn(&mut FederationJwksFetchConfig)>),
+            "max_response_bytes must be 1..=16777216",
+        ),
+        (
+            (Box::new(|fetch: &mut FederationJwksFetchConfig| fetch.cache_ttl_seconds = 86401)
+                as Box<dyn Fn(&mut FederationJwksFetchConfig)>),
+            "cache_ttl_seconds must be 0..=86400",
+        ),
+    ] {
+        let mut config = minimal_config();
+        mutate(&mut config.realms[0].protocols.federation.jwks_fetch);
+        let message = config.validate().unwrap_err().message().to_string();
+        assert!(
+            message.contains(expected),
+            "unexpected validation result: {message}"
+        );
+    }
+
+    // Zero TTL disables caching and stays valid; boundary values stay valid.
+    let mut valid = minimal_config();
+    valid.realms[0]
+        .protocols
+        .federation
+        .jwks_fetch
+        .cache_ttl_seconds = 0;
+    valid.validate().expect("zero cache TTL disables caching");
+    let mut boundary = minimal_config();
+    boundary.realms[0]
+        .protocols
+        .federation
+        .jwks_fetch
+        .timeout_seconds = 60;
+    boundary.realms[0]
+        .protocols
+        .federation
+        .jwks_fetch
+        .max_response_bytes = 16 * 1024 * 1024;
+    boundary.realms[0]
+        .protocols
+        .federation
+        .jwks_fetch
+        .cache_ttl_seconds = 86400;
+    boundary.validate().expect("boundary values are accepted");
+
+    // Unknown keys stay rejected.
+    assert!(
+        serde_json::from_value::<FederationProtocolConfig>(
+            serde_json::json!({"jwks_fetch": {"unknown_key": true}})
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn inbound_provider_authorization_response_iss_parameter_defaults_false_and_deserializes_true() {
     let defaults: InboundProviderConfig = serde_json::from_value(serde_json::json!({
         "id": "default-oidc",

@@ -1410,6 +1410,57 @@ fn normalize_sha256_fingerprint(fingerprint: &str) -> Option<String> {
 /// Default lifetime of an inbound federation callback transaction proof.
 pub const DEFAULT_FEDERATION_TRANSACTION_TTL_SECONDS: u64 = 300;
 
+/// Default timeout, in seconds, for fetching a remote provider JWKS.
+pub const DEFAULT_FEDERATION_JWKS_FETCH_TIMEOUT_SECONDS: u64 = 30;
+/// Default bound, in bytes, for a fetched remote provider JWKS response.
+pub const DEFAULT_FEDERATION_JWKS_FETCH_MAX_RESPONSE_BYTES: u64 = 1_048_576;
+/// Default TTL, in seconds, for a fetched remote provider JWKS in the shared cache.
+/// Zero disables caching.
+pub const DEFAULT_FEDERATION_JWKS_FETCH_CACHE_TTL_SECONDS: u64 = 300;
+/// Largest timeout, in seconds, accepted for a remote provider JWKS fetch.
+pub const MAX_FEDERATION_JWKS_FETCH_TIMEOUT_SECONDS: u64 = 60;
+/// Largest response, in bytes, accepted for a remote provider JWKS fetch (16 MiB).
+pub const MAX_FEDERATION_JWKS_FETCH_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+/// Largest cache TTL, in seconds, accepted for a fetched remote provider JWKS.
+pub const MAX_FEDERATION_JWKS_FETCH_CACHE_TTL_SECONDS: u64 = 86400;
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FederationJwksFetchConfig {
+    /// Timeout, in seconds, for the remote JWKS HTTP fetch. Range 1..=60.
+    #[serde(default = "default_federation_jwks_fetch_timeout_seconds")]
+    pub timeout_seconds: u64,
+    /// Bound, in bytes, for the remote JWKS HTTP response body. Range 1..=16 MiB.
+    #[serde(default = "default_federation_jwks_fetch_max_response_bytes")]
+    pub max_response_bytes: u64,
+    /// TTL, in seconds, for the fetched JWKS in the shared cache. Zero disables
+    /// caching; otherwise range 1..=86400.
+    #[serde(default = "default_federation_jwks_fetch_cache_ttl_seconds")]
+    pub cache_ttl_seconds: u64,
+}
+
+fn default_federation_jwks_fetch_timeout_seconds() -> u64 {
+    DEFAULT_FEDERATION_JWKS_FETCH_TIMEOUT_SECONDS
+}
+
+fn default_federation_jwks_fetch_max_response_bytes() -> u64 {
+    DEFAULT_FEDERATION_JWKS_FETCH_MAX_RESPONSE_BYTES
+}
+
+fn default_federation_jwks_fetch_cache_ttl_seconds() -> u64 {
+    DEFAULT_FEDERATION_JWKS_FETCH_CACHE_TTL_SECONDS
+}
+
+impl Default for FederationJwksFetchConfig {
+    fn default() -> Self {
+        Self {
+            timeout_seconds: DEFAULT_FEDERATION_JWKS_FETCH_TIMEOUT_SECONDS,
+            max_response_bytes: DEFAULT_FEDERATION_JWKS_FETCH_MAX_RESPONSE_BYTES,
+            cache_ttl_seconds: DEFAULT_FEDERATION_JWKS_FETCH_CACHE_TTL_SECONDS,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FederationProtocolConfig {
@@ -1422,6 +1473,10 @@ pub struct FederationProtocolConfig {
     /// its browser cookie, and its single-use cache entry.
     #[serde(default = "default_federation_transaction_ttl_seconds")]
     pub transaction_ttl_seconds: u64,
+    /// Remote JWKS fetch policy for inbound OIDC/social providers without
+    /// inline `jwks`. Inline `jwks`, when present, is used without fetching.
+    #[serde(default)]
+    pub jwks_fetch: FederationJwksFetchConfig,
 }
 
 fn default_federation_transaction_ttl_seconds() -> u64 {
@@ -1434,6 +1489,7 @@ impl Default for FederationProtocolConfig {
             enabled: false,
             inbound_providers: Vec::new(),
             transaction_ttl_seconds: DEFAULT_FEDERATION_TRANSACTION_TTL_SECONDS,
+            jwks_fetch: FederationJwksFetchConfig::default(),
         }
     }
 }

@@ -472,6 +472,128 @@ pub(crate) mod test_support {
         (base_url, jwks, handle)
     }
 
+    async fn spawn_remote_jwks_stub(
+        private_pem: String,
+        token_kid: String,
+        jwks_status: u16,
+        jwks_body: Vec<u8>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use axum::http::{StatusCode, header};
+        let app = Router::new()
+            .route(
+                "/token",
+                axum::routing::post(move || {
+                    let private_pem = private_pem.clone();
+                    let token_kid = token_kid.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "access_token": "stub-access-token",
+                            "token_type": "Bearer",
+                            "id_token": loopback_id_token(&private_pem, &token_kid),
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/userinfo",
+                axum::routing::get(|| async {
+                    Json(serde_json::json!({
+                        "sub": LOOPBACK_ID_TOKEN_SUB,
+                        "email": "user@example.com",
+                        "email_verified": true
+                    }))
+                }),
+            )
+            .route(
+                "/jwks",
+                axum::routing::get(move || {
+                    let body = jwks_body.clone();
+                    async move {
+                        (
+                            StatusCode::from_u16(jwks_status)
+                                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                            [(header::CONTENT_TYPE, "application/json")],
+                            body,
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/redirect-jwks",
+                axum::routing::get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/jwks")]) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("stub listener");
+        let address = listener.local_addr().expect("stub address");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    /// Loopback IdP with a remote JWKS endpoint: the token endpoint mints the
+    /// same deterministic ES256 ID token, while `/jwks` serves the matching
+    /// public set. The provider fixture must leave inline `jwks` empty and
+    /// point `jwks_uri` at `{base_url}/jwks`.
+    pub(crate) async fn remote_jwks_provider_stub(
+        token_kid: &str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let pair =
+            qid_crypto::jwk::generate_es256(LOOPBACK_ID_TOKEN_KID).expect("loopback ES256 key");
+        let public = serde_json::to_value(&pair.public_jwk).expect("jwk json");
+        let jwks = serde_json::json!({"keys": [public]});
+        let body = serde_json::to_vec(&jwks).expect("jwks bytes");
+        let (base_url, handle) =
+            spawn_remote_jwks_stub(pair.private_pem, token_kid.to_string(), 200, body).await;
+        (base_url, handle)
+    }
+
+    /// Loopback IdP whose `/jwks` serves a 200 response without a `keys`
+    /// array, exercising strict malformed-document handling.
+    pub(crate) async fn malformed_jwks_provider_stub(
+        token_kid: &str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let pair =
+            qid_crypto::jwk::generate_es256(LOOPBACK_ID_TOKEN_KID).expect("loopback ES256 key");
+        let body = br#"{"not_keys": []}"#.to_vec();
+        let (base_url, handle) =
+            spawn_remote_jwks_stub(pair.private_pem, token_kid.to_string(), 200, body).await;
+        (base_url, handle)
+    }
+
+    /// Loopback IdP whose `/jwks` fails with a 500, exercising fetch-failure
+    /// handling without any external network.
+    pub(crate) async fn failing_jwks_provider_stub(
+        token_kid: &str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let pair =
+            qid_crypto::jwk::generate_es256(LOOPBACK_ID_TOKEN_KID).expect("loopback ES256 key");
+        let body = br#"{"error": "upstream failure"}"#.to_vec();
+        let (base_url, handle) =
+            spawn_remote_jwks_stub(pair.private_pem, token_kid.to_string(), 500, body).await;
+        (base_url, handle)
+    }
+
+    /// Configure the first provider for remote JWKS fetching: no inline
+    /// `jwks`, `jwks_uri` pointing at the loopback stub. Loopback HTTP is
+    /// allowed for tests; production still requires HTTPS outside loopback.
+    pub(crate) async fn fixture_with_remote_jwks(
+        provider_id: &str,
+        kind: &str,
+        base_url: &str,
+    ) -> Fixture {
+        let mut fixture = fixture(provider_id, kind, base_url).await;
+        let state = Arc::get_mut(&mut fixture.state).expect("fixture state is unique");
+        let provider = &mut state.config.realms[0]
+            .protocols
+            .federation
+            .inbound_providers[0];
+        provider.jwks = None;
+        provider.jwks_uri = Some(format!("{base_url}/jwks"));
+        fixture
+    }
+
     struct TestDirectory(PathBuf);
 
     impl TestDirectory {

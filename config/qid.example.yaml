@@ -137,6 +137,12 @@ realms:
         enabled: true
         # Positive TTL for browser-bound inbound callback proofs; default 300.
         # transaction_ttl_seconds: 300
+        # Remote JWKS fetch for inbound OIDC/social providers without inline
+        # jwks (inline jwks wins; fetch only when an ID token is present).
+        # jwks_fetch:
+        #   timeout_seconds: 30 # Range 1..60.
+        #   max_response_bytes: 1048576 # Range 1..16777216; bound while streaming.
+        #   cache_ttl_seconds: 300 # Range 0..86400; 0 disables shared-cache storage.
     authentication:
       email_magic_link:
         enabled: false # Standalone primary auth, not MFA. Requires notification + HTTPS.

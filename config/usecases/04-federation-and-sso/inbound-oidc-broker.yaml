@@ -37,6 +37,12 @@ realms:
     protocols:
       federation:
         enabled: true
+        # Remote JWKS fetch policy (defaults shown explicitly):
+        # HTTPS required except loopback HTTP; redirects are not followed.
+        jwks_fetch:
+          timeout_seconds: 30
+          max_response_bytes: 1048576
+          cache_ttl_seconds: 300
         inbound_providers:
           - id: partner-oidc
             kind: oidc

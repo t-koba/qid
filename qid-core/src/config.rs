@@ -1842,6 +1842,39 @@ impl RealmConfig {
                 ),
             });
         }
+        let fetch = &self.protocols.federation.jwks_fetch;
+        if fetch.timeout_seconds == 0
+            || fetch.timeout_seconds
+                > crate::config::protocol::MAX_FEDERATION_JWKS_FETCH_TIMEOUT_SECONDS
+        {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {} federation.jwks_fetch.timeout_seconds must be 1..=60",
+                    self.id
+                ),
+            });
+        }
+        if fetch.max_response_bytes == 0
+            || fetch.max_response_bytes
+                > crate::config::protocol::MAX_FEDERATION_JWKS_FETCH_RESPONSE_BYTES
+        {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {} federation.jwks_fetch.max_response_bytes must be 1..=16777216",
+                    self.id
+                ),
+            });
+        }
+        if fetch.cache_ttl_seconds
+            > crate::config::protocol::MAX_FEDERATION_JWKS_FETCH_CACHE_TTL_SECONDS
+        {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {} federation.jwks_fetch.cache_ttl_seconds must be 0..=86400",
+                    self.id
+                ),
+            });
+        }
         for provider in &self.protocols.federation.inbound_providers {
             if !is_stable_provider_id(&provider.id) {
                 return Err(QidError::Config {

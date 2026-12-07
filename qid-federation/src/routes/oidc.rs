@@ -8,7 +8,8 @@ use qid_core::{QidError, state::SharedState, web::parse_strict_json_value};
 use qid_storage::prelude::*;
 use std::sync::Arc;
 
-use crate::{ExternalIdentityClaims, HomeRealmDiscoveryRequest, verify_inbound_idp_token};
+use crate::broker::extract_oidc_subject;
+use crate::{ExternalIdentityClaims, HomeRealmDiscoveryRequest, InboundIdentityProvider};
 
 use super::{
     OidcCallbackQuery, authorization_response_iss_supported, broker_login_plan_error_response,
@@ -103,74 +104,93 @@ fn parse_response_body(bytes: &[u8]) -> Result<serde_json::Value, String> {
     parse_strict_json_value(bytes).map_err(|e| e.to_string())
 }
 
-/// Extract ExternalIdentityClaims from an OIDC token response.
-/// Tries the ID token first, falls back to the userinfo endpoint.
-pub async fn extract_claims_from_oidc_response(
+/// Extract claims from the userinfo endpoint when no ID token is present.
+async fn extract_claims_from_userinfo(
     token_response: &serde_json::Value,
     userinfo_url: Option<&str>,
     expected_issuer: &str,
 ) -> Result<ExternalIdentityClaims, QidError> {
-    // Try to decode ID token first (JWT without signature verification for
-    // claim extraction — the provider is already trusted by configuration).
-    // The payload is decoded strictly so duplicate members fall through to
-    // userinfo instead of silently resolving to one of the competing values.
-    if let Some(id_token) = token_response.get("id_token").and_then(|v| v.as_str()) {
-        let parts: Vec<&str> = id_token.split('.').collect();
-        if parts.len() == 3
-            && let Ok(claims) = qid_core::jwt::decode_jwt_json_part(parts[1])
-        {
-            let sub = extract_oidc_subject(&claims, "ID token")?;
-            let mut map = std::collections::BTreeMap::new();
-            if let Some(obj) = claims.as_object() {
-                for (k, v) in obj {
-                    map.insert(k.clone(), v.clone());
-                }
-            }
-            return Ok(ExternalIdentityClaims {
-                issuer: expected_issuer.to_string(),
-                subject: sub,
-                claims: map,
-            });
-        }
-    }
-
-    // Fallback: use access token to call userinfo
     let access_token = token_response
         .get("access_token")
         .and_then(|v| v.as_str())
         .ok_or_else(|| QidError::BadRequest {
             message: "token response missing access_token".to_string(),
         })?;
-
     let userinfo_url = userinfo_url.ok_or_else(|| QidError::BadRequest {
         message: "userinfo_url required when ID token is not available".to_string(),
     })?;
-
     let userinfo = fetch_userinfo(userinfo_url, access_token).await?;
     let sub = extract_oidc_subject(&userinfo, "userinfo")?;
-    let mut map = std::collections::BTreeMap::new();
-    if let Some(obj) = userinfo.as_object() {
-        for (k, v) in obj {
-            map.insert(k.clone(), v.clone());
-        }
-    }
+    let claims = userinfo
+        .as_object()
+        .map(|object| {
+            object
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(ExternalIdentityClaims {
         issuer: expected_issuer.to_string(),
         subject: sub,
-        claims: map,
+        claims,
     })
 }
 
-/// Require a non-empty string subject before any link lookup or persistence.
-/// Missing, non-string, and empty `sub` values fail closed instead of
-/// collapsing distinct provider responses onto one shared identity.
-fn extract_oidc_subject(source: &serde_json::Value, context: &str) -> Result<String, QidError> {
-    match source.get("sub").and_then(|v| v.as_str()) {
-        Some(sub) if !sub.is_empty() => Ok(sub.to_string()),
-        _ => Err(QidError::BadRequest {
-            message: format!("OIDC {context} subject (sub) must be a non-empty string"),
-        }),
+/// Outcome of resolving claims from a token response.
+///
+/// `Verification` means an ID token was present and its signature/audience
+/// checks failed; callers must return before any identity effects and must
+/// not fall back to userinfo. `Extraction` covers the userinfo path (or a
+/// verified token whose `sub` is unusable).
+pub(crate) enum ResolveClaimsError {
+    Verification(QidError),
+    Extraction(QidError),
+}
+
+/// Shared async resolution/verification for the OIDC and social callbacks.
+///
+/// When the token response carries an ID token, the provider JWKS is resolved
+/// (inline `jwks` wins; otherwise the configured `jwks_uri` is fetched through
+/// the shared cache) and the token is verified with the existing
+/// asymmetric-`alg`/`iss`/`aud`/`exp` plus audience-trust checks. The verified
+/// claims are returned directly with no userinfo fallback. When no ID token
+/// is present, claims come from the userinfo endpoint instead. Fetching
+/// happens only when an ID token is present and inline JWKS is absent.
+pub(crate) async fn resolve_claims_from_token_response<R: Repository>(
+    state: &SharedState<R>,
+    realm_id: &str,
+    provider: &InboundIdentityProvider,
+    token_response: &serde_json::Value,
+    jwks_fetch: &qid_core::config::FederationJwksFetchConfig,
+) -> Result<ExternalIdentityClaims, ResolveClaimsError> {
+    if let Some(id_token_value) = token_response.get("id_token") {
+        let id_token = id_token_value.as_str().ok_or_else(|| {
+            ResolveClaimsError::Verification(QidError::BadRequest {
+                message: "ID token must be a string".to_string(),
+            })
+        })?;
+        let client_id = provider.client_id.as_deref().ok_or_else(|| {
+            ResolveClaimsError::Verification(QidError::BadRequest {
+                message: "client_id_not_configured".to_string(),
+            })
+        })?;
+        let verified = crate::jwks::verify_id_token_for_provider(
+            state, realm_id, provider, id_token, client_id, jwks_fetch,
+        )
+        .await
+        .map_err(ResolveClaimsError::Verification)?;
+        return crate::jwks::external_claims_from_verified_token(verified, &provider.issuer)
+            .map_err(ResolveClaimsError::Extraction);
     }
+    // No ID token: fall back to userinfo with the access token.
+    extract_claims_from_userinfo(
+        token_response,
+        provider.userinfo_url.as_deref(),
+        &provider.issuer,
+    )
+    .await
+    .map_err(ResolveClaimsError::Extraction)
 }
 
 /// Shared callback: the verified proof selects the provider.
@@ -354,29 +374,28 @@ async fn oidc_inbound_callback_inner<R: Repository>(
         }
     };
 
-    // Verify ID token signature before accepting claims
-    if let Some(id_token) = token_resp.get("id_token").and_then(|v| v.as_str()) {
-        let client_id_str = client_id.as_str();
-        if let Err(e) =
-            verify_inbound_idp_token(id_token, &provider, &provider.issuer, client_id_str)
-        {
+    // Resolve and verify the ID token when present (inline JWKS wins,
+    // otherwise the remote jwks_uri is fetched through the shared cache).
+    // Verification failures return before any identity effects and never
+    // fall back to userinfo.
+    let claims = match resolve_claims_from_token_response(
+        &state,
+        &realm,
+        &provider,
+        &token_resp,
+        &realm_config.protocols.federation.jwks_fetch,
+    )
+    .await
+    {
+        Ok(claims) => claims,
+        Err(ResolveClaimsError::Verification(e)) => {
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(serde_json::json!({"error": "id_token_verification_failed", "message": e.to_string()})),
             )
                 .into_response();
         }
-    }
-
-    let claims = match extract_claims_from_oidc_response(
-        &token_resp,
-        provider.userinfo_url.as_deref(),
-        &provider.issuer,
-    )
-    .await
-    {
-        Ok(c) => c,
-        Err(e) => {
+        Err(ResolveClaimsError::Extraction(e)) => {
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(serde_json::json!({"error": "claim_extraction_failed", "message": e.to_string()})),
@@ -1057,6 +1076,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn non_string_id_token_fails_instead_of_falling_back_to_userinfo() {
+        let (base_url, server) = tx_test::provider_stub().await;
+        let fixture = tx_test::fixture("corp-oidc", "oidc", &base_url).await;
+        let provider = providers_from_config(
+            &fixture.state.config.realms[0]
+                .protocols
+                .federation
+                .inbound_providers,
+        )
+        .into_iter()
+        .next()
+        .expect("configured test provider");
+        let result = resolve_claims_from_token_response(
+            &fixture.state,
+            "test",
+            &provider,
+            &serde_json::json!({"id_token": null, "access_token": "stub-access-token"}),
+            &fixture.state.config.realms[0]
+                .protocols
+                .federation
+                .jwks_fetch,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ResolveClaimsError::Verification(_))),
+            "a malformed ID token must not fall back to the available userinfo endpoint"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn oidc_callback_verifies_loopback_id_token_and_links_subject() {
         let (base_url, jwks, server) =
             tx_test::id_token_provider_stub(tx_test::LOOPBACK_ID_TOKEN_KID).await;
@@ -1105,6 +1155,245 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oidc_callback_verifies_remote_jwks_without_inline_jwks() {
+        let (base_url, server) =
+            tx_test::remote_jwks_provider_stub(tx_test::LOOPBACK_ID_TOKEN_KID).await;
+        let fixture = tx_test::fixture_with_remote_jwks("corp-oidc", "oidc", &base_url).await;
+        assert!(
+            fixture.state.config.realms[0]
+                .protocols
+                .federation
+                .inbound_providers[0]
+                .jwks
+                .is_none(),
+            "remote path must run without inline JWKS"
+        );
+        let (proof, cookie) = tx_test::issue_transaction(&fixture.state, "test", "corp-oidc").await;
+
+        let (status, body) = routed_callback(
+            &fixture.state,
+            "/oidc/callback",
+            Some(&proof),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "linked");
+        assert_eq!(body["provider"], "corp-oidc");
+        let realm = RealmId("test".to_string());
+        assert_eq!(fixture.repo.list_users(&realm).await.unwrap().len(), 1);
+        assert!(
+            fixture
+                .repo
+                .get_ciam_identity_link_by_external_subject(
+                    &realm,
+                    "corp-oidc",
+                    tx_test::LOOPBACK_ID_TOKEN_SUB
+                )
+                .await
+                .unwrap()
+                .is_some(),
+            "valid remote JWKS links the expected subject"
+        );
+
+        // The fetched set is cached under the realm/provider key with a
+        // digest binding to the configured jwks_uri.
+        let key = crate::jwks::jwks_cache_key("test", "corp-oidc");
+        let cached = fixture
+            .state
+            .shared_cache
+            .get(&key)
+            .expect("remote JWKS is cached");
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&cached).expect("cached envelope is JSON");
+        assert_eq!(
+            envelope["uri_digest"].as_str(),
+            Some(crate::jwks::jwks_uri_digest(&format!("{base_url}/jwks")).as_str())
+        );
+        assert!(envelope["jwks"]["keys"].as_array().is_some());
+        assert_eq!(envelope["cache_ttl_seconds"], 300);
+
+        // A cache hit remains usable even after the upstream is unavailable,
+        // proving callbacks need not refetch the configured JWKS each time.
+        server.abort();
+        let _ = server.await;
+        let provider = providers_from_config(
+            &fixture.state.config.realms[0]
+                .protocols
+                .federation
+                .inbound_providers,
+        )
+        .into_iter()
+        .next()
+        .expect("configured test provider");
+        let policy = &fixture.state.config.realms[0]
+            .protocols
+            .federation
+            .jwks_fetch;
+        let reused = crate::jwks::resolve_provider_jwks(&fixture.state, "test", &provider, policy)
+            .await
+            .expect("cached JWKS survives upstream outage within its TTL");
+        assert_eq!(reused, envelope["jwks"]);
+    }
+
+    #[tokio::test]
+    async fn oidc_callback_rejects_remote_unknown_kid_before_identity_effects() {
+        let (base_url, server) = tx_test::remote_jwks_provider_stub("unknown-kid").await;
+        let fixture = tx_test::fixture_with_remote_jwks("corp-oidc", "oidc", &base_url).await;
+        let (proof, cookie) = tx_test::issue_transaction(&fixture.state, "test", "corp-oidc").await;
+
+        let (status, body) = routed_callback(
+            &fixture.state,
+            "/oidc/callback",
+            Some(&proof),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"], "id_token_verification_failed");
+        tx_test::assert_no_identity_effects(&fixture, "corp-oidc").await;
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc_callback_rejects_malformed_remote_jwks_before_identity_effects() {
+        let (base_url, server) =
+            tx_test::malformed_jwks_provider_stub(tx_test::LOOPBACK_ID_TOKEN_KID).await;
+        let fixture = tx_test::fixture_with_remote_jwks("corp-oidc", "oidc", &base_url).await;
+        let (proof, cookie) = tx_test::issue_transaction(&fixture.state, "test", "corp-oidc").await;
+
+        let (status, body) = routed_callback(
+            &fixture.state,
+            "/oidc/callback",
+            Some(&proof),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"], "id_token_verification_failed");
+        tx_test::assert_no_identity_effects(&fixture, "corp-oidc").await;
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc_callback_rejects_oversized_remote_jwks_before_identity_effects() {
+        let (base_url, server) =
+            tx_test::remote_jwks_provider_stub(tx_test::LOOPBACK_ID_TOKEN_KID).await;
+        let mut fixture = tx_test::fixture_with_remote_jwks("corp-oidc", "oidc", &base_url).await;
+        Arc::get_mut(&mut fixture.state)
+            .expect("fixture state is unique")
+            .config
+            .realms[0]
+            .protocols
+            .federation
+            .jwks_fetch
+            .max_response_bytes = 1;
+        let (proof, cookie) = tx_test::issue_transaction(&fixture.state, "test", "corp-oidc").await;
+
+        let (status, body) = routed_callback(
+            &fixture.state,
+            "/oidc/callback",
+            Some(&proof),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"], "id_token_verification_failed");
+        tx_test::assert_no_identity_effects(&fixture, "corp-oidc").await;
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc_callback_does_not_follow_remote_jwks_redirects() {
+        let (base_url, server) =
+            tx_test::remote_jwks_provider_stub(tx_test::LOOPBACK_ID_TOKEN_KID).await;
+        let mut fixture = tx_test::fixture_with_remote_jwks("corp-oidc", "oidc", &base_url).await;
+        Arc::get_mut(&mut fixture.state)
+            .expect("fixture state is unique")
+            .config
+            .realms[0]
+            .protocols
+            .federation
+            .inbound_providers[0]
+            .jwks_uri = Some(format!("{base_url}/redirect-jwks"));
+        let (proof, cookie) = tx_test::issue_transaction(&fixture.state, "test", "corp-oidc").await;
+
+        let (status, body) = routed_callback(
+            &fixture.state,
+            "/oidc/callback",
+            Some(&proof),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"], "id_token_verification_failed");
+        tx_test::assert_no_identity_effects(&fixture, "corp-oidc").await;
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc_callback_rejects_failing_remote_jwks_before_identity_effects() {
+        let (base_url, server) =
+            tx_test::failing_jwks_provider_stub(tx_test::LOOPBACK_ID_TOKEN_KID).await;
+        let fixture = tx_test::fixture_with_remote_jwks("corp-oidc", "oidc", &base_url).await;
+        let (proof, cookie) = tx_test::issue_transaction(&fixture.state, "test", "corp-oidc").await;
+
+        let (status, body) = routed_callback(
+            &fixture.state,
+            "/oidc/callback",
+            Some(&proof),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"], "id_token_verification_failed");
+        tx_test::assert_no_identity_effects(&fixture, "corp-oidc").await;
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc_callback_does_not_cache_remote_jwks_when_ttl_is_zero() {
+        let (base_url, server) =
+            tx_test::remote_jwks_provider_stub(tx_test::LOOPBACK_ID_TOKEN_KID).await;
+        let mut fixture = tx_test::fixture_with_remote_jwks("corp-oidc", "oidc", &base_url).await;
+        let state = Arc::get_mut(&mut fixture.state).expect("fixture state is unique");
+        state.config.realms[0]
+            .protocols
+            .federation
+            .jwks_fetch
+            .cache_ttl_seconds = 0;
+        let (proof, cookie) = tx_test::issue_transaction(&fixture.state, "test", "corp-oidc").await;
+
+        let (status, body) = routed_callback(
+            &fixture.state,
+            "/oidc/callback",
+            Some(&proof),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let key = crate::jwks::jwks_cache_key("test", "corp-oidc");
+        assert!(
+            fixture.state.shared_cache.get(&key).is_none(),
+            "zero TTL must not populate the shared cache"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn oidc_callback_rejects_bad_kid_id_token_before_identity_effects() {
         let (base_url, jwks, server) = tx_test::id_token_provider_stub("unknown-kid").await;
         let fixture = tx_test::fixture_with_jwks("corp-oidc", "oidc", &base_url, jwks).await;
@@ -1125,30 +1414,17 @@ mod tests {
         server.abort();
     }
 
-    fn id_token_response(sub_json: &str) -> serde_json::Value {
-        use base64::Engine;
-        let body = if sub_json.is_empty() {
-            "\"iss\":\"https://provider.example.com\"".to_string()
-        } else {
-            format!("\"iss\":\"https://provider.example.com\",{sub_json}")
-        };
-        let payload =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("{{{body}}}"));
-        serde_json::json!({ "id_token": format!("header.{payload}.signature") })
-    }
-
-    #[tokio::test]
-    async fn oidc_rejects_missing_non_string_and_empty_subjects() {
-        for (name, sub_json) in [
-            ("missing", ""),
-            ("non-string", "\"sub\":123"),
-            ("empty", "\"sub\":\"\""),
+    #[test]
+    fn oidc_subject_extraction_rejects_missing_non_string_and_empty_subjects() {
+        for (name, source) in [
+            (
+                "missing",
+                serde_json::json!({"iss": "https://provider.example.com"}),
+            ),
+            ("non-string", serde_json::json!({"sub": 123})),
+            ("empty", serde_json::json!({"sub": ""})),
         ] {
-            let response = id_token_response(sub_json);
-            let err =
-                extract_claims_from_oidc_response(&response, None, "https://provider.example.com")
-                    .await
-                    .unwrap_err();
+            let err = extract_oidc_subject(&source, "ID token").unwrap_err();
             assert!(
                 err.message().contains("subject (sub)"),
                 "{name} subject must fail closed"
@@ -1156,15 +1432,15 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn oidc_accepts_valid_subject() {
-        let response = id_token_response("\"sub\":\"user-123\"");
-        let claims =
-            extract_claims_from_oidc_response(&response, None, "https://provider.example.com")
-                .await
-                .expect("valid subject must extract");
-        assert_eq!(claims.subject, "user-123");
+    #[test]
+    fn oidc_subject_extraction_accepts_valid_subject() {
+        let claims = serde_json::json!({"sub": "user-123"});
+        assert_eq!(
+            extract_oidc_subject(&claims, "ID token").unwrap(),
+            "user-123"
+        );
     }
+
     #[test]
     fn remote_oidc_response_rejects_duplicate_members() {
         for body in [

@@ -482,6 +482,19 @@ pub fn okta_provider(
     }
 }
 
+/// Require the non-empty string subject used to bind an inbound identity.
+pub(crate) fn extract_oidc_subject(
+    source: &serde_json::Value,
+    context: &str,
+) -> Result<String, QidError> {
+    match source.get("sub").and_then(|value| value.as_str()) {
+        Some(subject) if !subject.is_empty() => Ok(subject.to_string()),
+        _ => Err(QidError::BadRequest {
+            message: format!("OIDC {context} subject (sub) must be a non-empty string"),
+        }),
+    }
+}
+
 pub fn normalize_enterprise_claims(
     provider: &InboundIdentityProvider,
     external: &ExternalIdentityClaims,
@@ -527,9 +540,49 @@ pub fn normalize_enterprise_claims(
 /// Validates `iss`, `aud`, and `exp` claims, then enforces the provider's
 /// explicit audience trust policy (`expected_audience` plus `trusted_audiences`).
 /// Returns the decoded JWT payload as a `serde_json::Value`.
+/// Verify an inbound ID token against an explicit JWKS value.
+///
+/// Shares the exact checks of [`verify_inbound_idp_token`] (asymmetric `alg`
+/// allowlist, `kid` match, `iss`/`aud`/`exp` plus per-provider audience trust)
+/// but takes the JWKS directly so callers can supply a remotely fetched set.
+/// Inline-provider verification stays on [`verify_inbound_idp_token`].
+pub(crate) fn verify_inbound_idp_token_with_jwks(
+    token: &str,
+    jwks_value: &serde_json::Value,
+    trusted_audiences: &[String],
+    expected_issuer: &str,
+    expected_audience: &str,
+) -> Result<serde_json::Value, QidError> {
+    verify_inbound_idp_token_inner(
+        token,
+        Some(jwks_value),
+        trusted_audiences,
+        expected_issuer,
+        expected_audience,
+    )
+}
+
 pub fn verify_inbound_idp_token(
     token: &str,
     provider: &InboundIdentityProvider,
+    expected_issuer: &str,
+    expected_audience: &str,
+) -> Result<serde_json::Value, QidError> {
+    // Keep algorithm validation ahead of the missing-JWKS error, matching the
+    // fail-closed behavior of the original verifier.
+    verify_inbound_idp_token_inner(
+        token,
+        provider.jwks.as_ref(),
+        &provider.trusted_audiences,
+        expected_issuer,
+        expected_audience,
+    )
+}
+
+fn verify_inbound_idp_token_inner(
+    token: &str,
+    jwks_value: Option<&serde_json::Value>,
+    trusted_audiences: &[String],
     expected_issuer: &str,
     expected_audience: &str,
 ) -> Result<serde_json::Value, QidError> {
@@ -581,7 +634,7 @@ pub fn verify_inbound_idp_token(
                     "Asymmetric algorithm requires kid in JWT header",
                 )
             })?;
-            let jwks_value = provider.jwks.as_ref().ok_or_else(|| {
+            let jwks_value = jwks_value.ok_or_else(|| {
                 broker_error(
                     "missing_jwks",
                     "Asymmetric algorithm requires provider.jwks to be populated",
@@ -649,15 +702,16 @@ pub fn verify_inbound_idp_token(
     // kept unchanged; this rejects tokens that smuggle an untrusted extra
     // audience alongside the expected one. Malformed `aud` values fail closed.
     // `azp` is not required.
-    enforce_inbound_audience_trust(&claims, provider, expected_audience)?;
+    enforce_inbound_audience_trust_with(&claims, trusted_audiences, expected_audience)?;
 
     Ok(claims)
 }
 
-/// Enforce the inbound OIDC audience trust policy on already-decoded claims.
-fn enforce_inbound_audience_trust(
+/// Enforce the inbound OIDC audience trust policy on already-decoded claims
+/// against an explicit trusted-audiences list.
+fn enforce_inbound_audience_trust_with(
     claims: &serde_json::Value,
-    provider: &InboundIdentityProvider,
+    trusted_audiences: &[String],
     expected_audience: &str,
 ) -> Result<(), QidError> {
     let audiences: Vec<&str> = match claims.get("aud") {
@@ -696,9 +750,10 @@ fn enforce_inbound_audience_trust(
             "ID token audience does not include the expected audience",
         ));
     }
-    if audiences.iter().any(|value| {
-        *value != expected_audience && !provider.trusted_audiences.iter().any(|t| t == *value)
-    }) {
+    if audiences
+        .iter()
+        .any(|value| *value != expected_audience && !trusted_audiences.iter().any(|t| t == *value))
+    {
         return Err(broker_error(
             "untrusted_audience",
             "ID token carries an audience that is not explicitly trusted for this provider",

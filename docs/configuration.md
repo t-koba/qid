@@ -841,6 +841,44 @@ inbound OIDC/social callbacks. One positive value sets the JWT lifetime, the
 `__Host-qid-federation-tx` cookie `Max-Age`, and the single-use cache TTL;
 omitting it defaults to 300 seconds, and zero is rejected at realm validation.
 
+Inbound OIDC/social ID tokens verify against the provider JWKS with `kid`
+match plus `iss`/`aud`/`exp` and explicit audience-trust checks; `HS256/HS384/HS512`
+and any other non-allowlisted `alg` are rejected fail-closed (`client_secret`
+stays a code-exchange credential only). Inline `provider.jwks`, when present,
+is used without any fetch and preserves the existing verification behavior. A
+remote fetch happens only when a token response carries an ID token and inline
+`jwks` is absent; otherwise the callback uses userinfo without fetching.
+
+Remote fetching is configured per realm under
+`realms[].protocols.federation.jwks_fetch`:
+
+| Field | Default | Valid range | Meaning |
+| --- | --- | --- | --- |
+| `timeout_seconds` | `30` | `1..=60` | HTTP fetch timeout per attempt. |
+| `max_response_bytes` | `1048576` (1 MiB) | `1..=16777216` (16 MiB) | Bound applied while streaming the response body. |
+| `cache_ttl_seconds` | `300` | `0..=86400` | TTL for the fetched set in the shared cache; `0` disables caching. |
+
+Omitting `jwks_fetch` keeps all three defaults; unknown keys are rejected, and
+out-of-range values fail realm validation. Both OIDC (`/federation/:realm/oidc/callback`)
+and social (`/federation/:realm/social/:provider/callback` and
+`/federation/:realm/social/id/:provider/callback`) callbacks share the same
+async resolution/verification helper: verification failures return
+`id_token_verification_failed` before any link/user/audit writes and never
+fall back to userinfo.
+
+A configured `provider.jwks_uri` must be an absolute HTTP(S) URL with a host,
+without credentials or a fragment; query strings are allowed. Plain HTTP is
+accepted only for loopback (`localhost`, `127.0.0.0/8`, `::1`) so loopback
+fixtures can run without TLS; anything else must be HTTPS. The fetch disables
+redirects, requires a successful status, parses the body as strict JSON
+(duplicate members rejected), and requires a top-level `keys` array; oversize
+or malformed documents fail closed. Fetched sets are cached in
+`SharedState.shared_cache` keyed by `federation-jwks:<realm>:<provider>`, with
+each cached value bound to a SHA-256 digest of the configured `jwks_uri` so a
+URL change cannot reuse stale keys. The namespace keeps one key per
+realm/provider rather than growing per callback; entries expire at their
+configured TTL, including entries left by removed providers.
+
 ### Inbound Kerberos/SPNEGO providers
 
 A realm with federation enabled can configure an inbound provider with `kind:

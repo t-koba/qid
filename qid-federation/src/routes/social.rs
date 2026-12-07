@@ -8,12 +8,11 @@ use qid_core::state::SharedState;
 use qid_storage::prelude::*;
 use std::sync::Arc;
 
-use crate::{
-    HomeRealmDiscoveryRequest, InboundIdentityProvider, InboundProviderKind,
-    verify_inbound_idp_token,
-};
+use crate::{HomeRealmDiscoveryRequest, InboundIdentityProvider, InboundProviderKind};
 
-use super::oidc::{exchange_code_for_tokens, extract_claims_from_oidc_response};
+use super::oidc::{
+    ResolveClaimsError, exchange_code_for_tokens, resolve_claims_from_token_response,
+};
 use super::{
     OidcCallbackQuery, authorization_response_iss_supported, broker_login_plan_error_response,
     exec_broker_login_plan, plan_broker_login, providers_from_config, transaction,
@@ -225,29 +224,28 @@ async fn social_login_callback_inner<R: Repository>(
         }
     };
 
-    // Verify ID token signature before accepting claims
-    if let Some(id_token) = token_resp.get("id_token").and_then(|v| v.as_str()) {
-        let client_id_str = client_id.as_str();
-        if let Err(e) =
-            verify_inbound_idp_token(id_token, &provider, &provider.issuer, client_id_str)
-        {
+    // Resolve and verify the ID token when present (inline JWKS wins,
+    // otherwise the remote jwks_uri is fetched through the shared cache).
+    // Verification failures return before any identity effects and never
+    // fall back to userinfo.
+    let claims = match resolve_claims_from_token_response(
+        &state,
+        &realm,
+        &provider,
+        &token_resp,
+        &realm_config.protocols.federation.jwks_fetch,
+    )
+    .await
+    {
+        Ok(claims) => claims,
+        Err(ResolveClaimsError::Verification(e)) => {
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(serde_json::json!({"error": "id_token_verification_failed", "message": e.to_string()})),
             )
                 .into_response();
         }
-    }
-
-    let claims = match extract_claims_from_oidc_response(
-        &token_resp,
-        provider.userinfo_url.as_deref(),
-        &provider.issuer,
-    )
-    .await
-    {
-        Ok(c) => c,
-        Err(e) => {
+        Err(ResolveClaimsError::Extraction(e)) => {
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(serde_json::json!({"error": "claim_extraction_failed", "message": e.to_string()})),
@@ -399,6 +397,108 @@ mod tests {
         let status = response.status();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn social_callback_verifies_remote_jwks_without_inline_jwks() {
+        let (base_url, server) =
+            tx_test::remote_jwks_provider_stub(tx_test::LOOPBACK_ID_TOKEN_KID).await;
+        let fixture = tx_test::fixture_with_remote_jwks("corp-social", "social", &base_url).await;
+        assert!(
+            fixture.state.config.realms[0]
+                .protocols
+                .federation
+                .inbound_providers[0]
+                .jwks
+                .is_none(),
+            "remote path must run without inline JWKS"
+        );
+        let (proof, cookie) =
+            tx_test::issue_transaction(&fixture.state, "test", "corp-social").await;
+
+        let (status, body) = callback(&fixture.state, "google", Some(&proof), Some(&cookie)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "linked");
+        assert_eq!(body["provider"], "corp-social");
+        let realm = RealmId("test".to_string());
+        assert_eq!(fixture.repo.list_users(&realm).await.unwrap().len(), 1);
+        assert!(
+            fixture
+                .repo
+                .get_ciam_identity_link_by_external_subject(
+                    &realm,
+                    "corp-social",
+                    tx_test::LOOPBACK_ID_TOKEN_SUB
+                )
+                .await
+                .unwrap()
+                .is_some(),
+            "valid remote JWKS links the expected subject"
+        );
+
+        let key = crate::jwks::jwks_cache_key("test", "corp-social");
+        let cached = fixture
+            .state
+            .shared_cache
+            .get(&key)
+            .expect("remote JWKS is cached");
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&cached).expect("cached envelope is JSON");
+        assert_eq!(
+            envelope["uri_digest"].as_str(),
+            Some(crate::jwks::jwks_uri_digest(&format!("{base_url}/jwks")).as_str())
+        );
+        assert!(envelope["jwks"]["keys"].as_array().is_some());
+        assert_eq!(envelope["cache_ttl_seconds"], 300);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn social_callback_rejects_remote_unknown_kid_before_identity_effects() {
+        let (base_url, server) = tx_test::remote_jwks_provider_stub("unknown-kid").await;
+        let fixture = tx_test::fixture_with_remote_jwks("corp-social", "social", &base_url).await;
+        let (proof, cookie) =
+            tx_test::issue_transaction(&fixture.state, "test", "corp-social").await;
+
+        let (status, body) = callback(&fixture.state, "google", Some(&proof), Some(&cookie)).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"], "id_token_verification_failed");
+        tx_test::assert_no_identity_effects(&fixture, "corp-social").await;
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn social_callback_rejects_malformed_remote_jwks_before_identity_effects() {
+        let (base_url, server) =
+            tx_test::malformed_jwks_provider_stub(tx_test::LOOPBACK_ID_TOKEN_KID).await;
+        let fixture = tx_test::fixture_with_remote_jwks("corp-social", "social", &base_url).await;
+        let (proof, cookie) =
+            tx_test::issue_transaction(&fixture.state, "test", "corp-social").await;
+
+        let (status, body) = callback(&fixture.state, "google", Some(&proof), Some(&cookie)).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"], "id_token_verification_failed");
+        tx_test::assert_no_identity_effects(&fixture, "corp-social").await;
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn social_callback_rejects_failing_remote_jwks_before_identity_effects() {
+        let (base_url, server) =
+            tx_test::failing_jwks_provider_stub(tx_test::LOOPBACK_ID_TOKEN_KID).await;
+        let fixture = tx_test::fixture_with_remote_jwks("corp-social", "social", &base_url).await;
+        let (proof, cookie) =
+            tx_test::issue_transaction(&fixture.state, "test", "corp-social").await;
+
+        let (status, body) = callback(&fixture.state, "google", Some(&proof), Some(&cookie)).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"], "id_token_verification_failed");
+        tx_test::assert_no_identity_effects(&fixture, "corp-social").await;
+
+        server.abort();
     }
 
     #[tokio::test]

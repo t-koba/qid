@@ -1,7 +1,7 @@
 use axum::{
     Json,
     extract::{OriginalUri, State},
-    http::{HeaderMap, Method},
+    http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
 };
 use qid_core::web::JsonObject;
@@ -22,8 +22,9 @@ use std::sync::Arc;
 
 use crate::status::CredentialStatus;
 use crate::{
-    CredentialFormat, bad_request, bearer_token, decode_base64url_json,
-    default_credential_configurations, error_response, internal_error,
+    CredentialFormat, bad_request, bearer_token, credential_configurations_for_issuer_alg,
+    decode_base64url_json, default_credential_configurations, error_response, internal_error,
+    is_supported_vc_issuer_signing_alg,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,12 +46,33 @@ pub struct CredentialRequest {
     #[serde(default)]
     pub proof: Option<CredentialProof>,
     #[serde(default)]
+    pub proofs: Option<CredentialProofs>,
+    #[serde(default)]
     pub nonce: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CredentialProof {
     pub jwt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialProofs {
+    #[serde(default)]
+    pub jwt: Vec<String>,
+}
+
+/// The deliberately small OID4VCI 1.0 request subset supported by qid.
+/// `claims` is a qid-specific extension; unsupported standard parameters such
+/// as credential response encryption are rejected rather than ignored.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JwtVcJsonCredentialRequest {
+    pub credential_configuration_id: String,
+    #[serde(default)]
+    pub claims: Vec<String>,
+    pub proofs: CredentialProofs,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -144,6 +166,17 @@ pub async fn issue_credential_from_bearer<R: Repository>(
     if format != configuration.format {
         return Err(QidError::BadRequest {
             message: "credential format does not match configuration".to_string(),
+        });
+    }
+    if configuration.format != crate::CredentialFormat::SdJwtVc {
+        return Err(QidError::BadRequest {
+            message: "credential configuration requires a standard proofs request".to_string(),
+        });
+    }
+    if request.proofs.is_some() {
+        return Err(QidError::BadRequest {
+            message: "credential proofs field does not belong to the private configuration"
+                .to_string(),
         });
     }
     let holder_jwk = request
@@ -243,6 +276,565 @@ pub async fn issue_credential_from_bearer<R: Repository>(
         credential: jwt,
         disclosures: holder_disclosures,
     })
+}
+
+/// OID4VCI 1.0 `jwt_vc_json` issuance: standard proofs request, W3C VC JWT
+/// credential, and the existing qid status record for revocation.
+///
+/// The credential string is a compact JWT returned as-is; it is never
+/// base64url-wrapped. The `vc` claim is a W3C VC structure, never qid's
+/// private `SdJwtCredential` schema.
+pub async fn issue_jwt_vc_json_from_bearer<R: Repository>(
+    state: &Arc<SharedState<R>>,
+    headers: &HeaderMap,
+    request: JwtVcJsonCredentialRequest,
+) -> QidResult<String> {
+    let token = bearer_token(headers)?;
+    let decoded = qid_oauth::endpoints::decode_access_token(state, token)
+        .await
+        .map_err(|_| QidError::Unauthorized {
+            message: "invalid credential access token".to_string(),
+        })?;
+    crate::require_target_audience(
+        state
+            .realm(&decoded.realm_id)
+            .and_then(|realm| realm.vc_credential_audience.as_deref()),
+        &decoded.aud,
+    )?;
+    let htu = format!(
+        "{}/vc/v1/credential",
+        state.plan.public_base_url.trim_end_matches('/')
+    );
+    qid_oauth::endpoints::enforce_sender_constrained_access_token(
+        state,
+        headers,
+        &Method::POST,
+        &htu,
+        token,
+        &decoded,
+    )?;
+    let scopes = decoded
+        .scope
+        .split(' ')
+        .filter(|scope| !scope.is_empty())
+        .collect::<HashSet<_>>();
+    if !scopes.contains("qid_identity") {
+        return Err(QidError::Unauthorized {
+            message: "credential issuance requires qid_identity scope".to_string(),
+        });
+    }
+
+    let configuration_id = request.credential_configuration_id.as_str();
+    let configuration = default_credential_configurations()
+        .into_iter()
+        .find(|configuration| configuration.id == configuration_id)
+        .ok_or_else(|| QidError::BadRequest {
+            message: format!("unsupported credential configuration: {configuration_id}"),
+        })?;
+    if configuration.format != crate::CredentialFormat::JwtVcJson {
+        return Err(QidError::BadRequest {
+            message: "credential format does not match configuration".to_string(),
+        });
+    }
+    let proofs = &request.proofs;
+    if proofs.jwt.len() != 1 {
+        return Err(QidError::BadRequest {
+            message: "credential proofs.jwt must contain exactly one proof".to_string(),
+        });
+    }
+    let proof_jwt = proofs.jwt[0].trim();
+    if proof_jwt.is_empty() {
+        return Err(QidError::BadRequest {
+            message: "credential proof JWT is malformed".to_string(),
+        });
+    }
+
+    let user = state
+        .repo
+        .get_user_by_id(&decoded.user_id)
+        .await?
+        .filter(|user| user.realm_id == decoded.realm_id)
+        .ok_or_else(|| QidError::Unauthorized {
+            message: "credential subject does not belong to access token realm".to_string(),
+        })?;
+    let realm = state
+        .plan
+        .realm(&user.realm_id)
+        .ok_or_else(|| bad_request("unknown VC realm"))?;
+    let signer = state
+        .vc_issuer_signers
+        .get(&realm.id)
+        .ok_or_else(|| bad_request("VC issuer key is not configured for this realm"))?;
+    if !is_supported_vc_issuer_signing_alg(signer.algorithm()) {
+        return Err(bad_request(
+            "VC issuer signing algorithm is not supported for jwt_vc_json",
+        ));
+    }
+    let now = qid_core::util::now_seconds();
+    let (_holder_jwk, holder_thumbprint) =
+        verify_standard_proof(proof_jwt, &realm.issuer, &decoded.client_id, now)?;
+
+    let claim_names: Vec<String> = if request.claims.is_empty() {
+        vec!["sub".to_string(), "email".to_string(), "name".to_string()]
+    } else {
+        request.claims.clone()
+    };
+    // The W3C VC data model identifies the subject with `credentialSubject.id`;
+    // accept a requested `id` as an alias for qid's internal `sub` claim so a
+    // standard wallet can ask for the identifier by its standard name without
+    // changing the private `qid_sd_jwt_vc` claim handling.
+    let effective_claim_names: Vec<String> = claim_names
+        .iter()
+        .map(|name| {
+            if name == "id" {
+                "sub".to_string()
+            } else {
+                name.clone()
+            }
+        })
+        .collect();
+    let claims = credential_claims_for_user(&user, &effective_claim_names)?;
+    let lifetime_seconds = 3600;
+    if lifetime_seconds == 0 {
+        return Err(bad_request("Credential lifetime must be greater than zero"));
+    }
+    if lifetime_seconds > realm.vc_max_credential_lifetime_seconds {
+        return Err(bad_request(
+            "Credential lifetime exceeds the configured maximum",
+        ));
+    }
+    let expires_at = now
+        .checked_add(lifetime_seconds)
+        .filter(|expires_at| *expires_at <= i64::MAX as u64)
+        .ok_or_else(|| bad_request("Credential lifetime is out of range"))?;
+    // The verifiable credential identifier is a unique absolute URI shared by
+    // `vc.id` and JWT `jti`. The revocation lookup key stays an independent
+    // internal random so the status URL never aliases the credential URI.
+    let status_id = new_credential_id();
+    let credential_id = format!("urn:qid:vc:{}", new_credential_id());
+    // The issuer owns its status endpoint; never embed a caller-selected URI
+    // into a standard credential's status entry.
+    let status_list_uri = format!(
+        "{}/vc/v1/status/{}",
+        state.plan.public_base_url.trim_end_matches('/'),
+        status_id
+    );
+
+    let record = VcCredentialStatusRecord {
+        credential_id: status_id.clone(),
+        realm_id: user.realm_id.clone(),
+        subject: user.id.clone(),
+        issuer: realm.issuer.clone(),
+        status_list_uri: status_list_uri.clone(),
+        issued_at: now,
+        expires_at,
+        revoked: false,
+        revocation_reason: None,
+        revoked_at: None,
+    };
+    state.repo.store_vc_credential_status(&record).await?;
+
+    // W3C JWT mapping: `credentialSubject.id` is the subject identifier and
+    // corresponds to JWT `sub`. Never emit the private `sub` member here.
+    let mut subject_object = serde_json::Map::new();
+    for (name, value) in claims {
+        if name == "sub" {
+            continue;
+        }
+        subject_object.insert(name, value);
+    }
+    let subject_id = vc_subject_id(&realm.issuer, &user.id);
+    subject_object.insert("id".to_string(), Value::String(subject_id.clone()));
+    let credential_subject = Value::Object(subject_object);
+    let issuer_namespace = realm.issuer.trim_end_matches('/');
+    let extension_context = serde_json::json!({
+        "QidIdentityCredential": format!("{issuer_namespace}/credentials#QidIdentityCredential"),
+        "QidCredentialStatusV1": format!("{issuer_namespace}/credentials#QidCredentialStatusV1"),
+        "email": "https://schema.org/email",
+        "email_verified": "https://schema.org/emailVerified",
+        "name": "https://schema.org/name"
+    });
+    let vc = serde_json::json!({
+        "@context": ["https://www.w3.org/2018/credentials/v1", extension_context],
+        "id": credential_id,
+        "type": crate::JWT_VC_JSON_CREDENTIAL_TYPES,
+        "issuer": realm.issuer,
+        "issuanceDate": format_rfc3339_utc(now),
+        "expirationDate": format_rfc3339_utc(expires_at),
+        "credentialSubject": credential_subject,
+        "credentialStatus": {
+            "id": status_list_uri,
+            "type": "QidCredentialStatusV1"
+        }
+    });
+    let mut extra = std::collections::HashMap::new();
+    extra.insert("vc".to_string(), vc);
+    extra.insert(
+        "cnf".to_string(),
+        serde_json::json!({ "jkt": holder_thumbprint }),
+    );
+    let jwt_claims = JwtClaims {
+        iss: Some(realm.issuer.clone()),
+        sub: Some(subject_id),
+        aud: None,
+        exp: Some(expires_at as usize),
+        nbf: Some(now as usize),
+        iat: None,
+        jti: Some(credential_id),
+        extra,
+    };
+    signer
+        .sign(&jwt_claims)
+        .map_err(|e| internal_error(format!("credential JWT signing: {e}")))
+}
+
+fn verify_standard_proof(
+    proof_jwt: &str,
+    expected_audience: &str,
+    client_id: &str,
+    now_epoch_seconds: u64,
+) -> QidResult<(Jwk, String)> {
+    let mut parts = proof_jwt.split('.');
+    let Some(header_part) = parts.next() else {
+        return Err(bad_request("Credential proof JWT is malformed"));
+    };
+    let Some(payload_part) = parts.next() else {
+        return Err(bad_request("Credential proof JWT is malformed"));
+    };
+    if parts.next().is_none() {
+        return Err(bad_request("Credential proof JWT is malformed"));
+    }
+    if parts.next().is_some() {
+        return Err(bad_request("Credential proof JWT is malformed"));
+    }
+    let header: Value = decode_base64url_json(header_part, "credential proof header")?;
+    let payload: Value = decode_base64url_json(payload_part, "credential proof claims")?;
+    let header_object = header
+        .as_object()
+        .ok_or_else(|| bad_request("Credential proof JOSE header must be an object"))?;
+    if header_object
+        .keys()
+        .any(|name| !["alg", "typ", "jwk", "kid", "x5c"].contains(&name.as_str()))
+    {
+        return Err(bad_request(
+            "Credential proof JOSE header parameter is not supported",
+        ));
+    }
+
+    let typ = header
+        .get("typ")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if typ != "openid4vci-proof+jwt" {
+        return Err(QidError::BadRequest {
+            message: "Credential proof typ must be openid4vci-proof+jwt".to_string(),
+        });
+    }
+    let alg = header
+        .get("alg")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !matches!(alg, "ES256" | "EdDSA" | "RS256") {
+        return Err(QidError::BadRequest {
+            message: "Credential proof alg is not supported".to_string(),
+        });
+    }
+    // Count key references by presence: any `jwk`, `kid`, or `x5c` member
+    // counts, even an empty string or null, so a header carrying both a JWK
+    // and an (empty) `kid` still fails closed instead of silently ignoring it.
+    let has_jwk = header.get("jwk").is_some();
+    let has_kid = header.get("kid").is_some();
+    let has_x5c = header.get("x5c").is_some();
+    let key_count = [has_jwk, has_kid, has_x5c]
+        .iter()
+        .filter(|present| **present)
+        .count();
+    if key_count != 1 {
+        return Err(QidError::BadRequest {
+            message: "Credential proof must include exactly one of jwk, kid or x5c".to_string(),
+        });
+    }
+    if !has_jwk {
+        return Err(QidError::BadRequest {
+            message: "Credential proof key reference is not supported".to_string(),
+        });
+    }
+    let raw_jwk = header.get("jwk").cloned().unwrap_or(Value::Null);
+    let (holder_jwk, holder_thumbprint) = parse_standard_proof_jwk(&raw_jwk, alg)?;
+    verify_jwt_signature_with_jwk(proof_jwt, &holder_jwk, alg).map_err(|_| {
+        QidError::BadRequest {
+            message: "Credential proof signature is invalid".to_string(),
+        }
+    })?;
+
+    let audience_ok = match payload.get("aud") {
+        Some(Value::String(audience)) => audience == expected_audience,
+        Some(Value::Array(audiences)) => audiences
+            .iter()
+            .any(|audience| audience.as_str() == Some(expected_audience)),
+        _ => false,
+    };
+    if !audience_ok {
+        return Err(QidError::BadRequest {
+            message: "Credential proof audience does not match issuer".to_string(),
+        });
+    }
+    let iat = payload
+        .get("iat")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| QidError::BadRequest {
+            message: "Credential proof iat is required".to_string(),
+        })?;
+    if iat > now_epoch_seconds.saturating_add(60) || iat < now_epoch_seconds.saturating_sub(300) {
+        return Err(QidError::BadRequest {
+            message: "Credential proof is outside the accepted time window".to_string(),
+        });
+    }
+    if let Some(exp_claim) = payload.get("exp") {
+        let exp = exp_claim.as_u64().ok_or_else(|| QidError::BadRequest {
+            message: "Credential proof exp must be a timestamp".to_string(),
+        })?;
+        if exp <= now_epoch_seconds || exp <= iat {
+            return Err(QidError::BadRequest {
+                message: "Credential proof is expired or has an invalid exp".to_string(),
+            });
+        }
+    }
+    if let Some(nbf_claim) = payload.get("nbf") {
+        let nbf = nbf_claim.as_u64().ok_or_else(|| QidError::BadRequest {
+            message: "Credential proof nbf must be a timestamp".to_string(),
+        })?;
+        if nbf > now_epoch_seconds {
+            return Err(QidError::BadRequest {
+                message: "Credential proof is not yet valid".to_string(),
+            });
+        }
+    }
+    match payload.get("iss") {
+        None => {}
+        Some(Value::String(issuer)) => {
+            if issuer != client_id {
+                return Err(QidError::BadRequest {
+                    message: "Credential proof issuer does not match client".to_string(),
+                });
+            }
+        }
+        Some(_) => {
+            return Err(QidError::BadRequest {
+                message: "Credential proof issuer does not match client".to_string(),
+            });
+        }
+    }
+    Ok((holder_jwk, holder_thumbprint))
+}
+
+/// Parse the `jwk` header of an OID4VCI `jwt_vc_json` proof.
+///
+/// The proof JWK travels as raw JSON (never as `qid_crypto::Jwk`, whose `kid`
+/// is required) so a conforming wallet may omit the optional `kid` and `alg`
+/// members as in OID4VCI Appendix F. Private key parameters are rejected
+/// fail-closed, an explicitly present `alg` must equal the proof `alg`, and
+/// the remaining public shape must match that algorithm. The holder binding
+/// is the RFC 7638 thumbprint of the public members alone; `alg` is not part
+/// of the thumbprint input and is therefore not required.
+fn parse_standard_proof_jwk(raw: &Value, proof_alg: &str) -> QidResult<(Jwk, String)> {
+    let object = raw.as_object().ok_or_else(|| QidError::BadRequest {
+        message: "Credential proof JWK is malformed".to_string(),
+    })?;
+    if object.keys().any(|name| {
+        !["kty", "crv", "x", "y", "n", "e", "kid", "use", "alg"].contains(&name.as_str())
+    }) {
+        return Err(QidError::BadRequest {
+            message: "Credential proof JWK member is not supported".to_string(),
+        });
+    }
+    for private in ["d", "p", "q", "dp", "dq", "qi", "oth", "k"] {
+        if object.contains_key(private) {
+            return Err(QidError::BadRequest {
+                message: "Credential proof JWK contains private key material".to_string(),
+            });
+        }
+    }
+    if object
+        .get("use")
+        .is_some_and(|use_value| use_value.as_str() != Some("sig"))
+    {
+        return Err(QidError::BadRequest {
+            message: "Credential proof JWK use must be sig".to_string(),
+        });
+    }
+    if object
+        .get("alg")
+        .is_some_and(|alg_value| alg_value.as_str() != Some(proof_alg))
+    {
+        return Err(QidError::BadRequest {
+            message: "Credential proof alg does not match holder binding".to_string(),
+        });
+    }
+    if object
+        .get("kid")
+        .is_some_and(|kid_value| kid_value.as_str().is_none())
+    {
+        return Err(QidError::BadRequest {
+            message: "Credential proof JWK is malformed: kid must be a string".to_string(),
+        });
+    }
+    let non_empty = |name: &str| -> QidResult<String> {
+        object
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| QidError::BadRequest {
+                message: format!("Holder JWK must include {name}"),
+            })
+    };
+    let absent = |name: &str| -> QidResult<()> {
+        if object.contains_key(name) {
+            return Err(QidError::BadRequest {
+                message: "Holder JWK kty is not supported".to_string(),
+            });
+        }
+        Ok(())
+    };
+    let (kty, crv, x, y, n, e) = match proof_alg {
+        "ES256" => {
+            if object.get("kty").and_then(Value::as_str) != Some("EC") {
+                return Err(QidError::BadRequest {
+                    message: "Holder JWK kty is not supported".to_string(),
+                });
+            }
+            if object.get("crv").and_then(Value::as_str) != Some("P-256") {
+                return Err(QidError::BadRequest {
+                    message: "Holder JWK kty is not supported".to_string(),
+                });
+            }
+            let x = non_empty("x")?;
+            let y = non_empty("y")?;
+            absent("n")?;
+            absent("e")?;
+            (
+                "EC".to_string(),
+                Some("P-256".to_string()),
+                Some(x),
+                Some(y),
+                None,
+                None,
+            )
+        }
+        "EdDSA" => {
+            if object.get("kty").and_then(Value::as_str) != Some("OKP") {
+                return Err(QidError::BadRequest {
+                    message: "Holder JWK kty is not supported".to_string(),
+                });
+            }
+            if object.get("crv").and_then(Value::as_str) != Some("Ed25519") {
+                return Err(QidError::BadRequest {
+                    message: "Holder JWK kty is not supported".to_string(),
+                });
+            }
+            let x = non_empty("x")?;
+            absent("y")?;
+            absent("n")?;
+            absent("e")?;
+            (
+                "OKP".to_string(),
+                Some("Ed25519".to_string()),
+                Some(x),
+                None,
+                None,
+                None,
+            )
+        }
+        "RS256" => {
+            if object.get("kty").and_then(Value::as_str) != Some("RSA") {
+                return Err(QidError::BadRequest {
+                    message: "Holder JWK kty is not supported".to_string(),
+                });
+            }
+            let n = non_empty("n")?;
+            let e = non_empty("e")?;
+            absent("x")?;
+            absent("y")?;
+            if object.contains_key("crv") {
+                return Err(QidError::BadRequest {
+                    message: "Holder JWK kty is not supported".to_string(),
+                });
+            }
+            ("RSA".to_string(), None, None, None, Some(n), Some(e))
+        }
+        _ => {
+            return Err(QidError::BadRequest {
+                message: "Credential proof alg is not supported".to_string(),
+            });
+        }
+    };
+    let kid = object
+        .get("kid")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let use_ = object
+        .get("use")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let alg = object
+        .get("alg")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let holder_jwk = Jwk {
+        kty,
+        crv,
+        x,
+        y,
+        n,
+        e,
+        kid,
+        use_,
+        alg,
+    };
+    let thumbprint = jwk_thumbprint(&holder_jwk)?;
+    Ok((holder_jwk, thumbprint))
+}
+
+fn vc_subject_id(issuer: &str, user_id: &str) -> String {
+    format!(
+        "{}/subjects/{}",
+        issuer.trim_end_matches('/'),
+        qid_core::util::base64_url_encode(user_id.as_bytes())
+    )
+}
+
+fn new_credential_id() -> String {
+    let mut id_bytes = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut id_bytes);
+    qid_core::util::base64_url_encode(&id_bytes)
+}
+
+fn format_rfc3339_utc(epoch_seconds: u64) -> String {
+    let days = (epoch_seconds / 86_400) as i64;
+    let seconds_of_day = (epoch_seconds % 86_400) as i64;
+    let hour = seconds_of_day / 3600;
+    let minute = (seconds_of_day % 3600) / 60;
+    let second = seconds_of_day % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    if month <= 2 {
+        year += 1;
+    }
+    (year, month, day)
 }
 
 pub fn credential_status_record(
@@ -588,7 +1180,12 @@ fn issuer_metadata<R>(state: &SharedState<R>, request_path: &str) -> Response {
         ));
     }
     let base = state.plan.public_base_url.trim_end_matches('/');
-    let credential_configurations_supported = default_credential_configurations()
+    let issuer_alg = state
+        .vc_issuer_signers
+        .get(&realm.id)
+        .map(|signer| signer.algorithm())
+        .unwrap_or("unknown");
+    let credential_configurations_supported = credential_configurations_for_issuer_alg(issuer_alg)
         .into_iter()
         .map(|configuration| (configuration.id.clone(), configuration))
         .collect::<BTreeMap<_, _>>();
@@ -622,10 +1219,48 @@ fn issuer_metadata_path(issuer: &str) -> Option<String> {
 pub(crate) async fn credential_endpoint<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     headers: HeaderMap,
-    JsonObject(request): JsonObject<CredentialRequest>,
+    JsonObject(request): JsonObject<Value>,
 ) -> Response {
+    let is_standard = request.get("proofs").is_some()
+        || request.get("format").and_then(Value::as_str) == Some("jwt_vc_json")
+        || request
+            .get("credential_configuration_id")
+            .and_then(Value::as_str)
+            == Some(crate::QID_IDENTITY_JWT_VC_JSON_CONFIGURATION_ID);
+    if is_standard {
+        let request = match serde_json::from_value::<JwtVcJsonCredentialRequest>(request) {
+            Ok(request) => request,
+            Err(error) => {
+                return error_response(bad_request(format!(
+                    "Invalid jwt_vc_json credential request: {error}"
+                )));
+            }
+        };
+        return match issue_jwt_vc_json_from_bearer(&state, &headers, request).await {
+            Ok(credential) => (
+                StatusCode::OK,
+                [(axum::http::header::CACHE_CONTROL, "no-store")],
+                Json(serde_json::json!({ "credentials": [{ "credential": credential }] })),
+            )
+                .into_response(),
+            Err(error) => error_response(error),
+        };
+    }
+    let request = match serde_json::from_value::<CredentialRequest>(request) {
+        Ok(request) => request,
+        Err(error) => {
+            return error_response(bad_request(format!(
+                "Invalid private credential request: {error}"
+            )));
+        }
+    };
     match issue_credential_from_bearer(&state, &headers, request).await {
-        Ok(response) => Json(response).into_response(),
+        Ok(response) => (
+            StatusCode::OK,
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(response),
+        )
+            .into_response(),
         Err(error) => error_response(error),
     }
 }
@@ -640,6 +1275,35 @@ mod tests {
             ("sub".to_string(), serde_json::json!("user-1")),
             ("email".to_string(), serde_json::json!("user-1@example.com")),
         ])
+    }
+
+    #[test]
+    fn standard_proof_jwk_requires_a_public_signature_key_shape() {
+        let generated = qid_crypto::jwk::generate_es256("holder").unwrap();
+        let mut jwk = serde_json::to_value(generated.public_jwk).unwrap();
+        assert!(super::parse_standard_proof_jwk(&jwk, "ES256").is_ok());
+
+        // OID4VCI Appendix F permits omitting the optional identifier and
+        // algorithm; null is not omission and private members are not allowed.
+        jwk.as_object_mut().unwrap().remove("kid");
+        jwk.as_object_mut().unwrap().remove("alg");
+        assert!(super::parse_standard_proof_jwk(&jwk, "ES256").is_ok());
+        for (name, value) in [
+            ("kid", serde_json::Value::Null),
+            ("d", serde_json::Value::Null),
+            ("use", serde_json::json!("enc")),
+            ("n", serde_json::Value::Null),
+        ] {
+            let mut malformed = jwk.clone();
+            malformed[name] = value;
+            assert!(
+                super::parse_standard_proof_jwk(&malformed, "ES256").is_err(),
+                "malformed JWK member {name} must fail closed"
+            );
+        }
+        let mut signing_key = jwk;
+        signing_key["use"] = serde_json::json!("sig");
+        assert!(super::parse_standard_proof_jwk(&signing_key, "ES256").is_ok());
     }
 
     #[test]

@@ -20,14 +20,20 @@ pub(crate) fn generate_es256_signing_key() -> anyhow::Result<SigningKey> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Jwk {
     pub kty: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub crv: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub y: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub n: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub e: Option<String>,
     pub kid: String,
-    #[serde(rename = "use")]
+    #[serde(rename = "use", skip_serializing_if = "Option::is_none")]
     pub use_: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub alg: Option<String>,
 }
 
@@ -244,4 +250,23 @@ pub fn compute_kid(jwk: &Jwk) -> String {
     let json = serde_json::to_string(&thumbprint).unwrap_or_default();
     let hash = Sha256::digest(json.as_bytes());
     URL_SAFE_NO_PAD.encode(hash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate_es256;
+
+    #[test]
+    fn public_jwk_serialization_omits_unset_optional_members() {
+        let generated = generate_es256("test").unwrap();
+        let jwk = serde_json::to_value(generated.public_jwk).unwrap();
+        for name in ["n", "e", "d"] {
+            assert!(
+                jwk.get(name).is_none(),
+                "unset member {name} must be omitted"
+            );
+        }
+        assert_eq!(jwk["kty"], "EC");
+        assert_eq!(jwk["crv"], "P-256");
+    }
 }

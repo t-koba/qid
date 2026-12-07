@@ -31,9 +31,10 @@ pub use haip::{
     validate_haip_transaction_data,
 };
 pub use issuer::{
-    CredentialDisclosure, CredentialHolderBinding, CredentialRequest, CredentialResponse,
-    SdJwtCredential, SdJwtDisclosure, credential_claims_for_user, credential_status_record,
-    holder_binding_from_jwk, issue_credential_from_bearer, issue_sd_jwt_credential,
+    CredentialDisclosure, CredentialHolderBinding, CredentialProofs, CredentialRequest,
+    CredentialResponse, JwtVcJsonCredentialRequest, SdJwtCredential, SdJwtDisclosure,
+    credential_claims_for_user, credential_status_record, holder_binding_from_jwk,
+    issue_credential_from_bearer, issue_jwt_vc_json_from_bearer, issue_sd_jwt_credential,
     sd_jwt_disclosure_hash,
 };
 pub use mdoc::{
@@ -84,6 +85,11 @@ pub fn vc_routes<R: Repository>() -> Router<Arc<SharedState<R>>> {
         )
 }
 
+pub const QID_IDENTITY_SD_JWT_CONFIGURATION_ID: &str = "qid_identity_sd_jwt";
+pub const QID_IDENTITY_JWT_VC_JSON_CONFIGURATION_ID: &str = "qid_identity_jwt_vc_json";
+pub const JWT_VC_JSON_CREDENTIAL_TYPES: [&str; 2] =
+    ["VerifiableCredential", "QidIdentityCredential"];
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CredentialConfiguration {
     pub id: String,
@@ -91,7 +97,28 @@ pub struct CredentialConfiguration {
     pub scope: String,
     pub cryptographic_binding_methods_supported: Vec<String>,
     pub credential_signing_alg_values_supported: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub claim_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_definition: Option<CredentialDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_types_supported: Option<ProofTypesSupported>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CredentialDefinition {
+    #[serde(rename = "type")]
+    pub credential_type: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProofTypesSupported {
+    pub jwt: JwtProofType,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JwtProofType {
+    pub proof_signing_alg_values_supported: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -128,15 +155,78 @@ pub struct PreAuthorizedCodeGrant {
     pub tx_code_required: bool,
 }
 
+/// Asymmetric JWS algorithms a VC issuer signer may use for `jwt_vc_json`.
+///
+/// Symmetric (`HS256`) and unknown algorithms never qualify: the standard
+/// credential is a public verifiable JWT, so its issuer key must be
+/// asymmetric and resolvable through the advertised `jwks_uri`.
+pub const SUPPORTED_VC_ISSUER_SIGNING_ALGS: [&str; 3] = ["ES256", "EdDSA", "RS256"];
+
+/// Whether `alg` is a supported asymmetric issuer signing algorithm.
+pub fn is_supported_vc_issuer_signing_alg(alg: &str) -> bool {
+    SUPPORTED_VC_ISSUER_SIGNING_ALGS.contains(&alg)
+}
+
 pub fn default_credential_configurations() -> Vec<CredentialConfiguration> {
-    vec![CredentialConfiguration {
-        id: "qid_identity_sd_jwt".to_string(),
-        format: CredentialFormat::SdJwtVc,
-        scope: "openid qid_identity".to_string(),
-        cryptographic_binding_methods_supported: vec!["jwk".to_string()],
-        credential_signing_alg_values_supported: vec!["ES256".to_string(), "EdDSA".to_string()],
-        claim_names: vec!["sub".to_string(), "email".to_string(), "name".to_string()],
-    }]
+    vec![
+        CredentialConfiguration {
+            id: QID_IDENTITY_SD_JWT_CONFIGURATION_ID.to_string(),
+            format: CredentialFormat::SdJwtVc,
+            scope: "openid qid_identity".to_string(),
+            cryptographic_binding_methods_supported: vec!["jwk".to_string()],
+            credential_signing_alg_values_supported: vec!["ES256".to_string(), "EdDSA".to_string()],
+            claim_names: vec!["sub".to_string(), "email".to_string(), "name".to_string()],
+            credential_definition: None,
+            proof_types_supported: None,
+        },
+        CredentialConfiguration {
+            id: QID_IDENTITY_JWT_VC_JSON_CONFIGURATION_ID.to_string(),
+            format: CredentialFormat::JwtVcJson,
+            scope: "openid qid_identity".to_string(),
+            cryptographic_binding_methods_supported: vec!["jwk".to_string()],
+            credential_signing_alg_values_supported: SUPPORTED_VC_ISSUER_SIGNING_ALGS
+                .iter()
+                .map(|alg| (*alg).to_string())
+                .collect(),
+            claim_names: Vec::new(),
+            credential_definition: Some(CredentialDefinition {
+                credential_type: JWT_VC_JSON_CREDENTIAL_TYPES
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect(),
+            }),
+            proof_types_supported: Some(ProofTypesSupported {
+                jwt: JwtProofType {
+                    proof_signing_alg_values_supported: SUPPORTED_VC_ISSUER_SIGNING_ALGS
+                        .iter()
+                        .map(|alg| (*alg).to_string())
+                        .collect(),
+                },
+            }),
+        },
+    ]
+}
+
+/// Credential configurations advertised for the realm's current VC issuer signer.
+///
+/// The private `qid_sd_jwt_vc` configuration is always present unchanged.
+/// The standard `jwt_vc_json` configuration is present only when `issuer_alg`
+/// is a supported asymmetric algorithm, with its
+/// `credential_signing_alg_values_supported` set to exactly that algorithm.
+pub fn credential_configurations_for_issuer_alg(issuer_alg: &str) -> Vec<CredentialConfiguration> {
+    default_credential_configurations()
+        .into_iter()
+        .filter_map(|mut configuration| {
+            if configuration.id == QID_IDENTITY_JWT_VC_JSON_CONFIGURATION_ID {
+                if !is_supported_vc_issuer_signing_alg(issuer_alg) {
+                    return None;
+                }
+                configuration.credential_signing_alg_values_supported =
+                    vec![issuer_alg.to_string()];
+            }
+            Some(configuration)
+        })
+        .collect()
 }
 
 pub fn build_credential_offer(
@@ -254,6 +344,46 @@ mod tests {
     use qid_crypto::{jwk::generate_es256, jwt::sign_es256_jwt_with_jwk_header};
     use serde_json::json;
     use std::collections::{BTreeMap, HashMap};
+
+    #[test]
+    fn issuer_algorithm_controls_standard_configuration_advertisement() {
+        let default = default_credential_configurations();
+        let private_default = default
+            .iter()
+            .find(|configuration| configuration.id == QID_IDENTITY_SD_JWT_CONFIGURATION_ID)
+            .unwrap();
+
+        for alg in SUPPORTED_VC_ISSUER_SIGNING_ALGS {
+            let configurations = credential_configurations_for_issuer_alg(alg);
+            let standard = configurations
+                .iter()
+                .find(|configuration| configuration.id == QID_IDENTITY_JWT_VC_JSON_CONFIGURATION_ID)
+                .expect("supported asymmetric signer advertises jwt_vc_json");
+            assert_eq!(
+                standard.credential_signing_alg_values_supported,
+                vec![alg.to_string()]
+            );
+            assert_eq!(
+                configurations
+                    .iter()
+                    .find(|configuration| configuration.id == QID_IDENTITY_SD_JWT_CONFIGURATION_ID)
+                    .unwrap(),
+                private_default,
+                "private metadata remains unchanged"
+            );
+        }
+
+        for alg in ["HS256", "none", "unknown"] {
+            let configurations = credential_configurations_for_issuer_alg(alg);
+            assert!(
+                configurations
+                    .iter()
+                    .all(|configuration| configuration.id
+                        != QID_IDENTITY_JWT_VC_JSON_CONFIGURATION_ID)
+            );
+            assert_eq!(configurations.len(), 1, "private config remains advertised");
+        }
+    }
 
     #[test]
     fn base64url_json_decode_rejects_duplicate_members() {

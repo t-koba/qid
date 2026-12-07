@@ -613,35 +613,46 @@ async fn exercise_churn(repo: Arc<AnyRepository>, prefix: &str) {
         .query_scim_resources_page(&realm, ScimResourceSort::TypeThenId, None, 0, usize::MAX)
         .await
         .unwrap();
-    let writers = (0..4).map(|worker| {
-        let repo = Arc::clone(&repo);
-        let realm = realm.clone();
-        let prefix = prefix.to_owned();
-        tokio::spawn(async move {
-            for i in 0..5 {
-                let id = format!("{prefix}-churn-{worker}-{i}");
-                match worker {
-                    0 => repo
-                        .create_scim_user(&user(&id, &realm.0, &format!("churn-{worker}-{i}")))
-                        .await
-                        .unwrap(),
-                    1 => repo
-                        .create_scim_group(&group(&id, &realm.0, &format!("churn-{worker}-{i}")))
-                        .await
-                        .unwrap(),
-                    2 => repo
-                        .create_scim_device(&device(&id, &realm.0))
-                        .await
-                        .unwrap(),
-                    _ => repo
-                        .create_scim_event_subscription(&subscription(&id, &realm.0))
-                        .await
-                        .unwrap(),
+    let start = Arc::new(tokio::sync::Barrier::new(5));
+    let writers = (0..4)
+        .map(|worker| {
+            let repo = Arc::clone(&repo);
+            let realm = realm.clone();
+            let prefix = prefix.to_owned();
+            let start = Arc::clone(&start);
+            tokio::spawn(async move {
+                start.wait().await;
+                for i in 0..5 {
+                    let id = format!("{prefix}-churn-{worker}-{i}");
+                    match worker {
+                        0 => repo
+                            .create_scim_user(&user(&id, &realm.0, &format!("churn-{worker}-{i}")))
+                            .await
+                            .unwrap(),
+                        1 => repo
+                            .create_scim_group(&group(
+                                &id,
+                                &realm.0,
+                                &format!("churn-{worker}-{i}"),
+                            ))
+                            .await
+                            .unwrap(),
+                        2 => repo
+                            .create_scim_device(&device(&id, &realm.0))
+                            .await
+                            .unwrap(),
+                        _ => repo
+                            .create_scim_event_subscription(&subscription(&id, &realm.0))
+                            .await
+                            .unwrap(),
+                    }
+                    tokio::task::yield_now().await;
                 }
-            }
+            })
         })
-    });
-    // Concurrent reads: every response is internally exact, whatever interleaves.
+        .collect::<Vec<_>>();
+    start.wait().await;
+    // Release writers and reader together; validate each query independently.
     for _ in 0..20 {
         let (total, full) = repo
             .query_scim_resources_page(&realm, ScimResourceSort::TypeThenId, None, 0, usize::MAX)
@@ -662,7 +673,6 @@ async fn exercise_churn(repo: Arc<AnyRepository>, prefix: &str) {
             .unwrap();
         assert_eq!(id_full.len(), id_total);
         assert_id_order(&id_full);
-        assert_eq!(id_total, total);
     }
     for writer in writers {
         writer.await.unwrap();

@@ -521,9 +521,10 @@ Supported subset:
   `meta.location` values derived from the request mount (`<base>/Users/<id>`,
   `<base>/Groups/<id>`, `<base>/Devices/<id>`,
   `<base>/EventSubscriptions/<id>`), current `meta.version`, and advertised
-  `schemas`. Realm scope follows `ScimRequestContext` (proven with test
-  contexts; no qidd Bearer-auth or live-PostgreSQL coverage is claimed for this
-  endpoint; file and SQLite backends are covered).
+  `schemas`. Realm scope follows `ScimRequestContext`: File/SQLite route tests
+  exercise realm-scoped search; a qidd HTTP test verifies Bearer `scim.read`
+  and token-realm isolation; a focused PostgreSQL storage test covers
+  cross-resource paging, not qidd end-to-end over PostgreSQL.
 - `attributes` and `excludedAttributes` are validated against the union of
   supported paths and applied per type with no over-return; `id` and `schemas`
   are always kept. Users and Groups reuse the existing projection behavior.

@@ -356,6 +356,11 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: |
           cargo test -p qid-storage --test postgres_push --test postgres_admin_elevation --test dcr_initial_access_token --test scim_aux_deletes --test scim_cas -p qid-oauth --test postgres_grants --locked -- --nocapture
+      - name: Test PostgreSQL cross-resource SCIM paging
+        env:
+          QID_TEST_POSTGRES_URL: postgres://qid_test:qid_test@localhost:5432/qid_test
+          RUSTFLAGS: "-D warnings"
+        run: cargo test -p qid-storage --test scim_cross_resource postgres_scim_cross_resource_pages_across_types --locked -- --nocapture
 
   all-features:
     name: All Features

@@ -5,9 +5,9 @@
 //! File and SQLite cover default resource-type-then-ID order, global
 //! ID-ascending order with type rank tie-break, exact `id eq` filtering,
 //! cross-type same-ID ties, offset/count boundaries, cross-realm isolation and
-//! snapshot-consistent churn. PostgreSQL uses the same snapshot transaction
-//! (`REPEATABLE READ READ ONLY`) but has no local database here, so no
-//! PostgreSQL coverage is claimed.
+//! snapshot-consistent churn. An environment-gated PostgreSQL test runs the
+//! same repository contract in CI; local runs skip it when
+//! `QID_TEST_POSTGRES_URL` is unset.
 
 use qid_core::{
     models::{ScimGroup, ScimUser},
@@ -15,7 +15,7 @@ use qid_core::{
 };
 use qid_storage::{
     AnyRepository, RealmRepository, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimRepository,
-    ScimResource, ScimResourceFilter, ScimResourceSort,
+    ScimResource, ScimResourceCursor, ScimResourceFilter, ScimResourceSort, SqlRepository,
 };
 use std::sync::Arc;
 
@@ -102,6 +102,96 @@ fn assert_id_order(page: &[ScimResource]) {
     }
 }
 
+fn resource_cursor(resource: &ScimResource) -> ScimResourceCursor {
+    ScimResourceCursor {
+        id: resource.id().to_owned(),
+        type_rank: resource.resource_type_rank(),
+    }
+}
+
+async fn assert_keyset_pages(
+    repo: &AnyRepository,
+    realm: &RealmId,
+    sort: ScimResourceSort,
+    filter: Option<&ScimResourceFilter>,
+) {
+    let (total, expected) = repo
+        .query_scim_resources_page(realm, sort, filter, 0, 32)
+        .await
+        .unwrap();
+    let (first_total, first_page) = repo
+        .query_scim_resources_page(realm, sort, filter, 0, 3)
+        .await
+        .unwrap();
+    assert_eq!(first_total, total);
+    let Some(last) = first_page.last() else {
+        assert!(expected.is_empty());
+        return;
+    };
+    let mut cursor = resource_cursor(last);
+    let mut actual = first_page;
+    for _ in 0..=expected.len() {
+        let (continued_total, page) = repo
+            .query_scim_resources_page_after(realm, sort, filter, &cursor, 3)
+            .await
+            .unwrap();
+        assert_eq!(continued_total, total);
+        if page.is_empty() {
+            break;
+        }
+        actual.extend(page.iter().cloned());
+        cursor = resource_cursor(page.last().expect("nonempty continuation page"));
+        assert!(
+            actual.len() <= total,
+            "keyset continuation repeated resources"
+        );
+    }
+    assert_eq!(actual, expected);
+}
+
+async fn assert_mutation_safe_keyset(repo: &AnyRepository, realm: &RealmId, prefix: &str) {
+    let (before_total, before) = repo
+        .query_scim_resources_page(realm, ScimResourceSort::TypeThenId, None, 0, usize::MAX)
+        .await
+        .unwrap();
+    let (_, first_page) = repo
+        .query_scim_resources_page(realm, ScimResourceSort::TypeThenId, None, 0, 2)
+        .await
+        .unwrap();
+    let cursor = resource_cursor(first_page.last().expect("initial page"));
+    let boundary = before
+        .iter()
+        .position(|resource| resource_cursor(resource) == cursor)
+        .expect("cursor belongs to initial result set");
+    let expected = before[boundary + 1..].to_vec();
+
+    let deleted = repo
+        .delete_scim_user(&format!("{prefix}-tie"), Some(realm.0.as_str()))
+        .await
+        .unwrap();
+    assert!(deleted.is_some(), "delete a result before the cursor");
+    repo.create_scim_user(&user(
+        &format!("{prefix}-000-before-cursor"),
+        &realm.0,
+        "inserted-before-cursor",
+    ))
+    .await
+    .unwrap();
+
+    let (after_total, after_page) = repo
+        .query_scim_resources_page_after(
+            realm,
+            ScimResourceSort::TypeThenId,
+            None,
+            &cursor,
+            before_total,
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_total, before_total);
+    assert_eq!(after_page, expected);
+}
+
 async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
     let tenant = TenantId::from(format!("{prefix}-tenant").as_str());
     let realm_a = RealmId::from(format!("{prefix}-corp").as_str());
@@ -118,23 +208,28 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
     }
     let (a, b) = (realm_a.0.as_str(), realm_b.0.as_str());
     for suffix in ["a", "b"] {
-        repo.create_scim_user(&user(
-            &format!("{prefix}-u-{suffix}"),
-            a,
-            &format!("user-{suffix}"),
-        ))
-        .await
-        .unwrap();
-        repo.create_scim_group(&group(
+        let user_id = format!("{prefix}-u-{suffix}");
+        let mut scim_user = user(&user_id, a, &format!("user-{suffix}"));
+        if suffix == "a" {
+            scim_user.external_id = Some(format!("{prefix}-external-user-a"));
+        }
+        repo.create_scim_user(&scim_user).await.unwrap();
+
+        let mut scim_group = group(
             &format!("{prefix}-g-{suffix}"),
             a,
             &format!("group-{suffix}"),
-        ))
-        .await
-        .unwrap();
-        repo.create_scim_device(&device(&format!("{prefix}-d-{suffix}"), a))
-            .await
-            .unwrap();
+        );
+        if suffix == "a" {
+            scim_group.external_id = Some(format!("{prefix}-external-group-a"));
+        }
+        repo.create_scim_group(&scim_group).await.unwrap();
+
+        let mut scim_device = device(&format!("{prefix}-d-{suffix}"), a);
+        if suffix == "a" {
+            scim_device.external_id = Some(format!("{prefix}-external-device-a"));
+        }
+        repo.create_scim_device(&scim_device).await.unwrap();
         repo.create_scim_event_subscription(&subscription(&format!("{prefix}-s-{suffix}"), a))
             .await
             .unwrap();
@@ -157,9 +252,9 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
                 .unwrap(),
         }
     }
-    repo.create_scim_user(&user(&format!("{prefix}-u-x"), b, "user-x"))
-        .await
-        .unwrap();
+    let mut other_user = user(&format!("{prefix}-u-x"), b, "user-x");
+    other_user.external_id = Some(format!("{prefix}-external-user-x"));
+    repo.create_scim_user(&other_user).await.unwrap();
     repo.create_scim_group(&group(&format!("{prefix}-g-x"), b, "group-x"))
         .await
         .unwrap();
@@ -315,6 +410,7 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
         } else {
             assert_default_order(&page);
         }
+        assert_keyset_pages(repo, &realm_a, sort, Some(&tie_filter)).await;
         // Offset/count boundaries on the filtered view.
         let (ft, fp) = repo
             .query_scim_resources_page(&realm_a, sort, Some(&tie_filter), 1, 2)
@@ -345,6 +441,59 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
         assert!(matches!(page[0], ScimResource::User(_)));
         assert_eq!(page[0].id(), single);
     }
+    // Exact, case-sensitive externalId matches across every type that exposes it.
+    for (external_id, expected_rank) in [
+        (format!("{prefix}-external-user-a"), 0),
+        (format!("{prefix}-external-group-a"), 1),
+        (format!("{prefix}-external-device-a"), 2),
+    ] {
+        let filter = ScimResourceFilter::ExternalId(external_id.clone());
+        for sort in [ScimResourceSort::TypeThenId, ScimResourceSort::Id] {
+            let (t, page) = repo
+                .query_scim_resources_page(&realm_a, sort, Some(&filter), 0, 32)
+                .await
+                .unwrap();
+            assert_eq!((t, page.len()), (1, 1));
+            assert_eq!(page[0].resource_type_rank(), expected_rank);
+            assert_keyset_pages(repo, &realm_a, sort, Some(&filter)).await;
+        }
+        let case_mismatch = ScimResourceFilter::ExternalId(external_id.to_ascii_uppercase());
+        let (t, page) = repo
+            .query_scim_resources_page(
+                &realm_a,
+                ScimResourceSort::TypeThenId,
+                Some(&case_mismatch),
+                0,
+                32,
+            )
+            .await
+            .unwrap();
+        assert_eq!((t, page.len()), (0, 0));
+    }
+    let other_external_filter = ScimResourceFilter::ExternalId(format!("{prefix}-external-user-x"));
+    let (t, page) = repo
+        .query_scim_resources_page(
+            &realm_a,
+            ScimResourceSort::TypeThenId,
+            Some(&other_external_filter),
+            0,
+            32,
+        )
+        .await
+        .unwrap();
+    assert_eq!((t, page.len()), (0, 0));
+    let (t, page) = repo
+        .query_scim_resources_page(
+            &realm_b,
+            ScimResourceSort::TypeThenId,
+            Some(&other_external_filter),
+            0,
+            32,
+        )
+        .await
+        .unwrap();
+    assert_eq!((t, page.len()), (1, 1));
+
     // Missing ID and cross-realm isolation for the filter.
     let missing_filter = ScimResourceFilter::Id("no-such-id".to_owned());
     for sort in [ScimResourceSort::TypeThenId, ScimResourceSort::Id] {
@@ -449,6 +598,11 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
         .unwrap();
     assert_eq!((t, page.len()), (1, 1));
     assert!(matches!(page[0], ScimResource::Group(_)));
+
+    for sort in [ScimResourceSort::TypeThenId, ScimResourceSort::Id] {
+        assert_keyset_pages(repo, &realm_a, sort, None).await;
+    }
+    assert_mutation_safe_keyset(repo, &realm_a, prefix).await;
 }
 
 // Deterministic churn: writers only insert; each read asserts its own
@@ -564,4 +718,41 @@ async fn sqlite_scim_cross_resource_pages_across_types() {
         repo.close().await;
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_scim_cross_resource_pages_across_types() {
+    let url = match std::env::var("QID_TEST_POSTGRES_URL") {
+        Ok(url) => url,
+        Err(std::env::VarError::NotPresent) => {
+            eprintln!(
+                "skipping PostgreSQL SCIM cross-resource paging: QID_TEST_POSTGRES_URL is unset"
+            );
+            return;
+        }
+        Err(_) => panic!("QID_TEST_POSTGRES_URL must be valid Unicode"),
+    };
+    assert!(
+        url.starts_with("postgres://") || url.starts_with("postgresql://"),
+        "QID_TEST_POSTGRES_URL must be a PostgreSQL URL"
+    );
+
+    let sql = SqlRepository::connect(&url).await.unwrap();
+    sql.migrate().await.unwrap();
+    let repo = Arc::new(AnyRepository::Sql(sql.clone()));
+    let prefix = format!("postgres-{}", ulid::Ulid::new());
+    exercise_cross_resource(&repo, &prefix).await;
+    exercise_churn(Arc::clone(&repo), &prefix).await;
+
+    let tenant = TenantId::from(format!("{prefix}-tenant").as_str());
+    for suffix in ["corp", "other", "inter"] {
+        let realm = RealmId::from(format!("{prefix}-{suffix}").as_str());
+        repo.delete_realm(&realm, &tenant).await.unwrap();
+    }
+    let repo = match Arc::try_unwrap(repo) {
+        Ok(repo) => repo,
+        Err(_) => panic!("repository tasks remain after PostgreSQL paging tests"),
+    };
+    drop(repo);
+    sql.close().await;
 }

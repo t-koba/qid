@@ -334,18 +334,17 @@ impl SharedCache for MemoryCache {
         })?;
         let previous = store.next_expiration();
         let now = Instant::now();
+        let expires_at = now
+            .checked_add(Duration::from_secs(ttl_seconds))
+            .ok_or_else(|| QidError::Internal {
+                message: "memory cache TTL exceeds the monotonic clock range".to_string(),
+            })?;
         store.remove_expired(now);
         if store.entries.contains_key(key) {
             self.update_deadline_if_changed(&store, previous);
             return Ok(false);
         }
-        store.insert(
-            key.to_string(),
-            CacheEntry {
-                value,
-                expires_at: now + Duration::from_secs(ttl_seconds),
-            },
-        );
+        store.insert(key.to_string(), CacheEntry { value, expires_at });
         self.update_deadline_if_changed(&store, previous);
         Ok(true)
     }
@@ -752,6 +751,23 @@ mod tests {
         let store = cache.store.lock().unwrap_or_else(|e| e.into_inner());
         assert!(store.entries.is_empty());
         assert!(store.expirations.is_empty());
+    }
+
+    #[test]
+    fn memory_cache_rejects_unrepresentable_atomic_ttl_without_poisoning_store() {
+        let cache = MemoryCache::new();
+
+        assert!(
+            cache
+                .set_if_absent("too-long", b"value".to_vec(), u64::MAX)
+                .is_err()
+        );
+        assert!(
+            cache
+                .set_if_absent("ordinary", b"value".to_vec(), 60)
+                .expect("unrepresentable TTL must not poison the cache mutex")
+        );
+        assert_eq!(cache.get("ordinary"), Some(b"value".to_vec()));
     }
 
     #[test]

@@ -464,6 +464,59 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 2);
     }
 
+    #[tokio::test]
+    async fn unrepresentable_refresh_cooldown_fails_closed_without_poisoning_cache() {
+        use crate::routes::transaction::test_support as tx_test;
+
+        let (base_url, server, rotate, requests, rotated_private, _) =
+            tx_test::rotating_remote_jwks_stub().await;
+        let fixture = tx_test::fixture_with_remote_jwks("corp-oidc", "oidc", &base_url).await;
+        let realm = &fixture.state.config.realms[0];
+        let realm_id = realm.id.clone();
+        let provider =
+            crate::routes::providers_from_config(&realm.protocols.federation.inbound_providers)
+                .into_iter()
+                .next()
+                .expect("configured provider");
+        let audience = provider.client_id.clone().expect("client id");
+        let mut fetch = realm.protocols.federation.jwks_fetch.clone();
+
+        resolve_provider_jwks_with_source(&fixture.state, &realm_id, &provider, &fetch)
+            .await
+            .expect("initial JWKS fetch");
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        rotate.store(true, std::sync::atomic::Ordering::SeqCst);
+        fetch.refresh_cooldown_seconds = u64::MAX;
+
+        let token = tx_test::loopback_id_token(&rotated_private, "rotation-new");
+        let error = verify_id_token_for_provider(
+            &fixture.state,
+            &realm_id,
+            &provider,
+            &token,
+            &audience,
+            &fetch,
+        )
+        .await
+        .expect_err("an unrepresentable cooldown fails closed rather than panicking");
+        assert_eq!(crate::federation_error_code(&error), "jwks_refresh_failed");
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "an unusable cooldown must not trigger an upstream refresh"
+        );
+        let cache_key = jwks_cache_key(&realm_id, &provider.id);
+        assert!(fixture.state.shared_cache.get(&cache_key).is_some());
+        assert!(
+            fixture
+                .state
+                .shared_cache
+                .set_if_absent("post-overflow-cache-health", b"ok".to_vec(), 60)
+                .expect("the shared cache remains usable after the invalid TTL")
+        );
+        server.abort();
+    }
+
     #[test]
     fn jwks_cache_key_and_digest_bind_values_to_configured_url() {
         assert_eq!(

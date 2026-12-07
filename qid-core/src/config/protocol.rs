@@ -1440,7 +1440,8 @@ pub struct FederationJwksFetchConfig {
     #[serde(default = "default_federation_jwks_fetch_cache_ttl_seconds")]
     pub cache_ttl_seconds: u64,
     /// Minimum interval, in seconds, between forced refreshes when a cached
-    /// JWKS does not contain the token kid. Any positive `u64` is accepted.
+    /// JWKS does not contain the token kid. Any positive `u64` is accepted;
+    /// backends that cannot represent the deadline fail refreshes closed.
     #[serde(default = "default_federation_jwks_fetch_refresh_cooldown_seconds")]
     pub refresh_cooldown_seconds: u64,
 }

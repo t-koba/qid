@@ -545,8 +545,8 @@ fn next_resource_id(
     Some((rank, id))
 }
 
-fn resource_page_keys<'a>(
-    ids: [Option<&'a BTreeSet<String>>; 4],
+fn resource_page_keys(
+    ids: [Option<&BTreeSet<String>>; 4],
     sort: ScimResourceSort,
     offset: usize,
     after: Option<&ScimResourceCursor>,

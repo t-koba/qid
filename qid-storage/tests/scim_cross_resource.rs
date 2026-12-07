@@ -15,7 +15,7 @@ use qid_core::{
 };
 use qid_storage::{
     AnyRepository, RealmRepository, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimRepository,
-    ScimResource, ScimResourceSort,
+    ScimResource, ScimResourceFilter, ScimResourceSort,
 };
 use std::sync::Arc;
 
@@ -298,9 +298,10 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
 
     // Exact `id eq` filtering.
     let tie = format!("{prefix}-tie");
+    let tie_filter = ScimResourceFilter::Id(tie.clone());
     for sort in [ScimResourceSort::TypeThenId, ScimResourceSort::Id] {
         let (t, page) = repo
-            .query_scim_resources_page(&realm_a, sort, Some(tie.as_str()), 0, usize::MAX)
+            .query_scim_resources_page(&realm_a, sort, Some(&tie_filter), 0, usize::MAX)
             .await
             .unwrap();
         assert_eq!(t, 4, "tie filter total for {sort:?}");
@@ -316,27 +317,28 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
         }
         // Offset/count boundaries on the filtered view.
         let (ft, fp) = repo
-            .query_scim_resources_page(&realm_a, sort, Some(tie.as_str()), 1, 2)
+            .query_scim_resources_page(&realm_a, sort, Some(&tie_filter), 1, 2)
             .await
             .unwrap();
         assert_eq!((ft, fp.len()), (4, 2));
         assert_eq!(fp, page[1..3]);
         let (ft, fp) = repo
-            .query_scim_resources_page(&realm_a, sort, Some(tie.as_str()), 4, 5)
+            .query_scim_resources_page(&realm_a, sort, Some(&tie_filter), 4, 5)
             .await
             .unwrap();
         assert_eq!((ft, fp.len()), (4, 0));
         let (ft, fp) = repo
-            .query_scim_resources_page(&realm_a, sort, Some(tie.as_str()), 0, 0)
+            .query_scim_resources_page(&realm_a, sort, Some(&tie_filter), 0, 0)
             .await
             .unwrap();
         assert_eq!((ft, fp.len()), (4, 0));
     }
     // Single-type hit.
     let single = format!("{prefix}-u-a");
+    let single_filter = ScimResourceFilter::Id(single.clone());
     for sort in [ScimResourceSort::TypeThenId, ScimResourceSort::Id] {
         let (t, page) = repo
-            .query_scim_resources_page(&realm_a, sort, Some(single.as_str()), 0, usize::MAX)
+            .query_scim_resources_page(&realm_a, sort, Some(&single_filter), 0, usize::MAX)
             .await
             .unwrap();
         assert_eq!((t, page.len()), (1, 1));
@@ -344,29 +346,31 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
         assert_eq!(page[0].id(), single);
     }
     // Missing ID and cross-realm isolation for the filter.
+    let missing_filter = ScimResourceFilter::Id("no-such-id".to_owned());
     for sort in [ScimResourceSort::TypeThenId, ScimResourceSort::Id] {
         let (t, page) = repo
-            .query_scim_resources_page(&realm_a, sort, Some("no-such-id"), 0, usize::MAX)
+            .query_scim_resources_page(&realm_a, sort, Some(&missing_filter), 0, usize::MAX)
             .await
             .unwrap();
         assert_eq!((t, page.len()), (0, 0));
         // Other-realm ID must not leak into this realm.
         let other_id = format!("{prefix}-u-x");
+        let other_filter = ScimResourceFilter::Id(other_id.clone());
         let (t, page) = repo
-            .query_scim_resources_page(&realm_a, sort, Some(other_id.as_str()), 0, usize::MAX)
+            .query_scim_resources_page(&realm_a, sort, Some(&other_filter), 0, usize::MAX)
             .await
             .unwrap();
         assert_eq!((t, page.len()), (0, 0));
         // ... but it is visible in its own realm.
         let (t, page) = repo
-            .query_scim_resources_page(&realm_b, sort, Some(other_id.as_str()), 0, usize::MAX)
+            .query_scim_resources_page(&realm_b, sort, Some(&other_filter), 0, usize::MAX)
             .await
             .unwrap();
         assert_eq!((t, page.len()), (1, 1));
         assert!(matches!(page[0], ScimResource::User(_)));
         // Same-ID-different-type isolation: the tie exists in realm A only.
         let (t, _) = repo
-            .query_scim_resources_page(&realm_b, sort, Some(tie.as_str()), 0, usize::MAX)
+            .query_scim_resources_page(&realm_b, sort, Some(&tie_filter), 0, usize::MAX)
             .await
             .unwrap();
         assert_eq!(t, 0);
@@ -432,11 +436,12 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
     assert!(matches!(global_page[2], ScimResource::Device(_)));
     assert!(matches!(global_page[3], ScimResource::User(_)));
     // Filtered single hit in the interleaved realm.
+    let inter_filter = ScimResourceFilter::Id(format!("{prefix}-i-A"));
     let (t, page) = repo
         .query_scim_resources_page(
             &inter,
             ScimResourceSort::Id,
-            Some(&format!("{prefix}-i-A")),
+            Some(&inter_filter),
             0,
             usize::MAX,
         )

@@ -831,9 +831,9 @@ impl SqlRepository {
         let anchor_parameter = if after.is_some() { 3 } else { 0 };
         let mut selects = Vec::with_capacity(sources.len());
         for (table, rank) in sources {
-            if after.is_some()
+            if let Some(cursor) = after
                 && sort == ScimResourceSort::TypeThenId
-                && rank < after.unwrap().type_rank
+                && rank < cursor.type_rank
             {
                 continue;
             }

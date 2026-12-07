@@ -2208,6 +2208,133 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn scim_root_search_uses_bearer_read_scope_and_token_realm() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode, header},
+        };
+        use qid_oauth::endpoints::encode_opaque_access_token;
+        use tower::ServiceExt;
+
+        let mut config = scim_auth_test_config();
+        let mut partner = config.realms[0].clone();
+        partner.id = "partner".to_string();
+        partner.issuer = "https://id.example.com/realms/partner".to_string();
+        config.realms.push(partner);
+
+        let (_state_dir, repo) = test_repo("scim-root-search-auth").await;
+        let tenant_id = TenantId::from("default");
+        for realm in &config.realms {
+            let realm_id = RealmId::from(realm.id.clone());
+            repo.create_realm(&tenant_id, &realm_id, &realm.issuer, None)
+                .await
+                .unwrap();
+        }
+
+        let now = qid_core::util::now_seconds();
+        for (jti, realm_id, scope) in [
+            ("corp-write", "corp", "scim.write"),
+            ("corp-read", "corp", "scim.read"),
+            ("partner-write", "partner", "scim.write"),
+            ("partner-read", "partner", "scim.read"),
+        ] {
+            let token = scim_test_access_token(jti, realm_id, &[scope], "scim-api", now, 3600);
+            repo.create_access_token(&token).await.unwrap();
+        }
+
+        let signer = Arc::new(qid_crypto::LocalSigner::from_secret("test", b"test-secret"));
+        let state = Arc::new(SharedState::new(config.clone(), repo, signer, json!({})).unwrap());
+        let app = merge_optional_protocol_routes(Router::new(), &config, &state).with_state(state);
+        let bearer = |jti| format!("Bearer {}", encode_opaque_access_token(jti));
+
+        for (jti, path, body) in [
+            (
+                "corp-write",
+                "/scim/v2/Users",
+                json!({"userName": "corp-root-search@example.test"}),
+            ),
+            (
+                "corp-write",
+                "/scim/v2/Groups",
+                json!({"displayName": "corp-search-group"}),
+            ),
+            (
+                "partner-write",
+                "/scim/v2/Users",
+                json!({"userName": "partner-root-search@example.test"}),
+            ),
+        ] {
+            let request = Request::post(path)
+                .header(header::AUTHORIZATION, bearer(jti))
+                .header(header::CONTENT_TYPE, "application/scim+json")
+                .header(header::ACCEPT, "application/scim+json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED, "create via {jti}");
+        }
+
+        let search_body = json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:SearchRequest"],
+            "count": 100
+        })
+        .to_string();
+        for (jti, requested_realm, expected_total, expected_user, expected_group) in [
+            (
+                "corp-read",
+                "partner",
+                2,
+                "corp-root-search@example.test",
+                Some("corp-search-group"),
+            ),
+            (
+                "partner-read",
+                "corp",
+                1,
+                "partner-root-search@example.test",
+                None,
+            ),
+        ] {
+            let request = Request::post(format!("/scim/v2/.search?realm={requested_realm}"))
+                .header(header::AUTHORIZATION, bearer(jti))
+                .header(header::CONTENT_TYPE, "application/scim+json")
+                .header(header::ACCEPT, "application/scim+json")
+                .body(Body::from(search_body.clone()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "search via {jti}");
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["totalResults"], expected_total);
+            let resources = body["Resources"].as_array().expect("SCIM resources");
+            let users = resources
+                .iter()
+                .filter_map(|resource| resource["userName"].as_str())
+                .collect::<HashSet<_>>();
+            let groups = resources
+                .iter()
+                .filter_map(|resource| resource["displayName"].as_str())
+                .collect::<HashSet<_>>();
+            assert_eq!(users, HashSet::from([expected_user]));
+            assert_eq!(groups, expected_group.into_iter().collect());
+        }
+
+        let denied_search = Request::post("/scim/v2/.search")
+            .header(header::AUTHORIZATION, bearer("corp-write"))
+            .header(header::CONTENT_TYPE, "application/scim+json")
+            .header(header::ACCEPT, "application/scim+json")
+            .body(Body::from(search_body))
+            .unwrap();
+        let response = app.oneshot(denied_search).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            response.headers()[header::WWW_AUTHENTICATE],
+            r#"Bearer realm="qid", error="insufficient_scope", scope="scim.read""#
+        );
+    }
+
     fn configure_policy_bundle(config: &mut QidConfig, state_dir: &Path, mode: &str) {
         std::fs::create_dir_all(state_dir.join("policies")).expect("policy directory");
         std::fs::write(

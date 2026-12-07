@@ -1637,12 +1637,33 @@ origin to qid without rewriting or normalizing the metadata path; qid does not
 fetch external issuer URLs or discover unconfigured keys. Credential issuance
 uses the access token's realm and rejects a subject from another realm. Holder
 proofs use the realm issuer as their audience, not the shared credential
-endpoint's base URL. The metadata advertises the qid-private credential format
-`qid_sd_jwt_vc`, and the credential response repeats that value; no registered
-OID4VCI format is advertised or accepted. Credential revocation is
-subject-bound, not issuer-admin: the bearer token's account subject must equal
-the credential subject, the token realm must match the credential realm, and
-that realm's configured issuer must match the credential issuer. Authorization
+endpoint's base URL. The metadata retains qid's private `qid_sd_jwt_vc` and,
+when the selected realm's current VC issuer signer uses `ES256`, `EdDSA`, or
+`RS256`, also advertises the OID4VCI 1.0 `jwt_vc_json` configuration
+`qid_identity_jwt_vc_json`. Its advertised credential-signing algorithm is
+exactly the active issuer algorithm. The private format keeps qid's private
+`{format, credential, disclosures}` response envelope; `jwt_vc_json` returns
+the standard `{ "credentials": [{ "credential": "<compact JWT>" }] }`
+envelope with `Cache-Control: no-store`.
+
+The bounded `jwt_vc_json` request subset uses `credential_configuration_id`
+and exactly one `proofs.jwt` `openid4vci-proof+jwt` proof. qid verifies a
+public-JWK-bound proof using asymmetric `ES256`, `EdDSA`, or `RS256`, with the
+realm issuer as `aud`; unsupported request, JOSE, or JWK parameters fail
+closed. There is no nonce endpoint, batching, or credential-response
+encryption. The W3C VC JWT uses an issuer-scoped `credentialSubject.id` that
+equals JWT `sub`, holder binding, and an issuer-controlled qid status
+reference; status is qid-specific, not an OAuth Token Status List. The
+optional `claims` selector is a qid extension, not an OID4VCI request field,
+and standard issuance lifetime is the lesser of 3600 seconds and the realm's
+configured VC maximum. This bounded implementation does not claim full
+OID4VCI or HAIP conformance or SD-JWT VC draft conformance; qid does not issue
+`dc+sd-jwt`.
+
+Credential revocation is subject-bound, not issuer-admin: the bearer token's
+account subject must equal the credential subject, the token realm must match
+the credential realm, and that realm's configured issuer must match the
+credential issuer. Authorization
 is not rejected solely by OAuth grant type: a client-credentials token uses
 its service-account identity, so that grant type does not prevent revocation of
 a credential with the same subject if the token also meets the audience, scope,

@@ -392,6 +392,85 @@ pub(crate) mod test_support {
         (format!("http://{address}"), handle)
     }
 
+    /// Fixed loopback IdP identity: the stub always mints this subject,
+    /// issuer and audience so the focused fixture stays deterministic.
+    pub(crate) const LOOPBACK_ID_TOKEN_KID: &str = "loopback-es256";
+    pub(crate) const LOOPBACK_ID_TOKEN_SUB: &str = "user-123";
+    pub(crate) const LOOPBACK_ID_TOKEN_ISSUER: &str = "https://provider.example.com";
+    pub(crate) const LOOPBACK_ID_TOKEN_AUDIENCE: &str = "qid-broker-client";
+
+    fn loopback_id_token(private_pem: &str, kid: &str) -> String {
+        let now = qid_core::util::now_seconds() as usize;
+        let claims = serde_json::json!({
+            "iss": LOOPBACK_ID_TOKEN_ISSUER,
+            "aud": LOOPBACK_ID_TOKEN_AUDIENCE,
+            "sub": LOOPBACK_ID_TOKEN_SUB,
+            "exp": now + 600,
+            "iat": now,
+            "email": "user@example.com",
+            "email_verified": true,
+        });
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+        header.kid = Some(kid.to_string());
+        let key = jsonwebtoken::EncodingKey::from_ec_pem(private_pem.as_bytes())
+            .expect("loopback ec pem");
+        jsonwebtoken::encode(&header, &claims, &key).expect("loopback id_token")
+    }
+
+    async fn spawn_loopback_id_token_stub(
+        private_pem: String,
+        token_kid: String,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let app = Router::new()
+            .route(
+                "/token",
+                axum::routing::post(move || {
+                    let private_pem = private_pem.clone();
+                    let token_kid = token_kid.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "access_token": "stub-access-token",
+                            "token_type": "Bearer",
+                            "id_token": loopback_id_token(&private_pem, &token_kid),
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/userinfo",
+                axum::routing::get(|| async {
+                    Json(serde_json::json!({
+                        "sub": LOOPBACK_ID_TOKEN_SUB,
+                        "email": "user@example.com",
+                        "email_verified": true
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("stub listener");
+        let address = listener.local_addr().expect("stub address");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    /// Deterministic loopback IdP: a real ES256-signed ID token is minted per
+    /// token request with fixed iss/aud/sub, and the matching public JWKS is
+    /// returned for the test provider configuration. Loopback only, no new
+    /// dependencies.
+    pub(crate) async fn id_token_provider_stub(token_kid: &str)
+    -> (String, serde_json::Value, tokio::task::JoinHandle<()>) {
+        let pair =
+            qid_crypto::jwk::generate_es256(LOOPBACK_ID_TOKEN_KID).expect("loopback ES256 key");
+        let public = serde_json::to_value(&pair.public_jwk).expect("jwk json");
+        let jwks = serde_json::json!({"keys": [public]});
+        let (base_url, handle) =
+            spawn_loopback_id_token_stub(pair.private_pem, token_kid.to_string()).await;
+        (base_url, jwks, handle)
+    }
+
     struct TestDirectory(PathBuf);
 
     impl TestDirectory {
@@ -417,6 +496,24 @@ pub(crate) mod test_support {
 
     pub(crate) async fn fixture(provider_id: &str, kind: &str, base_url: &str) -> Fixture {
         fixture_with_providers(&[provider_id], kind, base_url).await
+    }
+
+    /// Configure the first provider with the loopback stub's public JWKS so
+    /// the OIDC callback verifies the stub's real ID token signature.
+    pub(crate) async fn fixture_with_jwks(
+        provider_id: &str,
+        kind: &str,
+        base_url: &str,
+        jwks: serde_json::Value,
+    ) -> Fixture {
+        let mut fixture = fixture(provider_id, kind, base_url).await;
+        let state = Arc::get_mut(&mut fixture.state).expect("fixture state is unique");
+        state.config.realms[0]
+            .protocols
+            .federation
+            .inbound_providers[0]
+            .jwks = Some(jwks);
+        fixture
     }
 
     /// Configure a single provider that advertises RFC 9207 front-channel

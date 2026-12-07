@@ -383,6 +383,53 @@ async fn assert_mixed_contract<R: Repository>(repo: Arc<R>) {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response_json(response).await["totalResults"], 8);
 
+    // Global-ID cursor pages preserve type-rank ties across the boundary.
+    let body = search_body(serde_json::json!({"sortBy": "id", "count": 3}));
+    let response = root_post(&app, "", body, Some("corp")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let first = response_json(response).await;
+    assert_eq!(
+        first["Resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(resource_key)
+            .collect::<Vec<_>>(),
+        vec![("a1".into(), 0), ("b1".into(), 1), ("c1".into(), 2)]
+    );
+    let cursor = first["nextCursor"].as_str().expect("nextCursor").to_owned();
+    let body = search_body(serde_json::json!({"sortBy": "id", "cursor": cursor, "count": 3}));
+    let response = root_post(&app, "", body, Some("corp")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let second = response_json(response).await;
+    assert_eq!(
+        second["Resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(resource_key)
+            .collect::<Vec<_>>(),
+        vec![("d1".into(), 3), ("shared".into(), 0), ("shared".into(), 1)]
+    );
+    let cursor = second["nextCursor"]
+        .as_str()
+        .expect("nextCursor")
+        .to_owned();
+    let body = search_body(serde_json::json!({"sortBy": "id", "cursor": cursor, "count": 3}));
+    let response = root_post(&app, "", body, Some("corp")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let third = response_json(response).await;
+    assert_eq!(
+        third["Resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(resource_key)
+            .collect::<Vec<_>>(),
+        vec![("shared".into(), 2), ("shared".into(), 3)]
+    );
+    assert!(third.get("nextCursor").is_none());
+
     // Exact id filter returns the same ID across types without collapsing.
     let body = search_body(serde_json::json!({"filter": "id eq \"shared\""}));
     let response = root_post(&app, "", body, Some("corp")).await;

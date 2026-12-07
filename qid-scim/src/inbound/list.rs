@@ -3,7 +3,9 @@ use super::custom::Projection;
 use super::{
     DEFAULT_LIST_RESULTS, ListQuery, MAX_LIST_RESULTS, default_realm, users::scim_cursor_secret,
 };
-use crate::response::{cursor_scope_fingerprint, decode_cursor, encode_cursor, list_response_body};
+use crate::response::{
+    cursor_scope_fingerprint, decode_cursor, encode_cursor, encode_cursor_after, list_response_body,
+};
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -13,7 +15,7 @@ use qid_core::{
     util::urn_lexically_eq,
     web::deserialize_preserved_value,
 };
-use qid_storage::{Repository, ScimGroupSort, ScimResourceSort, ScimUserSort};
+use qid_storage::{Repository, ScimGroupSort, ScimResourceCursor, ScimResourceSort, ScimUserSort};
 use serde::{Deserialize, Deserializer, de};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -336,6 +338,7 @@ pub(crate) struct Pagination {
     /// over-cap index request this is the original requested count; the
     /// effective page size is capped separately.
     requested_count: usize,
+    pub(crate) after: Option<ScimResourceCursor>,
     secret: String,
     scope: String,
 }
@@ -355,13 +358,13 @@ impl Pagination {
         // repeated count to equal the count encoded in the cursor. An initial
         // index query may exceed the page cap; its cursor repeats the
         // requested count and the page is capped again on continuation.
-        let (start, count, requested_count) = match query.cursor.as_deref() {
+        let (start, count, requested_count, after) = match query.cursor.as_deref() {
             Some("") => {
                 let requested = query.count.unwrap_or(DEFAULT_LIST_RESULTS);
                 if requested > MAX_LIST_RESULTS {
                     return Err(PaginationError::InvalidCount);
                 }
-                (0, requested, requested)
+                (0, requested, requested, None)
             }
             Some(cursor) => {
                 let requested = query.count.unwrap_or(DEFAULT_LIST_RESULTS);
@@ -370,20 +373,50 @@ impl Pagination {
                 if requested != cursor.count {
                     return Err(PaginationError::InvalidCount);
                 }
-                (cursor.start, cursor.count.min(MAX_LIST_RESULTS), requested)
+                (
+                    cursor.start,
+                    cursor.count.min(MAX_LIST_RESULTS),
+                    requested,
+                    cursor.after,
+                )
             }
             None => {
                 let (start, count) = index_page(query.start_index, query.count);
-                (start, count, query.count.unwrap_or(DEFAULT_LIST_RESULTS))
+                (
+                    start,
+                    count,
+                    query.count.unwrap_or(DEFAULT_LIST_RESULTS),
+                    None,
+                )
             }
         };
         Ok(Self {
             start,
             count,
             requested_count,
+            after,
             secret,
             scope,
         })
+    }
+
+    pub(super) fn new_root<R: Repository>(
+        state: &SharedState<R>,
+        collection: &str,
+        realm: &str,
+        query: &ListQuery,
+        sort: Option<[&str; 2]>,
+    ) -> Result<Self, PaginationError> {
+        let pagination = Self::new(state, collection, realm, query, sort)?;
+        if query
+            .cursor
+            .as_deref()
+            .is_some_and(|cursor| !cursor.is_empty())
+            && pagination.after.is_none()
+        {
+            return Err(PaginationError::InvalidCursor);
+        }
+        Ok(pagination)
     }
 
     pub(crate) fn new_auxiliary<R: Repository>(
@@ -397,18 +430,52 @@ impl Pagination {
     }
 
     pub(crate) fn response(self, total: usize, resources: Vec<Value>) -> Response {
+        self.response_inner(total, resources, false, None)
+    }
+
+    pub(crate) fn response_root(
+        self,
+        total: usize,
+        resources: Vec<Value>,
+        after: Option<ScimResourceCursor>,
+    ) -> Response {
+        self.response_inner(total, resources, true, after)
+    }
+
+    fn response_inner(
+        self,
+        total: usize,
+        resources: Vec<Value>,
+        root_cursor: bool,
+        after: Option<ScimResourceCursor>,
+    ) -> Response {
+        let has_resources = !resources.is_empty();
         let mut body = list_response_body(total, self.start, resources);
         let next = self.start.checked_add(self.count);
-        if self.count > 0
+        if has_resources
+            && self.count > 0
             && let Some(next) = next
             && next < total
         {
-            let cursor = match encode_cursor(
-                self.secret.as_bytes(),
-                next,
-                self.requested_count,
-                &self.scope,
-            ) {
+            let encoded = match (root_cursor, after.as_ref()) {
+                (true, Some(after)) => encode_cursor_after(
+                    self.secret.as_bytes(),
+                    next,
+                    self.requested_count,
+                    &self.scope,
+                    after,
+                ),
+                (true, None) => Err(qid_core::error::QidError::Internal {
+                    message: "cross-resource page is missing its cursor key".into(),
+                }),
+                (false, _) => encode_cursor(
+                    self.secret.as_bytes(),
+                    next,
+                    self.requested_count,
+                    &self.scope,
+                ),
+            };
+            let cursor = match encoded {
                 Ok(cursor) => cursor,
                 Err(error) => return qid_http::error_response(error),
             };

@@ -21,6 +21,7 @@ use crate::{
     ENTERPRISE_USER_SCHEMA,
     inbound::{custom::Projection, enterprise},
 };
+use qid_storage::ScimResourceCursor;
 
 pub(crate) fn list_response_body(
     total: usize,
@@ -36,9 +37,10 @@ pub(crate) fn list_response_body(
     })
 }
 
-/// RFC 9865 §4.2 opaque pagination cursor. The cursor encodes the
-/// index of the next page and a fingerprint of the collection, resolved
-/// realm, and filter. The cursor is HMAC-signed to prevent tampering.
+/// RFC 9865 §4.2 opaque pagination cursor. The cursor encodes the logical
+/// next-page offset and a fingerprint of the collection, resolved realm, and
+/// filter; cross-resource pages also carry an indexed seek key. The cursor is
+/// HMAC-signed to prevent tampering.
 /// Returns an internal error if the cursor MAC cannot be initialized.
 pub fn encode_cursor(
     secret: &[u8],
@@ -46,12 +48,38 @@ pub fn encode_cursor(
     count: usize,
     scope_fingerprint: &str,
 ) -> QidResult<String> {
-    let payload = serde_json::json!({
+    encode_cursor_state(secret, start_index, count, scope_fingerprint, None)
+}
+
+pub(crate) fn encode_cursor_after(
+    secret: &[u8],
+    start_index: usize,
+    count: usize,
+    scope_fingerprint: &str,
+    after: &ScimResourceCursor,
+) -> QidResult<String> {
+    encode_cursor_state(secret, start_index, count, scope_fingerprint, Some(after))
+}
+
+fn encode_cursor_state(
+    secret: &[u8],
+    start_index: usize,
+    count: usize,
+    scope_fingerprint: &str,
+    after: Option<&ScimResourceCursor>,
+) -> QidResult<String> {
+    let mut payload = serde_json::json!({
         "s": start_index,
         "c": count,
         "scope": scope_fingerprint,
         "v": SCIM_CURSOR_VERSION,
     });
+    if let Some(after) = after {
+        payload["after"] = serde_json::json!({
+            "id": &after.id,
+            "type": after.type_rank,
+        });
+    }
     let body =
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
     let tag = compute_scim_tag(secret, b"", &body)?;
@@ -85,12 +113,27 @@ pub fn decode_cursor(
     let start = usize::try_from(value.get("s")?.as_u64()?).ok()?;
     start.checked_add(1)?; // The response presents this as a one-based startIndex.
     let count = usize::try_from(value.get("c")?.as_u64()?).ok()?;
-    Some(CursorState { start, count })
+    let after = if let Some(after) = value.get("after") {
+        let id = after.get("id")?.as_str()?.to_owned();
+        let type_rank = u8::try_from(after.get("type")?.as_u64()?).ok()?;
+        if type_rank > 3 {
+            return None;
+        }
+        Some(ScimResourceCursor { id, type_rank })
+    } else {
+        None
+    };
+    Some(CursorState {
+        start,
+        count,
+        after,
+    })
 }
 
 pub struct CursorState {
     pub start: usize,
     pub count: usize,
+    pub after: Option<ScimResourceCursor>,
 }
 
 const SCIM_CURSOR_PREFIX: &str = "scim-cursor-v2-";

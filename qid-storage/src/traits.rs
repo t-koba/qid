@@ -760,6 +760,15 @@ impl ScimResource {
     }
 }
 
+/// Opaque keyset position after one cross-resource result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScimResourceCursor {
+    /// Resource ID at the page boundary.
+    pub id: String,
+    /// Deterministic type rank (User=0, Group=1, Device=2, EventSubscription=3).
+    pub type_rank: u8,
+}
+
 /// Cross-resource page order for `query_scim_resources_page`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScimResourceSort {
@@ -1026,6 +1035,25 @@ pub trait ScimRepository: Send + Sync + 'static {
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimResource>)>;
+
+    /// Continue a cross-resource page after `after`. The `offset` is the
+    /// zero-based logical offset retained in the response cursor (reported as
+    /// `startIndex = offset + 1`). Backends may use `after` for an indexed
+    /// keyset seek instead of
+    /// replaying all preceding rows.
+    async fn query_scim_resources_page_after(
+        &self,
+        realm_id: &RealmId,
+        sort: ScimResourceSort,
+        id_filter: Option<&str>,
+        after: &ScimResourceCursor,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimResource>)> {
+        let _ = after;
+        self.query_scim_resources_page(realm_id, sort, id_filter, offset, limit)
+            .await
+    }
 }
 
 #[async_trait]

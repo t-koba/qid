@@ -16,7 +16,7 @@ use qid_core::{
     state::SharedState,
     tenant::RealmId,
 };
-use qid_storage::{Repository, ScimResource};
+use qid_storage::{Repository, ScimResource, ScimResourceCursor};
 use std::sync::Arc;
 
 use crate::{ScimRequestContext, filter, response};
@@ -46,7 +46,7 @@ pub(crate) async fn search_root<R: Repository>(
     if let Err(error) = projection.validate_root_selection(schemas) {
         return super::scim_validation_error(error);
     }
-    let pagination = match Pagination::new(&state, "Root", &realm, &query, sort.scope) {
+    let pagination = match Pagination::new_root(&state, "Root", &realm, &query, sort.scope) {
         Ok(value) => value,
         Err(error) => return super::list::pagination_error(error),
     };
@@ -54,26 +54,44 @@ pub(crate) async fn search_root<R: Repository>(
         Ok(filter) => filter,
         Err(error) => return super::scim_validation_error(error),
     };
-    let (total, page) = match state
-        .repo
-        .query_scim_resources_page(
-            &RealmId(realm.clone()),
-            sort.order,
-            id_filter.as_deref(),
-            pagination.start,
-            pagination.count,
-        )
-        .await
-    {
+    let page_result = if let Some(after) = pagination.after.as_ref() {
+        state
+            .repo
+            .query_scim_resources_page_after(
+                &RealmId(realm.clone()),
+                sort.order,
+                id_filter.as_deref(),
+                after,
+                pagination.start,
+                pagination.count,
+            )
+            .await
+    } else {
+        state
+            .repo
+            .query_scim_resources_page(
+                &RealmId(realm.clone()),
+                sort.order,
+                id_filter.as_deref(),
+                pagination.start,
+                pagination.count,
+            )
+            .await
+    };
+    let (total, page) = match page_result {
         Ok(result) => result,
         Err(error) => return super::scim_backend_error(error),
     };
+    let after = page.last().map(|resource| ScimResourceCursor {
+        id: resource.id().to_owned(),
+        type_rank: resource.resource_type_rank(),
+    });
     let base = response::parent_path(uri.path());
     let resources = page
         .into_iter()
         .map(|resource| render_root_resource(base, resource, protocol, &projection))
         .collect();
-    pagination.response(total, resources)
+    pagination.response_root(total, resources, after)
 }
 
 fn parse_id_filter(filter: Option<&str>) -> QidResult<Option<String>> {

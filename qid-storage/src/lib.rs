@@ -276,6 +276,7 @@ delegate!(ScimRepository {
     delete_scim_event_subscription(&self, id: &str, realm: Option<&str>) -> QidResult<bool>;
     delete_scim_event_subscription_if(&self, id: &str, realm: Option<&str>, condition: ScimDeleteCondition<'_, crate::traits::ScimEventSubscriptionRecord>) -> QidResult<ScimDeleteOutcome>;
     query_scim_resources_page(&self, realm_id: &qid_core::tenant::RealmId, sort: crate::traits::ScimResourceSort, id_filter: Option<&str>, offset: usize, limit: usize) -> QidResult<(usize, Vec<crate::traits::ScimResource>)>;
+    query_scim_resources_page_after(&self, realm_id: &qid_core::tenant::RealmId, sort: crate::traits::ScimResourceSort, id_filter: Option<&str>, after: &crate::traits::ScimResourceCursor, offset: usize, limit: usize) -> QidResult<(usize, Vec<crate::traits::ScimResource>)>;
 });
 
 delegate!(FedCmRepository {

@@ -7,8 +7,8 @@ use super::{
 };
 use crate::{
     ScimCreate, ScimCreateError, ScimGroupAttribute, ScimGroupFilter, ScimGroupSort,
-    ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator, ScimResource, ScimResourceSort,
-    ScimUserAttribute, ScimUserFilter, ScimUserSort,
+    ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator, ScimResource,
+    ScimResourceCursor, ScimResourceSort, ScimUserAttribute, ScimUserFilter, ScimUserSort,
     scim_filter::{caseless_equality_key, caseless_sort_key, complex_values, matches_caseless},
     traits::AuxScimRow,
 };
@@ -417,6 +417,39 @@ fn rollback_scim_creates(store: &mut Store, users: &[String], groups: &[String])
     }
     for id in groups {
         store.scim_groups.remove(id);
+    }
+}
+
+type ResourceIdRange<'a> = std::iter::Peekable<std::collections::btree_set::Range<'a, String>>;
+
+fn resource_ids_after<'a>(
+    ids: Option<&'a BTreeSet<String>>,
+    rank: u8,
+    sort: ScimResourceSort,
+    after: &ScimResourceCursor,
+) -> Option<ResourceIdRange<'a>> {
+    if sort == ScimResourceSort::TypeThenId && rank < after.type_rank {
+        return None;
+    }
+    let lower = match sort {
+        ScimResourceSort::TypeThenId if rank > after.type_rank => std::ops::Bound::Unbounded,
+        ScimResourceSort::Id if rank > after.type_rank => {
+            std::ops::Bound::Included(after.id.clone())
+        }
+        _ => std::ops::Bound::Excluded(after.id.clone()),
+    };
+    ids.map(|ids| ids.range((lower, std::ops::Bound::Unbounded)).peekable())
+}
+
+fn resource_key_after(
+    id: &str,
+    rank: u8,
+    sort: ScimResourceSort,
+    after: &ScimResourceCursor,
+) -> bool {
+    match sort {
+        ScimResourceSort::TypeThenId => (rank, id) > (after.type_rank, after.id.as_str()),
+        ScimResourceSort::Id => (id, rank) > (after.id.as_str(), after.type_rank),
     }
 }
 
@@ -1236,6 +1269,115 @@ impl ScimRepository for FileRepository {
         }
         Ok((total, page))
     }
+
+    async fn query_scim_resources_page_after(
+        &self,
+        realm_id: &RealmId,
+        sort: ScimResourceSort,
+        id_filter: Option<&str>,
+        after: &ScimResourceCursor,
+        _offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimResource>)> {
+        if after.type_rank > 3 {
+            return Err(QidError::BadRequest {
+                message: "invalid cross-resource cursor key".into(),
+            });
+        }
+        if let Some(target) = id_filter {
+            // Exact-ID Search can match at most one row per type; fetch this
+            // bounded set once and apply the cursor tuple locally.
+            let (total, resources) = self
+                .query_scim_resources_page(realm_id, sort, Some(target), 0, 4)
+                .await?;
+            let page = resources
+                .into_iter()
+                .filter(|resource| {
+                    resource_key_after(resource.id(), resource.resource_type_rank(), sort, after)
+                })
+                .take(limit)
+                .collect();
+            return Ok((total, page));
+        }
+
+        // A single read guard keeps count and keyset page in the same view.
+        let store = self.store.read().await;
+        let realm = realm_id.as_str();
+        let user_ids = store.scim_users.by_realm_ids.get(realm);
+        let group_ids = store.scim_groups.by_realm_ids.get(realm);
+        let device_ids = store.scim_devices.by_realm.get(realm);
+        let subscription_ids = store.scim_event_subscriptions.by_realm.get(realm);
+        let total = user_ids
+            .map_or(0, BTreeSet::len)
+            .saturating_add(group_ids.map_or(0, BTreeSet::len))
+            .saturating_add(device_ids.map_or(0, BTreeSet::len))
+            .saturating_add(subscription_ids.map_or(0, BTreeSet::len));
+        if limit == 0 {
+            return Ok((total, Vec::new()));
+        }
+
+        let mut users = resource_ids_after(user_ids, 0, sort, after);
+        let mut groups = resource_ids_after(group_ids, 1, sort, after);
+        let mut devices = resource_ids_after(device_ids, 2, sort, after);
+        let mut subscriptions = resource_ids_after(subscription_ids, 3, sort, after);
+        let mut page = Vec::with_capacity(limit);
+        while page.len() < limit {
+            let mut best: Option<(u8, String)> = None;
+            for (rank, head) in [
+                (0, users.as_mut().and_then(|ids| ids.peek())),
+                (1, groups.as_mut().and_then(|ids| ids.peek())),
+                (2, devices.as_mut().and_then(|ids| ids.peek())),
+                (3, subscriptions.as_mut().and_then(|ids| ids.peek())),
+            ] {
+                if let Some(id) = head {
+                    let before = best.as_ref().is_none_or(|(best_rank, best_id)| match sort {
+                        ScimResourceSort::TypeThenId => {
+                            (rank, id.as_str()) < (*best_rank, best_id.as_str())
+                        }
+                        ScimResourceSort::Id => {
+                            (id.as_str(), rank) < (best_id.as_str(), *best_rank)
+                        }
+                    });
+                    if before {
+                        best = Some((rank, (*id).clone()));
+                    }
+                }
+            }
+            let Some((rank, id)) = best else {
+                break;
+            };
+            let resource = match rank {
+                0 => {
+                    users.as_mut().and_then(Iterator::next);
+                    store.scim_users.get(&id).cloned().map(ScimResource::User)
+                }
+                1 => {
+                    groups.as_mut().and_then(Iterator::next);
+                    store.scim_groups.get(&id).cloned().map(ScimResource::Group)
+                }
+                2 => {
+                    devices.as_mut().and_then(Iterator::next);
+                    store
+                        .scim_devices
+                        .get(&id)
+                        .cloned()
+                        .map(ScimResource::Device)
+                }
+                _ => {
+                    subscriptions.as_mut().and_then(Iterator::next);
+                    store
+                        .scim_event_subscriptions
+                        .get(&id)
+                        .cloned()
+                        .map(ScimResource::EventSubscription)
+                }
+            };
+            if let Some(resource) = resource {
+                page.push(resource);
+            }
+        }
+        Ok((total, page))
+    }
 }
 
 impl FileRepository {
@@ -1626,6 +1768,122 @@ mod aux_page_tests {
             "map-id": serde_json::to_value(device("record-id", "realm-a")).unwrap()
         });
         assert!(serde_json::from_value::<AuxScimRows<ScimDeviceRecord>>(value).is_err());
+    }
+
+    #[tokio::test]
+    async fn cross_resource_cursor_seeks_from_key_without_replaying_offset() {
+        let (_file, repo) = TestFile::new().await;
+        {
+            let mut store = repo.store.write().await;
+            for index in 0..512 {
+                let id = format!("id-{index:04}");
+                store
+                    .scim_users
+                    .insert_record(id.clone(), user(&id, "realm-a"));
+                store.scim_groups.insert_record(
+                    id.clone(),
+                    ScimGroup {
+                        external_id: None,
+                        id: id.clone(),
+                        realm_id: "realm-a".into(),
+                        display_name: format!("group-{id}"),
+                        members_json: serde_json::json!([]),
+                    },
+                );
+                store
+                    .scim_devices
+                    .insert_indexed(id.clone(), device(&id, "realm-a"));
+                store
+                    .scim_event_subscriptions
+                    .insert_indexed(id.clone(), subscription(&id, "realm-a", index));
+            }
+            store
+                .scim_users
+                .insert_record("a-foreign".into(), user("a-foreign", "realm-b"));
+        }
+        // Exercise the runtime repository wrapper used by application state;
+        // it must forward the keyset method instead of falling back to offset.
+        let repo = crate::AnyRepository::File(repo);
+
+        let realm: RealmId = "realm-a".into();
+        let after = ScimResourceCursor {
+            id: "id-0510".into(),
+            type_rank: 2,
+        };
+        let (total, page) = repo
+            .query_scim_resources_page_after(
+                &realm,
+                ScimResourceSort::Id,
+                None,
+                &after,
+                usize::MAX,
+                5,
+            )
+            .await
+            .unwrap();
+        assert_eq!(total, 2048);
+        assert_eq!(
+            page.iter()
+                .map(|resource| (resource.id().to_owned(), resource.resource_type_rank()))
+                .collect::<Vec<_>>(),
+            [
+                ("id-0510".into(), 3),
+                ("id-0511".into(), 0),
+                ("id-0511".into(), 1),
+                ("id-0511".into(), 2),
+                ("id-0511".into(), 3),
+            ]
+        );
+
+        let type_order_after = ScimResourceCursor {
+            id: "id-0510".into(),
+            type_rank: 0,
+        };
+        let (total, page) = repo
+            .query_scim_resources_page_after(
+                &realm,
+                ScimResourceSort::TypeThenId,
+                None,
+                &type_order_after,
+                usize::MAX,
+                3,
+            )
+            .await
+            .unwrap();
+        assert_eq!(total, 2048);
+        assert_eq!(
+            page.iter()
+                .map(|resource| (resource.id().to_owned(), resource.resource_type_rank()))
+                .collect::<Vec<_>>(),
+            [
+                ("id-0511".into(), 0),
+                ("id-0000".into(), 1),
+                ("id-0001".into(), 1),
+            ]
+        );
+
+        let filtered_after = ScimResourceCursor {
+            id: "id-0510".into(),
+            type_rank: 0,
+        };
+        let (total, page) = repo
+            .query_scim_resources_page_after(
+                &realm,
+                ScimResourceSort::TypeThenId,
+                Some("id-0510"),
+                &filtered_after,
+                usize::MAX,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(total, 4);
+        assert_eq!(
+            page.iter()
+                .map(ScimResource::resource_type_rank)
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
     }
 
     #[tokio::test]

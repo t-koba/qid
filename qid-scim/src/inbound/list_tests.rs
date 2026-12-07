@@ -10,6 +10,7 @@ async fn response_omits_next_cursor_for_overflow_zero_count_and_past_end() {
             secret: "test-secret".to_string(),
             scope: "scope".to_string(),
             requested_count: count,
+            after: None,
         }
         .response(total, Vec::new());
         let bytes = response
@@ -25,6 +26,28 @@ async fn response_omits_next_cursor_for_overflow_zero_count_and_past_end() {
             "unexpected cursor for start={start}, count={count}, total={total}"
         );
     }
+}
+
+#[tokio::test]
+async fn root_response_without_resources_has_no_unusable_cursor() {
+    let response = Pagination {
+        start: 10,
+        count: 5,
+        requested_count: 5,
+        after: None,
+        secret: "test-secret".to_string(),
+        scope: "scope".to_string(),
+    }
+    .response_root(100, Vec::new(), None);
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("collect list response")
+        .to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("parse list response");
+    assert_eq!(body["itemsPerPage"], 0);
+    assert!(body.get("nextCursor").is_none());
 }
 
 #[test]
@@ -47,6 +70,21 @@ fn cursor_rejects_offset_without_representable_start_index() {
     assert!(decode_cursor(secret, &cursor, &scope).is_none());
 }
 
+#[test]
+fn root_cursor_round_trips_its_keyset_position() {
+    let secret = b"test-secret";
+    let scope = cursor_scope_fingerprint("Root", "corp", None, None);
+    let after = ScimResourceCursor {
+        id: "same-id".to_owned(),
+        type_rank: 2,
+    };
+    let cursor = encode_cursor_after(secret, 25, 5, &scope, &after).expect("encode cursor");
+    let state = decode_cursor(secret, &cursor, &scope).expect("decode cursor");
+    assert_eq!(state.start, 25);
+    assert_eq!(state.count, 5);
+    assert_eq!(state.after, Some(after));
+}
+
 #[tokio::test]
 async fn over_cap_index_cursor_repeats_the_requested_count() {
     let requested = MAX_LIST_RESULTS + 1;
@@ -54,10 +92,11 @@ async fn over_cap_index_cursor_repeats_the_requested_count() {
         start: 0,
         count: MAX_LIST_RESULTS,
         requested_count: requested,
+        after: None,
         secret: "test-secret".to_string(),
         scope: "scope".to_string(),
     }
-    .response(requested, Vec::new());
+    .response(requested, vec![serde_json::json!({"id": "first"})]);
     let bytes = response
         .into_body()
         .collect()

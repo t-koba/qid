@@ -1276,7 +1276,6 @@ impl ScimRepository for FileRepository {
         sort: ScimResourceSort,
         id_filter: Option<&str>,
         after: &ScimResourceCursor,
-        _offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimResource>)> {
         if after.type_rank > 3 {
@@ -1771,7 +1770,7 @@ mod aux_page_tests {
     }
 
     #[tokio::test]
-    async fn cross_resource_cursor_seeks_from_key_without_replaying_offset() {
+    async fn cross_resource_cursor_seeks_from_key_and_preserves_orders() {
         let (_file, repo) = TestFile::new().await;
         {
             let mut store = repo.store.write().await;
@@ -1811,14 +1810,7 @@ mod aux_page_tests {
             type_rank: 2,
         };
         let (total, page) = repo
-            .query_scim_resources_page_after(
-                &realm,
-                ScimResourceSort::Id,
-                None,
-                &after,
-                usize::MAX,
-                5,
-            )
+            .query_scim_resources_page_after(&realm, ScimResourceSort::Id, None, &after, 5)
             .await
             .unwrap();
         assert_eq!(total, 2048);
@@ -1845,7 +1837,6 @@ mod aux_page_tests {
                 ScimResourceSort::TypeThenId,
                 None,
                 &type_order_after,
-                usize::MAX,
                 3,
             )
             .await
@@ -1872,7 +1863,6 @@ mod aux_page_tests {
                 ScimResourceSort::TypeThenId,
                 Some("id-0510"),
                 &filtered_after,
-                usize::MAX,
                 10,
             )
             .await

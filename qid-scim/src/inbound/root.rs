@@ -54,6 +54,12 @@ pub(crate) async fn search_root<R: Repository>(
         Ok(filter) => filter,
         Err(error) => return super::scim_validation_error(error),
     };
+    let continuing = pagination.after.is_some();
+    let page_limit = if continuing && pagination.count > 0 {
+        pagination.count.saturating_add(1)
+    } else {
+        pagination.count
+    };
     let page_result = if let Some(after) = pagination.after.as_ref() {
         state
             .repo
@@ -62,8 +68,7 @@ pub(crate) async fn search_root<R: Repository>(
                 sort.order,
                 id_filter.as_deref(),
                 after,
-                pagination.start,
-                pagination.count,
+                page_limit,
             )
             .await
     } else {
@@ -78,10 +83,21 @@ pub(crate) async fn search_root<R: Repository>(
             )
             .await
     };
-    let (total, page) = match page_result {
+    let (total, mut page) = match page_result {
         Ok(result) => result,
         Err(error) => return super::scim_backend_error(error),
     };
+    let has_more = if continuing {
+        page.len() > pagination.count
+    } else {
+        pagination.count > 0
+            && page.len() == pagination.count
+            && pagination
+                .start
+                .checked_add(pagination.count)
+                .is_some_and(|next| next < total)
+    };
+    page.truncate(pagination.count);
     let after = page.last().map(|resource| ScimResourceCursor {
         id: resource.id().to_owned(),
         type_rank: resource.resource_type_rank(),
@@ -91,7 +107,7 @@ pub(crate) async fn search_root<R: Repository>(
         .into_iter()
         .map(|resource| render_root_resource(base, resource, protocol, &projection))
         .collect();
-    pagination.response_root(total, resources, after)
+    pagination.response_root(total, resources, after, has_more)
 }
 
 fn parse_id_filter(filter: Option<&str>) -> QidResult<Option<String>> {

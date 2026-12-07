@@ -38,7 +38,7 @@ async fn root_response_without_resources_has_no_unusable_cursor() {
         secret: "test-secret".to_string(),
         scope: "scope".to_string(),
     }
-    .response_root(100, Vec::new(), None);
+    .response_root(100, Vec::new(), None, false);
     let bytes = response
         .into_body()
         .collect()
@@ -48,6 +48,45 @@ async fn root_response_without_resources_has_no_unusable_cursor() {
     let body: serde_json::Value = serde_json::from_slice(&bytes).expect("parse list response");
     assert_eq!(body["itemsPerPage"], 0);
     assert!(body.get("nextCursor").is_none());
+}
+
+#[tokio::test]
+async fn root_cursor_lookahead_controls_continuation_after_total_shrinks() {
+    let after = ScimResourceCursor {
+        id: "d".to_owned(),
+        type_rank: 0,
+    };
+    let response = Pagination {
+        start: 2,
+        count: 2,
+        requested_count: 2,
+        after: Some(after.clone()),
+        secret: "test-secret".to_string(),
+        scope: "scope".to_string(),
+    }
+    .response_root(
+        3,
+        vec![
+            serde_json::json!({"id": "c"}),
+            serde_json::json!({"id": "d"}),
+        ],
+        Some(after.clone()),
+        true,
+    );
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("collect list response")
+        .to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("parse list response");
+    let cursor = body["nextCursor"]
+        .as_str()
+        .expect("remaining result cursor");
+    assert_eq!(
+        decode_cursor(b"test-secret", cursor, "scope").and_then(|state| state.after),
+        Some(after)
+    );
 }
 
 #[test]

@@ -430,7 +430,7 @@ impl Pagination {
     }
 
     pub(crate) fn response(self, total: usize, resources: Vec<Value>) -> Response {
-        self.response_inner(total, resources, false, None)
+        self.response_inner(total, resources, None)
     }
 
     pub(crate) fn response_root(
@@ -438,37 +438,40 @@ impl Pagination {
         total: usize,
         resources: Vec<Value>,
         after: Option<ScimResourceCursor>,
+        has_more: bool,
     ) -> Response {
-        self.response_inner(total, resources, true, after)
+        self.response_inner(total, resources, Some((after, has_more)))
     }
 
     fn response_inner(
         self,
         total: usize,
         resources: Vec<Value>,
-        root_cursor: bool,
-        after: Option<ScimResourceCursor>,
+        root_cursor: Option<(Option<ScimResourceCursor>, bool)>,
     ) -> Response {
         let has_resources = !resources.is_empty();
         let mut body = list_response_body(total, self.start, resources);
         let next = self.start.checked_add(self.count);
-        if has_resources
-            && self.count > 0
+        let has_more = root_cursor.as_ref().map_or_else(
+            || has_resources && next.is_some_and(|next| next < total),
+            |(_, has_more)| *has_more,
+        );
+        if self.count > 0
+            && has_more
             && let Some(next) = next
-            && next < total
         {
-            let encoded = match (root_cursor, after.as_ref()) {
-                (true, Some(after)) => encode_cursor_after(
+            let encoded = match root_cursor.as_ref() {
+                Some((Some(after), _)) => encode_cursor_after(
                     self.secret.as_bytes(),
                     next,
                     self.requested_count,
                     &self.scope,
                     after,
                 ),
-                (true, None) => Err(qid_core::error::QidError::Internal {
+                Some((None, _)) => Err(qid_core::error::QidError::Internal {
                     message: "cross-resource page is missing its cursor key".into(),
                 }),
-                (false, _) => encode_cursor(
+                None => encode_cursor(
                     self.secret.as_bytes(),
                     next,
                     self.requested_count,

@@ -1036,24 +1036,17 @@ pub trait ScimRepository: Send + Sync + 'static {
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimResource>)>;
 
-    /// Continue a cross-resource page after `after`. The `offset` is the
-    /// zero-based logical offset retained in the response cursor (reported as
-    /// `startIndex = offset + 1`). Backends may use `after` for an indexed
-    /// keyset seek instead of
-    /// replaying all preceding rows.
+    /// Continue a cross-resource page strictly after `after`. The logical
+    /// HTTP offset is intentionally not part of this storage query; it remains
+    /// in the response cursor only for `startIndex` reporting.
     async fn query_scim_resources_page_after(
         &self,
         realm_id: &RealmId,
         sort: ScimResourceSort,
         id_filter: Option<&str>,
         after: &ScimResourceCursor,
-        offset: usize,
         limit: usize,
-    ) -> QidResult<(usize, Vec<ScimResource>)> {
-        let _ = after;
-        self.query_scim_resources_page(realm_id, sort, id_filter, offset, limit)
-            .await
-    }
+    ) -> QidResult<(usize, Vec<ScimResource>)>;
 }
 
 #[async_trait]

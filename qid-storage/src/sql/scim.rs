@@ -6,7 +6,8 @@ use super::*;
 use crate::{
     ScimCreate, ScimCreateError, ScimCustomFilter, ScimEnterpriseAttribute, ScimGroupAttribute,
     ScimGroupFilter, ScimGroupSort, ScimListFilter, ScimMutation, ScimMutationResult, ScimMutator,
-    ScimResource, ScimResourceSort, ScimSubstring, ScimUserAttribute, ScimUserFilter, ScimUserSort,
+    ScimResource, ScimResourceCursor, ScimResourceSort, ScimSubstring, ScimUserAttribute,
+    ScimUserFilter, ScimUserSort,
     scim_filter::{
         caseless_equality_key, caseless_sort_key, complex_values, filter_keys, numeric_bounds,
         string_key, substring_keys, value_shape,
@@ -60,6 +61,93 @@ where
         );
     }
     Ok(rows)
+}
+
+async fn scim_resources_for_keys(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    realm: &str,
+    keys: Vec<(String, i64)>,
+) -> QidResult<Vec<ScimResource>> {
+    let mut user_ids = Vec::new();
+    let mut group_ids = Vec::new();
+    let mut device_ids = Vec::new();
+    let mut subscription_ids = Vec::new();
+    for (id, rank) in &keys {
+        match rank {
+            0 => user_ids.push(id.clone()),
+            1 => group_ids.push(id.clone()),
+            2 => device_ids.push(id.clone()),
+            _ => subscription_ids.push(id.clone()),
+        }
+    }
+    let mut users: std::collections::HashMap<String, ScimUser> =
+        scim_rows_for_ids::<ScimUserRow>(tx, "scim_users", realm, &user_ids)
+            .await?
+            .into_iter()
+            .map(|row| {
+                let user: ScimUser = row.into();
+                (user.id.clone(), user)
+            })
+            .collect();
+    let mut groups: std::collections::HashMap<String, ScimGroup> =
+        scim_rows_for_ids::<ScimGroupRow>(tx, "scim_groups", realm, &group_ids)
+            .await?
+            .into_iter()
+            .map(|row| {
+                let group: ScimGroup = row.into();
+                (group.id.clone(), group)
+            })
+            .collect();
+    let mut devices: std::collections::HashMap<String, ScimDeviceRecord> =
+        scim_rows_for_ids::<ScimDeviceRow>(tx, "scim_devices", realm, &device_ids)
+            .await?
+            .into_iter()
+            .map(|row| {
+                let id = row.id.clone();
+                (id, row.into())
+            })
+            .collect();
+    let mut subscriptions: std::collections::HashMap<String, ScimEventSubscriptionRecord> =
+        scim_rows_for_ids::<ScimEventSubscriptionRow>(
+            tx,
+            "scim_event_subscriptions",
+            realm,
+            &subscription_ids,
+        )
+        .await?
+        .into_iter()
+        .map(|row| {
+            let id = row.id.clone();
+            (id, row.into())
+        })
+        .collect();
+    keys.into_iter()
+        .map(|(id, rank)| {
+            match rank {
+                0 => users.remove(&id).map(ScimResource::User),
+                1 => groups.remove(&id).map(ScimResource::Group),
+                2 => devices.remove(&id).map(ScimResource::Device),
+                _ => subscriptions
+                    .remove(&id)
+                    .map(ScimResource::EventSubscription),
+            }
+            .ok_or_else(|| QidError::Internal {
+                message: "SCIM row disappeared from same-view page query".into(),
+            })
+        })
+        .collect()
+}
+
+fn scim_resource_key_after(
+    id: &str,
+    rank: u8,
+    sort: ScimResourceSort,
+    after: &ScimResourceCursor,
+) -> bool {
+    match sort {
+        ScimResourceSort::TypeThenId => (rank, id) > (after.type_rank, after.id.as_str()),
+        ScimResourceSort::Id => (id, rank) > (after.id.as_str(), after.type_rank),
+    }
 }
 
 // User/group row updates can violate only the realm-scoped name constraint;
@@ -1782,74 +1870,7 @@ impl ScimRepository for SqlRepository {
                 .await
                 .map_err(storage_to_qid_error)?
             };
-            let mut user_ids = Vec::new();
-            let mut group_ids = Vec::new();
-            let mut device_ids = Vec::new();
-            let mut subscription_ids = Vec::new();
-            for (id, rank) in &keys {
-                match rank {
-                    0 => user_ids.push(id.clone()),
-                    1 => group_ids.push(id.clone()),
-                    2 => device_ids.push(id.clone()),
-                    _ => subscription_ids.push(id.clone()),
-                }
-            }
-            let mut users: std::collections::HashMap<String, ScimUser> =
-                scim_rows_for_ids::<ScimUserRow>(&mut tx, "scim_users", realm, &user_ids)
-                    .await?
-                    .into_iter()
-                    .map(|row| {
-                        let user: ScimUser = row.into();
-                        (user.id.clone(), user)
-                    })
-                    .collect();
-            let mut groups: std::collections::HashMap<String, ScimGroup> =
-                scim_rows_for_ids::<ScimGroupRow>(&mut tx, "scim_groups", realm, &group_ids)
-                    .await?
-                    .into_iter()
-                    .map(|row| {
-                        let group: ScimGroup = row.into();
-                        (group.id.clone(), group)
-                    })
-                    .collect();
-            let mut devices: std::collections::HashMap<String, ScimDeviceRecord> =
-                scim_rows_for_ids::<ScimDeviceRow>(&mut tx, "scim_devices", realm, &device_ids)
-                    .await?
-                    .into_iter()
-                    .map(|row| {
-                        let id = row.id.clone();
-                        (id, row.into())
-                    })
-                    .collect();
-            let mut subscriptions: std::collections::HashMap<String, ScimEventSubscriptionRecord> =
-                scim_rows_for_ids::<ScimEventSubscriptionRow>(
-                    &mut tx,
-                    "scim_event_subscriptions",
-                    realm,
-                    &subscription_ids,
-                )
-                .await?
-                .into_iter()
-                .map(|row| {
-                    let id = row.id.clone();
-                    (id, row.into())
-                })
-                .collect();
-            let mut page = Vec::with_capacity(keys.len());
-            for (id, rank) in keys {
-                let resource = match rank {
-                    0 => users.remove(&id).map(ScimResource::User),
-                    1 => groups.remove(&id).map(ScimResource::Group),
-                    2 => devices.remove(&id).map(ScimResource::Device),
-                    _ => subscriptions
-                        .remove(&id)
-                        .map(ScimResource::EventSubscription),
-                }
-                .ok_or_else(|| QidError::Internal {
-                    message: "SCIM row disappeared from same-view page query".into(),
-                })?;
-                page.push(resource);
-            }
+            let page = scim_resources_for_keys(&mut tx, realm, keys).await?;
             tx.commit().await.map_err(storage_to_qid_error)?;
             return Ok((total, page));
         }
@@ -2058,6 +2079,133 @@ impl ScimRepository for SqlRepository {
                     .map(|row| ScimResource::EventSubscription(row.into())),
             );
         }
+        tx.commit().await.map_err(storage_to_qid_error)?;
+        Ok((total, page))
+    }
+
+    async fn query_scim_resources_page_after(
+        &self,
+        realm_id: &RealmId,
+        sort: ScimResourceSort,
+        id_filter: Option<&str>,
+        after: &ScimResourceCursor,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimResource>)> {
+        if after.type_rank > 3 {
+            return Err(QidError::BadRequest {
+                message: "invalid cross-resource cursor key".into(),
+            });
+        }
+        if let Some(target) = id_filter {
+            // Exact ID filters can match no more than four resources; fetch
+            // that fixed-size set and apply the same cursor tuple locally.
+            let (total, resources) = self
+                .query_scim_resources_page(realm_id, sort, Some(target), 0, 4)
+                .await?;
+            let page = resources
+                .into_iter()
+                .filter(|resource| {
+                    scim_resource_key_after(
+                        resource.id(),
+                        resource.resource_type_rank(),
+                        sort,
+                        after,
+                    )
+                })
+                .take(limit)
+                .collect();
+            return Ok((total, page));
+        }
+
+        // Count and cursor page share one read snapshot; the seek query loads
+        // only the requested keys plus the caller's bounded lookahead row.
+        let mut tx = self
+            .pool
+            .begin_with(match self.database_kind {
+                SqlDatabaseKind::Sqlite => "BEGIN",
+                SqlDatabaseKind::Postgres => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            })
+            .await
+            .map_err(storage_to_qid_error)?;
+        let realm = realm_id.as_str();
+        let (user_total,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM scim_users WHERE realm_id = $1")
+                .bind(realm)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(storage_to_qid_error)?;
+        let (group_total,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM scim_groups WHERE realm_id = $1")
+                .bind(realm)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(storage_to_qid_error)?;
+        let (device_total,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM scim_devices WHERE realm_id = $1")
+                .bind(realm)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(storage_to_qid_error)?;
+        let (subscription_total,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM scim_event_subscriptions WHERE realm_id = $1")
+                .bind(realm)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(storage_to_qid_error)?;
+        let total = [user_total, group_total, device_total, subscription_total]
+            .into_iter()
+            .map(|count| count.max(0) as usize)
+            .fold(0usize, usize::saturating_add);
+        if limit == 0 {
+            tx.commit().await.map_err(storage_to_qid_error)?;
+            return Ok((total, Vec::new()));
+        }
+
+        let id_collation = self.scim_id_collation();
+        let sources = [
+            ("scim_users", 0u8),
+            ("scim_groups", 1),
+            ("scim_devices", 2),
+            ("scim_event_subscriptions", 3),
+        ];
+        let mut selects = Vec::with_capacity(sources.len());
+        for (table, rank) in sources {
+            let condition = match sort {
+                ScimResourceSort::TypeThenId if rank < after.type_rank => continue,
+                ScimResourceSort::TypeThenId if rank == after.type_rank => {
+                    format!(" AND id COLLATE {id_collation} > $2 COLLATE {id_collation}")
+                }
+                ScimResourceSort::TypeThenId => String::new(),
+                ScimResourceSort::Id if rank > after.type_rank => {
+                    format!(" AND id COLLATE {id_collation} >= $2 COLLATE {id_collation}")
+                }
+                ScimResourceSort::Id => {
+                    format!(" AND id COLLATE {id_collation} > $2 COLLATE {id_collation}")
+                }
+            };
+            selects.push(format!(
+                "SELECT id, {rank} AS resource_type_rank FROM {table} WHERE realm_id = $1{condition}"
+            ));
+        }
+        let order_by = match sort {
+            ScimResourceSort::TypeThenId => {
+                format!("resource_type_rank ASC, id COLLATE {id_collation} ASC")
+            }
+            ScimResourceSort::Id => {
+                format!("id COLLATE {id_collation} ASC, resource_type_rank ASC")
+            }
+        };
+        let keys: Vec<(String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT id, resource_type_rank FROM ({}) ORDER BY {order_by} LIMIT $3",
+            selects.join(" UNION ALL "),
+        )))
+        .bind(realm)
+        .bind(&after.id)
+        .bind(page_bound(limit))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(storage_to_qid_error)?;
+        let page = scim_resources_for_keys(&mut tx, realm, keys).await?;
         tx.commit().await.map_err(storage_to_qid_error)?;
         Ok((total, page))
     }

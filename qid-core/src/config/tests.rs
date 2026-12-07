@@ -3714,7 +3714,7 @@ fn federation_jwks_fetch_defaults_match_documented_policy() {
 }
 
 #[test]
-fn federation_jwks_fetch_rejects_out_of_range_values() {
+fn federation_jwks_fetch_rejects_invalid_values() {
     for (mutate, expected) in [
         (
             (Box::new(|fetch: &mut FederationJwksFetchConfig| fetch.timeout_seconds = 0)
@@ -3745,12 +3745,7 @@ fn federation_jwks_fetch_rejects_out_of_range_values() {
         (
             (Box::new(|fetch: &mut FederationJwksFetchConfig| fetch.refresh_cooldown_seconds = 0)
                 as Box<dyn Fn(&mut FederationJwksFetchConfig)>),
-            "refresh_cooldown_seconds must be 1..=300",
-        ),
-        (
-            (Box::new(|fetch: &mut FederationJwksFetchConfig| fetch.refresh_cooldown_seconds = 301)
-                as Box<dyn Fn(&mut FederationJwksFetchConfig)>),
-            "refresh_cooldown_seconds must be 1..=300",
+            "refresh_cooldown_seconds must be greater than zero",
         ),
     ] {
         let mut config = minimal_config();
@@ -3790,8 +3785,10 @@ fn federation_jwks_fetch_rejects_out_of_range_values() {
         .protocols
         .federation
         .jwks_fetch
-        .refresh_cooldown_seconds = 300;
-    boundary.validate().expect("boundary values are accepted");
+        .refresh_cooldown_seconds = 600;
+    boundary
+        .validate()
+        .expect("operator-selected cooldowns longer than five minutes are accepted");
 
     // Unknown keys stay rejected.
     assert!(

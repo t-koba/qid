@@ -857,7 +857,7 @@ Remote fetching is configured per realm under
 | `timeout_seconds` | `30` | `1..=60` | HTTP fetch timeout per attempt. |
 | `max_response_bytes` | `1048576` (1 MiB) | `1..=16777216` (16 MiB) | Bound applied while streaming the response body. |
 | `cache_ttl_seconds` | `300` | `0..=86400` | TTL for the fetched set in the shared cache; `0` disables caching. |
-| `refresh_cooldown_seconds` | `30` | `1..=300` | Minimum interval between forced refreshes when a cached set misses the token `kid`. |
+| `refresh_cooldown_seconds` | `30` | positive `u64` seconds | Minimum interval between forced refreshes when a cached set misses the token `kid`. |
 
 Omitting `jwks_fetch` keeps all four defaults; unknown keys are rejected, and
 out-of-range values fail realm validation. Both OIDC (`/federation/:realm/oidc/callback`)

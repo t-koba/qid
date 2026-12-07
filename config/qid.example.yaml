@@ -143,7 +143,7 @@ realms:
         #   timeout_seconds: 30 # Range 1..60.
         #   max_response_bytes: 1048576 # Range 1..16777216; bound while streaming.
         #   cache_ttl_seconds: 300 # Range 0..86400; 0 disables shared-cache storage.
-        #   refresh_cooldown_seconds: 30 # Range 1..300; bounds refreshes on cached kid misses.
+        #   refresh_cooldown_seconds: 30 # Positive seconds; bounds refreshes on cached kid misses.
     authentication:
       email_magic_link:
         enabled: false # Standalone primary auth, not MFA. Requires notification + HTTPS.

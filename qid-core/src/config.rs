@@ -1875,13 +1875,10 @@ impl RealmConfig {
                 ),
             });
         }
-        if fetch.refresh_cooldown_seconds == 0
-            || fetch.refresh_cooldown_seconds
-                > crate::config::protocol::MAX_FEDERATION_JWKS_FETCH_REFRESH_COOLDOWN_SECONDS
-        {
+        if fetch.refresh_cooldown_seconds == 0 {
             return Err(QidError::Config {
                 message: format!(
-                    "realm {} federation.jwks_fetch.refresh_cooldown_seconds must be 1..=300",
+                    "realm {} federation.jwks_fetch.refresh_cooldown_seconds must be greater than zero",
                     self.id
                 ),
             });

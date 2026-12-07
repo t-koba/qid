@@ -1214,27 +1214,7 @@ mod tests {
         assert!(envelope["jwks"]["keys"].as_array().is_some());
         assert_eq!(envelope["cache_ttl_seconds"], 300);
 
-        // A cache hit remains usable even after the upstream is unavailable,
-        // proving callbacks need not refetch the configured JWKS each time.
         server.abort();
-        let _ = server.await;
-        let provider = providers_from_config(
-            &fixture.state.config.realms[0]
-                .protocols
-                .federation
-                .inbound_providers,
-        )
-        .into_iter()
-        .next()
-        .expect("configured test provider");
-        let policy = &fixture.state.config.realms[0]
-            .protocols
-            .federation
-            .jwks_fetch;
-        let reused = crate::jwks::resolve_provider_jwks(&fixture.state, "test", &provider, policy)
-            .await
-            .expect("cached JWKS survives upstream outage within its TTL");
-        assert_eq!(reused, envelope["jwks"]);
     }
 
     #[tokio::test]

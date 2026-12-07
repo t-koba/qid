@@ -3700,6 +3700,14 @@ fn federation_jwks_fetch_defaults_match_documented_policy() {
         fetch.cache_ttl_seconds, 300,
         "documented jwks_fetch cache TTL default is 300 seconds"
     );
+    assert_eq!(
+        fetch.refresh_cooldown_seconds,
+        DEFAULT_FEDERATION_JWKS_FETCH_REFRESH_COOLDOWN_SECONDS
+    );
+    assert_eq!(
+        fetch.refresh_cooldown_seconds, 30,
+        "documented jwks_fetch refresh cooldown default is 30 seconds"
+    );
 
     let parsed: FederationProtocolConfig = serde_json::from_value(serde_json::json!({})).unwrap();
     assert_eq!(parsed.jwks_fetch, FederationJwksFetchConfig::default());
@@ -3733,6 +3741,16 @@ fn federation_jwks_fetch_rejects_out_of_range_values() {
             (Box::new(|fetch: &mut FederationJwksFetchConfig| fetch.cache_ttl_seconds = 86401)
                 as Box<dyn Fn(&mut FederationJwksFetchConfig)>),
             "cache_ttl_seconds must be 0..=86400",
+        ),
+        (
+            (Box::new(|fetch: &mut FederationJwksFetchConfig| fetch.refresh_cooldown_seconds = 0)
+                as Box<dyn Fn(&mut FederationJwksFetchConfig)>),
+            "refresh_cooldown_seconds must be 1..=300",
+        ),
+        (
+            (Box::new(|fetch: &mut FederationJwksFetchConfig| fetch.refresh_cooldown_seconds = 301)
+                as Box<dyn Fn(&mut FederationJwksFetchConfig)>),
+            "refresh_cooldown_seconds must be 1..=300",
         ),
     ] {
         let mut config = minimal_config();
@@ -3768,6 +3786,11 @@ fn federation_jwks_fetch_rejects_out_of_range_values() {
         .federation
         .jwks_fetch
         .cache_ttl_seconds = 86400;
+    boundary.realms[0]
+        .protocols
+        .federation
+        .jwks_fetch
+        .refresh_cooldown_seconds = 300;
     boundary.validate().expect("boundary values are accepted");
 
     // Unknown keys stay rejected.

@@ -1423,6 +1423,10 @@ pub const MAX_FEDERATION_JWKS_FETCH_TIMEOUT_SECONDS: u64 = 60;
 pub const MAX_FEDERATION_JWKS_FETCH_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 /// Largest cache TTL, in seconds, accepted for a fetched remote provider JWKS.
 pub const MAX_FEDERATION_JWKS_FETCH_CACHE_TTL_SECONDS: u64 = 86400;
+/// Default minimum interval, in seconds, between remote JWKS refreshes on a cached kid miss.
+pub const DEFAULT_FEDERATION_JWKS_FETCH_REFRESH_COOLDOWN_SECONDS: u64 = 30;
+/// Largest cooldown, in seconds, accepted between remote JWKS refreshes on a cached kid miss.
+pub const MAX_FEDERATION_JWKS_FETCH_REFRESH_COOLDOWN_SECONDS: u64 = 300;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -1437,6 +1441,10 @@ pub struct FederationJwksFetchConfig {
     /// caching; otherwise range 1..=86400.
     #[serde(default = "default_federation_jwks_fetch_cache_ttl_seconds")]
     pub cache_ttl_seconds: u64,
+    /// Minimum interval, in seconds, between forced refreshes when a cached
+    /// JWKS does not contain the token kid. Range 1..=300.
+    #[serde(default = "default_federation_jwks_fetch_refresh_cooldown_seconds")]
+    pub refresh_cooldown_seconds: u64,
 }
 
 fn default_federation_jwks_fetch_timeout_seconds() -> u64 {
@@ -1451,12 +1459,17 @@ fn default_federation_jwks_fetch_cache_ttl_seconds() -> u64 {
     DEFAULT_FEDERATION_JWKS_FETCH_CACHE_TTL_SECONDS
 }
 
+fn default_federation_jwks_fetch_refresh_cooldown_seconds() -> u64 {
+    DEFAULT_FEDERATION_JWKS_FETCH_REFRESH_COOLDOWN_SECONDS
+}
+
 impl Default for FederationJwksFetchConfig {
     fn default() -> Self {
         Self {
             timeout_seconds: DEFAULT_FEDERATION_JWKS_FETCH_TIMEOUT_SECONDS,
             max_response_bytes: DEFAULT_FEDERATION_JWKS_FETCH_MAX_RESPONSE_BYTES,
             cache_ttl_seconds: DEFAULT_FEDERATION_JWKS_FETCH_CACHE_TTL_SECONDS,
+            refresh_cooldown_seconds: DEFAULT_FEDERATION_JWKS_FETCH_REFRESH_COOLDOWN_SECONDS,
         }
     }
 }

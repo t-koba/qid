@@ -4,8 +4,10 @@
 //! fetch happens only when an ID token is present and inline JWKS is absent.
 //! Fetched sets are cached in `SharedState.shared_cache` keyed by
 //! realm/provider; each cached value is bound to a digest of the configured
-//! `jwks_uri` so a URL change cannot reuse stale keys. A `cache_ttl_seconds`
-//! of zero disables caching.
+//! `jwks_uri` so a URL change cannot reuse stale keys. On a cached `kid` miss,
+//! an atomic shared-cache cooldown permits one forced refresh before failing
+//! closed; `cache_ttl_seconds` of zero disables caching and misses never use a
+//! refresh cooldown because each callback already fetches the current set.
 
 use qid_core::{QidError, state::SharedState, web::parse_strict_json_value};
 use qid_storage::prelude::*;
@@ -14,10 +16,12 @@ use std::time::Duration;
 use crate::broker::{
     InboundIdentityProvider, extract_oidc_subject, verify_inbound_idp_token_with_jwks,
 };
-use crate::coded_error;
+use crate::{coded_error, federation_error_code};
 
 /// Namespace for cached remote JWKS values in the shared cache.
 const JWKS_CACHE_NAMESPACE: &str = "federation-jwks:";
+/// Namespace for atomically throttling forced remote JWKS refreshes.
+const JWKS_REFRESH_NAMESPACE: &str = "federation-jwks-refresh:";
 
 fn jwks_error(code: &str, message: impl Into<String>) -> QidError {
     coded_error(code, message)
@@ -26,6 +30,15 @@ fn jwks_error(code: &str, message: impl Into<String>) -> QidError {
 /// Cache key for a realm/provider remote JWKS.
 pub(crate) fn jwks_cache_key(realm_id: &str, provider_id: &str) -> String {
     format!("{JWKS_CACHE_NAMESPACE}{realm_id}:{provider_id}")
+}
+
+fn jwks_refresh_key(
+    realm_id: &str,
+    provider_id: &str,
+    uri_digest: &str,
+    cooldown_seconds: u64,
+) -> String {
+    format!("{JWKS_REFRESH_NAMESPACE}{realm_id}:{provider_id}:{uri_digest}:{cooldown_seconds}")
 }
 
 /// Digest binding a cached JWKS value to the `jwks_uri` it was fetched from.
@@ -155,17 +168,47 @@ pub(crate) async fn fetch_remote_jwks(
     Ok(value)
 }
 
-/// Resolve the JWKS for a provider: inline `jwks` wins, otherwise fetch the
-/// configured `jwks_uri` (with shared-cache TTL). Callers fetch only when an
-/// ID token is present and inline JWKS is absent.
-pub(crate) async fn resolve_provider_jwks<R: Repository>(
+struct ResolvedJwks {
+    value: serde_json::Value,
+    from_cache: bool,
+}
+
+fn cache_remote_jwks<R: Repository>(
+    state: &SharedState<R>,
+    cache_key: &str,
+    uri_digest: &str,
+    fetch: &qid_core::config::FederationJwksFetchConfig,
+    jwks: &serde_json::Value,
+) {
+    if fetch.cache_ttl_seconds == 0 {
+        return;
+    }
+    let envelope = serde_json::json!({
+        "uri_digest": uri_digest,
+        "cache_ttl_seconds": fetch.cache_ttl_seconds,
+        "jwks": jwks
+    });
+    if let Ok(bytes) = serde_json::to_vec(&envelope) {
+        state
+            .shared_cache
+            .set(cache_key, bytes, fetch.cache_ttl_seconds);
+    }
+}
+
+/// Resolve the JWKS for a provider and retain whether the keys came from the
+/// cache, so a stale set can be refreshed only after the verifier reports a kid
+/// miss. Inline `jwks` always wins; callers resolve keys only for an ID token.
+async fn resolve_provider_jwks_with_source<R: Repository>(
     state: &SharedState<R>,
     realm_id: &str,
     provider: &InboundIdentityProvider,
     fetch: &qid_core::config::FederationJwksFetchConfig,
-) -> Result<serde_json::Value, QidError> {
+) -> Result<ResolvedJwks, QidError> {
     if let Some(inline) = provider.jwks.as_ref() {
-        return Ok(inline.clone());
+        return Ok(ResolvedJwks {
+            value: inline.clone(),
+            from_cache: false,
+        });
     }
     let jwks_uri = provider.jwks_uri.as_deref().ok_or_else(|| {
         jwks_error(
@@ -193,20 +236,58 @@ pub(crate) async fn resolve_provider_jwks<R: Repository>(
         && let Some(jwks) = envelope.get("jwks")
         && jwks.get("keys").and_then(|v| v.as_array()).is_some()
     {
-        return Ok(jwks.clone());
+        return Ok(ResolvedJwks {
+            value: jwks.clone(),
+            from_cache: true,
+        });
     }
     let jwks = fetch_remote_jwks(jwks_uri, fetch.timeout_seconds, fetch.max_response_bytes).await?;
-    if fetch.cache_ttl_seconds > 0 {
-        let envelope = serde_json::json!({
-            "uri_digest": digest,
-            "cache_ttl_seconds": fetch.cache_ttl_seconds,
-            "jwks": jwks
-        });
-        if let Ok(bytes) = serde_json::to_vec(&envelope) {
-            state.shared_cache.set(&key, bytes, fetch.cache_ttl_seconds);
-        }
+    cache_remote_jwks(state, &key, &digest, fetch, &jwks);
+    Ok(ResolvedJwks {
+        value: jwks,
+        from_cache: false,
+    })
+}
+
+async fn refresh_provider_jwks_on_kid_miss<R: Repository>(
+    state: &SharedState<R>,
+    realm_id: &str,
+    provider: &InboundIdentityProvider,
+    fetch: &qid_core::config::FederationJwksFetchConfig,
+) -> Result<Option<serde_json::Value>, QidError> {
+    let jwks_uri = provider.jwks_uri.as_deref().ok_or_else(|| {
+        jwks_error(
+            "missing_jwks",
+            "provider has neither inline jwks nor jwks_uri",
+        )
+    })?;
+    let digest = jwks_uri_digest(jwks_uri);
+    let refresh_key = jwks_refresh_key(
+        realm_id,
+        &provider.id,
+        &digest,
+        fetch.refresh_cooldown_seconds,
+    );
+    let may_refresh = state
+        .shared_cache
+        .set_if_absent(
+            &refresh_key,
+            b"refresh".to_vec(),
+            fetch.refresh_cooldown_seconds,
+        )
+        .map_err(|_| {
+            jwks_error(
+                "jwks_refresh_failed",
+                "JWKS refresh cooldown is unavailable",
+            )
+        })?;
+    if !may_refresh {
+        return Ok(None);
     }
-    Ok(jwks)
+    let jwks = fetch_remote_jwks(jwks_uri, fetch.timeout_seconds, fetch.max_response_bytes).await?;
+    let cache_key = jwks_cache_key(realm_id, &provider.id);
+    cache_remote_jwks(state, &cache_key, &digest, fetch, &jwks);
+    Ok(Some(jwks))
 }
 
 /// Shared async ID-token resolution/verification for the OIDC and social
@@ -231,14 +312,29 @@ pub(crate) async fn verify_id_token_for_provider<R: Repository>(
             expected_audience,
         );
     }
-    let jwks = resolve_provider_jwks(state, realm_id, provider, fetch).await?;
-    verify_inbound_idp_token_with_jwks(
+    let resolved = resolve_provider_jwks_with_source(state, realm_id, provider, fetch).await?;
+    match verify_inbound_idp_token_with_jwks(
         id_token,
-        &jwks,
+        &resolved.value,
         &provider.trusted_audiences,
         &provider.issuer,
         expected_audience,
-    )
+    ) {
+        Ok(claims) => Ok(claims),
+        Err(error) if resolved.from_cache && federation_error_code(&error) == "key_not_found" => {
+            match refresh_provider_jwks_on_kid_miss(state, realm_id, provider, fetch).await? {
+                Some(refreshed) => verify_inbound_idp_token_with_jwks(
+                    id_token,
+                    &refreshed,
+                    &provider.trusted_audiences,
+                    &provider.issuer,
+                    expected_audience,
+                ),
+                None => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Build [`crate::ExternalIdentityClaims`] from already-verified ID-token
@@ -296,6 +392,76 @@ mod tests {
                 "must reject jwks_uri: {bad}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cached_jwks_refreshes_once_on_kid_miss_and_throttles_repeats() {
+        use crate::routes::transaction::test_support as tx_test;
+        use std::sync::atomic::Ordering;
+
+        let (base_url, server, rotate, requests, rotated_private, unknown_private) =
+            tx_test::rotating_remote_jwks_stub().await;
+        let fixture = tx_test::fixture_with_remote_jwks("corp-oidc", "oidc", &base_url).await;
+        let realm = &fixture.state.config.realms[0];
+        let realm_id = realm.id.clone();
+        let fetch = realm.protocols.federation.jwks_fetch.clone();
+        let provider =
+            crate::routes::providers_from_config(&realm.protocols.federation.inbound_providers)
+                .into_iter()
+                .next()
+                .expect("configured provider");
+        let audience = provider.client_id.clone().expect("client id");
+
+        let old = resolve_provider_jwks_with_source(&fixture.state, &realm_id, &provider, &fetch)
+            .await
+            .expect("initial JWKS fetch");
+        assert_eq!(old.value["keys"][0]["kid"], "rotation-old");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        rotate.store(true, Ordering::SeqCst);
+        let rotated_token = tx_test::loopback_id_token(&rotated_private, "rotation-new");
+        let claims = verify_id_token_for_provider(
+            &fixture.state,
+            &realm_id,
+            &provider,
+            &rotated_token,
+            &audience,
+            &fetch,
+        )
+        .await
+        .expect("unknown kid should refresh and verify");
+        assert_eq!(claims["sub"], tx_test::LOOPBACK_ID_TOKEN_SUB);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+        let unknown_token = tx_test::loopback_id_token(&unknown_private, "rotation-unknown");
+        let error = verify_id_token_for_provider(
+            &fixture.state,
+            &realm_id,
+            &provider,
+            &unknown_token,
+            &audience,
+            &fetch,
+        )
+        .await
+        .expect_err("unknown key still fails closed");
+        assert_eq!(crate::federation_error_code(&error), "key_not_found");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            2,
+            "the per-provider cooldown bounds repeated unknown-kid refreshes"
+        );
+
+        // A still-fresh cached set remains available after the provider goes
+        // offline, without issuing another upstream request.
+        server.abort();
+        let _ = server.await;
+        let reused =
+            resolve_provider_jwks_with_source(&fixture.state, &realm_id, &provider, &fetch)
+                .await
+                .expect("cached JWKS survives upstream outage within its TTL");
+        assert!(reused.from_cache);
+        assert_eq!(reused.value["keys"][0]["kid"], "rotation-new");
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
     }
 
     #[test]

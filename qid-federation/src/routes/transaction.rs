@@ -268,7 +268,13 @@ pub(crate) mod test_support {
     use qid_core::{tenant::RealmId, test_helpers};
     use qid_crypto::LocalSigner;
     use qid_storage::FileRepository;
-    use std::{path::PathBuf, sync::Mutex};
+    use std::{
+        path::PathBuf,
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+    };
 
     #[derive(serde::Deserialize)]
     pub(crate) struct TokenRequestForm {
@@ -399,7 +405,7 @@ pub(crate) mod test_support {
     pub(crate) const LOOPBACK_ID_TOKEN_ISSUER: &str = "https://provider.example.com";
     pub(crate) const LOOPBACK_ID_TOKEN_AUDIENCE: &str = "qid-broker-client";
 
-    fn loopback_id_token(private_pem: &str, kid: &str) -> String {
+    pub(crate) fn loopback_id_token(private_pem: &str, kid: &str) -> String {
         let now = qid_core::util::now_seconds() as usize;
         let claims = serde_json::json!({
             "iss": LOOPBACK_ID_TOKEN_ISSUER,
@@ -530,6 +536,75 @@ pub(crate) mod test_support {
             let _ = axum::serve(listener, app).await;
         });
         (format!("http://{address}"), handle)
+    }
+
+    /// Remote JWKS stub that changes from key A to key B when `rotate` is set.
+    /// It records request count so tests can prove refreshes are throttled.
+    pub(crate) async fn rotating_remote_jwks_stub() -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        Arc<AtomicBool>,
+        Arc<AtomicUsize>,
+        String,
+        String,
+    ) {
+        use axum::http::{StatusCode, header};
+
+        let old_pair =
+            qid_crypto::jwk::generate_es256("rotation-old").expect("old loopback ES256 key");
+        let rotated_pair =
+            qid_crypto::jwk::generate_es256("rotation-new").expect("rotated loopback ES256 key");
+        let unknown_pair = qid_crypto::jwk::generate_es256("rotation-unknown")
+            .expect("unknown loopback ES256 key");
+        let old_jwks = serde_json::json!({
+            "keys": [serde_json::to_value(&old_pair.public_jwk).expect("old JWK json")]
+        });
+        let rotated_jwks = serde_json::json!({
+            "keys": [serde_json::to_value(&rotated_pair.public_jwk).expect("rotated JWK json")]
+        });
+        let rotate = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/jwks",
+            axum::routing::get({
+                let rotate = Arc::clone(&rotate);
+                let requests = Arc::clone(&requests);
+                move || {
+                    let rotate = Arc::clone(&rotate);
+                    let requests = Arc::clone(&requests);
+                    let old_jwks = old_jwks.clone();
+                    let rotated_jwks = rotated_jwks.clone();
+                    async move {
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        let jwks = if rotate.load(Ordering::SeqCst) {
+                            rotated_jwks
+                        } else {
+                            old_jwks
+                        };
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            serde_json::to_vec(&jwks).expect("JWKS bytes"),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("stub listener");
+        let address = listener.local_addr().expect("stub address");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (
+            format!("http://{address}"),
+            handle,
+            rotate,
+            requests,
+            rotated_pair.private_pem,
+            unknown_pair.private_pem,
+        )
     }
 
     /// Loopback IdP with a remote JWKS endpoint: the token endpoint mints the

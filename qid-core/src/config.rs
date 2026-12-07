@@ -1875,6 +1875,17 @@ impl RealmConfig {
                 ),
             });
         }
+        if fetch.refresh_cooldown_seconds == 0
+            || fetch.refresh_cooldown_seconds
+                > crate::config::protocol::MAX_FEDERATION_JWKS_FETCH_REFRESH_COOLDOWN_SECONDS
+        {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {} federation.jwks_fetch.refresh_cooldown_seconds must be 1..=300",
+                    self.id
+                ),
+            });
+        }
         for provider in &self.protocols.federation.inbound_providers {
             if !is_stable_provider_id(&provider.id) {
                 return Err(QidError::Config {

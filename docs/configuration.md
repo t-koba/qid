@@ -857,8 +857,9 @@ Remote fetching is configured per realm under
 | `timeout_seconds` | `30` | `1..=60` | HTTP fetch timeout per attempt. |
 | `max_response_bytes` | `1048576` (1 MiB) | `1..=16777216` (16 MiB) | Bound applied while streaming the response body. |
 | `cache_ttl_seconds` | `300` | `0..=86400` | TTL for the fetched set in the shared cache; `0` disables caching. |
+| `refresh_cooldown_seconds` | `30` | `1..=300` | Minimum interval between forced refreshes when a cached set misses the token `kid`. |
 
-Omitting `jwks_fetch` keeps all three defaults; unknown keys are rejected, and
+Omitting `jwks_fetch` keeps all four defaults; unknown keys are rejected, and
 out-of-range values fail realm validation. Both OIDC (`/federation/:realm/oidc/callback`)
 and social (`/federation/:realm/social/:provider/callback` and
 `/federation/:realm/social/id/:provider/callback`) callbacks share the same
@@ -877,7 +878,13 @@ or malformed documents fail closed. Fetched sets are cached in
 each cached value bound to a SHA-256 digest of the configured `jwks_uri` so a
 URL change cannot reuse stale keys. The namespace keeps one key per
 realm/provider rather than growing per callback; entries expire at their
-configured TTL, including entries left by removed providers.
+configured TTL, including entries left by removed providers. If a cached set
+has no key matching the token `kid`, the existing verifier's key-miss result
+allows one atomic refresh per realm/provider/URI during the configured cooldown;
+a successful refresh replaces the cached set and verification retries once.
+This makes provider key rotation recover on the next login while bounding
+attacker-driven refreshes. With caching disabled, each callback fetches the
+current set directly and the miss-refresh cooldown is not used.
 
 ### Inbound Kerberos/SPNEGO providers
 

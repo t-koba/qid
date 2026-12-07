@@ -974,8 +974,7 @@ fn scim_scope_denial(
     let has_scim = scopes.contains("scim");
     let path = path.trim_end_matches('/');
     // SearchRequest uses POST for a read; all other POST operations mutate.
-    let is_search_post = method.as_str() == "POST"
-        && (path.ends_with("/Users/.search") || path.ends_with("/Groups/.search"));
+    let is_search_post = method.as_str() == "POST" && path.ends_with("/.search");
     let write_operation =
         !is_search_post && matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
 
@@ -1940,6 +1939,10 @@ mod tests {
         );
         assert_eq!(
             scim_scope_denial(&axum::http::Method::POST, "/scim/v2/Groups/.search", &read,),
+            None
+        );
+        assert_eq!(
+            scim_scope_denial(&axum::http::Method::POST, "/scim/v2/.search", &read,),
             None
         );
         assert_eq!(

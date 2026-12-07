@@ -13,7 +13,10 @@ use serde_json::{Map, Value};
 
 use super::schemas::{CORE_GROUP_SCHEMA, MEMBER_SUBATTRIBUTES};
 use super::{CORE_USER_SCHEMA, PatchRequest, enterprise, has_urn_scheme, unsupported_schema_error};
-use crate::ENTERPRISE_USER_SCHEMA;
+use crate::{
+    CORE_DEVICE_SCHEMA, ENTERPRISE_USER_SCHEMA, QID_DEVICE_METADATA_SCHEMA,
+    QID_EVENT_SUBSCRIPTION_SCHEMA,
+};
 
 type Attributes = BTreeMap<String, Value>;
 pub(crate) type Schemas = [CustomScimSchemaConfig];
@@ -979,6 +982,322 @@ impl Projection {
                 Value::Array(returned_schemas.into_iter().map(Value::String).collect()),
             );
         }
+        resource
+    }
+
+    pub(super) fn validate_root_selection(&self, schemas: &Schemas) -> QidResult<()> {
+        self.validate_paths(|path| {
+            if validate_selection_path(path, schemas).is_ok()
+                || Self::is_valid_group_path(path)
+                || Self::is_valid_device_path(path)
+                || Self::is_valid_event_path(path)
+            {
+                Ok(())
+            } else {
+                Err(invalid("unsupported SCIM attribute selection path"))
+            }
+        })
+    }
+
+    fn is_valid_group_path(path: &str) -> bool {
+        let attribute = group_selection_path(path);
+        if attribute == CORE_GROUP_SCHEMA {
+            return true;
+        }
+        if [
+            "id",
+            "schemas",
+            "meta",
+            "externalId",
+            "displayName",
+            "members",
+        ]
+        .iter()
+        .any(|name| attribute.eq_ignore_ascii_case(name))
+        {
+            return true;
+        }
+        group_member_subattribute(attribute).is_some_and(|child| {
+            MEMBER_SUBATTRIBUTES
+                .iter()
+                .any(|(name, _)| child.eq_ignore_ascii_case(name))
+        })
+    }
+
+    fn is_valid_device_path(path: &str) -> bool {
+        if [
+            "id",
+            "schemas",
+            "meta",
+            "active",
+            "externalId",
+            "displayName",
+            "mudUrl",
+        ]
+        .iter()
+        .any(|name| path.eq_ignore_ascii_case(name))
+        {
+            return true;
+        }
+        if urn_lexically_eq(path, CORE_DEVICE_SCHEMA) {
+            return true;
+        }
+        if path.eq_ignore_ascii_case(QID_DEVICE_METADATA_SCHEMA) {
+            return true;
+        }
+        if let Some((schema, attr)) = path.rsplit_once(':') {
+            if schema.eq_ignore_ascii_case(CORE_DEVICE_SCHEMA)
+                && [
+                    "id",
+                    "schemas",
+                    "meta",
+                    "active",
+                    "externalId",
+                    "displayName",
+                    "mudUrl",
+                ]
+                .iter()
+                .any(|name| attr.eq_ignore_ascii_case(name))
+            {
+                return true;
+            }
+            if schema.eq_ignore_ascii_case(QID_DEVICE_METADATA_SCHEMA)
+                && ["manufacturer", "model", "os", "osVersion", "lastSeen"]
+                    .iter()
+                    .any(|name| attr.eq_ignore_ascii_case(name))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_valid_event_path(path: &str) -> bool {
+        if [
+            "id",
+            "schemas",
+            "meta",
+            "callback",
+            "eventTypes",
+            "enabled",
+            "createdAt",
+        ]
+        .iter()
+        .any(|name| path.eq_ignore_ascii_case(name))
+        {
+            return true;
+        }
+        if path.eq_ignore_ascii_case(QID_EVENT_SUBSCRIPTION_SCHEMA) {
+            return true;
+        }
+        if let Some((schema, attr)) = path.rsplit_once(':')
+            && schema.eq_ignore_ascii_case(QID_EVENT_SUBSCRIPTION_SCHEMA)
+            && [
+                "id",
+                "schemas",
+                "meta",
+                "callback",
+                "eventTypes",
+                "enabled",
+                "createdAt",
+            ]
+            .iter()
+            .any(|name| attr.eq_ignore_ascii_case(name))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn device_field_selected(&self, field: &str, excluded: bool) -> bool {
+        self.matches_selection(excluded, |path| {
+            if path.eq_ignore_ascii_case(field) {
+                return true;
+            }
+            if urn_lexically_eq(path, CORE_DEVICE_SCHEMA) {
+                return true;
+            }
+            if let Some((schema, attr)) = path.rsplit_once(':')
+                && schema.eq_ignore_ascii_case(CORE_DEVICE_SCHEMA)
+                && attr.eq_ignore_ascii_case(field)
+            {
+                return true;
+            }
+            false
+        })
+    }
+
+    fn device_metadata_whole_selected(&self, excluded: bool) -> bool {
+        self.matches_selection(excluded, |path| {
+            path.eq_ignore_ascii_case(QID_DEVICE_METADATA_SCHEMA)
+        })
+    }
+
+    fn device_metadata_attr_selected(&self, attr: &str, excluded: bool) -> bool {
+        self.matches_selection(excluded, |path| {
+            if path.eq_ignore_ascii_case(QID_DEVICE_METADATA_SCHEMA) {
+                return true;
+            }
+            if let Some((schema, sub)) = path.rsplit_once(':')
+                && schema.eq_ignore_ascii_case(QID_DEVICE_METADATA_SCHEMA)
+                && sub.eq_ignore_ascii_case(attr)
+            {
+                return true;
+            }
+            false
+        })
+    }
+
+    fn event_field_selected(&self, field: &str, excluded: bool) -> bool {
+        self.matches_selection(excluded, |path| {
+            if path.eq_ignore_ascii_case(field) {
+                return true;
+            }
+            if path.eq_ignore_ascii_case(QID_EVENT_SUBSCRIPTION_SCHEMA) {
+                return true;
+            }
+            if let Some((schema, attr)) = path.rsplit_once(':')
+                && schema.eq_ignore_ascii_case(QID_EVENT_SUBSCRIPTION_SCHEMA)
+                && attr.eq_ignore_ascii_case(field)
+            {
+                return true;
+            }
+            false
+        })
+    }
+
+    pub(crate) fn project_device(&self, mut resource: Value) -> Value {
+        if !self.has_resource_selection() {
+            return resource;
+        }
+        let Some(object) = resource.as_object_mut() else {
+            return resource;
+        };
+        let mut remove_metadata = false;
+        let mut filter_metadata = false;
+        if let Some(metadata) = object.get(QID_DEVICE_METADATA_SCHEMA) {
+            if self.device_metadata_whole_selected(true) {
+                remove_metadata = true;
+            } else if self.has_inclusion() {
+                let any_selected = ["manufacturer", "model", "os", "osVersion", "lastSeen"]
+                    .iter()
+                    .any(|attr| self.device_metadata_attr_selected(attr, false));
+                if !any_selected {
+                    remove_metadata = true;
+                } else {
+                    filter_metadata = true;
+                }
+            } else {
+                let any_excluded = ["manufacturer", "model", "os", "osVersion", "lastSeen"]
+                    .iter()
+                    .any(|attr| {
+                        self.device_metadata_attr_selected(attr, true)
+                            && !self.device_metadata_whole_selected(false)
+                    });
+                if any_excluded {
+                    filter_metadata = true;
+                }
+                if metadata.as_object().is_some_and(|map| map.is_empty()) {
+                    remove_metadata = true;
+                }
+            }
+            // An explicitly excluded whole extension wins over subattribute selection.
+            if self.device_metadata_whole_selected(true) {
+                remove_metadata = true;
+                filter_metadata = false;
+            }
+        }
+        object.retain(|name, _| {
+            if matches!(name.as_str(), "id" | "schemas") {
+                return true;
+            }
+            if name == QID_DEVICE_METADATA_SCHEMA {
+                return !remove_metadata;
+            }
+            if self.device_field_selected(name, true) {
+                return false;
+            }
+            !self.has_inclusion() || self.device_field_selected(name, false)
+        });
+        if remove_metadata {
+            object.remove(QID_DEVICE_METADATA_SCHEMA);
+        } else if filter_metadata
+            && let Some(metadata) = object.get_mut(QID_DEVICE_METADATA_SCHEMA)
+            && let Some(map) = metadata.as_object_mut()
+        {
+            if self.has_inclusion() {
+                let keep: Vec<String> = map
+                    .keys()
+                    .filter(|key| {
+                        ["manufacturer", "model", "os", "osVersion", "lastSeen"]
+                            .iter()
+                            .any(|attr| {
+                                key.eq_ignore_ascii_case(attr)
+                                    && self.device_metadata_attr_selected(attr, false)
+                            })
+                    })
+                    .cloned()
+                    .collect();
+                map.retain(|key, _| keep.iter().any(|name| name == key));
+            }
+            let remove: Vec<String> = map
+                .keys()
+                .filter(|key| {
+                    ["manufacturer", "model", "os", "osVersion", "lastSeen"]
+                        .iter()
+                        .any(|attr| {
+                            key.eq_ignore_ascii_case(attr)
+                                && self.device_metadata_attr_selected(attr, true)
+                        })
+                })
+                .cloned()
+                .collect();
+            for key in remove {
+                map.remove(&key);
+            }
+            if map.is_empty() {
+                object.remove(QID_DEVICE_METADATA_SCHEMA);
+            }
+        }
+        // Keep the advertised schemas consistent with the retained extension.
+        let has_metadata = object.contains_key(QID_DEVICE_METADATA_SCHEMA);
+        if let Some(schemas) = object.get_mut("schemas").and_then(Value::as_array_mut) {
+            schemas.retain(|schema| {
+                let Some(schema) = schema.as_str() else {
+                    return true;
+                };
+                if schema == QID_DEVICE_METADATA_SCHEMA {
+                    return has_metadata;
+                }
+                true
+            });
+            if has_metadata
+                && !schemas
+                    .iter()
+                    .any(|schema| schema.as_str() == Some(QID_DEVICE_METADATA_SCHEMA))
+            {
+                schemas.push(Value::String(QID_DEVICE_METADATA_SCHEMA.to_owned()));
+            }
+        }
+        resource
+    }
+
+    pub(crate) fn project_event_subscription(&self, mut resource: Value) -> Value {
+        if !self.has_resource_selection() {
+            return resource;
+        }
+        let Some(object) = resource.as_object_mut() else {
+            return resource;
+        };
+        object.retain(|name, _| {
+            if matches!(name.as_str(), "id" | "schemas") {
+                return true;
+            }
+            if self.event_field_selected(name, true) {
+                return false;
+            }
+            !self.has_inclusion() || self.event_field_selected(name, false)
+        });
         resource
     }
 

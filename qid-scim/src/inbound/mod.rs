@@ -19,10 +19,12 @@ pub(crate) mod enterprise;
 mod groups;
 mod list;
 mod patch_path;
+mod root;
 mod schemas;
 mod users;
 
 pub(crate) use list::{Pagination, PaginationError, pagination_error};
+pub(crate) use root::search_root;
 mod write;
 
 pub(crate) use bulk::bulk;

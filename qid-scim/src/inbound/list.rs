@@ -13,7 +13,7 @@ use qid_core::{
     util::urn_lexically_eq,
     web::deserialize_preserved_value,
 };
-use qid_storage::{Repository, ScimGroupSort, ScimUserSort};
+use qid_storage::{Repository, ScimGroupSort, ScimResourceSort, ScimUserSort};
 use serde::{Deserialize, Deserializer, de};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -165,6 +165,11 @@ pub(super) struct ListSort<T> {
 
 type SortField<T> = (&'static str, fn(bool) -> T);
 
+pub(super) struct RootSort {
+    pub(super) order: ScimResourceSort,
+    pub(super) scope: Option<[&'static str; 2]>,
+}
+
 impl SortQuery {
     pub(super) fn user_sort(&self) -> QidResult<ListSort<ScimUserSort>> {
         self.parse(
@@ -200,6 +205,38 @@ impl SortQuery {
             super::schemas::CORE_GROUP_SCHEMA,
             "Group sortBy must be displayName or externalId",
         )
+    }
+
+    pub(super) fn root_sort(&self) -> QidResult<RootSort> {
+        let bad_request = |message: &str| QidError::BadRequest {
+            message: message.into(),
+        };
+        let Some(field) = self.sort_by.as_deref() else {
+            if self.sort_order.is_some() {
+                return Err(bad_request("sortOrder requires sortBy"));
+            }
+            return Ok(RootSort {
+                order: ScimResourceSort::TypeThenId,
+                scope: None,
+            });
+        };
+        if !field.eq_ignore_ascii_case("id") {
+            return Err(bad_request("Cross-resource sortBy must be id"));
+        }
+        match self.sort_order.as_deref() {
+            None => Ok(RootSort {
+                order: ScimResourceSort::Id,
+                scope: Some(["id", "ascending"]),
+            }),
+            Some(order) if order.eq_ignore_ascii_case("ascending") => Ok(RootSort {
+                order: ScimResourceSort::Id,
+                scope: Some(["id", "ascending"]),
+            }),
+            Some(order) if order.eq_ignore_ascii_case("descending") => {
+                Err(bad_request("Cross-resource sortOrder must be ascending"))
+            }
+            Some(_) => Err(bad_request("sortOrder must be ascending")),
+        }
     }
 
     fn parse<T>(

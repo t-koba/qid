@@ -53,7 +53,7 @@ pub struct ScimRequestContext {
     pub realm_id: String,
 }
 
-fn scoped_realm(context: Option<&ScimRequestContext>, requested: String) -> String {
+pub(crate) fn scoped_realm(context: Option<&ScimRequestContext>, requested: String) -> String {
     context
         .map(|context| context.realm_id.clone())
         .unwrap_or(requested)
@@ -88,7 +88,7 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
         )
         .route(
             &scim_path(&base_path, "/.search"),
-            post(root_search_not_supported),
+            post(inbound::search_root::<R>),
         )
         .route(
             &scim_path(&base_path, "/Users"),
@@ -157,14 +157,6 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
 
 async fn scim_not_found() -> Response {
     response::scim_error(StatusCode::NOT_FOUND, "SCIM endpoint not found")
-}
-
-// RFC 7644 permits 501 when cross-resource search is not supported.
-async fn root_search_not_supported() -> Response {
-    response::scim_error(
-        StatusCode::NOT_IMPLEMENTED,
-        "Cross-resource SCIM Search is not supported",
-    )
 }
 
 async fn scim_method_not_allowed() -> Response {
@@ -389,7 +381,10 @@ fn conditional_auxiliary_delete_response(
     }
 }
 
-fn scim_device_response(device: &ScimDeviceRecord, location: &str) -> (String, serde_json::Value) {
+pub(crate) fn scim_device_response(
+    device: &ScimDeviceRecord,
+    location: &str,
+) -> (String, serde_json::Value) {
     let mut schemas = vec![CORE_DEVICE_SCHEMA];
     let mut resource = serde_json::Map::from_iter([
         ("id".to_owned(), serde_json::json!(device.id)),
@@ -658,7 +653,7 @@ fn callback_host_matches(host: &str, allowed: &str) -> bool {
     }
 }
 
-fn event_subscription_response(
+pub(crate) fn event_subscription_response(
     sub: &ScimEventSubscriptionRecord,
     location: &str,
 ) -> (String, serde_json::Value) {

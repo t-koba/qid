@@ -474,7 +474,7 @@ not include query parameters or an origin inferred from headers.
 | `GET` | `<base>/Schemas/{schema-id}` | Get one schema by its advertised URI. |
 | `GET` | `<base>/ResourceTypes` | List resource type definitions for the authenticated realm. |
 | `GET` | `<base>/ResourceTypes/{id}` | Get one resource type by its advertised ID, such as `User`. |
-| `POST` | `<base>/.search` | Cross-resource SearchRequest is unsupported; returns HTTP 501. |
+| `POST` | `<base>/.search` | Cross-resource SearchRequest (documented subset below). |
 | `GET, POST` | `<base>/Users` | List/create users. |
 | `POST` | `<base>/Users/.search` | List users with a JSON SearchRequest. |
 | `GET, PUT, PATCH, DELETE` | `<base>/Users/:id` | User resource. |
@@ -487,9 +487,58 @@ not include query parameters or an origin inferred from headers.
 | `GET, POST` | `<base>/EventSubscriptions` | qid-defined SCIM EventSubscriptions. |
 | `GET, PUT, PATCH, DELETE` | `<base>/EventSubscriptions/:id` | EventSubscription resource. |
 
-Qid does not search multiple resource types in one request. `POST <base>/.search`
-returns HTTP 501 with a SCIM Error (RFC 7644 §3.12); clients can use the
-resource-scoped User and Group `/.search` endpoints instead.
+Cross-resource search is a deliberately documented subset, not full SCIM or any
+draft-profile conformance. `POST <base>/.search` returns a heterogeneous
+`ListResponse` of User, Group, Device, and EventSubscription resources from one
+realm. It reuses the SearchRequest `schemas`/body validation of the
+resource-scoped `/.search` endpoints: the body must be a JSON object whose
+`schemas` array contains exactly
+`urn:ietf:params:scim:api:messages:2.0:SearchRequest` (RFC 2141 §5 lexical
+comparison); unknown body fields and wrong field types return HTTP 400 with a
+SCIM Error. `realm` remains a URL query parameter with the authenticated realm
+(`ScimRequestContext`) taking precedence; `cursor` may be a URL query parameter
+or a JSON `cursor` in the body, and mismatched values return HTTP 400.
+
+Supported subset:
+
+- `filter` is absent or exactly `id eq "<string>"` (attribute name and `eq`
+  case-insensitive, value must be a quoted JSON string, exact match). The same
+  ID string in different types names distinct resources and never collapses, so
+  a shared ID can match up to one resource per type. Every other or malformed
+  filter returns HTTP 400 and is never ignored.
+- `sortBy` is absent (default type-then-ID order: User, Group, Device,
+  EventSubscription with ascending ID in each type) or exactly `id`
+  (case-insensitive) for global ID-ascending order with resource type rank as
+  the deterministic tie-break. `sortOrder`, when present, must be `ascending`
+  (case-insensitive). `descending`, any other field, stray `sortOrder`, or
+  malformed sort keys return HTTP 400.
+- Pagination reuses the bounded index/cursor contract: `startIndex` defaults to
+  1, `count` defaults to 100 and caps at 200; an over-cap index request returns
+  the first 200 items with a `nextCursor` whose encoded count is the original
+  requested count, and each continuation caps at 200. An explicitly empty
+  `cursor` with `count` above 200, a continuation whose repeated `count`
+  differs, or an invalid/expired cursor returns HTTP 400 with `scimType`
+  `invalidCount`/`invalidCursor`, as in the Users/Groups search. The cursor
+  scope binds the `Root` collection, the resolved realm, the raw filter, and
+  the normalized sort; cursors from other collections, realms, filters, or
+  sorts do not replay.
+- Resources render as their single-resource GETs with resource-specific
+  `meta.location` values derived from the request mount (`<base>/Users/<id>`,
+  `<base>/Groups/<id>`, `<base>/Devices/<id>`,
+  `<base>/EventSubscriptions/<id>`), current `meta.version`, and advertised
+  `schemas`. Realm scope follows `ScimRequestContext` (proven with test
+  contexts; no qidd Bearer-auth or live-PostgreSQL coverage is claimed for this
+  endpoint; file and SQLite backends are covered).
+- `attributes` and `excludedAttributes` are validated against the union of
+  supported paths and applied per type with no over-return; `id` and `schemas`
+  are always kept. Users and Groups reuse the existing projection behavior.
+  Devices support `active`, `externalId`, `displayName`, `mudUrl`, `meta`, the
+  whole `https://github.com/t-koba/qid/scim/schemas/DeviceMetadata` extension,
+  qualified `DeviceMetadata` fields (`manufacturer`, `model`, `os`,
+  `osVersion`, `lastSeen`), and the core Device schema URI forms. Event
+  subscriptions support `callback`, `eventTypes`, `enabled`, `createdAt`,
+  `meta`, and whole/qualified schema forms. Unknown attribute paths return HTTP
+  400.
 
 EventSubscription uses the qid-defined schema URI
 `https://github.com/t-koba/qid/scim/schemas/EventSubscription`, advertised by
@@ -499,8 +548,8 @@ defines SCIM Security Event Tokens and asynchronous request capabilities.
 Groups accept optional string `externalId` on create, Bulk create, PUT and PATCH add/replace/remove, return it when assigned, and include it in ETags. PUT omission clears it. Group lists support realm-scoped [filters](#list-filtering), including `externalId eq`, `displayName eq`, and `members.value eq`. `externalId` is not unique; outbound lookup rejects ambiguous matches rather than falling back to a name. qid-to-qid group sync uses the source group ID as the target externalId, so repeat syncs reconcile the same target group. Legacy groups without it remain valid.
 
 SCIM routes require a bearer token. Reads require `scim` or `scim.read`; writes
-require `scim` or `scim.write`. Users and Groups `/.search` endpoints are
-read-only POST operations and require the read scope. A valid token denied by
+require `scim` or `scim.write`. The `/.search` endpoints (cross-resource and
+Users/Groups) are read-only POST operations and require the read scope. A valid token denied by
 these scope checks gets HTTP 403 with `WWW-Authenticate: Bearer realm="qid",
 error="insufficient_scope"`. If the token has only the opposite SCIM scope,
 the challenge adds `scope="scim.read"` or `scope="scim.write"` for the attempted

@@ -1126,12 +1126,15 @@ The Device resource advertises the implemented RFC 9944 core subset: required, m
 
 Device and EventSubscription item PUT and PATCH update existing resources only
 and return `200 OK` with the same body, weak `ETag`, and `Content-Location` as
-GET. PUT replaces writable state: omitted Device fields are cleared;
-EventSubscription requires `callback` and `eventTypes`, and `enabled` defaults
-to `true`. The path ID and stored realm are preserved, as is a subscription's
-`createdAt`. Client-supplied values for those fields and `meta` are ignored on PUT.
-PATCH applies `add`, `replace`, and `remove` operations in order and rejects
-unsupported paths and attempts to modify server-owned fields. Device core
+GET. PUT replaces writable state. A Device PUT must include the required
+`active` attribute; omitting it returns `400`. Omitted optional writable Device
+attributes (`externalId`, `displayName`, `mudUrl`, and QID metadata fields) are
+cleared. EventSubscription PUT requires `callback` and `eventTypes`, while
+omitted `enabled` resets to `true`. The path ID and stored realm are preserved,
+as is a subscription's `createdAt`. Client-supplied values for those fields and
+`meta` are ignored on PUT. PATCH applies `add`, `replace`, and `remove`
+operations in order and rejects unsupported paths and attempts to modify
+server-owned fields. Device core
 attributes can be addressed by their names or under the core Device schema URN;
 QID metadata attributes can be addressed as
 `https://github.com/t-koba/qid/scim/schemas/DeviceMetadata:<attribute>` or in

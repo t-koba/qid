@@ -192,132 +192,109 @@ impl RestoreObjectStore for LocalRestoreStore {
         create_parent_dirs_confined(&self.target_dir, &output_path)?;
         check_canonical_containment(&self.target_dir, &output_path)
             .map_err(|message| qid_core::QidError::BadRequest { message })?;
-        // Refuse to follow a trailing symlink for the object itself. `exists`
-        // below follows symlinks, so this explicit check must come first.
-        match std::fs::symlink_metadata(&output_path) {
+
+        let target_exists = match std::fs::symlink_metadata(&output_path) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(qid_core::QidError::BadRequest {
                     message: "refuses to follow symlink for restore object".to_string(),
                 });
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(meta) if meta.is_file() => true,
+            Ok(_) => {
+                return Err(qid_core::QidError::BadRequest {
+                    message: "refuses to overwrite non-regular restore object".to_string(),
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => {
                 return Err(qid_core::QidError::Internal {
                     message: format!("failed to inspect restore object: {e}"),
                 });
             }
-        }
-        if !allow_overwrite && output_path.exists() {
+        };
+        if target_exists && !allow_overwrite {
             return Err(qid_core::QidError::BadRequest {
                 message: "target object already exists".to_string(),
             });
         }
-        if !allow_overwrite {
-            // Exclusive create: never truncates an existing inode (including a
-            // hard link), and fails if the target reappeared after the check.
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&output_path)
-            {
-                Ok(mut file) => {
-                    use std::io::Write as _;
-                    file.write_all(body)
-                        .map_err(|e| qid_core::QidError::Internal {
-                            message: format!("failed to write restore object: {e}"),
-                        })?;
-                    return Ok(output_path.display().to_string());
+
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true);
+        if !target_exists {
+            // Exclusive creation avoids following a target that appears after
+            // the metadata check, whether or not overwrite was requested.
+            options.create_new(true);
+        }
+        let mut file = options.open(&output_path).map_err(|e| {
+            if !target_exists && e.kind() == std::io::ErrorKind::AlreadyExists {
+                qid_core::QidError::BadRequest {
+                    message: "target object appeared during restore".to_string(),
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Err(qid_core::QidError::BadRequest {
-                        message: "target object already exists".to_string(),
-                    });
-                }
-                Err(e) => {
-                    return Err(qid_core::QidError::Internal {
-                        message: format!("failed to write restore object: {e}"),
-                    });
+            } else {
+                qid_core::QidError::Internal {
+                    message: format!("failed to open restore object: {e}"),
                 }
             }
+        })?;
+
+        if target_exists {
+            let link_count = hard_link_count(&file).map_err(|e| qid_core::QidError::Internal {
+                message: format!("failed to inspect restore object links: {e}"),
+            })?;
+            if link_count != 1 {
+                return Err(qid_core::QidError::BadRequest {
+                    message: format!(
+                        "refuses to overwrite hard-linked restore object (link count {link_count})"
+                    ),
+                });
+            }
+            // Keep the existing inode so its mode and ACL remain in force. A
+            // multiply linked target was rejected above before truncation.
+            file.set_len(0).map_err(|e| qid_core::QidError::Internal {
+                message: format!("failed to truncate restore object: {e}"),
+            })?;
         }
-        // Overwrite path: replace the directory entry with a newly created
-        // sibling file instead of truncating the existing inode in place. A
-        // direct write would truncate the shared inode when the target is a
-        // hard link to a file outside the target tree; the rename below only
-        // swaps the entry and leaves other links' contents unchanged.
-        write_restore_object_replacing(&output_path, body)?;
+
+        use std::io::Write as _;
+        file.write_all(body)
+            .map_err(|e| qid_core::QidError::Internal {
+                message: format!("failed to write restore object: {e}"),
+            })?;
         Ok(output_path.display().to_string())
     }
 }
 
-/// Write `body` to a new sibling file and rename it over `output_path`.
-///
-/// The sibling is created with `create_new` in the same parent directory so
-/// it cannot open a pre-existing entry and the rename stays on one filesystem.
-/// `rename` replaces the directory entry atomically on Unix. Some Windows
-/// filesystems report `AlreadyExists` instead; that fallback unlinks only the
-/// existing entry and retries once, failing if a target reappears before the
-/// retry.
-fn write_restore_object_replacing(
-    output_path: &std::path::Path,
-    body: &[u8],
-) -> Result<(), qid_core::QidError> {
-    use std::io::Write as _;
-
-    let parent = output_path
-        .parent()
-        .ok_or_else(|| qid_core::QidError::BadRequest {
-            message: "restore path has no parent directory".to_string(),
-        })?;
-    let sibling = parent.join(format!(".qid-restore-{}.tmp", ulid::Ulid::new()));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&sibling)
-        .map_err(|e| qid_core::QidError::Internal {
-            message: format!("failed to create restore object: {e}"),
-        })?;
-    if let Err(e) = file.write_all(body) {
-        drop(file);
-        let _ = std::fs::remove_file(&sibling);
-        return Err(qid_core::QidError::Internal {
-            message: format!("failed to write restore object: {e}"),
-        });
+fn hard_link_count(file: &std::fs::File) -> std::io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(file.metadata()?.nlink())
     }
-    drop(file);
 
-    // Rename replaces a file entry without writing through its inode. Some
-    // Windows filesystems instead report AlreadyExists; unlinking only that
-    // entry is safe for hard links, then retry once. Other errors must not
-    // remove the incumbent target.
-    match std::fs::rename(&sibling, output_path) {
-        Ok(()) => Ok(()),
-        Err(first) if cfg!(windows) && first.kind() == std::io::ErrorKind::AlreadyExists => {
-            match std::fs::remove_file(output_path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    let _ = std::fs::remove_file(&sibling);
-                    return Err(qid_core::QidError::Internal {
-                        message: format!("failed to replace restore target: {e}"),
-                    });
-                }
-            }
-            if let Err(e) = std::fs::rename(&sibling, output_path) {
-                let _ = std::fs::remove_file(&sibling);
-                return Err(qid_core::QidError::Internal {
-                    message: format!("failed to write restore object: {e}"),
-                });
-            }
-            Ok(())
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+
+        let mut information = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the file owns a live handle and `information` is writable
+        // storage for the Win32 API result.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(u64::from(information.nNumberOfLinks))
         }
-        Err(e) => {
-            let _ = std::fs::remove_file(&sibling);
-            Err(qid_core::QidError::Internal {
-                message: format!("failed to write restore object: {e}"),
-            })
-        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "hard-link count is unavailable on this platform",
+        ))
     }
 }
 
@@ -705,7 +682,7 @@ mod restore_confinement_tests {
     }
 
     #[test]
-    fn overwrite_replaces_hardlink_entry_without_touching_outside_inode() {
+    fn overwrite_rejects_hardlink_without_touching_either_entry() {
         let root = unique_dir("hardlink-overwrite");
         let source = root.join("source");
         let target = root.join("target");
@@ -723,18 +700,62 @@ mod restore_confinement_tests {
             }
             panic!("hard_link failed: {e}");
         }
-        let mut store = LocalRestoreStore::new(source, target.clone());
-        store
+        let mut store = LocalRestoreStore::new(source, target);
+        let err = store
             .write_restore_object("backup-id/realms.json", b"restored body", true)
-            .expect("overwrite succeeds");
+            .expect_err("hard-linked target must be refused");
+        assert!(
+            err.message().contains("hard-linked"),
+            "unexpected error: {err}"
+        );
         assert_eq!(
             std::fs::read(&outside).expect("outside intact"),
             b"outside original"
         );
         assert_eq!(
-            std::fs::read(&linked).expect("target restored"),
+            std::fs::read(&linked).expect("target intact"),
+            b"outside original"
+        );
+        cleanup(&root);
+    }
+
+    #[test]
+    fn overwrite_single_link_target_preserves_existing_permissions() {
+        let root = unique_dir("preserve-target-mode");
+        let source = root.join("source");
+        let target = root.join("target");
+        std::fs::create_dir_all(&source).expect("source dir");
+        std::fs::create_dir_all(target.join("backup-id")).expect("backup dir");
+        let object = target.join("backup-id/realms.json");
+        std::fs::write(&object, b"old body").expect("existing object");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o600))
+                .expect("restrict existing mode");
+        }
+
+        let mut store = LocalRestoreStore::new(source, target);
+        store
+            .write_restore_object("backup-id/realms.json", b"restored body", true)
+            .expect("ordinary overwrite succeeds");
+
+        assert_eq!(
+            std::fs::read(&object).expect("updated object"),
             b"restored body"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&object)
+                    .expect("target metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
         cleanup(&root);
     }
 

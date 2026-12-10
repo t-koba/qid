@@ -4742,6 +4742,7 @@ dependencies = [
  "sqlx",
  "tokio",
  "ulid",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

@@ -388,9 +388,13 @@ cargo run --bin qidc -- --config /etc/qid/qid.yaml ops restore-execute \
 
 The local restore helper requires relative manifest object paths and refuses
 existing symlink or reparse-point components in its source and target trees.
-It uses filesystem path checks rather than descriptor-relative no-follow
-operations, so prevent concurrent changes to either tree while a restore runs;
-this check is not race-free.
+Overwrite replaces the target directory entry through a newly created sibling
+file, so restoring over a hard link leaves the contents reachable through the
+other links unchanged. On Windows filesystems that report `AlreadyExists`
+when replacing an existing entry, it unlinks the target before retrying the
+rename; that fallback is not atomic. The helper uses filesystem path checks
+rather than descriptor-relative no-follow operations, so prevent concurrent
+changes to either tree while the restore runs; this check is not race-free.
 
 ## Emergency Read-Only
 

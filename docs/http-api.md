@@ -67,8 +67,32 @@ Routes below are installed for OAuth. When `server.http_message_signatures.enabl
 | `GET` | configurable `device_verification`, default `/oauth2/device` | Device verification interaction page. |
 | `POST` | configurable `backchannel_authentication`, default `/oauth2/backchannel-authentication` | CIBA back-channel authentication. |
 | `GET, POST` | `<backchannel_authentication>/approve` | CIBA approval context (`GET ?auth_req_id=...`, browser session only) and approval (`POST`). |
-| `POST` | `/oauth2/challenge` | OAuth challenge helper. |
+| `POST` | `/oauth2/challenge` | OAuth challenge helper (see below). |
 | `POST` | configurable `par`, default `/oauth2/par` | Pushed Authorization Request, installed when PAR is enabled. |
+
+### Step-up challenge helper
+
+`POST /oauth2/challenge` takes a JSON object with `access_token` plus
+optional `acr_values` (string array) and `max_age` (unsigned integer). It
+inspects the stored access-token record and mutates no token or session.
+Unknown, expired, or revoked tokens return `401 {"error":"invalid_token"}`.
+Otherwise a satisfied check returns `200 {"active":true,"acr":...}`; an unsatisfied one
+returns `401 {"error":"insufficient_auth_strength"}` echoing the requested
+`max_age` and, when an ACR requirement applied, the required `acr_values`
+with a matching `claims.id_token.acr` hint.
+
+An explicit `acr_values` list is checked against the stored ACR (a missing
+stored ACR reads as `urn:qid:acr:low`). With no `acr_values` and no
+`max_age`, the helper keeps its historical `["phr"]` default. With no
+`acr_values` but an explicit `max_age`, it checks freshness alone and
+imposes no ACR requirement. With both present, both must hold.
+
+An explicit `max_age` is evaluated against the stored access-token
+`auth_time`: freshness requires `auth_time` present, not in the future, and
+`now - auth_time <= max_age`. A missing or future `auth_time`, or an
+elapsed time past `max_age`, fails closed with
+`insufficient_auth_strength`. This is a small helper over the stored record,
+not full RFC 9470 conformance.
 
 ### Token introspection
 

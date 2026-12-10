@@ -139,7 +139,7 @@ impl SharedCache for RecordingReplayExpiry {
         unreachable!()
     }
 
-    fn set(&self, _: &str, _: Vec<u8>, _: u64) {
+    fn set(&self, _: &str, _: Vec<u8>, _: u64) -> qid_core::QidResult<()> {
         unreachable!()
     }
 
@@ -1179,8 +1179,13 @@ fn private_key_jwt_replay_lives_until_verified_exp() {
             self.inner.get(key)
         }
 
-        fn set(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) {
-            self.inner.set(key, value, ttl_seconds);
+        fn set(
+            &self,
+            key: &str,
+            value: Vec<u8>,
+            ttl_seconds: u64,
+        ) -> qid_core::error::QidResult<()> {
+            self.inner.set(key, value, ttl_seconds)
         }
 
         fn set_if_absent(

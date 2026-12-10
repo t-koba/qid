@@ -48,8 +48,8 @@ impl SharedCache for FailingSamlReplayCache {
         self.inner.get(key)
     }
 
-    fn set(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) {
-        self.inner.set(key, value, ttl_seconds);
+    fn set(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) -> QidResult<()> {
+        self.inner.set(key, value, ttl_seconds)
     }
 
     fn set_if_absent(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) -> QidResult<bool> {

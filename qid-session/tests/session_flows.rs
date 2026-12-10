@@ -177,11 +177,13 @@ async fn password_login_session_and_revoke_propagate_through_shared_cache() -> a
 
     let cache_put = session_cache_put(&session, qid_core::util::now_seconds())?
         .context("active session should produce cache entry")?;
-    first.session_cache_put(
-        session.id.clone(),
-        cache_put.value.clone(),
-        cache_put.ttl_seconds,
-    );
+    first
+        .session_cache_put(
+            session.id.clone(),
+            cache_put.value.clone(),
+            cache_put.ttl_seconds,
+        )
+        .unwrap();
     assert_eq!(
         second.session_cache_get(&session.id),
         Some(cache_put.value.clone())
@@ -293,7 +295,9 @@ async fn session_routes_preserve_foreign_rows_cookies_and_cache() -> anyhow::Res
         .create("other", "user-other", "password", &["pwd".into()])
         .await?;
     let cache = session_cache_put(&session, qid_core::util::now_seconds())?.unwrap();
-    state.session_cache_put(session.id.clone(), cache.value.clone(), cache.ttl_seconds);
+    state
+        .session_cache_put(session.id.clone(), cache.value.clone(), cache.ttl_seconds)
+        .unwrap();
     let app = qid_session::auth_routes(&state.paths).with_state(state.clone());
     let cookie = format!(
         "{}={}",
@@ -333,7 +337,9 @@ async fn session_routes_preserve_foreign_rows_cookies_and_cache() -> anyhow::Res
     let mut expected = session.clone();
     for operation in ["refresh", "revoke"] {
         // Successful same-realm writes, unlike the refusals above, evict stale cache.
-        state.session_cache_put(session.id.clone(), cache.value.clone(), cache.ttl_seconds);
+        state
+            .session_cache_put(session.id.clone(), cache.value.clone(), cache.ttl_seconds)
+            .unwrap();
         let before = qid_core::util::now_seconds();
         let response = app
             .clone()

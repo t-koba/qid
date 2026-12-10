@@ -1136,7 +1136,8 @@ async fn do_check<R: Repository>(
         && response.cacheable
         && let Ok(response_json) = serde_json::to_value(&response)
     {
-        state.decision_cache_put(digest, response_json, ttl_ms.div_ceil(1000).max(1));
+        // Best-effort: a decision cache write failure must not fail the request.
+        let _ = state.decision_cache_put(digest, response_json, ttl_ms.div_ceil(1000).max(1));
     }
 
     Ok(response)

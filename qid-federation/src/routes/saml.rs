@@ -1158,12 +1158,13 @@ mod tests {
                 .map(|(value, _)| value.clone())
         }
 
-        fn set(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) {
+        fn set(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) -> qid_core::QidResult<()> {
             let now = *self.now.lock().unwrap();
             self.store
                 .lock()
                 .unwrap()
                 .insert(key.to_string(), (value, now.saturating_add(ttl_seconds)));
+            Ok(())
         }
 
         fn set_if_absent(
@@ -1175,7 +1176,7 @@ mod tests {
             if self.get(key).is_some() {
                 return Ok(false);
             }
-            self.set(key, value, ttl_seconds);
+            self.set(key, value, ttl_seconds)?;
             Ok(true)
         }
 

@@ -1153,7 +1153,8 @@ async fn check_routes_only_authenticated_opt_in_system_failures_to_fail_open() {
         let digest = pep_decision_cache_key(&req, &state.policy_revision())
             .unwrap()
             .digest;
-        state.decision_cache_put(digest, serde_json::json!({"bogus": true}), 60);
+        // Best-effort in production; ignore here so the poisoned-cache path is exercised below.
+        let _ = state.decision_cache_put(digest, serde_json::json!({"bogus": true}), 60);
         assert!(matches!(
             do_check(&state, &req).await,
             Err(QidError::Internal { .. })

@@ -213,20 +213,33 @@ impl<Repository> SharedState<Repository> {
     }
 
     /// Store an pep_decision decision in the cache.
-    pub fn decision_cache_put(&self, digest: String, response_json: Value, ttl_seconds: u64) {
-        if let Ok(bytes) = serde_json::to_vec(&response_json) {
-            self.shared_cache.set(
-                &format!("{DECISION_CACHE_NAMESPACE}:{digest}"),
-                bytes,
-                ttl_seconds,
-            );
-        }
+    pub fn decision_cache_put(
+        &self,
+        digest: String,
+        response_json: Value,
+        ttl_seconds: u64,
+    ) -> QidResult<()> {
+        // Compute the local deadline before touching either cache so an
+        // unrepresentable TTL fails without mutating shared or L1 state.
+        let expires_at = Instant::now()
+            .checked_add(Duration::from_secs(ttl_seconds))
+            .ok_or_else(|| QidError::Internal {
+                message: "decision cache TTL exceeds the monotonic clock range".to_string(),
+            })?;
+        let bytes = serde_json::to_vec(&response_json).map_err(|err| QidError::Internal {
+            message: format!("decision cache response encoding failed: {err}"),
+        })?;
+        self.shared_cache.set(
+            &format!("{DECISION_CACHE_NAMESPACE}:{digest}"),
+            bytes,
+            ttl_seconds,
+        )?;
         if let Ok(mut guard) = self.decision_cache.write() {
             guard.insert(
                 digest,
                 DecisionCacheEntry {
                     response_json,
-                    expires_at: Instant::now() + Duration::from_secs(ttl_seconds),
+                    expires_at,
                 },
             );
             if guard.len() > MAX_DECISION_CACHE_ENTRIES {
@@ -241,6 +254,7 @@ impl<Repository> SharedState<Repository> {
                 });
             }
         }
+        Ok(())
     }
 
     /// Look up a cached session by session id.
@@ -255,15 +269,21 @@ impl<Repository> SharedState<Repository> {
     }
 
     /// Store a session in the cache.
-    pub fn session_cache_put(&self, session_id: String, value: Vec<u8>, ttl_seconds: u64) {
+    pub fn session_cache_put(
+        &self,
+        session_id: String,
+        value: Vec<u8>,
+        ttl_seconds: u64,
+    ) -> QidResult<()> {
         self.shared_cache.set(
             &format!("{SESSION_CACHE_NAMESPACE}:{session_id}"),
             value.clone(),
             ttl_seconds,
-        );
+        )?;
         if let Ok(mut guard) = self.session_cache.write() {
             guard.put(session_id, value, ttl_seconds.min(SESSION_L1_TTL_SECONDS));
         }
+        Ok(())
     }
 
     /// Remove a session from both local and shared caches.
@@ -398,14 +418,61 @@ mod tests {
         let first = state_with_cache(Arc::clone(&cache));
         let second = state_with_cache(cache);
 
-        first.decision_cache_put(
-            "digest-1".to_string(),
-            serde_json::json!({"decision": "allow"}),
-            60,
-        );
+        first
+            .decision_cache_put(
+                "digest-1".to_string(),
+                serde_json::json!({"decision": "allow"}),
+                60,
+            )
+            .unwrap();
 
         assert_eq!(
             second.decision_cache_get("digest-1"),
+            Some(serde_json::json!({"decision": "allow"}))
+        );
+    }
+
+    #[test]
+    fn decision_cache_put_rejects_unrepresentable_ttl_without_mutating_caches() {
+        let cache: Arc<dyn SharedCache> = Arc::new(MemoryCache::new());
+        let state = state_with_cache(Arc::clone(&cache));
+        state
+            .decision_cache_put(
+                "digest-prior".to_string(),
+                serde_json::json!({"decision": "allow"}),
+                60,
+            )
+            .unwrap();
+
+        let error = state
+            .decision_cache_put(
+                "digest-overflow".to_string(),
+                serde_json::json!({"decision": "deny"}),
+                u64::MAX,
+            )
+            .expect_err("unrepresentable decision TTL must fail");
+        assert!(
+            error.message().contains("monotonic"),
+            "unexpected overflow error: {}",
+            error.message()
+        );
+        // Neither the shared backend nor the local L1 path changed.
+        assert_eq!(cache.get("pep:decision:digest-overflow"), None);
+        assert_eq!(state.decision_cache_get("digest-overflow"), None);
+        // The prior entry and both cache paths stay usable.
+        assert_eq!(
+            state.decision_cache_get("digest-prior"),
+            Some(serde_json::json!({"decision": "allow"}))
+        );
+        state
+            .decision_cache_put(
+                "digest-next".to_string(),
+                serde_json::json!({"decision": "allow"}),
+                60,
+            )
+            .expect("decision cache must stay usable after overflow");
+        assert_eq!(
+            state.decision_cache_get("digest-next"),
             Some(serde_json::json!({"decision": "allow"}))
         );
     }
@@ -416,7 +483,9 @@ mod tests {
         let first = state_with_cache(Arc::clone(&cache));
         let second = state_with_cache(cache);
 
-        first.session_cache_put("sid-1".to_string(), br#"{"id":"sid-1"}"#.to_vec(), 60);
+        first
+            .session_cache_put("sid-1".to_string(), br#"{"id":"sid-1"}"#.to_vec(), 60)
+            .unwrap();
         assert_eq!(
             second.session_cache_get("sid-1"),
             Some(br#"{"id":"sid-1"}"#.to_vec())

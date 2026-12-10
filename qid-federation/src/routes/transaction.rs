@@ -153,9 +153,13 @@ pub(crate) async fn start<R: Repository>(
         return internal_error("transaction proof signing failed");
     };
 
-    state
+    if state
         .shared_cache
-        .set(&cache_key(&realm, &jti), verifier.into_bytes(), ttl);
+        .set(&cache_key(&realm, &jti), verifier.into_bytes(), ttl)
+        .is_err()
+    {
+        return internal_error("transaction store unavailable");
+    }
 
     let Ok(cookie) = HeaderValue::from_str(&format!(
         "{COOKIE_NAME}={secret}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age={ttl}"

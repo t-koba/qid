@@ -94,7 +94,12 @@ async fn do_issue_assertion_with_device_repo<R: Repository, D: DeviceRepository>
             })?;
             // Cache active sessions
             if let Ok(Some(cache_put)) = session_cache_put(&session, now) {
-                state.session_cache_put(session_id.clone(), cache_put.value, cache_put.ttl_seconds);
+                // Best-effort: a session cache write failure only forces a reload.
+                let _ = state.session_cache_put(
+                    session_id.clone(),
+                    cache_put.value,
+                    cache_put.ttl_seconds,
+                );
             }
             session
         };

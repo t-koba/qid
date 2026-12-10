@@ -127,7 +127,9 @@ async fn backchannel_sub_route_scopes_writes_to_validated_issuer_realm() {
         })
         .await
         .unwrap();
-        state.session_cache_put(id.into(), id.as_bytes().to_vec(), 60);
+        state
+            .session_cache_put(id.into(), id.as_bytes().to_vec(), 60)
+            .unwrap();
     }
     let mut unchanged = Vec::new();
     for id in ["already-revoked", "other-user", "foreign"] {
@@ -365,7 +367,9 @@ async fn faulty_sessions(state: &SharedState<qid_storage::FileRepository>) -> Fa
         })
         .await
         .unwrap();
-        state.session_cache_put(id.into(), id.as_bytes().to_vec(), 60);
+        state
+            .session_cache_put(id.into(), id.as_bytes().to_vec(), 60)
+            .unwrap();
     }
     repo
 }

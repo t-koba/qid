@@ -26,7 +26,9 @@ struct CacheEntry {
 /// Generic key-value cache with TTL support.
 pub trait SharedCache: Send + Sync {
     fn get(&self, key: &str) -> Option<Vec<u8>>;
-    fn set(&self, key: &str, value: Vec<u8>, ttl_seconds: u64);
+    /// Store a value for the requested TTL; zero means immediately expired.
+    /// Returns an error when the backend fails or cannot represent its deadline.
+    fn set(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) -> QidResult<()>;
     fn set_if_absent(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) -> QidResult<bool>;
     fn delete(&self, key: &str);
     /// Remove and return the live value for `key`, if any. The default splits
@@ -313,32 +315,34 @@ impl SharedCache for MemoryCache {
         value
     }
 
-    fn set(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) {
-        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
-        let previous = store.next_expiration();
-        let now = Instant::now();
-        store.remove_expired(now);
-        store.insert(
-            key.to_string(),
-            CacheEntry {
-                value,
-                expires_at: now + Duration::from_secs(ttl_seconds),
-            },
-        );
-        self.update_deadline_if_changed(&store, previous);
-    }
-
-    fn set_if_absent(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) -> QidResult<bool> {
-        let mut store = self.store.lock().map_err(|error| QidError::Internal {
-            message: format!("memory cache lock poisoned: {error}"),
-        })?;
-        let previous = store.next_expiration();
+    fn set(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) -> QidResult<()> {
         let now = Instant::now();
         let expires_at = now
             .checked_add(Duration::from_secs(ttl_seconds))
             .ok_or_else(|| QidError::Internal {
                 message: "memory cache TTL exceeds the monotonic clock range".to_string(),
             })?;
+        let mut store = self.store.lock().map_err(|error| QidError::Internal {
+            message: format!("memory cache lock poisoned: {error}"),
+        })?;
+        let previous = store.next_expiration();
+        store.remove_expired(now);
+        store.insert(key.to_string(), CacheEntry { value, expires_at });
+        self.update_deadline_if_changed(&store, previous);
+        Ok(())
+    }
+
+    fn set_if_absent(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) -> QidResult<bool> {
+        let now = Instant::now();
+        let expires_at = now
+            .checked_add(Duration::from_secs(ttl_seconds))
+            .ok_or_else(|| QidError::Internal {
+                message: "memory cache TTL exceeds the monotonic clock range".to_string(),
+            })?;
+        let mut store = self.store.lock().map_err(|error| QidError::Internal {
+            message: format!("memory cache lock poisoned: {error}"),
+        })?;
+        let previous = store.next_expiration();
         store.remove_expired(now);
         if store.entries.contains_key(key) {
             self.update_deadline_if_changed(&store, previous);
@@ -448,9 +452,28 @@ pub mod redis_cache {
             conn.get(key).ok()
         }
 
-        fn set(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) {
-            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let _: Result<(), _> = conn.set_ex(key, value, ttl_seconds);
+        fn set(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) -> crate::error::QidResult<()> {
+            let mut conn = self
+                .conn
+                .lock()
+                .map_err(|e| crate::error::QidError::Internal {
+                    message: format!("redis cache lock poisoned: {e}"),
+                })?;
+            if ttl_seconds == 0 {
+                // Zero TTL stays immediately expired: remove the key so a
+                // subsequent get observes nothing, preserving the prior
+                // observable result while still surfacing backend failures.
+                conn.del::<_, ()>(key)
+                    .map_err(|e| crate::error::QidError::Internal {
+                        message: format!("redis cache delete for zero TTL failed: {e}"),
+                    })?;
+                return Ok(());
+            }
+            conn.set_ex::<_, _, ()>(key, value, ttl_seconds)
+                .map_err(|e| crate::error::QidError::Internal {
+                    message: format!("redis cache SET EX failed: {e}"),
+                })?;
+            Ok(())
         }
 
         fn set_if_absent(
@@ -629,7 +652,7 @@ impl DpopState {
             &format!("{}:{nonce}", self.nonce_namespace),
             now.to_string().into_bytes(),
             NONCE_CACHE_TTL_SECS,
-        );
+        )?;
         Ok(nonce)
     }
 
@@ -745,12 +768,36 @@ mod tests {
     #[test]
     fn memory_cache_keeps_zero_ttl_immediately_expired() {
         let cache = MemoryCache::new();
-        cache.set("expired", b"value".to_vec(), 0);
+        cache.set("expired", b"prior".to_vec(), 60).unwrap();
+        cache.set("expired", b"value".to_vec(), 0).unwrap();
 
         assert_eq!(cache.get("expired"), None);
         let store = cache.store.lock().unwrap_or_else(|e| e.into_inner());
         assert!(store.entries.is_empty());
         assert!(store.expirations.is_empty());
+    }
+
+    #[test]
+    fn memory_cache_rejects_unrepresentable_set_without_mutating_store() {
+        let cache = MemoryCache::new();
+        cache.set("prior", b"kept".to_vec(), 60).unwrap();
+
+        let error = cache
+            .set("too-long", b"value".to_vec(), u64::MAX)
+            .expect_err("unrepresentable TTL must fail");
+        assert!(
+            error.message().contains("monotonic"),
+            "unexpected overflow error: {}",
+            error.message()
+        );
+        // The failed write leaves the prior entry intact and the cache usable.
+        assert_eq!(cache.get("prior"), Some(b"kept".to_vec()));
+        assert_eq!(cache.get("too-long"), None);
+        cache
+            .set("ordinary", b"value".to_vec(), 60)
+            .expect("unrepresentable TTL must not poison the cache mutex");
+        assert_eq!(cache.get("ordinary"), Some(b"value".to_vec()));
+        assert_eq!(cache.get("prior"), Some(b"kept".to_vec()));
     }
 
     #[test]
@@ -775,7 +822,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let cache = MemoryCache::new();
-        cache.set("idle-expired", b"value".to_vec(), 1);
+        cache.set("idle-expired", b"value".to_vec(), 1).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let store = cache.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -795,11 +842,11 @@ mod tests {
     #[test]
     fn memory_cache_keeps_expiry_index_consistent_across_mutations() {
         let cache = MemoryCache::new();
-        cache.set("overwritten", b"old".to_vec(), 3_600);
-        cache.set("overwritten", b"new".to_vec(), 7_200);
-        cache.set("deleted", b"delete".to_vec(), 3_600);
+        cache.set("overwritten", b"old".to_vec(), 3_600).unwrap();
+        cache.set("overwritten", b"new".to_vec(), 7_200).unwrap();
+        cache.set("deleted", b"delete".to_vec(), 3_600).unwrap();
         cache.delete("deleted");
-        cache.set("taken", b"once".to_vec(), 3_600);
+        cache.set("taken", b"once".to_vec(), 3_600).unwrap();
         assert_eq!(cache.take("taken"), Some(b"once".to_vec()));
 
         assert!(
@@ -829,8 +876,8 @@ mod tests {
     fn memory_cache_reaper_tracks_deadline_changes_and_drop() {
         let cache = MemoryCache::new();
         let id = cache_store_id(&cache.store);
-        cache.set("early", b"early".to_vec(), 3_600);
-        cache.set("later", b"later".to_vec(), 7_200);
+        cache.set("early", b"early".to_vec(), 3_600).unwrap();
+        cache.set("later", b"later".to_vec(), 7_200).unwrap();
         assert_eq!(
             Arc::strong_count(&cache.store),
             1,
@@ -857,7 +904,7 @@ mod tests {
             );
         }
 
-        cache.set("latest", b"latest".to_vec(), 10_800);
+        cache.set("latest", b"latest".to_vec(), 10_800).unwrap();
         assert_eq!(cache.take("later"), Some(b"later".to_vec()));
         let latest_deadline = cache.store.lock().unwrap().next_expiration().unwrap();
         {
@@ -892,7 +939,9 @@ mod tests {
                     barrier.wait();
                     for index in 0..200 {
                         let key = format!("{worker}-{}", index % 7);
-                        cache.set(&key, vec![worker as u8], 3_600 + (index % 60) as u64);
+                        cache
+                            .set(&key, vec![worker as u8], 3_600 + (index % 60) as u64)
+                            .unwrap();
                         let _ = cache.get(&key);
                         if index % 2 == 0 {
                             cache.delete(&key);
@@ -1028,11 +1077,11 @@ mod tests {
         let caches: Vec<_> = (0..CACHE_COUNT)
             .map(|index| {
                 let cache = MemoryCache::new();
-                cache.set(&format!("live-{index}"), vec![1], 3_600);
+                cache.set(&format!("live-{index}"), vec![1], 3_600).unwrap();
                 cache
             })
             .collect();
-        caches[0].set("short", vec![2], 1);
+        caches[0].set("short", vec![2], 1).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {

@@ -86,8 +86,8 @@ impl SharedCache for PrefixedSharedCache {
         self.inner.get(&self.key(key))
     }
 
-    fn set(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) {
-        self.inner.set(&self.key(key), value, ttl_seconds);
+    fn set(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) -> QidResult<()> {
+        self.inner.set(&self.key(key), value, ttl_seconds)
     }
 
     fn set_if_absent(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) -> QidResult<bool> {

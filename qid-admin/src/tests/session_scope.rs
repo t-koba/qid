@@ -146,7 +146,9 @@ async fn exercise_route(breakglass: bool) {
         })
         .await
         .unwrap();
-        state.session_cache_put(id.into(), id.as_bytes().to_vec(), 60);
+        state
+            .session_cache_put(id.into(), id.as_bytes().to_vec(), 60)
+            .unwrap();
     }
     let app = admin_routes(&state.paths).with_state(state.clone());
     let path = |id: &str| {

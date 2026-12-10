@@ -189,7 +189,8 @@ fn cache_remote_jwks<R: Repository>(
         "jwks": jwks
     });
     if let Ok(bytes) = serde_json::to_vec(&envelope) {
-        state
+        // Best-effort: a JWKS cache write failure only forces a refetch.
+        let _ = state
             .shared_cache
             .set(cache_key, bytes, fetch.cache_ttl_seconds);
     }

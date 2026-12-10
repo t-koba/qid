@@ -4555,7 +4555,9 @@ async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
     let cache = qid_session::browser::session_cache_put(&foreign, util::now_seconds())
         .unwrap()
         .unwrap();
-    state.session_cache_put(foreign.id.clone(), cache.value.clone(), cache.ttl_seconds);
+    state
+        .session_cache_put(foreign.id.clone(), cache.value.clone(), cache.ttl_seconds)
+        .unwrap();
     assert_eq!(
         state.realm("test").unwrap().browser_session.cookie_name,
         state.realm("other").unwrap().browser_session.cookie_name
@@ -4617,7 +4619,9 @@ async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
     let own_cache = qid_session::browser::session_cache_put(&same, util::now_seconds())
         .unwrap()
         .unwrap();
-    state.session_cache_put(same.id.clone(), own_cache.value, own_cache.ttl_seconds);
+    state
+        .session_cache_put(same.id.clone(), own_cache.value, own_cache.ttl_seconds)
+        .unwrap();
     let response = post_logout(
         app.clone(),
         state.paths.logout.clone(),
@@ -4715,11 +4719,13 @@ async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
     let own_cache = qid_session::browser::session_cache_put(&same_backchannel, util::now_seconds())
         .unwrap()
         .unwrap();
-    state.session_cache_put(
-        same_backchannel.id.clone(),
-        own_cache.value,
-        own_cache.ttl_seconds,
-    );
+    state
+        .session_cache_put(
+            same_backchannel.id.clone(),
+            own_cache.value,
+            own_cache.ttl_seconds,
+        )
+        .unwrap();
     let same_token = sign_sid(&same_backchannel.id);
     let response = post_form(
         app,

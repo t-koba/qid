@@ -60,7 +60,7 @@ impl SharedCache for RecordingCache {
         panic!("replay insertion must not use get")
     }
 
-    fn set(&self, _: &str, _: Vec<u8>, _: u64) {
+    fn set(&self, _: &str, _: Vec<u8>, _: u64) -> QidResult<()> {
         panic!("replay insertion must not use set")
     }
 
@@ -154,7 +154,7 @@ impl SharedCache for LocalAofCache {
         panic!("replay insertion must not use get")
     }
 
-    fn set(&self, _: &str, _: Vec<u8>, _: u64) {
+    fn set(&self, _: &str, _: Vec<u8>, _: u64) -> QidResult<()> {
         panic!("replay insertion must not use set")
     }
 

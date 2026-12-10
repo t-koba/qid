@@ -225,7 +225,8 @@ async fn captive_portal_bind<R: Repository>(
             Ok(Some(s)) => {
                 let now = now_seconds();
                 if let Ok(Some(cache_put)) = session_cache_put(&s, now) {
-                    state.session_cache_put(
+                    // Best-effort: a session cache write failure only forces a reload.
+                    let _ = state.session_cache_put(
                         req.session_id.clone(),
                         cache_put.value,
                         cache_put.ttl_seconds,

@@ -299,6 +299,15 @@ async fn exchange_stores_only_server_provenance_and_bounded_assurance() {
                 session.absolute_expires_at = now_seconds() + absolute;
                 f.state.repo.create_session(&session).await.unwrap();
             }
+            let previous_audit_ids = f
+                .state
+                .repo
+                .list_audit_events(Some(&"test".into()), 500)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|event| event.id)
+                .collect::<std::collections::HashSet<_>>();
             let response = f.exchange(id).await;
             assert_eq!(response.status(), StatusCode::OK);
             no_store(&response);
@@ -328,18 +337,18 @@ async fn exchange_stores_only_server_provenance_and_bounded_assurance() {
             let events = f
                 .state
                 .repo
-                .list_audit_events(Some(&"test".into()), 20)
+                .list_audit_events(Some(&"test".into()), 500)
                 .await
                 .unwrap();
             let event = events
                 .iter()
-                .find(|e| {
-                    e.created_at == stored.created_at
-                        && e.metadata_json["admin_session"]["elevation_expires_at"]
-                            == stored.elevation_expires_at
-                })
+                .find(|event| !previous_audit_ids.contains(&event.id))
                 .unwrap();
             assert_eq!(event.action, "admin.elevation.issue.intent");
+            assert_eq!(
+                event.metadata_json["admin_session"]["elevation_expires_at"],
+                stored.elevation_expires_at
+            );
             assert_eq!(event.actor, "operator");
             assert_eq!(event.target_type, "admin");
             assert_eq!(event.target_id, "admin");

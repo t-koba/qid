@@ -301,8 +301,9 @@ mod exchange {
         let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
         let cert_der = certified.cert.der().to_vec();
         let key_der = certified.key_pair.serialize_der();
+        // Keep the mock server independent from lettre's ring-backed SMTP client.
         let server_config = rustls::ServerConfig::builder_with_provider(
-            rustls::crypto::ring::default_provider().into(),
+            rustls::crypto::aws_lc_rs::default_provider().into(),
         )
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()

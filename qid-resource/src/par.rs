@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
-use qid_core::models::ParRequest;
+use qid_core::models::{ClientType, ParRequest};
 
 //
 // PAR (Pushed Authorization Request)
@@ -343,6 +343,25 @@ async fn authenticate_par_client<R: Repository>(
         "tls_client_auth" | "self_signed_tls_client_auth" => {
             let presented_thumbprint = extract_par_mtls_x5t_s256(headers, state)?;
             verify_par_mtls_thumbprint(&client, presented_thumbprint.as_deref())?;
+        }
+        // Public clients carry no secret: like the token and revocation
+        // endpoints, PAR accepts them on `client_id` alone and rejects any
+        // confidential credential. Their pushed request still has to carry
+        // the realm-required signed request object, verified against the
+        // client's registered JWKS.
+        "none" => {
+            if client.client_type != ClientType::Public {
+                return Err(QidError::Unauthorized {
+                    message: "PAR client authentication method is not supported: none".to_string(),
+                });
+            }
+            if basic_auth.is_some() || req.client_secret.is_some() || req.client_assertion.is_some()
+            {
+                return Err(QidError::Unauthorized {
+                    message: "public PAR client must not use confidential authentication"
+                        .to_string(),
+                });
+            }
         }
         other => {
             return Err(QidError::Unauthorized {

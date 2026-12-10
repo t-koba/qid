@@ -36,9 +36,38 @@ realms:
     issuer: "https://id.example.com/realms/wallet"
     display_name: "VC Issuer"
     clients:
+      # Public wallet client. It holds no secret (`token_endpoint_auth_method:
+      # none`), so its signed request objects are verified against the inline
+      # `jwks` below: the smallest supported provisioning mechanism for this
+      # static client (the same `realms[].clients[].jwks` field that
+      # `private_key_jwt` clients use; it is seeded verbatim into the client
+      # record at startup and never carries a private key).
+      #
+      # Provisioning: replace the placeholder key with the wallet app's real
+      # public JWK (one ES256 P-256 entry; the `kid` must match the `kid` the
+      # wallet sends in its request-object header, or omit `kid` on both
+      # sides). The private key remains only with the wallet: never commit it
+      # here or anywhere else in this repository.
+      #
+      # `qidc check` validates this file structurally only; it is not a
+      # wallet-flow test. The covered flow (signed request object submitted
+      # through PAR, then authorized for an authorization-code outcome) is
+      # exercised by the wallet-app regression test, which provisions an
+      # ephemeral wallet key in memory. Do not weaken this client by turning
+      # off the realm's `require_signed_request_object` or
+      # `require_pushed_authorization_requests` policies.
       - client_id: "wallet-app"
         client_type: public
         token_endpoint_auth_method: none
+        jwks:
+          keys:
+            - kty: EC
+              crv: P-256
+              kid: "wallet-app-request-key"
+              use: sig
+              alg: ES256
+              x: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              y: "fffffffffffffffffffffffffffffffffffffffffff"
         redirect_uris:
           - "https://wallet.example.com/callback"
         grant_types:

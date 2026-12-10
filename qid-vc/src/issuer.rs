@@ -24,7 +24,7 @@ use crate::status::CredentialStatus;
 use crate::{
     CredentialFormat, bad_request, bearer_token, credential_configurations_for_issuer_alg,
     decode_base64url_json, default_credential_configurations, error_response, internal_error,
-    is_supported_vc_issuer_signing_alg,
+    is_supported_vc_issuer_signing_alg, nonce_limit,
 };
 
 /// Bounded lifetime of an OID4VCI `jwt_vc_json` proof nonce (`c_nonce`).
@@ -1363,7 +1363,7 @@ fn resolve_nonce_realm<R>(state: &SharedState<R>, request_path: &str) -> QidResu
 
 /// OID4VCI Nonce Endpoint for `jwt_vc_json` proof replay protection.
 ///
-/// Unauthenticated per OID4VCI §13.5: it mints an unpredictable single-use
+/// The OID4VCI 1.0 Nonce Endpoint (§7) mints an unpredictable single-use
 /// `c_nonce` scoped to the resolved issuer/realm and returns the bounded
 /// `c_nonce_expires_in`. The wallet presents the value as the proof `nonce`;
 /// the credential endpoint consumes it atomically exactly once.
@@ -1375,6 +1375,20 @@ pub(crate) async fn credential_nonce<R: Repository>(
         Ok(realm_id) => realm_id,
         Err(error) => return error_response(error),
     };
+    // Admission precedes generation and any shared-cache write, so a denied
+    // request allocates nothing. The key is the configured realm alone: no
+    // `X-Forwarded-For` or peer address participates.
+    let Some(realm) = state
+        .config
+        .realms
+        .iter()
+        .find(|realm| realm.id == realm_id)
+    else {
+        return error_response(bad_request("VC nonce endpoint is not configured"));
+    };
+    if let Err(error) = nonce_limit::enforce(&state, &realm.id, &realm.protocols.vc) {
+        return error_response(error);
+    }
     let now = qid_core::util::now_seconds();
     match issue_oid4vci_nonce_value(&state, &realm_id, now) {
         Ok(nonce) => (

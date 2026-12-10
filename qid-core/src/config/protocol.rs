@@ -877,7 +877,25 @@ pub struct VcProtocolConfig {
     /// the default issuance lifetime of 3600 stays well under it.
     #[serde(default = "default_vc_max_credential_lifetime")]
     pub max_credential_lifetime_seconds: u64,
+    /// Maximum unauthenticated Nonce Endpoint issuances within one window,
+    /// counted per configured realm in this process. Rejects fail closed
+    /// with HTTP 429 before any nonce is generated or cached.
+    /// Absent means [`DEFAULT_VC_NONCE_RATE_LIMIT_MAX_ATTEMPTS`].
+    /// Must be positive when set.
+    #[serde(default)]
+    pub nonce_rate_limit_max_attempts: Option<u32>,
+    /// Length in seconds of one Nonce Endpoint issuance window.
+    /// Absent means [`DEFAULT_VC_NONCE_RATE_LIMIT_WINDOW_SECONDS`].
+    /// Must be positive when set.
+    #[serde(default)]
+    pub nonce_rate_limit_window_seconds: Option<u64>,
 }
+
+/// Default cap on unauthenticated Nonce Endpoint issuances per realm and window.
+pub const DEFAULT_VC_NONCE_RATE_LIMIT_MAX_ATTEMPTS: u32 = 5_000;
+
+/// Default window for Nonce Endpoint issuance attempts.
+pub const DEFAULT_VC_NONCE_RATE_LIMIT_WINDOW_SECONDS: u64 = 300;
 
 impl Default for VcProtocolConfig {
     fn default() -> Self {
@@ -886,6 +904,8 @@ impl Default for VcProtocolConfig {
             credential_audience: None,
             status_audience: None,
             max_credential_lifetime_seconds: default_vc_max_credential_lifetime(),
+            nonce_rate_limit_max_attempts: None,
+            nonce_rate_limit_window_seconds: None,
         }
     }
 }

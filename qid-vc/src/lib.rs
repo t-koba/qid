@@ -18,6 +18,7 @@ pub mod bitstring_status_list;
 pub mod haip;
 pub mod issuer;
 pub mod mdoc;
+pub(crate) mod nonce_limit;
 pub mod oid4vp;
 pub mod status;
 pub mod verifier;
@@ -302,12 +303,13 @@ pub(crate) fn oauth_error_code(error: &QidError) -> &'static str {
         QidError::BadRequest { .. } => "invalid_request",
         QidError::DpopNonce { .. } => "use_dpop_nonce",
         QidError::NotFound { .. } => "invalid_request",
+        QidError::TooManyRequests { .. } | QidError::AttemptBudgetSpent { .. } => {
+            "too_many_requests"
+        }
         QidError::Config { .. }
         | QidError::Crypto { .. }
         | QidError::Storage { .. }
         | QidError::Internal { .. }
-        | QidError::TooManyRequests { .. }
-        | QidError::AttemptBudgetSpent { .. }
         | QidError::Conflict { .. }
         | QidError::UniqueViolation { .. } => "server_error",
     }

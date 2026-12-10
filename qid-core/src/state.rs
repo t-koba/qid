@@ -69,6 +69,11 @@ pub struct SharedState<Repository> {
     /// realms and key paths; entries disappear with this state, so a new
     /// configuration starts with fresh budgets instead of inheriting counters.
     pub saml_decrypt_budgets: RwLock<HashMap<String, Arc<dyn AttemptBudget>>>,
+    /// Nonce Endpoint issuance budgets owned by this state. Keys name
+    /// configured realms only, never caller-supplied network identity; entries
+    /// disappear with this state, so a new configuration starts with fresh
+    /// budgets instead of inheriting counters.
+    pub vc_nonce_budgets: RwLock<HashMap<String, Arc<dyn AttemptBudget>>>,
     native_mtls_metadata_key: Vec<u8>,
     /// Dedicated workload CAs, keyed by realm; no deployment-wide fallback.
     pub workload_cas: BTreeMap<String, WorkloadCaMaterial>,
@@ -123,6 +128,7 @@ impl<Repository> SharedState<Repository> {
             shared_cache,
             failure_budget: Arc::new(FailureBudget::new()),
             saml_decrypt_budgets: RwLock::new(HashMap::new()),
+            vc_nonce_budgets: RwLock::new(HashMap::new()),
             native_mtls_metadata_key: random_pepper(),
             workload_cas: BTreeMap::new(),
             notification_transport: None,

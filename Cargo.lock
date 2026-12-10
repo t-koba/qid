@@ -4677,6 +4677,7 @@ dependencies = [
  "p256",
  "qid-core",
  "qid-crypto",
+ "qid-http",
  "qid-oauth",
  "qid-storage",
  "rand 0.8.8",

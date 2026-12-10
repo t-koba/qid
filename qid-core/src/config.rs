@@ -2151,6 +2151,32 @@ impl RealmConfig {
                 ),
             });
         }
+        if self
+            .protocols
+            .vc
+            .nonce_rate_limit_max_attempts
+            .is_some_and(|max| max == 0)
+        {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {} protocols.vc.nonce_rate_limit_max_attempts must be positive",
+                    self.id
+                ),
+            });
+        }
+        if self
+            .protocols
+            .vc
+            .nonce_rate_limit_window_seconds
+            .is_some_and(|window| window == 0)
+        {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {} protocols.vc.nonce_rate_limit_window_seconds must be positive",
+                    self.id
+                ),
+            });
+        }
         Ok(())
     }
 }

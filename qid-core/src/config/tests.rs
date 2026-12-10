@@ -1404,6 +1404,59 @@ fn vc_consumer_audiences_are_optional_exact_and_validated() {
 }
 
 #[test]
+fn vc_nonce_rate_limit_config_defaults_rejects_zero_and_unknown_fields() {
+    use crate::config::protocol::{
+        DEFAULT_VC_NONCE_RATE_LIMIT_MAX_ATTEMPTS, DEFAULT_VC_NONCE_RATE_LIMIT_WINDOW_SECONDS,
+    };
+
+    let defaults = VcProtocolConfig::default();
+    assert_eq!(defaults.nonce_rate_limit_max_attempts, None);
+    assert_eq!(defaults.nonce_rate_limit_window_seconds, None);
+    assert_eq!(DEFAULT_VC_NONCE_RATE_LIMIT_MAX_ATTEMPTS, 5_000);
+    assert_eq!(DEFAULT_VC_NONCE_RATE_LIMIT_WINDOW_SECONDS, 300);
+
+    let configured: VcProtocolConfig = serde_json::from_str(
+        r#"{"nonce_rate_limit_max_attempts":2,"nonce_rate_limit_window_seconds":1}"#,
+    )
+    .unwrap();
+    assert_eq!(configured.nonce_rate_limit_max_attempts, Some(2));
+    assert_eq!(configured.nonce_rate_limit_window_seconds, Some(1));
+    assert!(serde_json::from_str::<VcProtocolConfig>(r#"{"nonce_rate_limit_unknown":1}"#).is_err());
+
+    // Zero is not a usable budget: validation rejects it fail-closed.
+    let mut config = minimal_config();
+    config.realms[0].protocols.vc.nonce_rate_limit_max_attempts = Some(0);
+    let error = config.validate().unwrap_err();
+    assert!(
+        error
+            .message()
+            .contains("protocols.vc.nonce_rate_limit_max_attempts"),
+        "{error}"
+    );
+    let mut config = minimal_config();
+    config.realms[0]
+        .protocols
+        .vc
+        .nonce_rate_limit_window_seconds = Some(0);
+    let error = config.validate().unwrap_err();
+    assert!(
+        error
+            .message()
+            .contains("protocols.vc.nonce_rate_limit_window_seconds"),
+        "{error}"
+    );
+
+    // Positive values validate.
+    let mut config = minimal_config();
+    config.realms[0].protocols.vc.nonce_rate_limit_max_attempts = Some(2);
+    config.realms[0]
+        .protocols
+        .vc
+        .nonce_rate_limit_window_seconds = Some(1);
+    config.validate().unwrap();
+}
+
+#[test]
 fn token_ttl_default_values() {
     let ttl = TokenTtlConfig::default();
     assert_eq!(ttl.access_token_ttl_seconds, 3600);

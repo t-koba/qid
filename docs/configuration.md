@@ -1007,6 +1007,19 @@ seconds (24 hours). Issuance requests that omit `lifetime_seconds` use
 rejected before a credential is issued. This ceiling is separate from
 token and refresh-token TTLs.
 
+`realms[].protocols.vc.nonce_rate_limit_max_attempts` and
+`realms[].protocols.vc.nonce_rate_limit_window_seconds` bound
+unauthenticated Nonce Endpoint issuance per configured realm within one
+window in each server process; both default when absent (`5000` attempts
+per `300` seconds) and both must be positive when set (`0` is a
+configuration error). Admission is enforced before a nonce is generated
+or written to the shared cache, and a spent budget fails closed with
+HTTP `429` and a generic message that names no limit, counter, or
+configuration value. The issuance budget is process-local; cross-process
+single-use replay protection still comes from atomic consumption of the
+cached nonce at the credential endpoint. No caller-controlled network
+identity (`X-Forwarded-For`, peer address) participates in the budget key.
+
 Configure a separate deployment-level `oidc_token` keyring for the primary,
 as in the VC samples. VC configurations require the selected first `oidc_token`
 keyring to be deployment-level, so primary signing cannot reuse a VC-only or

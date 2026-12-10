@@ -1618,7 +1618,7 @@ requiring an admin API session.
 | `GET` | `/.well-known/openid-credential-issuer` | Metadata when the sole configured VC issuer has no path; `400` if absent, ambiguous, or path-scoped. |
 | `GET` | `/.well-known/openid-credential-issuer/` | Metadata when the sole issuer identifier has the root slash path. |
 | `GET` | `/.well-known/openid-credential-issuer/*path` | Metadata for the VC realm whose exact issuer-derived path matches; `400` if absent or ambiguous. |
-| `POST` | `/vc/v1/nonce`, `/vc/v1/nonce/`, `/vc/v1/nonce/*path` | OID4VCI Nonce Endpoint (unauthenticated): mints a single-use `c_nonce` for the VC realm whose exact issuer-derived path matches; `400` if absent, ambiguous, or not a `jwt_vc_json` issuer. Returns `{c_nonce, c_nonce_expires_in}` with `Cache-Control: no-store`. |
+| `POST` | `/vc/v1/nonce`, `/vc/v1/nonce/`, `/vc/v1/nonce/*path` | OID4VCI Nonce Endpoint (unauthenticated): mints a single-use `c_nonce` for the VC realm whose exact issuer-derived path matches; `400` if absent, ambiguous, or not a `jwt_vc_json` issuer; `429` when that realm's process-local issuance budget is spent. Returns `{c_nonce, c_nonce_expires_in}` with `Cache-Control: no-store`. |
 | `POST` | `/vc/v1/credential` | Credential endpoint. |
 | `GET` | `/vc/v1/status/:credential_id` | Public credential status: revocation and expiry only, no subject or revocation details. |
 | `POST` | `/vc/v1/status/:credential_id/revoke` | Revoke credential status (holder-only). |
@@ -1654,14 +1654,22 @@ Metadata advertises a stable per-issuer `nonce_endpoint` only when the
 realm's current signer supports `jwt_vc_json` (same condition as the
 `jwt_vc_json` configuration). The endpoint is unauthenticated per OID4VCI:
 `POST` to the advertised path returns `{ "c_nonce": "<unpredictable>",
-"c_nonce_expires_in": 300 }` with `Cache-Control: no-store`. The wallet
-presents that value as the proof `nonce`. The server consumes it atomically
-from the shared cache after proof signature/audience/time validation and
-before any credential/status write; missing, expired, oversized, replayed,
-or cross-issuer values fail closed with `invalid_request`, and cache failures
-fail closed without issuing a credential. In multi-instance deployments
-cross-process replay protection depends on the configured shared Redis rather
-than process-local memory cache. The W3C VC JWT uses an issuer-scoped `credentialSubject.id` that
+"c_nonce_expires_in": 300 }` with `Cache-Control: no-store`. Admission
+against the realm's issuance budget
+(`protocols.vc.nonce_rate_limit_max_attempts`,
+`protocols.vc.nonce_rate_limit_window_seconds`; `5000` per `300` seconds
+by default) runs before the server generates a nonce or writes to the
+shared cache, so a denied request allocates nothing; denial is HTTP `429`
+with a generic message. The budget key is the configured realm alone (no
+`X-Forwarded-For` or client-IP derivation), and the budget is process-local.
+The wallet presents the issued value as the proof `nonce`. The server
+consumes it atomically from the shared cache after proof
+signature/audience/time validation and before any credential/status write;
+missing, expired, oversized, replayed, or cross-issuer values fail closed
+with `invalid_request`, and cache failures fail closed without issuing a
+credential. Nonce TTL and atomic take/replay semantics are unchanged. In
+multi-instance deployments cross-process replay protection depends on the
+configured shared Redis rather than process-local memory cache. The W3C VC JWT uses an issuer-scoped `credentialSubject.id` that
 equals JWT `sub`, holder binding, and an issuer-controlled qid status
 reference; status is qid-specific, not an OAuth Token Status List. The
 optional `claims` selector is a qid extension, not an OID4VCI request field,

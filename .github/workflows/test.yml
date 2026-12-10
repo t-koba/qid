@@ -360,7 +360,9 @@ jobs:
         env:
           QID_TEST_POSTGRES_URL: postgres://qid_test:qid_test@localhost:5432/qid_test
           RUSTFLAGS: "-D warnings"
-        run: cargo test -p qid-storage --test scim_cross_resource postgres_scim_cross_resource_pages_across_types --locked -- --nocapture
+        run: |
+          cargo test -p qid-storage --test scim_cross_resource postgres_scim_cross_resource_pages_across_types --locked -- --nocapture
+          cargo test -p qid-storage --lib postgres_scim_typethenid_page_holds_count_snapshot_across_commit --locked -- --nocapture
 
   all-features:
     name: All Features

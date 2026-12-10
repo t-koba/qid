@@ -20,6 +20,30 @@ const SCIM_BACKFILL_BATCH_SIZE: usize = 128;
 // request page in a handful of batched queries rather than one query per row.
 const SCIM_RESOURCE_ID_BATCH_SIZE: usize = 500;
 
+// Test-only rendezvous proving the cross-resource page reads from a single
+// snapshot: the scoped query signals after its COUNT(s) and waits before
+// materializing the page, so a concurrent commit cannot leak into it.
+// Task-local so only the scoped query pauses; writer tasks proceed.
+// Production builds never reference this gate.
+#[cfg(test)]
+pub(crate) struct ScimPageAfterCountGate {
+    pub(crate) reached: tokio::sync::Notify,
+    pub(crate) release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static SCIM_PAGE_AFTER_COUNT_GATE: std::sync::Arc<ScimPageAfterCountGate>;
+}
+
+#[cfg(test)]
+async fn scim_page_after_count_gate() {
+    if let Ok(gate) = SCIM_PAGE_AFTER_COUNT_GATE.try_with(std::sync::Arc::clone) {
+        gate.reached.notify_one();
+        gate.release.notified().await;
+    }
+}
+
 fn scim_id_batch_statement(table: &'static str, id_count: usize) -> String {
     let mut statement = format!("SELECT * FROM {table} WHERE realm_id = $1 AND id IN (");
     for index in 0..id_count {
@@ -2192,6 +2216,8 @@ impl ScimRepository for SqlRepository {
             tx.commit().await.map_err(storage_to_qid_error)?;
             return Ok((total, Vec::new()));
         }
+        #[cfg(test)]
+        scim_page_after_count_gate().await;
         let mut remaining_offset = offset;
         let mut remaining_limit = limit;
         let mut page = Vec::new();

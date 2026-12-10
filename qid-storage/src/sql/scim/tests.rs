@@ -956,3 +956,127 @@ async fn scim_device_core_attribute_migration_preserves_existing_rows() {
     assert_eq!(mud_url, None);
     pool.close().await;
 }
+
+#[tokio::test]
+async fn postgres_scim_typethenid_page_holds_count_snapshot_across_commit() {
+    use super::{SCIM_PAGE_AFTER_COUNT_GATE, ScimPageAfterCountGate, SqlRepository};
+    use crate::{RealmRepository, ScimRepository, ScimResourceSort};
+    use qid_core::models::ScimUser;
+    use qid_core::tenant::{RealmId, TenantId};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let url = match std::env::var("QID_TEST_POSTGRES_URL") {
+        Ok(url) => url,
+        Err(std::env::VarError::NotPresent) => {
+            eprintln!(
+                "skipping PostgreSQL SCIM TypeThenId snapshot test: QID_TEST_POSTGRES_URL is unset"
+            );
+            return;
+        }
+        Err(_) => panic!("QID_TEST_POSTGRES_URL must be valid Unicode"),
+    };
+    assert!(
+        url.starts_with("postgres://") || url.starts_with("postgresql://"),
+        "QID_TEST_POSTGRES_URL must be a PostgreSQL URL"
+    );
+
+    let repo = SqlRepository::connect(&url).await.unwrap();
+    repo.migrate().await.unwrap();
+
+    let tag = ulid::Ulid::new().to_string();
+    let tenant = TenantId::from(format!("pg-snap-{tag}-tenant").as_str());
+    let realm = RealmId::from(format!("pg-snap-{tag}-corp").as_str());
+    repo.create_realm(
+        &tenant,
+        &realm,
+        &format!("https://example.test/pg-snap-{tag}"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    fn snap_user(id: &str, realm: &str, name: &str) -> ScimUser {
+        ScimUser {
+            id: id.into(),
+            realm_id: realm.into(),
+            external_id: None,
+            user_name: name.into(),
+            name_json: serde_json::json!({}),
+            emails_json: serde_json::json!([]),
+            enterprise_json: serde_json::json!({}),
+            custom_attributes: Default::default(),
+            directory_provider_id: None,
+            deprovisioned_at: None,
+            active: true,
+        }
+    }
+
+    let first_id = format!("pg-snap-{tag}-a");
+    let first = snap_user(&first_id, &realm.0, &format!("pg-snap-{tag}-alice"));
+    repo.create_scim_user(&first).await.unwrap();
+
+    // Pause the page query after its COUNT(s) but before page materialization.
+    // The second user commits through a separate task without the gate, so it
+    // must not leak into the paused snapshot.
+    let gate = Arc::new(ScimPageAfterCountGate {
+        reached: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let gated_repo = repo.clone();
+    let gated_realm = realm.clone();
+    let gated_gate = Arc::clone(&gate);
+    let gated = tokio::spawn(async move {
+        SCIM_PAGE_AFTER_COUNT_GATE
+            .scope(gated_gate, async move {
+                gated_repo
+                    .query_scim_resources_page(
+                        &gated_realm,
+                        ScimResourceSort::TypeThenId,
+                        None,
+                        0,
+                        10,
+                    )
+                    .await
+            })
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
+        .await
+        .expect("page query must reach the after-count gate");
+    // `Notify::notified` completes immediately when a permit is stored, so
+    // this timeout is only a deadlock bound, never a timing assertion.
+
+    let second_id = format!("pg-snap-{tag}-b");
+    let second = snap_user(&second_id, &realm.0, &format!("pg-snap-{tag}-bob"));
+    repo.create_scim_user(&second).await.unwrap();
+    gate.release.notify_one();
+
+    let (total, page) = tokio::time::timeout(Duration::from_secs(10), gated)
+        .await
+        .expect("paused page query must complete after release")
+        .expect("page query task must not fail")
+        .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].id(), first_id.as_str());
+
+    let (total, page) = repo
+        .query_scim_resources_page(&realm, ScimResourceSort::TypeThenId, None, 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(page.len(), 2);
+    assert!(
+        page.iter()
+            .any(|resource| resource.id() == first_id.as_str())
+    );
+    assert!(
+        page.iter()
+            .any(|resource| resource.id() == second_id.as_str())
+    );
+
+    repo.delete_realm(&realm, &tenant).await.unwrap();
+    repo.close().await;
+}

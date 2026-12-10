@@ -439,7 +439,7 @@ On rejection, qid derives a deterministic, key- and ciphertext-bound fallback of
 
 ## Dependency and Quality Gates
 
-The baseline gate includes `cargo-deny` and `cargo-audit`. `deny.toml` allows common permissive licenses and currently ignores a specific advisory entry. Review advisory ignores periodically.
+The baseline gate includes `cargo-deny` and `cargo-audit`. `deny.toml` allows common permissive licenses; `deny.toml` and `.cargo/audit.toml` retain documented advisory exceptions. Review those exceptions periodically.
 
 ```sh
 cargo run -p xtask -- gate baseline

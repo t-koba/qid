@@ -69,7 +69,7 @@ jsonwebtoken = "9"
 metrics = "0.24"
 metrics-exporter-prometheus = "0.16"
 mime = "0.3"
-ed25519-dalek = { version = "2", features = ["pkcs8", "pem"] }
+ed25519-dalek = { version = "3", features = ["pkcs8", "pem"] }
 p256 = { version = "0.14", features = ["pem", "ecdsa", "pkcs8"] }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 rand = "0.8"

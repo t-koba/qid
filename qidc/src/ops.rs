@@ -268,15 +268,16 @@ impl RestoreObjectStore for LocalRestoreStore {
 // place. The swap also breaks hard links so outside links keep the old bytes.
 // There is deliberately no silent fallback to truncating the incumbent.
 //
-// Per-target metadata preservation (applied before bytes, fail closed before
-// any rename with the stage removed on error):
+// Per-target metadata preservation is applied before bytes; failures before
+// rename retain the incumbent and surface any stage-cleanup error:
 // - Linux: incumbent uid/gid via `fchown`, POSIX ACL `system.posix_acl_access`
 //   via `fsetxattr`/`fremovexattr` on the stage fd (absence is preserved by
 //   clearing any default-ACL-inherited access ACL), then incumbent mode via
 //   `fchmod`; atomic swap with `rename`.
 // - macOS: incumbent uid/gid via `fchown`, ACL via descriptor-based
 //   `fcopyfile(..., COPYFILE_ACL)`, then incumbent mode via `fchmod`; atomic
-//   swap with `rename`. Any `fcopyfile` failure is fatal.
+//   swap with `rename`. Any `fcopyfile` failure is fatal. If a copied ACL
+//   blocks stage cleanup, only that disposable stage ACL is cleared for unlink.
 // - Other Unix: fail closed because extended ACL preservation is not
 //   implemented there.
 // - Windows: incumbent DACL (with its protected/unprotected inheritance
@@ -297,6 +298,63 @@ fn overwrite_regular_file_atomically(
         file.sync_all()?;
         Ok(())
     })
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unix_overwrite_failure(
+    stage: std::fs::File,
+    staging: &std::path::Path,
+    message: String,
+) -> qid_core::QidError {
+    let message = match remove_unix_staging_file(&stage, staging) {
+        Ok(()) => message,
+        Err(cleanup) => format!("{message}; {cleanup}"),
+    };
+    drop(stage);
+    qid_core::QidError::Internal { message }
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remove_unix_staging_file(
+    stage: &std::fs::File,
+    staging: &std::path::Path,
+) -> Result<(), String> {
+    match std::fs::remove_file(staging) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::io::AsRawFd as _;
+                // A copied ACL may deny unlink of the stage itself. Restrict
+                // this disposable inode, then clear only its ACL before retrying;
+                // the incumbent ACL and bytes are never changed.
+                let fd = stage.as_raw_fd();
+                let restricted = unsafe { libc::fchmod(fd, 0o600 as libc::mode_t) };
+                if restricted != 0 {
+                    return Err(format!(
+                        "failed to remove staged restore object: {error}; failed to restrict stage permissions: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                if let Err(acl_error) = clear_macos_extended_acl(fd) {
+                    return Err(format!(
+                        "failed to remove staged restore object: {error}; failed to clear stage ACL: {acl_error}"
+                    ));
+                }
+                match std::fs::remove_file(staging) {
+                    Ok(()) => Ok(()),
+                    Err(retry) if retry.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(retry) => Err(format!(
+                        "failed to remove staged restore object after clearing its ACL: {retry}"
+                    )),
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = stage;
+                Err(format!("failed to remove staged restore object: {error}"))
+            }
+        }
+    }
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn overwrite_unix_with_hook(
@@ -351,41 +409,37 @@ fn overwrite_unix_with_hook(
     let chowned = unsafe { libc::fchown(stage.as_raw_fd(), incumbent_uid, incumbent_gid) };
     if chowned != 0 {
         let error = std::io::Error::last_os_error();
-        drop(stage);
-        let _ = std::fs::remove_file(&staging);
-        return Err(qid_core::QidError::Internal {
-            message: format!("failed to preserve restore object ownership: {error}"),
-        });
+        return Err(unix_overwrite_failure(
+            stage,
+            &staging,
+            format!("failed to preserve restore object ownership: {error}"),
+        ));
     }
     #[cfg(target_os = "linux")]
     if let Err(message) = apply_posix_acl_to_stage_fd(stage.as_raw_fd(), incumbent_acl.as_deref()) {
-        drop(stage);
-        let _ = std::fs::remove_file(&staging);
-        return Err(qid_core::QidError::Internal { message });
+        return Err(unix_overwrite_failure(stage, &staging, message));
     }
     #[cfg(target_os = "macos")]
     if let Err(message) =
         copy_acl_macos_via_fcopyfile(incumbent_file.as_raw_fd(), stage.as_raw_fd())
     {
-        drop(stage);
-        let _ = std::fs::remove_file(&staging);
-        return Err(qid_core::QidError::Internal { message });
+        return Err(unix_overwrite_failure(stage, &staging, message));
     }
     let chmoded = unsafe { libc::fchmod(stage.as_raw_fd(), incumbent_mode as libc::mode_t) };
     if chmoded != 0 {
         let error = std::io::Error::last_os_error();
-        drop(stage);
-        let _ = std::fs::remove_file(&staging);
-        return Err(qid_core::QidError::Internal {
-            message: format!("failed to preserve restore object permissions: {error}"),
-        });
+        return Err(unix_overwrite_failure(
+            stage,
+            &staging,
+            format!("failed to preserve restore object permissions: {error}"),
+        ));
     }
     if let Err(e) = write_hook(&mut stage, body) {
-        drop(stage);
-        let _ = std::fs::remove_file(&staging);
-        return Err(qid_core::QidError::Internal {
-            message: format!("failed to write restore object: {e}"),
-        });
+        return Err(unix_overwrite_failure(
+            stage,
+            &staging,
+            format!("failed to write restore object: {e}"),
+        ));
     }
     // A write can clear setuid/setgid bits even though the stage already had
     // the incumbent mode. Reapply those bits without changing its access ACL
@@ -395,11 +449,11 @@ fn overwrite_unix_with_hook(
         let chmoded = unsafe { libc::fchmod(stage.as_raw_fd(), incumbent_mode as libc::mode_t) };
         if chmoded != 0 {
             let error = std::io::Error::last_os_error();
-            drop(stage);
-            let _ = std::fs::remove_file(&staging);
-            return Err(qid_core::QidError::Internal {
-                message: format!("failed to preserve restore object permissions: {error}"),
-            });
+            return Err(unix_overwrite_failure(
+                stage,
+                &staging,
+                format!("failed to preserve restore object permissions: {error}"),
+            ));
         }
         let actual_mode = {
             use std::os::unix::fs::PermissionsExt as _;
@@ -408,22 +462,22 @@ fn overwrite_unix_with_hook(
                 .map(|metadata| metadata.permissions().mode() & 0o7777)
         };
         if !matches!(actual_mode, Ok(mode) if mode == incumbent_mode) {
-            drop(stage);
-            let _ = std::fs::remove_file(&staging);
-            return Err(qid_core::QidError::Internal {
-                message: "failed to preserve restore object permissions: mode was not retained"
-                    .to_string(),
-            });
+            return Err(unix_overwrite_failure(
+                stage,
+                &staging,
+                "failed to preserve restore object permissions: mode was not retained".to_string(),
+            ));
         }
     }
-    drop(stage);
     drop(incumbent_file);
     if let Err(e) = std::fs::rename(&staging, output_path) {
-        let _ = std::fs::remove_file(&staging);
-        return Err(qid_core::QidError::Internal {
-            message: format!("failed to replace restore object: {e}"),
-        });
+        return Err(unix_overwrite_failure(
+            stage,
+            &staging,
+            format!("failed to replace restore object: {e}"),
+        ));
     }
+    drop(stage);
     Ok(())
 }
 #[cfg(target_os = "linux")]
@@ -518,6 +572,31 @@ fn copy_acl_macos_via_fcopyfile(
         if let Some(error) = error {
             return Err(format!("failed to preserve restore object ACL: {error}"));
         }
+    }
+    Ok(())
+}
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn acl_init(count: libc::c_int) -> *mut libc::c_void;
+    fn acl_set_fd_np(fd: libc::c_int, acl: *mut libc::c_void, acl_type: libc::c_int)
+    -> libc::c_int;
+    fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
+}
+#[cfg(target_os = "macos")]
+fn clear_macos_extended_acl(fd: std::os::unix::io::RawFd) -> Result<(), String> {
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    let acl = unsafe { acl_init(0) };
+    if acl.is_null() {
+        return Err(format!(
+            "failed to allocate empty stage ACL: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let result = unsafe { acl_set_fd_np(fd, acl, ACL_TYPE_EXTENDED) };
+    let set_error = (result != 0).then(std::io::Error::last_os_error);
+    let _ = unsafe { acl_free(acl) };
+    if let Some(error) = set_error {
+        return Err(format!("failed to clear stage ACL: {error}"));
     }
     Ok(())
 }
@@ -925,6 +1004,31 @@ mod restore_confinement_tests {
 
     fn cleanup(dir: &std::path::Path) {
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_acl_entries(path: &std::path::Path) -> Vec<String> {
+        use std::process::Command;
+        let output = Command::new("ls")
+            .args(["-le", path.to_string_lossy().as_ref()])
+            .output()
+            .expect("ls -le must run");
+        assert!(output.status.success(), "ls -le must succeed");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| line.trim_start().starts_with("0:"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clear_macos_acl(path: &std::path::Path) {
+        use std::process::Command;
+        let status = Command::new("chmod")
+            .args(["-N", path.to_string_lossy().as_ref()])
+            .status()
+            .expect("macOS chmod must run");
+        assert!(status.success(), "macOS ACL fixture must be removable");
     }
 
     #[test]
@@ -1644,10 +1748,12 @@ mod restore_confinement_tests {
         std::fs::write(&object, b"old body").expect("existing object");
         std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o640))
             .expect("restrict existing mode");
+        // This ACL is observable without denying the delete right needed by
+        // atomic replacement; deny-delete behavior is covered separately.
         let chmod_status = Command::new("chmod")
             .args([
                 "+a",
-                "everyone deny delete",
+                "everyone deny readextattr",
                 object.to_string_lossy().as_ref(),
             ])
             .status()
@@ -1656,19 +1762,7 @@ mod restore_confinement_tests {
             chmod_status.success(),
             "macOS ACL fixture must be installed"
         );
-        let acl_entries = |path: &std::path::Path| {
-            let output = Command::new("ls")
-                .args(["-le", path.to_string_lossy().as_ref()])
-                .output()
-                .expect("ls -le must run");
-            assert!(output.status.success(), "ls -le must succeed");
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .filter(|line| line.trim_start().starts_with("0:"))
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        };
-        let acl_before = acl_entries(&object);
+        let acl_before = macos_acl_entries(&object);
         assert!(!acl_before.is_empty(), "macOS ACL fixture must be visible");
         let mut store = LocalRestoreStore::new(source, target);
         store
@@ -1687,12 +1781,81 @@ mod restore_confinement_tests {
             0o640
         );
         assert_eq!(
-            acl_entries(&object),
+            macos_acl_entries(&object),
             acl_before,
             "macOS ACL entries must survive the staged replacement"
         );
+        clear_macos_acl(&object);
         cleanup(&root);
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn overwrite_respects_macos_deny_delete_and_cleans_stage() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::Command;
+        let root = unique_dir("deny-delete-macos-acl");
+        let source = root.join("source");
+        let target = root.join("target");
+        let backup_dir = target.join("backup-id");
+        std::fs::create_dir_all(&source).expect("source dir");
+        std::fs::create_dir_all(&backup_dir).expect("backup dir");
+        let object = backup_dir.join("realms.json");
+        std::fs::write(&object, b"incumbent body").expect("existing object");
+        std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o640))
+            .expect("restrict existing mode");
+        let chmod_status = Command::new("chmod")
+            .args([
+                "+a",
+                "everyone deny delete",
+                object.to_string_lossy().as_ref(),
+            ])
+            .status()
+            .expect("macOS chmod must run");
+        assert!(
+            chmod_status.success(),
+            "macOS ACL fixture must be installed"
+        );
+        let acl_before = macos_acl_entries(&object);
+        assert!(!acl_before.is_empty(), "macOS ACL fixture must be visible");
+
+        let mut store = LocalRestoreStore::new(source, target);
+        let error = store
+            .write_restore_object("backup-id/realms.json", b"replacement body", true)
+            .expect_err("an ACL denying delete must refuse atomic replacement");
+        assert!(
+            error.message().contains("failed to replace restore object"),
+            "replacement should fail at the ACL-protected rename: {}",
+            error.message()
+        );
+        assert_eq!(
+            std::fs::read(&object).expect("incumbent remains readable"),
+            b"incumbent body"
+        );
+        assert_eq!(
+            std::fs::metadata(&object)
+                .expect("target metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+        assert_eq!(macos_acl_entries(&object), acl_before);
+        let remaining = std::fs::read_dir(&backup_dir)
+            .expect("backup directory")
+            .map(|entry| {
+                entry
+                    .expect("directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(remaining, vec!["realms.json".to_string()]);
+        clear_macos_acl(&object);
+        cleanup(&root);
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn overwrite_single_link_target_preserves_existing_permissions() {

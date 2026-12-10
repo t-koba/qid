@@ -390,9 +390,10 @@ The local restore helper requires relative manifest object paths and refuses
 existing symlink or reparse-point components in its source and target trees.
 Overwrite of an existing regular file stages a replacement in the same
 directory and swaps the entry only after its bytes and access metadata are
-ready. On Unix, metadata inspection uses a write-only handle, so a writable,
-unreadable incumbent remains eligible when its ACL metadata can also be
-retained. The Unix stage starts at mode `0600`; incumbent uid/gid, ACL and mode
+ready. On Unix, metadata inspection tries a read-only handle and falls back
+to write-only, so readable read-only and writable unreadable incumbents remain
+eligible when their ACL metadata can also be retained. The Unix stage starts
+at mode `0600`; incumbent uid/gid, ACL and mode
 are applied before bytes are written through the already-open handle, then
 `rename` replaces the file. Linux preserves `system.posix_acl_access`, including
 its absence (clearing any default-ACL-inherited access ACL); macOS uses

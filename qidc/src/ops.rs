@@ -306,9 +306,8 @@ fn overwrite_unix_with_hook(
 ) -> Result<(), qid_core::QidError> {
     use std::os::unix::fs::OpenOptionsExt as _;
     use std::os::unix::io::AsRawFd as _;
-    let incumbent_file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(output_path)
+    let incumbent_file = std::fs::File::open(output_path)
+        .or_else(|_| std::fs::OpenOptions::new().write(true).open(output_path))
         .map_err(|e| qid_core::QidError::Internal {
             message: format!("failed to inspect restore object: {e}"),
         })?;
@@ -1234,6 +1233,45 @@ mod restore_confinement_tests {
         );
         cleanup(&root);
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn overwrite_supports_read_only_targets() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if unsafe { libc::geteuid() } == 0 {
+            // A privileged process can also open mode-0444 files writable, so
+            // verify this compatibility behavior as an ordinary user.
+            return;
+        }
+        let root = unique_dir("read-only-target");
+        let source = root.join("source");
+        let target = root.join("target");
+        std::fs::create_dir_all(&source).expect("source dir");
+        std::fs::create_dir_all(target.join("backup-id")).expect("backup dir");
+        let object = target.join("backup-id/realms.json");
+        std::fs::write(&object, b"old body").expect("existing object");
+        std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o444))
+            .expect("remove write permission");
+
+        let mut store = LocalRestoreStore::new(source, target);
+        store
+            .write_restore_object("backup-id/realms.json", b"restored body", true)
+            .expect("read-only incumbent remains replaceable through its parent");
+        assert_eq!(
+            std::fs::metadata(&object)
+                .expect("target metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444,
+            "replacement preserves the read-only mode"
+        );
+        assert_eq!(
+            std::fs::read(&object).expect("updated object"),
+            b"restored body"
+        );
+        cleanup(&root);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn overwrite_preserves_setuid_setgid_mode_bits() {

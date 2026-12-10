@@ -386,6 +386,12 @@ cargo run --bin qidc -- --config /etc/qid/qid.yaml ops restore-execute \
   --dry-run
 ```
 
+The local restore helper requires relative manifest object paths and refuses
+existing symlink or reparse-point components in its source and target trees.
+It uses filesystem path checks rather than descriptor-relative no-follow
+operations, so prevent concurrent changes to either tree while a restore runs;
+this check is not race-free.
+
 ## Emergency Read-Only
 
 `ops.emergency.read_only` is a restore/orchestration interlock used by restore planning and execution, not daemon-enforced read-only. Set it when orchestration should treat the cluster as refusing operational writes while a restore is planned or executed.

@@ -31,16 +31,13 @@ pub trait SharedCache: Send + Sync {
     fn set(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) -> QidResult<()>;
     fn set_if_absent(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) -> QidResult<bool>;
     fn delete(&self, key: &str);
-    /// Remove and return the live value for `key`, if any. The default splits
-    /// get and delete; backends that must uphold single-use under concurrency
-    /// override this with an atomic take.
-    fn take(&self, key: &str) -> Option<Vec<u8>> {
-        let value = self.get(key);
-        if value.is_some() {
-            self.delete(key);
-        }
-        value
-    }
+    /// Atomically remove and return the live value for `key`, if any.
+    ///
+    /// The read and the removal are a single atomic step: concurrent `take`
+    /// calls for the same key must allow at most one caller to observe `Some`.
+    /// Expired entries behave as absent. No success path may rely on a split
+    /// `get` followed by `delete`.
+    fn take(&self, key: &str) -> Option<Vec<u8>>;
 }
 
 #[derive(Default)]
@@ -656,8 +653,8 @@ impl DpopState {
         Ok(nonce)
     }
 
-    /// Consume a DPoP nonce exactly once. The take is atomic on backends
-    /// that override it, so concurrent consumers cannot both succeed.
+    /// Consume a DPoP nonce exactly once. The `take` is atomic by contract,
+    /// so concurrent consumers cannot both succeed.
     pub fn consume_nonce(&self, nonce: &str, now: u64) -> QidResult<()> {
         let key = format!("{}:{nonce}", self.nonce_namespace);
         let Some(issued_at_bytes) = self.cache.take(&key) else {
@@ -1156,6 +1153,33 @@ mod tests {
         });
         assert_eq!(wins.load(Ordering::SeqCst), 1);
         assert!(state.consume_nonce(&nonce, 1_002).is_err());
+    }
+
+    #[test]
+    fn shared_cache_take_is_atomically_single_use() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const RACERS: usize = 16;
+        let cache = Arc::new(MemoryCache::new());
+        cache.set("single-use", b"once".to_vec(), 60).unwrap();
+        let barrier = Arc::new(Barrier::new(RACERS));
+        let wins = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..RACERS {
+                scope.spawn(|| {
+                    barrier.wait();
+                    if cache.take("single-use") == Some(b"once".to_vec()) {
+                        wins.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            wins.load(Ordering::SeqCst),
+            1,
+            "concurrent take must have exactly one winner"
+        );
+        assert_eq!(cache.take("single-use"), None);
+        assert_eq!(cache.get("single-use"), None);
     }
 
     #[test]

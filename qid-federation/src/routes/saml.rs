@@ -1183,6 +1183,19 @@ mod tests {
         fn delete(&self, key: &str) {
             self.store.lock().unwrap().remove(key);
         }
+
+        fn take(&self, key: &str) -> Option<Vec<u8>> {
+            let now = *self.now.lock().unwrap();
+            let mut store = self.store.lock().unwrap();
+            let live = store
+                .get(key)
+                .is_some_and(|(_, expires_at)| *expires_at > now);
+            if live {
+                store.remove(key).map(|(value, _)| value)
+            } else {
+                None
+            }
+        }
     }
 
     #[test]

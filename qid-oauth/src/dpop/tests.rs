@@ -151,6 +151,10 @@ impl SharedCache for RecordingReplayExpiry {
     fn delete(&self, _: &str) {
         unreachable!()
     }
+
+    fn take(&self, _: &str) -> Option<Vec<u8>> {
+        unreachable!()
+    }
 }
 
 struct MemoryRedisLikeTransport {

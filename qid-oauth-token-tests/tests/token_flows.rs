@@ -64,6 +64,10 @@ impl SharedCache for FailingSamlReplayCache {
     fn delete(&self, key: &str) {
         self.inner.delete(key);
     }
+
+    fn take(&self, key: &str) -> Option<Vec<u8>> {
+        self.inner.take(key)
+    }
 }
 
 async fn json_body(response: axum::response::Response) -> serde_json::Value {

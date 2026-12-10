@@ -68,6 +68,10 @@ impl SharedCache for RecordingCache {
         panic!("replay insertion must not use delete")
     }
 
+    fn take(&self, _: &str) -> Option<Vec<u8>> {
+        panic!("replay insertion must not use take")
+    }
+
     fn set_if_absent(&self, key: &str, value: Vec<u8>, ttl: u64) -> QidResult<bool> {
         self.writes
             .lock()
@@ -160,6 +164,10 @@ impl SharedCache for LocalAofCache {
 
     fn delete(&self, _: &str) {
         panic!("replay insertion must not use delete")
+    }
+
+    fn take(&self, _: &str) -> Option<Vec<u8>> {
+        panic!("replay insertion must not use take")
     }
 
     #[allow(clippy::expect_used)] // A literal nonzero fixture timeout.

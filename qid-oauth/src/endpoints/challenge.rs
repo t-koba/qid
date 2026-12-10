@@ -4,6 +4,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use qid_core::error::QidError;
 use qid_core::state::SharedState;
 use qid_core::util::now_seconds;
 use qid_core::web::JsonObject;
@@ -51,9 +52,9 @@ pub async fn challenge<R: Repository>(
     JsonObject(req): JsonObject<ChallengeRequest>,
 ) -> Response {
     let now = now_seconds();
-    let token_info = match decode_and_inspect_token::<R>(&state, &req.access_token, now).await {
-        Some(info) => info,
-        None => {
+    let decoded = match super::decode_access_token(&state, &req.access_token).await {
+        Ok(decoded) => decoded,
+        Err(QidError::Unauthorized { .. } | QidError::Crypto { .. }) => {
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(ChallengeResponse {
@@ -66,12 +67,10 @@ pub async fn challenge<R: Repository>(
             )
                 .into_response();
         }
+        Err(error) => return qid_http::error_response(error),
     };
 
-    let current_acr = token_info
-        .acr
-        .unwrap_or_else(|| "urn:qid:acr:low".to_string());
-    let _current_amr: std::collections::BTreeSet<String> = token_info.amr.into_iter().collect();
+    let current_acr = decoded.acr.unwrap_or_else(|| "urn:qid:acr:low".to_string());
 
     // An explicit list is always honored. Without one, the historical `phr`
     // default applies only when no `max_age` is requested; a `max_age`-only
@@ -91,7 +90,7 @@ pub async fn challenge<R: Repository>(
 
     let fresh = match req.max_age {
         None => true,
-        Some(max_age) => max_age_satisfied(token_info.auth_time, max_age, now),
+        Some(max_age) => max_age_satisfied(decoded.auth_time, max_age, now),
     };
 
     if acr_satisfied && fresh {
@@ -109,10 +108,7 @@ pub async fn challenge<R: Repository>(
             current_acr, required
         )
     } else {
-        format!(
-            "authentication is too old or missing auth_time for max_age {:?}",
-            req.max_age
-        )
+        "authentication is not recent enough for the requested max_age".to_string()
     };
     let claims = required_acrs.clone().map(|required| ClaimsParameter {
         id_token: IdTokenClaimsRequest {
@@ -144,31 +140,6 @@ fn max_age_satisfied(auth_time: Option<u64>, max_age: u64, now: u64) -> bool {
         auth_time,
         Some(auth_time) if auth_time <= now && now - auth_time <= max_age
     )
-}
-
-struct DecodedTokenInfo {
-    acr: Option<String>,
-    amr: Vec<String>,
-    auth_time: Option<u64>,
-}
-
-async fn decode_and_inspect_token<R: Repository>(
-    state: &Arc<SharedState<R>>,
-    token: &str,
-    now: u64,
-) -> Option<DecodedTokenInfo> {
-    let repo = &state.repo;
-    if let Ok(Some(record)) = repo.get_access_token(token).await {
-        if record.revoked || record.expires_at <= now {
-            return None;
-        }
-        return Some(DecodedTokenInfo {
-            acr: record.acr,
-            amr: record.amr,
-            auth_time: record.auth_time,
-        });
-    }
-    None
 }
 
 #[cfg(test)]

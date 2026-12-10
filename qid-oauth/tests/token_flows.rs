@@ -2049,7 +2049,7 @@ async fn jwt_bearer_client_assertion_cannot_supply_phishing_resistant_context() 
     let (status, body) = post_json(
         app,
         "/oauth2/challenge",
-        serde_json::json!({ "access_token": jti }),
+        serde_json::json!({ "access_token": access_token }),
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -8741,20 +8741,17 @@ async fn ciba_mtls_polling_binds_registered_thumbprint() {
 #[tokio::test]
 async fn challenge_defaults_to_phr_and_reflects_explicit_acr_values() {
     let (app, _token_path, state) = setup().await;
-    state
-        .repo
-        .create_user(&User {
-            id: "challenge-user".to_string(),
-            realm_id: "test".to_string(),
-            email: Some("challenge@example.com".to_string()),
-            email_verified: true,
-            display_name: Some("Challenge User".to_string()),
-            failed_login_attempts: 0,
-            locked_until: None,
-            org: None,
-        })
-        .await
-        .unwrap();
+    let challenge_user = User {
+        id: "challenge-user".to_string(),
+        realm_id: "test".to_string(),
+        email: Some("challenge@example.com".to_string()),
+        email_verified: true,
+        display_name: Some("Challenge User".to_string()),
+        failed_login_attempts: 0,
+        locked_until: None,
+        org: None,
+    };
+    state.repo.create_user(&challenge_user).await.unwrap();
     for (jti, acr, amr) in [
         ("challenge-password", "urn:qid:acr:password", vec!["pwd"]),
         ("challenge-phr", "phr", vec!["webauthn"]),
@@ -8787,11 +8784,35 @@ async fn challenge_defaults_to_phr_and_reflects_explicit_acr_values() {
             .await
             .unwrap();
     }
+    // Present formatted JWTs: the challenge must decode the token to its
+    // stored JTI rather than treating the raw JTI as the token itself.
+    let password_token = qid_oauth::endpoints::sign_access_token(
+        &state,
+        "https://id.example.com",
+        "challenge-password",
+        &challenge_user,
+        "test-client",
+        "test",
+        &[],
+        qid_oauth::endpoints::TokenIssueClaims::default(),
+    )
+    .unwrap();
+    let phr_token = qid_oauth::endpoints::sign_access_token(
+        &state,
+        "https://id.example.com",
+        "challenge-phr",
+        &challenge_user,
+        "test-client",
+        "test",
+        &[],
+        qid_oauth::endpoints::TokenIssueClaims::default(),
+    )
+    .unwrap();
 
     let (status, body) = post_json(
         app.clone(),
         "/oauth2/challenge",
-        serde_json::json!({ "access_token": "challenge-password" }),
+        serde_json::json!({ "access_token": password_token }),
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -8806,7 +8827,7 @@ async fn challenge_defaults_to_phr_and_reflects_explicit_acr_values() {
         app.clone(),
         "/oauth2/challenge",
         serde_json::json!({
-            "access_token": "challenge-password",
+            "access_token": password_token.clone(),
             "acr_values": ["phr"],
             "max_age": 60
         }),
@@ -8819,7 +8840,7 @@ async fn challenge_defaults_to_phr_and_reflects_explicit_acr_values() {
     let (status, body) = post_json(
         app.clone(),
         "/oauth2/challenge",
-        serde_json::json!({ "access_token": "challenge-phr" }),
+        serde_json::json!({ "access_token": phr_token.clone() }),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -8830,7 +8851,7 @@ async fn challenge_defaults_to_phr_and_reflects_explicit_acr_values() {
         app,
         "/oauth2/challenge",
         serde_json::json!({
-            "access_token": "challenge-phr",
+            "access_token": phr_token,
             "acr_values": ["urn:qid:acr:password"]
         }),
     )
@@ -8897,7 +8918,7 @@ async fn challenge_max_age_uses_stored_auth_time() {
                 nonce: None,
                 sender_constraint: None,
                 pairwise_subject: None,
-                token_format: TokenFormat::Jwt,
+                token_format: TokenFormat::Opaque,
                 expires_at,
                 revoked,
                 issued_at: now,
@@ -8911,7 +8932,7 @@ async fn challenge_max_age_uses_stored_auth_time() {
     let (status, body) = post_json(
         app.clone(),
         "/oauth2/challenge",
-        serde_json::json!({ "access_token": "challenge-fresh", "max_age": 60 }),
+        serde_json::json!({ "access_token": qid_oauth::endpoints::encode_opaque_access_token("challenge-fresh"), "max_age": 60 }),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -8923,7 +8944,7 @@ async fn challenge_max_age_uses_stored_auth_time() {
     let (status, body) = post_json(
         app.clone(),
         "/oauth2/challenge",
-        serde_json::json!({ "access_token": "challenge-stale", "max_age": 60 }),
+        serde_json::json!({ "access_token": qid_oauth::endpoints::encode_opaque_access_token("challenge-stale"), "max_age": 60 }),
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -8939,7 +8960,7 @@ async fn challenge_max_age_uses_stored_auth_time() {
     let (status, body) = post_json(
         app.clone(),
         "/oauth2/challenge",
-        serde_json::json!({ "access_token": "challenge-missing", "max_age": 60 }),
+        serde_json::json!({ "access_token": qid_oauth::endpoints::encode_opaque_access_token("challenge-missing"), "max_age": 60 }),
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -8950,14 +8971,17 @@ async fn challenge_max_age_uses_stored_auth_time() {
     let (status, body) = post_json(
         app.clone(),
         "/oauth2/challenge",
-        serde_json::json!({ "access_token": "challenge-future", "max_age": 3600 }),
+        serde_json::json!({ "access_token": qid_oauth::endpoints::encode_opaque_access_token("challenge-future"), "max_age": 3600 }),
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["error"], "insufficient_auth_strength");
 
     // Stored records that are expired or revoked are not active tokens.
-    for access_token in ["challenge-expired", "challenge-revoked"] {
+    for access_token in [
+        qid_oauth::endpoints::encode_opaque_access_token("challenge-expired"),
+        qid_oauth::endpoints::encode_opaque_access_token("challenge-revoked"),
+    ] {
         let (status, body) = post_json(
             app.clone(),
             "/oauth2/challenge",
@@ -8973,7 +8997,7 @@ async fn challenge_max_age_uses_stored_auth_time() {
         app.clone(),
         "/oauth2/challenge",
         serde_json::json!({
-            "access_token": "challenge-fresh",
+            "access_token": qid_oauth::endpoints::encode_opaque_access_token("challenge-fresh"),
             "acr_values": ["urn:qid:acr:password"],
             "max_age": 60
         }),
@@ -8986,7 +9010,7 @@ async fn challenge_max_age_uses_stored_auth_time() {
         app.clone(),
         "/oauth2/challenge",
         serde_json::json!({
-            "access_token": "challenge-stale",
+            "access_token": qid_oauth::endpoints::encode_opaque_access_token("challenge-stale"),
             "acr_values": ["urn:qid:acr:password"],
             "max_age": 60
         }),
@@ -9004,7 +9028,7 @@ async fn challenge_max_age_uses_stored_auth_time() {
         app,
         "/oauth2/challenge",
         serde_json::json!({
-            "access_token": "challenge-fresh",
+            "access_token": qid_oauth::endpoints::encode_opaque_access_token("challenge-fresh"),
             "acr_values": ["phr"],
             "max_age": 60
         }),

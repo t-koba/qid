@@ -468,7 +468,58 @@ fn rollback_scim_creates(store: &mut Store, users: &[String], groups: &[String])
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static RESOURCE_RANGE_VISITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_resource_range_visits() {
+    RESOURCE_RANGE_VISITS.with(|visits| visits.set(0));
+}
+
+#[cfg(test)]
+fn resource_range_visits() -> usize {
+    RESOURCE_RANGE_VISITS.with(|visits| visits.get())
+}
+
+/// Test-only wrapper that counts each element yielded by the cursor-bounded
+/// `BTreeSet::range` before row lookup. Production uses the bare `Range` with
+/// no per-row bookkeeping.
+#[cfg(test)]
+struct CountingRange<'a> {
+    inner: std::collections::btree_set::Range<'a, String>,
+}
+
+#[cfg(test)]
+impl<'a> CountingRange<'a> {
+    fn new(inner: std::collections::btree_set::Range<'a, String>) -> Self {
+        Self { inner }
+    }
+}
+
+#[cfg(test)]
+impl<'a> Iterator for CountingRange<'a> {
+    type Item = &'a String;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let next = self.inner.next();
+        if next.is_some() {
+            RESOURCE_RANGE_VISITS.with(|visits| visits.set(visits.get() + 1));
+        }
+        next
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+#[cfg(not(test))]
 type ResourceIdRange<'a> = std::iter::Peekable<std::collections::btree_set::Range<'a, String>>;
+#[cfg(test)]
+type ResourceIdRange<'a> = std::iter::Peekable<CountingRange<'a>>;
 
 fn resource_ids_after<'a>(
     ids: Option<&'a BTreeSet<String>>,
@@ -486,7 +537,16 @@ fn resource_ids_after<'a>(
         }
         _ => std::ops::Bound::Excluded(after.id.clone()),
     };
-    ids.map(|ids| ids.range((lower, std::ops::Bound::Unbounded)).peekable())
+    ids.map(|ids| {
+        #[cfg(not(test))]
+        {
+            ids.range((lower, std::ops::Bound::Unbounded)).peekable()
+        }
+        #[cfg(test)]
+        {
+            CountingRange::new(ids.range((lower, std::ops::Bound::Unbounded))).peekable()
+        }
+    })
 }
 
 fn resource_key_after(
@@ -2154,6 +2214,46 @@ mod aux_page_tests {
                 .collect::<Vec<_>>(),
             [1, 2, 3]
         );
+
+        // The same small page at early and deep anchors should yield only its
+        // rows plus one lookahead per source. The test-only counter wraps the
+        // actual cursor-bounded BTreeSet::range iterators used by this query.
+        let work_limit = 8;
+        let early = ScimResourceCursor {
+            id: "id-0010".into(),
+            type_rank: 2,
+        };
+        let deep = ScimResourceCursor {
+            id: "id-0500".into(),
+            type_rank: 2,
+        };
+        for sort in [ScimResourceSort::Id, ScimResourceSort::TypeThenId] {
+            let mut visits = Vec::with_capacity(2);
+            for (label, after) in [("early", &early), ("deep", &deep)] {
+                super::reset_resource_range_visits();
+                let (_, page) = repo
+                    .query_scim_resources_page_after(&realm, sort, None, after, work_limit)
+                    .await
+                    .unwrap();
+                let visited = super::resource_range_visits();
+                assert_eq!(page.len(), work_limit);
+                assert!(
+                    visited >= work_limit,
+                    "{label} {sort:?} counted only {visited} source keys for {work_limit}-row page"
+                );
+                assert!(
+                    visited <= work_limit + 4,
+                    "{label} {sort:?} visited {visited} source keys for {work_limit}-row page"
+                );
+                visits.push(visited);
+            }
+            assert!(
+                visits[1] <= visits[0] + 4,
+                "deep {sort:?} visited {} vs early {}; seek work must not grow with prefix",
+                visits[1],
+                visits[0]
+            );
+        }
     }
 
     #[tokio::test]

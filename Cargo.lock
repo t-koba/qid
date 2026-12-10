@@ -4730,6 +4730,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "qid-core",
  "qid-crypto",
  "qid-diagnostics",

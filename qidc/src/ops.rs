@@ -218,86 +218,492 @@ impl RestoreObjectStore for LocalRestoreStore {
             });
         }
 
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true);
         if !target_exists {
             // Exclusive creation avoids following a target that appears after
             // the metadata check, whether or not overwrite was requested.
-            options.create_new(true);
-        }
-        let mut file = options.open(&output_path).map_err(|e| {
-            if !target_exists && e.kind() == std::io::ErrorKind::AlreadyExists {
-                qid_core::QidError::BadRequest {
-                    message: "target object appeared during restore".to_string(),
-                }
-            } else {
-                qid_core::QidError::Internal {
-                    message: format!("failed to open restore object: {e}"),
-                }
-            }
-        })?;
-
-        if target_exists {
-            let link_count = hard_link_count(&file).map_err(|e| qid_core::QidError::Internal {
-                message: format!("failed to inspect restore object links: {e}"),
-            })?;
-            if link_count != 1 {
-                return Err(qid_core::QidError::BadRequest {
-                    message: format!(
-                        "refuses to overwrite hard-linked restore object (link count {link_count})"
-                    ),
-                });
-            }
-            // Keep the existing inode so its mode and ACL remain in force. A
-            // multiply linked target was rejected above before truncation.
-            file.set_len(0).map_err(|e| qid_core::QidError::Internal {
-                message: format!("failed to truncate restore object: {e}"),
-            })?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&output_path)
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        qid_core::QidError::BadRequest {
+                            message: "target object appeared during restore".to_string(),
+                        }
+                    } else {
+                        qid_core::QidError::Internal {
+                            message: format!("failed to open restore object: {e}"),
+                        }
+                    }
+                })?;
+            use std::io::Write as _;
+            file.write_all(body)
+                .map_err(|e| qid_core::QidError::Internal {
+                    message: format!("failed to write restore object: {e}"),
+                })?;
+            return Ok(output_path.display().to_string());
         }
 
-        use std::io::Write as _;
-        file.write_all(body)
-            .map_err(|e| qid_core::QidError::Internal {
-                message: format!("failed to write restore object: {e}"),
-            })?;
+        // Overwrite of an existing regular file uses an atomic staged
+        // replacement in the same directory: the incumbent directory entry is
+        // only swapped after the replacement bytes are fully staged with the
+        // incumbent access metadata. A write failure therefore leaves the
+        // incumbent bytes in place, and a hard-linked outside entry keeps its
+        // old inode. There is deliberately no silent fallback to truncating
+        // the incumbent in place.
+        overwrite_regular_file_atomically(&output_path, body)?;
         Ok(output_path.display().to_string())
     }
 }
-
-fn hard_link_count(file: &std::fs::File) -> std::io::Result<u64> {
-    #[cfg(unix)]
+// Atomic staged replacement for an existing regular restore target.
+//
+// The replacement is staged in the same parent directory (same filesystem)
+// and the directory entry is swapped atomically only after the staged bytes
+// and access metadata are fully in place. Target ownership, mode and ACL are
+// applied to the stage via its file descriptor before any body bytes are
+// written, so the stage is never more permissive than the incumbent; the
+// already-open stage handle remains writable after restrictive metadata is
+// applied (write permission is checked at open time on both Unix and
+// Windows), and a write failure therefore leaves the incumbent bytes in
+// place. The swap also breaks hard links so outside links keep the old bytes.
+// There is deliberately no silent fallback to truncating the incumbent.
+//
+// Per-target metadata preservation (applied before bytes, fail closed before
+// any rename with the stage removed on error):
+// - Linux: incumbent uid/gid via `fchown`, POSIX ACL `system.posix_acl_access`
+//   via `fsetxattr`/`fremovexattr` on the stage fd (absence is preserved by
+//   clearing any default-ACL-inherited access ACL), then incumbent mode via
+//   `fchmod`; atomic swap with `rename`.
+// - macOS: incumbent uid/gid via `fchown`, ACL via descriptor-based
+//   `fcopyfile(..., COPYFILE_ACL)`, then incumbent mode via `fchmod`; atomic
+//   swap with `rename`. Any `fcopyfile` failure is fatal.
+// - Other Unix: fail closed because extended ACL preservation is not
+//   implemented there.
+// - Windows: incumbent DACL (with its protected/unprotected inheritance
+//   flag) applied before body bytes, then swapped with `ReplaceFileW` without
+//   ignore-merge flags so ACL merge errors are fatal. Owner/group are not
+//   separately changed on the stage.
+// On platforms without an atomic staged replacement this fails closed and
+// never truncates the incumbent.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn overwrite_regular_file_atomically(
+    output_path: &std::path::Path,
+    body: &[u8],
+) -> Result<(), qid_core::QidError> {
+    overwrite_unix_with_hook(output_path, body, |file, body| {
+        use std::io::Write as _;
+        file.write_all(body)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn overwrite_unix_with_hook(
+    output_path: &std::path::Path,
+    body: &[u8],
+    write_hook: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<(), qid_core::QidError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::io::AsRawFd as _;
+    let incumbent_file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(output_path)
+        .map_err(|e| qid_core::QidError::Internal {
+            message: format!("failed to inspect restore object: {e}"),
+        })?;
+    let incumbent_meta = incumbent_file
+        .metadata()
+        .map_err(|e| qid_core::QidError::Internal {
+            message: format!("failed to inspect restore object: {e}"),
+        })?;
     {
-        use std::os::unix::fs::MetadataExt as _;
-        Ok(file.metadata()?.nlink())
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle as _;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-        };
-
-        let mut information = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: the file owns a live handle and `information` is writable
-        // storage for the Win32 API result.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(u64::from(information.nNumberOfLinks))
+        if !incumbent_meta.file_type().is_file() {
+            return Err(qid_core::QidError::BadRequest {
+                message: "refuses to overwrite non-regular restore object".to_string(),
+            });
         }
     }
-
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = file;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "hard-link count is unavailable on this platform",
-        ))
+    let incumbent_mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        incumbent_meta.permissions().mode() & 0o7777
+    };
+    let (incumbent_uid, incumbent_gid) = {
+        use std::os::unix::fs::MetadataExt as _;
+        (incumbent_meta.uid(), incumbent_meta.gid())
+    };
+    #[cfg(target_os = "linux")]
+    let incumbent_acl = read_posix_acl_via_fd(incumbent_file.as_raw_fd())
+        .map_err(|message| qid_core::QidError::Internal { message })?;
+    let parent = output_path
+        .parent()
+        .ok_or_else(|| qid_core::QidError::BadRequest {
+            message: "restore path has no parent directory".to_string(),
+        })?;
+    let staging = parent.join(format!(".qid-restore-{}.tmp", ulid::Ulid::new()));
+    let mut stage = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staging)
+        .map_err(|e| qid_core::QidError::Internal {
+            message: format!("failed to create restore object: {e}"),
+        })?;
+    let chowned = unsafe { libc::fchown(stage.as_raw_fd(), incumbent_uid, incumbent_gid) };
+    if chowned != 0 {
+        let error = std::io::Error::last_os_error();
+        drop(stage);
+        let _ = std::fs::remove_file(&staging);
+        return Err(qid_core::QidError::Internal {
+            message: format!("failed to preserve restore object ownership: {error}"),
+        });
     }
+    #[cfg(target_os = "linux")]
+    if let Err(message) = apply_posix_acl_to_stage_fd(stage.as_raw_fd(), incumbent_acl.as_deref()) {
+        drop(stage);
+        let _ = std::fs::remove_file(&staging);
+        return Err(qid_core::QidError::Internal { message });
+    }
+    #[cfg(target_os = "macos")]
+    if let Err(message) =
+        copy_acl_macos_via_fcopyfile(incumbent_file.as_raw_fd(), stage.as_raw_fd())
+    {
+        drop(stage);
+        let _ = std::fs::remove_file(&staging);
+        return Err(qid_core::QidError::Internal { message });
+    }
+    let chmoded = unsafe { libc::fchmod(stage.as_raw_fd(), incumbent_mode as libc::mode_t) };
+    if chmoded != 0 {
+        let error = std::io::Error::last_os_error();
+        drop(stage);
+        let _ = std::fs::remove_file(&staging);
+        return Err(qid_core::QidError::Internal {
+            message: format!("failed to preserve restore object permissions: {error}"),
+        });
+    }
+    if let Err(e) = write_hook(&mut stage, body) {
+        drop(stage);
+        let _ = std::fs::remove_file(&staging);
+        return Err(qid_core::QidError::Internal {
+            message: format!("failed to write restore object: {e}"),
+        });
+    }
+    // A write can clear setuid/setgid bits even though the stage already had
+    // the incumbent mode. Reapply those bits without changing its access ACL
+    // or rwx permissions, then verify the filesystem retained the requested
+    // mode before the replacement becomes visible.
+    if incumbent_mode & 0o6000 != 0 {
+        let chmoded = unsafe { libc::fchmod(stage.as_raw_fd(), incumbent_mode as libc::mode_t) };
+        if chmoded != 0 {
+            let error = std::io::Error::last_os_error();
+            drop(stage);
+            let _ = std::fs::remove_file(&staging);
+            return Err(qid_core::QidError::Internal {
+                message: format!("failed to preserve restore object permissions: {error}"),
+            });
+        }
+        let actual_mode = {
+            use std::os::unix::fs::PermissionsExt as _;
+            stage
+                .metadata()
+                .map(|metadata| metadata.permissions().mode() & 0o7777)
+        };
+        if !matches!(actual_mode, Ok(mode) if mode == incumbent_mode) {
+            drop(stage);
+            let _ = std::fs::remove_file(&staging);
+            return Err(qid_core::QidError::Internal {
+                message: "failed to preserve restore object permissions: mode was not retained"
+                    .to_string(),
+            });
+        }
+    }
+    drop(stage);
+    drop(incumbent_file);
+    if let Err(e) = std::fs::rename(&staging, output_path) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(qid_core::QidError::Internal {
+            message: format!("failed to replace restore object: {e}"),
+        });
+    }
+    Ok(())
 }
-
+#[cfg(target_os = "linux")]
+fn read_posix_acl_via_fd(fd: std::os::unix::io::RawFd) -> Result<Option<Vec<u8>>, String> {
+    use std::ffi::CString;
+    let name = CString::new("system.posix_acl_access")
+        .map_err(|e| format!("failed to preserve restore object ACL: {e}"))?;
+    let size = unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0) };
+    if size < 0 {
+        let code = std::io::Error::last_os_error().raw_os_error();
+        if code == Some(libc::ENODATA)
+            || code == Some(libc::ENOTSUP)
+            || code == Some(libc::ENOSYS)
+            || code == Some(libc::EOPNOTSUPP)
+        {
+            return Ok(None);
+        }
+        return Err(format!(
+            "failed to preserve restore object ACL: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if size == 0 {
+        return Ok(None);
+    }
+    let mut buffer = vec![0u8; size as usize];
+    let got =
+        unsafe { libc::fgetxattr(fd, name.as_ptr(), buffer.as_mut_ptr().cast(), buffer.len()) };
+    if got < 0 {
+        return Err(format!(
+            "failed to preserve restore object ACL: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    buffer.truncate(got as usize);
+    if buffer.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(buffer))
+}
+#[cfg(target_os = "linux")]
+fn apply_posix_acl_to_stage_fd(
+    fd: std::os::unix::io::RawFd,
+    acl: Option<&[u8]>,
+) -> Result<(), String> {
+    use std::ffi::CString;
+    let name = CString::new("system.posix_acl_access")
+        .map_err(|e| format!("failed to preserve restore object ACL: {e}"))?;
+    if let Some(bytes) = acl {
+        let applied =
+            unsafe { libc::fsetxattr(fd, name.as_ptr(), bytes.as_ptr().cast(), bytes.len(), 0) };
+        if applied != 0 {
+            return Err(format!(
+                "failed to preserve restore object ACL: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        return Ok(());
+    }
+    let removed = unsafe { libc::fremovexattr(fd, name.as_ptr()) };
+    if removed != 0 {
+        let code = std::io::Error::last_os_error().raw_os_error();
+        if code == Some(libc::ENODATA)
+            || code == Some(libc::ENOTSUP)
+            || code == Some(libc::ENOSYS)
+            || code == Some(libc::EOPNOTSUPP)
+        {
+            return Ok(());
+        }
+        return Err(format!(
+            "failed to preserve restore object ACL absence: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+#[cfg(target_os = "macos")]
+fn copy_acl_macos_via_fcopyfile(
+    from_fd: std::os::unix::io::RawFd,
+    to_fd: std::os::unix::io::RawFd,
+) -> Result<(), String> {
+    unsafe {
+        let state = libc::copyfile_state_alloc();
+        if state.is_null() {
+            return Err(
+                "failed to preserve restore object ACL: copy state allocation failed".to_string(),
+            );
+        }
+        let ret = libc::fcopyfile(from_fd, to_fd, state, libc::COPYFILE_ACL);
+        let error = (ret != 0).then(std::io::Error::last_os_error);
+        libc::copyfile_state_free(state);
+        if let Some(error) = error {
+            return Err(format!("failed to preserve restore object ACL: {error}"));
+        }
+    }
+    Ok(())
+}
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn overwrite_regular_file_atomically(
+    output_path: &std::path::Path,
+    body: &[u8],
+) -> Result<(), qid_core::QidError> {
+    let _ = (output_path, body);
+    Err(qid_core::QidError::Internal {
+        message:
+            "atomic overwrite with access-control preservation is unsupported on this Unix platform"
+                .to_string(),
+    })
+}
+#[cfg(windows)]
+fn overwrite_regular_file_atomically(
+    output_path: &std::path::Path,
+    body: &[u8],
+) -> Result<(), qid_core::QidError> {
+    overwrite_windows_with_hook(output_path, body, |file, body| {
+        use std::io::Write as _;
+        file.write_all(body)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })
+}
+#[cfg(windows)]
+fn overwrite_windows_with_hook(
+    output_path: &std::path::Path,
+    body: &[u8],
+    write_hook: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<(), qid_core::QidError> {
+    let parent = output_path
+        .parent()
+        .ok_or_else(|| qid_core::QidError::BadRequest {
+            message: "restore path has no parent directory".to_string(),
+        })?;
+    let staging = parent.join(format!(".qid-restore-{}.tmp", ulid::Ulid::new()));
+    let mut stage = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staging)
+        .map_err(|e| qid_core::QidError::Internal {
+            message: format!("failed to create restore object: {e}"),
+        })?;
+    if let Err(message) = copy_dacl_for_replace(output_path, &staging) {
+        drop(stage);
+        let _ = std::fs::remove_file(&staging);
+        return Err(qid_core::QidError::Internal { message });
+    }
+    if let Err(e) = write_hook(&mut stage, body) {
+        drop(stage);
+        let _ = std::fs::remove_file(&staging);
+        return Err(qid_core::QidError::Internal {
+            message: format!("failed to write restore object: {e}"),
+        });
+    }
+    drop(stage);
+    if let Err(message) = replace_file_atomic(output_path, &staging) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(qid_core::QidError::Internal { message });
+    }
+    Ok(())
+}
+#[cfg(windows)]
+fn copy_dacl_for_replace(
+    source: &std::path::Path,
+    staging: &std::path::Path,
+) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    };
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl,
+        PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    fn wide(path: &std::path::Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+    let source_wide = wide(source);
+    let staging_wide = wide(staging);
+    let mut dacl: *mut windows_sys::Win32::Security::ACL = std::ptr::null_mut();
+    let mut descriptor: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            source_wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(format!(
+            "failed to preserve restore object ACL: {}",
+            std::io::Error::from_raw_os_error(status as i32)
+        ));
+    }
+    let mut control: u16 = 0;
+    let mut revision: u32 = 0;
+    let control_ok =
+        unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
+    if control_ok == 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            LocalFree(descriptor as _);
+        }
+        return Err(format!("failed to preserve restore object ACL: {err}"));
+    }
+    let protection = if (control & SE_DACL_PROTECTED) != 0 {
+        PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        UNPROTECTED_DACL_SECURITY_INFORMATION
+    };
+    let security_info = DACL_SECURITY_INFORMATION | protection;
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            staging_wide.as_ptr(),
+            SE_FILE_OBJECT,
+            security_info,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl as *const windows_sys::Win32::Security::ACL,
+            std::ptr::null(),
+        )
+    };
+    unsafe {
+        LocalFree(descriptor as _);
+    }
+    if status != ERROR_SUCCESS {
+        return Err(format!(
+            "failed to preserve restore object ACL: {}",
+            std::io::Error::from_raw_os_error(status as i32)
+        ));
+    }
+    Ok(())
+}
+#[cfg(windows)]
+fn replace_file_atomic(
+    replaced: &std::path::Path,
+    replacement: &std::path::Path,
+) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+    fn wide(path: &std::path::Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+    let replaced_wide = wide(replaced);
+    let replacement_wide = wide(replacement);
+    let succeeded = unsafe {
+        ReplaceFileW(
+            replaced_wide.as_ptr(),
+            replacement_wide.as_ptr(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if succeeded == 0 {
+        return Err(format!(
+            "failed to replace restore object: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+#[cfg(not(any(unix, windows)))]
+fn overwrite_regular_file_atomically(
+    output_path: &std::path::Path,
+    body: &[u8],
+) -> Result<(), qid_core::QidError> {
+    let _ = (output_path, body);
+    Err(qid_core::QidError::Internal {
+        message: "atomic overwrite is unsupported on this platform".to_string(),
+    })
+}
 fn safe_join(base: &std::path::Path, relative: &str) -> Result<PathBuf, String> {
     let relative_path = std::path::Path::new(relative);
     if relative_path.is_absolute() {
@@ -681,8 +1087,9 @@ mod restore_confinement_tests {
         cleanup(&root);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
-    fn overwrite_rejects_hardlink_without_touching_either_entry() {
+    fn overwrite_breaks_hardlink_without_touching_outside_inode() {
         let root = unique_dir("hardlink-overwrite");
         let source = root.join("source");
         let target = root.join("target");
@@ -701,24 +1108,554 @@ mod restore_confinement_tests {
             panic!("hard_link failed: {e}");
         }
         let mut store = LocalRestoreStore::new(source, target);
-        let err = store
+        store
             .write_restore_object("backup-id/realms.json", b"restored body", true)
-            .expect_err("hard-linked target must be refused");
-        assert!(
-            err.message().contains("hard-linked"),
-            "unexpected error: {err}"
+            .expect("overwrite over a hard link succeeds by replacing the entry");
+        // The restore path carries the new bytes while the outside link keeps
+        // the old bytes byte-for-byte: the staged rename breaks the link
+        // instead of writing through the shared inode.
+        assert_eq!(
+            std::fs::read(&linked).expect("target restored"),
+            b"restored body"
         );
         assert_eq!(
             std::fs::read(&outside).expect("outside intact"),
             b"outside original"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let outside_ino = std::fs::metadata(&outside).expect("outside meta").ino();
+            let linked_ino = std::fs::metadata(&linked).expect("linked meta").ino();
+            assert_ne!(
+                outside_ino, linked_ino,
+                "staged replace must break the hard link"
+            );
+        }
+        cleanup(&root);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn overwrite_write_failure_leaves_incumbent_unchanged() {
+        // Deterministic injected stage-write failure: no process-global
+        // limits or signals, so this test is safe to run in parallel with
+        // other tests. The hook fails after ownership/mode/ACL have been
+        // applied to the stage, exercising the same cleanup path production
+        // uses for real write errors.
+        let root = unique_dir("overwrite-write-failure");
+        let target = root.join("target");
+        std::fs::create_dir_all(target.join("backup-id")).expect("backup dir");
+        let object = target.join("backup-id/realms.json");
+        std::fs::write(&object, b"old body").expect("existing object");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o600))
+                .expect("restrict existing mode");
+        }
+        let err = super::overwrite_unix_with_hook(
+            &object,
+            b"replacement that must not land",
+            |file, body| {
+                use std::io::Write as _;
+                file.write_all(&body[..8])?;
+                Err(std::io::Error::other("injected stage write failure"))
+            },
+        )
+        .expect_err("injected write must fail");
+        assert!(
+            err.message().contains("failed to write restore object"),
+            "unexpected error: {}",
+            err.message()
+        );
         assert_eq!(
-            std::fs::read(&linked).expect("target intact"),
-            b"outside original"
+            std::fs::read(&object).expect("incumbent intact"),
+            b"old body"
+        );
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&object)
+                    .expect("incumbent meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        let parent = object.parent().expect("parent");
+        let leftovers: Vec<_> = std::fs::read_dir(parent)
+            .expect("read parent")
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+            .filter(|name| name.to_string_lossy().starts_with(".qid-restore-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "staged file must be removed: {leftovers:?}"
+        );
+        cleanup(&root);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn overwrite_write_failure_leaves_incumbent_unchanged_windows() {
+        let root = unique_dir("overwrite-write-failure-win");
+        let target = root.join("target");
+        std::fs::create_dir_all(target.join("backup-id")).expect("backup dir");
+        let object = target.join("backup-id/realms.json");
+        std::fs::write(&object, b"old body").expect("existing object");
+        let err = super::overwrite_windows_with_hook(
+            &object,
+            b"replacement that must not land",
+            |file, body| {
+                use std::io::Write as _;
+                file.write_all(&body[..8])?;
+                Err(std::io::Error::other("injected stage write failure"))
+            },
+        )
+        .expect_err("injected write must fail");
+        assert!(
+            err.message().contains("failed to write restore object"),
+            "unexpected error: {}",
+            err.message()
+        );
+        assert_eq!(
+            std::fs::read(&object).expect("incumbent intact"),
+            b"old body"
+        );
+        let parent = object.parent().expect("parent");
+        let leftovers: Vec<_> = std::fs::read_dir(parent)
+            .expect("read parent")
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+            .filter(|name| name.to_string_lossy().starts_with(".qid-restore-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "staged file must be removed: {leftovers:?}"
+        );
+        cleanup(&root);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn overwrite_preserves_setuid_setgid_mode_bits() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if unsafe { libc::geteuid() } == 0 {
+            // The mode-bit clearing behavior is meaningful for an ordinary
+            // file owner, not for a process with privilege to retain them.
+            return;
+        }
+        let root = unique_dir("preserve-special-mode");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .expect("restrict test directory");
+        let source = root.join("source");
+        let target = root.join("target");
+        std::fs::create_dir_all(&source).expect("source dir");
+        std::fs::create_dir_all(target.join("backup-id")).expect("backup dir");
+        let object = target.join("backup-id/realms.json");
+        std::fs::write(&object, b"old body").expect("existing object");
+        std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o6750))
+            .expect("set special mode bits");
+
+        let mut store = LocalRestoreStore::new(source, target);
+        store
+            .write_restore_object("backup-id/realms.json", b"restored body", true)
+            .expect("overwrite preserves special mode bits");
+        assert_eq!(
+            std::fs::metadata(&object)
+                .expect("target metadata")
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o6750,
+            "setuid/setgid bits must survive staged writing"
+        );
+        assert_eq!(
+            std::fs::read(&object).expect("updated object"),
+            b"restored body"
         );
         cleanup(&root);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn overwrite_supports_write_only_targets() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if unsafe { libc::geteuid() } == 0 {
+            // A privileged process can read mode-0222 files regardless of the
+            // descriptor flags, so this regression is meaningful only as an
+            // ordinary user (as on the supported CI runners).
+            return;
+        }
+        let root = unique_dir("write-only-target");
+        let source = root.join("source");
+        let target = root.join("target");
+        std::fs::create_dir_all(&source).expect("source dir");
+        std::fs::create_dir_all(target.join("backup-id")).expect("backup dir");
+        let object = target.join("backup-id/realms.json");
+        std::fs::write(&object, b"old body").expect("existing object");
+        std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o222))
+            .expect("remove read permission");
+
+        let mut store = LocalRestoreStore::new(source, target);
+        store
+            .write_restore_object("backup-id/realms.json", b"restored body", true)
+            .expect("write-only incumbent remains overwritable");
+        assert_eq!(
+            std::fs::metadata(&object)
+                .expect("target metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o222,
+            "replacement preserves the write-only mode"
+        );
+        std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o600))
+            .expect("temporarily restore read permission for content assertion");
+        assert_eq!(
+            std::fs::read(&object).expect("updated object"),
+            b"restored body"
+        );
+        cleanup(&root);
+    }
+
+    #[cfg(all(unix, target_os = "linux"))]
+    #[test]
+    fn overwrite_preserves_posix_acl_xattr_where_supported() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        fn get_acl(path: &std::path::Path) -> Option<Vec<u8>> {
+            let path_c = CString::new(path.as_os_str().as_bytes()).ok()?;
+            let name = CString::new("system.posix_acl_access").ok()?;
+            let size =
+                unsafe { libc::getxattr(path_c.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+            if size < 0 {
+                return None;
+            }
+            if size == 0 {
+                return Some(Vec::new());
+            }
+            let mut buffer = vec![0u8; size as usize];
+            let got = unsafe {
+                libc::getxattr(
+                    path_c.as_ptr(),
+                    name.as_ptr(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                )
+            };
+            if got < 0 {
+                return None;
+            }
+            buffer.truncate(got as usize);
+            Some(buffer)
+        }
+        let root = unique_dir("preserve-posix-acl");
+        let source = root.join("source");
+        let target = root.join("target");
+        std::fs::create_dir_all(&source).expect("source dir");
+        std::fs::create_dir_all(target.join("backup-id")).expect("backup dir");
+        let object = target.join("backup-id/realms.json");
+        std::fs::write(&object, b"old body").expect("existing object");
+        std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o640))
+            .expect("restrict existing mode");
+        const UNDEF: u32 = 0xffff_ffff;
+        fn acl_blob() -> Vec<u8> {
+            let mut blob = Vec::new();
+            blob.extend_from_slice(&2u32.to_le_bytes());
+            for (tag, perm, id) in [
+                (1u16, 6u16, UNDEF),
+                (2u16, 4u16, 65534u32),
+                (4u16, 4u16, UNDEF),
+                (16u16, 4u16, UNDEF),
+                (32u16, 0u16, UNDEF),
+            ] {
+                blob.extend_from_slice(&tag.to_le_bytes());
+                blob.extend_from_slice(&perm.to_le_bytes());
+                blob.extend_from_slice(&id.to_le_bytes());
+            }
+            blob
+        }
+        let object_c = CString::new(object.as_os_str().as_bytes()).expect("object cstring");
+        let name = CString::new("system.posix_acl_access").expect("acl name");
+        let blob = acl_blob();
+        let applied = unsafe {
+            libc::setxattr(
+                object_c.as_ptr(),
+                name.as_ptr(),
+                blob.as_ptr().cast(),
+                blob.len(),
+                0,
+            )
+        };
+        if applied != 0 {
+            let code = std::io::Error::last_os_error().raw_os_error();
+            if code == Some(libc::ENOTSUP)
+                || code == Some(libc::ENOSYS)
+                || code == Some(libc::EPERM)
+                || code == Some(libc::EOPNOTSUPP)
+            {
+                cleanup(&root);
+                return;
+            }
+            panic!(
+                "setxattr for POSIX ACL fixture failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o222))
+            .expect("make ACL fixture write-only");
+        let before = get_acl(&object).expect("ACL fixture must be readable");
+        let mut store = LocalRestoreStore::new(source, target);
+        store
+            .write_restore_object("backup-id/realms.json", b"restored body", true)
+            .expect("overwrite with extended ACL succeeds");
+        assert_eq!(
+            std::fs::metadata(&object)
+                .expect("target metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o222,
+            "write-only mode must survive the staged replacement"
+        );
+        assert_eq!(
+            get_acl(&object).expect("ACL must remain readable"),
+            before,
+            "POSIX ACL xattr must survive a write-only staged replacement"
+        );
+        std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o600))
+            .expect("temporarily restore read permission for content assertion");
+        assert_eq!(
+            std::fs::read(&object).expect("updated object"),
+            b"restored body"
+        );
+        cleanup(&root);
+    }
+    #[cfg(all(unix, target_os = "linux"))]
+    #[test]
+    fn overwrite_clears_inherited_default_acl_when_incumbent_has_none() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        fn get_access_acl(path: &std::path::Path) -> Result<Option<Vec<u8>>, i32> {
+            let path_c = CString::new(path.as_os_str().as_bytes()).expect("path cstring");
+            let name = CString::new("system.posix_acl_access").expect("acl name");
+            let size =
+                unsafe { libc::getxattr(path_c.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+            if size < 0 {
+                let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if code == libc::ENODATA {
+                    return Ok(None);
+                }
+                return Err(code);
+            }
+            if size == 0 {
+                return Ok(None);
+            }
+            let mut buffer = vec![0u8; size as usize];
+            let got = unsafe {
+                libc::getxattr(
+                    path_c.as_ptr(),
+                    name.as_ptr(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                )
+            };
+            if got < 0 {
+                let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if code == libc::ENODATA {
+                    return Ok(None);
+                }
+                return Err(code);
+            }
+            buffer.truncate(got as usize);
+            Ok(Some(buffer))
+        }
+        const UNDEF: u32 = 0xffff_ffff;
+        fn default_blob() -> Vec<u8> {
+            let mut blob = Vec::new();
+            blob.extend_from_slice(&2u32.to_le_bytes());
+            for (tag, perm, id) in [
+                (1u16, 7u16, UNDEF),
+                (2u16, 4u16, 65534u32),
+                (4u16, 4u16, UNDEF),
+                (16u16, 4u16, UNDEF),
+                (32u16, 0u16, UNDEF),
+            ] {
+                blob.extend_from_slice(&tag.to_le_bytes());
+                blob.extend_from_slice(&perm.to_le_bytes());
+                blob.extend_from_slice(&id.to_le_bytes());
+            }
+            blob
+        }
+        let root = unique_dir("clear-inherited-acl");
+        let source = root.join("source");
+        let parent = root.join("target/backup-id");
+        std::fs::create_dir_all(&source).expect("source dir");
+        std::fs::create_dir_all(&parent).expect("backup dir");
+        let parent_c = CString::new(parent.as_os_str().as_bytes()).expect("parent cstring");
+        let default_name = CString::new("system.posix_acl_default").expect("default name");
+        let blob = default_blob();
+        let applied = unsafe {
+            libc::setxattr(
+                parent_c.as_ptr(),
+                default_name.as_ptr(),
+                blob.as_ptr().cast(),
+                blob.len(),
+                0,
+            )
+        };
+        if applied != 0 {
+            let code = std::io::Error::last_os_error().raw_os_error();
+            if code == Some(libc::ENOTSUP)
+                || code == Some(libc::ENOSYS)
+                || code == Some(libc::EPERM)
+                || code == Some(libc::EOPNOTSUPP)
+            {
+                cleanup(&root);
+                return;
+            }
+            panic!(
+                "setxattr for default ACL fixture failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let object = parent.join("realms.json");
+        std::fs::write(&object, b"old body").expect("existing object");
+        std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o600))
+            .expect("restrict existing mode");
+        let object_c = CString::new(object.as_os_str().as_bytes()).expect("object cstring");
+        let access_name = CString::new("system.posix_acl_access").expect("access name");
+        let removed = unsafe { libc::removexattr(object_c.as_ptr(), access_name.as_ptr()) };
+        if removed != 0 {
+            let code = std::io::Error::last_os_error().raw_os_error();
+            if code != Some(libc::ENODATA)
+                && code != Some(libc::ENOTSUP)
+                && code != Some(libc::ENOSYS)
+                && code != Some(libc::EOPNOTSUPP)
+            {
+                panic!(
+                    "removexattr for incumbent ACL fixture failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+        match get_access_acl(&object) {
+            Ok(None) => {}
+            Ok(Some(_)) => panic!("incumbent fixture must have no access ACL"),
+            Err(code) => {
+                if code == libc::ENOTSUP || code == libc::ENOSYS || code == libc::EOPNOTSUPP {
+                    cleanup(&root);
+                    return;
+                }
+                panic!("getxattr for incumbent fixture failed: {code}");
+            }
+        }
+        let mut store = LocalRestoreStore::new(source, root.join("target"));
+        store
+            .write_restore_object("backup-id/realms.json", b"restored body", true)
+            .expect("overwrite with no incumbent ACL succeeds");
+        assert_eq!(
+            std::fs::read(&object).expect("updated object"),
+            b"restored body"
+        );
+        assert_eq!(
+            std::fs::metadata(&object)
+                .expect("target metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(
+            matches!(get_access_acl(&object), Ok(None)),
+            "stage must not retain inherited access ACL when incumbent has none"
+        );
+        cleanup(&root);
+    }
+    #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+    #[test]
+    fn overwrite_fails_closed_on_unhandled_unix_acl_platforms() {
+        let root = unique_dir("unsupported-unix-acl");
+        let target = root.join("target");
+        std::fs::create_dir_all(target.join("backup-id")).expect("backup dir");
+        let object = target.join("backup-id/realms.json");
+        std::fs::write(&object, b"old body").expect("existing object");
+        let mut store = LocalRestoreStore::new(root.join("source"), target);
+        let err = store
+            .write_restore_object("backup-id/realms.json", b"replacement", true)
+            .expect_err("unsupported ACL platform must fail closed");
+        assert!(err.message().contains("unsupported"));
+        assert_eq!(
+            std::fs::read(&object).expect("incumbent intact"),
+            b"old body"
+        );
+        cleanup(&root);
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn overwrite_preserves_macos_acl() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::Command;
+        let root = unique_dir("preserve-macos-acl");
+        let source = root.join("source");
+        let target = root.join("target");
+        std::fs::create_dir_all(&source).expect("source dir");
+        std::fs::create_dir_all(target.join("backup-id")).expect("backup dir");
+        let object = target.join("backup-id/realms.json");
+        std::fs::write(&object, b"old body").expect("existing object");
+        std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o640))
+            .expect("restrict existing mode");
+        let chmod_status = Command::new("chmod")
+            .args([
+                "+a",
+                "everyone deny delete",
+                object.to_string_lossy().as_ref(),
+            ])
+            .status()
+            .expect("macOS chmod must run");
+        assert!(
+            chmod_status.success(),
+            "macOS ACL fixture must be installed"
+        );
+        let acl_entries = |path: &std::path::Path| {
+            let output = Command::new("ls")
+                .args(["-le", path.to_string_lossy().as_ref()])
+                .output()
+                .expect("ls -le must run");
+            assert!(output.status.success(), "ls -le must succeed");
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|line| line.trim_start().starts_with("0:"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let acl_before = acl_entries(&object);
+        assert!(!acl_before.is_empty(), "macOS ACL fixture must be visible");
+        let mut store = LocalRestoreStore::new(source, target);
+        store
+            .write_restore_object("backup-id/realms.json", b"restored body", true)
+            .expect("overwrite succeeds");
+        assert_eq!(
+            std::fs::read(&object).expect("updated object"),
+            b"restored body"
+        );
+        assert_eq!(
+            std::fs::metadata(&object)
+                .expect("target metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+        assert_eq!(
+            acl_entries(&object),
+            acl_before,
+            "macOS ACL entries must survive the staged replacement"
+        );
+        cleanup(&root);
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn overwrite_single_link_target_preserves_existing_permissions() {
         let root = unique_dir("preserve-target-mode");
@@ -734,12 +1671,10 @@ mod restore_confinement_tests {
             std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o600))
                 .expect("restrict existing mode");
         }
-
         let mut store = LocalRestoreStore::new(source, target);
         store
             .write_restore_object("backup-id/realms.json", b"restored body", true)
             .expect("ordinary overwrite succeeds");
-
         assert_eq!(
             std::fs::read(&object).expect("updated object"),
             b"restored body"
@@ -756,6 +1691,141 @@ mod restore_confinement_tests {
                 0o600
             );
         }
+        cleanup(&root);
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn overwrite_preserves_ownership_where_supported() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let root = unique_dir("preserve-ownership");
+        let source = root.join("source");
+        let target = root.join("target");
+        std::fs::create_dir_all(&source).expect("source dir");
+        std::fs::create_dir_all(target.join("backup-id")).expect("backup dir");
+        let object = target.join("backup-id/realms.json");
+        std::fs::write(&object, b"old body").expect("existing object");
+        std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o600))
+            .expect("restrict existing mode");
+        let before = std::fs::metadata(&object).expect("before meta");
+        let (uid, gid) = (before.uid(), before.gid());
+        let mut store = LocalRestoreStore::new(source, target);
+        store
+            .write_restore_object("backup-id/realms.json", b"restored body", true)
+            .expect("overwrite succeeds");
+        let after = std::fs::metadata(&object).expect("after meta");
+        assert_eq!((after.uid(), after.gid()), (uid, gid));
+        assert_eq!(after.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read(&object).expect("updated object"),
+            b"restored body"
+        );
+        cleanup(&root);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn overwrite_preserves_protected_windows_dacl() {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+        use windows_sys::Win32::Security::Authorization::{
+            GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+        };
+        use windows_sys::Win32::Security::{
+            DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl,
+            PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+        };
+
+        fn wide(path: &std::path::Path) -> Vec<u16> {
+            path.as_os_str().encode_wide().chain(Some(0)).collect()
+        }
+        fn dacl_snapshot(path: &std::path::Path) -> (Vec<u8>, bool) {
+            let name = wide(path);
+            let mut dacl: *mut windows_sys::Win32::Security::ACL = std::ptr::null_mut();
+            let mut descriptor: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR =
+                std::ptr::null_mut();
+            let status = unsafe {
+                GetNamedSecurityInfoW(
+                    name.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut dacl,
+                    std::ptr::null_mut(),
+                    &mut descriptor,
+                )
+            };
+            assert_eq!(status, ERROR_SUCCESS, "query DACL");
+            let mut control = 0u16;
+            let mut revision = 0u32;
+            let control_ok =
+                unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
+            assert_ne!(control_ok, 0, "query DACL protection state");
+            let acl_bytes = if dacl.is_null() {
+                Vec::new()
+            } else {
+                let size = unsafe { usize::from((*dacl).AclSize) };
+                unsafe { std::slice::from_raw_parts(dacl.cast::<u8>(), size) }.to_vec()
+            };
+            unsafe {
+                LocalFree(descriptor as _);
+            }
+            (acl_bytes, control & SE_DACL_PROTECTED != 0)
+        }
+
+        let root = unique_dir("preserve-protected-dacl");
+        let source = root.join("source");
+        let target = root.join("target");
+        std::fs::create_dir_all(&source).expect("source dir");
+        std::fs::create_dir_all(target.join("backup-id")).expect("backup dir");
+        let object = target.join("backup-id/realms.json");
+        std::fs::write(&object, b"old body").expect("existing object");
+
+        let object_wide = wide(&object);
+        let mut dacl: *mut windows_sys::Win32::Security::ACL = std::ptr::null_mut();
+        let mut descriptor: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR =
+            std::ptr::null_mut();
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                object_wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        assert_eq!(status, ERROR_SUCCESS, "query incumbent DACL");
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                object_wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null(),
+            )
+        };
+        unsafe {
+            LocalFree(descriptor as _);
+        }
+        assert_eq!(status, ERROR_SUCCESS, "protect incumbent DACL");
+        let before = dacl_snapshot(&object);
+        assert!(before.1, "fixture DACL must be protected");
+
+        let mut store = LocalRestoreStore::new(source, target);
+        store
+            .write_restore_object("backup-id/realms.json", b"restored body", true)
+            .expect("overwrite with protected DACL succeeds");
+        assert_eq!(
+            std::fs::read(&object).expect("updated object"),
+            b"restored body"
+        );
+        let after = dacl_snapshot(&object);
+        assert!(after.1, "replacement must retain DACL protection");
+        assert_eq!(after.0, before.0, "replacement must retain the DACL");
         cleanup(&root);
     }
 

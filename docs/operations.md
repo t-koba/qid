@@ -388,14 +388,25 @@ cargo run --bin qidc -- --config /etc/qid/qid.yaml ops restore-execute \
 
 The local restore helper requires relative manifest object paths and refuses
 existing symlink or reparse-point components in its source and target trees.
-Overwrite writes regular files with one hard link in place, preserving their
-existing permissions and ACLs. It refuses multiply linked targets before
-modifying them, so an overwrite cannot change another hard-link target; it also
-fails closed if the link count cannot be read, uses exclusive creation for new
-objects, and rejects non-regular targets. The helper uses filesystem path
-checks rather than descriptor-relative no-follow operations, so prevent
-concurrent changes to either tree while the restore runs; this check is not
-race-free.
+Overwrite of an existing regular file stages a replacement in the same
+directory and swaps the entry only after its bytes and access metadata are
+ready. On Unix, metadata inspection uses a write-only handle, so a writable,
+unreadable incumbent remains eligible when its ACL metadata can also be
+retained. The Unix stage starts at mode `0600`; incumbent uid/gid, ACL and mode
+are applied before bytes are written through the already-open handle, then
+`rename` replaces the file. Linux preserves `system.posix_acl_access`, including
+its absence (clearing any default-ACL-inherited access ACL); macOS uses
+descriptor-based `fcopyfile(..., COPYFILE_ACL)`. Windows applies the incumbent
+DACL and its protected/unprotected inheritance state before writing, then calls
+`ReplaceFileW` without ignore-merge flags. Other Unix targets fail closed rather
+than dropping ACLs. A failed write or metadata step leaves incumbent bytes
+unchanged; replacement breaks hard links so outside entries retain their old
+bytes. If required metadata cannot be retained, overwrite fails before
+replacing and never truncates in place. New objects use exclusive creation and
+non-regular targets are rejected. Path checks use filesystem paths, not
+descriptor-relative no-follow operations, and are not race-free; prevent
+concurrent changes to either tree while restoring. No power-loss durability is
+claimed.
 
 ## Emergency Read-Only
 

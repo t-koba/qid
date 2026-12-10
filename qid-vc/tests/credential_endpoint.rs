@@ -1424,6 +1424,66 @@ fn sign_standard_proof_with_header_jwk(
     )
 }
 
+async fn fetch_c_nonce(app: &Router, nonce_uri: &str) -> (String, u64) {
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(nonce_uri)
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get("cache-control").unwrap(),
+        "no-store",
+        "nonce responses must not be cached"
+    );
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let nonce = body["c_nonce"]
+        .as_str()
+        .expect("c_nonce must be a string")
+        .to_string();
+    let expires_in = body["c_nonce_expires_in"]
+        .as_u64()
+        .expect("c_nonce_expires_in must be a number");
+    assert!(
+        !nonce.is_empty(),
+        "c_nonce must be unpredictable and non-empty"
+    );
+    (nonce, expires_in)
+}
+
+async fn sign_proof_with_fresh_nonce(
+    app: &Router,
+    private_pem: &str,
+    header_jwk: serde_json::Value,
+    extra_header: Option<serde_json::Value>,
+    mut payload: serde_json::Value,
+) -> String {
+    let (nonce, _) = fetch_c_nonce(app, "/vc/v1/nonce").await;
+    payload["nonce"] = serde_json::Value::String(nonce);
+    sign_standard_proof_with_header_jwk(private_pem, header_jwk, extra_header, &payload)
+}
+
+async fn setup_es256_issuer_app() -> (Router, Arc<SharedState<SqlRepository>>, User, TestDb) {
+    let (app, state, user, db) = setup().await;
+    drop(app);
+    let issuer_key = generate_es256("vc-test").unwrap();
+    let issuer_signer =
+        Arc::new(LocalSigner::from_ec_pem("vc-test", issuer_key.private_pem.as_bytes()).unwrap());
+    let mut state_mut = Arc::try_unwrap(state).ok().expect("exclusive test state");
+    state_mut
+        .vc_issuer_signers
+        .insert("test".into(), issuer_signer);
+    state_mut.jwks = serde_json::json!({ "keys": [issuer_key.public_jwk] });
+    let state = Arc::new(state_mut);
+    let app = Router::new()
+        .route(&state.paths.jwks, get(test_jwks))
+        .merge(qid_vc::vc_routes::<SqlRepository>())
+        .with_state(state.clone());
+    (app, state, user, db)
+}
+
 #[tokio::test]
 async fn oid4vci_jwt_vc_json_wallet_issues_verifies_and_revokes() {
     let (app, state, user, db) = setup().await;
@@ -1495,6 +1555,11 @@ async fn oid4vci_jwt_vc_json_wallet_issues_verifies_and_revokes() {
         metadata["jwks_uri"],
         serde_json::json!(format!("https://id.example.com{}", state.paths.jwks))
     );
+    assert_eq!(
+        metadata["nonce_endpoint"],
+        serde_json::json!("https://id.example.com/vc/v1/nonce"),
+        "jwt_vc_json issuers must advertise a stable per-issuer nonce endpoint"
+    );
     // The standard configuration uses format-appropriate names only.
     assert!(standard.get("claim_names").is_none());
     // The private configuration is still advertised unchanged.
@@ -1515,12 +1580,14 @@ async fn oid4vci_jwt_vc_json_wallet_issues_verifies_and_revokes() {
         "iat": util::now_seconds(),
         "jti": format!("proof-{}", ulid::Ulid::new()),
     });
-    let proof = sign_standard_proof_with_header_jwk(
+    let proof = sign_proof_with_fresh_nonce(
+        &app,
         &holder.private_pem,
         stripped_jwk.clone(),
         None,
-        &proof_payload,
-    );
+        proof_payload,
+    )
+    .await;
     let access_token =
         issue_access_token_with_scopes(&state, &user, &[standard_scope.to_string()]).await;
     let request = Request::builder()
@@ -1687,17 +1754,19 @@ async fn oid4vci_jwt_vc_json_wallet_issues_verifies_and_revokes() {
 
     // Compatible wallets that still send `kid` and `alg` keep working when the
     // JWK `alg` matches the proof `alg`.
-    let compat_proof = sign_standard_proof_with_header_jwk(
+    let compat_proof = sign_proof_with_fresh_nonce(
+        &app,
         &holder.private_pem,
         public_jwk_json(&holder.public_jwk),
         None,
-        &serde_json::json!({
+        serde_json::json!({
             "iss": "vc-client",
             "aud": "https://id.example.com",
             "iat": util::now_seconds(),
             "jti": format!("proof-{}", ulid::Ulid::new()),
         }),
-    );
+    )
+    .await;
     let compat_request = Request::builder()
         .method(Method::POST)
         .uri("/vc/v1/credential")
@@ -1715,17 +1784,19 @@ async fn oid4vci_jwt_vc_json_wallet_issues_verifies_and_revokes() {
     assert_eq!(compat_response.status(), StatusCode::OK);
 
     // A present null `iss` is malformed, not equivalent to an absent optional claim.
-    let null_issuer_proof = sign_standard_proof_with_header_jwk(
+    let null_issuer_proof = sign_proof_with_fresh_nonce(
+        &app,
         &holder.private_pem,
         stripped_jwk.clone(),
         None,
-        &serde_json::json!({
+        serde_json::json!({
             "iss": null,
             "aud": "https://id.example.com",
             "iat": util::now_seconds(),
             "jti": format!("proof-{}", ulid::Ulid::new()),
         }),
-    );
+    )
+    .await;
     let null_issuer_request = Request::builder()
         .method(Method::POST)
         .uri("/vc/v1/credential")
@@ -1761,11 +1832,14 @@ async fn oid4vci_jwt_vc_json_wallet_issues_verifies_and_revokes() {
             "jti": format!("proof-{}", ulid::Ulid::new()),
         }),
     ] {
+        let mut timed_claims = time_claims.clone();
+        let (timed_nonce, _) = fetch_c_nonce(&app, "/vc/v1/nonce").await;
+        timed_claims["nonce"] = serde_json::Value::String(timed_nonce);
         let invalid_time_proof = sign_standard_proof_with_header_jwk(
             &holder.private_pem,
             stripped_jwk.clone(),
             None,
-            &time_claims,
+            &timed_claims,
         );
         let invalid_time_request = Request::builder()
             .method(Method::POST)
@@ -1786,17 +1860,19 @@ async fn oid4vci_jwt_vc_json_wallet_issues_verifies_and_revokes() {
 
     // Unimplemented standard request fields fail closed; notably, an
     // encryption request must never be silently served as a plaintext VC.
-    let extension_proof = sign_standard_proof_with_header_jwk(
+    let extension_proof = sign_proof_with_fresh_nonce(
+        &app,
         &holder.private_pem,
         stripped_jwk.clone(),
         None,
-        &serde_json::json!({
+        serde_json::json!({
             "iss": "vc-client",
             "aud": "https://id.example.com",
             "iat": util::now_seconds(),
             "jti": format!("proof-{}", ulid::Ulid::new()),
         }),
-    );
+    )
+    .await;
     for (name, value) in [
         ("format", serde_json::json!("jwt_vc_json")),
         ("nonce", serde_json::json!("")),
@@ -1831,17 +1907,19 @@ async fn oid4vci_jwt_vc_json_wallet_issues_verifies_and_revokes() {
     // Private JWK material in the proof header is rejected fail-closed.
     let mut private_jwk = stripped_jwk.clone();
     private_jwk["d"] = serde_json::json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
-    let private_proof = sign_standard_proof_with_header_jwk(
+    let private_proof = sign_proof_with_fresh_nonce(
+        &app,
         &holder.private_pem,
         private_jwk,
         None,
-        &serde_json::json!({
+        serde_json::json!({
             "iss": "vc-client",
             "aud": "https://id.example.com",
             "iat": util::now_seconds(),
             "jti": format!("proof-{}", ulid::Ulid::new()),
         }),
-    );
+    )
+    .await;
     let private_request = Request::builder()
         .method(Method::POST)
         .uri("/vc/v1/credential")
@@ -1869,17 +1947,19 @@ async fn oid4vci_jwt_vc_json_wallet_issues_verifies_and_revokes() {
     // A public JWK extension outside the implemented profile is rejected.
     let mut extended_jwk = stripped_jwk.clone();
     extended_jwk["key_ops"] = serde_json::json!(["verify"]);
-    let extended_jwk_proof = sign_standard_proof_with_header_jwk(
+    let extended_jwk_proof = sign_proof_with_fresh_nonce(
+        &app,
         &holder.private_pem,
         extended_jwk,
         None,
-        &serde_json::json!({
+        serde_json::json!({
             "iss": "vc-client",
             "aud": "https://id.example.com",
             "iat": util::now_seconds(),
             "jti": format!("proof-{}", ulid::Ulid::new()),
         }),
-    );
+    )
+    .await;
     let extended_jwk_request = Request::builder()
         .method(Method::POST)
         .uri("/vc/v1/credential")
@@ -1897,17 +1977,19 @@ async fn oid4vci_jwt_vc_json_wallet_issues_verifies_and_revokes() {
     assert_eq!(extended_jwk_response.status(), StatusCode::BAD_REQUEST);
 
     // Unsupported JOSE critical/encoding parameters are not silently ignored.
-    let unsupported_header_proof = sign_standard_proof_with_header_jwk(
+    let unsupported_header_proof = sign_proof_with_fresh_nonce(
+        &app,
         &holder.private_pem,
         stripped_jwk.clone(),
         Some(serde_json::json!({ "b64": false, "crit": ["b64"] })),
-        &serde_json::json!({
+        serde_json::json!({
             "iss": "vc-client",
             "aud": "https://id.example.com",
             "iat": util::now_seconds(),
             "jti": format!("proof-{}", ulid::Ulid::new()),
         }),
-    );
+    )
+    .await;
     let unsupported_header_request = Request::builder()
         .method(Method::POST)
         .uri("/vc/v1/credential")
@@ -1932,17 +2014,19 @@ async fn oid4vci_jwt_vc_json_wallet_issues_verifies_and_revokes() {
     );
 
     // An empty `kid` alongside `jwk` still counts as a second key reference.
-    let empty_kid_proof = sign_standard_proof_with_header_jwk(
+    let empty_kid_proof = sign_proof_with_fresh_nonce(
+        &app,
         &holder.private_pem,
         stripped_jwk.clone(),
         Some(serde_json::json!({ "kid": "" })),
-        &serde_json::json!({
+        serde_json::json!({
             "iss": "vc-client",
             "aud": "https://id.example.com",
             "iat": util::now_seconds(),
             "jti": format!("proof-{}", ulid::Ulid::new()),
         }),
-    );
+    )
+    .await;
     let empty_kid_request = Request::builder()
         .method(Method::POST)
         .uri("/vc/v1/credential")
@@ -1962,17 +2046,19 @@ async fn oid4vci_jwt_vc_json_wallet_issues_verifies_and_revokes() {
     // A JWK `alg` that disagrees with the proof `alg` is rejected.
     let mut mismatched_jwk = stripped_jwk.clone();
     mismatched_jwk["alg"] = serde_json::json!("EdDSA");
-    let mismatched_proof = sign_standard_proof_with_header_jwk(
+    let mismatched_proof = sign_proof_with_fresh_nonce(
+        &app,
         &holder.private_pem,
         mismatched_jwk,
         None,
-        &serde_json::json!({
+        serde_json::json!({
             "iss": "vc-client",
             "aud": "https://id.example.com",
             "iat": util::now_seconds(),
             "jti": format!("proof-{}", ulid::Ulid::new()),
         }),
-    );
+    )
+    .await;
     let mismatched_request = Request::builder()
         .method(Method::POST)
         .uri("/vc/v1/credential")
@@ -2100,5 +2186,381 @@ async fn oid4vci_jwt_vc_json_hidden_with_symmetric_issuer() {
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["error"], "invalid_request");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn oid4vci_nonce_endpoint_issues_unpredictable_single_use_nonce() {
+    let (app, state, _user, db) = setup_es256_issuer_app().await;
+
+    // Metadata advertises a stable per-issuer nonce endpoint only for jwt_vc_json issuers.
+    let metadata_request = Request::builder()
+        .method(Method::GET)
+        .uri("/.well-known/openid-credential-issuer")
+        .body(Body::empty())
+        .unwrap();
+    let metadata_response = app.clone().oneshot(metadata_request).await.unwrap();
+    assert_eq!(metadata_response.status(), StatusCode::OK);
+    let metadata_bytes = metadata_response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let metadata: serde_json::Value = serde_json::from_slice(&metadata_bytes).unwrap();
+    assert_eq!(
+        metadata["nonce_endpoint"],
+        serde_json::json!("https://id.example.com/vc/v1/nonce")
+    );
+
+    // The endpoint is unauthenticated and returns JSON with Cache-Control: no-store.
+    let (first, expires_in) = fetch_c_nonce(&app, "/vc/v1/nonce").await;
+    assert_eq!(expires_in, qid_vc::OID4VCI_NONCE_TTL_SECONDS);
+    assert!(expires_in > 0 && expires_in <= 600);
+    let (second, second_expires) = fetch_c_nonce(&app, "/vc/v1/nonce").await;
+    assert_eq!(second_expires, qid_vc::OID4VCI_NONCE_TTL_SECONDS);
+    assert_ne!(first, second, "c_nonce values must be unpredictable");
+    assert!(first.len() >= 16 && second.len() >= 16);
+
+    // Unknown nonce paths fail closed without issuing a nonce.
+    let unknown = Request::builder()
+        .method(Method::POST)
+        .uri("/vc/v1/nonce/unknown-realm-path")
+        .body(Body::empty())
+        .unwrap();
+    let unknown_response = app.clone().oneshot(unknown).await.unwrap();
+    assert_eq!(unknown_response.status(), StatusCode::BAD_REQUEST);
+
+    // GET is not the nonce endpoint method.
+    let get = Request::builder()
+        .method(Method::GET)
+        .uri("/vc/v1/nonce")
+        .body(Body::empty())
+        .unwrap();
+    let get_response = app.clone().oneshot(get).await.unwrap();
+    assert_ne!(get_response.status(), StatusCode::OK);
+
+    // Keys are scoped to the issuing realm: the same nonce string under a
+    // different realm id is a different cache entry.
+    assert_ne!(
+        qid_vc::oid4vci_nonce_key("test", &first),
+        qid_vc::oid4vci_nonce_key("other", &first)
+    );
+    assert!(
+        state
+            .shared_cache
+            .get(&qid_vc::oid4vci_nonce_key("other", &first))
+            .is_none()
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn oid4vci_jwt_vc_json_requires_fresh_single_use_nonce() {
+    let (app, state, user, db) = setup_es256_issuer_app().await;
+    let holder = generate_es256("replay-holder").unwrap();
+    let stripped_jwk = stripped_public_jwk(&holder.public_jwk);
+    let standard_id = "qid_identity_jwt_vc_json";
+
+    async fn credential_with_proof(
+        app: &Router,
+        access_token: &str,
+        standard_id: &str,
+        proof: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/vc/v1/credential")
+            .header("authorization", format!("Bearer {access_token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "credential_configuration_id": standard_id,
+                    "proofs": { "jwt": [proof] }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        (status, body)
+    }
+
+    // Missing proof nonce fails closed before any credential is stored.
+    let missing_nonce_proof = sign_standard_proof_with_header_jwk(
+        &holder.private_pem,
+        stripped_jwk.clone(),
+        None,
+        &serde_json::json!({
+            "iss": "vc-client",
+            "aud": "https://id.example.com",
+            "iat": util::now_seconds(),
+            "jti": format!("proof-{}", ulid::Ulid::new()),
+        }),
+    );
+    let token = issue_identity_access_token(&state, &user).await;
+    let (status, body) =
+        credential_with_proof(&app, &token, standard_id, &missing_nonce_proof).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_request");
+
+    // Unknown (never-issued) nonce fails closed.
+    let unknown_proof = sign_standard_proof_with_header_jwk(
+        &holder.private_pem,
+        stripped_jwk.clone(),
+        None,
+        &serde_json::json!({
+            "iss": "vc-client",
+            "aud": "https://id.example.com",
+            "iat": util::now_seconds(),
+            "nonce": "never-issued-nonce-value",
+            "jti": format!("proof-{}", ulid::Ulid::new()),
+        }),
+    );
+    let (status, body) = credential_with_proof(&app, &token, standard_id, &unknown_proof).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_request");
+
+    // First use of a fresh nonce succeeds and returns a standard credential.
+    let (fresh_nonce, _) = fetch_c_nonce(&app, "/vc/v1/nonce").await;
+    let good_proof = sign_standard_proof_with_header_jwk(
+        &holder.private_pem,
+        stripped_jwk.clone(),
+        None,
+        &serde_json::json!({
+            "iss": "vc-client",
+            "aud": "https://id.example.com",
+            "iat": util::now_seconds(),
+            "nonce": fresh_nonce,
+            "jti": format!("proof-{}", ulid::Ulid::new()),
+        }),
+    );
+    let token2 = issue_identity_access_token(&state, &user).await;
+    let (status, body) = credential_with_proof(&app, &token2, standard_id, &good_proof).await;
+    assert_eq!(status, StatusCode::OK);
+    let credential_jwt = body["credentials"][0]["credential"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let payload_part = credential_jwt.split('.').nth(1).unwrap();
+    let payload: serde_json::Value =
+        qid_core::jwt::decode_jwt_json_part(payload_part).expect("credential must decode");
+    let status_id = payload["vc"]["credentialStatus"]["id"]
+        .as_str()
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Atomic one-time replay: the exact same proof (same nonce) fails, and no
+    // second credential is returned. A fresh access token proves the nonce,
+    // not the token, is what blocks the replay.
+    let replay_token = issue_identity_access_token(&state, &user).await;
+    let (status, body) = credential_with_proof(&app, &replay_token, standard_id, &good_proof).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_request");
+    assert!(
+        body.get("credentials").is_none(),
+        "replay must not issue a second credential"
+    );
+    let stored = state
+        .repo
+        .get_vc_credential_status(&status_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!stored.revoked, "original credential record must remain");
+
+    // A fresh nonce still works after a replay: the block is per-nonce.
+    let (fresh2, _) = fetch_c_nonce(&app, "/vc/v1/nonce").await;
+    let good_proof2 = sign_standard_proof_with_header_jwk(
+        &holder.private_pem,
+        stripped_jwk.clone(),
+        None,
+        &serde_json::json!({
+            "iss": "vc-client",
+            "aud": "https://id.example.com",
+            "iat": util::now_seconds(),
+            "nonce": fresh2,
+            "jti": format!("proof-{}", ulid::Ulid::new()),
+        }),
+    );
+    let token3 = issue_identity_access_token(&state, &user).await;
+    let (status, _) = credential_with_proof(&app, &token3, standard_id, &good_proof2).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Failed validation does not burn the nonce: a proof with the wrong
+    // audience fails, then the same nonce with the correct audience succeeds.
+    let (retry_nonce, _) = fetch_c_nonce(&app, "/vc/v1/nonce").await;
+    let wrong_aud_proof = sign_standard_proof_with_header_jwk(
+        &holder.private_pem,
+        stripped_jwk.clone(),
+        None,
+        &serde_json::json!({
+            "iss": "vc-client",
+            "aud": "https://wrong.example.com",
+            "iat": util::now_seconds(),
+            "nonce": retry_nonce,
+            "jti": format!("proof-{}", ulid::Ulid::new()),
+        }),
+    );
+    let token4 = issue_identity_access_token(&state, &user).await;
+    let (status, _) = credential_with_proof(&app, &token4, standard_id, &wrong_aud_proof).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let retry_proof = sign_standard_proof_with_header_jwk(
+        &holder.private_pem,
+        stripped_jwk.clone(),
+        None,
+        &serde_json::json!({
+            "iss": "vc-client",
+            "aud": "https://id.example.com",
+            "iat": util::now_seconds(),
+            "nonce": retry_nonce,
+            "jti": format!("proof-{}", ulid::Ulid::new()),
+        }),
+    );
+    let token5 = issue_identity_access_token(&state, &user).await;
+    let (status, _) = credential_with_proof(&app, &token5, standard_id, &retry_proof).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a validation failure must not consume the nonce"
+    );
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn oid4vci_nonce_expiry_and_concurrent_replay_fail_closed() {
+    let (app, state, user, db) = setup_es256_issuer_app().await;
+    let holder = generate_es256("expiry-holder").unwrap();
+    let stripped_jwk = stripped_public_jwk(&holder.public_jwk);
+    let standard_id = "qid_identity_jwt_vc_json";
+
+    // Expiry without sleeping: backdate the cached issue time past the TTL.
+    let (nonce, _) = fetch_c_nonce(&app, "/vc/v1/nonce").await;
+    let key = qid_vc::oid4vci_nonce_key("test", &nonce);
+    let expired_issued_at = util::now_seconds()
+        .saturating_sub(qid_vc::OID4VCI_NONCE_TTL_SECONDS + 1)
+        .to_string()
+        .into_bytes();
+    state
+        .shared_cache
+        .set(&key, expired_issued_at, qid_vc::OID4VCI_NONCE_TTL_SECONDS)
+        .unwrap();
+    let expired_proof = sign_standard_proof_with_header_jwk(
+        &holder.private_pem,
+        stripped_jwk.clone(),
+        None,
+        &serde_json::json!({
+            "iss": "vc-client",
+            "aud": "https://id.example.com",
+            "iat": util::now_seconds(),
+            "nonce": nonce,
+            "jti": format!("proof-{}", ulid::Ulid::new()),
+        }),
+    );
+    let token = issue_identity_access_token(&state, &user).await;
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/vc/v1/credential")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "credential_configuration_id": standard_id,
+                "proofs": { "jwt": [expired_proof] }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // Concurrent replay: two simultaneous uses of one nonce yield exactly one success.
+    let (shared_nonce, _) = fetch_c_nonce(&app, "/vc/v1/nonce").await;
+    let shared_proof = sign_standard_proof_with_header_jwk(
+        &holder.private_pem,
+        stripped_jwk.clone(),
+        None,
+        &serde_json::json!({
+            "iss": "vc-client",
+            "aud": "https://id.example.com",
+            "iat": util::now_seconds(),
+            "nonce": shared_nonce,
+            "jti": format!("proof-{}", ulid::Ulid::new()),
+        }),
+    );
+    let token_a = issue_identity_access_token(&state, &user).await;
+    let token_b = issue_identity_access_token(&state, &user).await;
+    let send = |token: String, proof: String| {
+        let app = app.clone();
+        async move {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("/vc/v1/credential")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "credential_configuration_id": standard_id,
+                        "proofs": { "jwt": [proof] }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            app.oneshot(request).await.unwrap().status()
+        }
+    };
+    let (first, second) = tokio::join!(
+        send(token_a, shared_proof.clone()),
+        send(token_b, shared_proof.clone())
+    );
+    let mut outcomes = vec![first, second];
+    outcomes.sort_by_key(|status| status.as_u16());
+    assert_eq!(
+        outcomes,
+        vec![StatusCode::OK, StatusCode::BAD_REQUEST],
+        "atomic take must allow exactly one concurrent use"
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn oid4vci_nonce_hidden_with_symmetric_issuer() {
+    let (app, _state, _user, db) = setup().await;
+    assert_eq!(
+        _state.vc_issuer_signers["test"].algorithm(),
+        "HS256",
+        "this fixture must keep the symmetric issuer signer"
+    );
+    let metadata_request = Request::builder()
+        .method(Method::GET)
+        .uri("/.well-known/openid-credential-issuer")
+        .body(Body::empty())
+        .unwrap();
+    let metadata_response = app.clone().oneshot(metadata_request).await.unwrap();
+    assert_eq!(metadata_response.status(), StatusCode::OK);
+    let metadata_bytes = metadata_response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let metadata: serde_json::Value = serde_json::from_slice(&metadata_bytes).unwrap();
+    assert!(
+        metadata.get("nonce_endpoint").is_none(),
+        "symmetric issuer must not advertise a nonce endpoint"
+    );
+    let nonce_request = Request::builder()
+        .method(Method::POST)
+        .uri("/vc/v1/nonce")
+        .body(Body::empty())
+        .unwrap();
+    let nonce_response = app.clone().oneshot(nonce_request).await.unwrap();
+    assert_eq!(nonce_response.status(), StatusCode::BAD_REQUEST);
     db.close().await;
 }

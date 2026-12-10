@@ -27,6 +27,65 @@ use crate::{
     is_supported_vc_issuer_signing_alg,
 };
 
+/// Bounded lifetime of an OID4VCI `jwt_vc_json` proof nonce (`c_nonce`).
+///
+/// The Nonce Endpoint returns this value as `c_nonce_expires_in` and the
+/// shared cache enforces the same TTL. Consumption additionally checks the
+/// stored issue time so expiry does not depend on cache eviction timing.
+pub const OID4VCI_NONCE_TTL_SECONDS: u64 = 300;
+
+/// Upper bound for a presented `c_nonce` value.
+///
+/// Issued nonces are short base64url strings; the bound keeps attacker-sized
+/// cache keys out of the shared cache. Longer values fail closed as unusable.
+pub const OID4VCI_NONCE_MAX_LENGTH: usize = 256;
+
+/// Cache key for a single-use OID4VCI proof nonce.
+///
+/// Length-prefixing keeps the encoding unambiguous when realm ids or nonce
+/// values contain separator characters. The realm id scopes the nonce to its
+/// issuer/realm so a nonce issued for one realm never validates in another.
+pub fn oid4vci_nonce_key(realm_id: &str, nonce: &str) -> String {
+    format!(
+        "oid4vci:c_nonce:{}:{}:{}:{}",
+        realm_id.len(),
+        realm_id,
+        nonce.len(),
+        nonce
+    )
+}
+
+/// Request path of the Nonce Endpoint for an issuer identifier.
+///
+/// The path appends the issuer's own path (if any) to `/vc/v1/nonce`, mirroring
+/// how issuer metadata appends it to `/.well-known/openid-credential-issuer`.
+/// The root issuer (`https://id.example.com`) maps to `/vc/v1/nonce`.
+pub(crate) fn nonce_request_path_for_issuer(issuer: &str) -> Option<String> {
+    let suffix = issuer_path_suffix(issuer)?;
+    Some(format!("/vc/v1/nonce{suffix}"))
+}
+
+/// Absolute Nonce Endpoint URL advertised in issuer metadata.
+pub(crate) fn nonce_endpoint_for_issuer(base_url: &str, issuer: &str) -> Option<String> {
+    let suffix = issuer_path_suffix(issuer)?;
+    Some(format!(
+        "{}/vc/v1/nonce{suffix}",
+        base_url.trim_end_matches('/')
+    ))
+}
+
+fn issuer_path_suffix(issuer: &str) -> Option<String> {
+    if issuer.contains('?') || issuer.contains('#') {
+        return None;
+    }
+    let (_, authority_and_path) = issuer.split_once("://")?;
+    let path = authority_and_path
+        .find('/')
+        .map(|path_start| &authority_and_path[path_start..])
+        .unwrap_or("");
+    Some(path.to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CredentialRequest {
     #[serde(default)]
@@ -371,8 +430,11 @@ pub async fn issue_jwt_vc_json_from_bearer<R: Repository>(
         ));
     }
     let now = qid_core::util::now_seconds();
-    let (_holder_jwk, holder_thumbprint) =
+    let (_holder_jwk, holder_thumbprint, proof_nonce) =
         verify_standard_proof(proof_jwt, &realm.issuer, &decoded.client_id, now)?;
+    // Single-use replay protection: consume after the proof validates and
+    // before any credential or status record is stored.
+    consume_oid4vci_nonce(state, &realm.id, &proof_nonce, now)?;
 
     let claim_names: Vec<String> = if request.claims.is_empty() {
         vec!["sub".to_string(), "email".to_string(), "name".to_string()]
@@ -493,7 +555,7 @@ fn verify_standard_proof(
     expected_audience: &str,
     client_id: &str,
     now_epoch_seconds: u64,
-) -> QidResult<(Jwk, String)> {
+) -> QidResult<(Jwk, String, String)> {
     let mut parts = proof_jwt.split('.');
     let Some(header_part) = parts.next() else {
         return Err(bad_request("Credential proof JWT is malformed"));
@@ -625,7 +687,74 @@ fn verify_standard_proof(
             });
         }
     }
-    Ok((holder_jwk, holder_thumbprint))
+    let proof_nonce = payload
+        .get("nonce")
+        .and_then(Value::as_str)
+        .filter(|nonce| !nonce.is_empty())
+        .ok_or_else(|| QidError::BadRequest {
+            message: "Credential proof nonce is required".to_string(),
+        })?;
+    Ok((holder_jwk, holder_thumbprint, proof_nonce.to_string()))
+}
+
+/// Issue a fresh unpredictable `c_nonce` scoped to `realm_id`.
+///
+/// Retries on the negligible random collision; cache backend failures fail
+/// closed without issuing a nonce the server could not later consume.
+fn issue_oid4vci_nonce_value<R>(
+    state: &SharedState<R>,
+    realm_id: &str,
+    now_epoch_seconds: u64,
+) -> QidResult<String> {
+    for _ in 0..4 {
+        let nonce = new_credential_id();
+        let key = oid4vci_nonce_key(realm_id, &nonce);
+        let inserted = state.shared_cache.set_if_absent(
+            &key,
+            now_epoch_seconds.to_string().into_bytes(),
+            OID4VCI_NONCE_TTL_SECONDS,
+        )?;
+        if inserted {
+            return Ok(nonce);
+        }
+    }
+    Err(internal_error("could not issue credential nonce"))
+}
+
+/// Consume a presented `c_nonce` exactly once for its issuing realm.
+///
+/// The atomic `take` runs after proof signature/audience/time validation and
+/// before any credential/status storage mutation, so concurrent replays cannot
+/// both succeed and failed validations never burn a nonce. Missing, expired,
+/// oversized, or already-consumed values fail closed; cache entries that do
+/// not decode fail closed as internal errors without issuing a credential.
+fn consume_oid4vci_nonce<R>(
+    state: &SharedState<R>,
+    realm_id: &str,
+    nonce: &str,
+    now_epoch_seconds: u64,
+) -> QidResult<()> {
+    if nonce.is_empty() || nonce.len() > OID4VCI_NONCE_MAX_LENGTH {
+        return Err(bad_request(
+            "Credential proof nonce is missing, expired, or already used",
+        ));
+    }
+    let key = oid4vci_nonce_key(realm_id, nonce);
+    let Some(stored) = state.shared_cache.take(&key) else {
+        return Err(bad_request(
+            "Credential proof nonce is missing, expired, or already used",
+        ));
+    };
+    let issued_at = String::from_utf8(stored)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| internal_error("Credential nonce cache entry is invalid"))?;
+    if now_epoch_seconds.saturating_sub(issued_at) >= OID4VCI_NONCE_TTL_SECONDS {
+        return Err(bad_request(
+            "Credential proof nonce is missing, expired, or already used",
+        ));
+    }
+    Ok(())
 }
 
 /// Parse the `jwk` header of an OID4VCI `jwt_vc_json` proof.
@@ -1194,14 +1323,71 @@ fn issuer_metadata<R>(state: &SharedState<R>, request_path: &str) -> Response {
     } else {
         &realm.display_name
     };
-    Json(serde_json::json!({
+    let mut metadata = serde_json::json!({
         "credential_issuer": realm.issuer,
         "credential_endpoint": format!("{base}/vc/v1/credential"),
         "jwks_uri": format!("{base}{}", state.paths.jwks),
         "credential_configurations_supported": credential_configurations_supported,
         "display": [{ "name": display_name }]
-    }))
-    .into_response()
+    });
+    // The Nonce Endpoint is stable per issuer and only advertised when the
+    // realm can issue `jwt_vc_json` with its current asymmetric signer.
+    if credential_configurations_supported
+        .contains_key(crate::QID_IDENTITY_JWT_VC_JSON_CONFIGURATION_ID)
+        && let Some(nonce_endpoint) = nonce_endpoint_for_issuer(base, &realm.issuer)
+    {
+        metadata["nonce_endpoint"] = serde_json::Value::String(nonce_endpoint);
+    }
+    Json(metadata).into_response()
+}
+
+fn resolve_nonce_realm<R>(state: &SharedState<R>, request_path: &str) -> QidResult<String> {
+    let mut matches = state.plan.realms.iter().filter(|realm| {
+        state.vc_issuer_signers.contains_key(&realm.id)
+            && nonce_request_path_for_issuer(&realm.issuer).as_deref() == Some(request_path)
+            && state
+                .vc_issuer_signers
+                .get(&realm.id)
+                .is_some_and(|signer| is_supported_vc_issuer_signing_alg(signer.algorithm()))
+    });
+    let Some(realm) = matches.next() else {
+        return Err(bad_request("VC nonce endpoint is not configured"));
+    };
+    if matches.next().is_some() {
+        return Err(bad_request(
+            "VC nonce endpoint is ambiguous; configure distinct issuer paths",
+        ));
+    }
+    Ok(realm.id.clone())
+}
+
+/// OID4VCI Nonce Endpoint for `jwt_vc_json` proof replay protection.
+///
+/// Unauthenticated per OID4VCI §13.5: it mints an unpredictable single-use
+/// `c_nonce` scoped to the resolved issuer/realm and returns the bounded
+/// `c_nonce_expires_in`. The wallet presents the value as the proof `nonce`;
+/// the credential endpoint consumes it atomically exactly once.
+pub(crate) async fn credential_nonce<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    let realm_id = match resolve_nonce_realm(&state, uri.path()) {
+        Ok(realm_id) => realm_id,
+        Err(error) => return error_response(error),
+    };
+    let now = qid_core::util::now_seconds();
+    match issue_oid4vci_nonce_value(&state, &realm_id, now) {
+        Ok(nonce) => (
+            StatusCode::OK,
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({
+                "c_nonce": nonce,
+                "c_nonce_expires_in": OID4VCI_NONCE_TTL_SECONDS
+            })),
+        )
+            .into_response(),
+        Err(error) => error_response(error),
+    }
 }
 
 fn issuer_metadata_path(issuer: &str) -> Option<String> {

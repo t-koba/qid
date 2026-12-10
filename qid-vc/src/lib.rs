@@ -32,9 +32,10 @@ pub use haip::{
 };
 pub use issuer::{
     CredentialDisclosure, CredentialHolderBinding, CredentialProofs, CredentialRequest,
-    CredentialResponse, JwtVcJsonCredentialRequest, SdJwtCredential, SdJwtDisclosure,
-    credential_claims_for_user, credential_status_record, holder_binding_from_jwk,
-    issue_credential_from_bearer, issue_jwt_vc_json_from_bearer, issue_sd_jwt_credential,
+    CredentialResponse, JwtVcJsonCredentialRequest, OID4VCI_NONCE_MAX_LENGTH,
+    OID4VCI_NONCE_TTL_SECONDS, SdJwtCredential, SdJwtDisclosure, credential_claims_for_user,
+    credential_status_record, holder_binding_from_jwk, issue_credential_from_bearer,
+    issue_jwt_vc_json_from_bearer, issue_sd_jwt_credential, oid4vci_nonce_key,
     sd_jwt_disclosure_hash,
 };
 pub use mdoc::{
@@ -70,6 +71,9 @@ pub fn vc_routes<R: Repository>() -> Router<Arc<SharedState<R>>> {
             "/.well-known/openid-credential-issuer/*path",
             get(issuer::credential_issuer_metadata::<R>),
         )
+        .route("/vc/v1/nonce", post(issuer::credential_nonce::<R>))
+        .route("/vc/v1/nonce/", post(issuer::credential_nonce::<R>))
+        .route("/vc/v1/nonce/*path", post(issuer::credential_nonce::<R>))
         .route("/vc/v1/credential", post(issuer::credential_endpoint::<R>))
         .route(
             "/vc/v1/status/:credential_id",

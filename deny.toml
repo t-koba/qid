@@ -6,18 +6,14 @@ ignore = [
     # (tls-rustls) and tonic 0.12.3. Keep this exception in sync with
     # `.cargo/audit.toml` until those dependencies no longer pull it in.
     "RUSTSEC-2025-0134",
-    # RUSTSEC-2026-0543: chrono is flagged "unmaintained" (category INFO,
-    # no known vulnerability, no patched release; advisory published
-    # 2026-09-14). This is a maintenance notice, not a security defect, and no
-    # `cargo update` can clear it because all chrono versions are affected.
-    # It reaches qid only transitively: tsp-ltv 0.6.0 (a pinned direct
-    # dependency of qid-saml used for SAML long-term validation) and krb5
-    # 1.0.0 (a production SPNEGO acceptor in qid-federation). Time-bounded
-    # waiver with a tracked replacement: move off chrono via a tsp-ltv or krb5
-    # release that drops it, or migrate date handling to jiff/time. Review
-    # this entry and its replacement plan by 2027-02-18 and remove the waiver
-    # once the dependency no longer pulls chrono. No vulnerability advisory
-    # is waived here; all other advisories remain enforced.
+    # RUSTSEC-2026-0543 is an INFO/unmaintained notice, not a known vulnerability;
+    # no Chrono version is patched. qid's Bergshamra 0.12.2 dependency now uses
+    # tsp-ltv 0.7.0, which moved to jiff. The only remaining path is production
+    # krb5 1.0.0 in qid-federation's SPNEGO acceptor; its published manifest still
+    # requires chrono. Keep upstream krb5 rather than fork or reimplement Kerberos
+    # in qid; recheck for a chrono-free upstream release or a maintained compatible
+    # alternative by 2027-02-18. Remove this waiver once no chrono path remains.
+    # No vulnerability advisory is waived here; keep other advisories enforced.
     "RUSTSEC-2026-0543",
 ]
 

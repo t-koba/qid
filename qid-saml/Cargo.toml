@@ -14,12 +14,12 @@ rust-version.workspace = true
 aes-gcm = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
-bergshamra-dsig = { version = "=0.11.0", default-features = false }
-bergshamra-keys = { version = "=0.11.0", default-features = false }
-bergshamra-crypto = { version = "=0.11.0", default-features = false, features = ["rustcrypto"] }
-bergshamra-pkcs12 = { version = "=0.11.0", default-features = false, features = ["rustcrypto"] }
-tsp-ltv = { version = "=0.6.0", default-features = false, features = ["rustcrypto"] }
-uppsala = "=0.12.0"
+bergshamra-dsig = { version = "=0.12.2", default-features = false }
+bergshamra-keys = { version = "=0.12.2", default-features = false }
+bergshamra-crypto = { version = "=0.12.2", default-features = false, features = ["rustcrypto"] }
+bergshamra-pkcs12 = { version = "=0.12.2", default-features = false, features = ["rustcrypto"] }
+tsp-ltv = { version = "=0.7.0", default-features = false, features = ["rustcrypto"] }
+uppsala = "=0.12.2"
 flate2 = { workspace = true }
 getrandom = { version = "0.4", features = ["sys_rng"] }
 hex = { workspace = true }

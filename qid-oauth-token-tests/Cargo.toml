@@ -17,8 +17,8 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true }
 urlencoding = { workspace = true }
-bergshamra-dsig = { version = "=0.11.0", default-features = false }
-bergshamra-keys = { version = "=0.11.0", default-features = false }
+bergshamra-dsig = { version = "=0.12.2", default-features = false }
+bergshamra-keys = { version = "=0.12.2", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -142,13 +142,26 @@ async fn setup() -> (Router, Arc<SharedState<SqlRepository>>, User, TestDb) {
 }
 
 async fn issue_identity_access_token(state: &SharedState<SqlRepository>, user: &User) -> String {
+    issue_access_token_with_scopes(
+        state,
+        user,
+        &["openid".to_string(), "qid_identity".to_string()],
+    )
+    .await
+}
+
+async fn issue_access_token_with_scopes(
+    state: &SharedState<SqlRepository>,
+    user: &User,
+    scopes: &[String],
+) -> String {
     let (access_token, _) = issue_access_token(
         state,
         "https://id.example.com",
         user,
         "vc-client",
         "test",
-        &["openid".to_string(), "qid_identity".to_string()],
+        scopes,
         TokenIssueClaims {
             authorization_code: None,
             access_token: None,
@@ -1452,7 +1465,8 @@ async fn oid4vci_jwt_vc_json_wallet_issues_verifies_and_revokes() {
     let standard_id = "qid_identity_jwt_vc_json";
     let standard = &metadata["credential_configurations_supported"][standard_id];
     assert_eq!(standard["format"], "jwt_vc_json");
-    assert_eq!(standard["scope"], "openid qid_identity");
+    let standard_scope = standard["scope"].as_str().expect("advertised scope");
+    assert_eq!(standard_scope, "qid_identity");
     let types = standard["credential_definition"]["type"]
         .as_array()
         .unwrap()
@@ -1484,10 +1498,9 @@ async fn oid4vci_jwt_vc_json_wallet_issues_verifies_and_revokes() {
     // The standard configuration uses format-appropriate names only.
     assert!(standard.get("claim_names").is_none());
     // The private configuration is still advertised unchanged.
-    assert_eq!(
-        metadata["credential_configurations_supported"]["qid_identity_sd_jwt"]["format"],
-        "qid_sd_jwt_vc"
-    );
+    let private = &metadata["credential_configurations_supported"]["qid_identity_sd_jwt"];
+    assert_eq!(private["format"], "qid_sd_jwt_vc");
+    assert_eq!(private["scope"], "openid qid_identity");
 
     // Wallet builds a standard proof from the advertised issuer. The public
     // JWK omits the optional `kid` and `alg` members as in OID4VCI Appendix F.
@@ -1508,7 +1521,8 @@ async fn oid4vci_jwt_vc_json_wallet_issues_verifies_and_revokes() {
         None,
         &proof_payload,
     );
-    let access_token = issue_identity_access_token(&state, &user).await;
+    let access_token =
+        issue_access_token_with_scopes(&state, &user, &[standard_scope.to_string()]).await;
     let request = Request::builder()
         .method(Method::POST)
         .uri("/vc/v1/credential")

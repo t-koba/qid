@@ -182,7 +182,7 @@ pub fn default_credential_configurations() -> Vec<CredentialConfiguration> {
         CredentialConfiguration {
             id: QID_IDENTITY_JWT_VC_JSON_CONFIGURATION_ID.to_string(),
             format: CredentialFormat::JwtVcJson,
-            scope: "openid qid_identity".to_string(),
+            scope: "qid_identity".to_string(),
             cryptographic_binding_methods_supported: vec!["jwk".to_string()],
             credential_signing_alg_values_supported: SUPPORTED_VC_ISSUER_SIGNING_ALGS
                 .iter()

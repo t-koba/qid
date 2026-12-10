@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use serde::de::Error as _;
 
 use super::{
     insert::{InsertIdentity, InsertMap, insert_new_record},

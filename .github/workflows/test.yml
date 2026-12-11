@@ -367,6 +367,16 @@ jobs:
   all-features:
     name: All Features
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping | grep PONG"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     env:
       # SHA-256 pins from Bouncy Castle's official 1.84 checksums.
       BC_VERSION: "1.84"
@@ -382,6 +392,16 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --workspace --all-targets --all-features --locked
+      - name: Verify Redis counter-pair Lua paths
+        env:
+          QID_TEST_REDIS_URL: redis://localhost:6379/
+          RUSTFLAGS: "-D warnings"
+        run: |
+          set -euo pipefail
+          test_name=redis_counter_pair_lua_paths
+          bash ./scripts/check-rust-test-selection.sh "$test_name" \
+            -p qid-core --all-features --locked --test redis_counter_pair "$test_name"
+          cargo test -p qid-core --all-features --locked --test redis_counter_pair "$test_name" -- --ignored --exact --nocapture
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'

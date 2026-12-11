@@ -1072,10 +1072,20 @@ parked via the atomic OID4VP session helper. There are no deployment defaults
 or arbitrary upper bounds for these policy values; client metadata selects a
 nonempty subset of the implemented `ES256`, `EdDSA`, and `RS256` algorithms.
 The trusted issuer realm must have its dedicated VC issuer keyring, and `vct`
-must match qid's configured `dc+sd-jwt` Type Metadata URL. `direct_post` response
-parsing/consumption plus claims results are not implemented: the tested subset
-is initiation, signed request claims/headers, session binding, retrieval,
-non-consumption, expiry, and fail-closed malformed/mismatched state.
+must match qid's configured `dc+sd-jwt` Type Metadata URL. `POST
+/vc/v1/verifier/response` consumes the `direct_post` wallet response as the
+final-profile form (`state` plus a `vp_token` object whose configured DCQL
+query id maps to an array containing exactly one presentation): it atomically
+consumes the session once, then re-checks the stored session against verifier
+config, resolves the trusted issuer key and persistent status record, and
+verifies the presentation with the
+session audience/nonce and the configured freshness policy. Success returns
+only the requested verified claims with no-store headers; there is no
+redirect. Malformed or extra results, unknown status, replay, missing claims,
+and invalid proofs fail closed. The tested subset is initiation, signed
+request claims/headers, session binding, retrieval, non-consumption, expiry,
+response consumption, selective claims results, and fail-closed
+malformed/mismatched state.
 
 ### Inbound HR webhook bindings
 

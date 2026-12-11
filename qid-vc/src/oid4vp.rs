@@ -23,6 +23,11 @@ pub const OID4VP_SELF_ISSUED_AUDIENCE: &str = "https://self-issued.me/v2";
 pub const OID4VP_CLIENT_ID_PREFIX: &str = "x509_san_dns:";
 /// `dc+sd-jwt` credential format requested from the wallet.
 pub const OID4VP_DC_SD_JWT_FORMAT: &str = "dc+sd-jwt";
+/// DCQL credential id for qid's single-credential request/response
+/// round-trip. The request query advertises this id and a final-profile
+/// `direct_post` response must return exactly one `vp_token` entry under
+/// it; anything else fails closed.
+pub const OID4VP_DCQL_CREDENTIAL_ID: &str = "qid_identity";
 /// Claim names this qid-issued VCT supports.
 pub const SUPPORTED_OID4VP_CLAIM_NAMES: [&str; 3] = ["sub", "email", "name"];
 
@@ -109,7 +114,7 @@ pub fn build_dcql_query(vct: &str, requested_claims: &[String]) -> QidResult<Dcq
     }
     Ok(DcqlQuery {
         credentials: vec![DcqlCredential {
-            id: "qid_identity".to_string(),
+            id: OID4VP_DCQL_CREDENTIAL_ID.to_string(),
             format: OID4VP_DC_SD_JWT_FORMAT.to_string(),
             meta: DcqlMeta {
                 vct_values: vec![vct.to_string()],

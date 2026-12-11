@@ -21,6 +21,7 @@ pub mod mdoc;
 pub(crate) mod nonce_limit;
 pub mod oid4vp;
 pub mod oid4vp_request;
+pub mod oid4vp_response;
 pub mod oid4vp_session;
 pub mod oid4vp_verifier;
 pub mod status;
@@ -49,10 +50,11 @@ pub use mdoc::{
 };
 pub use oid4vp::{
     DcqlClaim, DcqlCredential, DcqlMeta, DcqlQuery, OID4VP_CLIENT_ID_PREFIX,
-    OID4VP_DC_SD_JWT_FORMAT, OID4VP_REQUEST_OBJECT_TYP, OID4VP_SELF_ISSUED_AUDIENCE,
-    Oid4VpRequestParams, SUPPORTED_OID4VP_CLAIM_NAMES, build_dcql_query,
-    build_oid4vp_request_object,
+    OID4VP_DC_SD_JWT_FORMAT, OID4VP_DCQL_CREDENTIAL_ID, OID4VP_REQUEST_OBJECT_TYP,
+    OID4VP_SELF_ISSUED_AUDIENCE, Oid4VpRequestParams, SUPPORTED_OID4VP_CLAIM_NAMES,
+    build_dcql_query, build_oid4vp_request_object,
 };
+pub use oid4vp_response::Oid4VpDirectPostResult;
 pub use oid4vp_session::{
     NewOid4VpSession, Oid4VpSession, Oid4VpSessionTokens, create_oid4vp_session,
     peek_oid4vp_session, take_oid4vp_session,
@@ -119,6 +121,14 @@ pub fn vc_routes<R: Repository>() -> Router<Arc<SharedState<R>>> {
         .route(
             "/vc/v1/verifier/request/:state",
             get(oid4vp_request::request_object_endpoint::<R>),
+        )
+        .route(
+            "/vc/v1/verifier/response",
+            post(oid4vp_response::direct_post_response_endpoint::<R>),
+        )
+        .route(
+            "/vc/v1/verifier/response/",
+            post(oid4vp_response::direct_post_response_endpoint::<R>),
         )
 }
 

@@ -1660,6 +1660,7 @@ requiring an admin API session.
 | `GET` | `/vc/v1/status/:credential_id` | Public credential status: revocation and expiry only, no subject or revocation details. |
 | `POST` | `/vc/v1/status/:credential_id/revoke` | Revoke credential status (holder-only). |
 | `POST` | `/vc/v1/presentation/verify` | Verify presentation. |
+| `POST` | `/vc/v1/verifier/response`, `/vc/v1/verifier/response/` | OID4VP `direct_post` wallet response. |
 
 VC routes are only merged in the `vc` profile. Metadata identifies the selected
 realm's exact configured `issuer`, the shared credential endpoint, and the
@@ -1783,6 +1784,27 @@ and `nonce`. These values are expectations only: qid does not create or look up
 an authenticated verifier transaction, derive the values from that transaction,
 or mark a nonce or transaction consumed. A successful verification therefore
 does not establish transaction provenance, freshness or single use by itself.
+
+### OID4VP verifier response
+
+`POST /vc/v1/verifier/response` consumes the wallet `direct_post` response for
+a session created through the opt-in verifier request flow. The body is
+`application/x-www-form-urlencoded` with `state` and `vp_token`; unrecognized
+response parameters are ignored as required by OID4VP 1.0. For
+this profile's single-credential DCQL query, `vp_token` is the JSON object
+`{"qid_identity": ["<presentation>"]}`. The DCQL value is an array with
+exactly one presentation because the query does not enable `multiple`. A
+wallet error response is not handled in this subset; bare-string `vp_token`
+and unknown or extra DCQL query results fail closed, and
+the configured `max_presentation_bytes` bounds the whole body. The handler
+atomically consumes the session keyed by `state` (the first response wins;
+replays read as missing or already used), re-checks the stored session against
+the verifier realm config, and verifies the presentation with the trusted
+issuer realm key, the persistent status record, the session client audience
+and nonce, and the configured freshness policy. Success returns `200` with
+only the requested verified claims (`{"verified_claims": {...}}`) and
+no-store headers; there is no redirect. Failures keep their OAuth error code
+and status and never echo the state, the presentation, or claim values.
 
 The calling verifier must obtain the exact audience from its authenticated
 transaction context, preserving the complete protocol-defined verifier

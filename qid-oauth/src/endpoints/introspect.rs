@@ -347,7 +347,7 @@ async fn jwt_introspection<R: Repository>(
         .supported_signing_algorithm(state.signer.as_ref())
         .is_none()
     {
-        return Err(QidError::Internal {
+        return Err(QidError::PublicInternal {
             message: "configured JWT introspection signing algorithm is unavailable".into(),
         });
     }
@@ -381,7 +381,7 @@ async fn jwt_introspection<R: Repository>(
     let jwt = state
         .signer
         .sign_with_typ(&claims, INTROSPECTION_JWT_TYP)
-        .map_err(|_| QidError::Internal {
+        .map_err(|_| QidError::PublicInternal {
             message: "failed to sign JWT introspection response".into(),
         })?;
     Ok((

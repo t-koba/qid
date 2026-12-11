@@ -1628,7 +1628,7 @@ pub(super) fn pairwise_sub_override(
     user_id: &str,
 ) -> QidResult<Option<String>> {
     let Some(sector) =
-        super::trusted_pairwise_sector(realm, client).map_err(|reason| QidError::Config {
+        super::trusted_pairwise_sector(realm, client).map_err(|reason| QidError::PublicConfig {
             message: format!("realm {}: {reason}", realm.id),
         })?
     else {
@@ -1637,14 +1637,14 @@ pub(super) fn pairwise_sub_override(
     let secret = realm
         .pairwise_subject_secret
         .as_ref()
-        .ok_or_else(|| QidError::Config {
+        .ok_or_else(|| QidError::PublicConfig {
             message: format!(
                 "realm {} pairwise_subject_secret is required for pairwise subject_type",
                 realm.id
             ),
         })?;
     if secret.as_bytes().len() < qid_core::config::PAIRWISE_SUBJECT_SECRET_MIN_BYTES {
-        return Err(QidError::Config {
+        return Err(QidError::PublicConfig {
             message: format!(
                 "realm {} pairwise_subject_secret must be at least {} bytes",
                 realm.id,

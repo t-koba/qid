@@ -307,9 +307,11 @@ pub(crate) fn oauth_error_code(error: &QidError) -> &'static str {
             "too_many_requests"
         }
         QidError::Config { .. }
+        | QidError::PublicConfig { .. }
         | QidError::Crypto { .. }
         | QidError::Storage { .. }
         | QidError::Internal { .. }
+        | QidError::PublicInternal { .. }
         | QidError::Conflict { .. }
         | QidError::UniqueViolation { .. } => "server_error",
     }

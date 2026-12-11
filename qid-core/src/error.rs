@@ -74,6 +74,9 @@ impl ErrorCode {
 pub enum QidError {
     #[error("config error: {message}")]
     Config { message: String },
+    /// Vetted configuration guidance intentionally safe for API clients.
+    #[error("config error: {message}")]
+    PublicConfig { message: String },
     #[error("crypto error: {message}")]
     Crypto { message: String },
     #[error("storage error: {message}")]
@@ -86,6 +89,9 @@ pub enum QidError {
     BadRequest { message: String },
     #[error("internal error: {message}")]
     Internal { message: String },
+    /// A vetted, non-sensitive internal detail intentionally safe for clients.
+    #[error("internal error: {message}")]
+    PublicInternal { message: String },
     #[error("too many requests: {message}")]
     TooManyRequests { message: String },
     /// The budget of failures a realm accepts within its window is spent.
@@ -105,7 +111,7 @@ impl QidError {
     /// Return a stable [`ErrorCode`] that is safe to expose in API responses.
     pub fn error_code(&self) -> ErrorCode {
         match self {
-            QidError::Config { .. } => ErrorCode::ConfigError,
+            QidError::Config { .. } | QidError::PublicConfig { .. } => ErrorCode::ConfigError,
             QidError::Crypto { .. } => ErrorCode::CryptoError,
             QidError::Storage { .. } => ErrorCode::StorageError,
             QidError::NotFound { .. } => ErrorCode::NotFound,
@@ -118,7 +124,7 @@ impl QidError {
             }
             QidError::Unauthorized { .. } => ErrorCode::AccessDenied,
             QidError::BadRequest { .. } => ErrorCode::InvalidRequest,
-            QidError::Internal { .. } => ErrorCode::ServerError,
+            QidError::Internal { .. } | QidError::PublicInternal { .. } => ErrorCode::ServerError,
             QidError::TooManyRequests { .. } => ErrorCode::TooManyRequests,
             QidError::AttemptBudgetSpent { .. } => ErrorCode::TooManyRequests,
             QidError::Conflict { .. } | QidError::UniqueViolation { .. } => ErrorCode::Conflict,
@@ -132,13 +138,13 @@ impl QidError {
 
     pub fn status_code(&self) -> u16 {
         match self {
-            QidError::Config { .. } => 422,
+            QidError::Config { .. } | QidError::PublicConfig { .. } => 422,
             QidError::Crypto { .. } => 400,
             QidError::Storage { .. } => 503,
             QidError::NotFound { .. } => 404,
             QidError::Unauthorized { .. } => 401,
             QidError::BadRequest { .. } => 400,
-            QidError::Internal { .. } => 500,
+            QidError::Internal { .. } | QidError::PublicInternal { .. } => 500,
             QidError::TooManyRequests { .. } => 429,
             QidError::AttemptBudgetSpent { .. } => 429,
             QidError::Conflict { .. } | QidError::UniqueViolation { .. } => 409,
@@ -159,6 +165,8 @@ impl axum::response::IntoResponse for QidError {
     fn into_response(self) -> axum::response::Response {
         let status = axum::http::StatusCode::from_u16(self.status_code())
             .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        // Preserve actionable client errors and explicitly vetted public
+        // config/internal messages; redact diagnostic details from these variants.
         let public_error = match &self {
             QidError::Config { .. }
             | QidError::Crypto { .. }
@@ -234,6 +242,36 @@ mod tests {
             assert_eq!(value, serde_json::json!({ "error": code }));
             assert!(!body_text.contains(private_detail), "{body_text}");
         }
+    }
+
+    #[tokio::test]
+    async fn explicitly_public_internal_errors_keep_safe_detail() {
+        let response = QidError::PublicInternal {
+            message: "configured JWT introspection signing algorithm is unavailable".to_string(),
+        }
+        .into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({ "error": "internal error: configured JWT introspection signing algorithm is unavailable" })
+        );
+    }
+
+    #[tokio::test]
+    async fn configuration_http_errors_keep_actionable_message() {
+        let response = QidError::PublicConfig {
+            message: "realm test pairwise_subject_secret is required".to_string(),
+        }
+        .into_response();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({ "error": "config error: realm test pairwise_subject_secret is required" })
+        );
     }
 
     #[tokio::test]

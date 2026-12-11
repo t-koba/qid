@@ -53,12 +53,14 @@ pub(crate) fn directory_fetch_error(err: QidError) -> QidError {
     let message = format!("directory fetch failed: {err}");
     match err {
         QidError::Config { .. } => QidError::Config { message },
+        QidError::PublicConfig { .. } => QidError::PublicConfig { message },
         QidError::Crypto { .. } => QidError::Crypto { message },
         QidError::Storage { .. } => QidError::Storage { message },
         QidError::NotFound { .. } => QidError::NotFound { resource: message },
         QidError::Unauthorized { .. } => QidError::Unauthorized { message },
         QidError::BadRequest { .. } => QidError::BadRequest { message },
         QidError::Internal { .. } => QidError::Internal { message },
+        QidError::PublicInternal { .. } => QidError::PublicInternal { message },
         QidError::TooManyRequests { .. } => QidError::TooManyRequests { message },
         QidError::AttemptBudgetSpent { .. } => QidError::AttemptBudgetSpent { message },
         QidError::Conflict { .. } => QidError::Conflict { message },

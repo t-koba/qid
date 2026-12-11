@@ -7143,7 +7143,7 @@ async fn jwt_introspection_signing_failure_fails_closed_without_disclosure() {
             format!("{form}&response_format=jwt"),
             None,
             StatusCode::BAD_REQUEST,
-            "introspection signing unavailable",
+            "crypto_error",
         ),
     ] {
         let response =
@@ -7151,6 +7151,12 @@ async fn jwt_introspection_signing_failure_fails_closed_without_disclosure() {
         assert_eq!(response.status(), status);
         let body = json_body(response).await;
         assert!(body["error"].as_str().unwrap().contains(error));
+        assert!(
+            !body
+                .to_string()
+                .contains("introspection signing unavailable"),
+            "signer diagnostics must not be exposed: {body}"
+        );
         assert_eq!(
             body.as_object().unwrap().len(),
             1,

@@ -263,6 +263,14 @@ fn a_directory_fetch_fault_keeps_its_kind() {
         "a configuration fault stays a configuration fault"
     );
     assert!(error.message().contains("directory fetch failed"));
+    let public_config = QidError::PublicConfig {
+        message: "safe configuration guidance".to_string(),
+    };
+    let error = crate::sync::directory_fetch_error(public_config);
+    assert!(
+        matches!(error, QidError::PublicConfig { .. }),
+        "explicitly public configuration guidance keeps its classification"
+    );
     let internal = QidError::Internal {
         message: "the directory is unreachable".to_string(),
     };
@@ -284,6 +292,14 @@ fn a_directory_fetch_fault_keeps_every_kind() {
     assert!(
         matches!(error, QidError::Storage { .. }),
         "a storage fault keeps its kind"
+    );
+    let public_internal = QidError::PublicInternal {
+        message: "safe internal guidance".to_string(),
+    };
+    let error = crate::sync::directory_fetch_error(public_internal);
+    assert!(
+        matches!(error, QidError::PublicInternal { .. }),
+        "an explicitly public internal detail keeps its classification"
     );
 }
 

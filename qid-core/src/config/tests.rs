@@ -5414,3 +5414,313 @@ fn saml_persistent_nameid_samples_have_pairwise_secrets() {
         assert!(realms_checked > 0, "{sample}: no persistent NameID SP");
     }
 }
+
+fn verifier_test_x5c() -> Vec<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    vec![
+        STANDARD.encode(b"verifier-cert-der-1"),
+        STANDARD.encode(b"ca-cert-der-2"),
+    ]
+}
+
+fn verifier_enabled_config() -> QidConfig {
+    use super::protocol::VcVerifierConfig;
+    let mut config = minimal_config();
+    config.realms.push(RealmConfig {
+        client_callback_destinations: Default::default(),
+        pairwise_subject_secret: None,
+        pairwise_sector_memberships: Default::default(),
+        id: "issuer".to_string(),
+        issuer: "https://id.example.com/realms/issuer".to_string(),
+        display_name: None,
+        tenant_id: None,
+        clients: Vec::new(),
+        protocols: ProtocolConfig::default(),
+        authentication: AuthenticationConfig::default(),
+        sessions: SessionConfig::default(),
+        pep_registrations: PepRegistrationsConfig::default(),
+        policy: PolicyConfig::default(),
+    });
+    config.realms[1].protocols.vc.issuer_key_ref = Some("vc-issuer".to_string());
+    config.realms[0].protocols.vc.verifier = VcVerifierConfig {
+        enabled: true,
+        client_id: Some("x509_san_dns:verifier.example.com".to_string()),
+        verifier_key_ref: Some("vc-verifier".to_string()),
+        x5c: verifier_test_x5c(),
+        issuer_realm_id: Some("issuer".to_string()),
+        vct: Some("https://id.example.com/vc/v1/types/qid_identity/v1".to_string()),
+        requested_claims: vec!["email".to_string()],
+        client_metadata: Some(serde_json::json!({
+            "vp_formats_supported": {
+                "dc+sd-jwt": {
+                    "sd-jwt_alg_values": ["ES256"],
+                    "kb-jwt_alg_values": ["ES256"],
+                }
+            }
+        })),
+        request_uri_base: Some("https://id.example.com/vc/v1/verifier/request".to_string()),
+        response_uri: Some("https://verifier.example.com/direct_post".to_string()),
+        session_ttl_seconds: Some(600),
+        request_audience: Some("api://qid/vc-verifier-request".to_string()),
+        max_presentation_bytes: Some(65_536),
+        key_binding_max_age_seconds: Some(300),
+        clock_skew_seconds: Some(60),
+    };
+    config.crypto.keyrings = vec![
+        KeyringConfig {
+            name: "oidc-primary".into(),
+            realm_id: None,
+            purposes: vec!["oidc_token".into()],
+            signer: Default::default(),
+            rotation: Default::default(),
+        },
+        KeyringConfig {
+            name: "vc-verifier".into(),
+            realm_id: Some("corp".into()),
+            purposes: vec!["other:vc_verifier".into()],
+            signer: Default::default(),
+            rotation: Default::default(),
+        },
+        KeyringConfig {
+            name: "vc-issuer".into(),
+            realm_id: Some("issuer".into()),
+            purposes: vec!["other:vc_issuer".into()],
+            signer: Default::default(),
+            rotation: Default::default(),
+        },
+    ];
+    config
+}
+
+#[test]
+fn vc_verifier_is_disabled_by_default() {
+    let config = minimal_config();
+    assert!(!config.realms[0].protocols.vc.verifier.enabled);
+    config.validate().unwrap();
+}
+
+#[test]
+fn vc_verifier_disabled_ignores_partial_settings() {
+    let mut config = minimal_config();
+    config.realms[0].protocols.vc.verifier.client_id = Some("not-a-client-id".to_string());
+    config.validate().unwrap();
+}
+
+#[test]
+fn vc_verifier_enabled_reference_is_exact_dedicated_and_realm_owned() {
+    let config = verifier_enabled_config();
+    config.validate().unwrap();
+
+    // Missing issuer realm fails.
+    let mut missing_realm = config.clone();
+    missing_realm.realms[0]
+        .protocols
+        .vc
+        .verifier
+        .issuer_realm_id = Some("unknown".to_string());
+    assert!(missing_realm.validate().is_err());
+
+    // Non-HTTPS issuer realm fails.
+    let mut bad_issuer = config.clone();
+    bad_issuer.realms[1].issuer = "http://id.example.com/realms/issuer".to_string();
+    assert!(bad_issuer.validate().is_err());
+
+    // Missing or shared references fail.
+    for reference in ["", "missing"] {
+        let mut invalid = config.clone();
+        invalid.realms[0].protocols.vc.verifier.verifier_key_ref = Some(reference.into());
+        assert!(invalid.validate().is_err(), "{reference}");
+    }
+
+    // Wrong owner fails.
+    let mut wrong_owner = config.clone();
+    wrong_owner.crypto.keyrings[1].realm_id = Some("issuer".into());
+    assert!(wrong_owner.validate().is_err());
+
+    // Issuer-purpose keyring never qualifies as a verifier keyring.
+    for purposes in [
+        vec!["other:vc_issuer".into()],
+        vec!["other:vc_verifier".into(), "oidc_token".into()],
+        vec![],
+    ] {
+        let mut invalid = config.clone();
+        invalid.crypto.keyrings[1].purposes = purposes;
+        assert!(invalid.validate().is_err());
+    }
+
+    // Duplicate keyring names fail closed.
+    let mut duplicate = config.clone();
+    duplicate
+        .crypto
+        .keyrings
+        .push(duplicate.crypto.keyrings[1].clone());
+    assert!(duplicate.validate_vc_verifier_keys().is_err());
+
+    // Orphan verifier keyrings fail closed.
+    let mut orphan = config.clone();
+    orphan.crypto.keyrings.push(KeyringConfig {
+        name: "vc-verifier-orphan".into(),
+        realm_id: Some("corp".into()),
+        purposes: vec!["other:vc_verifier".into()],
+        signer: Default::default(),
+        rotation: Default::default(),
+    });
+    assert!(orphan.validate().is_err());
+
+    // References cannot be shared across verifier realms.
+    let mut shared = config.clone();
+    shared.realms[1].id = "second".to_string();
+    shared.realms[1].protocols.vc.verifier = shared.realms[0].protocols.vc.verifier.clone();
+    assert!(shared.validate().is_err());
+}
+
+#[test]
+fn vc_verifier_enabled_field_and_cross_field_validation() {
+    let valid = verifier_enabled_config();
+
+    // Disabling the verifier ignores its fields; drop its dedicated keyring
+    // with it so the orphan check has nothing to reference.
+    let mut missing_enabled = valid.clone();
+    missing_enabled.realms[0].protocols.vc.verifier.enabled = false;
+    missing_enabled
+        .crypto
+        .keyrings
+        .retain(|key| key.name != "vc-verifier");
+    missing_enabled.validate().unwrap();
+
+    for mutate in [
+        "client_id",
+        "verifier_key_ref",
+        "issuer_realm_id",
+        "vct",
+        "request_uri_base",
+        "response_uri",
+        "request_audience",
+    ] {
+        let mut invalid = valid.clone();
+        let verifier = &mut invalid.realms[0].protocols.vc.verifier;
+        match mutate {
+            "client_id" => verifier.client_id = None,
+            "verifier_key_ref" => verifier.verifier_key_ref = None,
+            "issuer_realm_id" => verifier.issuer_realm_id = None,
+            "vct" => verifier.vct = None,
+            "request_uri_base" => verifier.request_uri_base = None,
+            "response_uri" => verifier.response_uri = None,
+            "request_audience" => verifier.request_audience = None,
+            _ => unreachable!(),
+        }
+        assert!(invalid.validate().is_err(), "{mutate}");
+    }
+
+    // Malformed fixed values fail closed.
+    for client_id in [
+        "https://verifier.example.com",
+        "x509_san_dns:",
+        "x509_san_dns:bad host",
+        "x509_san_dns:verifier.example.com:8443",
+    ] {
+        let mut invalid = valid.clone();
+        invalid.realms[0].protocols.vc.verifier.client_id = Some(client_id.into());
+        assert!(invalid.validate().is_err(), "{client_id}");
+    }
+    for response_uri in [
+        "http://verifier.example.com/direct_post",
+        "https://other.example.com/direct_post",
+        "https://verifier.example.com/direct_post#frag",
+    ] {
+        let mut invalid = valid.clone();
+        invalid.realms[0].protocols.vc.verifier.response_uri = Some(response_uri.into());
+        assert!(invalid.validate().is_err(), "{response_uri}");
+    }
+    for claims in [
+        vec![],
+        vec!["age".to_string()],
+        vec!["email".to_string(), "email".to_string()],
+    ] {
+        let mut invalid = valid.clone();
+        invalid.realms[0].protocols.vc.verifier.requested_claims = claims;
+        assert!(invalid.validate().is_err());
+    }
+    let mut invalid = valid.clone();
+    invalid.realms[0].protocols.vc.verifier.x5c = Vec::new();
+    assert!(invalid.validate().is_err());
+    let mut invalid = valid.clone();
+    invalid.realms[0].protocols.vc.verifier.x5c = vec!["!!!not-base64!!!".to_string()];
+    assert!(invalid.validate().is_err());
+    let mut invalid = valid.clone();
+    invalid.realms[0].protocols.vc.verifier.client_metadata =
+        Some(serde_json::json!({"vp_formats_supported": {}}));
+    assert!(invalid.validate().is_err());
+    for ttl in [None, Some(0)] {
+        let mut invalid = valid.clone();
+        invalid.realms[0].protocols.vc.verifier.session_ttl_seconds = ttl;
+        assert!(invalid.validate().is_err());
+    }
+    for max in [None, Some(0)] {
+        let mut invalid = valid.clone();
+        invalid.realms[0]
+            .protocols
+            .vc
+            .verifier
+            .max_presentation_bytes = max;
+        assert!(invalid.validate().is_err());
+    }
+    for field in ["key_binding_max_age_seconds", "clock_skew_seconds"] {
+        let mut invalid = valid.clone();
+        let verifier = &mut invalid.realms[0].protocols.vc.verifier;
+        match field {
+            "key_binding_max_age_seconds" => verifier.key_binding_max_age_seconds = None,
+            "clock_skew_seconds" => verifier.clock_skew_seconds = None,
+            _ => unreachable!(),
+        }
+        assert!(invalid.validate().is_err(), "{field}");
+    }
+
+    // Deployment-selected policy values have no arbitrary hard-coded ceiling.
+    let mut large_policy = valid.clone();
+    let verifier = &mut large_policy.realms[0].protocols.vc.verifier;
+    verifier.session_ttl_seconds = Some(u64::MAX);
+    verifier.max_presentation_bytes = Some(usize::MAX);
+    verifier.key_binding_max_age_seconds = Some(u64::MAX);
+    verifier.clock_skew_seconds = Some(u64::MAX);
+    large_policy.validate().unwrap();
+
+    // Client metadata may select only algorithm capabilities the verifier implements.
+    let mut unsupported_alg = valid.clone();
+    unsupported_alg.realms[0]
+        .protocols
+        .vc
+        .verifier
+        .client_metadata = Some(serde_json::json!({
+        "vp_formats_supported": {"dc+sd-jwt": {
+            "sd-jwt_alg_values": ["ES256"],
+            "kb-jwt_alg_values": ["HS256"]
+        }}
+    }));
+    assert!(unsupported_alg.validate().is_err());
+
+    // The requested VCT must be qid's advertised Type Metadata URL.
+    let mut wrong_vct = valid.clone();
+    wrong_vct.realms[0].protocols.vc.verifier.vct =
+        Some("https://other.example.com/types/credential".to_string());
+    assert!(wrong_vct.validate().is_err());
+
+    // The trusted issuer must actually have its dedicated VC issuer keyring.
+    let mut no_issuer_key = valid.clone();
+    no_issuer_key.realms[1].protocols.vc.issuer_key_ref = None;
+    assert!(no_issuer_key.validate().is_err());
+
+    // The request audience must be separate from issuance audiences.
+    let mut colliding = valid.clone();
+    colliding.realms[0].protocols.vc.credential_audience =
+        Some("api://qid/vc-verifier-request".to_string());
+    assert!(colliding.validate().is_err());
+
+    // A verifier needs a deployment-level oidc_token keyring for bearer tokens.
+    let mut no_primary = valid.clone();
+    no_primary
+        .crypto
+        .keyrings
+        .retain(|key| key.name != "oidc-primary");
+    assert!(no_primary.validate().is_err());
+}

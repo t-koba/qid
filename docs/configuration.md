@@ -1053,6 +1053,30 @@ context, preserve the exact protocol-defined verifier identifier where
 required, and enforce transaction expiry, single use and replay prevention
 before acting on a result; see the [HTTP API contract](http-api.md#presentation-verification-contract).
 
+### OID4VP verifier (opt-in)
+
+`realms[].protocols.vc.verifier` is disabled by default. When `enabled: true`,
+`POST /vc/v1/verifier/request` binds the bearer token's realm, requires only
+the configured `request_audience` (sender-constrained checks still apply), and
+returns a no-store HTTPS `request_uri`; `GET /vc/v1/verifier/request/:state`
+serves the stored request object (`application/oauth-authz-req+jwt`, no-store)
+without consuming it. The request object is built from the fixed realm config
+(`x509_san_dns` `client_id`, dedicated `other:vc_verifier` `verifier_key_ref`
+plus `x5c` chain, trusted `issuer_realm_id`, `vct`, explicit `requested_claims`
+subset of `sub`/`email`/`name`, `client_metadata` with `dc+sd-jwt`
+`sd-jwt_alg_values`/`kb-jwt_alg_values`, HTTPS `request_uri_base` and
+`response_uri`, positive `session_ttl_seconds`, separate `request_audience`,
+positive `max_presentation_bytes`, and caller-selected
+`key_binding_max_age_seconds`/`clock_skew_seconds`) with fresh `state`/`nonce`
+parked via the atomic OID4VP session helper. There are no deployment defaults
+or arbitrary upper bounds for these policy values; client metadata selects a
+nonempty subset of the implemented `ES256`, `EdDSA`, and `RS256` algorithms.
+The trusted issuer realm must have its dedicated VC issuer keyring, and `vct`
+must match qid's configured `dc+sd-jwt` Type Metadata URL. `direct_post` response
+parsing/consumption plus claims results are not implemented: the tested subset
+is initiation, signed request claims/headers, session binding, retrieval,
+non-consumption, expiry, and fail-closed malformed/mismatched state.
+
 ### Inbound HR webhook bindings
 
 A `webhook` provider receives ordered lifecycle batches at

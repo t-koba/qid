@@ -372,7 +372,7 @@ fn verify_dc_sd_jwt_issuer_jwt(
         .get("alg")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if !matches!(alg, "ES256" | "EdDSA" | "RS256") {
+    if !crate::SUPPORTED_VC_ISSUER_SIGNING_ALGS.contains(&alg) {
         return Err(bad_request("issuer credential is malformed"));
     }
     // Verify the signature before trusting any payload claim. An unverified
@@ -637,7 +637,7 @@ fn verify_dc_sd_jwt_kb_jwt(
         .get("alg")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if !matches!(alg, "ES256" | "EdDSA" | "RS256") {
+    if !crate::SUPPORTED_VC_ISSUER_SIGNING_ALGS.contains(&alg) {
         return Err(bad_request("key binding JWT is malformed"));
     }
     // Verify the signature before trusting `aud`, `nonce`, `iat` or `sd_hash`.

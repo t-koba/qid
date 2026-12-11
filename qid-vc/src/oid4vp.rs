@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use url::Url;
 
+use crate::SUPPORTED_VC_ISSUER_SIGNING_ALGS;
+
 /// Request-object `typ` for OpenID4VP 1.0 JAR.
 pub const OID4VP_REQUEST_OBJECT_TYP: &str = "oauth-authz-req+jwt";
 /// Fixed audience for OpenID4VP wallet invocation.
@@ -208,7 +210,7 @@ fn validate_alg_values(value: &serde_json::Value) -> QidResult<()> {
         let alg = entry
             .as_str()
             .ok_or_else(|| bad_request("OID4VP client_metadata is malformed"))?;
-        if alg.is_empty() || alg.bytes().any(|b| b.is_ascii_whitespace()) {
+        if !SUPPORTED_VC_ISSUER_SIGNING_ALGS.contains(&alg) {
             return Err(bad_request("OID4VP client_metadata is malformed"));
         }
     }
@@ -543,6 +545,7 @@ mod tests {
             serde_json::json!({"vp_formats_supported": {"dc+sd-jwt": {"sd-jwt_alg_values": "ES256", "kb-jwt_alg_values": ["ES256"]}}}),
             serde_json::json!({"vp_formats_supported": {"dc+sd-jwt": {"sd-jwt_alg_values": [""], "kb-jwt_alg_values": ["ES256"]}}}),
             serde_json::json!({"vp_formats_supported": {"dc+sd-jwt": {"sd-jwt_alg_values": ["ES 256"], "kb-jwt_alg_values": ["ES256"]}}}),
+            serde_json::json!({"vp_formats_supported": {"dc+sd-jwt": {"sd-jwt_alg_values": ["ES256", "HS256"], "kb-jwt_alg_values": ["ES256"]}}}),
             serde_json::json!({"vp_formats_supported": {"dc+sd-jwt": {"sd-jwt_alg_values": [42], "kb-jwt_alg_values": ["ES256"]}}}),
             serde_json::json!({"vp_formats_supported": {"dc+sd-jwt": {"sd-jwt_alg_values": ["ES256"], "kb-jwt_alg_values": [""]}}}),
         ];

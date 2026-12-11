@@ -300,6 +300,134 @@ impl QidConfig {
         Ok(())
     }
 
+    /// Resolve OID4VP verifier references to dedicated realm-owned keyrings.
+    ///
+    /// Disabled verifier blocks are ignored so existing configs keep loading
+    /// unchanged. An enabled block requires its own field validation plus:
+    /// the trusted issuer realm exists with an HTTPS issuer, the verifier
+    /// key reference names exactly one dedicated `other:vc_verifier`
+    /// keyring owned by that realm (never shared with `other:vc_issuer`
+    /// and never shared across realms), every `other:vc_verifier` keyring
+    /// is referenced by exactly one enabled verifier realm, the request
+    /// audience differs from the VC credential/status audiences, and a
+    /// deployment-level `oidc_token` keyring signs the bearer tokens.
+    pub fn validate_vc_verifier_keys(&self) -> QidResult<()> {
+        let mut references = HashSet::new();
+        let mut any_enabled = false;
+        for realm in &self.realms {
+            let verifier = &realm.protocols.vc.verifier;
+            if !verifier.enabled {
+                continue;
+            }
+            any_enabled = true;
+            verifier.validate(&realm.id)?;
+            let issuer_realm_id = verifier.issuer_realm_id.as_deref().unwrap_or_default();
+            let Some(issuer_realm) = self.realms.iter().find(|r| r.id == issuer_realm_id) else {
+                return Err(QidError::Config {
+                    message: format!(
+                        "realm {} verifier issuer_realm_id must name an existing realm",
+                        realm.id
+                    ),
+                });
+            };
+            if !is_secure_https_url(&issuer_realm.issuer) {
+                return Err(QidError::Config {
+                    message: format!(
+                        "realm {} verifier issuer realm must have an HTTPS issuer without credentials, query, or fragment",
+                        realm.id
+                    ),
+                });
+            }
+            if issuer_realm.protocols.vc.issuer_key_ref.is_none() {
+                return Err(QidError::Config {
+                    message: format!(
+                        "realm {} verifier issuer realm must have a dedicated VC issuer keyring",
+                        realm.id
+                    ),
+                });
+            }
+            let expected_vct = protocol::oid4vci_dc_sd_jwt_vct(&self.server.public_base_url);
+            if verifier.vct.as_deref() != Some(expected_vct.as_str()) {
+                return Err(QidError::Config {
+                    message: format!(
+                        "realm {} verifier vct must match qid's configured dc+sd-jwt Type Metadata URL",
+                        realm.id
+                    ),
+                });
+            }
+            let reference = verifier.verifier_key_ref.as_deref().unwrap_or_default();
+            if reference.trim().is_empty() || !references.insert(reference) {
+                return Err(QidError::Config {
+                    message: format!(
+                        "realm {} verifier_key_ref must name exactly one dedicated realm-owned other:vc_verifier keyring; references cannot be shared",
+                        realm.id
+                    ),
+                });
+            }
+            let mut matches = self
+                .crypto
+                .keyrings
+                .iter()
+                .filter(|key| key.name == reference);
+            let key = matches.next();
+            if matches.next().is_some()
+                || key.is_none_or(|key| {
+                    key.realm_id.as_deref() != Some(&realm.id)
+                        || key.purposes != ["other:vc_verifier"]
+                })
+            {
+                return Err(QidError::Config {
+                    message: format!(
+                        "realm {} verifier_key_ref must name exactly one dedicated other:vc_verifier keyring owned by that realm",
+                        realm.id
+                    ),
+                });
+            }
+            for (name, target) in [
+                (
+                    "credential_audience",
+                    &realm.protocols.vc.credential_audience,
+                ),
+                ("status_audience", &realm.protocols.vc.status_audience),
+            ] {
+                if let (Some(configured), Some(requested)) =
+                    (target.as_deref(), verifier.request_audience.as_deref())
+                    && configured == requested
+                {
+                    return Err(QidError::Config {
+                        message: format!(
+                            "realm {} verifier request_audience must differ from VC {name}",
+                            realm.id
+                        ),
+                    });
+                }
+            }
+        }
+        if self.crypto.keyrings.iter().any(|key| {
+            key.purposes
+                .iter()
+                .any(|purpose| purpose == "other:vc_verifier")
+                && !references.contains(key.name.as_str())
+        }) {
+            return Err(QidError::Config {
+                message: "every other:vc_verifier keyring must be referenced by exactly one enabled verifier realm".to_string(),
+            });
+        }
+        if any_enabled
+            && self
+                .crypto
+                .keyrings
+                .iter()
+                .find(|key| key.purposes.iter().any(|purpose| purpose == "oidc_token"))
+                .is_none_or(|key| key.realm_id.is_some())
+        {
+            return Err(QidError::Config {
+                message: "VC verifier keys require a deployment-level oidc_token keyring for deployment signing".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Bind workload CAs to dedicated local realm-owned ES256 keyrings.
     pub fn validate_workload_ca_keys(&self) -> QidResult<()> {
         let has_workload_ca = self.crypto.keyrings.iter().any(|key| {
@@ -374,6 +502,7 @@ impl QidConfig {
         }
 
         self.validate_vc_issuer_keys()?;
+        self.validate_vc_verifier_keys()?;
         self.validate_workload_ca_keys()?;
         let mut seen_ids = std::collections::HashSet::new();
         let mut seen_registration_audiences = std::collections::HashSet::new();

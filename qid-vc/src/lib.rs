@@ -20,6 +20,7 @@ pub mod issuer;
 pub mod mdoc;
 pub(crate) mod nonce_limit;
 pub mod oid4vp;
+pub mod oid4vp_request;
 pub mod oid4vp_session;
 pub mod oid4vp_verifier;
 pub mod status;
@@ -106,6 +107,18 @@ pub fn vc_routes<R: Repository>() -> Router<Arc<SharedState<R>>> {
         .route(
             "/vc/v1/presentation/verify",
             post(verifier::verify_presentation_endpoint::<R>),
+        )
+        .route(
+            "/vc/v1/verifier/request",
+            post(oid4vp_request::request_initiation_endpoint::<R>),
+        )
+        .route(
+            "/vc/v1/verifier/request/",
+            post(oid4vp_request::request_initiation_endpoint::<R>),
+        )
+        .route(
+            "/vc/v1/verifier/request/:state",
+            get(oid4vp_request::request_object_endpoint::<R>),
         )
 }
 
@@ -246,7 +259,8 @@ pub struct PreAuthorizedCodeGrant {
 /// Symmetric (`HS256`) and unknown algorithms never qualify: the standard
 /// credential is a public verifiable JWT, so its issuer key must be
 /// asymmetric and resolvable through the advertised `jwks_uri`.
-pub const SUPPORTED_VC_ISSUER_SIGNING_ALGS: [&str; 3] = ["ES256", "EdDSA", "RS256"];
+pub const SUPPORTED_VC_ISSUER_SIGNING_ALGS: [&str; 3] =
+    qid_core::config::SUPPORTED_VC_JWT_ALGORITHMS;
 
 /// Whether `alg` is a supported asymmetric issuer signing algorithm.
 pub fn is_supported_vc_issuer_signing_alg(alg: &str) -> bool {
@@ -257,16 +271,7 @@ pub fn is_supported_vc_issuer_signing_alg(alg: &str) -> bool {
 /// Derived from the deployment base URL so issuer metadata, the Type Metadata
 /// document, and issued tokens all share one HTTPS identifier.
 pub fn dc_sd_jwt_vct(public_base_url: &str) -> String {
-    let base = public_base_url.trim_end_matches('/');
-    let https_base = if let Some(rest) = base.strip_prefix("http://") {
-        format!("https://{rest}")
-    } else {
-        base.to_string()
-    };
-    format!(
-        "{}/vc/v1/types/qid_identity/v1",
-        https_base.trim_end_matches('/')
-    )
+    qid_core::config::oid4vci_dc_sd_jwt_vct(public_base_url)
 }
 
 fn oid4vci_claim_display(name: &str) -> Option<Vec<Oid4VciClaimDisplay>> {

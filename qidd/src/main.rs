@@ -327,6 +327,7 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
         signing_material.jwks,
     )?;
     shared_state.vc_issuer_signers = signing_material.vc_issuer_signers;
+    shared_state.vc_verifier_signers = signing_material.vc_verifier_signers;
     shared_state.password_credentials = password_contexts;
     shared_state = shared_state.with_shared_cache(
         build_shared_cache(&config).context("failed to initialize shared cache")?,
@@ -1449,6 +1450,7 @@ fn state_dir(config_path: &Path) -> PathBuf {
 
 struct SigningMaterial {
     vc_issuer_signers: BTreeMap<String, Arc<dyn Signer>>,
+    vc_verifier_signers: BTreeMap<String, Arc<dyn Signer>>,
     signer: Arc<dyn Signer>,
     pep_assertion_signers: BTreeMap<String, Arc<dyn Signer>>,
     jwks: serde_json::Value,
@@ -1460,6 +1462,7 @@ fn initialize_signing_material(
     state_dir: &Path,
 ) -> anyhow::Result<SigningMaterial> {
     config.validate_vc_issuer_keys()?;
+    config.validate_vc_verifier_keys()?;
     config.validate_workload_ca_keys()?;
     let key_protector = key_protector_from_config(config, state_dir)
         .context("failed to initialize signing key protector")?;
@@ -1502,6 +1505,7 @@ fn initialize_signing_material(
             signer,
             pep_assertion_signers: BTreeMap::new(),
             vc_issuer_signers: BTreeMap::new(),
+            vc_verifier_signers: BTreeMap::new(),
             jwks,
             workload_cas,
         });
@@ -1526,6 +1530,7 @@ fn initialize_signing_material(
         })
         .unwrap_or(0);
     let mut vc_issuer_signers = BTreeMap::new();
+    let mut vc_verifier_signers: BTreeMap<String, Arc<dyn Signer>> = BTreeMap::new();
     let mut primary_signer: Option<Arc<dyn Signer>> = None;
     let mut pep_assertion_signers: BTreeMap<String, Arc<dyn Signer>> = BTreeMap::new();
     let mut jwks = Vec::new();
@@ -1583,6 +1588,11 @@ fn initialize_signing_material(
             if realm.protocols.vc.issuer_key_ref.as_deref() == Some(&configured.name) {
                 vc_issuer_signers.insert(realm.id.clone(), signer.clone());
             }
+            if realm.protocols.vc.verifier.enabled
+                && realm.protocols.vc.verifier.verifier_key_ref.as_deref() == Some(&configured.name)
+            {
+                vc_verifier_signers.insert(realm.id.clone(), signer.clone());
+            }
         }
         for jwk in &kr_jwks.keys {
             if ca_thumbprints.contains(&qid_crypto::jwk::jwk_thumbprint(jwk)?) {
@@ -1595,13 +1605,73 @@ fn initialize_signing_material(
         append_keyring_jwks(&mut jwks, &kr_jwks)?;
     }
 
+    validate_vc_verifier_signing_material(config, &vc_issuer_signers, &vc_verifier_signers)?;
     Ok(SigningMaterial {
         signer: primary_signer.context("no primary signing key")?,
         vc_issuer_signers,
+        vc_verifier_signers,
         pep_assertion_signers,
         jwks: json!({ "keys": jwks }),
         workload_cas,
     })
+}
+
+/// Refuse request configurations that cannot interoperate with the loaded
+/// issuer/verifier signing material. The request signer must be asymmetric,
+/// and the verifier's advertised SD-JWT algorithms must include the trusted
+/// qid issuer's actual signing algorithm.
+fn validate_vc_verifier_signing_material(
+    config: &QidConfig,
+    issuer_signers: &BTreeMap<String, Arc<dyn Signer>>,
+    verifier_signers: &BTreeMap<String, Arc<dyn Signer>>,
+) -> anyhow::Result<()> {
+    for realm in config
+        .realms
+        .iter()
+        .filter(|realm| realm.protocols.vc.verifier.enabled)
+    {
+        let verifier = &realm.protocols.vc.verifier;
+        let request_signer = verifier_signers
+            .get(&realm.id)
+            .context("OID4VP verifier signer is not loaded for its realm")?;
+        if !qid_vc::is_supported_vc_issuer_signing_alg(request_signer.algorithm()) {
+            anyhow::bail!(
+                "OID4VP verifier keyring for realm {} must use a supported asymmetric JWT algorithm",
+                realm.id
+            );
+        }
+        let issuer_realm_id = verifier
+            .issuer_realm_id
+            .as_deref()
+            .context("OID4VP trusted issuer realm is not configured")?;
+        let issuer_signer = issuer_signers
+            .get(issuer_realm_id)
+            .context("OID4VP trusted issuer signer is not loaded")?;
+        if !qid_vc::is_supported_vc_issuer_signing_alg(issuer_signer.algorithm()) {
+            anyhow::bail!(
+                "OID4VP trusted issuer realm {} must use a supported asymmetric JWT algorithm",
+                issuer_realm_id
+            );
+        }
+        let sd_jwt_algorithms = verifier
+            .client_metadata
+            .as_ref()
+            .and_then(|metadata| {
+                metadata.pointer("/vp_formats_supported/dc+sd-jwt/sd-jwt_alg_values")
+            })
+            .and_then(serde_json::Value::as_array)
+            .context("OID4VP SD-JWT algorithm metadata is malformed")?;
+        if !sd_jwt_algorithms
+            .iter()
+            .any(|algorithm| algorithm.as_str() == Some(issuer_signer.algorithm()))
+        {
+            anyhow::bail!(
+                "OID4VP client metadata for realm {} must accept its trusted issuer signing algorithm",
+                realm.id
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "aws-kms-signer")]
@@ -2593,6 +2663,63 @@ mod tests {
             Err(error) => panic!("free UDP port: {error}"),
         };
         Some(socket.local_addr().expect("local UDP address").to_string())
+    }
+
+    #[test]
+    fn oid4vp_signing_material_requires_supported_request_and_issuer_algorithms() {
+        let mut config = minimal_config();
+        let mut issuer = config.realms[0].clone();
+        issuer.id = "issuer".to_string();
+        issuer.issuer = "https://id.example.com/realms/issuer".to_string();
+        config.realms[0].protocols.vc.verifier.enabled = true;
+        config.realms[0].protocols.vc.verifier.issuer_realm_id = Some("issuer".to_string());
+        config.realms[0].protocols.vc.verifier.client_metadata = Some(json!({
+            "vp_formats_supported": {"dc+sd-jwt": {
+                "sd-jwt_alg_values": ["ES256"],
+                "kb-jwt_alg_values": ["ES256"]
+            }}
+        }));
+        config.realms.push(issuer);
+
+        let request_key = qid_crypto::jwk::generate_es256("request").unwrap();
+        let issuer_key = qid_crypto::jwk::generate_es256("issuer").unwrap();
+        let request_signer: Arc<dyn Signer> = Arc::new(
+            qid_crypto::LocalSigner::from_ec_pem("request", request_key.private_pem.as_bytes())
+                .unwrap(),
+        );
+        let issuer_signer: Arc<dyn Signer> = Arc::new(
+            qid_crypto::LocalSigner::from_ec_pem("issuer", issuer_key.private_pem.as_bytes())
+                .unwrap(),
+        );
+        let issuer_signers = BTreeMap::from([("issuer".to_string(), issuer_signer.clone())]);
+        let verifier_signers = BTreeMap::from([("corp".to_string(), request_signer.clone())]);
+        validate_vc_verifier_signing_material(&config, &issuer_signers, &verifier_signers).unwrap();
+
+        let unsupported: Arc<dyn Signer> = Arc::new(qid_crypto::LocalSigner::from_secret(
+            "request",
+            b"test secret",
+        ));
+        let invalid_verifier = BTreeMap::from([("corp".to_string(), unsupported.clone())]);
+        assert!(
+            validate_vc_verifier_signing_material(&config, &issuer_signers, &invalid_verifier,)
+                .is_err()
+        );
+        let invalid_issuer = BTreeMap::from([("issuer".to_string(), unsupported)]);
+        assert!(
+            validate_vc_verifier_signing_material(&config, &invalid_issuer, &verifier_signers,)
+                .is_err()
+        );
+
+        config.realms[0].protocols.vc.verifier.client_metadata = Some(json!({
+            "vp_formats_supported": {"dc+sd-jwt": {
+                "sd-jwt_alg_values": ["EdDSA"],
+                "kb-jwt_alg_values": ["ES256"]
+            }}
+        }));
+        assert!(
+            validate_vc_verifier_signing_material(&config, &issuer_signers, &verifier_signers,)
+                .is_err()
+        );
     }
 
     #[test]

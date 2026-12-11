@@ -331,19 +331,38 @@ fn same_key_counter_uses_tighter_cap_and_rejects_zero(url: &str) {
 
 #[allow(clippy::expect_used)] // Fixture setup failures are test failures.
 fn ttl_expiry_creates_new_generation_and_stale_refund_keeps_newer(url: &str) {
-    let window = 1u64;
+    let expired_window = 1u64;
+    // Keep the replacement alive across follow-up Redis calls and runner pauses;
+    // cleanup below still bounds the fixture lifetime.
+    let replacement_window = 60u64;
     let cache = connect(url);
     let (first, second) = fresh_keys("stale-refund");
 
     let old = cache
-        .reserve_counter_pair(&first, 4, &second, 4, window, Ulid::new(), Ulid::new())
+        .reserve_counter_pair(
+            &first,
+            4,
+            &second,
+            4,
+            expired_window,
+            Ulid::new(),
+            Ulid::new(),
+        )
         .expect("pair reservation failed")
         .expect("admission below both caps must succeed");
 
     // Real TTL expiry opens fresh windows without any caller clock input.
     thread::sleep(Duration::from_secs(2));
     let current = cache
-        .reserve_counter_pair(&first, 4, &second, 4, window, Ulid::new(), Ulid::new())
+        .reserve_counter_pair(
+            &first,
+            4,
+            &second,
+            4,
+            replacement_window,
+            Ulid::new(),
+            Ulid::new(),
+        )
         .expect("pair reservation failed")
         .expect("an expired window must admit again");
     assert_ne!(
@@ -362,7 +381,7 @@ fn ttl_expiry_creates_new_generation_and_stale_refund_keeps_newer(url: &str) {
             old.first_generation,
             &second,
             old.second_generation,
-            window,
+            expired_window,
         )
         .expect("pair release failed");
     assert_eq!(counter(&cache, &first), Some((1, current.first_generation)));

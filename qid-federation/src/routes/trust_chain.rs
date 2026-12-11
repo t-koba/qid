@@ -8,8 +8,6 @@ use qid_core::web::JsonObject;
 use qid_core::{QidError, models::AuditEvent, state::SharedState};
 use qid_storage::AuditRepository;
 use serde::Deserialize;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::{
@@ -41,6 +39,18 @@ pub async fn validate_trust_chain_endpoint<R: AuditRepository>(
     JsonObject(req): JsonObject<TrustChainValidationRequest>,
 ) -> Response {
     let now = qid_core::util::now_seconds();
+    handle_trust_chain_validation(state, req, now).await
+}
+
+/// Core trust-chain validation with an explicitly injected server timestamp.
+///
+/// The client-supplied `now_epoch_seconds` field is never used as the clock;
+/// callers pass the authoritative server time as `now`.
+pub(crate) async fn handle_trust_chain_validation<R: AuditRepository>(
+    state: Arc<SharedState<R>>,
+    req: TrustChainValidationRequest,
+    now: u64,
+) -> Response {
     let result = validate_signed_trust_chain(
         state.signer.as_ref(),
         &req.subject,
@@ -53,7 +63,7 @@ pub async fn validate_trust_chain_endpoint<R: AuditRepository>(
     } else {
         "federation.trust_chain.reject"
     };
-    let audit_event_id = federation_audit_event_id(&req, action, now);
+    let audit_event_id = federation_audit_event_id();
     let audit_event = federation_audit_event(&audit_event_id, &req, action, now, &result);
     if let Err(error) = state.repo.append_audit_event(&audit_event).await {
         return trust_chain_audit_failure_response(&error);
@@ -146,18 +156,6 @@ fn federation_audit_event(
     }
 }
 
-fn federation_audit_event_id(
-    req: &TrustChainValidationRequest,
-    action: &str,
-    now_epoch_seconds: u64,
-) -> String {
-    let mut hasher = DefaultHasher::new();
-    req.subject.hash(&mut hasher);
-    req.signed_trust_chain.hash(&mut hasher);
-    for anchor in &req.trust_anchors {
-        anchor.entity_id.hash(&mut hasher);
-    }
-    action.hash(&mut hasher);
-    now_epoch_seconds.hash(&mut hasher);
-    format!("fed_audit_{:016x}", hasher.finish())
+fn federation_audit_event_id() -> String {
+    format!("fed_audit_{}", ulid::Ulid::new())
 }

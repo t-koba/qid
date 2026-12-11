@@ -856,6 +856,92 @@ async fn trust_chain_validation_route_validates_signed_chain_and_records_audit()
     );
 }
 
+#[tokio::test]
+async fn trust_chain_identical_requests_get_distinct_audit_ids_under_fixed_server_time() {
+    let path = std::env::temp_dir().join(format!(
+        "qid-federation-trust-chain-dedup-{}.json",
+        ulid::Ulid::new()
+    ));
+    let repo = Arc::new(
+        FileRepository::new(path.to_str().expect("test path is not UTF-8"))
+            .await
+            .expect("file repository creation failed"),
+    );
+    repo.migrate().await.expect("file migration failed");
+    let signer = Arc::new(LocalSigner::from_secret(
+        "fed-dedup-test",
+        b"federation-dedup-secret",
+    ));
+    let state = Arc::new(
+        SharedState::new(
+            test_helpers::test_config(),
+            repo.clone(),
+            signer.clone(),
+            serde_json::json!({}),
+        )
+        .unwrap(),
+    );
+    // One explicitly fixed server timestamp governs both requests.
+    let server_now = util::now_seconds();
+    let mut request_body = signed_trust_chain_validation_request_body(signer.as_ref(), server_now);
+    // The client clock must not govern validation: a stale client timestamp
+    // would reject the chain if trusted (statements start at server_now - 10).
+    request_body["now_epoch_seconds"] = serde_json::json!(0);
+    let first: crate::routes::trust_chain::TrustChainValidationRequest =
+        serde_json::from_value(request_body.clone()).expect("valid trust-chain request");
+    let second: crate::routes::trust_chain::TrustChainValidationRequest =
+        serde_json::from_value(request_body.clone()).expect("valid trust-chain request");
+
+    let response =
+        crate::routes::trust_chain::handle_trust_chain_validation(state.clone(), first, server_now)
+            .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let first_body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        first_body["validation"]["trust_anchor"],
+        "https://anchor.example"
+    );
+    assert_eq!(first_body["validation"]["automatic_client_trust"], true);
+    let first_id = first_body["audit_event_id"].as_str().unwrap().to_string();
+
+    let response = crate::routes::trust_chain::handle_trust_chain_validation(
+        state.clone(),
+        second,
+        server_now,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let second_body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        second_body["validation"]["trust_anchor"],
+        "https://anchor.example"
+    );
+    assert_eq!(second_body["validation"]["automatic_client_trust"], true);
+    let second_id = second_body["audit_event_id"].as_str().unwrap().to_string();
+
+    assert!(first_id.starts_with("fed_audit_"), "{first_id}");
+    assert!(second_id.starts_with("fed_audit_"), "{second_id}");
+    assert_ne!(first_id, second_id);
+
+    let audit_events = repo
+        .list_audit_events(None, 10)
+        .await
+        .expect("list audit events failed");
+    assert_eq!(audit_events.len(), 2);
+    for event in &audit_events {
+        assert_eq!(event.action, "federation.trust_chain.validate");
+        assert_eq!(event.created_at, server_now);
+    }
+    let persisted_ids = audit_events
+        .iter()
+        .map(|event| event.id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    assert!(persisted_ids.contains(&first_id));
+    assert!(persisted_ids.contains(&second_id));
+}
+
 struct FailingTrustChainAuditRepo {
     marker: String,
 }

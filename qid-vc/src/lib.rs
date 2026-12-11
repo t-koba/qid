@@ -20,6 +20,7 @@ pub mod issuer;
 pub mod mdoc;
 pub(crate) mod nonce_limit;
 pub mod oid4vp;
+pub mod oid4vp_session;
 pub mod oid4vp_verifier;
 pub mod status;
 pub mod verifier;
@@ -50,6 +51,10 @@ pub use oid4vp::{
     OID4VP_DC_SD_JWT_FORMAT, OID4VP_REQUEST_OBJECT_TYP, OID4VP_SELF_ISSUED_AUDIENCE,
     Oid4VpRequestParams, SUPPORTED_OID4VP_CLAIM_NAMES, build_dcql_query,
     build_oid4vp_request_object,
+};
+pub use oid4vp_session::{
+    NewOid4VpSession, Oid4VpSession, Oid4VpSessionTokens, create_oid4vp_session,
+    peek_oid4vp_session, take_oid4vp_session,
 };
 pub use oid4vp_verifier::{
     DcSdJwtOid4VpPolicy, DcSdJwtOid4VpVerification, verify_dc_sd_jwt_oid4vp_presentation,

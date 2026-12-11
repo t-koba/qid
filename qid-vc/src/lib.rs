@@ -20,6 +20,7 @@ pub mod issuer;
 pub mod mdoc;
 pub(crate) mod nonce_limit;
 pub mod oid4vp;
+pub mod oid4vp_verifier;
 pub mod status;
 pub mod verifier;
 
@@ -47,6 +48,9 @@ pub use mdoc::{
 pub use oid4vp::{
     Oid4VpPresentationDefinition, Oid4VpPresentationSubmission, Oid4VpRequest,
     build_oid4vp_presentation_submission, decode_oid4vp_request_uri, encode_oid4vp_request_uri,
+};
+pub use oid4vp_verifier::{
+    DcSdJwtOid4VpPolicy, DcSdJwtOid4VpVerification, verify_dc_sd_jwt_oid4vp_presentation,
 };
 pub use status::{
     CredentialRevocationRequest, CredentialStatus, CredentialStatusPublic,

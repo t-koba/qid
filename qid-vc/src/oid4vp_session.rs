@@ -276,7 +276,6 @@ mod tests {
     use super::*;
     use qid_core::cache::{MemoryCache, SharedCache};
     use std::sync::{Arc, Barrier};
-    use std::time::Duration;
 
     fn test_params<'a>(requested: &'a [String]) -> NewOid4VpSession<'a> {
         NewOid4VpSession {
@@ -413,9 +412,15 @@ mod tests {
     fn expired_sessions_behave_as_absent() {
         let cache = MemoryCache::new();
         let requested = vec!["sub".to_string()];
-        let tokens = create_for_test(&cache, &requested, 1).unwrap();
+        let tokens = create_for_test(&cache, &requested, 60).unwrap();
         assert!(peek_oid4vp_session(&cache, &tokens.state).is_ok());
-        std::thread::sleep(Duration::from_millis(1100));
+
+        // Inject an already-expired cache value instead of sleeping through a
+        // one-second TTL; the assertion is deterministic even on a delayed CI
+        // runner. SharedCache defines a zero TTL as immediately expired.
+        cache
+            .set(&oid4vp_session_key(&tokens.state), b"expired".to_vec(), 0)
+            .unwrap();
         let peek = peek_oid4vp_session(&cache, &tokens.state).unwrap_err();
         assert_eq!(peek.status_code(), 400);
         assert!(peek.message().contains("missing, expired, or already used"));

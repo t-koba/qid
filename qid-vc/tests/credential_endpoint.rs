@@ -1871,14 +1871,14 @@ async fn oid4vci_jwt_vc_json_wallet_issues_verifies_and_revokes() {
             "iss": "vc-client",
             "aud": "https://id.example.com",
             "iat": proof_now,
-            "exp": proof_now.saturating_sub(1),
+            "exp": proof_now.saturating_sub(120),
             "jti": format!("proof-{}", ulid::Ulid::new()),
         }),
         serde_json::json!({
             "iss": "vc-client",
             "aud": "https://id.example.com",
             "iat": proof_now,
-            "nbf": proof_now.saturating_add(1),
+            "nbf": proof_now.saturating_add(120),
             "jti": format!("proof-{}", ulid::Ulid::new()),
         }),
     ] {

@@ -92,6 +92,9 @@ realms:
         credential_audience: "api://qid/vc"
         status_audience: "api://qid/vc-status"
         issuer_key_ref: "vc-issuer"
+        # With this ES256 signer, issuer metadata advertises `jwt_vc_json` and
+        # opt-in `dc+sd-jwt` (`qid_identity_dc_sd_jwt`); wallets select the
+        # latter explicitly. Its Type Metadata uses the draft-28 profile.
         # Optional per-realm Nonce Endpoint issuance budget (defaults shown).
         # Admission precedes nonce generation and shared-cache writes; a spent
         # budget fails closed with HTTP 429. Process-local per realm.

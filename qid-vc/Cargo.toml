@@ -28,6 +28,8 @@ ciborium = { workspace = true }
 flate2 = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
+identity-kit = { version = "=0.7.0", default-features = false, features = ["sd-jwt"] }
 tempfile = { workspace = true }
 http-body-util = { workspace = true }
 qid-core = { workspace = true, features = ["test-utils"] }

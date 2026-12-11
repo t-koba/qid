@@ -1071,6 +1071,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bs58"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf88ba1141d185c399bee5288d850d63b8369520c1eafc32a0430b5b6c287bf4"
+dependencies = [
+ "tinyvec",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2688,6 +2697,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "identity-kit"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4310a6c956339c40675bb74056b35fef57d4611d0040849b43469e4e5b87f9b5"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "bs58",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "indexmap 2.14.2",
+ "jsonwebtoken 12.0.0",
+ "miniz_oxide",
+ "p256",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.20",
+ "time",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "idna"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2726,6 +2759,8 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.1",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -2974,6 +3009,21 @@ dependencies = [
  "serde",
  "serde_json",
  "simple_asn1",
+]
+
+[[package]]
+name = "jsonwebtoken"
+version = "12.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f347a975eb5fa8f5c4eadce6c1152c11c326cf32cf839fb64ff12d5cb8f4ce8b"
+dependencies = [
+ "base64 0.23.1",
+ "getrandom 0.4.3",
+ "js-sys",
+ "serde",
+ "serde_json",
+ "signature 3.0.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -4022,7 +4072,7 @@ dependencies = [
  "hmac 0.12.1",
  "idna",
  "insta",
- "jsonwebtoken",
+ "jsonwebtoken 9.3.1",
  "lru",
  "mime",
  "p256",
@@ -4065,7 +4115,7 @@ dependencies = [
  "hkdf 0.12.4",
  "hmac 0.12.1",
  "insta",
- "jsonwebtoken",
+ "jsonwebtoken 9.3.1",
  "p256",
  "pbkdf2 0.12.2",
  "proptest",
@@ -4144,7 +4194,7 @@ dependencies = [
  "bergshamra-dsig",
  "bergshamra-keys",
  "http-body-util",
- "jsonwebtoken",
+ "jsonwebtoken 9.3.1",
  "krb5",
  "qid-core",
  "qid-crypto",
@@ -4361,7 +4411,7 @@ dependencies = [
  "ciborium",
  "hmac 0.12.1",
  "http-body-util",
- "jsonwebtoken",
+ "jsonwebtoken 9.3.1",
  "metrics",
  "p256",
  "qid-core",
@@ -4416,7 +4466,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
- "jsonwebtoken",
+ "jsonwebtoken 9.3.1",
  "metrics",
  "qid-core",
  "qid-crypto",
@@ -4669,11 +4719,13 @@ dependencies = [
 name = "qid-vc"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "ciborium",
  "flate2",
  "http-body-util",
+ "identity-kit",
  "p256",
  "qid-core",
  "qid-crypto",
@@ -5503,6 +5555,8 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
+ "indexmap 2.14.2",
  "itoa",
  "memchr",
  "serde",

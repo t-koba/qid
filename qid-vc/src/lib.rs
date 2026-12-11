@@ -33,11 +33,11 @@ pub use haip::{
 };
 pub use issuer::{
     CredentialDisclosure, CredentialHolderBinding, CredentialProofs, CredentialRequest,
-    CredentialResponse, JwtVcJsonCredentialRequest, OID4VCI_NONCE_MAX_LENGTH,
-    OID4VCI_NONCE_TTL_SECONDS, SdJwtCredential, SdJwtDisclosure, credential_claims_for_user,
-    credential_status_record, holder_binding_from_jwk, issue_credential_from_bearer,
-    issue_jwt_vc_json_from_bearer, issue_sd_jwt_credential, oid4vci_nonce_key,
-    sd_jwt_disclosure_hash,
+    CredentialResponse, DcSdJwtCredentialRequest, JwtVcJsonCredentialRequest,
+    OID4VCI_NONCE_MAX_LENGTH, OID4VCI_NONCE_TTL_SECONDS, SdJwtCredential, SdJwtDisclosure,
+    credential_claims_for_user, credential_status_record, holder_binding_from_jwk,
+    issue_credential_from_bearer, issue_dc_sd_jwt_from_bearer, issue_jwt_vc_json_from_bearer,
+    issue_sd_jwt_credential, oid4vci_nonce_key, sd_jwt_disclosure_hash,
 };
 pub use mdoc::{
     DataElementIdentifier, MdocCertificate, MdocCertificateUsage, MdocDataElement,
@@ -77,6 +77,14 @@ pub fn vc_routes<R: Repository>() -> Router<Arc<SharedState<R>>> {
         .route("/vc/v1/nonce/*path", post(issuer::credential_nonce::<R>))
         .route("/vc/v1/credential", post(issuer::credential_endpoint::<R>))
         .route(
+            "/vc/v1/types/qid_identity/v1",
+            get(issuer::dc_sd_jwt_type_metadata_endpoint::<R>),
+        )
+        .route(
+            "/vc/v1/types/qid_identity/v1/",
+            get(issuer::dc_sd_jwt_type_metadata_endpoint::<R>),
+        )
+        .route(
             "/vc/v1/status/:credential_id",
             get(status::credential_status::<R>),
         )
@@ -92,6 +100,7 @@ pub fn vc_routes<R: Repository>() -> Router<Arc<SharedState<R>>> {
 
 pub const QID_IDENTITY_SD_JWT_CONFIGURATION_ID: &str = "qid_identity_sd_jwt";
 pub const QID_IDENTITY_JWT_VC_JSON_CONFIGURATION_ID: &str = "qid_identity_jwt_vc_json";
+pub const QID_IDENTITY_DC_SD_JWT_CONFIGURATION_ID: &str = "qid_identity_dc_sd_jwt";
 pub const JWT_VC_JSON_CREDENTIAL_TYPES: [&str; 2] =
     ["VerifiableCredential", "QidIdentityCredential"];
 
@@ -108,6 +117,64 @@ pub struct CredentialConfiguration {
     pub credential_definition: Option<CredentialDefinition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof_types_supported: Option<ProofTypesSupported>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vct: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_metadata: Option<Oid4VciCredentialMetadata>,
+}
+
+/// OID4VCI Appendix A.3 `credential_metadata` for the `dc+sd-jwt` profile.
+///
+/// The `vct` lives at the configuration top level, never nested here, and
+/// `sd` is a draft-28 Type Metadata concept that never appears here. Each
+/// claim carries its `path` and optional `display` (`name`/`locale`);
+/// `mandatory` is retained because Appendix A.3 defines it for these claims.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Oid4VciCredentialMetadata {
+    pub claims: Vec<Oid4VciClaimDescription>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Oid4VciClaimDescription {
+    pub path: Vec<String>,
+    pub mandatory: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<Vec<Oid4VciClaimDisplay>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Oid4VciClaimDisplay {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+}
+
+/// Draft-28 SD-JWT VC Type Metadata document for the `dc+sd-jwt` identity
+/// credential. Top-level `vct`, `name` and `description` identify the type;
+/// each claim carries `path`, `sd`, `mandatory` and optional `display`
+/// (`label`/`locale`, never `name`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DcSdJwtTypeMetadata {
+    pub vct: String,
+    pub name: String,
+    pub description: String,
+    pub claims: Vec<DcSdJwtTypeClaimDescription>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DcSdJwtTypeClaimDescription {
+    pub path: Vec<String>,
+    pub sd: String,
+    pub mandatory: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<Vec<DcSdJwtTypeClaimDisplay>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DcSdJwtTypeClaimDisplay {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -132,6 +199,8 @@ pub enum CredentialFormat {
     JwtVcJson,
     #[serde(rename = "qid_sd_jwt_vc")]
     SdJwtVc,
+    #[serde(rename = "dc+sd-jwt")]
+    DcSdJwt,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -160,7 +229,8 @@ pub struct PreAuthorizedCodeGrant {
     pub tx_code_required: bool,
 }
 
-/// Asymmetric JWS algorithms a VC issuer signer may use for `jwt_vc_json`.
+/// Asymmetric JWS algorithms a VC issuer signer may use for standard OID4VCI
+/// `jwt_vc_json` and `dc+sd-jwt` credentials.
 ///
 /// Symmetric (`HS256`) and unknown algorithms never qualify: the standard
 /// credential is a public verifiable JWT, so its issuer key must be
@@ -170,6 +240,132 @@ pub const SUPPORTED_VC_ISSUER_SIGNING_ALGS: [&str; 3] = ["ES256", "EdDSA", "RS25
 /// Whether `alg` is a supported asymmetric issuer signing algorithm.
 pub fn is_supported_vc_issuer_signing_alg(alg: &str) -> bool {
     SUPPORTED_VC_ISSUER_SIGNING_ALGS.contains(&alg)
+}
+
+/// Deployment-specific stable `vct` for the `dc+sd-jwt` identity credential.
+/// Derived from the deployment base URL so issuer metadata, the Type Metadata
+/// document, and issued tokens all share one HTTPS identifier.
+pub fn dc_sd_jwt_vct(public_base_url: &str) -> String {
+    let base = public_base_url.trim_end_matches('/');
+    let https_base = if let Some(rest) = base.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else {
+        base.to_string()
+    };
+    format!(
+        "{}/vc/v1/types/qid_identity/v1",
+        https_base.trim_end_matches('/')
+    )
+}
+
+fn oid4vci_claim_display(name: &str) -> Option<Vec<Oid4VciClaimDisplay>> {
+    Some(vec![Oid4VciClaimDisplay {
+        name: name.to_string(),
+        locale: Some("en".to_string()),
+    }])
+}
+
+fn dc_sd_jwt_type_claim_display(label: &str) -> Option<Vec<DcSdJwtTypeClaimDisplay>> {
+    Some(vec![DcSdJwtTypeClaimDisplay {
+        label: label.to_string(),
+        locale: Some("en".to_string()),
+    }])
+}
+
+/// OID4VCI `credential_metadata` claims: `path` plus optional `display`
+/// (`name`/`locale`). No nested `vct`, no draft-specific `sd`.
+pub fn oid4vci_claim_descriptions() -> Vec<Oid4VciClaimDescription> {
+    vec![
+        Oid4VciClaimDescription {
+            path: vec!["sub".to_string()],
+            mandatory: true,
+            display: oid4vci_claim_display("Subject identifier"),
+        },
+        Oid4VciClaimDescription {
+            path: vec!["email".to_string()],
+            mandatory: false,
+            display: oid4vci_claim_display("Email address"),
+        },
+        Oid4VciClaimDescription {
+            path: vec!["name".to_string()],
+            mandatory: false,
+            display: oid4vci_claim_display("Display name"),
+        },
+        Oid4VciClaimDescription {
+            path: vec!["qid_status".to_string()],
+            mandatory: true,
+            display: oid4vci_claim_display("qid status pointer"),
+        },
+    ]
+}
+
+/// Draft-28 Type Metadata claims: `path`, `sd`, `mandatory` and optional
+/// `display` (`label`/`locale`, never `name`).
+pub fn dc_sd_jwt_type_claim_descriptions() -> Vec<DcSdJwtTypeClaimDescription> {
+    vec![
+        DcSdJwtTypeClaimDescription {
+            path: vec!["sub".to_string()],
+            sd: "always".to_string(),
+            mandatory: true,
+            display: dc_sd_jwt_type_claim_display("Subject identifier"),
+        },
+        DcSdJwtTypeClaimDescription {
+            path: vec!["email".to_string()],
+            sd: "always".to_string(),
+            mandatory: false,
+            display: dc_sd_jwt_type_claim_display("Email address"),
+        },
+        DcSdJwtTypeClaimDescription {
+            path: vec!["name".to_string()],
+            sd: "always".to_string(),
+            mandatory: false,
+            display: dc_sd_jwt_type_claim_display("Display name"),
+        },
+        DcSdJwtTypeClaimDescription {
+            path: vec!["qid_status".to_string()],
+            sd: "never".to_string(),
+            mandatory: true,
+            display: dc_sd_jwt_type_claim_display("qid status pointer"),
+        },
+    ]
+}
+
+pub fn oid4vci_credential_metadata() -> Oid4VciCredentialMetadata {
+    Oid4VciCredentialMetadata {
+        claims: oid4vci_claim_descriptions(),
+    }
+}
+
+pub fn dc_sd_jwt_type_metadata(public_base_url: &str) -> DcSdJwtTypeMetadata {
+    DcSdJwtTypeMetadata {
+        vct: dc_sd_jwt_vct(public_base_url),
+        name: "Qid Identity".to_string(),
+        description: "qid identity credential with qid-namespaced status pointer".to_string(),
+        claims: dc_sd_jwt_type_claim_descriptions(),
+    }
+}
+
+/// Credential configuration for the opt-in `dc+sd-jwt` issuance profile.
+pub fn dc_sd_jwt_configuration(public_base_url: &str, issuer_alg: &str) -> CredentialConfiguration {
+    CredentialConfiguration {
+        id: QID_IDENTITY_DC_SD_JWT_CONFIGURATION_ID.to_string(),
+        format: CredentialFormat::DcSdJwt,
+        scope: "qid_identity".to_string(),
+        cryptographic_binding_methods_supported: vec!["jwk".to_string()],
+        credential_signing_alg_values_supported: vec![issuer_alg.to_string()],
+        claim_names: Vec::new(),
+        credential_definition: None,
+        proof_types_supported: Some(ProofTypesSupported {
+            jwt: JwtProofType {
+                proof_signing_alg_values_supported: SUPPORTED_VC_ISSUER_SIGNING_ALGS
+                    .iter()
+                    .map(|alg| (*alg).to_string())
+                    .collect(),
+            },
+        }),
+        vct: Some(dc_sd_jwt_vct(public_base_url)),
+        credential_metadata: Some(oid4vci_credential_metadata()),
+    }
 }
 
 pub fn default_credential_configurations() -> Vec<CredentialConfiguration> {
@@ -183,6 +379,8 @@ pub fn default_credential_configurations() -> Vec<CredentialConfiguration> {
             claim_names: vec!["sub".to_string(), "email".to_string(), "name".to_string()],
             credential_definition: None,
             proof_types_supported: None,
+            vct: None,
+            credential_metadata: None,
         },
         CredentialConfiguration {
             id: QID_IDENTITY_JWT_VC_JSON_CONFIGURATION_ID.to_string(),
@@ -208,18 +406,26 @@ pub fn default_credential_configurations() -> Vec<CredentialConfiguration> {
                         .collect(),
                 },
             }),
+            vct: None,
+            credential_metadata: None,
         },
     ]
 }
 
-/// Credential configurations advertised for the realm's current VC issuer signer.
+/// Credential configurations for a deployment base URL and issuer signer.
 ///
 /// The private `qid_sd_jwt_vc` configuration is always present unchanged.
-/// The standard `jwt_vc_json` configuration is present only when `issuer_alg`
-/// is a supported asymmetric algorithm, with its
-/// `credential_signing_alg_values_supported` set to exactly that algorithm.
-pub fn credential_configurations_for_issuer_alg(issuer_alg: &str) -> Vec<CredentialConfiguration> {
-    default_credential_configurations()
+/// The standard `jwt_vc_json` and opt-in `dc+sd-jwt` configurations are
+/// present only when `issuer_alg` is a supported asymmetric algorithm, with
+/// their `credential_signing_alg_values_supported` set to exactly that
+/// algorithm and the `dc+sd-jwt` `vct` derived from `public_base_url` via
+/// the canonical [`dc_sd_jwt_configuration`] builder. No example VCTs are
+/// embedded here; callers must supply the deployment base URL.
+pub fn credential_configurations_for_issuer(
+    public_base_url: &str,
+    issuer_alg: &str,
+) -> Vec<CredentialConfiguration> {
+    let mut configurations = default_credential_configurations()
         .into_iter()
         .filter_map(|mut configuration| {
             if configuration.id == QID_IDENTITY_JWT_VC_JSON_CONFIGURATION_ID {
@@ -231,7 +437,11 @@ pub fn credential_configurations_for_issuer_alg(issuer_alg: &str) -> Vec<Credent
             }
             Some(configuration)
         })
-        .collect()
+        .collect::<Vec<_>>();
+    if is_supported_vc_issuer_signing_alg(issuer_alg) {
+        configurations.push(dc_sd_jwt_configuration(public_base_url, issuer_alg));
+    }
+    configurations
 }
 
 pub fn build_credential_offer(
@@ -471,9 +681,18 @@ mod tests {
             .iter()
             .find(|configuration| configuration.id == QID_IDENTITY_SD_JWT_CONFIGURATION_ID)
             .unwrap();
+        // Default helpers never embed fake example VCTs.
+        assert_eq!(default.len(), 2, "only private and jwt_vc_json by default");
+        assert!(
+            !serde_json::to_string(&default)
+                .unwrap()
+                .contains("example.com"),
+            "default configs must not contain example VCTs"
+        );
 
         for alg in SUPPORTED_VC_ISSUER_SIGNING_ALGS {
-            let configurations = credential_configurations_for_issuer_alg(alg);
+            let base = "https://id.example.com";
+            let configurations = credential_configurations_for_issuer(base, alg);
             let standard = configurations
                 .iter()
                 .find(|configuration| configuration.id == QID_IDENTITY_JWT_VC_JSON_CONFIGURATION_ID)
@@ -490,18 +709,124 @@ mod tests {
                 private_default,
                 "private metadata remains unchanged"
             );
+            let dc = configurations
+                .iter()
+                .find(|configuration| configuration.id == QID_IDENTITY_DC_SD_JWT_CONFIGURATION_ID)
+                .expect("supported asymmetric signer advertises dc+sd-jwt");
+            assert_eq!(
+                dc.credential_signing_alg_values_supported,
+                vec![alg.to_string()]
+            );
+            let expected_vct = dc_sd_jwt_vct(base);
+            assert_eq!(dc.vct.as_deref(), Some(expected_vct.as_str()));
+            let metadata = dc.credential_metadata.as_ref().unwrap();
+            assert!(
+                !serde_json::to_value(metadata)
+                    .unwrap()
+                    .to_string()
+                    .contains("example.com"),
+                "canonical dc config must derive vct from base URL"
+            );
         }
 
         for alg in ["HS256", "none", "unknown"] {
-            let configurations = credential_configurations_for_issuer_alg(alg);
+            let configurations =
+                credential_configurations_for_issuer("https://id.example.com", alg);
             assert!(
                 configurations
                     .iter()
                     .all(|configuration| configuration.id
                         != QID_IDENTITY_JWT_VC_JSON_CONFIGURATION_ID)
             );
+            assert!(
+                configurations.iter().all(
+                    |configuration| configuration.id != QID_IDENTITY_DC_SD_JWT_CONFIGURATION_ID
+                )
+            );
             assert_eq!(configurations.len(), 1, "private config remains advertised");
         }
+    }
+
+    #[test]
+    fn canonical_dc_configuration_derives_vct_from_base_url() {
+        for base in ["https://id.example.com", "https://id.example.com/"] {
+            let config = dc_sd_jwt_configuration(base, "ES256");
+            assert_eq!(config.format, CredentialFormat::DcSdJwt);
+            assert_eq!(
+                config.vct.as_deref(),
+                Some(dc_sd_jwt_vct("https://id.example.com").as_str())
+            );
+            assert_eq!(
+                config.vct.as_deref(),
+                Some("https://id.example.com/vc/v1/types/qid_identity/v1")
+            );
+            let metadata = config.credential_metadata.as_ref().unwrap();
+            // OID4VCI: top-level vct only, never nested.
+            let value = serde_json::to_value(&config).unwrap();
+            assert!(value["credential_metadata"].get("vct").is_none());
+            assert_eq!(
+                value["vct"],
+                "https://id.example.com/vc/v1/types/qid_identity/v1"
+            );
+            let _ = metadata;
+        }
+        // http base URLs normalize to https for the stable vct.
+        assert_eq!(
+            dc_sd_jwt_vct("http://id.example.com"),
+            "https://id.example.com/vc/v1/types/qid_identity/v1"
+        );
+    }
+
+    #[test]
+    fn oid4vci_and_type_metadata_use_distinct_claim_shapes() {
+        // OID4VCI credential_metadata: claim path + display name/locale,
+        // mandatory retained, but no nested vct and no draft-specific sd.
+        let oid4vci = oid4vci_credential_metadata();
+        let oid4vci_value = serde_json::to_value(&oid4vci).unwrap();
+        assert!(oid4vci_value.get("vct").is_none(), "no nested vct");
+        for claim in oid4vci_value["claims"].as_array().unwrap() {
+            assert!(claim.get("path").is_some());
+            assert!(claim.get("mandatory").is_some());
+            assert!(claim.get("sd").is_none(), "sd is draft-specific");
+            assert!(claim.get("vct").is_none());
+            for display in claim["display"].as_array().unwrap() {
+                assert!(display.get("name").is_some());
+                assert!(
+                    display.get("label").is_none(),
+                    "label is type-metadata only"
+                );
+                assert!(display.get("locale").is_some());
+            }
+        }
+        // Draft-28 Type Metadata: top-level vct/name/description, claim
+        // path/sd/mandatory, display label/locale (never name).
+        let type_meta = dc_sd_jwt_type_metadata("https://id.example.com");
+        let type_value = serde_json::to_value(&type_meta).unwrap();
+        assert_eq!(
+            type_value["vct"],
+            "https://id.example.com/vc/v1/types/qid_identity/v1"
+        );
+        assert_eq!(type_value["name"], "Qid Identity");
+        assert!(type_value.get("description").is_some());
+        for claim in type_value["claims"].as_array().unwrap() {
+            assert!(claim.get("path").is_some());
+            assert!(claim.get("sd").is_some());
+            assert!(claim.get("mandatory").is_some());
+            for display in claim["display"].as_array().unwrap() {
+                assert!(display.get("label").is_some());
+                assert!(display.get("name").is_none(), "name is OID4VCI only");
+            }
+        }
+        // Spot-check sd values: identity always disclosed, status never.
+        let by_path = |name: &str| {
+            type_meta
+                .claims
+                .iter()
+                .find(|c| c.path == vec![name.to_string()])
+                .unwrap()
+        };
+        assert_eq!(by_path("sub").sd, "always");
+        assert_eq!(by_path("qid_status").sd, "never");
     }
 
     #[test]

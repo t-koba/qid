@@ -200,7 +200,7 @@ Profiles are not marketing labels. They are validation bundles that make a deplo
 | `enterprise` | Passkeys, SCIM with a 32+ byte cursor secret, SCIM callback allowlist, SAML with signed assertions and signed XMLDSig metadata, at least one SAML SP, and an enabled LDAPS directory provider with bind credentials and TLS verification. |
 | `ciam` | OIDC discovery/userinfo/auth code/PKCE, passkeys, FedCM, consent, progressive profile, identity proofing, privacy dashboard, and inbound federation with enabled provider, domains, account linking, and JIT provisioning. |
 | `fapi` | HTTP Message Signatures, PAR, RAR, DPoP, mTLS, private_key_jwt, JARM, required PAR, signed request objects, JWT introspection, and sender-constrained or high-risk resource servers. |
-| `vc` | All `fapi` requirements plus a dedicated `issuer_key_ref` for every realm; the deployment serves the qid-private credential issuance, status and presentation-verification routes. |
+| `vc` | All `fapi` requirements plus a dedicated `issuer_key_ref` for every realm; the deployment serves the qid-private credential issuance, status and presentation-verification routes, plus OID4VCI `jwt_vc_json` (`qid_identity_jwt_vc_json`) and the opt-in `dc+sd-jwt` (`qid_identity_dc_sd_jwt`, draft-28 Type Metadata `vct`) issuance profiles when the realm VC issuer signer uses `ES256`, `EdDSA`, or `RS256`. |
 | `workload` | SPIFFE Workload API, X.509-SVID, JWT-SVID, short-lived credentials, RATS/EAT, OAuth token exchange, workload CA key reference, mTLS, and private_key_jwt. |
 | `network-aaa` | At least one RADIUS authentication transport (UDP or RadSec), EAP and EAP-TLS configuration, CAPPORT, CoA and accounting with UDP bind addresses, directory authority with an enabled provider, mTLS, and a 16+ byte shared secret. |
 | `high-assurance` | All `fapi` requirements plus a remote KMS/HSM/PKCS#11 keyring declaration, admin approval, admin step-up, a declared backup target, passkeys, mTLS, and passwordless-only realms. Runtime support currently covers AWS KMS ES256 when `aws-kms-signer` is enabled; official qidd release binaries include this feature. |
@@ -710,7 +710,7 @@ Validation rules:
 | `federation` | Inbound OIDC/SAML/social/Kerberos providers, claim mappings, per-provider `trusted_audiences`, optional per-provider `authorization_response_iss_parameter_supported` (default `false`), and `transaction_ttl_seconds` (default 300, must be positive). |
 | `directory` | LDAP, Active Directory, CSV HR pulls, and inbound HR webhook bindings; sync filters and attribute mapping apply only to pulls. |
 | `ciam` | Consent, progressive profile, identity proofing, privacy dashboard. |
-| `vc` | Dedicated issuer key reference and credential lifetime ceiling; the deployment serves the qid-private VC routes under the `vc` profile. |
+| `vc` | Dedicated issuer key reference and credential lifetime ceiling; the deployment serves qid-private VC routes plus OID4VCI `jwt_vc_json` and `dc+sd-jwt` configurations for supported asymmetric issuer signers. |
 | `workload` | SPIFFE, SVID, RATS/EAT, token exchange, CA key reference. |
 | `network_aaa` | RADIUS/TLS/EAP/CAPPORT/CoA/accounting/directory authority. |
 
@@ -984,7 +984,12 @@ realm across the deployment. Issuer identifiers are exact HTTPS strings,
 including any trailing slash; the metadata URL inserts the well-known path
 between the host and configured path, preserving every path segment and
 trailing slash. The deployment must forward that path without rewriting or
-normalizing it.
+normalizing it. The standard `jwt_vc_json` and opt-in `dc+sd-jwt`
+configurations (with an HTTPS `vct` derived by appending
+`/vc/v1/types/qid_identity/v1` to `server.public_base_url`, preserving any
+configured base path) are advertised only when that realm's current VC issuer
+signer uses `ES256`, `EdDSA`, or `RS256`; symmetric issuers keep only qid's
+private `qid_identity_sd_jwt` configuration (`qid_sd_jwt_vc` format).
 
 Set `realms[].protocols.vc.credential_audience` for bearer-authorized issuance
 and `realms[].protocols.vc.status_audience` for holder-authorized revocation.

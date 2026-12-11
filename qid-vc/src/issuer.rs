@@ -22,12 +22,13 @@ use std::sync::Arc;
 
 use crate::status::CredentialStatus;
 use crate::{
-    CredentialFormat, bad_request, bearer_token, credential_configurations_for_issuer_alg,
+    CredentialFormat, bad_request, bearer_token, credential_configurations_for_issuer,
     decode_base64url_json, default_credential_configurations, error_response, internal_error,
     is_supported_vc_issuer_signing_alg, nonce_limit,
 };
 
-/// Bounded lifetime of an OID4VCI `jwt_vc_json` proof nonce (`c_nonce`).
+/// Bounded lifetime of an OID4VCI standard credential proof nonce (`c_nonce`).
+/// Applies to both `jwt_vc_json` and `dc+sd-jwt`.
 ///
 /// The Nonce Endpoint returns this value as `c_nonce_expires_in` and the
 /// shared cache enforces the same TTL. Consumption additionally checks the
@@ -86,6 +87,54 @@ fn issuer_path_suffix(issuer: &str) -> Option<String> {
     Some(path.to_string())
 }
 
+/// Shared bearer/audience/sender-constraint/scope gate for all three
+/// credential issuance profiles (private, `jwt_vc_json`, `dc+sd-jwt`).
+///
+/// Decodes the access token, requires the realm-configured VC consumer
+/// audience, enforces sender-constrained binding on
+/// `POST {base}/vc/v1/credential`, and requires the `qid_identity` scope.
+/// Semantics match the previously duplicated blocks exactly.
+async fn validate_credential_access_token<R: Repository>(
+    state: &Arc<SharedState<R>>,
+    headers: &HeaderMap,
+) -> QidResult<qid_oauth::endpoints::DecodedAccessToken> {
+    let token = bearer_token(headers)?;
+    let decoded = qid_oauth::endpoints::decode_access_token(state, token)
+        .await
+        .map_err(|_| QidError::Unauthorized {
+            message: "invalid credential access token".to_string(),
+        })?;
+    crate::require_target_audience(
+        state
+            .realm(&decoded.realm_id)
+            .and_then(|realm| realm.vc_credential_audience.as_deref()),
+        &decoded.aud,
+    )?;
+    let htu = format!(
+        "{}/vc/v1/credential",
+        state.plan.public_base_url.trim_end_matches('/')
+    );
+    qid_oauth::endpoints::enforce_sender_constrained_access_token(
+        state,
+        headers,
+        &Method::POST,
+        &htu,
+        token,
+        &decoded,
+    )?;
+    let scopes = decoded
+        .scope
+        .split(' ')
+        .filter(|scope| !scope.is_empty())
+        .collect::<HashSet<_>>();
+    if !scopes.contains("qid_identity") {
+        return Err(QidError::Unauthorized {
+            message: "credential issuance requires qid_identity scope".to_string(),
+        });
+    }
+    Ok(decoded)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CredentialRequest {
     #[serde(default)]
@@ -134,6 +183,18 @@ pub struct JwtVcJsonCredentialRequest {
     pub proofs: CredentialProofs,
 }
 
+/// OID4VCI request subset for the opt-in `dc+sd-jwt` profile: the
+/// configuration id selects the credential and exactly one `proofs.jwt`
+/// carries holder binding. The credential always includes each available
+/// supported `sub`, `email` and `name`; any `claims` member or other
+/// unsupported field is rejected fail-closed via `deny_unknown_fields`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DcSdJwtCredentialRequest {
+    pub credential_configuration_id: String,
+    pub proofs: CredentialProofs,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SdJwtCredential {
     pub issuer: String,
@@ -176,40 +237,7 @@ pub async fn issue_credential_from_bearer<R: Repository>(
     headers: &HeaderMap,
     request: CredentialRequest,
 ) -> QidResult<CredentialResponse> {
-    let token = bearer_token(headers)?;
-    let decoded = qid_oauth::endpoints::decode_access_token(state, token)
-        .await
-        .map_err(|_| QidError::Unauthorized {
-            message: "invalid credential access token".to_string(),
-        })?;
-    crate::require_target_audience(
-        state
-            .realm(&decoded.realm_id)
-            .and_then(|realm| realm.vc_credential_audience.as_deref()),
-        &decoded.aud,
-    )?;
-    let htu = format!(
-        "{}/vc/v1/credential",
-        state.plan.public_base_url.trim_end_matches('/')
-    );
-    qid_oauth::endpoints::enforce_sender_constrained_access_token(
-        state,
-        headers,
-        &Method::POST,
-        &htu,
-        token,
-        &decoded,
-    )?;
-    let scopes = decoded
-        .scope
-        .split(' ')
-        .filter(|scope| !scope.is_empty())
-        .collect::<HashSet<_>>();
-    if !scopes.contains("qid_identity") {
-        return Err(QidError::Unauthorized {
-            message: "credential issuance requires qid_identity scope".to_string(),
-        });
-    }
+    let decoded = validate_credential_access_token(state, headers).await?;
 
     let configuration_id = request
         .credential_configuration_id
@@ -348,40 +376,7 @@ pub async fn issue_jwt_vc_json_from_bearer<R: Repository>(
     headers: &HeaderMap,
     request: JwtVcJsonCredentialRequest,
 ) -> QidResult<String> {
-    let token = bearer_token(headers)?;
-    let decoded = qid_oauth::endpoints::decode_access_token(state, token)
-        .await
-        .map_err(|_| QidError::Unauthorized {
-            message: "invalid credential access token".to_string(),
-        })?;
-    crate::require_target_audience(
-        state
-            .realm(&decoded.realm_id)
-            .and_then(|realm| realm.vc_credential_audience.as_deref()),
-        &decoded.aud,
-    )?;
-    let htu = format!(
-        "{}/vc/v1/credential",
-        state.plan.public_base_url.trim_end_matches('/')
-    );
-    qid_oauth::endpoints::enforce_sender_constrained_access_token(
-        state,
-        headers,
-        &Method::POST,
-        &htu,
-        token,
-        &decoded,
-    )?;
-    let scopes = decoded
-        .scope
-        .split(' ')
-        .filter(|scope| !scope.is_empty())
-        .collect::<HashSet<_>>();
-    if !scopes.contains("qid_identity") {
-        return Err(QidError::Unauthorized {
-            message: "credential issuance requires qid_identity scope".to_string(),
-        });
-    }
+    let decoded = validate_credential_access_token(state, headers).await?;
 
     let configuration_id = request.credential_configuration_id.as_str();
     let configuration = default_credential_configurations()
@@ -548,6 +543,202 @@ pub async fn issue_jwt_vc_json_from_bearer<R: Repository>(
     signer
         .sign(&jwt_claims)
         .map_err(|e| internal_error(format!("credential JWT signing: {e}")))
+}
+
+/// OID4VCI `dc+sd-jwt` issuance: draft-28 Type Metadata `vct`, RFC 9901
+/// object disclosures, and the existing qid status record.
+///
+/// The issuer JWT carries `typ: dc+sd-jwt` via `sign_with_typ`; identity
+/// claims are never in the clear and `sub` is only selectively disclosed.
+/// The compact credential is `<jwt>~<disclosure>~...~` with a trailing `~`
+/// and no key-binding JWT at issuance.
+pub async fn issue_dc_sd_jwt_from_bearer<R: Repository>(
+    state: &Arc<SharedState<R>>,
+    headers: &HeaderMap,
+    request: DcSdJwtCredentialRequest,
+) -> QidResult<String> {
+    let decoded = validate_credential_access_token(state, headers).await?;
+
+    if request.credential_configuration_id != crate::QID_IDENTITY_DC_SD_JWT_CONFIGURATION_ID {
+        return Err(QidError::BadRequest {
+            message: format!(
+                "unsupported credential configuration: {}",
+                request.credential_configuration_id
+            ),
+        });
+    }
+    if request.proofs.jwt.len() != 1 {
+        return Err(QidError::BadRequest {
+            message: "credential proofs.jwt must contain exactly one proof".to_string(),
+        });
+    }
+    let proof_jwt = request.proofs.jwt[0].trim();
+    if proof_jwt.is_empty() {
+        return Err(QidError::BadRequest {
+            message: "credential proof JWT is malformed".to_string(),
+        });
+    }
+
+    let user = state
+        .repo
+        .get_user_by_id(&decoded.user_id)
+        .await?
+        .filter(|user| user.realm_id == decoded.realm_id)
+        .ok_or_else(|| QidError::Unauthorized {
+            message: "credential subject does not belong to access token realm".to_string(),
+        })?;
+    let realm = state
+        .plan
+        .realm(&user.realm_id)
+        .ok_or_else(|| bad_request("unknown VC realm"))?;
+    let signer = state
+        .vc_issuer_signers
+        .get(&realm.id)
+        .ok_or_else(|| bad_request("VC issuer key is not configured for this realm"))?;
+    if !is_supported_vc_issuer_signing_alg(signer.algorithm()) {
+        return Err(bad_request(
+            "VC issuer signing algorithm is not supported for dc+sd-jwt",
+        ));
+    }
+    let now = qid_core::util::now_seconds();
+    let (holder_jwk, _holder_thumbprint, proof_nonce) =
+        verify_standard_proof(proof_jwt, &realm.issuer, &decoded.client_id, now)?;
+    consume_oid4vci_nonce(state, &realm.id, &proof_nonce, now)?;
+
+    // The request carries no `claims` member: issuance always includes each
+    // available supported `sub`, `email` and `name`. Missing optional
+    // identity attributes are omitted, never error.
+    let claims = credential_claims_for_user(
+        &user,
+        &["sub".to_string(), "email".to_string(), "name".to_string()],
+    )?;
+    let mut disclosed: BTreeMap<String, Value> = BTreeMap::new();
+    for name in ["sub", "email", "name"] {
+        if let Some(value) = claims.get(name) {
+            disclosed.insert(name.to_string(), value.clone());
+        }
+    }
+    if disclosed.is_empty() {
+        return Err(bad_request("no supported identity claims available"));
+    }
+    let lifetime_seconds = 3600.min(realm.vc_max_credential_lifetime_seconds);
+    if lifetime_seconds == 0 {
+        return Err(bad_request("Credential lifetime must be greater than zero"));
+    }
+    if lifetime_seconds > realm.vc_max_credential_lifetime_seconds {
+        return Err(bad_request(
+            "Credential lifetime exceeds the configured maximum",
+        ));
+    }
+    let expires_at = now
+        .checked_add(lifetime_seconds)
+        .filter(|expires_at| *expires_at <= i64::MAX as u64)
+        .ok_or_else(|| bad_request("Credential lifetime is out of range"))?;
+    let status_id = new_credential_id();
+    // qid custom status pointer: an HTTPS endpoint URL, never a Token
+    // Status List. The persistent record keeps the legacy `status_list_uri`
+    // storage column, but the issued `qid_status` member is `status_endpoint`.
+    let status_endpoint = format!(
+        "{}/vc/v1/status/{}",
+        state.plan.public_base_url.trim_end_matches('/'),
+        status_id
+    );
+
+    let vct = crate::dc_sd_jwt_vct(&state.plan.public_base_url);
+    let mut seen_salts = HashSet::new();
+    let mut disclosures: Vec<String> = Vec::new();
+    let mut digests: Vec<Value> = Vec::new();
+    for (claim_name, claim_value) in &disclosed {
+        let salt = loop {
+            let candidate = new_disclosure_salt();
+            if seen_salts.insert(candidate.clone()) {
+                break candidate;
+            }
+        };
+        let (disclosure, digest) = rfc9901_object_disclosure(&salt, claim_name, claim_value)?;
+        disclosures.push(disclosure);
+        digests.push(Value::String(digest));
+    }
+    disclosures.sort();
+    digests.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    let holder_public_jwk = public_holder_jwk_value(&holder_jwk);
+    let mut extra = std::collections::HashMap::new();
+    extra.insert("vct".to_string(), Value::String(vct));
+    extra.insert(
+        "cnf".to_string(),
+        serde_json::json!({ "jwk": holder_public_jwk }),
+    );
+    extra.insert(
+        "qid_status".to_string(),
+        serde_json::json!({
+            "credential_id": status_id,
+            "status_endpoint": status_endpoint,
+        }),
+    );
+    extra.insert("_sd_alg".to_string(), Value::String("sha-256".to_string()));
+    extra.insert("_sd".to_string(), Value::Array(digests));
+    let jwt_claims = JwtClaims {
+        iss: Some(realm.issuer.clone()),
+        sub: None,
+        aud: None,
+        exp: Some(expires_at as usize),
+        nbf: Some(now as usize),
+        iat: Some(now as usize),
+        jti: None,
+        extra,
+    };
+    let issuer_jwt = signer
+        .sign_with_typ(&jwt_claims, "dc+sd-jwt")
+        .map_err(|e| internal_error(format!("credential JWT signing: {e}")))?;
+    // Persist only after successful signing so a signing failure never leaves
+    // an orphan status record.
+    let record = VcCredentialStatusRecord {
+        credential_id: status_id.clone(),
+        realm_id: user.realm_id.clone(),
+        subject: user.id.clone(),
+        issuer: realm.issuer.clone(),
+        status_list_uri: status_endpoint.clone(),
+        issued_at: now,
+        expires_at,
+        revoked: false,
+        revocation_reason: None,
+        revoked_at: None,
+    };
+    state.repo.store_vc_credential_status(&record).await?;
+    let mut compact = issuer_jwt;
+    compact.push('~');
+    for disclosure in disclosures {
+        compact.push_str(&disclosure);
+        compact.push('~');
+    }
+    Ok(compact)
+}
+
+/// Public JWK material for `cnf.jwk`: key members plus `kid` only when the
+/// holder supplied one. Private members never appear here; the proof JWK
+/// parser already rejects them fail-closed.
+fn public_holder_jwk_value(holder_jwk: &Jwk) -> Value {
+    let mut members = serde_json::Map::new();
+    members.insert("kty".to_string(), Value::String(holder_jwk.kty.clone()));
+    if let Some(crv) = holder_jwk.crv.as_deref().filter(|value| !value.is_empty()) {
+        members.insert("crv".to_string(), Value::String(crv.to_string()));
+    }
+    if let Some(x) = holder_jwk.x.as_deref().filter(|value| !value.is_empty()) {
+        members.insert("x".to_string(), Value::String(x.to_string()));
+    }
+    if let Some(y) = holder_jwk.y.as_deref().filter(|value| !value.is_empty()) {
+        members.insert("y".to_string(), Value::String(y.to_string()));
+    }
+    if let Some(n) = holder_jwk.n.as_deref().filter(|value| !value.is_empty()) {
+        members.insert("n".to_string(), Value::String(n.to_string()));
+    }
+    if let Some(e) = holder_jwk.e.as_deref().filter(|value| !value.is_empty()) {
+        members.insert("e".to_string(), Value::String(e.to_string()));
+    }
+    if !holder_jwk.kid.trim().is_empty() {
+        members.insert("kid".to_string(), Value::String(holder_jwk.kid.clone()));
+    }
+    Value::Object(members)
 }
 
 fn verify_standard_proof(
@@ -757,7 +948,7 @@ fn consume_oid4vci_nonce<R>(
     Ok(())
 }
 
-/// Parse the `jwk` header of an OID4VCI `jwt_vc_json` proof.
+/// Parse the `jwk` header of an OID4VCI standard credential proof.
 ///
 /// The proof JWK travels as raw JSON (never as `qid_crypto::Jwk`, whose `kid`
 /// is required) so a conforming wallet may omit the optional `kid` and `alg`
@@ -1030,6 +1221,31 @@ pub fn sd_jwt_disclosure_hash(
     let encoded = serde_json::to_vec(&disclosure)
         .map_err(|err| internal_error(format!("Failed to encode SD-JWT disclosure: {err}")))?;
     Ok(qid_core::util::sha256_base64url(encoded))
+}
+
+/// RFC 9901 §4.2.1 object-property disclosure for one claim.
+///
+/// Serializes `[salt, claim_name, claim_value]` as compact JSON UTF-8 with the
+/// single spaces shown in the §4.2.1 examples, base64url-encodes it without
+/// padding to form the disclosure, and digests the ASCII bytes of that
+/// disclosure as unpadded base64url SHA-256 (§4.2.3). Each array element is
+/// compact JSON so nested values stay canonical while the outer array matches
+/// the published vectors byte for byte.
+pub(crate) fn rfc9901_object_disclosure(
+    salt: &str,
+    claim_name: &str,
+    claim_value: &Value,
+) -> QidResult<(String, String)> {
+    let salt_json = serde_json::to_string(salt)
+        .map_err(|err| internal_error(format!("Failed to encode SD-JWT disclosure: {err}")))?;
+    let name_json = serde_json::to_string(claim_name)
+        .map_err(|err| internal_error(format!("Failed to encode SD-JWT disclosure: {err}")))?;
+    let value_json = serde_json::to_string(claim_value)
+        .map_err(|err| internal_error(format!("Failed to encode SD-JWT disclosure: {err}")))?;
+    let disclosure_json = format!("[{salt_json}, {name_json}, {value_json}]");
+    let disclosure = qid_core::util::base64_url_encode(disclosure_json.as_bytes());
+    let digest = qid_core::util::sha256_base64url(disclosure.as_bytes());
+    Ok((disclosure, digest))
 }
 
 /// One hidden claim as delivered to the holder at issuance. The holder stores
@@ -1314,10 +1530,11 @@ fn issuer_metadata<R>(state: &SharedState<R>, request_path: &str) -> Response {
         .get(&realm.id)
         .map(|signer| signer.algorithm())
         .unwrap_or("unknown");
-    let credential_configurations_supported = credential_configurations_for_issuer_alg(issuer_alg)
-        .into_iter()
-        .map(|configuration| (configuration.id.clone(), configuration))
-        .collect::<BTreeMap<_, _>>();
+    let credential_configurations_supported =
+        credential_configurations_for_issuer(&state.plan.public_base_url, issuer_alg)
+            .into_iter()
+            .map(|configuration| (configuration.id.clone(), configuration))
+            .collect::<BTreeMap<_, _>>();
     let display_name = if realm.display_name.trim().is_empty() {
         &realm.id
     } else {
@@ -1330,8 +1547,8 @@ fn issuer_metadata<R>(state: &SharedState<R>, request_path: &str) -> Response {
         "credential_configurations_supported": credential_configurations_supported,
         "display": [{ "name": display_name }]
     });
-    // The Nonce Endpoint is stable per issuer and only advertised when the
-    // realm can issue `jwt_vc_json` with its current asymmetric signer.
+    // The Nonce Endpoint is stable per issuer and advertised when the realm
+    // can issue either standard format with its current asymmetric signer.
     if credential_configurations_supported
         .contains_key(crate::QID_IDENTITY_JWT_VC_JSON_CONFIGURATION_ID)
         && let Some(nonce_endpoint) = nonce_endpoint_for_issuer(base, &realm.issuer)
@@ -1361,7 +1578,7 @@ fn resolve_nonce_realm<R>(state: &SharedState<R>, request_path: &str) -> QidResu
     Ok(realm.id.clone())
 }
 
-/// OID4VCI Nonce Endpoint for `jwt_vc_json` proof replay protection.
+/// OID4VCI Nonce Endpoint for standard credential proof replay protection.
 ///
 /// The OID4VCI 1.0 Nonce Endpoint (§7) mints an unpredictable single-use
 /// `c_nonce` scoped to the resolved issuer/realm and returns the bounded
@@ -1404,6 +1621,15 @@ pub(crate) async fn credential_nonce<R: Repository>(
     }
 }
 
+/// Draft-28 SD-JWT VC Type Metadata document for the `dc+sd-jwt` identity
+/// credential. The `vct` is the same deployment-specific HTTPS URL advertised
+/// in issuer metadata and embedded in issued tokens.
+pub(crate) async fn dc_sd_jwt_type_metadata_endpoint<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+) -> Response {
+    Json(crate::dc_sd_jwt_type_metadata(&state.plan.public_base_url)).into_response()
+}
+
 fn issuer_metadata_path(issuer: &str) -> Option<String> {
     if issuer.contains('?') || issuer.contains('#') {
         return None;
@@ -1421,6 +1647,30 @@ pub(crate) async fn credential_endpoint<R: Repository>(
     headers: HeaderMap,
     JsonObject(request): JsonObject<Value>,
 ) -> Response {
+    let is_dc_sd_jwt = request
+        .get("credential_configuration_id")
+        .and_then(Value::as_str)
+        == Some(crate::QID_IDENTITY_DC_SD_JWT_CONFIGURATION_ID)
+        || request.get("format").and_then(Value::as_str) == Some("dc+sd-jwt");
+    if is_dc_sd_jwt {
+        let request = match serde_json::from_value::<DcSdJwtCredentialRequest>(request) {
+            Ok(request) => request,
+            Err(error) => {
+                return error_response(bad_request(format!(
+                    "Invalid dc+sd-jwt credential request: {error}"
+                )));
+            }
+        };
+        return match issue_dc_sd_jwt_from_bearer(&state, &headers, request).await {
+            Ok(credential) => (
+                StatusCode::OK,
+                [(axum::http::header::CACHE_CONTROL, "no-store")],
+                Json(serde_json::json!({ "credentials": [{ "credential": credential }] })),
+            )
+                .into_response(),
+            Err(error) => error_response(error),
+        };
+    }
     let is_standard = request.get("proofs").is_some()
         || request.get("format").and_then(Value::as_str) == Some("jwt_vc_json")
         || request
@@ -1609,5 +1859,23 @@ mod tests {
             reopened, second.disclosures[0].claim_value_hash,
             "holder disclosure must open its own commitment"
         );
+    }
+
+    #[test]
+    fn rfc9901_object_disclosure_matches_published_family_name_vector() {
+        // RFC 9901 §4.2.1/§4.2.3 published vector: compact JSON UTF-8,
+        // base64url without padding, then SHA-256 over the disclosure ASCII
+        // bytes encoded as base64url without padding.
+        let (disclosure, digest) = super::rfc9901_object_disclosure(
+            "_26bc4LT-ac6q2KI6cBW5es",
+            "family_name",
+            &serde_json::json!("Möbius"),
+        )
+        .unwrap();
+        assert_eq!(
+            disclosure,
+            "WyJfMjZiYzRMVC1hYzZxMktJNmNCVzVlcyIsICJmYW1pbHlfbmFtZSIsICJNw7ZiaXVzIl0"
+        );
+        assert_eq!(digest, "X9yH0Ajrdm1Oij4tWso9UzzKJvPoDxwmuEcO3XAdRC0");
     }
 }

@@ -109,7 +109,7 @@ smallest interoperable OIDC authorization-code deployment, then move to
 
 ### 08-verifiable-credentials
 
-- `oid4vci-jwt-vc-json.yaml`: VC profile issuing OID4VCI 1.0 `jwt_vc_json` and qid-private `qid_sd_jwt_vc` credentials. Per-credential status and revocation use `GET /vc/v1/status/:credential_id` and `POST /vc/v1/status/:credential_id/revoke`; presentation verification at `/vc/v1/presentation/verify` remains qid-private. OID4VP and HAIP are not claimed.
+- `oid4vci-jwt-vc-json.yaml`: VC profile issuing OID4VCI 1.0 `jwt_vc_json` and qid-private `qid_sd_jwt_vc` credentials. Its ES256 issuer also advertises opt-in `dc+sd-jwt` (`qid_identity_dc_sd_jwt`) with draft-28 Type Metadata; wallets select the configuration explicitly. Per-credential status and revocation use `GET /vc/v1/status/:credential_id` and `POST /vc/v1/status/:credential_id/revoke`; presentation verification at `/vc/v1/presentation/verify` remains qid-private. No full OID4VCI, OID4VP, or HAIP conformance is claimed.
 - `verifier-presentation-only.yaml`: verifier-oriented qid-private presentation verification via `/vc/v1/presentation/verify`. OID4VP is not served.
 - `issuance-revocation-status-list.yaml`: qid-private credential issuance, per-credential status lookup (`GET /vc/v1/status/:credential_id`) and revocation (`POST /vc/v1/status/:credential_id/revoke`). No status-list endpoint is served; the bundled bitstring status-list helpers are not wired, as noted in `docs/standards.md`.
 

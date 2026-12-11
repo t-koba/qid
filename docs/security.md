@@ -141,6 +141,29 @@ FAPI and high-assurance profiles require sender-constrained resource servers and
 
 When `server.tls.client_ca` is configured, rustls/webpki performs native client certificate path validation before OAuth sees the leaf thumbprint. Optional configured CRLs are checked by the same verifier; ambiguous sets with multiple CRLs from one issuer are rejected because rustls-webpki selects the first applicable CRL. Replace an issuer's CRL atomically during rotation rather than overlapping revisions. qid never trusts a caller-supplied client certificate header; the TLS peer thumbprint is passed through a process-local authenticated metadata boundary. Deployments that terminate mTLS at a PEP must use a registered PEP assertion bound to the reported thumbprint.
 
+## Verifiable Credentials
+
+VC issuance and revocation share the bearer-audience/scope/sender-binding
+gate: issuance requires the exact `protocols.vc.credential_audience` in the
+decoded bearer-token audience set, revocation requires
+`protocols.vc.status_audience`; both require the `qid_identity` scope, a
+matching token realm/subject/issuer binding, and holder ownership for
+revocation. Sender binding is enforced only when the decoded token carries a
+`cnf` (DPoP `jkt` or mTLS `x5t#S256`): the `POST /vc/v1/credential` and
+revoke paths then require the matching DPoP proof or mTLS thumbprint. Plain
+bearer tokens without `cnf` are not required to present a sender proof; not
+all tokens must be sender-constrained.
+
+Holder-proof replay is bounded by the OID4VCI `c_nonce`: the wallet presents
+the single-use value minted by the unauthenticated nonce endpoint as the
+proof `nonce`, and the server verifies proof signature/audience/time first,
+then consumes the nonce atomically from the shared cache before any
+credential/status write. Missing, expired, oversized, replayed, or
+cross-issuer values fail closed with `invalid_request`, and cache failures
+fail closed without issuing. Nonce issuance admission is process-local per
+realm (`5000` per `300s` by default) while cross-process single-use replay
+protection depends on the configured shared cache (Redis/Valkey).
+
 ## Shared Cache Security
 
 Multi-instance deployments must configure `ops.cache.kind: redis` or `valkey` with a shared endpoint. Process-local memory is not sufficient for replay detection or cross-instance revocation visibility.

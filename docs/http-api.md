@@ -1654,7 +1654,8 @@ requiring an admin API session.
 | `GET` | `/.well-known/openid-credential-issuer` | Metadata when the sole configured VC issuer has no path; `400` if absent, ambiguous, or path-scoped. |
 | `GET` | `/.well-known/openid-credential-issuer/` | Metadata when the sole issuer identifier has the root slash path. |
 | `GET` | `/.well-known/openid-credential-issuer/*path` | Metadata for the VC realm whose exact issuer-derived path matches; `400` if absent or ambiguous. |
-| `POST` | `/vc/v1/nonce`, `/vc/v1/nonce/`, `/vc/v1/nonce/*path` | OID4VCI Nonce Endpoint (unauthenticated): mints a single-use `c_nonce` for the VC realm whose exact issuer-derived path matches; `400` if absent, ambiguous, or not a `jwt_vc_json` issuer; `429` when that realm's process-local issuance budget is spent. Returns `{c_nonce, c_nonce_expires_in}` with `Cache-Control: no-store`. |
+| `POST` | `/vc/v1/nonce`, `/vc/v1/nonce/`, `/vc/v1/nonce/*path` | OID4VCI Nonce Endpoint (unauthenticated): mints a single-use `c_nonce` for the VC realm whose exact issuer-derived path matches; `400` if absent, ambiguous, or not a supported `jwt_vc_json` or `dc+sd-jwt` issuer; `429` when that realm's process-local issuance budget is spent. Returns `{c_nonce, c_nonce_expires_in}` with `Cache-Control: no-store`. |
+| `GET` | `/vc/v1/types/qid_identity/v1`, `/vc/v1/types/qid_identity/v1/` | SD-JWT VC Type Metadata document for `qid_identity_dc_sd_jwt`, served with the VC routes; its `vct` is stable for the deployment, while issuer metadata advertises the configuration only for supported signers. |
 | `POST` | `/vc/v1/credential` | Credential endpoint. |
 | `GET` | `/vc/v1/status/:credential_id` | Public credential status: revocation and expiry only, no subject or revocation details. |
 | `POST` | `/vc/v1/status/:credential_id/revoke` | Revoke credential status (holder-only). |
@@ -1670,13 +1671,23 @@ origin to qid without rewriting or normalizing the metadata path; qid does not
 fetch external issuer URLs or discover unconfigured keys. Credential issuance
 uses the access token's realm and rejects a subject from another realm. Holder
 proofs use the realm issuer as their audience, not the shared credential
-endpoint's base URL. The metadata retains qid's private `qid_sd_jwt_vc` and,
+endpoint's base URL. The metadata retains qid's private `qid_identity_sd_jwt` configuration
+(`qid_sd_jwt_vc` format) and,
 when the selected realm's current VC issuer signer uses `ES256`, `EdDSA`, or
 `RS256`, also advertises the OID4VCI 1.0 `jwt_vc_json` configuration
-`qid_identity_jwt_vc_json`. Its advertised credential-signing algorithm is
-exactly the active issuer algorithm. The private format keeps qid's private
-`{format, credential, disclosures}` response envelope; `jwt_vc_json` returns
-the standard `{ "credentials": [{ "credential": "<compact JWT>" }] }`
+`qid_identity_jwt_vc_json` and the opt-in `dc+sd-jwt` configuration
+`qid_identity_dc_sd_jwt`. Each advertised standard configuration sets its
+credential-signing algorithm to exactly the active issuer algorithm; the
+`dc+sd-jwt` entry additionally carries the deployment-specific top-level
+`vct` derived by appending `/vc/v1/types/qid_identity/v1` to
+`server.public_base_url` (preserving any configured base path), `scope`
+`qid_identity`, `cryptographic_binding_methods_supported: ["jwk"]`, and
+`credential_metadata` claim entries for `sub` (mandatory), `email`/`name`
+(optional), and `qid_status` (mandatory) with `display` `name`/`locale`.
+The private format keeps qid's private
+`{format, credential, disclosures}` response envelope; both `jwt_vc_json`
+and `dc+sd-jwt` return the standard
+`{ "credentials": [{ "credential": "<compact credential>" }] }`
 envelope with `Cache-Control: no-store`.
 
 The bounded `jwt_vc_json` request subset uses `credential_configuration_id`
@@ -1687,8 +1698,8 @@ request, JOSE, or JWK parameters fail closed. There is no batching or
 credential-response encryption.
 
 Metadata advertises a stable per-issuer `nonce_endpoint` only when the
-realm's current signer supports `jwt_vc_json` (same condition as the
-`jwt_vc_json` configuration). The endpoint is unauthenticated per OID4VCI:
+realm's current signer supports the standard profiles (same condition as the
+`jwt_vc_json` and `dc+sd-jwt` configurations). The endpoint is unauthenticated per OID4VCI:
 `POST` to the advertised path returns `{ "c_nonce": "<unpredictable>",
 "c_nonce_expires_in": 300 }` with `Cache-Control: no-store`. Admission
 against the realm's issuance budget
@@ -1708,11 +1719,43 @@ multi-instance deployments cross-process replay protection depends on the
 configured shared Redis rather than process-local memory cache. The W3C VC JWT uses an issuer-scoped `credentialSubject.id` that
 equals JWT `sub`, holder binding, and an issuer-controlled qid status
 reference; status is qid-specific, not an OAuth Token Status List. The
-optional `claims` selector is a qid extension, not an OID4VCI request field,
-and standard issuance lifetime is the lesser of 3600 seconds and the realm's
-configured VC maximum. This bounded implementation does not claim full
-OID4VCI or HAIP conformance or SD-JWT VC draft conformance; qid does not issue
-`dc+sd-jwt`.
+optional `claims` selector on the `jwt_vc_json` request is a qid extension,
+not an OID4VCI request field, and standard issuance lifetime is the lesser
+of 3600 seconds and the realm's configured VC maximum.
+
+The opt-in `dc+sd-jwt` request is exactly `credential_configuration_id`
+`qid_identity_dc_sd_jwt` with exactly one `proofs.jwt`
+`openid4vci-proof+jwt` proof; there is no `claims` member (any `claims` or
+other unsupported member is rejected fail-closed). Proof verification matches
+`jwt_vc_json` (public-JWK-bound `ES256`/`EdDSA`/`RS256`, realm issuer `aud`,
+issuance-window `iat`, single-use `c_nonce`, no batching or
+credential-response encryption). The issued compact credential is
+`<issuer-jwt>~<disclosure>~...~` with `typ: dc+sd-jwt`, deployment-specific
+`vct`, RFC 9901 `_sd` digests (`_sd_alg: sha-256`), holder-bound `cnf.jwk`
+(public members plus `kid` only when supplied), always-disclosed mandatory
+`sub` alongside each available optional `email`/`name`, and a qid-specific
+`qid_status` pointer (`credential_id` plus `status_endpoint`); the issuer JWT
+carries no `sub` in the clear and no key-binding JWT is attached at issuance.
+The same `vct` is served as JSON at
+`GET /vc/v1/types/qid_identity/v1` (draft-28 entries with `path`/`sd`/
+`mandatory`/`display` `label`/`locale`); this Type Metadata route does not
+depend on current signer eligibility. Small placeholder shapes
+(placeholders only, not usable tokens):
+
+```json
+{
+  "credential_configuration_id": "qid_identity_dc_sd_jwt",
+  "proofs": { "jwt": ["<openid4vci-proof+jwt carrying c_nonce>"] }
+}
+```
+
+```json
+{ "credentials": [{ "credential": "<issuer-jwt>~<disclosure>~...~" }] }
+```
+
+This bounded implementation does not claim full OID4VCI, OID4VP, or HAIP
+conformance, Token Status List conformance, or full RFC 9901 or
+`draft-ietf-oauth-sd-jwt-vc-28` conformance.
 
 Credential revocation is subject-bound, not issuer-admin: the bearer token's
 account subject must equal the credential subject, the token realm must match
@@ -1729,7 +1772,7 @@ or an empty or wrong token audience set, returns `401` before mutation.
 A matching resource, issuer, scope or holder proof is not a target match.
 Both consumers still require `qid_identity` and enforce sender constraints;
 public status lookup is unaffected. See [configuration](configuration.md)
-for target registration and the two VC samples.
+for target registration and the VC samples.
 
 ### Presentation verification contract
 

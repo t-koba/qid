@@ -219,28 +219,11 @@ impl RestoreObjectStore for LocalRestoreStore {
         }
 
         if !target_exists {
-            // Exclusive creation avoids following a target that appears after
-            // the metadata check, whether or not overwrite was requested.
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&output_path)
-                .map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::AlreadyExists {
-                        qid_core::QidError::BadRequest {
-                            message: "target object appeared during restore".to_string(),
-                        }
-                    } else {
-                        qid_core::QidError::Internal {
-                            message: format!("failed to open restore object: {e}"),
-                        }
-                    }
-                })?;
-            use std::io::Write as _;
-            file.write_all(body)
-                .map_err(|e| qid_core::QidError::Internal {
-                    message: format!("failed to write restore object: {e}"),
-                })?;
+            // Missing targets are staged in a unique same-directory file and
+            // published with no-clobber semantics, so a target created after
+            // the metadata check is never replaced. Bytes are fully written
+            // and synced before the atomic no-replace publication.
+            create_new_file_atomically(&output_path, body)?;
             return Ok(output_path.display().to_string());
         }
 
@@ -255,6 +238,277 @@ impl RestoreObjectStore for LocalRestoreStore {
         Ok(output_path.display().to_string())
     }
 }
+// Atomic staged creation for a missing restore target.
+//
+// The new bytes are staged in a unique same-directory file (same filesystem)
+// with directory-inherited permissions and fully written and synced before the
+// directory entry is published atomically with no-clobber semantics. The stage
+// is never made more accessible than the intended final file: it inherits the
+// parent directory default permissions/ACL by creating it without an explicit
+// mode override, matching what direct exclusive creation would have produced.
+// A target created after the initial metadata check is never replaced;
+// publication maps its appearance to the existing
+// `target object appeared during restore` BadRequest. Only the disposable
+// stage is removed on failure; a competitor is never touched. There is
+// deliberately no fallback to direct writes or overwriting.
+//
+// Publication uses native no-replace operations: Linux
+// `renameat2(RENAME_NOREPLACE)`, macOS `renamex_np(RENAME_EXCL)`, and Windows
+// `MoveFileW` without replace. Platforms without a native no-clobber publish
+// fail closed.
+fn create_new_file_atomically(
+    output_path: &std::path::Path,
+    body: &[u8],
+) -> Result<(), qid_core::QidError> {
+    create_new_with_hook(output_path, body, |file, body| {
+        use std::io::Write as _;
+        file.write_all(body)
+    })
+}
+
+fn create_new_with_hook(
+    output_path: &std::path::Path,
+    body: &[u8],
+    write_hook: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<(), qid_core::QidError> {
+    let parent = output_path
+        .parent()
+        .ok_or_else(|| qid_core::QidError::BadRequest {
+            message: "restore path has no parent directory".to_string(),
+        })?;
+    let staging = parent.join(format!(".qid-restore-{}.tmp", ulid::Ulid::new()));
+    // No explicit mode: the stage inherits the parent directory defaults,
+    // exactly as a directly created final file would.
+    let mut stage = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staging)
+        .map_err(|e| qid_core::QidError::Internal {
+            message: format!("failed to create restore object: {e}"),
+        })?;
+    if let Err(e) = write_hook(&mut stage, body) {
+        return Err(finish_created_stage_on_write_error(
+            stage,
+            &staging,
+            format!("failed to write restore object: {e}"),
+        ));
+    }
+    // Finish the staged bytes before publication becomes visible.
+    {
+        use std::io::Write as _;
+        if let Err(e) = stage.flush().and_then(|()| stage.sync_all()) {
+            return Err(finish_created_stage_on_write_error(
+                stage,
+                &staging,
+                format!("failed to write restore object: {e}"),
+            ));
+        }
+    }
+    publish_created_stage(stage, &staging, output_path)
+}
+
+// Closes and cleans the stage after a write failure; only the close timing
+// and cleanup helper are platform-specific.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn finish_created_stage_on_write_error(
+    stage: std::fs::File,
+    staging: &std::path::Path,
+    message: String,
+) -> qid_core::QidError {
+    // Keep the live handle for `remove_unix_staging_file`, which clears only
+    // the disposable stage ACL on macOS when a copied ACL blocks unlink.
+    unix_overwrite_failure(stage, staging, message)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn finish_created_stage_on_write_error(
+    stage: std::fs::File,
+    staging: &std::path::Path,
+    message: String,
+) -> qid_core::QidError {
+    drop(stage);
+    let message = append_create_stage_cleanup(staging, message);
+    qid_core::QidError::Internal { message }
+}
+
+// Publishes the staged file with no-clobber semantics; only the close timing
+// and cleanup helper are platform-specific. Cleanup removes only the
+// disposable stage path, never the competitor or final path, and any cleanup
+// failure is appended to the error.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn publish_created_stage(
+    stage: std::fs::File,
+    staging: &std::path::Path,
+    output_path: &std::path::Path,
+) -> Result<(), qid_core::QidError> {
+    // Unix renames an open stage without issue, so the handle stays open for
+    // cleanup and is dropped only on success or after cleanup has run.
+    if let Err(e) = publish_staged_new_file(staging, output_path) {
+        let failed = format!("failed to publish restore object: {e}");
+        let cleanup = remove_unix_staging_file(&stage, staging);
+        drop(stage);
+        if is_publish_target_exists(&e) {
+            let message = match cleanup {
+                Ok(()) => "target object appeared during restore".to_string(),
+                Err(cleanup) => {
+                    format!("target object appeared during restore; {cleanup}")
+                }
+            };
+            return Err(qid_core::QidError::BadRequest { message });
+        }
+        let message = match cleanup {
+            Ok(()) => failed,
+            Err(cleanup) => format!("{failed}; {cleanup}"),
+        };
+        return Err(qid_core::QidError::Internal { message });
+    }
+    drop(stage);
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn publish_created_stage(
+    stage: std::fs::File,
+    staging: &std::path::Path,
+    output_path: &std::path::Path,
+) -> Result<(), qid_core::QidError> {
+    // Windows cannot rename an open file, so close before publishing.
+    drop(stage);
+    if let Err(e) = publish_staged_new_file(staging, output_path) {
+        if is_publish_target_exists(&e) {
+            let message = match remove_create_staging_file(staging) {
+                Ok(()) => "target object appeared during restore".to_string(),
+                Err(cleanup) => {
+                    format!("target object appeared during restore; {cleanup}")
+                }
+            };
+            return Err(qid_core::QidError::BadRequest { message });
+        }
+        let message =
+            append_create_stage_cleanup(staging, format!("failed to publish restore object: {e}"));
+        return Err(qid_core::QidError::Internal { message });
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn remove_create_staging_file(staging: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(staging) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("failed to remove staged restore object: {error}")),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn append_create_stage_cleanup(staging: &std::path::Path, message: String) -> String {
+    match remove_create_staging_file(staging) {
+        Ok(()) => message,
+        Err(cleanup) => format!("{message}; {cleanup}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn publish_staged_new_file(
+    staging: &std::path::Path,
+    output_path: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let old = std::ffi::CString::new(staging.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let new = std::ffi::CString::new(output_path.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let ret = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            old.as_ptr(),
+            libc::AT_FDCWD,
+            new.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if ret != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn publish_staged_new_file(
+    staging: &std::path::Path,
+    output_path: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let old = std::ffi::CString::new(staging.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let new = std::ffi::CString::new(output_path.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let ret = unsafe { libc::renamex_np(old.as_ptr(), new.as_ptr(), libc::RENAME_EXCL) };
+    if ret != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn publish_staged_new_file(
+    staging: &std::path::Path,
+    output_path: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    fn wide(path: &std::path::Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+    let from_wide = wide(staging);
+    let to_wide = wide(output_path);
+    // `MoveFileW` without `MOVEFILE_REPLACE_EXISTING` never replaces an
+    // existing destination.
+    let succeeded = unsafe {
+        windows_sys::Win32::Storage::FileSystem::MoveFileW(from_wide.as_ptr(), to_wide.as_ptr())
+    };
+    if succeeded == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn publish_staged_new_file(
+    staging: &std::path::Path,
+    output_path: &std::path::Path,
+) -> std::io::Result<()> {
+    let _ = (staging, output_path);
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "atomic no-clobber publish is unsupported on this platform",
+    ))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_publish_target_exists(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::AlreadyExists {
+        return true;
+    }
+    matches!(error.raw_os_error(), Some(code) if code == libc::EEXIST)
+}
+
+#[cfg(windows)]
+fn is_publish_target_exists(error: &std::io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+    if error.kind() == std::io::ErrorKind::AlreadyExists {
+        return true;
+    }
+    matches!(
+        error.raw_os_error(),
+        Some(code) if code == ERROR_ALREADY_EXISTS as i32 || code == ERROR_FILE_EXISTS as i32
+    )
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn is_publish_target_exists(_error: &std::io::Error) -> bool {
+    false
+}
+
 // Atomic staged replacement for an existing regular restore target.
 //
 // The replacement is staged in the same parent directory (same filesystem)
@@ -2064,6 +2318,190 @@ mod restore_confinement_tests {
         let after = dacl_snapshot(&object);
         assert!(after.1, "replacement must retain DACL protection");
         assert_eq!(after.0, before.0, "replacement must retain the DACL");
+        cleanup(&root);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn create_partial_write_leaves_no_target_and_retry_succeeds() {
+        // Deterministic injected stage-write failure: no process-global
+        // limits or signals, so this test is safe to run in parallel with
+        // other tests. The hook fails after a partial staged write,
+        // exercising the same cleanup path production uses for real write
+        // errors.
+        let root = unique_dir("create-partial-write");
+        let target = root.join("target");
+        std::fs::create_dir_all(target.join("backup-id")).expect("backup dir");
+        let object = target.join("backup-id/realms.json");
+        assert!(!object.exists());
+        let err =
+            super::create_new_with_hook(&object, b"new body that must not land", |file, body| {
+                use std::io::Write as _;
+                file.write_all(&body[..8])?;
+                Err(std::io::Error::other("injected stage write failure"))
+            })
+            .expect_err("injected write must fail");
+        assert!(
+            err.message().contains("failed to write restore object"),
+            "unexpected error: {}",
+            err.message()
+        );
+        assert!(
+            !object.exists(),
+            "partial staged write must leave no final path"
+        );
+        let parent = object.parent().expect("parent");
+        let leftovers: Vec<_> = std::fs::read_dir(parent)
+            .expect("read parent")
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+            .filter(|name| name.to_string_lossy().starts_with(".qid-restore-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "staged file must be removed: {leftovers:?}"
+        );
+        // A retry through the public restore path succeeds after the
+        // staged failure leaves no final path.
+        let mut store = LocalRestoreStore::new(root.join("source"), target.clone());
+        store
+            .write_restore_object(
+                "backup-id/realms.json",
+                b"new body that must not land",
+                false,
+            )
+            .expect("retry after staged failure succeeds");
+        assert_eq!(
+            std::fs::read(&object).expect("restored file"),
+            b"new body that must not land"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(parent)
+            .expect("read parent")
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+            .filter(|name| name.to_string_lossy().starts_with(".qid-restore-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no stage must remain after retry: {leftovers:?}"
+        );
+        cleanup(&root);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn create_competing_target_before_commit_keeps_competitor() {
+        // Deterministic injected race: the competitor appears after staging
+        // but before the no-clobber commit, exercising the same publication
+        // path production uses for a real late arrival.
+        let root = unique_dir("create-competing-target");
+        let target = root.join("target");
+        std::fs::create_dir_all(target.join("backup-id")).expect("backup dir");
+        let object = target.join("backup-id/realms.json");
+        assert!(!object.exists());
+        let competitor = object.clone();
+        let err = super::create_new_with_hook(&object, b"staged body", |file, body| {
+            use std::io::Write as _;
+            file.write_all(body)?;
+            std::fs::write(&competitor, b"competitor body")?;
+            Ok(())
+        })
+        .expect_err("late competitor must refuse publication");
+        assert!(
+            err.message()
+                .contains("target object appeared during restore"),
+            "unexpected error: {}",
+            err.message()
+        );
+        assert_eq!(
+            std::fs::read(&object).expect("competitor intact"),
+            b"competitor body",
+            "publication must never replace the competing target"
+        );
+        let parent = object.parent().expect("parent");
+        let leftovers: Vec<_> = std::fs::read_dir(parent)
+            .expect("read parent")
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+            .filter(|name| name.to_string_lossy().starts_with(".qid-restore-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "staged file must be removed: {leftovers:?}"
+        );
+        // Only the expected entries remain: the competitor and no stage.
+        let mut names: Vec<String> = std::fs::read_dir(parent)
+            .expect("read parent")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["realms.json".to_string()]);
+        cleanup(&root);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn create_stage_cleanup_failure_is_reported() {
+        // Deterministic cleanup-failure coverage without permissions or
+        // races: a directory can never be unlinked via `remove_file`, so a
+        // directory staging path forces the cleanup error the create path
+        // must report instead of discarding.
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = unique_dir("create-cleanup-failure");
+        let stage_dir = std::fs::File::open(&root).expect("stage directory handle");
+        // A directory cannot be unlinked with `remove_file`, forcing the same
+        // cleanup-error path without changing a separate fixture file.
+        let err = super::unix_overwrite_failure(
+            stage_dir,
+            &root,
+            "failed to write restore object: injected".to_string(),
+        );
+        assert!(
+            err.message()
+                .contains("failed to write restore object: injected"),
+            "original error must be kept: {}",
+            err.message()
+        );
+        assert!(
+            err.message()
+                .contains("failed to remove staged restore object"),
+            "cleanup error must be reported: {}",
+            err.message()
+        );
+        // macOS cleanup restricts the disposable inode before its retry;
+        // restore the fixture directory mode so test teardown can traverse it.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .expect("restore test directory mode");
+        cleanup(&root);
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn create_stage_cleanup_failure_is_reported() {
+        // Same deterministic directory-as-stage trick for the
+        // close-before-cleanup path: only the disposable stage is removed,
+        // and its failure is appended instead of discarded.
+        let root = unique_dir("create-cleanup-failure");
+        let dir_stage = root.join("stage-dir");
+        std::fs::create_dir_all(&dir_stage).expect("stage dir");
+        let cleanup_err = super::remove_create_staging_file(&dir_stage)
+            .expect_err("directory staging removal must fail");
+        assert!(
+            cleanup_err.contains("failed to remove staged restore object"),
+            "unexpected cleanup error: {cleanup_err}"
+        );
+        let message = super::append_create_stage_cleanup(
+            &dir_stage,
+            "failed to write restore object: injected".to_string(),
+        );
+        assert!(
+            message.contains("failed to write restore object: injected"),
+            "original error must be kept: {message}"
+        );
+        assert!(
+            message.contains("failed to remove staged restore object"),
+            "cleanup error must be reported: {message}"
+        );
+        super::remove_create_staging_file(&root.join("no-such-stage.tmp"))
+            .expect("missing stage is not a cleanup failure");
         cleanup(&root);
     }
 

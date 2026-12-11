@@ -400,17 +400,25 @@ incumbent setuid/setgid bits (`0o6000`) cleared and never reapplied, then
 replacement set-ID even when the incumbent was. Linux preserves
 `system.posix_acl_access`, including its absence (clearing any
 default-ACL-inherited access ACL); macOS uses descriptor-based
-`fcopyfile(..., COPYFILE_ACL)`. Windows applies the incumbent
-DACL and its protected/unprotected inheritance state before writing, then calls
+`fcopyfile(..., COPYFILE_ACL)`. Windows applies the incumbent DACL and its
+protected/unprotected inheritance state before writing, then calls
 `ReplaceFileW` without ignore-merge flags. Other Unix targets fail closed rather
 than dropping ACLs. A failed write or metadata step leaves incumbent bytes
 unchanged; replacement breaks hard links so outside entries retain their old
 bytes. If required metadata cannot be retained, overwrite fails before
-replacing and never truncates in place. New objects use exclusive creation and
-non-regular targets are rejected. Path checks use filesystem paths, not
-descriptor-relative no-follow operations, and are not race-free; prevent
-concurrent changes to either tree while restoring. No power-loss durability is
-claimed.
+replacing and never truncates in place. Creation of a missing object is
+staged separately from replacement of an existing file. New bytes go to a
+unique same-directory stage (`.qid-restore-<ulid>.tmp`) with
+directory-inherited permissions. After the staged write is complete and
+synced, the stage is published with an atomic no-clobber operation: Linux
+`renameat2(RENAME_NOREPLACE)`, macOS `renamex_np(RENAME_EXCL)`, or Windows
+`MoveFileW` without replace. Other platforms fail closed rather than use direct
+writes. A target that appears before commit is never replaced; publication
+reports `target object appeared during restore` and removes only the stage,
+reporting any cleanup failure. A staged write failure never creates a final
+entry. Non-regular targets are rejected. Path checks use filesystem paths, not descriptor-relative
+no-follow operations, and are not race-free; prevent concurrent changes to
+either tree while restoring. No power-loss durability is claimed.
 
 ## Emergency Read-Only
 

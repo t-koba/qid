@@ -1059,10 +1059,17 @@ before acting on a result; see the [HTTP API contract](http-api.md#presentation-
 
 ### OID4VP verifier (opt-in)
 
+The verifier is enabled only with a valid HTTPS `server.public_base_url`,
+which also determines qid's `dc+sd-jwt` Type Metadata URL. The focused
+[OID4VP direct-post sample](../config/usecases/08-verifiable-credentials/oid4vp-direct-post-verifier.yaml)
+shows the required issuer and verifier key references, certificate chain,
+request audience, wallet-facing identity, and selected claim set.
+
 `realms[].protocols.vc.verifier` is disabled by default. When `enabled: true`,
 `POST /vc/v1/verifier/request` binds the bearer token's realm, requires only
 the configured `request_audience` (sender-constrained checks still apply), and
-returns a no-store HTTPS `request_uri` plus the request `state`; `GET
+returns a no-store HTTPS `request_uri`, the exact wallet-facing `client_id`,
+plus the request `state`; `GET
 /vc/v1/verifier/request/:state` serves the stored request object
 (`application/oauth-authz-req+jwt`, no-store) without consuming it while its
 paired result remains pending. The result is bound to the initiating

@@ -314,7 +314,9 @@ async fn request_init_issues_signed_request_and_binds_session() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let request_uri = json["request_uri"].as_str().unwrap();
     let state_token = state_from_request_uri(request_uri);
-    // The initiation response exposes the state alongside the request URI.
+    // The initiation response exposes the wallet-facing client id and the
+    // state alongside the request URI; the client id matches configuration.
+    assert_eq!(json["client_id"].as_str().unwrap(), CLIENT_ID);
     assert_eq!(json["state"].as_str().unwrap(), state_token);
 
     // The session is bound to the token realm with the configured trust.

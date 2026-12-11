@@ -1655,12 +1655,12 @@ requiring an admin API session.
 | `GET` | `/.well-known/openid-credential-issuer/` | Metadata when the sole issuer identifier has the root slash path. |
 | `GET` | `/.well-known/openid-credential-issuer/*path` | Metadata for the VC realm whose exact issuer-derived path matches; `400` if absent or ambiguous. |
 | `POST` | `/vc/v1/nonce`, `/vc/v1/nonce/`, `/vc/v1/nonce/*path` | OID4VCI Nonce Endpoint (unauthenticated): mints a single-use `c_nonce` for the VC realm whose exact issuer-derived path matches; `400` if absent, ambiguous, or not a supported `jwt_vc_json` or `dc+sd-jwt` issuer; `429` when that realm's process-local issuance budget is spent. Returns `{c_nonce, c_nonce_expires_in}` with `Cache-Control: no-store`. |
-| `GET` | `/vc/v1/types/qid_identity/v1`, `/vc/v1/types/qid_identity/v1/` | SD-JWT VC Type Metadata document for `qid_identity_dc_sd_jwt`, served with the VC routes; its `vct` is stable for the deployment, while issuer metadata advertises the configuration only for supported signers. |
+| `GET` | `/vc/v1/types/qid_identity/v1`, `/vc/v1/types/qid_identity/v1/` | SD-JWT VC Type Metadata for `qid_identity_dc_sd_jwt`; served only with a valid HTTPS `server.public_base_url` (otherwise `404`), independent of current signer eligibility. |
 | `POST` | `/vc/v1/credential` | Credential endpoint. |
 | `GET` | `/vc/v1/status/:credential_id` | Public credential status: revocation and expiry only, no subject or revocation details. |
 | `POST` | `/vc/v1/status/:credential_id/revoke` | Revoke credential status (holder-only). |
 | `POST` | `/vc/v1/presentation/verify` | Verify presentation. |
-| `POST` | `/vc/v1/verifier/request`, `/vc/v1/verifier/request/` | OID4VP verifier request initiation (authenticated; returns `request_uri` and `state`). |
+| `POST` | `/vc/v1/verifier/request`, `/vc/v1/verifier/request/` | OID4VP verifier request initiation (authenticated; returns `request_uri`, `client_id`, and `state`). |
 | `GET` | `/vc/v1/verifier/request/:state` | OID4VP verifier request object (public; serves the stored request object). |
 | `POST` | `/vc/v1/verifier/response`, `/vc/v1/verifier/response/` | OID4VP `direct_post` wallet response (returns only a success status, never claims). |
 | `GET` | `/vc/v1/verifier/result/:state` | OID4VP verifier result poll (authenticated requester; pending, verified claims, or unavailable). |
@@ -1679,12 +1679,13 @@ endpoint's base URL. The metadata retains qid's private `qid_identity_sd_jwt` co
 (`qid_sd_jwt_vc` format) and,
 when the selected realm's current VC issuer signer uses `ES256`, `EdDSA`, or
 `RS256`, also advertises the OID4VCI 1.0 `jwt_vc_json` configuration
-`qid_identity_jwt_vc_json` and the opt-in `dc+sd-jwt` configuration
-`qid_identity_dc_sd_jwt`. Each advertised standard configuration sets its
-credential-signing algorithm to exactly the active issuer algorithm; the
-`dc+sd-jwt` entry additionally carries the deployment-specific top-level
-`vct` derived by appending `/vc/v1/types/qid_identity/v1` to
-`server.public_base_url` (preserving any configured base path), `scope`
+`qid_identity_jwt_vc_json`. It advertises the opt-in `dc+sd-jwt`
+configuration `qid_identity_dc_sd_jwt` only when the same signer is supported
+and `server.public_base_url` is a valid HTTPS URL with a host and no
+credentials, query, or fragment. The `dc+sd-jwt` entry carries the
+configuration-specific top-level `vct` derived by appending
+`/vc/v1/types/qid_identity/v1` to the configured base URL (preserving scheme,
+port and base path, trimming trailing `/`; HTTP is never rewritten to HTTPS), `scope`
 `qid_identity`, `cryptographic_binding_methods_supported: ["jwk"]`, and
 `credential_metadata` claim entries for `sub` (mandatory), `email`/`name`
 (optional), and `qid_status` (mandatory) with `display` `name`/`locale`.
@@ -1701,9 +1702,9 @@ realm issuer as `aud` and a required single-use proof `nonce`; unsupported
 request, JOSE, or JWK parameters fail closed. There is no batching or
 credential-response encryption.
 
-Metadata advertises a stable per-issuer `nonce_endpoint` only when the
-realm's current signer supports the standard profiles (same condition as the
-`jwt_vc_json` and `dc+sd-jwt` configurations). The endpoint is unauthenticated per OID4VCI:
+Metadata advertises a stable per-issuer `nonce_endpoint` when the realm's
+current signer supports `jwt_vc_json`; the `dc+sd-jwt` configuration has the
+additional HTTPS-base requirement above. The endpoint is unauthenticated per OID4VCI:
 `POST` to the advertised path returns `{ "c_nonce": "<unpredictable>",
 "c_nonce_expires_in": 300 }` with `Cache-Control: no-store`. Admission
 against the realm's issuance budget
@@ -1727,9 +1728,13 @@ optional `claims` selector on the `jwt_vc_json` request is a qid extension,
 not an OID4VCI request field, and standard issuance lifetime is the lesser
 of 3600 seconds and the realm's configured VC maximum.
 
-The opt-in `dc+sd-jwt` request is exactly `credential_configuration_id`
-`qid_identity_dc_sd_jwt` with exactly one `proofs.jwt`
-`openid4vci-proof+jwt` proof; there is no `claims` member (any `claims` or
+The opt-in `dc+sd-jwt` request is identified by
+`credential_configuration_id: qid_identity_dc_sd_jwt` and is advertised and
+issued only with a valid HTTPS `server.public_base_url`. An HTTP base is never
+rewritten: qid retains the private and `jwt_vc_json` formats, omits this
+configuration from issuer metadata, and returns `404` for Type Metadata. The
+request carries exactly one `proofs.jwt` `openid4vci-proof+jwt` proof; there
+is no `claims` member (any `claims` or
 other unsupported member is rejected fail-closed). Proof verification matches
 `jwt_vc_json` (public-JWK-bound `ES256`/`EdDSA`/`RS256`, realm issuer `aud`,
 issuance-window `iat`, single-use `c_nonce`, no batching or
@@ -1742,8 +1747,9 @@ credential-response encryption). The issued compact credential is
 carries no `sub` in the clear and no key-binding JWT is attached at issuance.
 The same `vct` is served as JSON at
 `GET /vc/v1/types/qid_identity/v1` (draft-28 entries with `path`/`sd`/
-`mandatory`/`display` `label`/`locale`); this Type Metadata route does not
-depend on current signer eligibility. Small placeholder shapes
+`mandatory`/`display` `label`/`locale`); this Type Metadata route requires a
+valid HTTPS `server.public_base_url` but does not depend on current signer
+eligibility. Small placeholder shapes
 (placeholders only, not usable tokens):
 
 ```json
@@ -1796,14 +1802,43 @@ the bearer token's realm. It requires the realm's configured verifier
 checks. It builds a signed request object from the fixed realm verifier
 config with fresh `state`/`nonce`, parks the session together with a pending
 result record sharing the session TTL, and returns
-`{"request_uri": "<base>/<state>", "state": "<state>"}` with no-store
-headers. The stored session binds the initiating requester identity
+`{"request_uri": "<base>/<state>", "client_id": "<configured x509_san_dns id>", "state": "<state>"}` with no-store
+headers (`Cache-Control: no-store`, `Pragma: no-cache`; `state` preserves
+correlation between the initiation response, the request object, and the
+result poll). The stored session binds the initiating requester identity
 (`realm_id`, OAuth `client_id`, `user_id`) and the request expiry. If the
 pending result cannot be parked, the session is removed and no `request_uri`
 is returned. `GET /vc/v1/verifier/request/:state` serves the stored request
 object (`application/oauth-authz-req+jwt`, no-store) without consuming it,
 while its paired result remains pending and after re-checking the session's
 realm binding against the enabled verifier config.
+
+Launch the wallet from the initiation fields verbatim: the outer
+authorization request carries exactly the returned `client_id` together with
+the returned `request_uri`; retrieve the request object by reference only.
+Build the wallet URL with a query-parameter encoder rather than string
+concatenation, for example:
+
+```rust
+let mut wallet_url = url::Url::parse("openid4vp://authorize")?;
+wallet_url
+    .query_pairs_mut()
+    .append_pair("client_id", client_id)
+    .append_pair("request_uri", request_uri);
+```
+
+The encoder percent-escapes each value as needed. The outer `client_id` must
+equal the signed request object's `client_id` (the configured `x509_san_dns`
+value); do not substitute the caller's OAuth `client_id`, include `state`, or
+append other request parameters. See the [focused OID4VP sample](../config/usecases/08-verifiable-credentials/oid4vp-direct-post-verifier.yaml).
+
+Implemented subset: `request_uri` by reference only (no `request_uri_method`
+or inline `request`), single `dc+sd-jwt` DCQL credential with exactly one
+presentation, final-profile `direct_post` to the configured `response_uri`
+with no redirect and no wallet error handling, and result retrieval only
+through the initiating requester's authenticated result poll. Presentation
+Exchange, `openid4vp://` redirect responses, alternate client-id schemes,
+and full OID4VP/HAIP conformance are out of scope.
 
 ### OID4VP verifier response
 

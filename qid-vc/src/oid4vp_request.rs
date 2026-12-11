@@ -7,7 +7,8 @@
 //! request object from the fixed realm config with fresh `state`/`nonce`,
 //! parks it with the committed atomic session helper alongside a pending
 //! result record sharing the session TTL, and returns a no-store HTTPS
-//! `request_uri` plus the `state` for easy correlation. Result creation
+//! `request_uri`, the exact wallet-facing `client_id`, plus the `state`
+//! for easy correlation. Result creation
 //! shares the session fate: if the pending record cannot be parked, the
 //! session is removed and no `request_uri` is returned. The public
 //! `GET /vc/v1/verifier/request/:state` endpoint checks the stored
@@ -58,19 +59,21 @@ fn bad_request(message: impl Into<String>) -> QidError {
 /// Authenticated request initiation: bearer realm and requester binding,
 /// request-audience gate, sender-constraint enforcement, signed request
 /// object, atomic session plus pending-result park, no-store
-/// `request_uri` and `state` response.
+/// `request_uri`, wallet-facing `client_id`, and `state` response.
 pub(crate) async fn request_initiation_endpoint<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     headers: HeaderMap,
 ) -> Response {
     match initiate_request(&state, &headers).await {
-        Ok((request_uri, state_token)) => (
+        Ok((request_uri, client_id, state_token)) => (
             StatusCode::OK,
             [
                 (header::CACHE_CONTROL, "no-store"),
                 (header::PRAGMA, "no-cache"),
             ],
-            Json(serde_json::json!({ "request_uri": request_uri, "state": state_token })),
+            Json(
+                serde_json::json!({ "request_uri": request_uri, "client_id": client_id, "state": state_token }),
+            ),
         )
             .into_response(),
         Err(error) => error_response(error),
@@ -80,7 +83,7 @@ pub(crate) async fn request_initiation_endpoint<R: Repository>(
 async fn initiate_request<R: Repository>(
     state: &Arc<SharedState<R>>,
     headers: &HeaderMap,
-) -> QidResult<(String, String)> {
+) -> QidResult<(String, String, String)> {
     let token = bearer_token(headers)?;
     let decoded = qid_oauth::endpoints::decode_access_token(state.as_ref(), token)
         .await
@@ -205,6 +208,7 @@ async fn initiate_request<R: Repository>(
             request_uri_base.trim_end_matches('/'),
             tokens.state
         ),
+        client_id,
         tokens.state,
     ))
 }

@@ -25,8 +25,8 @@ use crate::{
 };
 
 use super::{
-    broker_login_plan_error_response, exec_broker_login_plan, plan_broker_login,
-    providers_from_config,
+    broker_login_error_response, broker_login_plan_error_response, exec_broker_login_plan,
+    plan_broker_login, providers_from_config,
 };
 
 /// HTTP token size budget for the fixture; not a Kerberos protocol limit.
@@ -200,14 +200,7 @@ pub async fn spnego_negotiate<R: Repository>(
             .into_response(),
             accepted.reply,
         ),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": "login_plan_execution_failed",
-                "message": error.to_string(),
-            })),
-        )
-            .into_response(),
+        Err(error) => broker_login_error_response(error, "login_plan_execution_failed"),
     }
 }
 

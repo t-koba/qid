@@ -115,6 +115,12 @@ async fn plan_broker_login<R: Repository>(
     plan_inbound_login(providers, request, claims, &links).map_err(BrokerLoginPlanError::Plan)
 }
 
+fn broker_login_error_response(error: QidError, route_error: &str) -> Response {
+    let status =
+        StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, Json(serde_json::json!({"error": route_error}))).into_response()
+}
+
 fn broker_login_plan_error_response(error: BrokerLoginPlanError) -> Response {
     match error {
         BrokerLoginPlanError::LinkLookup => (
@@ -122,11 +128,9 @@ fn broker_login_plan_error_response(error: BrokerLoginPlanError) -> Response {
             Json(serde_json::json!({"error": "identity_link_lookup_failed"})),
         )
             .into_response(),
-        BrokerLoginPlanError::Plan(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "login_plan_failed", "message": error.to_string()})),
-        )
-            .into_response(),
+        BrokerLoginPlanError::Plan(error) => {
+            broker_login_error_response(error, "login_plan_failed")
+        }
     }
 }
 
@@ -818,5 +822,103 @@ mod login_tests {
         }
 
         std::fs::remove_dir_all(&directory.0).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod broker_login_error_sanitization_tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    async fn response_parts(response: Response) -> (StatusCode, serde_json::Value, String) {
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        (status, json, text)
+    }
+
+    fn sanitized_errors() -> Vec<(QidError, StatusCode)> {
+        vec![
+            (
+                QidError::BadRequest {
+                    message: "sensitive-bad-request-detail".to_string(),
+                },
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                QidError::Storage {
+                    message: "sensitive-storage-detail".to_string(),
+                },
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                QidError::Internal {
+                    message: "sensitive-internal-detail".to_string(),
+                },
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn execution_errors_preserve_identifier_and_status_without_details() {
+        for (error, expected_status) in sanitized_errors() {
+            let raw = error.to_string();
+            let (status, json, text) = response_parts(broker_login_error_response(
+                error,
+                "login_plan_execution_failed",
+            ))
+            .await;
+            assert_eq!(status, expected_status, "{text}");
+            assert_eq!(
+                json,
+                serde_json::json!({"error": "login_plan_execution_failed"})
+            );
+            assert_eq!(
+                json.as_object().unwrap().len(),
+                1,
+                "response shape must stay exactly {{\"error\"}}: {text}"
+            );
+            assert!(json.get("message").is_none(), "{text}");
+            assert!(!text.contains(&raw), "{text}");
+            assert!(!text.contains("sensitive"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_errors_preserve_identifier_and_status_without_details() {
+        for (error, expected_status) in sanitized_errors() {
+            let raw = error.to_string();
+            let (status, json, text) = response_parts(broker_login_plan_error_response(
+                BrokerLoginPlanError::Plan(error),
+            ))
+            .await;
+            assert_eq!(status, expected_status, "{text}");
+            assert_eq!(json, serde_json::json!({"error": "login_plan_failed"}));
+            assert_eq!(
+                json.as_object().unwrap().len(),
+                1,
+                "response shape must stay exactly {{\"error\"}}: {text}"
+            );
+            assert!(json.get("message").is_none(), "{text}");
+            assert!(!text.contains(&raw), "{text}");
+            assert!(!text.contains("sensitive"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn link_lookup_error_shape_is_stable() {
+        let (status, json, text) = response_parts(broker_login_plan_error_response(
+            BrokerLoginPlanError::LinkLookup,
+        ))
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{text}");
+        assert_eq!(
+            json,
+            serde_json::json!({"error": "identity_link_lookup_failed"})
+        );
+        assert_eq!(json.as_object().unwrap().len(), 1, "{text}");
+        assert!(json.get("message").is_none(), "{text}");
     }
 }

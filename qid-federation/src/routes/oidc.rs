@@ -12,9 +12,9 @@ use crate::broker::extract_oidc_subject;
 use crate::{ExternalIdentityClaims, HomeRealmDiscoveryRequest, InboundIdentityProvider};
 
 use super::{
-    OidcCallbackQuery, authorization_response_iss_supported, broker_login_plan_error_response,
-    exec_broker_login_plan, plan_broker_login, providers_from_config, transaction,
-    verify_authorization_response_issuer,
+    OidcCallbackQuery, authorization_response_iss_supported, broker_login_error_response,
+    broker_login_plan_error_response, exec_broker_login_plan, plan_broker_login,
+    providers_from_config, transaction, verify_authorization_response_issuer,
 };
 
 /// Exchange an authorization code for tokens at the external provider's token endpoint.
@@ -440,11 +440,7 @@ async fn oidc_inbound_callback_inner<R: Repository>(
             "local_user_id": uid,
         }))
         .into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "login_plan_execution_failed", "message": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => broker_login_error_response(e, "login_plan_execution_failed"),
     }
 }
 

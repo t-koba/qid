@@ -29,6 +29,7 @@ fn auth_code(hash: &str, realm: &str, client: &str, user: &str, now: u64) -> Aut
         used: false,
         created_at: now,
         session_id: Some("session-b".into()),
+        dpop_jkt: None,
     }
 }
 

@@ -33,6 +33,10 @@ pub struct AuthorizeRequest {
     pub acr_values: Option<String>,
     /// OIDC claims parameter (JSON). Used to extract essential acr.
     pub claims: Option<String>,
+    /// RFC 9449 section 10 DPoP public-key thumbprint bound to the code.
+    /// Direct authorize and PAR accept it; PAR may also derive it from a
+    /// validated DPoP proof header.
+    pub dpop_jkt: Option<String>,
 }
 
 /// Grant types qid can redeem at the token endpoint. Registration and static

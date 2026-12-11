@@ -151,6 +151,7 @@ pub(in crate::sql) struct AuthCodeRow {
     used: i64,
     created_at: i64,
     session_id: Option<String>,
+    dpop_jkt: Option<String>,
 }
 
 impl From<AuthCodeRow> for AuthorizationCode {
@@ -177,6 +178,7 @@ impl From<AuthCodeRow> for AuthorizationCode {
             used: row.used != 0,
             created_at: row.created_at as u64,
             session_id: row.session_id,
+            dpop_jkt: row.dpop_jkt,
         }
     }
 }

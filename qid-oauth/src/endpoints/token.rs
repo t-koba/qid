@@ -444,6 +444,8 @@ fn categorize_grant_error(err: QidError) -> TokenEndpointError {
     const INVALID_GRANT_MESSAGES: &[&str] = &[
         "invalid code",
         "invalid code_verifier",
+        "DPoP proof is required for this authorization code",
+        "DPoP proof key does not match authorization code",
         "authorization code user realm mismatch",
         "invalid refresh token",
         "refresh token was not issued to authenticated client",

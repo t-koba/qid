@@ -217,7 +217,34 @@ pub async fn push_authorization_request<R: Repository>(
             message: "signed request object is required for PAR".to_string(),
         });
     }
-    let params_json = match serde_json::to_value(&req.authorization) {
+    if req
+        .authorization
+        .dpop_jkt
+        .as_deref()
+        .is_some_and(|jkt| qid_oauth::dpop::validate_dpop_jkt(jkt).is_err())
+    {
+        return qid_http::error_response(invalid_par_body("invalid dpop_jkt"));
+    }
+    let par_dpop_jkt = match resolve_par_dpop_jkt(
+        &state,
+        &headers,
+        realm_config,
+        req.authorization.dpop_jkt.as_deref(),
+    ) {
+        Ok(jkt) => jkt,
+        Err(e) => {
+            let nonce = if realm_config.protocols.oauth.dpop.nonce && headers.contains_key("dpop") {
+                state
+                    .dpop_state
+                    .issue_nonce(qid_core::util::now_seconds())
+                    .ok()
+            } else {
+                None
+            };
+            return qid_http::dpop_nonce_error_response(e, nonce.as_deref());
+        }
+    };
+    let mut params_json = match serde_json::to_value(&req.authorization) {
         Ok(params) => params,
         Err(_) => {
             return qid_http::error_response(QidError::Internal {
@@ -225,6 +252,11 @@ pub async fn push_authorization_request<R: Repository>(
             });
         }
     };
+    if let Some(jkt) = par_dpop_jkt
+        && let Some(object) = params_json.as_object_mut()
+    {
+        object.insert("dpop_jkt".to_string(), serde_json::Value::String(jkt));
+    }
     let request_uri = format!("urn:ietf:params:oauth:request_uri:{}", ulid::Ulid::new());
     let now = qid_core::util::now_seconds();
     let ttl_seconds = state
@@ -250,6 +282,80 @@ pub async fn push_authorization_request<R: Repository>(
         )
             .into_response(),
         Err(e) => qid_http::error_response(e),
+    }
+}
+
+/// Map a DPoP validation failure to a generic PAR body error without
+/// leaking proof internals beyond the vetted diagnostic.
+fn par_dpop_error(error: QidError) -> QidError {
+    match error {
+        QidError::BadRequest { .. } | QidError::Unauthorized { .. } => {
+            invalid_par_body("invalid DPoP proof")
+        }
+        other => other,
+    }
+}
+
+/// Resolve the DPoP key bound by this PAR request (RFC 9449 section 10.1).
+///
+/// A pushed `dpop_jkt` parameter is accepted as-is after syntax validation.
+/// A `DPoP` header proof is fully validated (signature, `htm`/`htu`,
+/// freshness, replay, nonce) and its JWK thumbprint is bound instead. When
+/// both appear they must name the same key; the header thumbprint wins for
+/// storage so a later mismatch cannot slip through serialization.
+fn resolve_par_dpop_jkt<R: Repository>(
+    state: &SharedState<R>,
+    headers: &HeaderMap,
+    realm_config: &qid_core::config::RealmConfig,
+    param_jkt: Option<&str>,
+) -> Result<Option<String>, QidError> {
+    let header_proof = qid_oauth::dpop::extract_dpop_header(headers).map_err(par_dpop_error)?;
+    let header_jkt = if let Some(proof) = header_proof.as_deref() {
+        if !realm_config.protocols.oauth.dpop.enabled {
+            return Err(invalid_par_body("DPoP is disabled for client realm"));
+        }
+        let token = qid_oauth::dpop::extract_dpop_jkt(proof).map_err(par_dpop_error)?;
+        let htu_base = state.plan.public_base_url.trim_end_matches('/').to_string();
+        let htu = format!("{htu_base}{}", state.paths.par);
+        let required_nonce = if realm_config.protocols.oauth.dpop.nonce {
+            let nonce = qid_oauth::dpop::dpop_nonce_from_proof(&token)
+                .map_err(par_dpop_error)?
+                .ok_or_else(|| QidError::DpopNonce {
+                    message: "DPoP proof nonce is required".to_string(),
+                })?;
+            Some(nonce)
+        } else {
+            None
+        };
+        qid_oauth::dpop::validate_dpop_proof(
+            &state.dpop_state,
+            &token,
+            "POST",
+            &htu,
+            required_nonce.as_deref(),
+            state.signer.as_ref(),
+        )
+        .map_err(par_dpop_error)?;
+        let jkt = qid_oauth::dpop::dpop_jkt_from_proof(&token).map_err(par_dpop_error)?;
+        Some(jkt)
+    } else {
+        None
+    };
+    match (param_jkt, header_jkt) {
+        (Some(param), Some(header)) => {
+            if !qid_core::util::constant_time_eq(param.as_bytes(), header.as_bytes()) {
+                return Err(invalid_par_body("DPoP proof key does not match dpop_jkt"));
+            }
+            Ok(Some(header))
+        }
+        (Some(param), None) => {
+            if !realm_config.protocols.oauth.dpop.enabled {
+                return Err(invalid_par_body("DPoP is disabled for client realm"));
+            }
+            Ok(Some(param.to_string()))
+        }
+        (None, Some(header)) => Ok(Some(header)),
+        (None, None) => Ok(None),
     }
 }
 

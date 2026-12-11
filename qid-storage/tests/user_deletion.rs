@@ -131,6 +131,7 @@ async fn seed(repo: &impl Repository) {
             used: false,
             created_at: 100,
             session_id: session.map(Into::into),
+            dpop_jkt: None,
         })
         .await
         .unwrap();

@@ -15,6 +15,7 @@ qid-core.workspace = true
 qid-http.workspace = true
 qid-storage.workspace = true
 qid-crypto.workspace = true
+qid-oauth.workspace = true
 qid-observability.workspace = true
 axum.workspace = true
 serde.workspace = true

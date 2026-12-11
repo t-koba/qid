@@ -71,6 +71,31 @@ pub fn extract_dpop_header(headers: &axum::http::HeaderMap) -> QidResult<Option<
     Ok(Some(value.to_owned()))
 }
 
+/// Validate the base64url SHA-256 encoding used for an RFC 9449 `dpop_jkt`.
+///
+/// Requiring the canonical 43-character, unpadded encoding prevents alternate
+/// strings from being persisted for the same key thumbprint.
+pub fn validate_dpop_jkt(jkt: &str) -> QidResult<()> {
+    if jkt.len() != 43 {
+        return Err(QidError::BadRequest {
+            message: "invalid dpop_jkt".to_string(),
+        });
+    }
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(jkt)
+        .map_err(|_| QidError::BadRequest {
+            message: "invalid dpop_jkt".to_string(),
+        })?;
+    if decoded.len() != 32
+        || base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(decoded) != jkt
+    {
+        return Err(QidError::BadRequest {
+            message: "invalid dpop_jkt".to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Extract the raw DPoP proof JWT from a `DPoP` HTTP header value.
 ///
 /// RFC 9449 defines the field value as the proof JWT itself.

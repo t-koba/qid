@@ -56,6 +56,10 @@ pub struct AuthorizationCode {
     /// into the refresh family so logout ends its refresh lineage.
     #[serde(default)]
     pub session_id: Option<String>,
+    /// RFC 9449 section 10 DPoP key thumbprint bound to this code. When set,
+    /// redemption requires a token-endpoint DPoP proof with the same key.
+    #[serde(default)]
+    pub dpop_jkt: Option<String>,
 }
 
 /// A refresh token family.

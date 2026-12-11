@@ -43,7 +43,7 @@ Important validation rules:
 - At least one realm is required.
 - Realm IDs must be URL-safe path segments.
 - OIDC implicit flow and ROPC are rejected.
-- Authorization code flow requires PKCE.
+- Authorization code flow requires PKCE. When OAuth DPoP is enabled, an authorization request may bind its code to a DPoP `dpop_jkt` (direct parameter or PAR `dpop_jkt`/validated `DPoP` proof, §10/§10.1 subset); redemption then requires a token-endpoint DPoP proof with the same key. A missing or mismatched key spends the one-time code and returns generic `invalid_grant`, preserving single-use, PKCE, and client-binding checks. Unbound codes keep existing bearer behavior.
 - Multi-realm issuer URLs must match realm-scoped discovery paths.
 - Metrics cannot bind to all interfaces.
 - Redirect URIs cannot use wildcards or fragments.

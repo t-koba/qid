@@ -54,6 +54,33 @@ pub async fn authorization_code_grant<R: Repository>(
         });
     }
 
+    // RFC 9449 section 10: a DPoP-bound code requires a token-endpoint
+    // proof with the same key. Like a failed PKCE guess, a missing or
+    // mismatched proof spends the code so it cannot be retried with a
+    // different key. Diagnostics stay generic (`invalid_grant` on the wire).
+    if let Some(expected) = auth_code.dpop_jkt.as_deref() {
+        let presented = cnf
+            .and_then(|value| value.get("jkt"))
+            .and_then(|value| value.as_str());
+        let matches = presented.is_some_and(|candidate| {
+            qid_core::util::constant_time_eq(candidate.as_bytes(), expected.as_bytes())
+        });
+        if !matches {
+            let repo = &*state.repo;
+            #[cfg(test)]
+            let repo = tests::ObservedAuthCode(repo);
+            repo.mark_authorization_code_used(&auth_code).await?;
+            if presented.is_none() {
+                return Err(QidError::Unauthorized {
+                    message: "DPoP proof is required for this authorization code".to_string(),
+                });
+            }
+            return Err(QidError::Unauthorized {
+                message: "DPoP proof key does not match authorization code".to_string(),
+            });
+        }
+    }
+
     if !verify_code_verifier(
         auth_code.code_challenge.as_deref(),
         auth_code.code_challenge_method.as_deref(),
@@ -979,6 +1006,7 @@ mod tests {
             used: false,
             created_at: now,
             session_id: None,
+            dpop_jkt: None,
         };
         repo.create_authorization_code(&auth_code).await.unwrap();
 
@@ -1754,6 +1782,7 @@ mod tests {
             used: false,
             created_at: now,
             session_id: Some("code-sess-session".to_string()),
+            dpop_jkt: None,
         })
         .await
         .unwrap();
@@ -1825,6 +1854,7 @@ mod tests {
             used: false,
             created_at: now,
             session_id: None,
+            dpop_jkt: None,
         })
         .await
         .unwrap();

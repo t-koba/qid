@@ -4455,6 +4455,7 @@ dependencies = [
  "qid-core",
  "qid-crypto",
  "qid-http",
+ "qid-oauth",
  "qid-observability",
  "qid-storage",
  "rand 0.8.8",

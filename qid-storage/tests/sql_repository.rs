@@ -2758,6 +2758,7 @@ async fn test_authorization_code_crud() {
         used: false,
         created_at: 1000,
         session_id: None,
+        dpop_jkt: None,
     };
     repo.create_authorization_code(&code)
         .await

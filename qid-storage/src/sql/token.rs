@@ -16,7 +16,7 @@ async fn owned_code(db: &SqlRepository, code: &AuthorizationCode) -> QidResult<A
 impl TokenRepository for SqlRepository {
     async fn create_authorization_code(&self, code: &AuthorizationCode) -> QidResult<()> {
         sqlx::query(
-            "INSERT INTO authorization_codes (code_hash, client_id, user_id, realm_id, redirect_uri, state, nonce, auth_time, acr, amr, code_challenge, code_challenge_method, scopes, resource, authorization_details, expires_at, used, created_at, session_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
+            "INSERT INTO authorization_codes (code_hash, client_id, user_id, realm_id, redirect_uri, state, nonce, auth_time, acr, amr, code_challenge, code_challenge_method, scopes, resource, authorization_details, expires_at, used, created_at, session_id, dpop_jkt) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",
         )
         .bind(&code.code_hash)
         .bind(&code.client_id)
@@ -37,6 +37,7 @@ impl TokenRepository for SqlRepository {
         .bind(code.used as i64)
         .bind(code.created_at as i64)
         .bind(&code.session_id)
+        .bind(&code.dpop_jkt)
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;

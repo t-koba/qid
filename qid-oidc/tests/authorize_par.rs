@@ -3012,6 +3012,7 @@ async fn issue_pairwise_userinfo_tokens(
             used: false,
             created_at,
             session_id: None,
+            dpop_jkt: None,
         })
         .await
         .unwrap();
@@ -4838,4 +4839,354 @@ async fn logout_denies_destination_without_breaking_completion() {
     assert_eq!(state.session_cache_get("sid-denied-callback"), None);
     assert_eq!(captured.load(std::sync::atomic::Ordering::SeqCst), 0);
     server.abort();
+}
+
+// ── RFC 9449 section 10/10.1 DPoP authorization-code binding ────────────
+// Only the behavior below is claimed: direct authorize and PAR accept
+// `dpop_jkt`, PAR additionally validates a `DPoP` proof header, equality is
+// required when both appear, the chosen thumbprint is stored with the
+// one-time code, and redemption requires a matching token-endpoint proof.
+
+fn dpop_bound_jkt() -> String {
+    let (_, jwk) = dpop_test_key();
+    qid_crypto::jwk::jwk_thumbprint(&jwk).unwrap()
+}
+
+fn token_dpop_proof(jti: &str, key: Option<(String, qid_crypto::Jwk)>) -> String {
+    let htu = "https://id.example.com/oauth2/token";
+    dpop_proof(jti, "POST", htu, None, key)
+}
+
+async fn redeem_with_dpop(
+    app: Router,
+    token_path: &str,
+    code: &str,
+    verifier: &str,
+    proof: Option<String>,
+) -> axum::response::Response {
+    let body = format!(
+        "grant_type=authorization_code&client_id=par-client&code={}&redirect_uri={}&code_verifier={verifier}",
+        urlencoding::encode(code),
+        urlencoding::encode("https://app.example.com/callback")
+    );
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(token_path)
+        .header("Content-Type", "application/x-www-form-urlencoded");
+    if let Some(proof) = proof {
+        builder = builder.header("DPoP", proof);
+    }
+    app.oneshot(builder.body(Body::from(body)).unwrap())
+        .await
+        .unwrap()
+}
+
+fn direct_authorize_query(state: &Arc<SharedState<SqlRepository>>, dpop_jkt: &str) -> String {
+    format!(
+        "{}?client_id=par-client&response_type=code&redirect_uri={}&scope=openid&state=s&code_challenge={}&code_challenge_method=S256&dpop_jkt={}",
+        state.paths.authorize,
+        urlencoding::encode("https://app.example.com/callback"),
+        util::sha256_base64url(PKCE_VERIFIER),
+        urlencoding::encode(dpop_jkt),
+    )
+}
+
+async fn login_and_extract_code(app: Router, authorize_url: String) -> String {
+    let challenge = get_uri(app.clone(), authorize_url.clone(), None).await;
+    assert_eq!(challenge.status(), StatusCode::OK);
+    let post_response = post_form(app, authorize_url, LOGIN_FORM).await;
+    assert_eq!(post_response.status(), StatusCode::TEMPORARY_REDIRECT);
+    let location = redirect_location(&post_response);
+    extract_query_param(&location, "code").expect("redirect should include code")
+}
+
+async fn setup_with_dpop() -> (Router, Arc<SharedState<SqlRepository>>) {
+    let mut config = test_helpers::test_config();
+    config.realms[0].protocols.oauth.dpop.enabled = true;
+    setup_with_config(config).await
+}
+
+#[tokio::test]
+async fn direct_authorize_binds_dpop_jkt_and_requires_matching_redemption_proof() {
+    let (app, state) = setup_with_dpop().await;
+    let jkt = dpop_bound_jkt();
+
+    // Bound code records the thumbprint.
+    let code = login_and_extract_code(app.clone(), direct_authorize_query(&state, &jkt)).await;
+    let stored = state
+        .repo
+        .get_authorization_code(&util::sha256_base64url(&code))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.dpop_jkt.as_deref(), Some(jkt.as_str()));
+
+    // Missing proof spends the code and stays generic invalid_grant.
+    let response =
+        redeem_with_dpop(app.clone(), &state.paths.token, &code, PKCE_VERIFIER, None).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = json_body(response).await;
+    assert_eq!(body["error"], "invalid_grant");
+    // The spent code cannot be retried even with the right key.
+    let response = redeem_with_dpop(
+        app.clone(),
+        &state.paths.token,
+        &code,
+        PKCE_VERIFIER,
+        Some(token_dpop_proof("dpop-retry-after-missing", None)),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(response).await["error"], "invalid_grant");
+
+    // Wrong key spends its own code.
+    let wrong_key = generate_es256("dpop-wrong-key").unwrap();
+    let wrong_code =
+        login_and_extract_code(app.clone(), direct_authorize_query(&state, &jkt)).await;
+    let response = redeem_with_dpop(
+        app.clone(),
+        &state.paths.token,
+        &wrong_code,
+        PKCE_VERIFIER,
+        Some(token_dpop_proof(
+            "dpop-wrong-key-proof",
+            Some((wrong_key.private_pem, wrong_key.public_jwk)),
+        )),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(response).await["error"], "invalid_grant");
+
+    // Matching key redeems and binds cnf.jkt on the issued tokens.
+    let good_code = login_and_extract_code(app.clone(), direct_authorize_query(&state, &jkt)).await;
+    let response = redeem_with_dpop(
+        app.clone(),
+        &state.paths.token,
+        &good_code,
+        PKCE_VERIFIER,
+        Some(token_dpop_proof("dpop-matching-proof", None)),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["token_type"], "DPoP");
+    let claims = state
+        .signer
+        .decode_signature_only(body["access_token"].as_str().unwrap())
+        .unwrap()
+        .claims;
+    assert_eq!(claims.extra["cnf"]["jkt"], jkt);
+}
+
+#[tokio::test]
+async fn direct_authorize_rejects_dpop_jkt_when_dpop_is_disabled() {
+    let mut config = test_helpers::test_config();
+    config.realms[0].protocols.oauth.dpop.enabled = false;
+    let (app, state) = setup_with_config(config).await;
+    let query = direct_authorize_query(&state, &dpop_bound_jkt());
+    let response = get_uri(app, query, None).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn signed_request_object_dpop_jkt_binds_authorization_code() {
+    let (app, state) = setup_with_dpop().await;
+    let jkt = dpop_bound_jkt();
+    let mut extra = HashMap::new();
+    extra.insert("client_id".to_string(), serde_json::json!("par-client"));
+    extra.insert("response_type".to_string(), serde_json::json!("code"));
+    extra.insert(
+        "redirect_uri".to_string(),
+        serde_json::json!("https://app.example.com/callback"),
+    );
+    extra.insert("scope".to_string(), serde_json::json!("openid"));
+    extra.insert(
+        "code_challenge".to_string(),
+        serde_json::json!(util::sha256_base64url(PKCE_VERIFIER)),
+    );
+    extra.insert(
+        "code_challenge_method".to_string(),
+        serde_json::json!("S256"),
+    );
+    extra.insert("dpop_jkt".to_string(), serde_json::json!(jkt));
+    let request_object = signed_request_object(&state, "dpop-jar-jkt", "dpop-jar-key", extra).await;
+    let authorize_url = format!(
+        "{}?request={}",
+        state.paths.authorize,
+        urlencoding::encode(&request_object)
+    );
+    let code = login_and_extract_code(app.clone(), authorize_url).await;
+    let stored = state
+        .repo
+        .get_authorization_code(&util::sha256_base64url(&code))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.dpop_jkt.as_deref(), Some(jkt.as_str()));
+    let response = redeem_with_dpop(
+        app,
+        &state.paths.token,
+        &code,
+        PKCE_VERIFIER,
+        Some(token_dpop_proof("dpop-jar-redeem", None)),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["token_type"], "DPoP");
+}
+
+#[tokio::test]
+async fn signed_request_object_rejects_non_string_dpop_jkt() {
+    let (app, state) = setup_with_dpop().await;
+    let mut extra = HashMap::new();
+    extra.insert("client_id".to_string(), serde_json::json!("par-client"));
+    extra.insert("response_type".to_string(), serde_json::json!("code"));
+    extra.insert(
+        "redirect_uri".to_string(),
+        serde_json::json!("https://app.example.com/callback"),
+    );
+    extra.insert("dpop_jkt".to_string(), serde_json::json!(32));
+    let request_object = signed_request_object(
+        &state,
+        "dpop-jar-invalid-jkt",
+        "dpop-jar-invalid-key",
+        extra,
+    )
+    .await;
+    let response = get_uri(
+        app,
+        format!(
+            "{}?request={}",
+            state.paths.authorize,
+            urlencoding::encode(&request_object)
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn direct_authorize_rejects_invalid_dpop_jkt() {
+    let (app, state) = setup_with_dpop().await;
+    let query = direct_authorize_query(&state, "not-a-thumbprint");
+    let challenge = get_uri(app.clone(), query.clone(), None).await;
+    assert_eq!(challenge.status(), StatusCode::BAD_REQUEST);
+    let post_response = post_form(app, query, LOGIN_FORM).await;
+    assert_eq!(post_response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn unbound_code_stays_redeemable_without_dpop() {
+    // No dpop_jkt on the request means no binding: the existing bearer
+    // behavior is preserved and no proof is required.
+    let (app, state) = setup_with_dpop().await;
+    let query = format!(
+        "{}?client_id=par-client&response_type=code&redirect_uri={}&scope=openid&state=s&code_challenge={}&code_challenge_method=S256",
+        state.paths.authorize,
+        urlencoding::encode("https://app.example.com/callback"),
+        util::sha256_base64url(PKCE_VERIFIER),
+    );
+    let code = login_and_extract_code(app.clone(), query).await;
+    let stored = state
+        .repo
+        .get_authorization_code(&util::sha256_base64url(&code))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.dpop_jkt, None);
+    let body = redeem_code(app, state.paths.token.clone(), &code, PKCE_VERIFIER).await;
+    assert!(body["access_token"].is_string());
+    assert_eq!(body["token_type"], "Bearer");
+}
+
+#[tokio::test]
+async fn par_pushed_dpop_jkt_binds_the_issued_code() {
+    let (app, state) = setup_with_dpop().await;
+    let jkt = dpop_bound_jkt();
+    let request_uri = "urn:ietf:params:oauth:request_uri:dpop-par-jkt";
+    store_par_request(
+        &state,
+        request_uri,
+        serde_json::json!({
+            "client_id": "par-client",
+            "response_type": "code",
+            "redirect_uri": "https://app.example.com/callback",
+            "scope": "openid",
+            "state": "par-dpop",
+            "code_challenge": util::sha256_base64url(PKCE_VERIFIER),
+            "code_challenge_method": "S256",
+            "dpop_jkt": jkt,
+        }),
+    )
+    .await;
+    let authorize_url = format!(
+        "{}?request_uri={}",
+        state.paths.authorize,
+        urlencoding::encode(request_uri)
+    );
+    let code = login_and_extract_code(app.clone(), authorize_url).await;
+    let stored = state
+        .repo
+        .get_authorization_code(&util::sha256_base64url(&code))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.dpop_jkt.as_deref(), Some(jkt.as_str()));
+    // Matching proof redeems; replay of the same request_uri stays rejected.
+    let response = redeem_with_dpop(
+        app.clone(),
+        &state.paths.token,
+        &code,
+        PKCE_VERIFIER,
+        Some(token_dpop_proof("dpop-par-redeem", None)),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["token_type"], "DPoP");
+    let replay = get_uri(
+        app,
+        format!(
+            "{}?request_uri={}",
+            state.paths.authorize,
+            urlencoding::encode(request_uri)
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn authorize_with_request_uri_rejects_conflicting_dpop_jkt() {
+    let (app, state) = setup_with_dpop().await;
+    let jkt = dpop_bound_jkt();
+    let other =
+        qid_crypto::jwk::jwk_thumbprint(&generate_es256("dpop-other").unwrap().public_jwk).unwrap();
+    assert_ne!(jkt, other);
+    let request_uri = "urn:ietf:params:oauth:request_uri:dpop-conflict";
+    store_par_request(
+        &state,
+        request_uri,
+        serde_json::json!({
+            "client_id": "par-client",
+            "response_type": "code",
+            "redirect_uri": "https://app.example.com/callback",
+            "scope": "openid",
+            "code_challenge": util::sha256_base64url(PKCE_VERIFIER),
+            "code_challenge_method": "S256",
+            "dpop_jkt": jkt,
+        }),
+    )
+    .await;
+    let conflicting = format!(
+        "{}?request_uri={}&client_id=par-client&dpop_jkt={}",
+        state.paths.authorize,
+        urlencoding::encode(request_uri),
+        urlencoding::encode(&other),
+    );
+    let challenge = get_uri(app.clone(), conflicting.clone(), None).await;
+    assert_eq!(challenge.status(), StatusCode::BAD_REQUEST);
+    let post_response = post_form(app, conflicting, LOGIN_FORM).await;
+    assert_eq!(post_response.status(), StatusCode::BAD_REQUEST);
 }

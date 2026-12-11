@@ -101,6 +101,7 @@ async fn authorization_code_grant_observes_validated_owner_and_rejects_stale_wri
             used: false,
             created_at: now,
             session_id: None,
+            dpop_jkt: None,
         };
         repo.create_authorization_code(&expected).await.unwrap();
         AUTH_CODE_PROBE.with(|probe| {
@@ -198,6 +199,7 @@ async fn failed_verifier_spends_the_authorization_code() {
         used: false,
         created_at: now,
         session_id: None,
+        dpop_jkt: None,
     };
     repo.create_authorization_code(&auth_code).await.unwrap();
 

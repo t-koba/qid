@@ -63,6 +63,11 @@ struct AuthorizeParameters {
     max_age: Option<u64>,
     acr_values: Option<String>,
     claims: Option<String>,
+    /// RFC 9449 section 10 key thumbprint bound to the code issued for this
+    /// request. Direct authorize carries it as `dpop_jkt`; PAR may also
+    /// derive it from a validated DPoP proof header.
+    #[serde(default)]
+    dpop_jkt: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -503,6 +508,7 @@ async fn resolve_authorize_request<R: Repository>(
         claims: req.claims.clone(),
         dpop_proof: None,
         dpop_apv: None,
+        dpop_jkt: req.dpop_jkt.clone(),
     };
 
     // The client of the request is resolved once. A request object names
@@ -616,6 +622,7 @@ async fn resolve_authorize_request<R: Repository>(
     merge_optional_authorize_param(&mut merged.acr_values, par_params.acr_values, "acr_values")?;
     merge_claims_param(&mut merged.claims, par_params.claims)?;
     merge_max_age_param(&mut merged.max_age, par_params.max_age)?;
+    merge_optional_authorize_param(&mut merged.dpop_jkt, par_params.dpop_jkt, "dpop_jkt")?;
 
     if merged.client_id != par.client_id {
         return Err(unauthorized("request_uri client mismatch"));
@@ -747,6 +754,16 @@ async fn merge_request_object<R: Repository>(
         &mut merged.claims,
         payload.get("claims").map(|value| value.to_string()),
     )?;
+    let request_dpop_jkt = match payload.get("dpop_jkt") {
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| bad_request("request object dpop_jkt must be a string"))?
+                .to_string(),
+        ),
+        None => None,
+    };
+    merge_optional_authorize_param(&mut merged.dpop_jkt, request_dpop_jkt, "dpop_jkt")?;
     Ok(client)
 }
 
@@ -1151,6 +1168,12 @@ fn validate_authorize_request<R: Repository>(
     if let Some(details) = &req.authorization_details {
         qid_core::oauth::validate_authorization_details(details)?;
     }
+    if let Some(jkt) = req.dpop_jkt.as_deref() {
+        qid_oauth::dpop::validate_dpop_jkt(jkt)?;
+        if !oauth.dpop.enabled {
+            return Err(bad_request("DPoP is disabled for client realm"));
+        }
+    }
 
     Ok(())
 }
@@ -1251,6 +1274,7 @@ async fn issue_authorization_code<R: Repository>(
         used: false,
         created_at: qid_core::util::now_seconds(),
         session_id: auth_result.session_id.clone(),
+        dpop_jkt: req.dpop_jkt.clone(),
     };
 
     state.repo.create_authorization_code(&auth_code).await?;

@@ -491,6 +491,7 @@ async fn create_user_with_code(
             used: false,
             created_at: util::now_seconds(),
             session_id: None,
+            dpop_jkt: None,
         })
         .await
         .unwrap();
@@ -3777,6 +3778,7 @@ async fn revocation_can_revoke_refresh_token_family() {
         used: false,
         created_at: util::now_seconds(),
         session_id: None,
+        dpop_jkt: None,
     };
     state
         .repo
@@ -4092,6 +4094,7 @@ async fn authorization_code_grant_succeeds() {
         used: false,
         created_at: util::now_seconds(),
         session_id: None,
+        dpop_jkt: None,
     };
     state
         .repo
@@ -4213,6 +4216,7 @@ async fn authorization_code_grant_wrong_verifier_fails() {
         used: false,
         created_at: util::now_seconds(),
         session_id: None,
+        dpop_jkt: None,
     };
     state
         .repo
@@ -6588,6 +6592,7 @@ async fn authorization_code_used_twice_fails() {
         used: false,
         created_at: util::now_seconds(),
         session_id: None,
+        dpop_jkt: None,
     };
     state
         .repo
@@ -6649,6 +6654,7 @@ async fn authorization_code_expired_fails() {
         used: false,
         created_at: util::now_seconds() - 3600,
         session_id: None,
+        dpop_jkt: None,
     };
     state
         .repo
@@ -9428,6 +9434,7 @@ async fn redeem_pairwise_code(
             used: false,
             created_at: util::now_seconds(),
             session_id: None,
+            dpop_jkt: None,
         })
         .await
         .unwrap();

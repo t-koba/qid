@@ -139,6 +139,7 @@ async fn file_authorization_code_single_use() {
         used: false,
         created_at: now,
         session_id: None,
+        dpop_jkt: None,
     };
     repo.create_authorization_code(&code).await.unwrap();
     let loaded = repo

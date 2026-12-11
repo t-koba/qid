@@ -6654,6 +6654,7 @@ where
             used: false,
             created_at: 100,
             session_id: None,
+            dpop_jkt: None,
         }
     }
     fn device(

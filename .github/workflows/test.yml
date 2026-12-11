@@ -392,7 +392,7 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --workspace --all-targets --all-features --locked
-      - name: Verify Redis counter-pair Lua paths
+      - name: Verify Redis atomic Lua paths
         env:
           QID_TEST_REDIS_URL: redis://localhost:6379/
           RUSTFLAGS: "-D warnings"
@@ -402,6 +402,10 @@ jobs:
           bash ./scripts/check-rust-test-selection.sh "$test_name" \
             -p qid-core --all-features --locked --test redis_counter_pair "$test_name"
           cargo test -p qid-core --all-features --locked --test redis_counter_pair "$test_name" -- --ignored --exact --nocapture
+          test_name=redis_take_and_replace_lua_paths
+          bash ./scripts/check-rust-test-selection.sh "$test_name" \
+            -p qid-core --all-features --locked --test redis_take_replace "$test_name"
+          cargo test -p qid-core --all-features --locked --test redis_take_replace "$test_name" -- --ignored --exact --nocapture
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'

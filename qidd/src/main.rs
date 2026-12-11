@@ -102,6 +102,23 @@ impl SharedCache for PrefixedSharedCache {
         self.inner.take(&self.key(key))
     }
 
+    fn take_and_replace_if_matches(
+        &self,
+        take_key: &str,
+        match_key: &str,
+        expected_match_value: &[u8],
+        replacement_value: Vec<u8>,
+        replacement_ttl_seconds: u64,
+    ) -> QidResult<bool> {
+        self.inner.take_and_replace_if_matches(
+            &self.key(take_key),
+            &self.key(match_key),
+            expected_match_value,
+            replacement_value,
+            replacement_ttl_seconds,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn reserve_counter_pair(
         &self,

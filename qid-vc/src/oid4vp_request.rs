@@ -1,16 +1,21 @@
 //! Opt-in OID4VP verifier request initiation and `request_uri` retrieval.
 //!
 //! The authenticated `POST /vc/v1/verifier/request` endpoint binds the
-//! bearer token's realm, requires only the realm's configured verifier
+//! bearer token's realm and requester identity (`realm_id`, OAuth
+//! `client_id`, `user_id`), requires only the realm's configured verifier
 //! request audience (preserving sender-constrained checks), builds a signed
 //! request object from the fixed realm config with fresh `state`/`nonce`,
-//! parks it with the committed atomic session helper, and returns a
-//! no-store HTTPS `request_uri`. The public
+//! parks it with the committed atomic session helper alongside a pending
+//! result record sharing the session TTL, and returns a no-store HTTPS
+//! `request_uri` plus the `state` for easy correlation. Result creation
+//! shares the session fate: if the pending record cannot be parked, the
+//! session is removed and no `request_uri` is returned. The public
 //! `GET /vc/v1/verifier/request/:state` endpoint checks the stored
 //! session's realm binding against the enabled verifier config and serves
 //! only the stored request object with `application/oauth-authz-req+jwt`
 //! and no-store headers via non-consuming `peek_oid4vp_session`. No
-//! `direct_post` response parsing or claims results happen here.
+//! `direct_post` response parsing happens here; verified claims are read
+//! later through the authenticated result route, never from this endpoint.
 
 use axum::{
     Json,
@@ -26,7 +31,10 @@ use qid_storage::prelude::*;
 use std::sync::Arc;
 
 use crate::oid4vp::{OID4VP_REQUEST_OBJECT_TYP, Oid4VpRequestParams, build_oid4vp_request_object};
-use crate::oid4vp_session::{NewOid4VpSession, create_oid4vp_session, peek_oid4vp_session};
+use crate::oid4vp_result::{NewOid4VpResult, create_pending_oid4vp_result};
+use crate::oid4vp_session::{
+    NewOid4VpSession, create_oid4vp_session, delete_oid4vp_session, peek_oid4vp_session,
+};
 use crate::{bearer_token, error_response, require_target_audience};
 
 fn missing_or_used() -> QidError {
@@ -47,21 +55,22 @@ fn bad_request(message: impl Into<String>) -> QidError {
     }
 }
 
-/// Authenticated request initiation: bearer realm binding, request-audience
-/// gate, sender-constraint enforcement, signed request object, atomic
-/// session park, no-store `request_uri` response.
+/// Authenticated request initiation: bearer realm and requester binding,
+/// request-audience gate, sender-constraint enforcement, signed request
+/// object, atomic session plus pending-result park, no-store
+/// `request_uri` and `state` response.
 pub(crate) async fn request_initiation_endpoint<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     headers: HeaderMap,
 ) -> Response {
     match initiate_request(&state, &headers).await {
-        Ok(request_uri) => (
+        Ok((request_uri, state_token)) => (
             StatusCode::OK,
             [
                 (header::CACHE_CONTROL, "no-store"),
                 (header::PRAGMA, "no-cache"),
             ],
-            Json(serde_json::json!({ "request_uri": request_uri })),
+            Json(serde_json::json!({ "request_uri": request_uri, "state": state_token })),
         )
             .into_response(),
         Err(error) => error_response(error),
@@ -71,7 +80,7 @@ pub(crate) async fn request_initiation_endpoint<R: Repository>(
 async fn initiate_request<R: Repository>(
     state: &Arc<SharedState<R>>,
     headers: &HeaderMap,
-) -> QidResult<String> {
+) -> QidResult<(String, String)> {
     let token = bearer_token(headers)?;
     let decoded = qid_oauth::endpoints::decode_access_token(state.as_ref(), token)
         .await
@@ -143,6 +152,9 @@ async fn initiate_request<R: Repository>(
         issuer: trusted_issuer.as_str(),
         vct: vct.as_str(),
         client_id: client_id.as_str(),
+        requester_client_id: &decoded.client_id,
+        requester_user_id: &decoded.user_id,
+        exp,
         requested_claims: requested_claims.as_slice(),
     };
     let tokens = create_oid4vp_session(
@@ -167,10 +179,33 @@ async fn initiate_request<R: Repository>(
             )
         },
     )?;
-    Ok(format!(
-        "{}/{}",
-        request_uri_base.trim_end_matches('/'),
-        tokens.state
+    let result_params = NewOid4VpResult {
+        realm_id: &decoded.realm_id,
+        requester_client_id: &decoded.client_id,
+        requester_user_id: &decoded.user_id,
+        requested_claims: requested_claims.as_slice(),
+        exp,
+    };
+    if exp <= qid_core::util::now_seconds() {
+        delete_oid4vp_session(state.shared_cache.as_ref(), &tokens.state);
+        return Err(bad_request("VC verifier session expired during creation"));
+    }
+    if let Err(error) = create_pending_oid4vp_result(
+        state.shared_cache.as_ref(),
+        &tokens.state,
+        &result_params,
+        ttl,
+    ) {
+        delete_oid4vp_session(state.shared_cache.as_ref(), &tokens.state);
+        return Err(error);
+    }
+    Ok((
+        format!(
+            "{}/{}",
+            request_uri_base.trim_end_matches('/'),
+            tokens.state
+        ),
+        tokens.state,
     ))
 }
 
@@ -204,6 +239,17 @@ fn serve_request_object<R: Repository>(
 ) -> QidResult<String> {
     let session = peek_oid4vp_session(state.shared_cache.as_ref(), state_param)
         .map_err(|_| missing_or_used())?;
+    if session.exp <= qid_core::util::now_seconds()
+        || !crate::oid4vp_result::has_pending_oid4vp_result(
+            state.shared_cache.as_ref(),
+            state_param,
+            &session,
+        )
+    {
+        // A finalized, missing or mismatched result means this request cannot
+        // complete; do not serve a request object that could not be committed.
+        return Err(missing_or_used());
+    }
     let realm_config = state
         .config
         .realms

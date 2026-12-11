@@ -314,6 +314,8 @@ async fn request_init_issues_signed_request_and_binds_session() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let request_uri = json["request_uri"].as_str().unwrap();
     let state_token = state_from_request_uri(request_uri);
+    // The initiation response exposes the state alongside the request URI.
+    assert_eq!(json["state"].as_str().unwrap(), state_token);
 
     // The session is bound to the token realm with the configured trust.
     let session = peek_oid4vp_session(state.shared_cache.as_ref(), &state_token).unwrap();
@@ -321,6 +323,9 @@ async fn request_init_issues_signed_request_and_binds_session() {
     assert_eq!(session.issuer, "https://id.example.com/realms/issuer");
     assert_eq!(session.vct, VCT);
     assert_eq!(session.client_id, CLIENT_ID);
+    assert_eq!(session.requester_client_id, "verifier-client");
+    assert_eq!(session.requester_user_id, verifier_user.id);
+    assert!(session.exp > qid_core::util::now_seconds());
     assert_eq!(session.requested_claims, vec!["email".to_string()]);
 
     // The stored request object carries the fixed config and fresh tokens.
@@ -348,6 +353,7 @@ async fn request_init_issues_signed_request_and_binds_session() {
     let iat = payload["iat"].as_u64().unwrap();
     let exp = payload["exp"].as_u64().unwrap();
     assert_eq!(exp - iat, 600);
+    assert_eq!(session.exp, exp);
 
     db.close().await;
 }
@@ -476,6 +482,9 @@ async fn session_realm_binding_is_enforced() {
             issuer: "https://id.example.com/realms/issuer",
             vct: VCT,
             client_id: CLIENT_ID,
+            requester_client_id: "verifier-client",
+            requester_user_id: "verifier-user",
+            exp: 9_999_999_999,
             requested_claims: &["email".to_string()],
         },
         600,

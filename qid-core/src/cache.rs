@@ -53,6 +53,31 @@ pub trait SharedCache: Send + Sync {
     /// Expired entries behave as absent. No success path may rely on a split
     /// `get` followed by `delete`.
     fn take(&self, key: &str) -> Option<Vec<u8>>;
+    /// Atomically consume `take_key` while replacing `match_key`.
+    ///
+    /// When the distinct `take_key` and `match_key` hold live values, and the
+    /// match value exactly equals `expected_match_value`, the match entry is
+    /// replaced with `replacement_value` using `replacement_ttl_seconds` and
+    /// `take_key` is consumed, returning `Ok(true)`. Otherwise nothing changes
+    /// and `Ok(false)` returns, so concurrent winners and replays never
+    /// overwrite a finalized record. A zero replacement TTL is immediately
+    /// expired, mirroring [`SharedCache::set`]. Backends must write the
+    /// replacement before consuming `take_key`: an error before commit leaves
+    /// both values unchanged, while a lost reply may mean the operation
+    /// committed. The result must never be left pending after its take key is
+    /// consumed.
+    fn take_and_replace_if_matches(
+        &self,
+        _take_key: &str,
+        _match_key: &str,
+        _expected_match_value: &[u8],
+        _replacement_value: Vec<u8>,
+        _replacement_ttl_seconds: u64,
+    ) -> QidResult<bool> {
+        Err(QidError::Internal {
+            message: "shared cache atomic replace is not supported by this backend".to_string(),
+        })
+    }
     /// Atomically reserve one admission on two fixed-window counters.
     ///
     /// Cache TTL is authoritative: a missing or expired key (per the
@@ -453,6 +478,59 @@ impl SharedCache for MemoryCache {
         value
     }
 
+    fn take_and_replace_if_matches(
+        &self,
+        take_key: &str,
+        match_key: &str,
+        expected_match_value: &[u8],
+        replacement_value: Vec<u8>,
+        replacement_ttl_seconds: u64,
+    ) -> QidResult<bool> {
+        if take_key == match_key {
+            return Err(QidError::Internal {
+                message: "memory cache atomic replace keys must differ".to_string(),
+            });
+        }
+        let now = Instant::now();
+        let expires_at = now
+            .checked_add(Duration::from_secs(replacement_ttl_seconds))
+            .ok_or_else(|| QidError::Internal {
+                message: "memory cache TTL exceeds the monotonic clock range".to_string(),
+            })?;
+        let mut store = self.store.lock().map_err(|error| QidError::Internal {
+            message: format!("memory cache lock poisoned: {error}"),
+        })?;
+        let previous = store.next_expiration();
+        store.remove_expired(now);
+        let take_live = store.entries.contains_key(take_key);
+        let matches = store
+            .entries
+            .get(match_key)
+            .is_some_and(|entry| entry.value.as_slice() == expected_match_value);
+        if !take_live || !matches {
+            self.update_deadline_if_changed(&store, previous);
+            return Ok(false);
+        }
+        if replacement_ttl_seconds == 0 {
+            // Zero TTL is immediately expired, mirroring `set` with zero:
+            // the match entry becomes absent while the take entry is still
+            // consumed, and the commit reports success.
+            store.remove(match_key);
+            store.remove(take_key);
+        } else {
+            store.insert(
+                match_key.to_string(),
+                CacheEntry {
+                    value: replacement_value,
+                    expires_at,
+                },
+            );
+            store.remove(take_key);
+        }
+        self.update_deadline_if_changed(&store, previous);
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn reserve_counter_pair(
         &self,
@@ -835,6 +913,63 @@ pub mod redis_cache {
             .invoke::<Option<Vec<u8>>>(&mut *conn)
             .ok()
             .flatten()
+        }
+
+        fn take_and_replace_if_matches(
+            &self,
+            take_key: &str,
+            match_key: &str,
+            expected_match_value: &[u8],
+            replacement_value: Vec<u8>,
+            replacement_ttl_seconds: u64,
+        ) -> crate::error::QidResult<bool> {
+            if take_key == match_key {
+                return Err(crate::error::QidError::Internal {
+                    message: "redis cache atomic replace keys must differ".to_string(),
+                });
+            }
+            let mut conn = self
+                .conn
+                .lock()
+                .map_err(|e| crate::error::QidError::Internal {
+                    message: format!("redis cache lock poisoned: {e}"),
+                })?;
+            // Result write precedes session consumption so a write failure
+            // cannot burn the session. The script is atomic: no other client
+            // interleaves between the match check and the two writes.
+            let script = redis::Script::new(
+                r#"
+local take_val = redis.call('GET', KEYS[1])
+if take_val == false then return 0 end
+local match_val = redis.call('GET', KEYS[2])
+if match_val == false then return 0 end
+if match_val ~= ARGV[1] then return 0 end
+if ARGV[3] == '0' then
+  redis.call('DEL', KEYS[2])
+else
+  redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+end
+redis.call('DEL', KEYS[1])
+return 1
+"#,
+            );
+            let committed: i64 = script
+                .key(take_key)
+                .key(match_key)
+                .arg(expected_match_value)
+                .arg(replacement_value)
+                .arg(replacement_ttl_seconds)
+                .invoke(&mut *conn)
+                .map_err(|e| crate::error::QidError::Internal {
+                    message: format!("redis cache atomic replace failed: {e}"),
+                })?;
+            match committed {
+                1 => Ok(true),
+                0 => Ok(false),
+                _ => Err(crate::error::QidError::Internal {
+                    message: "redis cache atomic replace returned an unexpected reply".to_string(),
+                }),
+            }
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1964,5 +2099,152 @@ mod tests {
                 .expect("reservation")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn take_and_replace_commits_only_on_exact_pending() {
+        let cache = MemoryCache::new();
+        cache.set("take", b"session".to_vec(), 60).unwrap();
+        cache.set("match", b"pending".to_vec(), 60).unwrap();
+        assert!(
+            cache
+                .take_and_replace_if_matches("take", "match", b"pending", b"final".to_vec(), 60)
+                .unwrap(),
+            "exact pending must commit"
+        );
+        assert_eq!(cache.get("take"), None);
+        assert_eq!(cache.get("match"), Some(b"final".to_vec()));
+        // Replay cannot overwrite the finalized record.
+        cache.set("take", b"session".to_vec(), 60).unwrap();
+        assert!(
+            !cache
+                .take_and_replace_if_matches("take", "match", b"pending", b"evil".to_vec(), 60)
+                .unwrap()
+        );
+        assert_eq!(cache.get("match"), Some(b"final".to_vec()));
+        assert_eq!(cache.get("take"), Some(b"session".to_vec()));
+    }
+
+    #[test]
+    fn take_and_replace_mismatch_leaves_both_unchanged() {
+        let cache = MemoryCache::new();
+        cache.set("take", b"session".to_vec(), 60).unwrap();
+        cache.set("match", b"pending".to_vec(), 60).unwrap();
+        // Wrong expected bytes leave both keys live.
+        assert!(
+            !cache
+                .take_and_replace_if_matches("take", "match", b"other", b"final".to_vec(), 60)
+                .unwrap()
+        );
+        assert_eq!(cache.get("take"), Some(b"session".to_vec()));
+        assert_eq!(cache.get("match"), Some(b"pending".to_vec()));
+        // Missing take key commits nothing.
+        assert!(
+            !cache
+                .take_and_replace_if_matches("missing", "match", b"pending", b"final".to_vec(), 60)
+                .unwrap()
+        );
+        assert_eq!(cache.get("match"), Some(b"pending".to_vec()));
+        // Missing match key consumes nothing.
+        assert!(
+            !cache
+                .take_and_replace_if_matches("take", "absent", b"pending", b"final".to_vec(), 60)
+                .unwrap()
+        );
+        assert_eq!(cache.get("take"), Some(b"session".to_vec()));
+        // Aliased keys have ambiguous consume/replace semantics and fail closed.
+        assert!(
+            cache
+                .take_and_replace_if_matches("take", "take", b"session", b"final".to_vec(), 60)
+                .is_err()
+        );
+        assert_eq!(cache.get("take"), Some(b"session".to_vec()));
+    }
+
+    #[test]
+    fn take_and_replace_zero_ttl_consumes_and_expires() {
+        let cache = MemoryCache::new();
+        cache.set("take", b"session".to_vec(), 60).unwrap();
+        cache.set("match", b"pending".to_vec(), 60).unwrap();
+        assert!(
+            cache
+                .take_and_replace_if_matches("take", "match", b"pending", b"final".to_vec(), 0)
+                .unwrap(),
+            "zero TTL still reports the commit"
+        );
+        assert_eq!(cache.get("take"), None);
+        assert_eq!(
+            cache.get("match"),
+            None,
+            "zero TTL stays immediately expired"
+        );
+    }
+
+    #[test]
+    fn take_and_replace_rejects_unrepresentable_ttl_without_mutation() {
+        let cache = MemoryCache::new();
+        cache.set("take", b"session".to_vec(), 60).unwrap();
+        cache.set("match", b"pending".to_vec(), 60).unwrap();
+        assert!(
+            cache
+                .take_and_replace_if_matches(
+                    "take",
+                    "match",
+                    b"pending",
+                    b"final".to_vec(),
+                    u64::MAX
+                )
+                .is_err()
+        );
+        assert_eq!(cache.get("take"), Some(b"session".to_vec()));
+        assert_eq!(cache.get("match"), Some(b"pending".to_vec()));
+        assert!(
+            cache
+                .take_and_replace_if_matches("take", "match", b"pending", b"final".to_vec(), 60)
+                .unwrap(),
+            "overflow must not poison the cache"
+        );
+    }
+
+    #[test]
+    fn take_and_replace_concurrent_single_winner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = Arc::new(MemoryCache::new());
+        cache.set("take", b"session".to_vec(), 60).unwrap();
+        cache.set("match", b"pending".to_vec(), 60).unwrap();
+        let wins = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let cache = Arc::clone(&cache);
+                let wins = Arc::clone(&wins);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    if cache
+                        .take_and_replace_if_matches(
+                            "take",
+                            "match",
+                            b"pending",
+                            b"final".to_vec(),
+                            60,
+                        )
+                        .unwrap()
+                    {
+                        wins.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("atomic worker panicked");
+        }
+        assert_eq!(
+            wins.load(Ordering::SeqCst),
+            1,
+            "exactly one commit must win"
+        );
+        assert_eq!(cache.get("take"), None);
+        assert_eq!(cache.get("match"), Some(b"final".to_vec()));
     }
 }

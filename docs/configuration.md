@@ -1058,11 +1058,15 @@ before acting on a result; see the [HTTP API contract](http-api.md#presentation-
 `realms[].protocols.vc.verifier` is disabled by default. When `enabled: true`,
 `POST /vc/v1/verifier/request` binds the bearer token's realm, requires only
 the configured `request_audience` (sender-constrained checks still apply), and
-returns a no-store HTTPS `request_uri`; `GET /vc/v1/verifier/request/:state`
-serves the stored request object (`application/oauth-authz-req+jwt`, no-store)
-without consuming it. The request object is built from the fixed realm config
+returns a no-store HTTPS `request_uri` plus the request `state`; `GET
+/vc/v1/verifier/request/:state` serves the stored request object
+(`application/oauth-authz-req+jwt`, no-store) without consuming it while its
+paired result remains pending. The result is bound to the initiating
+`realm_id`, OAuth `client_id` and `user_id`. The
+request object is built from the fixed realm config
 (`x509_san_dns` `client_id`, dedicated `other:vc_verifier` `verifier_key_ref`
-plus `x5c` chain, trusted `issuer_realm_id`, `vct`, explicit `requested_claims`
+plus `x5c` chain whose leaf key matches the active request signer, trusted
+`issuer_realm_id`, `vct`, explicit `requested_claims`
 subset of `sub`/`email`/`name`, `client_metadata` with `dc+sd-jwt`
 `sd-jwt_alg_values`/`kb-jwt_alg_values`, HTTPS `request_uri_base` and
 `response_uri`, positive `session_ttl_seconds`, separate `request_audience`,
@@ -1073,19 +1077,27 @@ or arbitrary upper bounds for these policy values; client metadata selects a
 nonempty subset of the implemented `ES256`, `EdDSA`, and `RS256` algorithms.
 The trusted issuer realm must have its dedicated VC issuer keyring, and `vct`
 must match qid's configured `dc+sd-jwt` Type Metadata URL. `POST
-/vc/v1/verifier/response` consumes the `direct_post` wallet response as the
+/vc/v1/verifier/response` accepts the `direct_post` wallet response as the
 final-profile form (`state` plus a `vp_token` object whose configured DCQL
-query id maps to an array containing exactly one presentation): it atomically
-consumes the session once, then re-checks the stored session against verifier
+query id maps to an array containing exactly one presentation). It reads a
+non-consuming session snapshot, re-checks the stored session against verifier
 config, resolves the trusted issuer key and persistent status record, and
-verifies the presentation with the
-session audience/nonce and the configured freshness policy. Success returns
-only the requested verified claims with no-store headers; there is no
-redirect. Malformed or extra results, unknown status, replay, missing claims,
-and invalid proofs fail closed. The tested subset is initiation, signed
-request claims/headers, session binding, retrieval, non-consumption, expiry,
-response consumption, selective claims results, and fail-closed
-malformed/mismatched state.
+verifies the presentation with the session audience/nonce and configured
+freshness policy. It then atomically commits the final outcome only if the
+session and exact pending result remain live; cache errors before commit leave
+the transaction retryable, and replays cannot overwrite the result. The
+verified or failed result TTL never exceeds the original request `exp`. Success returns
+only a small status to the wallet; the authenticated requester retrieves the
+requested verified claims from `GET /vc/v1/verifier/result/:state` using the
+same request audience and sender-constraint checks. Polling is non-consuming
+for retry, while wallet response processing stays atomic and single-use.
+Pending, verified and failed outcomes expire no later than the original
+request `exp`; result responses use no-store headers and disclose no claims
+to the wallet or another requester. Malformed or extra results, unknown
+status, replay, missing claims, and invalid proofs fail closed. The tested
+subset is initiation, signed request claims/headers, session binding,
+request/result retrieval, non-consumption, expiry, response consumption,
+selective claims results, and fail-closed malformed/mismatched state.
 
 ### Inbound HR webhook bindings
 

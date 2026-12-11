@@ -1660,7 +1660,10 @@ requiring an admin API session.
 | `GET` | `/vc/v1/status/:credential_id` | Public credential status: revocation and expiry only, no subject or revocation details. |
 | `POST` | `/vc/v1/status/:credential_id/revoke` | Revoke credential status (holder-only). |
 | `POST` | `/vc/v1/presentation/verify` | Verify presentation. |
-| `POST` | `/vc/v1/verifier/response`, `/vc/v1/verifier/response/` | OID4VP `direct_post` wallet response. |
+| `POST` | `/vc/v1/verifier/request`, `/vc/v1/verifier/request/` | OID4VP verifier request initiation (authenticated; returns `request_uri` and `state`). |
+| `GET` | `/vc/v1/verifier/request/:state` | OID4VP verifier request object (public; serves the stored request object). |
+| `POST` | `/vc/v1/verifier/response`, `/vc/v1/verifier/response/` | OID4VP `direct_post` wallet response (returns only a success status, never claims). |
+| `GET` | `/vc/v1/verifier/result/:state` | OID4VP verifier result poll (authenticated requester; pending, verified claims, or unavailable). |
 
 VC routes are only merged in the `vc` profile. Metadata identifies the selected
 realm's exact configured `issuer`, the shared credential endpoint, and the
@@ -1785,6 +1788,23 @@ an authenticated verifier transaction, derive the values from that transaction,
 or mark a nonce or transaction consumed. A successful verification therefore
 does not establish transaction provenance, freshness or single use by itself.
 
+### OID4VP verifier request initiation
+
+`POST /vc/v1/verifier/request` initiates an opt-in verifier transaction for
+the bearer token's realm. It requires the realm's configured verifier
+`request_audience` and preserves the token's DPoP/mTLS sender-constraint
+checks. It builds a signed request object from the fixed realm verifier
+config with fresh `state`/`nonce`, parks the session together with a pending
+result record sharing the session TTL, and returns
+`{"request_uri": "<base>/<state>", "state": "<state>"}` with no-store
+headers. The stored session binds the initiating requester identity
+(`realm_id`, OAuth `client_id`, `user_id`) and the request expiry. If the
+pending result cannot be parked, the session is removed and no `request_uri`
+is returned. `GET /vc/v1/verifier/request/:state` serves the stored request
+object (`application/oauth-authz-req+jwt`, no-store) without consuming it,
+while its paired result remains pending and after re-checking the session's
+realm binding against the enabled verifier config.
+
 ### OID4VP verifier response
 
 `POST /vc/v1/verifier/response` consumes the wallet `direct_post` response for
@@ -1797,14 +1817,38 @@ exactly one presentation because the query does not enable `multiple`. A
 wallet error response is not handled in this subset; bare-string `vp_token`
 and unknown or extra DCQL query results fail closed, and
 the configured `max_presentation_bytes` bounds the whole body. The handler
-atomically consumes the session keyed by `state` (the first response wins;
-replays read as missing or already used), re-checks the stored session against
-the verifier realm config, and verifies the presentation with the trusted
-issuer realm key, the persistent status record, the session client audience
-and nonce, and the configured freshness policy. Success returns `200` with
-only the requested verified claims (`{"verified_claims": {...}}`) and
-no-store headers; there is no redirect. Failures keep their OAuth error code
-and status and never echo the state, the presentation, or claim values.
+reads a non-consuming session snapshot keyed by `state`, re-checks the stored
+session (including its requester binding and request expiry) against the
+verifier realm config, and verifies the presentation with the trusted issuer
+realm key, the persistent status record, the session client audience and
+nonce, and the configured freshness policy. It then atomically commits the
+verified result (or a sanitized failure marker) only if both the session and
+its exact pending result are still live; this is the single-use point, so a
+cache error before commit leaves the transaction retryable and concurrent or
+replayed responses cannot overwrite a finalized result. Both final outcomes
+use a remaining TTL no later than the original request `exp`, so the session
+lifetime is never extended. Parsing, size and missing-session errors before
+verification do not consume the transaction.
+Success returns `200` with only a small success status (`{"status": "ok"}`)
+and no-store headers, never claims; there is no redirect. Failures keep their
+OAuth error code and status and never echo the state, the presentation, or
+claim values. The raw presentation is held in memory only: it is never
+logged or persisted.
+
+### OID4VP verifier result
+
+`GET /vc/v1/verifier/result/:state` lets the initiating requester retrieve
+the transaction outcome. It requires a bearer token from the same `realm_id`,
+OAuth `client_id` and `user_id` that initiated the request, the same
+configured verifier `request_audience`, and the same DPoP/mTLS
+sender-constraint checks as request initiation. Reads are non-consuming, so
+repeated polls may retry safely until expiry, while wallet processing stays
+single-use through the atomic result/session commit. `202` with `{"status": "pending"}` means
+the wallet has not responded yet; `200` with
+`{"verified_claims": {...}}` carries only the requested verified claims with
+no-store headers; missing, expired or failed transactions return a generic
+unavailable response without claims, presentation material or binding
+details.
 
 The calling verifier must obtain the exact audience from its authenticated
 transaction context, preserving the complete protocol-defined verifier

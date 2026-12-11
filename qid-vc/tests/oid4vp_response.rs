@@ -19,7 +19,7 @@ use qid_core::{
 use qid_crypto::{Jwk, LocalSigner, jwk::generate_es256};
 use qid_oauth::endpoints::{TokenIssueClaims, issue_access_token};
 use qid_storage::{SqlRepository, prelude::*};
-use qid_vc::{NewOid4VpSession, create_oid4vp_session, peek_oid4vp_session};
+use qid_vc::peek_oid4vp_session;
 use rand::RngCore;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -401,20 +401,34 @@ fn live_status(fixture: &Fixture) -> VcCredentialStatusRecord {
     }
 }
 
-fn mint_session(state: &Arc<SharedState<SqlRepository>>) -> qid_vc::Oid4VpSessionTokens {
-    create_oid4vp_session(
-        state.shared_cache.as_ref(),
-        &NewOid4VpSession {
-            realm_id: "verifier",
-            issuer: ISSUER,
-            vct: VCT,
-            client_id: CLIENT_ID,
-            requested_claims: &["email".to_string()],
-        },
-        600,
-        |fresh_state, fresh_nonce| Ok(format!("request.{fresh_state}.{fresh_nonce}")),
-    )
-    .unwrap()
+async fn mint_session(
+    app: Router,
+    state: &Arc<SharedState<SqlRepository>>,
+    user: &User,
+) -> qid_vc::Oid4VpSessionTokens {
+    // Park both the session and its pending result through the real
+    // initiation endpoint, exactly as a wallet flow would.
+    let token = issue_request_token(state, user).await;
+    let initiation = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/vc/v1/verifier/request")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(initiation.status(), StatusCode::OK);
+    let body = initiation.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let state_token = json["state"].as_str().unwrap().to_string();
+    let session = peek_oid4vp_session(state.shared_cache.as_ref(), &state_token).unwrap();
+    qid_vc::Oid4VpSessionTokens {
+        state: state_token,
+        nonce: session.nonce,
+    }
 }
 
 fn form_body(pairs: &[(&str, &str)]) -> String {
@@ -520,14 +534,12 @@ async fn direct_post_accepts_valid_response_with_only_requested_claims() {
     );
     let (status, json, text) = response_json(response).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        json["verified_claims"],
-        serde_json::json!({ "email": "holder@example.com" })
-    );
-    // Sanitized and bounded: only the requested claim, no raw material.
+    // The wallet receives only a small success status, never claims.
+    assert_eq!(json, serde_json::json!({ "status": "ok" }));
     assert!(!text.contains(&presentation));
     assert!(!text.contains("Holder User"));
     assert!(!text.contains(&fixture.subject));
+    assert!(!text.contains("holder@example.com"));
     assert!(!text.contains("disclosure"));
     assert!(!text.contains("sd_hash"));
     assert!(!text.contains("subject"));
@@ -544,7 +556,7 @@ async fn direct_post_rejects_malformed_and_extra_results_without_burning_session
         .store_vc_credential_status(&live_status(&fixture))
         .await
         .unwrap();
-    let tokens = mint_session(&state);
+    let tokens = mint_session(app.clone(), &state, &_user).await;
     let now = util::now_seconds();
     let presentation = valid_presentation(&fixture, &["sub", "email", "name"], &tokens.nonce, now);
     let valid = vp_token(&presentation);
@@ -642,7 +654,7 @@ async fn direct_post_rejects_malformed_and_extra_results_without_burning_session
     assert_eq!(response.status(), StatusCode::OK);
 
     // Wrong framing fails closed too.
-    let tokens = mint_session(&state);
+    let tokens = mint_session(app.clone(), &state, &_user).await;
     let presentation = valid_presentation(&fixture, &["sub", "email", "name"], &tokens.nonce, now);
     let response = post_response(
         app.clone(),
@@ -667,7 +679,7 @@ async fn direct_post_state_is_single_use() {
         .store_vc_credential_status(&live_status(&fixture))
         .await
         .unwrap();
-    let tokens = mint_session(&state);
+    let tokens = mint_session(app.clone(), &state, &_user).await;
     let now = util::now_seconds();
     let presentation = valid_presentation(&fixture, &["sub", "email", "name"], &tokens.nonce, now);
     let body = form_body(&[
@@ -723,7 +735,7 @@ async fn direct_post_returns_only_requested_claims_without_leakage() {
         .store_vc_credential_status(&live_status(&fixture))
         .await
         .unwrap();
-    let tokens = mint_session(&state);
+    let tokens = mint_session(app.clone(), &state, &_user).await;
     let now = util::now_seconds();
     // The wallet discloses everything; the result keeps only `email`.
     let presentation = valid_presentation(&fixture, &["sub", "email", "name"], &tokens.nonce, now);
@@ -737,17 +749,15 @@ async fn direct_post_returns_only_requested_claims_without_leakage() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let (_, json, text) = response_json(response).await;
-    assert_eq!(json.as_object().unwrap().len(), 1);
-    assert_eq!(
-        json["verified_claims"].as_object().unwrap().len(),
-        1,
-        "exactly the requested claim"
-    );
-    assert_eq!(json["verified_claims"]["email"], "holder@example.com");
+    assert_eq!(json, serde_json::json!({ "status": "ok" }));
     assert!(!text.contains(&presentation));
     assert!(
         !text.contains("Holder User"),
         "unrequested name must not leak"
+    );
+    assert!(
+        !text.contains("holder@example.com"),
+        "claim value must not leak"
     );
     assert!(!text.contains(&fixture.subject), "subject must not leak");
     assert!(!text.contains(&fixture.credential_id));
@@ -769,7 +779,7 @@ async fn direct_post_rejects_signature_and_status_failures() {
     let now = util::now_seconds();
 
     // Tampered key-binding signature.
-    let tokens = mint_session(&state);
+    let tokens = mint_session(app.clone(), &state, &_user).await;
     let mut presentation =
         valid_presentation(&fixture, &["sub", "email", "name"], &tokens.nonce, now);
     let last = presentation.pop().unwrap();
@@ -785,7 +795,7 @@ async fn direct_post_rejects_signature_and_status_failures() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     // Wrong key-binding audience.
-    let tokens = mint_session(&state);
+    let tokens = mint_session(app.clone(), &state, &_user).await;
     let presentation = build_presentation(
         &fixture,
         &["sub", "email", "name"],
@@ -811,7 +821,7 @@ async fn direct_post_rejects_signature_and_status_failures() {
     assert!(!text.contains(&presentation));
 
     // Wrong key-binding nonce (replayed from another flow).
-    let tokens = mint_session(&state);
+    let tokens = mint_session(app.clone(), &state, &_user).await;
     let presentation = build_presentation(
         &fixture,
         &["sub", "email", "name"],
@@ -836,7 +846,7 @@ async fn direct_post_rejects_signature_and_status_failures() {
     let foreign = generate_es256("foreign-holder").unwrap();
     let foreign_signer =
         LocalSigner::from_ec_pem("foreign-holder", foreign.private_pem.as_bytes()).unwrap();
-    let tokens = mint_session(&state);
+    let tokens = mint_session(app.clone(), &state, &_user).await;
     let presentation = build_presentation(
         &fixture,
         &["sub", "email", "name"],
@@ -858,7 +868,7 @@ async fn direct_post_rejects_signature_and_status_failures() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     // Stale key binding.
-    let tokens = mint_session(&state);
+    let tokens = mint_session(app.clone(), &state, &_user).await;
     let presentation = valid_presentation(
         &fixture,
         &["sub", "email", "name"],
@@ -876,7 +886,7 @@ async fn direct_post_rejects_signature_and_status_failures() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     // Missing requested claim.
-    let tokens = mint_session(&state);
+    let tokens = mint_session(app.clone(), &state, &_user).await;
     let presentation = valid_presentation(&fixture, &["name"], &tokens.nonce, now);
     let (status, json, text) = response_json(
         post_form(
@@ -895,7 +905,7 @@ async fn direct_post_rejects_signature_and_status_failures() {
     assert!(!text.contains("holder@example.com"));
 
     // Expired credential.
-    let tokens = mint_session(&state);
+    let tokens = mint_session(app.clone(), &state, &_user).await;
     let presentation = build_presentation(
         &fixture,
         &["sub", "email", "name"],
@@ -919,7 +929,7 @@ async fn direct_post_rejects_signature_and_status_failures() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     // Revoked credential.
-    let tokens = mint_session(&state);
+    let tokens = mint_session(app.clone(), &state, &_user).await;
     let presentation = valid_presentation(&fixture, &["sub", "email", "name"], &tokens.nonce, now);
     state
         .repo
@@ -953,7 +963,7 @@ async fn direct_post_rejects_unknown_or_foreign_status() {
     let now = util::now_seconds();
 
     // No status record stored for this credential id.
-    let tokens = mint_session(&state);
+    let tokens = mint_session(app.clone(), &state, &_user).await;
     let presentation = valid_presentation(&fixture, &["sub", "email", "name"], &tokens.nonce, now);
     let (status, json, text) = response_json(
         post_form(
@@ -978,7 +988,7 @@ async fn direct_post_rejects_unknown_or_foreign_status() {
         .store_vc_credential_status(&foreign)
         .await
         .unwrap();
-    let tokens = mint_session(&state);
+    let tokens = mint_session(app.clone(), &state, &_user).await;
     let presentation = valid_presentation(&fixture, &["sub", "email", "name"], &tokens.nonce, now);
     let response = post_form(
         app.clone(),
@@ -1000,7 +1010,7 @@ async fn direct_post_enforces_configured_body_size() {
         .store_vc_credential_status(&live_status(&fixture))
         .await
         .unwrap();
-    let tokens = mint_session(&state);
+    let tokens = mint_session(app.clone(), &state, &_user).await;
     let now = util::now_seconds();
     let presentation = valid_presentation(&fixture, &["sub", "email", "name"], &tokens.nonce, now);
     let response = post_form(

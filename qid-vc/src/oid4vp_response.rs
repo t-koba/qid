@@ -6,27 +6,37 @@
 //! shape is `vp_token={"qid_identity": ["<presentation>"]}`. Unrecognized
 //! response parameters are ignored as required by OID4VP; wallet error
 //! responses and extra query-result entries are outside this subset and fail
-//! closed. There is no
-//! redirect: success returns `200` with the verified claims, failures keep
+//! closed. There is no redirect: success returns `200` with only a small
+//! success status, never claims; the authenticated requester reads verified
+//! claims later through `GET /vc/v1/verifier/result/:state`. Failures keep
 //! their OAuth error code and status.
 //!
-//! The handler atomically consumes the session keyed by `state` with
-//! [`take_oid4vp_session`](crate::oid4vp_session::take_oid4vp_session),
-//! so the first response wins and any replay reads as missing or already
-//! used. Consumed sessions stay consumed even when the response itself is
-//! rejected. After the take the stored session is re-checked against the
-//! verifier realm config, the trusted issuer realm key and the persistent
-//! status record are resolved, and the presentation is verified with the
-//! shared [`verify_dc_sd_jwt_oid4vp_presentation`] using the session's
-//! client audience and nonce plus the configured freshness policy. The
-//! largest configured verifier limit bounds streaming body collection; the
-//! selected realm's `max_presentation_bytes` bounds the complete form body
-//! before session consumption and the presentation inside the verifier.
+//! The handler verifies a non-consuming session snapshot keyed by `state` with
+//! [`peek_oid4vp_session`](crate::oid4vp_session::peek_oid4vp_session),
+//! then atomically finalizes the outcome with
+//! [`SharedCache::take_and_replace_if_matches`](qid_core::cache::SharedCache::take_and_replace_if_matches):
+//! only when the session is still live and the result still equals the exact
+//! pending record is the verified (or sanitized failed) record parked with a
+//! remaining TTL no later than the original request `exp` while the session
+//! is consumed. The first commit wins and any replay reads as missing or
+//! already used without overwriting a finalized result. A backend failure
+//! before commit leaves the session and pending result retryable; a lost reply
+//! may mean the commit already happened, in which case polling still retrieves
+//! the finalized result. The stored session (including its requester binding and request
+//! expiry) is checked against the verifier realm config, the trusted issuer
+//! realm key and the persistent status record are resolved, and the
+//! presentation is verified with the shared
+//! [`verify_dc_sd_jwt_oid4vp_presentation`] using the session's client
+//! audience and nonce plus the configured freshness policy. On success only
+//! the verified requested claims are parked; on any verification failure a
+//! sanitized failed marker is parked instead. The largest configured verifier
+//! limit bounds streaming body collection; the selected realm's
+//! `max_presentation_bytes` bounds the complete form body before any commit
+//! and the presentation inside the verifier.
 //!
-//! The result carries only the requested verified claims. Error messages
-//! never echo the state, the presentation, disclosures, salts, digests or
-//! claim values, and the raw presentation is held in memory only: it is
-//! never logged or persisted.
+//! Error messages never echo the state, the presentation, disclosures,
+//! salts, digests or claim values, and the raw presentation is held in
+//! memory only: it is never logged or persisted.
 
 use axum::{
     Json,
@@ -42,21 +52,34 @@ use qid_core::{
 use qid_storage::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::oid4vp::OID4VP_DCQL_CREDENTIAL_ID;
-use crate::oid4vp_session::{peek_oid4vp_session, take_oid4vp_session};
+use crate::oid4vp_result::{
+    NewOid4VpResult, commit_failed_oid4vp_result, commit_verified_oid4vp_result,
+};
+use crate::oid4vp_session::peek_oid4vp_session;
 use crate::oid4vp_verifier::{DcSdJwtOid4VpPolicy, verify_dc_sd_jwt_oid4vp_presentation};
 use crate::{bad_request, decode_base64url_json, error_response};
 
-/// Sanitized `direct_post` result: exactly the requested verified claims.
+/// Sanitized `direct_post` acknowledgement: a small success status only.
 ///
-/// No presentation bytes, disclosures, salts, digests, status subject or
-/// unrequested claim ever appears here.
+/// No presentation bytes, disclosures, salts, digests, status subject,
+/// claim values or unrequested claims ever appear here. Verified claims are
+/// retrievable only through the authenticated result route bound to the
+/// initiating requester.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Oid4VpDirectPostResult {
-    pub verified_claims: BTreeMap<String, Value>,
+    pub status: String,
+}
+
+impl Oid4VpDirectPostResult {
+    /// Canonical success acknowledgement returned to the wallet.
+    pub fn ok() -> Self {
+        Self {
+            status: "ok".to_string(),
+        }
+    }
 }
 
 fn missing_or_used() -> QidError {
@@ -124,15 +147,26 @@ async fn accept_direct_post<R: Repository>(
     // below rejects invalid percent escapes and non-UTF-8 values.
     let fields = form_fields(body)?;
     let state_value = single_field(&fields, "state")?;
-    // Use a non-consuming lookup only to select the per-realm size policy.
-    // A body over that limit is rejected without burning the session.
-    let preview = peek_oid4vp_session(state.shared_cache.as_ref(), state_value)
+    // Non-consuming snapshot selects the per-realm size policy. Bodies over
+    // that limit or with a malformed envelope are rejected without touching
+    // the session or the pending result.
+    let session = peek_oid4vp_session(state.shared_cache.as_ref(), state_value)
         .map_err(|_| missing_or_used())?;
+    if !crate::oid4vp_result::has_pending_oid4vp_result(
+        state.shared_cache.as_ref(),
+        state_value,
+        &session,
+    ) {
+        return Err(missing_or_used());
+    }
+    if session.exp <= qid_core::util::now_seconds() {
+        return Err(missing_or_used());
+    }
     let preview_realm = state
         .config
         .realms
         .iter()
-        .find(|realm| realm.id == preview.realm_id)
+        .find(|realm| realm.id == session.realm_id)
         .ok_or_else(missing_or_used)?;
     let preview_verifier = &preview_realm.protocols.vc.verifier;
     let Some(max_presentation_bytes) = preview_verifier
@@ -145,11 +179,61 @@ async fn accept_direct_post<R: Repository>(
     if body.len() > max_presentation_bytes {
         return Err(bad_request("OID4VP direct_post body is malformed"));
     }
-    // Envelope shape is checked before the atomic take so malformed bodies
-    // never burn a session the wallet could still complete. Once taken, all
-    // proof/status failures remain consumed and replay is impossible.
     let presentation = single_presentation(&fields)?;
-    let session = take_oid4vp_session(state.shared_cache.as_ref(), state_value)?;
+    if session.exp <= qid_core::util::now_seconds() {
+        return Err(missing_or_used());
+    }
+    let outcome = verify_session_snapshot(state, &session, &presentation).await;
+    let now = qid_core::util::now_seconds();
+    let remaining = session.exp.saturating_sub(now);
+    if remaining == 0 {
+        return Err(missing_or_used());
+    }
+    let result_params = NewOid4VpResult {
+        realm_id: session.realm_id.as_str(),
+        requester_client_id: session.requester_client_id.as_str(),
+        requester_user_id: session.requester_user_id.as_str(),
+        requested_claims: session.requested_claims.as_slice(),
+        exp: session.exp,
+    };
+    match outcome {
+        Ok(verified_claims) => {
+            // Sanitized commit: only verified requested claims are stored.
+            // A rejected commit fails closed without leaking claims, leaving
+            // session and pending retryable; a replay after commit reads as
+            // missing or already used without overwriting the final record.
+            let committed = commit_verified_oid4vp_result(
+                state.shared_cache.as_ref(),
+                state_value,
+                &result_params,
+                verified_claims,
+                remaining,
+            )?;
+            if !committed {
+                return Err(missing_or_used());
+            }
+            Ok(Oid4VpDirectPostResult::ok())
+        }
+        Err(error) => {
+            let committed = commit_failed_oid4vp_result(
+                state.shared_cache.as_ref(),
+                state_value,
+                &result_params,
+                remaining,
+            )?;
+            if !committed {
+                return Err(missing_or_used());
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn verify_session_snapshot<R: Repository>(
+    state: &Arc<SharedState<R>>,
+    session: &crate::oid4vp_session::Oid4VpSession,
+    presentation: &str,
+) -> QidResult<std::collections::BTreeMap<String, Value>> {
     let realm_config = state
         .config
         .realms
@@ -182,7 +266,7 @@ async fn accept_direct_post<R: Repository>(
     ) else {
         return Err(missing_or_used());
     };
-    let credential_id = unverified_status_id(&presentation)?;
+    let credential_id = unverified_status_id(presentation)?;
     let status = state
         .repo
         .get_vc_credential_status(&credential_id)
@@ -205,16 +289,14 @@ async fn accept_direct_post<R: Repository>(
         trusted_issuer.as_str(),
         verifier.vct.as_deref().unwrap_or_default(),
         &status,
-        &presentation,
+        presentation,
         session.client_id.as_str(),
         session.nonce.as_str(),
         session.requested_claims.as_slice(),
         &policy,
         qid_core::util::now_seconds(),
     )?;
-    Ok(Oid4VpDirectPostResult {
-        verified_claims: verification.verified_claims,
-    })
+    Ok(verification.verified_claims)
 }
 
 fn require_form_content_type(headers: &HeaderMap) -> QidResult<()> {

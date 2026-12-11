@@ -5,7 +5,10 @@
 //! under a fresh random `state` so the later wallet response can reclaim the
 //! exact request context exactly once. No HTTP, config, response parsing or
 //! trust selection happens here; the caller supplies the realm, issuer, VCT,
-//! client id, requested claims and request object plus the cache TTL.
+//! client id, requester binding (`requester_client_id`/`requester_user_id`),
+//! request expiry, requested claims and request object plus the cache TTL.
+//! The requester binding and expiry let the later result poll prove the same
+//! authenticated initiator without trusting wallet-supplied values.
 //!
 //! Tokens are canonical 256-bit values: 32 `OsRng` bytes encoded as 43
 //! unpadded base64url characters. `state` keys the cache entry while
@@ -39,6 +42,9 @@ pub struct NewOid4VpSession<'a> {
     pub issuer: &'a str,
     pub vct: &'a str,
     pub client_id: &'a str,
+    pub requester_client_id: &'a str,
+    pub requester_user_id: &'a str,
+    pub exp: u64,
     pub requested_claims: &'a [String],
 }
 
@@ -50,6 +56,9 @@ pub struct Oid4VpSession {
     pub issuer: String,
     pub vct: String,
     pub client_id: String,
+    pub requester_client_id: String,
+    pub requester_user_id: String,
+    pub exp: u64,
     pub nonce: String,
     pub requested_claims: Vec<String>,
     pub request_object: String,
@@ -72,6 +81,9 @@ impl std::fmt::Debug for Oid4VpSession {
             .field("issuer", &self.issuer)
             .field("vct", &self.vct)
             .field("client_id", &self.client_id)
+            .field("requester_client_id", &self.requester_client_id)
+            .field("requester_user_id", &"[REDACTED]")
+            .field("exp", &self.exp)
             .field("nonce", &"[REDACTED]")
             .field("requested_claims", &self.requested_claims)
             .field("request_object", &"[REDACTED]")
@@ -127,7 +139,7 @@ fn is_canonical_token(value: &str) -> bool {
 }
 
 /// Validate a presented session token without echoing it.
-fn require_valid_token(value: &str) -> QidResult<()> {
+pub(crate) fn require_valid_token(value: &str) -> QidResult<()> {
     if !is_canonical_token(value) {
         return Err(bad_request("OID4VP session state is malformed"));
     }
@@ -138,7 +150,7 @@ fn require_valid_token(value: &str) -> QidResult<()> {
 ///
 /// Length-prefixing keeps the encoding unambiguous when the token contains
 /// separator characters (it cannot, but the key shape stays explicit).
-fn oid4vp_session_key(state: &str) -> String {
+pub(crate) fn oid4vp_session_key(state: &str) -> String {
     format!("oid4vp:session:{}:{state}", state.len())
 }
 
@@ -170,6 +182,12 @@ fn validate_new_session(params: &NewOid4VpSession<'_>) -> QidResult<()> {
     require_stored_field(params.issuer)?;
     require_stored_field(params.vct)?;
     require_stored_field(params.client_id)?;
+    if params.requester_client_id.is_empty() || params.requester_user_id.is_empty() {
+        return Err(bad_request("OID4VP session request is malformed"));
+    }
+    if params.exp == 0 {
+        return Err(bad_request("OID4VP session request is malformed"));
+    }
     require_requested_claims(params.requested_claims)?;
     Ok(())
 }
@@ -179,6 +197,12 @@ fn validate_stored_session(session: &Oid4VpSession) -> QidResult<()> {
     require_stored_field(&session.issuer).map_err(|_| invalid_entry())?;
     require_stored_field(&session.vct).map_err(|_| invalid_entry())?;
     require_stored_field(&session.client_id).map_err(|_| invalid_entry())?;
+    if session.requester_client_id.is_empty() || session.requester_user_id.is_empty() {
+        return Err(invalid_entry());
+    }
+    if session.exp == 0 {
+        return Err(invalid_entry());
+    }
     if !is_canonical_token(&session.nonce) || session.request_object.is_empty() {
         return Err(invalid_entry());
     }
@@ -226,6 +250,9 @@ pub fn create_oid4vp_session(
         issuer: params.issuer.to_string(),
         vct: params.vct.to_string(),
         client_id: params.client_id.to_string(),
+        requester_client_id: params.requester_client_id.to_string(),
+        requester_user_id: params.requester_user_id.to_string(),
+        exp: params.exp,
         nonce: nonce.clone(),
         requested_claims: params.requested_claims.to_vec(),
         request_object,
@@ -271,6 +298,17 @@ pub fn take_oid4vp_session(cache: &dyn SharedCache, state: &str) -> QidResult<Oi
     decode_session(&bytes)
 }
 
+/// Best-effort removal of the session parked under `state`.
+///
+/// Used to clean up an initiation whose pending result could not be parked,
+/// so no orphan `request_uri` outlives its retrievable result. Malformed
+/// tokens are ignored; cache deletion itself cannot fail.
+pub(crate) fn delete_oid4vp_session(cache: &dyn SharedCache, state: &str) {
+    if is_canonical_token(state) {
+        cache.delete(&oid4vp_session_key(state));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +321,9 @@ mod tests {
             issuer: "https://id.example.com/realms/verifier",
             vct: "https://id.example.com/vc/v1/types/qid_identity/v1",
             client_id: "x509_san_dns:verifier.example.com",
+            requester_client_id: "verifier-client",
+            requester_user_id: "verifier-user",
+            exp: qid_core::util::now_seconds() + 600,
             requested_claims: requested,
         }
     }

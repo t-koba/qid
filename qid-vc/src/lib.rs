@@ -22,6 +22,7 @@ pub(crate) mod nonce_limit;
 pub mod oid4vp;
 pub mod oid4vp_request;
 pub mod oid4vp_response;
+mod oid4vp_result;
 pub mod oid4vp_session;
 pub mod oid4vp_verifier;
 pub mod status;
@@ -129,6 +130,10 @@ pub fn vc_routes<R: Repository>() -> Router<Arc<SharedState<R>>> {
         .route(
             "/vc/v1/verifier/response/",
             post(oid4vp_response::direct_post_response_endpoint::<R>),
+        )
+        .route(
+            "/vc/v1/verifier/result/:state",
+            get(oid4vp_result::verifier_result_endpoint::<R>),
         )
 }
 

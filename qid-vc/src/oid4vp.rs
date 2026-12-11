@@ -89,11 +89,11 @@ fn is_supported_claim(name: &str) -> bool {
 }
 
 /// Build the DCQL query: one `dc+sd-jwt` credential for `vct`, holder
-/// binding required, `sub` always included plus any requested
-/// `sub`/`email`/`name` paths.
+/// binding required, with exactly the requested `sub`/`email`/`name` paths
+/// in caller order. No claim is added implicitly.
 pub fn build_dcql_query(vct: &str, requested_claims: &[String]) -> QidResult<DcqlQuery> {
     require_non_empty("vct", vct)?;
-    if requested_claims.len() > SUPPORTED_OID4VP_CLAIM_NAMES.len() {
+    if requested_claims.is_empty() || requested_claims.len() > SUPPORTED_OID4VP_CLAIM_NAMES.len() {
         return Err(bad_request("OID4VP requested claims are malformed"));
     }
     let mut seen = HashSet::new();
@@ -105,12 +105,6 @@ pub fn build_dcql_query(vct: &str, requested_claims: &[String]) -> QidResult<Dcq
             return Err(bad_request("OID4VP requested claims are malformed"));
         }
     }
-    let mut ordered = vec!["sub".to_string()];
-    for name in requested_claims {
-        if name != "sub" {
-            ordered.push(name.clone());
-        }
-    }
     Ok(DcqlQuery {
         credentials: vec![DcqlCredential {
             id: "qid_identity".to_string(),
@@ -119,11 +113,11 @@ pub fn build_dcql_query(vct: &str, requested_claims: &[String]) -> QidResult<Dcq
                 vct_values: vec![vct.to_string()],
             },
             require_cryptographic_holder_binding: true,
-            claims: ordered
-                .into_iter()
+            claims: requested_claims
+                .iter()
                 .map(|name| DcqlClaim {
                     id: name.clone(),
-                    path: vec![name],
+                    path: vec![name.clone()],
                 })
                 .collect(),
         }],
@@ -370,7 +364,8 @@ mod tests {
     }
 
     #[test]
-    fn dcql_requests_one_holder_bound_credential_with_mandatory_sub() {
+    fn dcql_requests_exactly_the_requested_claims() {
+        // Email-only asks only for email: no implicit `sub`.
         let query = build_dcql_query(
             "https://id.example.com/vc/v1/types/qid_identity/v1",
             &[String::from("email")],
@@ -384,13 +379,28 @@ mod tests {
             vec!["https://id.example.com/vc/v1/types/qid_identity/v1".to_string()]
         );
         assert!(cred.require_cryptographic_holder_binding);
-        let mut paths: Vec<&str> = Vec::new();
-        for c in &cred.claims {
-            assert_eq!(c.path.len(), 1, "one path per claim");
-            paths.push(c.path[0].as_str());
+        assert_eq!(cred.claims.len(), 1, "email-only must ask only for email");
+        assert_eq!(cred.claims[0].id, "email");
+        assert_eq!(cred.claims[0].path, vec!["email".to_string()]);
+        assert!(
+            !cred.claims.iter().any(|c| c.id == "sub"),
+            "unrequested sub must not be added"
+        );
+        // Explicit `sub` is preserved in caller order with no duplication.
+        let query = build_dcql_query(
+            "https://id.example.com/vct",
+            &[String::from("email"), String::from("sub")],
+        )
+        .unwrap();
+        let ids: Vec<&str> = query.credentials[0]
+            .claims
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["email", "sub"]);
+        for c in &query.credentials[0].claims {
+            assert_eq!(c.path, vec![c.id.clone()]);
         }
-        assert!(paths.contains(&"sub"), "sub must always be requested");
-        assert!(paths.contains(&"email"));
     }
 
     #[test]
@@ -409,6 +419,8 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_duplicate_and_empty_claim_inputs() {
+        let empty: Vec<String> = vec![];
+        assert!(build_dcql_query("https://id.example.com/vct", &empty).is_err());
         assert!(build_dcql_query("https://id.example.com/vct", &[String::from("age")]).is_err());
         assert!(build_dcql_query("https://id.example.com/vct", &[String::from("")]).is_err());
         assert!(
@@ -647,9 +659,11 @@ mod tests {
             .iter()
             .map(|c| c["path"][0].as_str().unwrap().to_string())
             .collect();
-        assert!(paths.contains(&"sub".to_string()));
-        assert!(paths.contains(&"email".to_string()));
-        assert!(paths.contains(&"name".to_string()));
+        assert_eq!(
+            paths,
+            vec!["email".to_string(), "name".to_string()],
+            "DCQL must contain exactly the requested claims"
+        );
         assert_eq!(
             payload["client_metadata"]["vp_formats_supported"]["dc+sd-jwt"]["sd-jwt_alg_values"][0],
             "ES256"

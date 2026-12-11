@@ -48,12 +48,12 @@ pub struct DcSdJwtOid4VpPolicy {
 
 /// Verified OID4VP `dc+sd-jwt` presentation.
 ///
-/// Only the requested claims are returned; salts, digests and undisclosed
-/// values never appear here.
+/// Only the explicitly requested claims are returned in `verified_claims`;
+/// salts, digests, undisclosed values, the status subject and any
+/// unrequested `sub` never appear here.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DcSdJwtOid4VpVerification {
     pub issuer: String,
-    pub subject: String,
     pub credential_id: String,
     pub expires_at: u64,
     pub status_endpoint: String,
@@ -244,15 +244,23 @@ pub fn verify_dc_sd_jwt_oid4vp_presentation(
         disclosed.insert(name.to_string(), triple[2].clone());
     }
 
-    let disclosed_sub = disclosed
-        .get("sub")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if disclosed_sub.is_empty() {
-        return Err(bad_request("subject disclosure is missing"));
-    }
-    if !qid_core::util::constant_time_eq(disclosed_sub, &status.subject) {
-        return Err(bad_request("subject disclosure does not match status"));
+    // A disclosed `sub` is always bound to the status subject: reject an
+    // empty string, a non-string value, or a mismatch. An absent `sub` is
+    // allowed unless it was explicitly requested below.
+    if let Some(sub_value) = disclosed.get("sub") {
+        match sub_value {
+            Value::String(disclosed_sub) if !disclosed_sub.is_empty() => {
+                if !qid_core::util::constant_time_eq(disclosed_sub, &status.subject) {
+                    return Err(bad_request("subject disclosure does not match status"));
+                }
+            }
+            Value::String(_) => {
+                return Err(bad_request("subject disclosure is missing"));
+            }
+            _ => {
+                return Err(bad_request("subject disclosure does not match status"));
+            }
+        }
     }
 
     let mut verified_claims = BTreeMap::new();
@@ -282,7 +290,6 @@ pub fn verify_dc_sd_jwt_oid4vp_presentation(
 
     Ok(DcSdJwtOid4VpVerification {
         issuer: trusted_issuer.to_string(),
-        subject: status.subject.clone(),
         credential_id: status.credential_id.clone(),
         expires_at,
         status_endpoint: status.status_list_uri.clone(),
@@ -912,7 +919,6 @@ mod dc_sd_jwt_oid4vp_tests {
         )
         .expect("valid presentation must verify");
         assert_eq!(verification.issuer, fixture.issuer);
-        assert_eq!(verification.subject, fixture.status.subject);
         assert_eq!(verification.credential_id, fixture.status.credential_id);
         assert_eq!(verification.expires_at, fixture.status.expires_at);
         assert_eq!(verification.status_endpoint, fixture.status.status_list_uri);
@@ -921,9 +927,138 @@ mod dc_sd_jwt_oid4vp_tests {
             verification.verified_claims.get("email"),
             Some(&Value::String("user@example.com".to_string()))
         );
-        // Only requested claims are returned; sub was validated but not requested.
+        // Only requested claims are returned; disclosed sub was validated
+        // but must not be returned when unrequested.
         assert!(!verification.verified_claims.contains_key("sub"));
         assert!(!verification.verified_claims.contains_key("name"));
+        // No status subject is exposed outside explicitly requested claims.
+        let json = serde_json::to_value(&verification).expect("serializes");
+        assert!(json.get("subject").is_none(), "subject field must be gone");
+        assert!(!json.to_string().contains(&fixture.status.subject));
+    }
+
+    fn disclosure_claim_name(disclosure: &str) -> String {
+        let decoded = base64::Engine::decode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            disclosure.as_bytes(),
+        )
+        .expect("decode");
+        let parsed: Value = serde_json::from_slice(&decoded).expect("json");
+        parsed.as_array().expect("array")[1]
+            .as_str()
+            .expect("name")
+            .to_string()
+    }
+
+    fn selective_presentation(fixture: &Fixture, keep: &[&str]) -> String {
+        let kept: Vec<String> = fixture
+            .disclosures
+            .iter()
+            .filter(|d| keep.contains(&disclosure_claim_name(d).as_str()))
+            .cloned()
+            .collect();
+        assert!(
+            !kept.is_empty(),
+            "selective presentation must keep disclosures"
+        );
+        let mut sd_part = format!("{}~", fixture.issuer_jwt);
+        for disclosure in &kept {
+            sd_part.push_str(disclosure);
+            sd_part.push('~');
+        }
+        let sd_hash = qid_core::util::sha256_base64url(sd_part.as_bytes());
+        let kb_jwt = rebuild_kb(
+            &fixture.holder_private_pem,
+            &fixture.audience,
+            &fixture.nonce,
+            fixture.now,
+            &sd_hash,
+            "kb+jwt",
+        );
+        format!("{sd_part}{kb_jwt}")
+    }
+
+    #[test]
+    fn accepts_email_only_disclosure_for_email_only_request() {
+        // Selective disclosure: only `email` is disclosed and only `email`
+        // is requested; absent `sub` must be allowed.
+        let fixture = build_fixture();
+        let policy = test_policy();
+        let presentation = selective_presentation(&fixture, &["email"]);
+        let verification = verify_dc_sd_jwt_oid4vp_presentation(
+            &fixture.issuer_signer,
+            &fixture.issuer,
+            &fixture.vct,
+            &fixture.status,
+            &presentation,
+            &fixture.audience,
+            &fixture.nonce,
+            &requested(&["email"]),
+            &policy,
+            fixture.now,
+        )
+        .expect("email-only disclosure must verify for email-only request");
+        assert_eq!(verification.verified_claims.len(), 1);
+        assert_eq!(
+            verification.verified_claims.get("email"),
+            Some(&Value::String("user@example.com".to_string()))
+        );
+        assert!(!verification.verified_claims.contains_key("sub"));
+        let json = serde_json::to_value(&verification).expect("serializes");
+        assert!(json.get("subject").is_none());
+        assert!(!json.to_string().contains(&fixture.status.subject));
+    }
+
+    #[test]
+    fn returns_subject_only_when_explicitly_requested() {
+        let fixture = build_fixture();
+        let policy = test_policy();
+        let verification = verify_dc_sd_jwt_oid4vp_presentation(
+            &fixture.issuer_signer,
+            &fixture.issuer,
+            &fixture.vct,
+            &fixture.status,
+            &fixture.presentation,
+            &fixture.audience,
+            &fixture.nonce,
+            &requested(&["sub"]),
+            &policy,
+            fixture.now,
+        )
+        .expect("requested subject must verify");
+        assert_eq!(verification.verified_claims.len(), 1);
+        assert_eq!(
+            verification.verified_claims.get("sub"),
+            Some(&Value::String(fixture.status.subject.clone()))
+        );
+        let result = serde_json::to_value(&verification).expect("serializes");
+        assert!(result.get("subject").is_none());
+    }
+
+    #[test]
+    fn rejects_disclosed_mismatched_sub_even_when_unrequested() {
+        // A disclosed `sub` that does not match status must fail even when
+        // only `email` was requested.
+        let fixture = build_fixture();
+        let policy = test_policy();
+        let mut mismatched = fixture.status.clone();
+        mismatched.subject = "someone-else".to_string();
+        let result = verify_dc_sd_jwt_oid4vp_presentation(
+            &fixture.issuer_signer,
+            &fixture.issuer,
+            &fixture.vct,
+            &mismatched,
+            &fixture.presentation,
+            &fixture.audience,
+            &fixture.nonce,
+            &requested(&["email"]),
+            &policy,
+            fixture.now,
+        );
+        assert!(result.is_err(), "mismatched disclosed sub must fail");
+        let message = result.expect_err("must fail").to_string();
+        assert!(!message.contains("user-123"));
+        assert!(!message.contains("someone-else"));
     }
 
     #[test]
@@ -1113,7 +1248,7 @@ mod dc_sd_jwt_oid4vp_tests {
         let fixture = build_fixture();
         let policy = test_policy();
         // Keep only email/name; recompute sd_hash and re-sign KB so the only
-        // failure is the missing required `sub`.
+        // failure is the missing explicitly requested `sub`.
         let kept: Vec<String> = fixture
             .disclosures
             .iter()
@@ -1152,11 +1287,11 @@ mod dc_sd_jwt_oid4vp_tests {
             &presentation,
             &fixture.audience,
             &fixture.nonce,
-            &requested(&["email"]),
+            &requested(&["sub"]),
             &policy,
             fixture.now,
         );
-        assert!(result.is_err());
+        assert!(result.is_err(), "requested-but-missing sub must fail");
     }
 
     #[test]

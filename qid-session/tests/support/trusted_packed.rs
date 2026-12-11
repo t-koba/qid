@@ -541,9 +541,11 @@ async fn required_trust_failures_never_store_and_consume_the_ceremony() -> anyho
         let (status, body) = finish(&app, response).await?;
         assert_ne!(status, StatusCode::CREATED, "{case}: {body}");
         if matches!(case, "origin" | "client-type") {
+            let response: serde_json::Value = serde_json::from_str(&body)?;
+            assert_eq!(response["error"], "crypto_error", "{case}: {body}");
             assert!(
-                body.contains("webauthn finish registration:"),
-                "{case}: {body}"
+                !body.contains("webauthn finish registration:"),
+                "{case}: backend diagnostics must remain private: {body}"
             );
         }
         assert!(

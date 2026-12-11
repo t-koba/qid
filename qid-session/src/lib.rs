@@ -21,7 +21,7 @@ pub use auth::Authenticator;
 pub use browser::{
     BrowserSession, decode_cached_session, session_cache_key, session_cache_put, session_is_active,
 };
-pub use password_limit::PasswordAttemptLimiter;
+pub use password_limit::{PasswordAdmission, PasswordAttemptLimiter};
 pub use totp_limit::TotpAttemptLimiter;
 pub use webauthn::WebAuthnService;
 

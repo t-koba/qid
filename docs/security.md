@@ -62,7 +62,7 @@ Operational guidance:
 - Prefer passkeys, especially for admin and high-assurance realms.
 - Use `passwordless_only` only with passkeys enabled.
 - Tune Argon2id cost per deployment CPU/memory budget.
-- Keep lockout enabled for password-backed realms. Password logins also use a process-local admission cap per realm - the realm's own `password.max_failed_attempts_per_realm` within the lockout window - to bound concurrent credential work; each qidd instance enforces its own cap, and a successful login gives back the admission it spent, so the cap follows the logins that failed.
+- Keep lockout enabled for password-backed realms. Password logins also admit against two budgets - the account's `password.max_failed_attempts` and the realm's own `password.max_failed_attempts_per_realm`, both within the lockout window - to bound concurrent credential work. The two axes reserve together in the configured shared cache (one Redis/Valkey budget across replicas, process-local counting when `ops.cache.kind` is `disabled`); a login refused by either spends neither, cache keys hold only SHA-256 hashes of the account and realm material, a shared-cache failure denies, and a successful login refunds exactly the windows it reserved, never a newer one, so both budgets follow the logins that failed and the ones still in flight.
 
 ### Breached-password screening
 

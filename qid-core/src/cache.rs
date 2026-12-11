@@ -23,6 +23,19 @@ struct CacheEntry {
     expires_at: Instant,
 }
 
+/// The windows one atomic pair admission reserved.
+///
+/// Each window start names the fixed window the admission counted in. A
+/// later release refunds only the admission whose stored window still
+/// matches, so a stale release never spends a newer window's room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CounterPairWindows {
+    /// The fixed-window start the first counter counted in.
+    pub first_window_start: u64,
+    /// The fixed-window start the second counter counted in.
+    pub second_window_start: u64,
+}
+
 /// Generic key-value cache with TTL support.
 pub trait SharedCache: Send + Sync {
     fn get(&self, key: &str) -> Option<Vec<u8>>;
@@ -38,6 +51,70 @@ pub trait SharedCache: Send + Sync {
     /// Expired entries behave as absent. No success path may rely on a split
     /// `get` followed by `delete`.
     fn take(&self, key: &str) -> Option<Vec<u8>>;
+    /// Atomically reserve one admission on two fixed-window counters.
+    ///
+    /// Both counters share `window_seconds` anchored at `now` (Unix seconds).
+    /// A missing or expired counter counts as zero in a new window starting
+    /// at `now`. When both counters have room, both increment and the
+    /// reserved windows return; otherwise neither counter changes and
+    /// `Ok(None)` returns, so a denied request spends neither axis. A zero
+    /// window always admits without storing. Any backend failure returns
+    /// `Err` so the caller fails closed.
+    fn reserve_counter_pair(
+        &self,
+        _first_key: &str,
+        _first_max: u32,
+        _second_key: &str,
+        _second_max: u32,
+        _window_seconds: u64,
+        _now: u64,
+    ) -> QidResult<Option<CounterPairWindows>> {
+        Err(QidError::Internal {
+            message: "shared cache pair reservation is not supported by this backend".to_string(),
+        })
+    }
+    /// Refund one admission reserved by [`SharedCache::reserve_counter_pair`].
+    ///
+    /// Each counter decrements only when its live window still starts at the
+    /// reserved start; a missing, expired, corrupted, or newer window is left
+    /// alone, so a stale refund never spends a newer window's room. A zero
+    /// window is a no-op. Any backend failure returns `Err` so the caller
+    /// keeps the count.
+    fn release_counter_pair(
+        &self,
+        _first_key: &str,
+        _first_window_start: u64,
+        _second_key: &str,
+        _second_window_start: u64,
+        _window_seconds: u64,
+        _now: u64,
+    ) -> QidResult<()> {
+        Err(QidError::Internal {
+            message: "shared cache pair release is not supported by this backend".to_string(),
+        })
+    }
+}
+
+/// Parse a fixed-window counter value of `count:window_start`.
+fn parse_counter_value(value: &[u8]) -> QidResult<(u32, u64)> {
+    let text = std::str::from_utf8(value).map_err(|_| QidError::Internal {
+        message: "shared cache counter entry is invalid".to_string(),
+    })?;
+    let (count_text, start_text) = text.split_once(':').ok_or_else(|| QidError::Internal {
+        message: "shared cache counter entry is invalid".to_string(),
+    })?;
+    let count = count_text.parse::<u32>().map_err(|_| QidError::Internal {
+        message: "shared cache counter entry is invalid".to_string(),
+    })?;
+    let window_start = start_text.parse::<u64>().map_err(|_| QidError::Internal {
+        message: "shared cache counter entry is invalid".to_string(),
+    })?;
+    Ok((count, window_start))
+}
+
+/// Format a fixed-window counter value of `count:window_start`.
+fn format_counter_value(count: u32, window_start: u64) -> Vec<u8> {
+    format!("{count}:{window_start}").into_bytes()
 }
 
 #[derive(Default)]
@@ -366,6 +443,234 @@ impl SharedCache for MemoryCache {
         self.update_deadline_if_changed(&store, previous);
         value
     }
+
+    fn reserve_counter_pair(
+        &self,
+        first_key: &str,
+        first_max: u32,
+        second_key: &str,
+        second_max: u32,
+        window_seconds: u64,
+        now: u64,
+    ) -> QidResult<Option<CounterPairWindows>> {
+        if window_seconds == 0 {
+            return Ok(Some(CounterPairWindows {
+                first_window_start: now,
+                second_window_start: now,
+            }));
+        }
+        let now_instant = Instant::now();
+        let mut store = self.store.lock().map_err(|error| QidError::Internal {
+            message: format!("memory cache lock poisoned: {error}"),
+        })?;
+        let previous = store.next_expiration();
+        store.remove_expired(now_instant);
+        // One key naming both axes counts once against the tighter bound.
+        if first_key == second_key {
+            let max = first_max.min(second_max);
+            let (count, _) = Self::live_counter(&store, first_key, window_seconds, now)?;
+            if count >= max {
+                self.update_deadline_if_changed(&store, previous);
+                return Ok(None);
+            }
+            let start = Self::counter_window_start(&store, first_key, window_seconds, now)?;
+            Self::increment_counter(
+                &mut store,
+                first_key.to_string(),
+                count,
+                start,
+                window_seconds,
+                now_instant,
+            )?;
+            self.update_deadline_if_changed(&store, previous);
+            return Ok(Some(CounterPairWindows {
+                first_window_start: start,
+                second_window_start: start,
+            }));
+        }
+        let (first_count, _) = Self::live_counter(&store, first_key, window_seconds, now)?;
+        let (second_count, _) = Self::live_counter(&store, second_key, window_seconds, now)?;
+        if first_count >= first_max || second_count >= second_max {
+            self.update_deadline_if_changed(&store, previous);
+            return Ok(None);
+        }
+        let first_start = Self::counter_window_start(&store, first_key, window_seconds, now)?;
+        let second_start = Self::counter_window_start(&store, second_key, window_seconds, now)?;
+        Self::increment_counter(
+            &mut store,
+            first_key.to_string(),
+            first_count,
+            first_start,
+            window_seconds,
+            now_instant,
+        )?;
+        Self::increment_counter(
+            &mut store,
+            second_key.to_string(),
+            second_count,
+            second_start,
+            window_seconds,
+            now_instant,
+        )?;
+        self.update_deadline_if_changed(&store, previous);
+        Ok(Some(CounterPairWindows {
+            first_window_start: first_start,
+            second_window_start: second_start,
+        }))
+    }
+
+    fn release_counter_pair(
+        &self,
+        first_key: &str,
+        first_window_start: u64,
+        second_key: &str,
+        second_window_start: u64,
+        window_seconds: u64,
+        now: u64,
+    ) -> QidResult<()> {
+        if window_seconds == 0 {
+            return Ok(());
+        }
+        let mut store = self.store.lock().map_err(|error| QidError::Internal {
+            message: format!("memory cache lock poisoned: {error}"),
+        })?;
+        let previous = store.next_expiration();
+        store.remove_expired(Instant::now());
+        if first_key == second_key {
+            // One key naming both axes refunds once when either reserved
+            // window still matches; a newer window never matches both.
+            let expected = if first_window_start == second_window_start {
+                first_window_start
+            } else {
+                let Some(entry) = store.entries.get(first_key) else {
+                    self.update_deadline_if_changed(&store, previous);
+                    return Ok(());
+                };
+                let (_, live_start) = parse_counter_value(&entry.value)?;
+                if live_start != first_window_start && live_start != second_window_start {
+                    self.update_deadline_if_changed(&store, previous);
+                    return Ok(());
+                }
+                live_start
+            };
+            Self::refund_counter(&mut store, first_key, expected, window_seconds, now)?;
+            self.update_deadline_if_changed(&store, previous);
+            return Ok(());
+        }
+        Self::refund_counter(
+            &mut store,
+            first_key,
+            first_window_start,
+            window_seconds,
+            now,
+        )?;
+        Self::refund_counter(
+            &mut store,
+            second_key,
+            second_window_start,
+            window_seconds,
+            now,
+        )?;
+        self.update_deadline_if_changed(&store, previous);
+        Ok(())
+    }
+}
+
+impl MemoryCache {
+    /// The live count of one counter; missing or expired counts as zero.
+    fn live_counter(
+        store: &CacheStore,
+        key: &str,
+        window_seconds: u64,
+        now: u64,
+    ) -> QidResult<(u32, u64)> {
+        let Some(entry) = store.entries.get(key) else {
+            return Ok((0, now));
+        };
+        let (count, window_start) = parse_counter_value(&entry.value)?;
+        if now >= window_start.saturating_add(window_seconds) {
+            return Ok((0, now));
+        }
+        Ok((count, window_start))
+    }
+
+    /// The window one admission counts in: the live window, or `now`.
+    fn counter_window_start(
+        store: &CacheStore,
+        key: &str,
+        window_seconds: u64,
+        now: u64,
+    ) -> QidResult<u64> {
+        let Some(entry) = store.entries.get(key) else {
+            return Ok(now);
+        };
+        let (_, window_start) = parse_counter_value(&entry.value)?;
+        if now >= window_start.saturating_add(window_seconds) {
+            return Ok(now);
+        }
+        Ok(window_start)
+    }
+
+    /// Increment one counter without extending its fixed window.
+    fn increment_counter(
+        store: &mut CacheStore,
+        key: String,
+        live_count: u32,
+        window_start: u64,
+        window_seconds: u64,
+        now_instant: Instant,
+    ) -> QidResult<()> {
+        let live = store.entries.get(key.as_str()).is_some_and(|entry| {
+            parse_counter_value(&entry.value).is_ok_and(|(_, start)| start == window_start)
+        });
+        let expires_at = if live {
+            let existing = store
+                .entries
+                .get(key.as_str())
+                .map(|entry| entry.expires_at);
+            existing.unwrap_or(now_instant + Duration::from_secs(window_seconds))
+        } else {
+            now_instant
+                .checked_add(Duration::from_secs(window_seconds))
+                .ok_or_else(|| QidError::Internal {
+                    message: "memory cache TTL exceeds the monotonic clock range".to_string(),
+                })?
+        };
+        store.insert(
+            key,
+            CacheEntry {
+                value: format_counter_value(live_count.saturating_add(1), window_start),
+                expires_at,
+            },
+        );
+        Ok(())
+    }
+
+    /// Refund one counter only when its live window still matches.
+    fn refund_counter(
+        store: &mut CacheStore,
+        key: &str,
+        expected_start: u64,
+        window_seconds: u64,
+        now: u64,
+    ) -> QidResult<()> {
+        let Some(entry) = store.entries.get(key) else {
+            return Ok(());
+        };
+        let (count, window_start) = parse_counter_value(&entry.value)?;
+        if window_start != expected_start {
+            return Ok(());
+        }
+        if now >= window_start.saturating_add(window_seconds) {
+            return Ok(());
+        }
+        if count <= 1 {
+            store.remove(key);
+        } else if let Some(entry) = store.entries.get_mut(key) {
+            entry.value = format_counter_value(count - 1, window_start);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(feature = "redis-cache")]
@@ -512,6 +817,168 @@ pub mod redis_cache {
             .invoke::<Option<Vec<u8>>>(&mut *conn)
             .ok()
             .flatten()
+        }
+
+        fn reserve_counter_pair(
+            &self,
+            first_key: &str,
+            first_max: u32,
+            second_key: &str,
+            second_max: u32,
+            window_seconds: u64,
+            now: u64,
+        ) -> crate::error::QidResult<Option<super::CounterPairWindows>> {
+            if window_seconds == 0 {
+                return Ok(Some(super::CounterPairWindows {
+                    first_window_start: now,
+                    second_window_start: now,
+                }));
+            }
+            let mut conn = self
+                .conn
+                .lock()
+                .map_err(|e| crate::error::QidError::Internal {
+                    message: format!("redis cache lock poisoned: {e}"),
+                })?;
+            let script = redis::Script::new(
+                r#"
+local function parse(v)
+  if v == false then return 0, nil end
+  local s, e = string.match(v, "^(%d+):(%d+)$")
+  if not s then return redis.error_reply("invalid counter") end
+  return tonumber(s), tonumber(e)
+end
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local a_max = tonumber(ARGV[3])
+local b_max = tonumber(ARGV[4])
+if KEYS[1] == KEYS[2] then
+  local cap = math.min(a_max, b_max)
+  local count, start = parse(redis.call('GET', KEYS[1]))
+  local live = start ~= nil and now < start + window
+  if live and count >= cap then return {0} end
+  local w = live and start or now
+  local n = (live and count or 0) + 1
+  if live then
+    redis.call('SET', KEYS[1], n .. ':' .. w, 'KEEPTTL')
+  else
+    redis.call('SET', KEYS[1], n .. ':' .. w, 'EX', window)
+  end
+  return {1, w, w}
+end
+local a_count, a_start = parse(redis.call('GET', KEYS[1]))
+local b_count, b_start = parse(redis.call('GET', KEYS[2]))
+local a_live = a_start ~= nil and now < a_start + window
+local b_live = b_start ~= nil and now < b_start + window
+if (a_live and a_count or 0) >= a_max then return {0} end
+if (b_live and b_count or 0) >= b_max then return {0} end
+local a_w = a_live and a_start or now
+local b_w = b_live and b_start or now
+local a_n = (a_live and a_count or 0) + 1
+local b_n = (b_live and b_count or 0) + 1
+if a_live then
+  redis.call('SET', KEYS[1], a_n .. ':' .. a_w, 'KEEPTTL')
+else
+  redis.call('SET', KEYS[1], a_n .. ':' .. a_w, 'EX', window)
+end
+if b_live then
+  redis.call('SET', KEYS[2], b_n .. ':' .. b_w, 'KEEPTTL')
+else
+  redis.call('SET', KEYS[2], b_n .. ':' .. b_w, 'EX', window)
+end
+return {1, a_w, b_w}
+"#,
+            );
+            let result: Vec<i64> = script
+                .key(first_key)
+                .key(second_key)
+                .arg(now)
+                .arg(window_seconds)
+                .arg(first_max)
+                .arg(second_max)
+                .invoke(&mut *conn)
+                .map_err(|e| crate::error::QidError::Internal {
+                    message: format!("redis cache pair reservation failed: {e}"),
+                })?;
+            match result.as_slice() {
+                [1, first_start, second_start] => Ok(Some(super::CounterPairWindows {
+                    first_window_start: *first_start as u64,
+                    second_window_start: *second_start as u64,
+                })),
+                [0] => Ok(None),
+                _ => Err(crate::error::QidError::Internal {
+                    message: "redis cache pair reservation returned an unexpected reply"
+                        .to_string(),
+                }),
+            }
+        }
+
+        fn release_counter_pair(
+            &self,
+            first_key: &str,
+            first_window_start: u64,
+            second_key: &str,
+            second_window_start: u64,
+            window_seconds: u64,
+            now: u64,
+        ) -> crate::error::QidResult<()> {
+            if window_seconds == 0 {
+                return Ok(());
+            }
+            let mut conn = self
+                .conn
+                .lock()
+                .map_err(|e| crate::error::QidError::Internal {
+                    message: format!("redis cache lock poisoned: {e}"),
+                })?;
+            let script = redis::Script::new(
+                r#"
+local function refund(key, expected)
+  local v = redis.call('GET', key)
+  if v == false then return end
+  local s, e = string.match(v, "^(%d+):(%d+)$")
+  if not s then return redis.error_reply("invalid counter") end
+  local count = tonumber(s)
+  local start = tonumber(e)
+  local window = tonumber(ARGV[2])
+  local now = tonumber(ARGV[1])
+  if start ~= tonumber(expected) then return end
+  if not (now < start + window) then return end
+  if count <= 1 then
+    redis.call('DEL', key)
+  else
+    redis.call('SET', key, (count - 1) .. ':' .. start, 'KEEPTTL')
+  end
+end
+if KEYS[1] == KEYS[2] then
+  local v = redis.call('GET', KEYS[1])
+  if v ~= false then
+    local s, e = string.match(v, "^(%d+):(%d+)$")
+    if not s then return redis.error_reply("invalid counter") end
+    local start = tonumber(e)
+    if start == tonumber(ARGV[3]) or start == tonumber(ARGV[4]) then
+      refund(KEYS[1], start)
+    end
+  end
+  return {1}
+end
+refund(KEYS[1], ARGV[3])
+refund(KEYS[2], ARGV[4])
+return {1}
+"#,
+            );
+            let _: Vec<i64> = script
+                .key(first_key)
+                .key(second_key)
+                .arg(now)
+                .arg(window_seconds)
+                .arg(first_window_start)
+                .arg(second_window_start)
+                .invoke(&mut *conn)
+                .map_err(|e| crate::error::QidError::Internal {
+                    message: format!("redis cache pair release failed: {e}"),
+                })?;
+            Ok(())
         }
     }
 }

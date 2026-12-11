@@ -25,7 +25,7 @@ pub use util::{compute_pairwise_identifier, compute_pairwise_sub, sector_identif
 
 #[cfg(feature = "redis-cache")]
 pub use cache::redis_cache;
-pub use cache::{MemoryCache, SharedCache};
+pub use cache::{CounterPairWindows, MemoryCache, SharedCache};
 pub use config::QidConfig;
 pub use error::{QidError, QidResult};
 pub use models::*;

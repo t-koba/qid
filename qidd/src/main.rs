@@ -101,6 +101,44 @@ impl SharedCache for PrefixedSharedCache {
     fn take(&self, key: &str) -> Option<Vec<u8>> {
         self.inner.take(&self.key(key))
     }
+
+    fn reserve_counter_pair(
+        &self,
+        first_key: &str,
+        first_max: u32,
+        second_key: &str,
+        second_max: u32,
+        window_seconds: u64,
+        now: u64,
+    ) -> QidResult<Option<qid_core::CounterPairWindows>> {
+        self.inner.reserve_counter_pair(
+            &self.key(first_key),
+            first_max,
+            &self.key(second_key),
+            second_max,
+            window_seconds,
+            now,
+        )
+    }
+
+    fn release_counter_pair(
+        &self,
+        first_key: &str,
+        first_window_start: u64,
+        second_key: &str,
+        second_window_start: u64,
+        window_seconds: u64,
+        now: u64,
+    ) -> QidResult<()> {
+        self.inner.release_counter_pair(
+            &self.key(first_key),
+            first_window_start,
+            &self.key(second_key),
+            second_window_start,
+            window_seconds,
+            now,
+        )
+    }
 }
 
 #[derive(Parser)]
@@ -346,8 +384,12 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
 
     // One password admission limiter serves both password login paths, so
     // the session API and the OIDC authorization endpoint enforce the same
-    // admission numbers.
-    let password_limiter = Arc::new(PasswordAttemptLimiter::new());
+    // admission numbers. The limiter reserves in the configured shared
+    // cache, so replicas sharing one Redis/Valkey cache enforce one
+    // account budget and one realm budget together.
+    let password_limiter = Arc::new(PasswordAttemptLimiter::with_shared_cache(Arc::clone(
+        &state.shared_cache,
+    )));
     // One TOTP admission limiter serves both TOTP proof paths, so enrolment
     // confirmation and primary authentication enforce the same budget.
     let totp_limiter = Arc::new(TotpAttemptLimiter::new());

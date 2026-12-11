@@ -274,7 +274,7 @@ pub async fn authorize_post<R: Repository>(
     // the session routes share, so both paths refuse the same logins. The
     // count follows the address the caller named, so a refusal says
     // nothing about whether an account carries it, and it issues no code.
-    if !limiter.admit(&client.realm_id, &form.email, &policy) {
+    let Some(admission) = limiter.admit(&client.realm_id, &form.email, &policy) else {
         metrics::counter!("qid_authn_rate_limited_total", "method" => "password").increment(1);
         return authorization_error_response(
             &state,
@@ -283,7 +283,7 @@ pub async fn authorize_post<R: Repository>(
             "temporarily_unavailable",
             "too many password attempts, try again later",
         );
-    }
+    };
     let credentials = match qid_crypto::realm_password_context(&state, &client.realm_id) {
         Ok(credentials) => credentials,
         Err(error) => return qid_http::error_response(error),
@@ -300,9 +300,9 @@ pub async fn authorize_post<R: Repository>(
         .await
     {
         Ok(a) => {
-            // A successful login clears the account's admission count and
-            // gives the realm back the admission it spent.
-            limiter.succeeded(&client.realm_id, &form.email);
+            // A successful login refunds exactly the admission it spent
+            // on its account and on its realm.
+            limiter.succeeded(admission);
             a
         }
         Err(e) => {

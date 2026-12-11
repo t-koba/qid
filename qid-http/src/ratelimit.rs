@@ -68,6 +68,19 @@ impl AxisLimit {
     }
 }
 
+/// The windows one local pair admission reserved.
+///
+/// Each start names the fixed window the admission counted in. A later
+/// release refunds only when the stored window still matches, so a stale
+/// release never spends a newer window's room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalPairWindows {
+    /// The fixed-window start the user axis counted in.
+    pub user_window_start: u64,
+    /// The fixed-window start the tenant axis counted in.
+    pub tenant_window_start: u64,
+}
+
 #[derive(Debug)]
 struct WindowEntry {
     count: u32,
@@ -284,6 +297,131 @@ impl RateLimiter {
             Self::commit(&mut state, key, now, limit, count);
         }
         true
+    }
+
+    /// Admit a request against an account axis and a tenant axis, returning
+    /// the windows the admission counted in.
+    ///
+    /// Like [`RateLimiter::check_user_tenant`], either both axes count the
+    /// request or neither does. The returned starts let a later release
+    /// refund exactly these windows and never a newer one.
+    pub fn check_user_tenant_reserved(
+        &self,
+        user: Option<&str>,
+        user_limit: AxisLimit,
+        tenant: Option<&str>,
+        tenant_limit: AxisLimit,
+    ) -> Option<LocalPairWindows> {
+        self.check_user_tenant_reserved_at(now_seconds(), user, user_limit, tenant, tenant_limit)
+    }
+
+    /// Admit at `now` (Unix seconds), returning the reserved windows.
+    pub fn check_user_tenant_reserved_at(
+        &self,
+        now: u64,
+        user: Option<&str>,
+        user_limit: AxisLimit,
+        tenant: Option<&str>,
+        tenant_limit: AxisLimit,
+    ) -> Option<LocalPairWindows> {
+        let Ok(mut state) = self.inner.lock() else {
+            tracing::error!("rate limiter lock poisoned; denying request");
+            metrics::counter!("qid_rate_limit_lock_failures_total").increment(1);
+            return None;
+        };
+
+        let mut plan: Vec<(RateLimitKey, AxisLimit, u32)> = Vec::new();
+        let axes = [
+            user.map(|value| (RateLimitKey::User(value.to_string()), user_limit)),
+            tenant.map(|value| (RateLimitKey::Tenant(value.to_string()), tenant_limit)),
+        ];
+        for (key, limit) in axes.into_iter().flatten() {
+            match Self::axis_state(&state.entries, &key, now, limit) {
+                AxisState::Denied => return None,
+                AxisState::Admitted(count) => plan.push((key, limit, count)),
+            }
+        }
+        if !self.reserve_plan(&mut state, &plan, now) {
+            return None;
+        }
+        let mut user_window_start = now;
+        let mut tenant_window_start = now;
+        for (key, limit, count) in plan {
+            let start = match state.entries.get(&key) {
+                Some(entry) if now < entry.window_start.saturating_add(limit.window_seconds) => {
+                    entry.window_start
+                }
+                _ => now,
+            };
+            match key {
+                RateLimitKey::User(_) => user_window_start = start,
+                RateLimitKey::Tenant(_) => tenant_window_start = start,
+                _ => {}
+            }
+            Self::commit(&mut state, key, now, limit, count);
+        }
+        Some(LocalPairWindows {
+            user_window_start,
+            tenant_window_start,
+        })
+    }
+
+    /// Give back one reserved admission, but only when each live window
+    /// still starts where the reservation counted.
+    ///
+    /// A missing, expired, or newer window is left alone, so a stale refund
+    /// never spends a newer window's room.
+    pub fn release_user_tenant_if_window(
+        &self,
+        user: Option<&str>,
+        user_window_start: u64,
+        tenant: Option<&str>,
+        tenant_window_start: u64,
+    ) {
+        self.release_user_tenant_if_window_at(
+            now_seconds(),
+            user,
+            user_window_start,
+            tenant,
+            tenant_window_start,
+        );
+    }
+
+    /// Refund at `now` (Unix seconds) only when the windows still match.
+    pub fn release_user_tenant_if_window_at(
+        &self,
+        now: u64,
+        user: Option<&str>,
+        user_window_start: u64,
+        tenant: Option<&str>,
+        tenant_window_start: u64,
+    ) {
+        let Ok(mut state) = self.inner.lock() else {
+            tracing::error!("rate limiter lock poisoned; keeping the count");
+            return;
+        };
+        for (key, expected) in [
+            user.map(|value| (RateLimitKey::User(value.to_string()), user_window_start)),
+            tenant.map(|value| (RateLimitKey::Tenant(value.to_string()), tenant_window_start)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let Some(entry) = state.entries.get(&key) else {
+                continue;
+            };
+            if entry.window_start != expected {
+                continue;
+            }
+            if now >= entry.window_start.saturating_add(entry.window_seconds) {
+                continue;
+            }
+            if entry.count <= 1 {
+                state.entries.remove(&key);
+            } else if let Some(entry) = state.entries.get_mut(&key) {
+                entry.count -= 1;
+            }
+        }
     }
 
     /// Count one request on one axis, if the axis has room for it.

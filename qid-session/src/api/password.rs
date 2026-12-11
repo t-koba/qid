@@ -44,12 +44,12 @@ pub async fn password_auth<R: Repository>(
     // count are the counts of the limiter the session routes and the
     // OIDC authorization endpoint share, so both paths refuse the same
     // logins and a refused login costs no Argon2id work.
-    if !limiter.admit(&realm, &req.email, &policy) {
+    let Some(admission) = limiter.admit(&realm, &req.email, &policy) else {
         metrics::counter!("qid_authn_rate_limited_total", "method" => "password").increment(1);
         return qid_http::error_response(QidError::TooManyRequests {
             message: "too many login attempts, please wait and try again".to_string(),
         });
-    }
+    };
     let credentials = match qid_crypto::realm_password_context(&state, &realm) {
         Ok(credentials) => credentials,
         Err(error) => return qid_http::error_response(error),
@@ -64,9 +64,9 @@ pub async fn password_auth<R: Repository>(
     {
         Ok(r) => {
             metrics::counter!("qid_authn_success_total", "method" => "password").increment(1);
-            // A successful login clears the account's admission count and
-            // gives the realm back the admission it spent.
-            limiter.succeeded(&realm, &req.email);
+            // A successful login refunds exactly the admission it spent
+            // on its account and on its realm.
+            limiter.succeeded(admission);
             r
         }
         Err(e) => {

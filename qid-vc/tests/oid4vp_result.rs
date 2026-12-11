@@ -8,8 +8,11 @@ use axum::{
     body::Body,
     http::{Method, Request, StatusCode},
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http_body_util::BodyExt;
 use qid_core::{
+    cache::{MemoryCache, SharedCache},
+    error::QidResult,
     jwt::{Audience, JwtClaims, Signer},
     models::{User, VcCredentialStatusRecord},
     state::SharedState,
@@ -19,7 +22,10 @@ use qid_crypto::{Jwk, LocalSigner, jwk::generate_es256};
 use qid_oauth::endpoints::{TokenIssueClaims, issue_access_token};
 use qid_storage::{SqlRepository, prelude::*};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use tokio::sync::OnceCell;
 use tower::ServiceExt;
 
@@ -68,6 +74,185 @@ impl TestDb {
     async fn close(self) {
         self.repo.close().await;
         self.dir.close().unwrap();
+    }
+}
+
+/// Test-only [`SharedCache`] wrapper with a deterministic virtual TTL clock.
+///
+/// `MemoryCache` uses `Instant`, while the result endpoint also validates its
+/// wall-clock `exp`; a virtual cache clock exercises the configured TTL
+/// boundary without sleeps or short request lifetimes.
+struct ExpiringCache {
+    inner: MemoryCache,
+    now: AtomicU64,
+    expires_at: Mutex<HashMap<String, u64>>,
+    oid4vp_ttl_writes: Mutex<Vec<(String, u64)>>,
+}
+
+impl ExpiringCache {
+    fn new() -> Self {
+        Self {
+            inner: MemoryCache::new(),
+            now: AtomicU64::new(0),
+            expires_at: Mutex::new(HashMap::new()),
+            oid4vp_ttl_writes: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn advance(&self, seconds: u64) {
+        self.now.fetch_add(seconds, Ordering::SeqCst);
+    }
+
+    fn virtual_now(&self) -> u64 {
+        self.now.load(Ordering::SeqCst)
+    }
+
+    fn expiry_for(&self, key: &str) -> Option<u64> {
+        self.expires_at.lock().unwrap().get(key).copied()
+    }
+
+    fn record_oid4vp_ttl(&self, key: &str, ttl_seconds: u64) {
+        if key.starts_with("oid4vp:session:") || key.starts_with("oid4vp:result:") {
+            let expires_at = self.virtual_now().saturating_add(ttl_seconds);
+            self.expires_at
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), expires_at);
+            self.oid4vp_ttl_writes
+                .lock()
+                .unwrap()
+                .push((key.to_string(), ttl_seconds));
+        }
+    }
+
+    fn evict_if_expired(&self, key: &str) -> bool {
+        let now = self.virtual_now();
+        let expired = {
+            let mut expiries = self.expires_at.lock().unwrap();
+            if expiries
+                .get(key)
+                .is_some_and(|expires_at| now >= *expires_at)
+            {
+                expiries.remove(key);
+                true
+            } else {
+                false
+            }
+        };
+        if expired {
+            self.inner.delete(key);
+        }
+        expired
+    }
+
+    fn forget_expiry(&self, key: &str) {
+        self.expires_at.lock().unwrap().remove(key);
+    }
+}
+
+impl SharedCache for ExpiringCache {
+    fn get(&self, key: &str) -> Option<Vec<u8>> {
+        if self.evict_if_expired(key) {
+            return None;
+        }
+        let value = self.inner.get(key);
+        if value.is_none() {
+            self.forget_expiry(key);
+        }
+        value
+    }
+
+    fn set(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) -> QidResult<()> {
+        self.inner.set(key, value, ttl_seconds)?;
+        self.record_oid4vp_ttl(key, ttl_seconds);
+        Ok(())
+    }
+
+    fn set_if_absent(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) -> QidResult<bool> {
+        self.evict_if_expired(key);
+        let inserted = self.inner.set_if_absent(key, value, ttl_seconds)?;
+        if inserted {
+            self.record_oid4vp_ttl(key, ttl_seconds);
+        }
+        Ok(inserted)
+    }
+
+    fn delete(&self, key: &str) {
+        self.inner.delete(key);
+        self.forget_expiry(key);
+    }
+
+    fn take(&self, key: &str) -> Option<Vec<u8>> {
+        if self.evict_if_expired(key) {
+            return None;
+        }
+        let value = self.inner.take(key);
+        self.forget_expiry(key);
+        value
+    }
+
+    fn take_and_replace_if_matches(
+        &self,
+        take_key: &str,
+        match_key: &str,
+        expected_match_value: &[u8],
+        replacement_value: Vec<u8>,
+        replacement_ttl_seconds: u64,
+    ) -> QidResult<bool> {
+        if self.evict_if_expired(take_key) || self.evict_if_expired(match_key) {
+            return Ok(false);
+        }
+        let replaced = self.inner.take_and_replace_if_matches(
+            take_key,
+            match_key,
+            expected_match_value,
+            replacement_value,
+            replacement_ttl_seconds,
+        )?;
+        if replaced {
+            self.forget_expiry(take_key);
+            self.record_oid4vp_ttl(match_key, replacement_ttl_seconds);
+        }
+        Ok(replaced)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_counter_pair(
+        &self,
+        first_key: &str,
+        first_max: u32,
+        second_key: &str,
+        second_max: u32,
+        window_seconds: u64,
+        first_candidate: ulid::Ulid,
+        second_candidate: ulid::Ulid,
+    ) -> QidResult<Option<qid_core::cache::CounterPairWindows>> {
+        self.inner.reserve_counter_pair(
+            first_key,
+            first_max,
+            second_key,
+            second_max,
+            window_seconds,
+            first_candidate,
+            second_candidate,
+        )
+    }
+
+    fn release_counter_pair(
+        &self,
+        first_key: &str,
+        first_generation: ulid::Ulid,
+        second_key: &str,
+        second_generation: ulid::Ulid,
+        window_seconds: u64,
+    ) -> QidResult<()> {
+        self.inner.release_counter_pair(
+            first_key,
+            first_generation,
+            second_key,
+            second_generation,
+            window_seconds,
+        )
     }
 }
 
@@ -714,7 +899,19 @@ async fn failed_proof_yields_no_claims() {
 
 #[tokio::test]
 async fn result_expires_with_request_ttl() {
-    let (app, state, requester, _other, _fixture, db) = setup(1).await;
+    // Comfortably live TTL keeps the first authenticated poll well inside both
+    // the cache TTL and the wall-clock `exp`; expiry is then forced
+    // deterministically between polls, with no sleeps or 1s TTL.
+    let (app, state, requester, _other, _fixture, db) = setup(600).await;
+    drop(app);
+    let cache = Arc::new(ExpiringCache::new());
+    let state = Arc::new(
+        Arc::try_unwrap(state)
+            .map_err(|_| "test state must be uniquely owned after dropping app")
+            .unwrap()
+            .with_shared_cache(cache.clone()),
+    );
+    let app = qid_vc::vc_routes::<SqlRepository>().with_state(state.clone());
     let token = issue_token(
         &state,
         &requester,
@@ -723,11 +920,52 @@ async fn result_expires_with_request_ttl() {
         None,
     )
     .await;
+    let wall_start = util::now_seconds();
     let (_, json) = post_initiation(app.clone(), &token).await;
     let state_token = json["state"].as_str().unwrap().to_string();
+    let session_key = format!("oid4vp:session:{}:{state_token}", state_token.len());
+    let result_key = format!("oid4vp:result:{}:{state_token}", state_token.len());
+    let session_deadline = cache
+        .expiry_for(&session_key)
+        .expect("session TTL recorded");
+    let result_deadline = cache.expiry_for(&result_key).expect("result TTL recorded");
+    assert_eq!(session_deadline - cache.virtual_now(), 600);
+    assert_eq!(result_deadline - cache.virtual_now(), 600);
+    assert_eq!(session_deadline, result_deadline);
+    let ttl_writes = cache.oid4vp_ttl_writes.lock().unwrap();
+    assert_eq!(ttl_writes.len(), 2, "one session and one pending result");
+    assert!(ttl_writes.iter().all(|(_, ttl)| *ttl == 600));
+    drop(ttl_writes);
+
+    // The result's stored expiry exactly matches the original signed request
+    // expiry, and the cache entries both honor the configured request TTL.
+    let session_bytes = cache.inner.get(&session_key).expect("stored session");
+    let result_bytes = cache.inner.get(&result_key).expect("stored pending result");
+    let session: serde_json::Value = serde_json::from_slice(&session_bytes).unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&result_bytes).unwrap();
+    let session_exp = session["exp"].as_u64().unwrap();
+    assert_eq!(result["exp"].as_u64().unwrap(), session_exp);
+    let request_object = session["request_object"].as_str().unwrap();
+    let request_parts: Vec<&str> = request_object.split('.').collect();
+    assert_eq!(request_parts.len(), 3, "request object is a signed JWT");
+    let request_payload = URL_SAFE_NO_PAD.decode(request_parts[1]).unwrap();
+    let request_claims: serde_json::Value = serde_json::from_slice(&request_payload).unwrap();
+    assert_eq!(request_claims["exp"].as_u64().unwrap(), session_exp);
+    assert_eq!(
+        request_claims["exp"].as_u64().unwrap() - request_claims["iat"].as_u64().unwrap(),
+        600
+    );
+    assert!(session_exp > util::now_seconds());
+    assert!(session_exp >= wall_start + 600);
+
     let response = get_result(app.clone(), &state_token, Some(&token)).await;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    // The request and result remain available through 599 virtual seconds,
+    // then both expire at the exact 600-second TTL boundary.
+    cache.advance(599);
+    let response = get_result(app.clone(), &state_token, Some(&token)).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    cache.advance(1);
     let response = get_result(app.clone(), &state_token, Some(&token)).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     db.close().await;

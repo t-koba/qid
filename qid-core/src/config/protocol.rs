@@ -981,14 +981,20 @@ pub const SUPPORTED_VC_VERIFIER_CLAIM_NAMES: [&str; 3] = ["sub", "email", "name"
 pub const SUPPORTED_VC_JWT_ALGORITHMS: [&str; 3] = ["ES256", "EdDSA", "RS256"];
 
 /// Deployment-specific `vct` used by qid's `dc+sd-jwt` issuer and Type Metadata.
+///
+/// Derived from the configured `public_base_url` as-is, trimming only
+/// trailing `/`. The scheme and port are never rewritten: an `http` base
+/// yields an `http` `vct`, and gating elsewhere decides whether `dc+sd-jwt`
+/// may be advertised or issued.
 pub fn oid4vci_dc_sd_jwt_vct(public_base_url: &str) -> String {
     let base = public_base_url.trim_end_matches('/');
-    let https_base = if let Some(rest) = base.strip_prefix("http://") {
-        format!("https://{rest}")
-    } else {
-        base.to_string()
-    };
-    format!("{https_base}/vc/v1/types/qid_identity/v1")
+    format!("{base}/vc/v1/types/qid_identity/v1")
+}
+
+/// Whether `public_base_url` can host `dc+sd-jwt` Type Metadata: a valid
+/// HTTPS URL with a host and no credentials, query, or fragment.
+pub fn oid4vci_dc_sd_jwt_base_is_https(public_base_url: &str) -> bool {
+    super::is_secure_https_url(public_base_url)
 }
 
 /// Required client-id prefix binding the verifier to its DNS name.

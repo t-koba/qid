@@ -3637,3 +3637,194 @@ async fn dc_sd_jwt_validates_with_independent_identity_kit_parser() {
 
     db.close().await;
 }
+
+#[tokio::test]
+async fn http_base_hides_dc_sd_jwt_routes_but_keeps_other_formats() {
+    const HTTP_BASE: &str = "http://id.example.com:8080";
+    // Start from the ES256 issuer app, then set only the public base to http.
+    let (app, state, user, db) = setup_es256_issuer_app().await;
+    drop(app);
+    let mut state_mut = Arc::try_unwrap(state).ok().expect("exclusive test state");
+    state_mut.plan.public_base_url = HTTP_BASE.to_string();
+    let state = Arc::new(state_mut);
+    let app = Router::new()
+        .route(&state.paths.jwks, get(test_jwks))
+        .merge(qid_vc::vc_routes::<SqlRepository>())
+        .with_state(state.clone());
+
+    // OID4VCI issuer metadata still advertises the standard and private
+    // formats, but hides the opt-in dc+sd-jwt configuration on an http base.
+    let metadata_request = Request::builder()
+        .method(Method::GET)
+        .uri("/.well-known/openid-credential-issuer")
+        .body(Body::empty())
+        .unwrap();
+    let metadata_response = app.clone().oneshot(metadata_request).await.unwrap();
+    assert_eq!(metadata_response.status(), StatusCode::OK);
+    let metadata_bytes = metadata_response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let metadata: serde_json::Value = serde_json::from_slice(&metadata_bytes).unwrap();
+    let supported = &metadata["credential_configurations_supported"];
+    assert!(
+        supported.get("qid_identity_dc_sd_jwt").is_none(),
+        "http base must not advertise dc+sd-jwt"
+    );
+    let jwt_vc_json = &supported["qid_identity_jwt_vc_json"];
+    assert!(jwt_vc_json.is_object(), "http base retains jwt_vc_json");
+    assert_eq!(jwt_vc_json["format"], "jwt_vc_json");
+    let signing = jwt_vc_json["credential_signing_alg_values_supported"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(signing, vec!["ES256"]);
+    let private = &supported["qid_identity_sd_jwt"];
+    assert!(private.is_object(), "http base retains private format");
+    assert_eq!(private["format"], "qid_sd_jwt_vc");
+    // No advertised configuration carries the http Type Metadata URL as a vct;
+    // the http base itself remains in operational endpoints (credential,
+    // jwks, nonce) and is not treated as a leak.
+    assert!(
+        !serde_json::to_string(supported)
+            .unwrap()
+            .contains(&format!("{HTTP_BASE}/vc/v1/types/qid_identity/v1")),
+        "http base must not advertise an http vct"
+    );
+
+    // Type Metadata is hidden with a sanitized 404, not a 400
+    // malformed-client-request, and never reveals the configured base URL.
+    for uri in [
+        "/vc/v1/types/qid_identity/v1",
+        "/vc/v1/types/qid_identity/v1/",
+    ] {
+        let type_request = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        let type_response = app.clone().oneshot(type_request).await.unwrap();
+        assert_eq!(
+            type_response.status(),
+            StatusCode::NOT_FOUND,
+            "http base must hide Type Metadata with 404 for {uri}"
+        );
+        let type_bytes = type_response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let type_body: serde_json::Value = serde_json::from_slice(&type_bytes).unwrap();
+        assert_eq!(type_body["error"], "invalid_request");
+        let raw = serde_json::to_string(&type_body).unwrap();
+        assert!(
+            !raw.contains(HTTP_BASE),
+            "Type Metadata 404 must stay sanitized for {uri}"
+        );
+        assert!(
+            !raw.contains("id.example.com:8080"),
+            "Type Metadata 404 must not leak host and port for {uri}"
+        );
+    }
+
+    // A syntactically valid dc+sd-jwt credential request is rejected before
+    // credentials are minted, with a sanitized error that hides the base URL.
+    let holder = generate_es256("http-base-dc-sd-jwt-holder").unwrap();
+    let stripped_jwk = stripped_public_jwk(&holder.public_jwk);
+    let (nonce, _) = fetch_c_nonce(&app, "/vc/v1/nonce").await;
+    let proof = sign_standard_proof_with_header_jwk(
+        &holder.private_pem,
+        stripped_jwk,
+        None,
+        &serde_json::json!({
+            "iss": "vc-client",
+            "aud": "https://id.example.com",
+            "iat": util::now_seconds(),
+            "nonce": nonce,
+            "jti": format!("proof-{}", ulid::Ulid::new()),
+        }),
+    );
+    let access_token =
+        issue_access_token_with_scopes(&state, &user, &["qid_identity".to_string()]).await;
+    let dc_request = Request::builder()
+        .method(Method::POST)
+        .uri("/vc/v1/credential")
+        .header("authorization", format!("Bearer {access_token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "credential_configuration_id": "qid_identity_dc_sd_jwt",
+                "proofs": { "jwt": [proof] }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let dc_response = app.clone().oneshot(dc_request).await.unwrap();
+    assert_eq!(
+        dc_response.status(),
+        StatusCode::BAD_REQUEST,
+        "http base must reject dc+sd-jwt issuance"
+    );
+    let dc_bytes = dc_response.into_body().collect().await.unwrap().to_bytes();
+    let dc_body: serde_json::Value = serde_json::from_slice(&dc_bytes).unwrap();
+    assert_eq!(dc_body["error"], "invalid_request");
+    let dc_raw = serde_json::to_string(&dc_body).unwrap();
+    assert!(
+        !dc_raw.contains(HTTP_BASE),
+        "dc+sd-jwt rejection must stay sanitized"
+    );
+    assert!(
+        !dc_raw.contains("id.example.com:8080"),
+        "dc+sd-jwt rejection must not leak host and port"
+    );
+
+    // The gate must not disable other formats: jwt_vc_json still issues on
+    // the same http base with a fresh nonce.
+    let jwt_holder = generate_es256("http-base-jwt-vc-json-holder").unwrap();
+    let jwt_stripped = stripped_public_jwk(&jwt_holder.public_jwk);
+    let jwt_proof = sign_proof_with_fresh_nonce(
+        &app,
+        &jwt_holder.private_pem,
+        jwt_stripped,
+        None,
+        serde_json::json!({
+            "iss": "vc-client",
+            "aud": "https://id.example.com",
+            "iat": util::now_seconds(),
+            "jti": format!("proof-{}", ulid::Ulid::new()),
+        }),
+    )
+    .await;
+    let jwt_request = Request::builder()
+        .method(Method::POST)
+        .uri("/vc/v1/credential")
+        .header("authorization", format!("Bearer {access_token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "credential_configuration_id": "qid_identity_jwt_vc_json",
+                "proofs": { "jwt": [jwt_proof] }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let jwt_response = app.clone().oneshot(jwt_request).await.unwrap();
+    assert_eq!(
+        jwt_response.status(),
+        StatusCode::OK,
+        "http base must keep jwt_vc_json issuance working"
+    );
+    let jwt_bytes = jwt_response.into_body().collect().await.unwrap().to_bytes();
+    let jwt_body: serde_json::Value = serde_json::from_slice(&jwt_bytes).unwrap();
+    assert!(
+        jwt_body["credentials"][0]["credential"].as_str().is_some(),
+        "jwt_vc_json credential must be minted on http base"
+    );
+
+    db.close().await;
+}

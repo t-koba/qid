@@ -283,8 +283,11 @@ pub fn is_supported_vc_issuer_signing_alg(alg: &str) -> bool {
 }
 
 /// Deployment-specific stable `vct` for the `dc+sd-jwt` identity credential.
-/// Derived from the deployment base URL so issuer metadata, the Type Metadata
-/// document, and issued tokens all share one HTTPS identifier.
+///
+/// Derived from the deployment base URL as-is (trailing `/` trimmed); the
+/// scheme and port are never rewritten. Whether the resulting `vct` may be
+/// advertised or issued is gated separately on the public base being HTTPS
+/// (see [`ensure_dc_sd_jwt_available`]).
 pub fn dc_sd_jwt_vct(public_base_url: &str) -> String {
     qid_core::config::oid4vci_dc_sd_jwt_vct(public_base_url)
 }
@@ -443,15 +446,33 @@ pub fn default_credential_configurations() -> Vec<CredentialConfiguration> {
     ]
 }
 
+/// Gate for `dc+sd-jwt` advertisement and issuance.
+///
+/// Returns `Ok` only when the public base is a valid HTTPS URL with a host
+/// and no credentials, query, or fragment; otherwise returns a sanitized
+/// `BadRequest` with no deployment URL. `jwt_vc_json` and private formats
+/// are unaffected by this gate.
+pub fn ensure_dc_sd_jwt_available(public_base_url: &str) -> QidResult<()> {
+    if qid_core::config::oid4vci_dc_sd_jwt_base_is_https(public_base_url) {
+        Ok(())
+    } else {
+        Err(QidError::BadRequest {
+            message: "dc+sd-jwt issuance is not available".to_string(),
+        })
+    }
+}
+
 /// Credential configurations for a deployment base URL and issuer signer.
 ///
 /// The private `qid_sd_jwt_vc` configuration is always present unchanged.
-/// The standard `jwt_vc_json` and opt-in `dc+sd-jwt` configurations are
-/// present only when `issuer_alg` is a supported asymmetric algorithm, with
-/// their `credential_signing_alg_values_supported` set to exactly that
-/// algorithm and the `dc+sd-jwt` `vct` derived from `public_base_url` via
-/// the canonical [`dc_sd_jwt_configuration`] builder. No example VCTs are
-/// embedded here; callers must supply the deployment base URL.
+/// The standard `jwt_vc_json` configuration is present only when `issuer_alg`
+/// is a supported asymmetric algorithm, with its
+/// `credential_signing_alg_values_supported` set to exactly that algorithm.
+/// The opt-in `dc+sd-jwt` configuration is additionally gated on the public
+/// base being a valid HTTPS URL with host and no credentials/query/fragment,
+/// with its `vct` derived from `public_base_url` via the canonical
+/// [`dc_sd_jwt_configuration`] builder. No example VCTs are embedded here;
+/// callers must supply the deployment base URL.
 pub fn credential_configurations_for_issuer(
     public_base_url: &str,
     issuer_alg: &str,
@@ -469,7 +490,9 @@ pub fn credential_configurations_for_issuer(
             Some(configuration)
         })
         .collect::<Vec<_>>();
-    if is_supported_vc_issuer_signing_alg(issuer_alg) {
+    if is_supported_vc_issuer_signing_alg(issuer_alg)
+        && qid_core::config::oid4vci_dc_sd_jwt_base_is_https(public_base_url)
+    {
         configurations.push(dc_sd_jwt_configuration(public_base_url, issuer_alg));
     }
     configurations
@@ -801,10 +824,109 @@ mod tests {
             );
             let _ = metadata;
         }
-        // http base URLs normalize to https for the stable vct.
+        // http base URLs are preserved as-is; gating decides issuance.
         assert_eq!(
             dc_sd_jwt_vct("http://id.example.com"),
+            "http://id.example.com/vc/v1/types/qid_identity/v1"
+        );
+        assert_eq!(
+            dc_sd_jwt_vct("http://id.example.com:8080"),
+            "http://id.example.com:8080/vc/v1/types/qid_identity/v1"
+        );
+        assert_eq!(
+            dc_sd_jwt_vct("http://id.example.com:8080/"),
+            "http://id.example.com:8080/vc/v1/types/qid_identity/v1"
+        );
+    }
+
+    #[test]
+    fn http_base_preserves_vct_but_gates_dc_sd_jwt() {
+        // VCT helper preserves scheme and port, trimming only trailing `/`.
+        assert_eq!(
+            dc_sd_jwt_vct("http://id.example.com:8080"),
+            "http://id.example.com:8080/vc/v1/types/qid_identity/v1"
+        );
+        assert_eq!(
+            qid_core::config::oid4vci_dc_sd_jwt_vct("http://id.example.com:8080"),
+            "http://id.example.com:8080/vc/v1/types/qid_identity/v1"
+        );
+        assert_eq!(
+            dc_sd_jwt_vct("https://id.example.com"),
             "https://id.example.com/vc/v1/types/qid_identity/v1"
+        );
+
+        // HTTPS validity gate: host required, no credentials/query/fragment.
+        assert!(qid_core::config::oid4vci_dc_sd_jwt_base_is_https(
+            "https://id.example.com"
+        ));
+        assert!(qid_core::config::oid4vci_dc_sd_jwt_base_is_https(
+            "https://id.example.com:8443"
+        ));
+        for bad in [
+            "http://id.example.com:8080",
+            "http://id.example.com",
+            "https://user@id.example.com",
+            "https://id.example.com/?query",
+            "https://id.example.com/#fragment",
+            "https://",
+            "not-a-url",
+        ] {
+            assert!(
+                !qid_core::config::oid4vci_dc_sd_jwt_base_is_https(bad),
+                "{bad} must not qualify for dc+sd-jwt"
+            );
+            assert!(
+                ensure_dc_sd_jwt_available(bad).is_err(),
+                "{bad} issuance must fail"
+            );
+            let error = ensure_dc_sd_jwt_available(bad).unwrap_err();
+            assert!(
+                !error.to_string().contains(bad),
+                "issuance error must stay sanitized, got: {error}"
+            );
+        }
+        ensure_dc_sd_jwt_available("https://id.example.com").unwrap();
+
+        // Advertisement: HTTP base omits dc+sd-jwt but retains jwt_vc_json
+        // and the private format.
+        let http_configs =
+            credential_configurations_for_issuer("http://id.example.com:8080", "ES256");
+        assert!(
+            http_configs
+                .iter()
+                .all(|c| c.id != QID_IDENTITY_DC_SD_JWT_CONFIGURATION_ID),
+            "http base must not advertise dc+sd-jwt"
+        );
+        assert!(
+            http_configs
+                .iter()
+                .any(|c| c.id == QID_IDENTITY_JWT_VC_JSON_CONFIGURATION_ID),
+            "http base retains jwt_vc_json"
+        );
+        assert!(
+            http_configs
+                .iter()
+                .any(|c| c.id == QID_IDENTITY_SD_JWT_CONFIGURATION_ID),
+            "http base retains private format"
+        );
+        assert_eq!(http_configs.len(), 2);
+
+        // HTTPS base retains all three issuance profiles.
+        let https_configs = credential_configurations_for_issuer("https://id.example.com", "ES256");
+        assert_eq!(https_configs.len(), 3);
+        assert!(
+            https_configs
+                .iter()
+                .any(|c| c.id == QID_IDENTITY_DC_SD_JWT_CONFIGURATION_ID)
+        );
+
+        // Type Metadata error path stays sanitized.
+        let error = ensure_dc_sd_jwt_available("http://id.example.com:8080").unwrap_err();
+        let response = error_response(error);
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            oauth_error_code(&bad_request("dc+sd-jwt issuance is not available")),
+            "invalid_request"
         );
     }
 

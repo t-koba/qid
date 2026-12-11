@@ -346,6 +346,14 @@ impl QidConfig {
                     ),
                 });
             }
+            if !is_secure_https_url(&self.server.public_base_url) {
+                return Err(QidError::Config {
+                    message: format!(
+                        "realm {} verifier requires an HTTPS server.public_base_url without credentials, query, or fragment",
+                        realm.id
+                    ),
+                });
+            }
             let expected_vct = protocol::oid4vci_dc_sd_jwt_vct(&self.server.public_base_url);
             if verifier.vct.as_deref() != Some(expected_vct.as_str()) {
                 return Err(QidError::Config {

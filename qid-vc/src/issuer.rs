@@ -557,6 +557,10 @@ pub async fn issue_dc_sd_jwt_from_bearer<R: Repository>(
     headers: &HeaderMap,
     request: DcSdJwtCredentialRequest,
 ) -> QidResult<String> {
+    // `dc+sd-jwt` is issuable only from a valid HTTPS public base; HTTP bases
+    // keep `jwt_vc_json`/private issuance working. Checked first so the gate
+    // holds regardless of token validity, with a sanitized message.
+    crate::ensure_dc_sd_jwt_available(&state.plan.public_base_url)?;
     let decoded = validate_credential_access_token(state, headers).await?;
 
     if request.credential_configuration_id != crate::QID_IDENTITY_DC_SD_JWT_CONFIGURATION_ID {
@@ -1622,11 +1626,19 @@ pub(crate) async fn credential_nonce<R: Repository>(
 }
 
 /// Draft-28 SD-JWT VC Type Metadata document for the `dc+sd-jwt` identity
-/// credential. The `vct` is the same deployment-specific HTTPS URL advertised
-/// in issuer metadata and embedded in issued tokens.
+/// credential. The `vct` is the same deployment-specific URL advertised
+/// in issuer metadata and embedded in issued tokens. Served only when the
+/// public base is a valid HTTPS URL; otherwise the endpoint hides the type
+/// with a sanitized 404 so an `http` base never leaks its URL. Issuance
+/// keeps its own `BadRequest` gate via [`crate::ensure_dc_sd_jwt_available`].
 pub(crate) async fn dc_sd_jwt_type_metadata_endpoint<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
 ) -> Response {
+    if !qid_core::config::oid4vci_dc_sd_jwt_base_is_https(&state.plan.public_base_url) {
+        return error_response(QidError::NotFound {
+            resource: "Credential type metadata".to_string(),
+        });
+    }
     Json(crate::dc_sd_jwt_type_metadata(&state.plan.public_base_url)).into_response()
 }
 

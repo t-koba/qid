@@ -1025,12 +1025,17 @@ impl VcVerifierConfig {
                 "realm {realm_id} protocols.vc.verifier.x5c must list at least one certificate when the verifier is enabled"
             )));
         }
-        for entry in &self.x5c {
-            if !is_canonical_standard_base64(entry) {
+        if let Err(err) = validate_vc_verifier_x5c(&self.x5c, domain) {
+            let leaf_mismatch =
+                matches!(&err, QidError::Config { message } if message.contains("does not match"));
+            if leaf_mismatch {
                 return Err(config_error(format!(
-                    "realm {realm_id} protocols.vc.verifier.x5c entry is malformed"
+                    "realm {realm_id} protocols.vc.verifier.x5c leaf certificate does not match client_id domain"
                 )));
             }
+            return Err(config_error(format!(
+                "realm {realm_id} protocols.vc.verifier.x5c entry is malformed"
+            )));
         }
         required("issuer_realm_id", &self.issuer_realm_id)?;
         let vct = required("vct", &self.vct)?;
@@ -1209,7 +1214,75 @@ fn is_canonical_standard_base64(value: &str) -> bool {
     {
         return false;
     }
-    STANDARD.decode(value).is_ok()
+    let Ok(decoded) = STANDARD.decode(value) else {
+        return false;
+    };
+    if decoded.is_empty() {
+        return false;
+    }
+    STANDARD.encode(&decoded) == value
+}
+
+/// Decode one `x5c` entry: canonical standard base64 containing exactly one
+/// complete DER X.509 certificate with no trailing bytes.
+fn decode_verifier_certificate(entry: &str) -> Option<Vec<u8>> {
+    if !is_canonical_standard_base64(entry) {
+        return None;
+    }
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let der = STANDARD.decode(entry).ok()?;
+    let (rem, _) = x509_parser::parse_x509_certificate(&der).ok()?;
+    if !rem.is_empty() {
+        return None;
+    }
+    Some(der)
+}
+
+/// Check that the leaf certificate carries a SAN DNS name equal to the
+/// `x509_san_dns` client-id domain (case-insensitive). No trust-chain or
+/// CA policy is applied here.
+fn leaf_san_matches_domain(leaf_der: &[u8], domain: &str) -> bool {
+    let Ok((rem, cert)) = x509_parser::parse_x509_certificate(leaf_der) else {
+        return false;
+    };
+    if !rem.is_empty() {
+        return false;
+    }
+    let Ok(Some(san)) = cert.subject_alternative_name() else {
+        return false;
+    };
+    san.value.general_names.iter().any(|name| match name {
+        x509_parser::extensions::GeneralName::DNSName(dns) => dns.eq_ignore_ascii_case(domain),
+        _ => false,
+    })
+}
+
+/// Validate the configured `x5c` chain: each entry is canonical base64 with
+/// exactly one parseable DER certificate, and the leaf SAN binds to the
+/// client-id domain.
+fn validate_vc_verifier_x5c(x5c: &[String], client_domain: &str) -> QidResult<()> {
+    let mut leaf_der: Option<Vec<u8>> = None;
+    for (index, entry) in x5c.iter().enumerate() {
+        let Some(der) = decode_verifier_certificate(entry) else {
+            return Err(QidError::Config {
+                message: "x5c entry is malformed".to_string(),
+            });
+        };
+        if index == 0 {
+            leaf_der = Some(der);
+        }
+    }
+    let Some(leaf) = leaf_der else {
+        return Err(QidError::Config {
+            message: "x5c entry is malformed".to_string(),
+        });
+    };
+    if !leaf_san_matches_domain(&leaf, client_domain) {
+        return Err(QidError::Config {
+            message: "x5c leaf certificate does not match client_id domain".to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Default cap on unauthenticated Nonce Endpoint issuances per realm and window.

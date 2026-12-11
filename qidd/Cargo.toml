@@ -25,6 +25,7 @@ aws-kms-signer = ["qid-crypto/aws-kms-signer"]
 [dependencies]
 x509-parser = { workspace = true, features = ["verify"] }
 anyhow = { workspace = true }
+base64 = { workspace = true }
 axum = { workspace = true }
 metrics = { workspace = true }
 axum-server = { workspace = true }

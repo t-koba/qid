@@ -1531,6 +1531,7 @@ fn initialize_signing_material(
         .unwrap_or(0);
     let mut vc_issuer_signers = BTreeMap::new();
     let mut vc_verifier_signers: BTreeMap<String, Arc<dyn Signer>> = BTreeMap::new();
+    let mut vc_verifier_jwks: BTreeMap<String, qid_crypto::jwk::Jwk> = BTreeMap::new();
     let mut primary_signer: Option<Arc<dyn Signer>> = None;
     let mut pep_assertion_signers: BTreeMap<String, Arc<dyn Signer>> = BTreeMap::new();
     let mut jwks = Vec::new();
@@ -1544,7 +1545,7 @@ fn initialize_signing_material(
         {
             continue;
         }
-        let (signer, kr_jwks) = match configured.signer.r#type.as_str() {
+        let (signer, kr_jwks, active_jwk) = match configured.signer.r#type.as_str() {
             "local" => {
                 let keyring = load_or_generate_local_keyring(
                     state_dir,
@@ -1555,12 +1556,26 @@ fn initialize_signing_material(
                 .context("failed to initialize local signing key")?;
                 let signer: Arc<dyn Signer> =
                     Arc::new(keyring.active_signer().context("no active signer")?.clone());
-                (signer, keyring.jwks())
+                let active_kid = keyring.active_kid().to_string();
+                let jwks = keyring.jwks();
+                let active_jwk = jwks
+                    .keys
+                    .iter()
+                    .find(|jwk| jwk.kid == active_kid)
+                    .cloned()
+                    .context("local signing keyring has no active JWK")?;
+                (signer, jwks, active_jwk)
             }
             "kms" => {
                 #[cfg(feature = "aws-kms-signer")]
                 {
-                    initialize_aws_kms_signer(configured)?
+                    let (signer, jwks) = initialize_aws_kms_signer(configured)?;
+                    let active_jwk = jwks
+                        .keys
+                        .first()
+                        .cloned()
+                        .context("AWS KMS keyring has no configured public JWK")?;
+                    (signer, jwks, active_jwk)
                 }
                 #[cfg(not(feature = "aws-kms-signer"))]
                 {
@@ -1592,6 +1607,7 @@ fn initialize_signing_material(
                 && realm.protocols.vc.verifier.verifier_key_ref.as_deref() == Some(&configured.name)
             {
                 vc_verifier_signers.insert(realm.id.clone(), signer.clone());
+                vc_verifier_jwks.insert(realm.id.clone(), active_jwk.clone());
             }
         }
         for jwk in &kr_jwks.keys {
@@ -1605,7 +1621,12 @@ fn initialize_signing_material(
         append_keyring_jwks(&mut jwks, &kr_jwks)?;
     }
 
-    validate_vc_verifier_signing_material(config, &vc_issuer_signers, &vc_verifier_signers)?;
+    validate_vc_verifier_signing_material(
+        config,
+        &vc_issuer_signers,
+        &vc_verifier_signers,
+        &vc_verifier_jwks,
+    )?;
     Ok(SigningMaterial {
         signer: primary_signer.context("no primary signing key")?,
         vc_issuer_signers,
@@ -1616,14 +1637,137 @@ fn initialize_signing_material(
     })
 }
 
+/// Bind the configured leaf certificate to the active request-signer key.
+///
+/// Supports the `ES256` (P-256), `EdDSA` (Ed25519) and `RS256` capability set
+/// by comparing the leaf SubjectPublicKeyInfo to the active JWK (`local`:
+/// the active `kid` JWK, AWS KMS: the configured public JWK). No CA trust or
+/// chain validation is performed; parsing failures and mismatches fail
+/// closed with generic errors that expose no key material.
+fn verifier_leaf_key_matches_jwk(leaf_der: &[u8], jwk: &qid_crypto::jwk::Jwk) -> bool {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let Ok((rem, cert)) = x509_parser::parse_x509_certificate(leaf_der) else {
+        return false;
+    };
+    if !rem.is_empty() {
+        return false;
+    }
+    let spki = cert.public_key();
+    let Ok(parsed) = spki.parsed() else {
+        return false;
+    };
+    match (jwk.kty.as_str(), jwk.crv.as_deref(), jwk.alg.as_deref()) {
+        ("EC", Some("P-256"), Some("ES256")) => {
+            let curve_oid = spki
+                .algorithm
+                .parameters
+                .as_ref()
+                .and_then(|parameters| parameters.as_oid().ok());
+            if spki.algorithm.algorithm.to_id_string() != "1.2.840.10045.2.1"
+                || curve_oid.is_none_or(|oid| oid.to_id_string() != "1.2.840.10045.3.1.7")
+            {
+                return false;
+            }
+            let (Some(x_b64), Some(y_b64)) = (jwk.x.as_deref(), jwk.y.as_deref()) else {
+                return false;
+            };
+            let (Ok(x), Ok(y)) = (URL_SAFE_NO_PAD.decode(x_b64), URL_SAFE_NO_PAD.decode(y_b64))
+            else {
+                return false;
+            };
+            if x.len() != 32 || y.len() != 32 {
+                return false;
+            }
+            let x509_parser::public_key::PublicKey::EC(point) = parsed else {
+                return false;
+            };
+            let data = point.data();
+            if data.len() != 65 || data[0] != 0x04 {
+                return false;
+            }
+            data[1..33] == x[..] && data[33..65] == y[..]
+        }
+        ("OKP", Some("Ed25519"), Some("EdDSA")) => {
+            if spki.algorithm.algorithm.to_id_string() != "1.3.101.112"
+                || spki.algorithm.parameters.is_some()
+            {
+                return false;
+            }
+            let Some(x_b64) = jwk.x.as_deref() else {
+                return false;
+            };
+            let Ok(x) = URL_SAFE_NO_PAD.decode(x_b64) else {
+                return false;
+            };
+            if x.len() != 32 {
+                return false;
+            }
+            let x509_parser::public_key::PublicKey::Unknown(raw) = parsed else {
+                return false;
+            };
+            raw.len() == 32 && raw == &x[..]
+        }
+        ("RSA", None, Some("RS256")) => {
+            let (Some(n_b64), Some(e_b64)) = (jwk.n.as_deref(), jwk.e.as_deref()) else {
+                return false;
+            };
+            let (Ok(n), Ok(e)) = (URL_SAFE_NO_PAD.decode(n_b64), URL_SAFE_NO_PAD.decode(e_b64))
+            else {
+                return false;
+            };
+            if n.is_empty() || e.is_empty() {
+                return false;
+            }
+            let x509_parser::public_key::PublicKey::RSA(rsa) = parsed else {
+                return false;
+            };
+            fn trim_leading_zeros(bytes: &[u8]) -> &[u8] {
+                let mut trimmed = bytes;
+                while trimmed.len() > 1 && trimmed[0] == 0 {
+                    trimmed = &trimmed[1..];
+                }
+                trimmed
+            }
+            trim_leading_zeros(rsa.modulus) == trim_leading_zeros(&n)
+                && trim_leading_zeros(rsa.exponent) == trim_leading_zeros(&e)
+        }
+        _ => false,
+    }
+}
+
+fn decode_verifier_leaf_der(x5c: &[String]) -> anyhow::Result<Vec<u8>> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let leaf_b64 = x5c
+        .first()
+        .context("OID4VP verifier x5c chain is malformed")?;
+    let der = STANDARD
+        .decode(leaf_b64)
+        .map_err(|_| anyhow::anyhow!("OID4VP verifier certificate is malformed"))?;
+    if der.is_empty() {
+        anyhow::bail!("OID4VP verifier certificate is malformed");
+    }
+    let (rem, _) = x509_parser::parse_x509_certificate(&der)
+        .map_err(|_| anyhow::anyhow!("OID4VP verifier certificate is malformed"))?;
+    if !rem.is_empty() {
+        anyhow::bail!("OID4VP verifier certificate is malformed");
+    }
+    // Enforce canonical base64 without exposing certificate bytes.
+    if STANDARD.encode(&der) != *leaf_b64 {
+        anyhow::bail!("OID4VP verifier certificate is malformed");
+    }
+    Ok(der)
+}
+
 /// Refuse request configurations that cannot interoperate with the loaded
 /// issuer/verifier signing material. The request signer must be asymmetric,
-/// and the verifier's advertised SD-JWT algorithms must include the trusted
-/// qid issuer's actual signing algorithm.
+/// the verifier's advertised SD-JWT algorithms must include the trusted
+/// qid issuer's actual signing algorithm, and the configured leaf
+/// certificate public key must match the active request-signer key.
 fn validate_vc_verifier_signing_material(
     config: &QidConfig,
     issuer_signers: &BTreeMap<String, Arc<dyn Signer>>,
     verifier_signers: &BTreeMap<String, Arc<dyn Signer>>,
+    verifier_jwks: &BTreeMap<String, qid_crypto::jwk::Jwk>,
 ) -> anyhow::Result<()> {
     for realm in config
         .realms
@@ -1667,6 +1811,22 @@ fn validate_vc_verifier_signing_material(
         {
             anyhow::bail!(
                 "OID4VP client metadata for realm {} must accept its trusted issuer signing algorithm",
+                realm.id
+            );
+        }
+        let verifier_jwk = verifier_jwks
+            .get(&realm.id)
+            .context("OID4VP verifier signer key is not loaded for its realm")?;
+        if verifier_jwk.alg.as_deref() != Some(request_signer.algorithm()) {
+            anyhow::bail!(
+                "OID4VP verifier key metadata for realm {} does not match its request signer",
+                realm.id
+            );
+        }
+        let leaf_der = decode_verifier_leaf_der(&verifier.x5c)?;
+        if !verifier_leaf_key_matches_jwk(&leaf_der, verifier_jwk) {
+            anyhow::bail!(
+                "OID4VP verifier certificate for realm {} does not match its request signer",
                 realm.id
             );
         }
@@ -2665,27 +2825,83 @@ mod tests {
         Some(socket.local_addr().expect("local UDP address").to_string())
     }
 
-    #[test]
-    fn oid4vp_signing_material_requires_supported_request_and_issuer_algorithms() {
+    fn rcgen_self_signed_cert_b64(key_pair: &rcgen::KeyPair, domain: &str) -> String {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut params =
+            rcgen::CertificateParams::new(vec![domain.to_string()]).expect("cert params");
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        let cert = params.self_signed(key_pair).expect("self-signed cert");
+        STANDARD.encode(cert.der())
+    }
+
+    fn es256_cert_and_jwk(domain: &str, kid: &str) -> (String, String, qid_crypto::jwk::Jwk) {
+        let key_pair =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("es256 key");
+        let private_pem = key_pair.serialize_pem();
+        let cert_b64 = rcgen_self_signed_cert_b64(&key_pair, domain);
+        let jwk = qid_crypto::jwk::es256_jwk_from_pem(kid, &private_pem).expect("es256 jwk");
+        (cert_b64, private_pem, jwk)
+    }
+
+    fn eddsa_cert_and_jwk(domain: &str, kid: &str) -> (String, String, qid_crypto::jwk::Jwk) {
+        let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("eddsa key");
+        let private_pem = key_pair.serialize_pem();
+        let cert_b64 = rcgen_self_signed_cert_b64(&key_pair, domain);
+        let jwk = qid_crypto::jwk::eddsa_jwk_from_pem(kid, &private_pem).expect("eddsa jwk");
+        (cert_b64, private_pem, jwk)
+    }
+
+    fn oid4vp_test_config_with_x5c(x5c: Vec<String>) -> QidConfig {
         let mut config = minimal_config();
         let mut issuer = config.realms[0].clone();
         issuer.id = "issuer".to_string();
         issuer.issuer = "https://id.example.com/realms/issuer".to_string();
         config.realms[0].protocols.vc.verifier.enabled = true;
+        config.realms[0].protocols.vc.verifier.client_id =
+            Some("x509_san_dns:verifier.example.com".to_string());
+        config.realms[0].protocols.vc.verifier.verifier_key_ref = Some("vc-verifier".to_string());
+        config.realms[0].protocols.vc.verifier.x5c = x5c;
         config.realms[0].protocols.vc.verifier.issuer_realm_id = Some("issuer".to_string());
+        config.realms[0].protocols.vc.verifier.vct =
+            Some("https://id.example.com/vc/v1/types/qid_identity/v1".to_string());
+        config.realms[0].protocols.vc.verifier.requested_claims = vec!["email".to_string()];
+        config.realms[0].protocols.vc.verifier.request_uri_base =
+            Some("https://id.example.com/vc/v1/verifier/request".to_string());
+        config.realms[0].protocols.vc.verifier.response_uri =
+            Some("https://verifier.example.com/direct_post".to_string());
+        config.realms[0].protocols.vc.verifier.session_ttl_seconds = Some(600);
+        config.realms[0].protocols.vc.verifier.request_audience =
+            Some("api://qid/vc-verifier-request".to_string());
+        config.realms[0]
+            .protocols
+            .vc
+            .verifier
+            .max_presentation_bytes = Some(65_536);
+        config.realms[0]
+            .protocols
+            .vc
+            .verifier
+            .key_binding_max_age_seconds = Some(300);
+        config.realms[0].protocols.vc.verifier.clock_skew_seconds = Some(60);
         config.realms[0].protocols.vc.verifier.client_metadata = Some(json!({
             "vp_formats_supported": {"dc+sd-jwt": {
-                "sd-jwt_alg_values": ["ES256"],
-                "kb-jwt_alg_values": ["ES256"]
+                "sd-jwt_alg_values": ["ES256", "EdDSA", "RS256"],
+                "kb-jwt_alg_values": ["ES256", "EdDSA", "RS256"]
             }}
         }));
         config.realms.push(issuer);
+        config
+    }
 
-        let request_key = qid_crypto::jwk::generate_es256("request").unwrap();
+    #[test]
+    fn oid4vp_signing_material_requires_supported_request_and_issuer_algorithms() {
+        let (cert_b64, request_pem, request_jwk) =
+            es256_cert_and_jwk("verifier.example.com", "request");
+        let config = oid4vp_test_config_with_x5c(vec![cert_b64]);
+
         let issuer_key = qid_crypto::jwk::generate_es256("issuer").unwrap();
         let request_signer: Arc<dyn Signer> = Arc::new(
-            qid_crypto::LocalSigner::from_ec_pem("request", request_key.private_pem.as_bytes())
-                .unwrap(),
+            qid_crypto::LocalSigner::from_ec_pem("request", request_pem.as_bytes()).unwrap(),
         );
         let issuer_signer: Arc<dyn Signer> = Arc::new(
             qid_crypto::LocalSigner::from_ec_pem("issuer", issuer_key.private_pem.as_bytes())
@@ -2693,32 +2909,228 @@ mod tests {
         );
         let issuer_signers = BTreeMap::from([("issuer".to_string(), issuer_signer.clone())]);
         let verifier_signers = BTreeMap::from([("corp".to_string(), request_signer.clone())]);
-        validate_vc_verifier_signing_material(&config, &issuer_signers, &verifier_signers).unwrap();
+        let verifier_jwks = BTreeMap::from([("corp".to_string(), request_jwk.clone())]);
+        validate_vc_verifier_signing_material(
+            &config,
+            &issuer_signers,
+            &verifier_signers,
+            &verifier_jwks,
+        )
+        .unwrap();
 
         let unsupported: Arc<dyn Signer> = Arc::new(qid_crypto::LocalSigner::from_secret(
             "request",
             b"test secret",
         ));
         let invalid_verifier = BTreeMap::from([("corp".to_string(), unsupported.clone())]);
+        // Unsupported signer fails even when the JWK map still matches the leaf.
         assert!(
-            validate_vc_verifier_signing_material(&config, &issuer_signers, &invalid_verifier,)
-                .is_err()
+            validate_vc_verifier_signing_material(
+                &config,
+                &issuer_signers,
+                &invalid_verifier,
+                &verifier_jwks,
+            )
+            .is_err()
         );
         let invalid_issuer = BTreeMap::from([("issuer".to_string(), unsupported)]);
         assert!(
-            validate_vc_verifier_signing_material(&config, &invalid_issuer, &verifier_signers,)
-                .is_err()
+            validate_vc_verifier_signing_material(
+                &config,
+                &invalid_issuer,
+                &verifier_signers,
+                &verifier_jwks,
+            )
+            .is_err()
         );
 
-        config.realms[0].protocols.vc.verifier.client_metadata = Some(json!({
+        let mut bad_metadata = config.clone();
+        bad_metadata.realms[0].protocols.vc.verifier.client_metadata = Some(json!({
             "vp_formats_supported": {"dc+sd-jwt": {
                 "sd-jwt_alg_values": ["EdDSA"],
                 "kb-jwt_alg_values": ["ES256"]
             }}
         }));
         assert!(
-            validate_vc_verifier_signing_material(&config, &issuer_signers, &verifier_signers,)
-                .is_err()
+            validate_vc_verifier_signing_material(
+                &bad_metadata,
+                &issuer_signers,
+                &verifier_signers,
+                &verifier_jwks,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn oid4vp_verifier_leaf_binding_matches_active_key() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        // ES256: matching leaf passes, mismatched key fails.
+        let (cert_b64, request_pem, request_jwk) =
+            es256_cert_and_jwk("verifier.example.com", "request");
+        let config = oid4vp_test_config_with_x5c(vec![cert_b64.clone()]);
+        let request_signer: Arc<dyn Signer> = Arc::new(
+            qid_crypto::LocalSigner::from_ec_pem("request", request_pem.as_bytes()).unwrap(),
+        );
+        let issuer_key = qid_crypto::jwk::generate_es256("issuer").unwrap();
+        let issuer_signer: Arc<dyn Signer> = Arc::new(
+            qid_crypto::LocalSigner::from_ec_pem("issuer", issuer_key.private_pem.as_bytes())
+                .unwrap(),
+        );
+        let issuer_signers = BTreeMap::from([("issuer".to_string(), issuer_signer)]);
+        let verifier_signers = BTreeMap::from([("corp".to_string(), request_signer)]);
+        let verifier_jwks = BTreeMap::from([("corp".to_string(), request_jwk.clone())]);
+        validate_vc_verifier_signing_material(
+            &config,
+            &issuer_signers,
+            &verifier_signers,
+            &verifier_jwks,
+        )
+        .unwrap();
+
+        // Signer mismatch: same cert, different active JWK fails closed.
+        let (_, _, other_jwk) = es256_cert_and_jwk("verifier.example.com", "other");
+        let mismatched_jwks = BTreeMap::from([("corp".to_string(), other_jwk)]);
+        let err = validate_vc_verifier_signing_material(
+            &config,
+            &issuer_signers,
+            &verifier_signers,
+            &mismatched_jwks,
+        )
+        .expect_err("signer mismatch must fail");
+        assert!(
+            err.to_string().contains("does not match"),
+            "mismatch must be actionable, got: {err}"
+        );
+
+        // Malformed DER fails closed without exposing key material.
+        let mut malformed = config.clone();
+        malformed.realms[0].protocols.vc.verifier.x5c =
+            vec![STANDARD.encode(b"not a DER certificate")];
+        assert!(
+            validate_vc_verifier_signing_material(
+                &malformed,
+                &issuer_signers,
+                &verifier_signers,
+                &verifier_jwks,
+            )
+            .is_err()
+        );
+
+        // EdDSA: matching leaf passes, mismatched key fails.
+        let (eddsa_b64, eddsa_pem, eddsa_jwk) =
+            eddsa_cert_and_jwk("verifier.example.com", "eddsa-request");
+        let eddsa_config = oid4vp_test_config_with_x5c(vec![eddsa_b64]);
+        let eddsa_signer: Arc<dyn Signer> = Arc::new(
+            qid_crypto::LocalSigner::from_eddsa_pem("eddsa-request", eddsa_pem.as_bytes()).unwrap(),
+        );
+        let eddsa_signers = BTreeMap::from([("corp".to_string(), eddsa_signer.clone())]);
+        let eddsa_jwks = BTreeMap::from([("corp".to_string(), eddsa_jwk)]);
+        validate_vc_verifier_signing_material(
+            &eddsa_config,
+            &issuer_signers,
+            &eddsa_signers,
+            &eddsa_jwks,
+        )
+        .unwrap();
+        let (_, _, other_eddsa_jwk) = eddsa_cert_and_jwk("verifier.example.com", "other-eddsa");
+        let mismatched_eddsa = BTreeMap::from([("corp".to_string(), other_eddsa_jwk)]);
+        assert!(
+            validate_vc_verifier_signing_material(
+                &eddsa_config,
+                &issuer_signers,
+                &eddsa_signers,
+                &mismatched_eddsa,
+            )
+            .is_err()
+        );
+
+        // RS256 (KMS-style public JWK): matching leaf passes, mismatched key fails.
+        struct Rs256StubSigner;
+        impl Signer for Rs256StubSigner {
+            fn sign(&self, _claims: &qid_core::jwt::JwtClaims) -> anyhow::Result<String> {
+                anyhow::bail!("stub signer does not sign")
+            }
+            fn sign_with_typ(
+                &self,
+                _claims: &qid_core::jwt::JwtClaims,
+                _typ: &str,
+            ) -> anyhow::Result<String> {
+                anyhow::bail!("stub signer does not sign")
+            }
+            fn decode_signature_only(
+                &self,
+                _token: &str,
+            ) -> anyhow::Result<qid_core::jwt::TokenData<qid_core::jwt::JwtClaims>> {
+                anyhow::bail!("stub signer does not verify")
+            }
+            fn decode_with_aud(
+                &self,
+                _token: &str,
+                _expected_audience: &str,
+            ) -> anyhow::Result<qid_core::jwt::TokenData<qid_core::jwt::JwtClaims>> {
+                anyhow::bail!("stub signer does not verify")
+            }
+            fn algorithm(&self) -> &'static str {
+                "RS256"
+            }
+        }
+        let rsa_cert_b64 = "MIIDQDCCAiigAwIBAgIUeQBE02ifYcLJl5nIFHWorLTB9RwwDQYJKoZIhvcNAQELBQAwHzEdMBsGA1UEAwwUdmVyaWZpZXIuZXhhbXBsZS5jb20wHhcNMjYxMjExMTczMTAxWhcNMzYxMjA4MTczMTAxWjAfMR0wGwYDVQQDDBR2ZXJpZmllci5leGFtcGxlLmNvbTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAJEQPC0IV1rUL/L0us0Pomn4RgqjCVRkILn2KkpzVWHa7l2erd7QSfNY0+o5lLWVWYJQmBTGGyl/AFiGPNuZ5N4nIOuCBMungiGNWZmKYknLxqbR19BVv+u4U8TLTHJ0LAh0MJetvRqsKEkRWN/3UmygkHuQGsnbpzIaH8r125kg4G/pmXNzwcW58ysKLv3Ndc6xJR3j/Tli7iu0QoSPNrGSgyY1ZAovArtozHU15D35yTTQS21vSzVQSv8IgIZdNX3lNGxlhKj6F1O0gK4SheR1S0yHNdgLeyi3Ps88LBoqmDGpuM8n7gUkZFuBgMLg8O5YC2A3dFKmSgSRIn/4AI8CAwEAAaN0MHIwHQYDVR0OBBYEFArG1dMMOkdGinOU+UiEI0S87WfGMB8GA1UdIwQYMBaAFArG1dMMOkdGinOU+UiEI0S87WfGMA8GA1UdEwEB/wQFMAMBAf8wHwYDVR0RBBgwFoIUdmVyaWZpZXIuZXhhbXBsZS5jb20wDQYJKoZIhvcNAQELBQADggEBAE1uGFDZNwfEuIlDkC7ZxuH42m8R4xnDSzgpBHFkKAGvgCIEuP+gZ2JtCxS31KJKpW7qE7m+H4YN9/hu/Ie/Ni4sixVUKtXeA9oMmSFNVGQiXk0RNm9GyjUCQRcyLs16mQkv6FQm58LFBHyTGiLQDJgM+/85UEo5iSxi/at/lXD1Lp1LHIgXpx3HIkQasoE7bokIxREZ8n9IaqZGtMppEU2lcLKAC/u15uE7ydmeYkfh4fIwuJeuZz+cPenKH5BPe0bes/2IIQXqWApJgp2VeQT3P0rGlVHLqqV/bOS7SNhTwAuqJN8hHfPVhd2LDt3/CTggBQbJcsT7y+lUU/ZCJhg=";
+        let rsa_n = "kRA8LQhXWtQv8vS6zQ-iafhGCqMJVGQgufYqSnNVYdruXZ6t3tBJ81jT6jmUtZVZglCYFMYbKX8AWIY825nk3icg64IEy6eCIY1ZmYpiScvGptHX0FW_67hTxMtMcnQsCHQwl629GqwoSRFY3_dSbKCQe5AaydunMhofyvXbmSDgb-mZc3PBxbnzKwou_c11zrElHeP9OWLuK7RChI82sZKDJjVkCi8Cu2jMdTXkPfnJNNBLbW9LNVBK_wiAhl01feU0bGWEqPoXU7SArhKF5HVLTIc12At7KLc-zzwsGiqYMam4zyfuBSRkW4GAwuDw7lgLYDd0UqZKBJEif_gAjw";
+        let rsa_jwk = qid_crypto::jwk::Jwk {
+            kty: "RSA".to_string(),
+            crv: None,
+            x: None,
+            y: None,
+            n: Some(rsa_n.to_string()),
+            e: Some("AQAB".to_string()),
+            kid: "rsa-request".to_string(),
+            use_: Some("sig".to_string()),
+            alg: Some("RS256".to_string()),
+        };
+        let rsa_config = oid4vp_test_config_with_x5c(vec![rsa_cert_b64.to_string()]);
+        // KMS-style: the request signer is the configured public JWK's algorithm
+        // view; key match is enforced through the JWK map.
+        let rsa_signer: Arc<dyn Signer> = Arc::new(Rs256StubSigner);
+        let rsa_signers = BTreeMap::from([("corp".to_string(), rsa_signer.clone())]);
+        let rsa_jwks = BTreeMap::from([("corp".to_string(), rsa_jwk.clone())]);
+        validate_vc_verifier_signing_material(
+            &rsa_config,
+            &issuer_signers,
+            &rsa_signers,
+            &rsa_jwks,
+        )
+        .unwrap();
+        assert!(verifier_leaf_key_matches_jwk(
+            &STANDARD.decode(rsa_cert_b64).expect("rsa der"),
+            &rsa_jwk
+        ));
+        let mut wrong_rsa_jwk = rsa_jwk.clone();
+        wrong_rsa_jwk.n = Some("AQAB".to_string());
+        assert!(!verifier_leaf_key_matches_jwk(
+            &STANDARD.decode(rsa_cert_b64).expect("rsa der"),
+            &wrong_rsa_jwk
+        ));
+        let wrong_rsa_jwks = BTreeMap::from([("corp".to_string(), wrong_rsa_jwk)]);
+        assert!(
+            validate_vc_verifier_signing_material(
+                &rsa_config,
+                &issuer_signers,
+                &rsa_signers,
+                &wrong_rsa_jwks,
+            )
+            .is_err()
+        );
+        // Key-type mismatch (RSA leaf with ES256 JWK) must also fail.
+        let rsa_mismatch_jwks = BTreeMap::from([("corp".to_string(), request_jwk)]);
+        assert!(
+            validate_vc_verifier_signing_material(
+                &rsa_config,
+                &issuer_signers,
+                &rsa_signers,
+                &rsa_mismatch_jwks,
+            )
+            .is_err()
         );
     }
 

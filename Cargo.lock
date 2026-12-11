@@ -4093,6 +4093,7 @@ dependencies = [
  "ulid",
  "unicode-normalization",
  "url",
+ "x509-parser 0.17.0",
  "zeroize",
 ]
 
@@ -4808,6 +4809,7 @@ dependencies = [
  "anyhow",
  "axum",
  "axum-server",
+ "base64 0.22.1",
  "clap",
  "hex",
  "hmac 0.12.1",

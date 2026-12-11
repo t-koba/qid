@@ -5415,11 +5415,25 @@ fn saml_persistent_nameid_samples_have_pairwise_secrets() {
     }
 }
 
+fn verifier_test_leaf_b64() -> &'static str {
+    // Self-signed ES256 leaf with `SAN:DNS:verifier.example.com`.
+    "MIIBszCCAVqgAwIBAgIUIm/owUhxriBTeLA3+V8nLArFH+wwCgYIKoZIzj0EAwIwHzEdMBsGA1UEAwwUdmVyaWZpZXIuZXhhbXBsZS5jb20wHhcNMjYxMjExMTczMTAwWhcNMzYxMjA4MTczMTAwWjAfMR0wGwYDVQQDDBR2ZXJpZmllci5leGFtcGxlLmNvbTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABDC+R69CwsSeYyysG+AZx9WZsLUlOHirGt5Rn+sLk/Wfl5NH4AT9eA7inc0g8pcT1qEfIhCgFSNi5TDwWK5kp16jdDByMB0GA1UdDgQWBBTCJzMzmDyquUtIEZ/vPZACBEq+uTAfBgNVHSMEGDAWgBTCJzMzmDyquUtIEZ/vPZACBEq+uTAPBgNVHRMBAf8EBTADAQH/MB8GA1UdEQQYMBaCFHZlcmlmaWVyLmV4YW1wbGUuY29tMAoGCCqGSM49BAMCA0cAMEQCIFrKqV+HCsl6A5RG4fLGQT8OmwW893AXBceg0+aySPpyAiAGO9R92XXLi+dBa07lRMQ0XaS7mlMsFe8FEoMeG0TIwA=="
+}
+
+fn verifier_test_ca_b64() -> &'static str {
+    // Second chain entry: valid DER with matching SAN (only the leaf SAN is bound).
+    "MIIBdDCCASagAwIBAgIUSvX7Tf61YFx62hN25n+6nd2jN5YwBQYDK2VwMB8xHTAbBgNVBAMMFHZlcmlmaWVyLmV4YW1wbGUuY29tMB4XDTI2MTIxMTE3MzEwMVoXDTM2MTIwODE3MzEwMVowHzEdMBsGA1UEAwwUdmVyaWZpZXIuZXhhbXBsZS5jb20wKjAFBgMrZXADIQD/+eSOmxZBfSzmrqpyCcqxtaBCV5Rz0svui5nBmxzTAKN0MHIwHQYDVR0OBBYEFO2JGWY8H2k6neYYK7y6FiuHw2gqMB8GA1UdIwQYMBaAFO2JGWY8H2k6neYYK7y6FiuHw2gqMA8GA1UdEwEB/wQFMAMBAf8wHwYDVR0RBBgwFoIUdmVyaWZpZXIuZXhhbXBsZS5jb20wBQYDK2VwA0EAxtwOfKAEF8yyeIMpkJBhbO7eRBF4/0fIPa+TYtAiGhe1nO3JJ6JwKcCdFO0axuKviSnWZuNEvr4wHgjYHm+yBA=="
+}
+
+fn verifier_mismatched_leaf_b64() -> &'static str {
+    // Valid DER whose SAN is `other.example.com`, for DNS-mismatch tests.
+    "MIIBqzCCAVGgAwIBAgIUUvhuNddp5AH05yEUItUHo6ZlSQQwCgYIKoZIzj0EAwIwHDEaMBgGA1UEAwwRb3RoZXIuZXhhbXBsZS5jb20wHhcNMjYxMjExMTczMTAxWhcNMzYxMjA4MTczMTAxWjAcMRowGAYDVQQDDBFvdGhlci5leGFtcGxlLmNvbTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABDC+R69CwsSeYyysG+AZx9WZsLUlOHirGt5Rn+sLk/Wfl5NH4AT9eA7inc0g8pcT1qEfIhCgFSNi5TDwWK5kp16jcTBvMB0GA1UdDgQWBBTCJzMzmDyquUtIEZ/vPZACBEq+uTAfBgNVHSMEGDAWgBTCJzMzmDyquUtIEZ/vPZACBEq+uTAPBgNVHRMBAf8EBTADAQH/MBwGA1UdEQQVMBOCEW90aGVyLmV4YW1wbGUuY29tMAoGCCqGSM49BAMCA0gAMEUCIQD/qQQNuaPXNn+dKyqqHEy0sv2TxiJZAgswECR2dGmcxgIgHwz0Tu6ihV6FEsp99q9LhyRIpwEzP62YLvTbBAnidlQ="
+}
+
 fn verifier_test_x5c() -> Vec<String> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
     vec![
-        STANDARD.encode(b"verifier-cert-der-1"),
-        STANDARD.encode(b"ca-cert-der-2"),
+        verifier_test_leaf_b64().to_string(),
+        verifier_test_ca_b64().to_string(),
     ]
 }
 
@@ -5723,4 +5737,70 @@ fn vc_verifier_enabled_field_and_cross_field_validation() {
         .keyrings
         .retain(|key| key.name != "oidc-primary");
     assert!(no_primary.validate().is_err());
+}
+
+#[test]
+fn vc_verifier_x5c_requires_canonical_der_with_matching_san() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let valid = verifier_enabled_config();
+    valid.validate().unwrap();
+
+    // Canonical base64 that is not DER fails closed.
+    let mut malformed_der = valid.clone();
+    malformed_der.realms[0].protocols.vc.verifier.x5c =
+        vec![STANDARD.encode(b"not a DER certificate")];
+    assert!(malformed_der.validate().is_err());
+
+    // DER with trailing bytes fails closed (exactly one certificate required).
+    let mut trailing = valid.clone();
+    let mut der = STANDARD
+        .decode(verifier_test_leaf_b64())
+        .expect("leaf decodes");
+    der.push(0x00);
+    trailing.realms[0].protocols.vc.verifier.x5c = vec![STANDARD.encode(&der)];
+    assert!(trailing.validate().is_err());
+
+    // Non-canonical base64 (whitespace, missing padding) fails closed.
+    let mut non_canonical = valid.clone();
+    non_canonical.realms[0].protocols.vc.verifier.x5c =
+        vec![format!(" {} ", verifier_test_leaf_b64())];
+    assert!(non_canonical.validate().is_err());
+    let mut stripped = valid.clone();
+    stripped.realms[0].protocols.vc.verifier.x5c =
+        vec![verifier_test_leaf_b64().trim_end_matches('=').to_string()];
+    assert!(stripped.validate().is_err());
+
+    // Second chain entry must also be a complete DER certificate.
+    let mut bad_chain = valid.clone();
+    bad_chain.realms[0].protocols.vc.verifier.x5c = vec![
+        verifier_test_leaf_b64().to_string(),
+        STANDARD.encode(b"not a certificate"),
+    ];
+    assert!(bad_chain.validate().is_err());
+}
+
+#[test]
+fn vc_verifier_x5c_leaf_san_must_match_client_id_domain() {
+    let valid = verifier_enabled_config();
+    valid.validate().unwrap();
+
+    // Leaf SAN for another domain fails closed.
+    let mut mismatch = valid.clone();
+    mismatch.realms[0].protocols.vc.verifier.x5c = vec![
+        verifier_mismatched_leaf_b64().to_string(),
+        verifier_test_ca_b64().to_string(),
+    ];
+    let err = mismatch.validate().expect_err("DNS mismatch must fail");
+    assert!(
+        err.to_string().contains("does not match"),
+        "mismatch must be actionable, got: {err}"
+    );
+
+    // Case-insensitive binding passes: upper-case client_id matches lower-case SAN.
+    let mut upper = valid.clone();
+    upper.realms[0].protocols.vc.verifier.client_id =
+        Some("x509_san_dns:VERIFIER.EXAMPLE.COM".to_string());
+    upper.realms[0].protocols.vc.verifier.response_uri =
+        Some("https://VERIFIER.EXAMPLE.COM/direct_post".to_string());
+    upper.validate().unwrap();
 }

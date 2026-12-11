@@ -259,9 +259,10 @@ impl RestoreObjectStore for LocalRestoreStore {
 //
 // The replacement is staged in the same parent directory (same filesystem)
 // and the directory entry is swapped atomically only after the staged bytes
-// and access metadata are fully in place. Target ownership, mode and ACL are
-// applied to the stage via its file descriptor before any body bytes are
-// written, so the stage is never more permissive than the incumbent; the
+// and access metadata are fully in place. Target ownership, ACL and permission
+// bits with setuid/setgid cleared are applied to the stage via its file
+// descriptor before any body bytes are written, so the stage is never more
+// permissive than the incumbent and never becomes set-ID; the
 // already-open stage handle remains writable after restrictive metadata is
 // applied (write permission is checked at open time on both Unix and
 // Windows), and a write failure therefore leaves the incumbent bytes in
@@ -272,11 +273,13 @@ impl RestoreObjectStore for LocalRestoreStore {
 // rename retain the incumbent and surface any stage-cleanup error:
 // - Linux: incumbent uid/gid via `fchown`, POSIX ACL `system.posix_acl_access`
 //   via `fsetxattr`/`fremovexattr` on the stage fd (absence is preserved by
-//   clearing any default-ACL-inherited access ACL), then incumbent mode via
-//   `fchmod`; atomic swap with `rename`.
+//   clearing any default-ACL-inherited access ACL), then incumbent permission
+//   bits with setuid/setgid (`0o6000`) cleared via `fchmod`; atomic swap with
+//   `rename`.
 // - macOS: incumbent uid/gid via `fchown`, ACL via descriptor-based
-//   `fcopyfile(..., COPYFILE_ACL)`, then incumbent mode via `fchmod`; atomic
-//   swap with `rename`. Any `fcopyfile` failure is fatal. If a copied ACL
+//   `fcopyfile(..., COPYFILE_ACL)`, then incumbent permission bits with
+//   setuid/setgid (`0o6000`) cleared via `fchmod`; atomic swap with `rename`.
+//   Any `fcopyfile` failure is fatal. If a copied ACL
 //   blocks stage cleanup, only that disposable stage ACL is cleared for unlink.
 // - Other Unix: fail closed because extended ACL preservation is not
 //   implemented there.
@@ -385,6 +388,10 @@ fn overwrite_unix_with_hook(
         use std::os::unix::fs::PermissionsExt as _;
         incumbent_meta.permissions().mode() & 0o7777
     };
+    // Set-ID bits are never carried to the replacement, even when the
+    // incumbent has them. Owner/group, ACL and ordinary rwx bits are still
+    // preserved; only `0o6000` is stripped.
+    let preserved_mode = incumbent_mode & !0o6000;
     let (incumbent_uid, incumbent_gid) = {
         use std::os::unix::fs::MetadataExt as _;
         (incumbent_meta.uid(), incumbent_meta.gid())
@@ -425,7 +432,7 @@ fn overwrite_unix_with_hook(
     {
         return Err(unix_overwrite_failure(stage, &staging, message));
     }
-    let chmoded = unsafe { libc::fchmod(stage.as_raw_fd(), incumbent_mode as libc::mode_t) };
+    let chmoded = unsafe { libc::fchmod(stage.as_raw_fd(), preserved_mode as libc::mode_t) };
     if chmoded != 0 {
         let error = std::io::Error::last_os_error();
         return Err(unix_overwrite_failure(
@@ -441,12 +448,11 @@ fn overwrite_unix_with_hook(
             format!("failed to write restore object: {e}"),
         ));
     }
-    // A write can clear setuid/setgid bits even though the stage already had
-    // the incumbent mode. Reapply those bits without changing its access ACL
-    // or rwx permissions, then verify the filesystem retained the requested
-    // mode before the replacement becomes visible.
-    if incumbent_mode & 0o6000 != 0 {
-        let chmoded = unsafe { libc::fchmod(stage.as_raw_fd(), incumbent_mode as libc::mode_t) };
+    // Writes must not make the replacement set-ID. Reassert the cleared mode
+    // after the body lands (without touching the staged ACL), then verify the
+    // stage carries no set-ID bits before the replacement becomes visible.
+    {
+        let chmoded = unsafe { libc::fchmod(stage.as_raw_fd(), preserved_mode as libc::mode_t) };
         if chmoded != 0 {
             let error = std::io::Error::last_os_error();
             return Err(unix_overwrite_failure(
@@ -461,12 +467,16 @@ fn overwrite_unix_with_hook(
                 .metadata()
                 .map(|metadata| metadata.permissions().mode() & 0o7777)
         };
-        if !matches!(actual_mode, Ok(mode) if mode == incumbent_mode) {
-            return Err(unix_overwrite_failure(
-                stage,
-                &staging,
-                "failed to preserve restore object permissions: mode was not retained".to_string(),
-            ));
+        match actual_mode {
+            Ok(mode) if mode == preserved_mode && mode & 0o6000 == 0 => {}
+            _ => {
+                return Err(unix_overwrite_failure(
+                    stage,
+                    &staging,
+                    "failed to preserve restore object permissions: mode was not retained"
+                        .to_string(),
+                ));
+            }
         }
     }
     drop(incumbent_file);
@@ -1376,16 +1386,11 @@ mod restore_confinement_tests {
         cleanup(&root);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn overwrite_preserves_setuid_setgid_mode_bits() {
-        use std::os::unix::fs::PermissionsExt as _;
-        if unsafe { libc::geteuid() } == 0 {
-            // The mode-bit clearing behavior is meaningful for an ordinary
-            // file owner, not for a process with privilege to retain them.
-            return;
-        }
-        let root = unique_dir("preserve-special-mode");
+    fn overwrite_clears_setuid_setgid_mode_bits() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let root = unique_dir("clear-setid-mode");
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
             .expect("restrict test directory");
         let source = root.join("source");
@@ -1396,19 +1401,51 @@ mod restore_confinement_tests {
         std::fs::write(&object, b"old body").expect("existing object");
         std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o6750))
             .expect("set special mode bits");
+        let fixture_mode = std::fs::metadata(&object)
+            .expect("fixture metadata")
+            .permissions()
+            .mode()
+            & 0o7777;
+        if fixture_mode & 0o6000 == 0 {
+            // Filesystem did not retain the set-ID fixture (for example a
+            // nosuid mount); there is nothing to clear.
+            cleanup(&root);
+            return;
+        }
+        assert_eq!(
+            fixture_mode & 0o777,
+            0o750,
+            "fixture must carry the ordinary rwx bits under test"
+        );
+        let (uid_before, gid_before) = {
+            let meta = std::fs::metadata(&object).expect("fixture ownership");
+            (meta.uid(), meta.gid())
+        };
 
         let mut store = LocalRestoreStore::new(source, target);
         store
             .write_restore_object("backup-id/realms.json", b"restored body", true)
-            .expect("overwrite preserves special mode bits");
+            .expect("overwrite succeeds while clearing set-ID bits");
+        let after_mode = std::fs::metadata(&object)
+            .expect("target metadata")
+            .permissions()
+            .mode()
+            & 0o7777;
         assert_eq!(
-            std::fs::metadata(&object)
-                .expect("target metadata")
-                .permissions()
-                .mode()
-                & 0o7777,
-            0o6750,
-            "setuid/setgid bits must survive staged writing"
+            after_mode & 0o6000,
+            0,
+            "restore must not preserve incumbent setuid/setgid bits"
+        );
+        assert_eq!(
+            after_mode & 0o777,
+            0o750,
+            "ordinary rwx bits must survive the staged replacement"
+        );
+        let after_meta = std::fs::metadata(&object).expect("after metadata");
+        assert_eq!(
+            (after_meta.uid(), after_meta.gid()),
+            (uid_before, gid_before),
+            "ownership must survive the staged replacement"
         );
         assert_eq!(
             std::fs::read(&object).expect("updated object"),

@@ -393,11 +393,14 @@ directory and swaps the entry only after its bytes and access metadata are
 ready. On Unix, metadata inspection tries a read-only handle and falls back
 to write-only, so readable read-only and writable unreadable incumbents remain
 eligible when their ACL metadata can also be retained. The Unix stage starts
-at mode `0600`; incumbent uid/gid, ACL and mode
-are applied before bytes are written through the already-open handle, then
-`rename` replaces the file. Linux preserves `system.posix_acl_access`, including
-its absence (clearing any default-ACL-inherited access ACL); macOS uses
-descriptor-based `fcopyfile(..., COPYFILE_ACL)`. Windows applies the incumbent
+at mode `0600`; incumbent uid/gid, ACL and ordinary permission bits are
+applied before bytes are written through the already-open handle, with
+incumbent setuid/setgid bits (`0o6000`) cleared and never reapplied, then
+`rename` replaces the file. A successful restore therefore never leaves the
+replacement set-ID even when the incumbent was. Linux preserves
+`system.posix_acl_access`, including its absence (clearing any
+default-ACL-inherited access ACL); macOS uses descriptor-based
+`fcopyfile(..., COPYFILE_ACL)`. Windows applies the incumbent
 DACL and its protected/unprotected inheritance state before writing, then calls
 `ReplaceFileW` without ignore-merge flags. Other Unix targets fail closed rather
 than dropping ACLs. A failed write or metadata step leaves incumbent bytes

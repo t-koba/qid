@@ -1065,7 +1065,9 @@ paired result remains pending. The result is bound to the initiating
 `realm_id`, OAuth `client_id` and `user_id`. The
 request object is built from the fixed realm config
 (`x509_san_dns` `client_id`, dedicated `other:vc_verifier` `verifier_key_ref`
-plus `x5c` chain whose leaf key matches the active request signer, trusted
+plus `x5c` chain whose leaf key matches the active request signer. Valid
+compressed or uncompressed SEC1 P-256 points are accepted; qid does not add CA
+trust or chain validation. The remaining fixed inputs are trusted
 `issuer_realm_id`, `vct`, explicit `requested_claims`
 subset of `sub`/`email`/`name`, `client_metadata` with `dc+sd-jwt`
 `sd-jwt_alg_values`/`kb-jwt_alg_values`, HTTPS `request_uri_base` and

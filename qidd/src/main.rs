@@ -1658,9 +1658,11 @@ fn initialize_signing_material(
 ///
 /// Supports the `ES256` (P-256), `EdDSA` (Ed25519) and `RS256` capability set
 /// by comparing the leaf SubjectPublicKeyInfo to the active JWK (`local`:
-/// the active `kid` JWK, AWS KMS: the configured public JWK). No CA trust or
-/// chain validation is performed; parsing failures and mismatches fail
-/// closed with generic errors that expose no key material.
+/// the active `kid` JWK, AWS KMS: the configured public JWK). P-256 points
+/// are normalized from either valid SEC1 compressed or uncompressed encoding
+/// and validated to be on the curve before comparing affine coordinates.
+/// No CA trust or chain validation is performed; parsing failures and
+/// mismatches fail closed with generic errors that expose no key material.
 fn verifier_leaf_key_matches_jwk(leaf_der: &[u8], jwk: &qid_crypto::jwk::Jwk) -> bool {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     let Ok((rem, cert)) = x509_parser::parse_x509_certificate(leaf_der) else {
@@ -1699,10 +1701,24 @@ fn verifier_leaf_key_matches_jwk(leaf_der: &[u8], jwk: &qid_crypto::jwk::Jwk) ->
                 return false;
             };
             let data = point.data();
-            if data.len() != 65 || data[0] != 0x04 {
+            // Accept only SEC1 compressed (`0x02`/`0x03`, 33 bytes) or
+            // uncompressed (`0x04`, 65 bytes) P-256 points; hybrid and other
+            // encodings are malformed for this binding.
+            let is_compressed = data.len() == 33 && (data[0] == 0x02 || data[0] == 0x03);
+            let is_uncompressed = data.len() == 65 && data[0] == 0x04;
+            if !is_compressed && !is_uncompressed {
                 return false;
             }
-            data[1..33] == x[..] && data[33..65] == y[..]
+            // Validates SEC1 encoding and that the point is on the P-256
+            // curve; malformed and off-curve points fail closed here.
+            let Ok(verifying_key) = p256::ecdsa::VerifyingKey::from_sec1_bytes(data) else {
+                return false;
+            };
+            let normalized = verifying_key.to_sec1_point(false);
+            let (Some(px), Some(py)) = (normalized.x(), normalized.y()) else {
+                return false;
+            };
+            px.as_slice() == x.as_slice() && py.as_slice() == y.as_slice()
         }
         ("OKP", Some("Ed25519"), Some("EdDSA")) => {
             if spki.algorithm.algorithm.to_id_string() != "1.3.101.112"
@@ -3149,6 +3165,92 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn oid4vp_verifier_leaf_binding_accepts_compressed_p256_point() {
+        use base64::{
+            Engine,
+            engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+        };
+
+        // Self-signed P-256 x5c fixture with a compressed SPKI point and DNS SAN.
+        const CERT: &str = "MIIBlTCCATygAwIBAgIUdcRSlmPandPGv7aIlBjTUj22l38wCgYIKoZIzj0EAwIwHzEdMBsGA1UEAwwUdmVyaWZpZXIuZXhhbXBsZS5jb20wIBcNMjYxMjExMTkzODMwWhgPMjEyNjExMTcxOTM4MzBaMB8xHTAbBgNVBAMMFHZlcmlmaWVyLmV4YW1wbGUuY29tMDkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDIgADz/tFsyCO0CiRmAZGnNp6d7lh6b36iMROIp0QfK5Un3WjdDByMB0GA1UdDgQWBBRmULJTzPA6M3Guo8JZGfi+8jqE9TAfBgNVHSMEGDAWgBRmULJTzPA6M3Guo8JZGfi+8jqE9TAPBgNVHRMBAf8EBTADAQH/MB8GA1UdEQQYMBaCFHZlcmlmaWVyLmV4YW1wbGUuY29tMAoGCCqGSM49BAMCA0cAMEQCIEQDV/dsfptuPjpQZCNribyYY3S/OT8BJnfe0AnhBjovAiAOO8mvoxI/N/BoMq3V2zbOhMP4SbpGOiX64uHG8/psMA==";
+        let certificate = STANDARD
+            .decode(CERT)
+            .expect("compressed certificate fixture");
+        let (remaining, parsed) =
+            x509_parser::parse_x509_certificate(&certificate).expect("certificate parses");
+        assert!(remaining.is_empty());
+        let x509_parser::public_key::PublicKey::EC(point) = parsed.public_key().parsed().unwrap()
+        else {
+            panic!("fixture must have an EC public key");
+        };
+        let point = point.data().to_vec();
+        assert_eq!(point.len(), 33);
+        assert!(point[0] == 0x02 || point[0] == 0x03);
+        let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&point).expect("valid P-256 point");
+        let normalized = key.to_sec1_point(false);
+        let (Some(x), Some(y)) = (normalized.x(), normalized.y()) else {
+            panic!("P-256 coordinates must be present");
+        };
+        let jwk = qid_crypto::jwk::Jwk {
+            kty: "EC".to_string(),
+            crv: Some("P-256".to_string()),
+            x: Some(URL_SAFE_NO_PAD.encode(x)),
+            y: Some(URL_SAFE_NO_PAD.encode(y)),
+            n: None,
+            e: None,
+            kid: "compressed-test".to_string(),
+            use_: None,
+            alg: Some("ES256".to_string()),
+        };
+        assert!(verifier_leaf_key_matches_jwk(&certificate, &jwk));
+
+        // Test altered points in place: this helper checks only SPKI key
+        // binding, not certificate signatures or trust paths.
+        fn with_replaced_point(certificate: &[u8], previous: &[u8], next: &[u8]) -> Vec<u8> {
+            assert_eq!(previous.len(), next.len());
+            let mut matches = certificate
+                .windows(previous.len())
+                .enumerate()
+                .filter(|(_, bytes)| *bytes == previous);
+            let (offset, _) = matches.next().expect("SPKI point occurs in certificate");
+            assert!(matches.next().is_none(), "SPKI point must be unique");
+            let mut changed = certificate.to_vec();
+            changed[offset..offset + next.len()].copy_from_slice(next);
+            changed
+        }
+
+        let (_, _, other_jwk) = es256_cert_and_jwk("verifier.example.com", "other");
+        assert!(!verifier_leaf_key_matches_jwk(&certificate, &other_jwk));
+
+        for prefix in [0x04, 0x05, 0x06] {
+            let mut malformed = point.clone();
+            malformed[0] = prefix;
+            let changed = with_replaced_point(&certificate, &point, &malformed);
+            assert!(!verifier_leaf_key_matches_jwk(&changed, &jwk));
+        }
+
+        let mut off_curve = None;
+        for delta in 1u16..=255 {
+            let mut candidate = point.clone();
+            candidate[0] = 0x02;
+            candidate[32] = candidate[32].wrapping_add(delta as u8);
+            if p256::ecdsa::VerifyingKey::from_sec1_bytes(&candidate).is_err() {
+                off_curve = Some(candidate);
+                break;
+            }
+        }
+        let off_curve = off_curve.expect("compressed off-curve test point");
+        let changed = with_replaced_point(&certificate, &point, &off_curve);
+        assert!(!verifier_leaf_key_matches_jwk(&changed, &jwk));
+
+        let p384 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("P-384 key");
+        let wrong_curve = STANDARD
+            .decode(rcgen_self_signed_cert_b64(&p384, "verifier.example.com"))
+            .expect("P-384 certificate");
+        assert!(!verifier_leaf_key_matches_jwk(&wrong_curve, &jwk));
     }
 
     #[test]

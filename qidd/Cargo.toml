@@ -17,7 +17,7 @@ path = "src/main.rs"
 [features]
 default = ["tls-rustls"]
 tls-rustls = []
-tls-qid = ["dep:qid-tls", "dep:p256", "dep:rand"]
+tls-qid = ["dep:qid-tls", "p256/ecdh", "dep:rand"]
 otel-otlp = ["qid-observability/otel-otlp"]
 quic = ["qid-network/quic"]
 aws-kms-signer = ["qid-crypto/aws-kms-signer"]
@@ -51,7 +51,7 @@ qid-scim = { workspace = true }
 qid-session = { workspace = true }
 qid-storage = { workspace = true }
 qid-tls = { workspace = true, optional = true }
-p256 = { workspace = true, features = ["ecdh"], optional = true }
+p256 = { workspace = true }
 rand = { workspace = true, optional = true }
 qid-vc = { workspace = true }
 qid-worker = { workspace = true, features = ["smtp-transport"] }

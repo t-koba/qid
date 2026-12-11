@@ -421,7 +421,29 @@ async fn sql_authentication_ownership_migration_drops_orphans_and_preserves_live
             ('orphan', 'client', 'realm', 'hint', NULL, '[]', 'missing', 1000, 150, 0, 100, NULL, 5),
             ('pending', 'client', 'realm', 'hint', NULL, '[]', NULL, 1000, NULL, 0, 100, 120, 10);")
         .execute(&pool).await.unwrap();
-    let code = serde_json::to_value(repo.get_authorization_code("live").await.unwrap()).unwrap();
+    let code = serde_json::to_value(AuthorizationCode {
+        code_hash: "live".into(),
+        client_id: "client".into(),
+        user_id: "live".into(),
+        realm_id: "realm".into(),
+        redirect_uri: "https://app.example.com/cb".into(),
+        state: Some("state".into()),
+        nonce: Some("nonce".into()),
+        auth_time: Some(100),
+        acr: Some("acr".into()),
+        amr: vec!["pwd".into()],
+        code_challenge: Some("challenge".into()),
+        code_challenge_method: Some("S256".into()),
+        scopes: vec!["openid".into()],
+        resource: vec!["resource".into()],
+        authorization_details: Some(json!([{"type": "example"}])),
+        expires_at: 1000,
+        used: false,
+        created_at: 100,
+        session_id: Some("session".into()),
+        dpop_jkt: None,
+    })
+    .unwrap();
     let mut tx = pool.begin().await.unwrap();
     sqlx::raw_sql(include_str!(
         "../migrations/20250630000012_user_authentication_lifecycle.sql"
@@ -430,10 +452,16 @@ async fn sql_authentication_ownership_migration_drops_orphans_and_preserves_live
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    // This fixture deliberately stops at the pre-target schema. Apply the newer
-    // migration after the historical ownership rewrite before using current rows.
+    // This fixture deliberately stops at the pre-target schema. Apply newer
+    // migrations after the historical ownership rewrite before using current rows.
     sqlx::raw_sql(include_str!(
         "../migrations/20261026000001_grant_targets.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../migrations/20261211000001_authorization_code_dpop_jkt.sql"
     ))
     .execute(&pool)
     .await

@@ -501,10 +501,12 @@ pub(crate) fn scim_user_version(
     // unkeyed guessing oracle for write-only values.
     if !user.custom_attributes.is_empty()
         && let Some(key) = protocol.and_then(|scim| scim.cursor_secret.as_deref())
-        && let Ok(body) = serde_json::to_string(&(&material, &user.custom_attributes))
-        && let Ok(tag) = compute_scim_tag(key.as_bytes(), b"qid-scim-user-version-v1\0", &body)
     {
-        return format!("W/\"{tag}\"");
+        let body = canonical_json_value(&serde_json::json!([&material, &user.custom_attributes]))
+            .to_string();
+        if let Ok(tag) = compute_scim_tag(key.as_bytes(), b"qid-scim-user-version-v1\0", &body) {
+            return format!("W/\"{tag}\"");
+        }
     }
     weak_etag(&material)
 }
@@ -521,10 +523,31 @@ pub(crate) fn scim_group_version(group: &ScimGroup, location: &str) -> String {
     weak_etag(&material)
 }
 
+/// Sort object members recursively before hashing: JSON object order is not
+/// semantic, and workspace feature unification may enable `serde_json`'s
+/// insertion-order-preserving map implementation.
+fn canonical_json_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(object) => {
+            let mut keys: Vec<_> = object.keys().collect();
+            keys.sort_unstable();
+            let mut canonical = serde_json::Map::new();
+            for key in keys {
+                canonical.insert(key.clone(), canonical_json_value(&object[key]));
+            }
+            serde_json::Value::Object(canonical)
+        }
+        serde_json::Value::Array(values) => {
+            serde_json::Value::Array(values.iter().map(canonical_json_value).collect())
+        }
+        _ => value.clone(),
+    }
+}
+
 fn weak_etag(value: &serde_json::Value) -> String {
     format!(
         "W/\"{}\"",
-        qid_core::util::sha256_base64url(value.to_string())
+        qid_core::util::sha256_base64url(canonical_json_value(value).to_string())
     )
 }
 
@@ -599,6 +622,45 @@ mod tests {
         assert_eq!(
             check_resource_version(" , W/\"current\", ", version),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn etags_ignore_object_member_order_recursively() {
+        let first = serde_json::json!({
+            "outer": {"z": 1, "a": 2},
+            "items": [{"y": 3, "x": 4}]
+        });
+        let second = serde_json::json!({
+            "items": [{"x": 4, "y": 3}],
+            "outer": {"a": 2, "z": 1}
+        });
+        assert_eq!(weak_etag(&first), weak_etag(&second));
+    }
+
+    #[test]
+    fn keyed_user_versions_ignore_nested_custom_member_order() {
+        use std::collections::BTreeMap;
+
+        let protocol = ScimProtocolConfig {
+            cursor_secret: Some("test-secret".to_string()),
+            ..Default::default()
+        };
+        let mut first = lifecycle_user(None, serde_json::json!({}));
+        first.custom_attributes = BTreeMap::from([(
+            "urn:test".to_string(),
+            BTreeMap::from([("profile".to_string(), serde_json::json!({"z": 1, "a": 2}))]),
+        )]);
+        let mut second = first.clone();
+        second
+            .custom_attributes
+            .get_mut("urn:test")
+            .unwrap()
+            .insert("profile".to_string(), serde_json::json!({"a": 2, "z": 1}));
+
+        assert_eq!(
+            scim_user_version(&first, Some(&protocol), USER),
+            scim_user_version(&second, Some(&protocol), USER)
         );
     }
 

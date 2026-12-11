@@ -46,8 +46,10 @@ pub use mdoc::{
     build_mdoc_document, decode_mdoc_document, encode_mdoc_document, require_mdoc_element,
 };
 pub use oid4vp::{
-    Oid4VpPresentationDefinition, Oid4VpPresentationSubmission, Oid4VpRequest,
-    build_oid4vp_presentation_submission, decode_oid4vp_request_uri, encode_oid4vp_request_uri,
+    DcqlClaim, DcqlCredential, DcqlMeta, DcqlQuery, OID4VP_CLIENT_ID_PREFIX,
+    OID4VP_DC_SD_JWT_FORMAT, OID4VP_REQUEST_OBJECT_TYP, OID4VP_SELF_ISSUED_AUDIENCE,
+    Oid4VpRequestParams, SUPPORTED_OID4VP_CLAIM_NAMES, build_dcql_query,
+    build_oid4vp_request_object,
 };
 pub use oid4vp_verifier::{
     DcSdJwtOid4VpPolicy, DcSdJwtOid4VpVerification, verify_dc_sd_jwt_oid4vp_presentation,

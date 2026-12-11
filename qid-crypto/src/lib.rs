@@ -16,7 +16,7 @@ pub mod totp;
 
 pub use aead::{chacha20poly1305_decrypt, chacha20poly1305_encrypt};
 pub use jwk::{Jwk, JwkSet};
-pub use jwt::{LocalSigner, RemoteJwtSigner, TokenPair, remote_sign_jwt};
+pub use jwt::{LocalSigner, RemoteJwtSigner, TokenPair, remote_sign_jwt, remote_sign_jwt_with_x5c};
 pub use kdf::hkdf_sha256;
 pub use keyring::{HttpRemoteSignerTransport, Keyring};
 pub use keystore::{

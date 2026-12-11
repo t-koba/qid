@@ -1,4 +1,7 @@
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use jsonwebtoken::{
     Algorithm, DecodingKey, EncodingKey, Header, TokenData, Validation, decode, encode,
 };
@@ -22,6 +25,40 @@ pub struct TokenPair {
     pub access_jti: String,
     pub refresh_jti: String,
     pub expires_in: u64,
+}
+
+/// Validate the syntax of an `x5c` JOSE header value. This checks canonical
+/// standard-base64 entries and non-empty decoded bytes; certificate parsing
+/// and trust validation remain the consumer's responsibility.
+pub fn validate_x5c_header(x5c: &[String]) -> QidResult<()> {
+    if x5c_chain_is_valid(x5c) {
+        Ok(())
+    } else {
+        Err(QidError::Crypto {
+            message: "x5c chain is malformed".to_string(),
+        })
+    }
+}
+
+fn x5c_chain_is_valid(x5c: &[String]) -> bool {
+    if x5c.is_empty() {
+        return false;
+    }
+    for entry in x5c {
+        if entry.is_empty() || entry.bytes().any(|b| b.is_ascii_whitespace()) {
+            return false;
+        }
+        let Ok(decoded) = STANDARD.decode(entry) else {
+            return false;
+        };
+        if decoded.is_empty() {
+            return false;
+        }
+        if STANDARD.encode(&decoded) != *entry {
+            return false;
+        }
+    }
+    true
 }
 
 /// Local JWT signer backed by private key material held in process memory.
@@ -133,6 +170,13 @@ impl LocalSigner {
     pub fn kid(&self) -> &str {
         &self.kid
     }
+
+    fn sign_header(&self, claims: &JwtClaims, header: &Header) -> anyhow::Result<String> {
+        if let Some(signing_key) = &self.ec_signing_key {
+            return encode_es256_deterministic(header, claims, signing_key);
+        }
+        Ok(encode(header, claims, &self.encoding_key)?)
+    }
 }
 
 impl Signer for LocalSigner {
@@ -144,10 +188,21 @@ impl Signer for LocalSigner {
         let mut header = Header::new(self.algorithm);
         header.kid = Some(self.kid.clone());
         header.typ = Some(typ.to_string());
-        if let Some(signing_key) = &self.ec_signing_key {
-            return encode_es256_deterministic(&header, claims, signing_key);
-        }
-        Ok(encode(&header, claims, &self.encoding_key)?)
+        self.sign_header(claims, &header)
+    }
+
+    fn sign_with_typ_and_x5c(
+        &self,
+        claims: &JwtClaims,
+        typ: &str,
+        x5c: &[String],
+    ) -> anyhow::Result<String> {
+        validate_x5c_header(x5c)?;
+        let mut header = Header::new(self.algorithm);
+        header.kid = Some(self.kid.clone());
+        header.typ = Some(typ.to_string());
+        header.x5c = Some(x5c.to_vec());
+        self.sign_header(claims, &header)
     }
 
     /// Verify the JWT signature and algorithm, require `exp` present, and reject
@@ -191,19 +246,22 @@ struct RemoteJwtHeader<'a> {
     alg: &'a str,
     kid: &'a str,
     typ: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    x5c: Option<&'a [String]>,
 }
 
-/// Sign JWT claims with a configured remote signer and return a compact JWT.
-pub fn remote_sign_jwt<T: RemoteSignerTransport>(
+fn remote_sign_jwt_with_header<T: RemoteSignerTransport + ?Sized>(
     transport: &T,
     config: &RemoteSignerConfig,
     claims: &JwtClaims,
     typ: &str,
+    x5c: Option<&[String]>,
 ) -> QidResult<String> {
     let header = RemoteJwtHeader {
         alg: config.algorithm.as_str(),
         kid: config.key_id.as_str(),
         typ,
+        x5c,
     };
     let header_json = serde_json::to_vec(&header).map_err(|err| QidError::Crypto {
         message: format!("failed to serialize JWT header: {err}"),
@@ -222,6 +280,29 @@ pub fn remote_sign_jwt<T: RemoteSignerTransport>(
         signing_input,
         base64_url_encode(&response.signature)
     ))
+}
+
+/// Sign JWT claims with a configured remote signer and return a compact JWT.
+pub fn remote_sign_jwt<T: RemoteSignerTransport>(
+    transport: &T,
+    config: &RemoteSignerConfig,
+    claims: &JwtClaims,
+    typ: &str,
+) -> QidResult<String> {
+    remote_sign_jwt_with_header(transport, config, claims, typ, None)
+}
+
+/// Sign JWT claims with a configured remote signer, embedding an `x5c`
+/// chain while preserving the configured `alg`/`kid`.
+pub fn remote_sign_jwt_with_x5c<T: RemoteSignerTransport>(
+    transport: &T,
+    config: &RemoteSignerConfig,
+    claims: &JwtClaims,
+    typ: &str,
+    x5c: &[String],
+) -> QidResult<String> {
+    validate_x5c_header(x5c)?;
+    remote_sign_jwt_with_header(transport, config, claims, typ, Some(x5c))
 }
 
 /// Remote JWT signer backed by a KMS/HSM/PKCS#11 transport and a pinned public JWK.
@@ -266,6 +347,16 @@ impl<T: RemoteSignerTransport + Send + Sync> Signer for RemoteJwtSigner<T> {
 
     fn sign_with_typ(&self, claims: &JwtClaims, typ: &str) -> anyhow::Result<String> {
         remote_sign_jwt(&self.transport, &self.config, claims, typ)
+            .map_err(|err| anyhow::anyhow!(err.message()))
+    }
+
+    fn sign_with_typ_and_x5c(
+        &self,
+        claims: &JwtClaims,
+        typ: &str,
+        x5c: &[String],
+    ) -> anyhow::Result<String> {
+        remote_sign_jwt_with_x5c(&self.transport, &self.config, claims, typ, x5c)
             .map_err(|err| anyhow::anyhow!(err.message()))
     }
 
@@ -598,7 +689,10 @@ mod tests {
     use crate::keyring::{
         RemoteSignerHealth, RemoteSignerProvider, RemoteSigningRequest, RemoteSigningResponse,
     };
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use base64::{
+        Engine,
+        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    };
     use p256::ecdsa::{Signature as Es256Signature, SigningKey as Es256SigningKey};
     use p256::pkcs8::DecodePrivateKey;
     use qid_core::jwt::Audience;
@@ -1040,6 +1134,89 @@ mod tests {
         assert_eq!(signer.key_id(), "kms-key-1");
         assert_eq!(signer.algorithm(), "ES256");
         assert_eq!(decoded.claims.sub.as_deref(), Some("subject"));
+    }
+
+    #[test]
+    fn sign_with_typ_and_x5c_preserves_alg_kid() {
+        use qid_core::jwt::Signer;
+        let key = generate_es256("x5c-kid").expect("key generation failed");
+        let signer =
+            LocalSigner::from_ec_pem("x5c-kid", key.private_pem.as_bytes()).expect("signer");
+        let claims = JwtClaims {
+            iss: None,
+            sub: Some("subject".to_string()),
+            aud: None,
+            exp: Some(2_000_000_000),
+            nbf: None,
+            iat: None,
+            jti: None,
+            extra: HashMap::new(),
+        };
+        let x5c = vec!["Y2VydC1kZXIx".to_string(), "Y2VydC1kZXIy".to_string()];
+        let token = signer
+            .sign_with_typ_and_x5c(&claims, "oauth-authz-req+jwt", &x5c)
+            .expect("x5c signing failed");
+        let parts: Vec<&str> = token.split('.').collect();
+        let header: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).expect("header b64"))
+                .expect("header json");
+        assert_eq!(header["typ"], "oauth-authz-req+jwt");
+        assert_eq!(header["alg"], "ES256");
+        assert_eq!(header["kid"], "x5c-kid");
+        assert_eq!(header["x5c"][0], "Y2VydC1kZXIx");
+        // Existing path stays chain-free.
+        let plain = signer.sign_with_typ(&claims, "JWT").expect("plain sign");
+        let plain_header: serde_json::Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(plain.split('.').next().unwrap())
+                .expect("header b64"),
+        )
+        .expect("header json");
+        assert!(plain_header.get("x5c").is_none());
+        assert!(signer.sign_with_typ_and_x5c(&claims, "JWT", &[]).is_err());
+        // Whitespace, non-canonical and empty-decoded entries must not sign.
+        let padded = STANDARD.encode(b"a");
+        assert_eq!(padded, "YQ==");
+        for bad in [
+            vec![format!(" {}", x5c[0])],
+            vec![format!("{} ", x5c[0])],
+            vec![format!("{}\n{}", &x5c[0][..4], &x5c[0][4..])],
+            vec!["!!!not-base64!!!".to_string()],
+            vec![padded.trim_end_matches('=').to_string()],
+            vec![String::new()],
+        ] {
+            assert!(
+                signer.sign_with_typ_and_x5c(&claims, "JWT", &bad).is_err(),
+                "malformed x5c must be rejected: {bad:?}"
+            );
+        }
+        // Remote signer embeds the same chain while keeping alg/kid.
+        let transport = JwtRecordingRemoteSigner::new();
+        let remote_token =
+            remote_sign_jwt_with_x5c(&transport, &remote_config(), &claims, "JWT", &x5c)
+                .expect("remote x5c sign");
+        let remote_header: serde_json::Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(remote_token.split('.').next().unwrap())
+                .expect("header b64"),
+        )
+        .expect("header json");
+        assert_eq!(remote_header["x5c"][0], "Y2VydC1kZXIx");
+        assert_eq!(remote_header["alg"], "ES256");
+        assert_eq!(remote_header["kid"], "kms-key-1");
+        assert!(
+            remote_sign_jwt_with_x5c(&transport, &remote_config(), &claims, "JWT", &[]).is_err()
+        );
+        for bad in [
+            vec![format!(" {}", x5c[0])],
+            vec![padded.trim_end_matches('=').to_string()],
+        ] {
+            assert!(
+                remote_sign_jwt_with_x5c(&transport, &remote_config(), &claims, "JWT", &bad)
+                    .is_err(),
+                "remote malformed x5c must be rejected: {bad:?}"
+            );
+        }
     }
 
     #[test]

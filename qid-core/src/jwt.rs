@@ -190,6 +190,18 @@ pub trait Signer: Send + Sync {
     /// Sign with a custom `typ` header value (default `"JWT"`).
     fn sign_with_typ(&self, claims: &JwtClaims, typ: &str) -> anyhow::Result<String>;
 
+    /// Sign with a custom `typ` and an `x5c` certificate chain, preserving
+    /// the signer's configured `alg`/`kid`. The default refuses: signers
+    /// without chain support must not silently drop the chain.
+    fn sign_with_typ_and_x5c(
+        &self,
+        _claims: &JwtClaims,
+        _typ: &str,
+        _x5c: &[String],
+    ) -> anyhow::Result<String> {
+        anyhow::bail!("this signer does not support x5c headers")
+    }
+
     /// Verify the signature and algorithm, require `exp` present, and reject
     /// tokens expired beyond the 60s leeway. `aud`, `iss`, `sub`, and `nbf`
     /// are not validated here. Callers MUST enforce audience/issuer binding

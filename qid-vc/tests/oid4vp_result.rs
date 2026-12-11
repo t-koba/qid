@@ -932,10 +932,11 @@ async fn result_expires_with_request_ttl() {
     assert_eq!(session_deadline - cache.virtual_now(), 600);
     assert_eq!(result_deadline - cache.virtual_now(), 600);
     assert_eq!(session_deadline, result_deadline);
-    let ttl_writes = cache.oid4vp_ttl_writes.lock().unwrap();
-    assert_eq!(ttl_writes.len(), 2, "one session and one pending result");
-    assert!(ttl_writes.iter().all(|(_, ttl)| *ttl == 600));
-    drop(ttl_writes);
+    {
+        let ttl_writes = cache.oid4vp_ttl_writes.lock().unwrap();
+        assert_eq!(ttl_writes.len(), 2, "one session and one pending result");
+        assert!(ttl_writes.iter().all(|(_, ttl)| *ttl == 600));
+    }
 
     // The result's stored expiry exactly matches the original signed request
     // expiry, and the cache entries both honor the configured request TTL.

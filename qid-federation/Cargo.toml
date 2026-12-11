@@ -34,6 +34,7 @@ zeroize = { workspace = true }
 krb5 = "=1.0.0"
 
 [dev-dependencies]
+async-trait = { workspace = true }
 bergshamra-dsig = { version = "=0.12.2", default-features = false }
 bergshamra-keys = { version = "=0.12.2", default-features = false }
 http-body-util = { workspace = true }

@@ -1,4 +1,5 @@
 use super::*;
+use async_trait::async_trait;
 use axum::{
     body::Body,
     http::{Method, Request, StatusCode},
@@ -771,6 +772,35 @@ async fn federation_route_returns_signed_entity_statement_jwt() {
     assert!(statement.metadata.unwrap().openid_provider.is_some());
 }
 
+fn signed_trust_chain_validation_request_body(signer: &LocalSigner, now: u64) -> serde_json::Value {
+    let mut rp = rp_statement();
+    rp.iat = now - 10;
+    rp.exp = now + 1000;
+    let mut intermediate = intermediate_statement();
+    intermediate.iat = now - 10;
+    intermediate.exp = now + 1000;
+    let mut anchor = anchor_statement();
+    anchor.iat = now - 10;
+    anchor.exp = now + 1000;
+    let signed_chain = vec![rp, intermediate, anchor]
+        .into_iter()
+        .map(|statement| sign_entity_statement(signer, &statement).unwrap())
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "subject": "https://rp.example",
+        "signed_trust_chain": signed_chain,
+        "trust_anchors": [{
+            "entity_id": "https://anchor.example",
+            "required_trust_marks": ["https://trust.example/marks/verified"],
+            "trusted_trust_mark_issuers": [],
+            "allowed_redirect_hosts": ["rp.example"]
+        }],
+        "now_epoch_seconds": now,
+        "actor": "federation-admin",
+        "reason": "test federation onboarding"
+    })
+}
+
 #[tokio::test]
 async fn trust_chain_validation_route_validates_signed_chain_and_records_audit() {
     let path = std::env::temp_dir().join(format!(
@@ -797,32 +827,7 @@ async fn trust_chain_validation_route_validates_signed_chain_and_records_audit()
         .unwrap(),
     );
     let now = util::now_seconds();
-    let mut rp = rp_statement();
-    rp.iat = now - 10;
-    rp.exp = now + 1000;
-    let mut intermediate = intermediate_statement();
-    intermediate.iat = now - 10;
-    intermediate.exp = now + 1000;
-    let mut anchor = anchor_statement();
-    anchor.iat = now - 10;
-    anchor.exp = now + 1000;
-    let signed_chain = vec![rp, intermediate, anchor]
-        .into_iter()
-        .map(|statement| sign_entity_statement(signer.as_ref(), &statement).unwrap())
-        .collect::<Vec<_>>();
-    let request_body = serde_json::json!({
-        "subject": "https://rp.example",
-        "signed_trust_chain": signed_chain,
-        "trust_anchors": [{
-            "entity_id": "https://anchor.example",
-            "required_trust_marks": ["https://trust.example/marks/verified"],
-            "trusted_trust_mark_issuers": [],
-            "allowed_redirect_hosts": ["rp.example"]
-        }],
-        "now_epoch_seconds": now,
-        "actor": "federation-admin",
-        "reason": "test federation onboarding"
-    });
+    let request_body = signed_trust_chain_validation_request_body(signer.as_ref(), now);
     let app = federation_routes::<FileRepository>().with_state(state);
     let request = Request::builder()
         .method(Method::POST)
@@ -848,6 +853,148 @@ async fn trust_chain_validation_route_validates_signed_chain_and_records_audit()
     assert_eq!(
         audit_events[0].metadata_json["trust_anchor"],
         "https://anchor.example"
+    );
+}
+
+struct FailingTrustChainAuditRepo {
+    marker: String,
+}
+
+#[async_trait]
+impl AuditRepository for FailingTrustChainAuditRepo {
+    async fn append_audit_event(
+        &self,
+        _event: &qid_core::models::AuditEvent,
+    ) -> qid_core::QidResult<()> {
+        Err(qid_core::QidError::Storage {
+            message: format!("injected audit failure {}", self.marker),
+        })
+    }
+
+    async fn list_audit_events(
+        &self,
+        _realm_id: Option<&qid_core::tenant::RealmId>,
+        _limit: usize,
+    ) -> qid_core::QidResult<Vec<qid_core::models::AuditEvent>> {
+        unreachable!("not used by trust-chain validation")
+    }
+
+    async fn audit_retention_snapshot(
+        &self,
+        _realm_id: Option<&qid_core::tenant::RealmId>,
+    ) -> qid_core::QidResult<Vec<qid_core::models::AuditEvent>> {
+        unreachable!("not used by trust-chain validation")
+    }
+
+    async fn verify_audit_chain(
+        &self,
+        _realm_id: Option<&qid_core::tenant::RealmId>,
+    ) -> qid_core::QidResult<qid_core::models::AuditChainVerification> {
+        unreachable!("not used by trust-chain validation")
+    }
+
+    async fn set_audit_retention_config(
+        &self,
+        _config: &qid_core::models::AuditRetentionConfig,
+    ) -> qid_core::QidResult<()> {
+        unreachable!("not used by trust-chain validation")
+    }
+
+    async fn get_audit_retention_config(
+        &self,
+        _realm_id: Option<&qid_core::tenant::RealmId>,
+    ) -> qid_core::QidResult<Option<qid_core::models::AuditRetentionConfig>> {
+        unreachable!("not used by trust-chain validation")
+    }
+
+    async fn plan_audit_retention(
+        &self,
+        _realm_id: Option<&qid_core::tenant::RealmId>,
+        _now_epoch: u64,
+    ) -> qid_core::QidResult<Option<qid_core::models::AuditRetentionEnforcementPlan>> {
+        unreachable!("not used by trust-chain validation")
+    }
+}
+
+#[tokio::test]
+async fn trust_chain_audit_append_failure_returns_safe_500_without_marker() {
+    let marker = "SYNTHETIC_AUDIT_MARKER_7f3a9c1e";
+    let repo = Arc::new(FailingTrustChainAuditRepo {
+        marker: marker.to_string(),
+    });
+
+    let probe = qid_core::models::AuditEvent {
+        id: "probe".to_string(),
+        realm_id: None,
+        actor: "federation-api".to_string(),
+        action: "federation.trust_chain.validate".to_string(),
+        target_type: "federation_trust_chain".to_string(),
+        target_id: "https://rp.example".to_string(),
+        reason: "probe".to_string(),
+        metadata_json: serde_json::json!({}),
+        created_at: util::now_seconds(),
+        previous_hash: None,
+        event_hash: None,
+    };
+    let forced = repo
+        .append_audit_event(&probe)
+        .await
+        .expect_err("failing audit append must error");
+    assert!(
+        forced.to_string().contains(marker),
+        "synthetic marker must be in the forced audit error"
+    );
+
+    let signer = Arc::new(LocalSigner::from_secret(
+        "fed-validation-test",
+        b"federation-validation-secret",
+    ));
+    let state = Arc::new(
+        SharedState::new(
+            test_helpers::test_config(),
+            Arc::clone(&repo),
+            signer.clone(),
+            serde_json::json!({}),
+        )
+        .unwrap(),
+    );
+    let now = util::now_seconds();
+    let request_body = signed_trust_chain_validation_request_body(signer.as_ref(), now);
+    let app = axum::Router::new()
+        .route(
+            "/federation/v1/trust-chain/validate",
+            axum::routing::post(
+                crate::routes::trust_chain::validate_trust_chain_endpoint::<
+                    FailingTrustChainAuditRepo,
+                >,
+            ),
+        )
+        .with_state(state);
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/federation/v1/trust-chain/validate")
+        .header("content-type", "application/json")
+        .body(Body::from(request_body.to_string()))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"], "audit_write_failed");
+    assert_eq!(
+        body["error_description"],
+        "failed to record trust-chain audit event"
+    );
+    assert!(
+        body.get("validation").is_none(),
+        "audit failure must not return success"
+    );
+    let serialized = serde_json::to_string(&body).unwrap();
+    assert!(
+        !serialized.contains(marker),
+        "audit diagnostic must not leak into the response"
     );
 }
 

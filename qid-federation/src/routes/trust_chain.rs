@@ -6,7 +6,7 @@ use axum::{
 };
 use qid_core::web::JsonObject;
 use qid_core::{QidError, models::AuditEvent, state::SharedState};
-use qid_storage::prelude::*;
+use qid_storage::AuditRepository;
 use serde::Deserialize;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -36,7 +36,7 @@ pub struct TrustChainValidationResponse {
     pub audit_event_id: String,
 }
 
-pub async fn validate_trust_chain_endpoint<R: Repository>(
+pub async fn validate_trust_chain_endpoint<R: AuditRepository>(
     State(state): State<Arc<SharedState<R>>>,
     JsonObject(req): JsonObject<TrustChainValidationRequest>,
 ) -> Response {
@@ -56,14 +56,7 @@ pub async fn validate_trust_chain_endpoint<R: Repository>(
     let audit_event_id = federation_audit_event_id(&req, action, now);
     let audit_event = federation_audit_event(&audit_event_id, &req, action, now, &result);
     if let Err(error) = state.repo.append_audit_event(&audit_event).await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "error": "audit_write_failed",
-                "error_description": error.to_string()
-            })),
-        )
-            .into_response();
+        return trust_chain_audit_failure_response(&error);
     }
 
     match result {
@@ -85,6 +78,25 @@ pub async fn validate_trust_chain_endpoint<R: Repository>(
         )
             .into_response(),
     }
+}
+
+/// Fixed, non-diagnostic response for a trust-chain audit-append failure.
+///
+/// The storage diagnostic is retained server-side in the log and never
+/// serialized into the response.
+pub(crate) fn trust_chain_audit_failure_response(error: &QidError) -> Response {
+    tracing::error!(
+        error = %error,
+        "failed to append federation trust-chain audit event"
+    );
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({
+            "error": "audit_write_failed",
+            "error_description": "failed to record trust-chain audit event"
+        })),
+    )
+        .into_response()
 }
 
 fn federation_audit_event(

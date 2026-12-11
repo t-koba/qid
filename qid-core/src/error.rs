@@ -81,6 +81,9 @@ pub enum QidError {
     Crypto { message: String },
     #[error("storage error: {message}")]
     Storage { message: String },
+    /// A vetted, non-sensitive storage condition intentionally safe for clients.
+    #[error("storage error: {message}")]
+    PublicStorage { message: String },
     #[error("{resource} not found")]
     NotFound { resource: String },
     #[error("unauthorized: {message}")]
@@ -113,7 +116,7 @@ impl QidError {
         match self {
             QidError::Config { .. } | QidError::PublicConfig { .. } => ErrorCode::ConfigError,
             QidError::Crypto { .. } => ErrorCode::CryptoError,
-            QidError::Storage { .. } => ErrorCode::StorageError,
+            QidError::Storage { .. } | QidError::PublicStorage { .. } => ErrorCode::StorageError,
             QidError::NotFound { .. } => ErrorCode::NotFound,
             QidError::Unauthorized { message } if message == "expired_token" => {
                 ErrorCode::ExpiredToken
@@ -140,7 +143,7 @@ impl QidError {
         match self {
             QidError::Config { .. } | QidError::PublicConfig { .. } => 422,
             QidError::Crypto { .. } => 400,
-            QidError::Storage { .. } => 503,
+            QidError::Storage { .. } | QidError::PublicStorage { .. } => 503,
             QidError::NotFound { .. } => 404,
             QidError::Unauthorized { .. } => 401,
             QidError::BadRequest { .. } => 400,
@@ -166,7 +169,7 @@ impl axum::response::IntoResponse for QidError {
         let status = axum::http::StatusCode::from_u16(self.status_code())
             .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         // Preserve actionable client errors and explicitly vetted public
-        // config/internal messages; redact diagnostic details from these variants.
+        // config/storage/internal messages; redact other diagnostic details.
         let public_error = match &self {
             QidError::Config { .. }
             | QidError::Crypto { .. }
@@ -242,6 +245,21 @@ mod tests {
             assert_eq!(value, serde_json::json!({ "error": code }));
             assert!(!body_text.contains(private_detail), "{body_text}");
         }
+    }
+
+    #[tokio::test]
+    async fn explicitly_public_storage_errors_keep_safe_detail_and_status() {
+        let response = QidError::PublicStorage {
+            message: "password screening unavailable".to_string(),
+        }
+        .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({ "error": "storage error: password screening unavailable" })
+        );
     }
 
     #[tokio::test]

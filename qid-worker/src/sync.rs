@@ -56,6 +56,7 @@ pub(crate) fn directory_fetch_error(err: QidError) -> QidError {
         QidError::PublicConfig { .. } => QidError::PublicConfig { message },
         QidError::Crypto { .. } => QidError::Crypto { message },
         QidError::Storage { .. } => QidError::Storage { message },
+        QidError::PublicStorage { .. } => QidError::PublicStorage { message },
         QidError::NotFound { .. } => QidError::NotFound { resource: message },
         QidError::Unauthorized { .. } => QidError::Unauthorized { message },
         QidError::BadRequest { .. } => QidError::BadRequest { message },

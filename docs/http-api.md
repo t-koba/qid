@@ -20,6 +20,18 @@ instead of keeping its last value. JSON PAR bodies and signed request object
 payloads use the same strict parser. The token, revocation, introspection, CIBA,
 device authorization, PAR, SAML and OIDC logout endpoints take form bodies.
 
+## Error responses
+
+Generic HTTP errors use JSON with an `error` field and retain their established
+status codes. Unmarked diagnostic errors for configuration, cryptography,
+storage, internal, and uniqueness failures use the stable codes `config_error`,
+`crypto_error`, `storage_error`, `server_error`, and `conflict`, respectively,
+instead of diagnostic detail. Client-actionable errors remain descriptive, as
+do explicitly vetted public messages. Protocol-specific OAuth-style error
+responses retain their protocol code and status, but replace diagnostic
+`error_description` values with fixed safe text while preserving vetted public
+and client-actionable messages.
+
 ## Health, readiness, keys
 
 | Method | Path | Notes |

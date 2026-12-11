@@ -30,7 +30,7 @@ fn transport_failure(error: reqwest::Error) -> QueryFailure {
 }
 
 fn unavailable() -> QidError {
-    QidError::Storage {
+    QidError::PublicStorage {
         message: "password screening unavailable".into(),
     }
 }

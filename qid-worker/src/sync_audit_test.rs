@@ -293,6 +293,14 @@ fn a_directory_fetch_fault_keeps_every_kind() {
         matches!(error, QidError::Storage { .. }),
         "a storage fault keeps its kind"
     );
+    let public_storage = QidError::PublicStorage {
+        message: "safe storage guidance".to_string(),
+    };
+    let error = crate::sync::directory_fetch_error(public_storage);
+    assert!(
+        matches!(error, QidError::PublicStorage { .. }),
+        "an explicitly public storage detail keeps its classification"
+    );
     let public_internal = QidError::PublicInternal {
         message: "safe internal guidance".to_string(),
     };

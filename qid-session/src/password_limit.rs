@@ -12,6 +12,7 @@ use qid_core::SharedCache;
 use qid_http::ratelimit::{AxisLimit, RateLimitConfig, RateLimiter};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use ulid::Ulid;
 
 use crate::auth::PasswordPolicy;
 
@@ -40,10 +41,12 @@ impl Default for PasswordAttemptLimiter {
 
 /// One admitted password login.
 ///
-/// The admission names the exact fixed windows it counted in. Passing it
-/// to [`PasswordAttemptLimiter::succeeded`] refunds exactly those windows
-/// and never a newer one. Dropping it without calling `succeeded` keeps
-/// the count, so a failed login spends the admission it reserved.
+/// The admission names the exact windows it counted in: wall-clock starts
+/// for the local limiter, opaque generation tokens for the shared cache.
+/// Passing it to [`PasswordAttemptLimiter::succeeded`] refunds exactly
+/// those windows and never a newer one. Dropping it without calling
+/// `succeeded` keeps the count, so a failed login spends the admission it
+/// reserved.
 pub struct PasswordAdmission {
     user_key: String,
     tenant: String,
@@ -51,6 +54,8 @@ pub struct PasswordAdmission {
     realm_cache_key: String,
     account_window_start: u64,
     realm_window_start: u64,
+    account_generation: Ulid,
+    realm_generation: Ulid,
     window_seconds: u64,
     shared: bool,
 }
@@ -134,6 +139,8 @@ impl PasswordAttemptLimiter {
         let account_key = Self::account_cache_key(realm, email);
         let realm_key = Self::realm_cache_key(realm);
         if window == 0 {
+            // Zero windows never touch the cache; generations are dummies.
+            let generation = Ulid::new();
             return Some(PasswordAdmission {
                 user_key,
                 tenant: realm.to_string(),
@@ -141,26 +148,36 @@ impl PasswordAttemptLimiter {
                 realm_cache_key: realm_key,
                 account_window_start: now,
                 realm_window_start: now,
+                account_generation: generation,
+                realm_generation: generation,
                 window_seconds: window,
                 shared: self.shared.is_some(),
             });
         }
         if let Some(shared) = &self.shared {
+            // Shared admissions ignore the caller wall clock: TTL is
+            // authoritative. Fresh candidates name a new window; a live key
+            // keeps its stored generation.
+            let first_candidate = Ulid::new();
+            let second_candidate = Ulid::new();
             match shared.reserve_counter_pair(
                 &account_key,
                 policy.max_failed_attempts,
                 &realm_key,
                 policy.max_failed_attempts_per_realm,
                 window,
-                now,
+                first_candidate,
+                second_candidate,
             ) {
                 Ok(Some(windows)) => Some(PasswordAdmission {
                     user_key,
                     tenant: realm.to_string(),
                     account_cache_key: account_key,
                     realm_cache_key: realm_key,
-                    account_window_start: windows.first_window_start,
-                    realm_window_start: windows.second_window_start,
+                    account_window_start: 0,
+                    realm_window_start: 0,
+                    account_generation: windows.first_generation,
+                    realm_generation: windows.second_generation,
                     window_seconds: window,
                     shared: true,
                 }),
@@ -186,6 +203,8 @@ impl PasswordAttemptLimiter {
                     realm_cache_key: realm_key,
                     account_window_start: windows.user_window_start,
                     realm_window_start: windows.tenant_window_start,
+                    account_generation: Ulid::nil(),
+                    realm_generation: Ulid::nil(),
                     window_seconds: window,
                     shared: false,
                 })
@@ -214,11 +233,10 @@ impl PasswordAttemptLimiter {
             };
             if let Err(error) = shared.release_counter_pair(
                 &admission.account_cache_key,
-                admission.account_window_start,
+                admission.account_generation,
                 &admission.realm_cache_key,
-                admission.realm_window_start,
+                admission.realm_generation,
                 admission.window_seconds,
-                now,
             ) {
                 tracing::error!(%error, "password admission shared release failed; keeping the count");
             }
@@ -518,13 +536,13 @@ mod tests {
     #[test]
     fn a_denial_on_either_axis_spends_neither_counter() {
         let cache = shared_cache();
-        let limiter = PasswordAttemptLimiter::with_shared_cache(cache);
+        let limiter = PasswordAttemptLimiter::with_shared_cache(Arc::clone(&cache));
         let policy = policy_with_realm(1, 2, 100);
         let now = 1_700_000_000;
 
         // Fill the realm budget with distinct accounts, then deny Carol while
-        // her account counter is still empty. Once the older realm window
-        // rolls over, Carol's first admission must still fit.
+        // her account counter is still empty. Clearing only the spent realm
+        // counter models its expiry; Carol's first account admission must fit.
         let alice = limiter
             .admit_at("corp", "alice@example.com", &policy, now)
             .expect("first account admission");
@@ -538,6 +556,7 @@ mod tests {
                 .admit_at("corp", "carol@example.com", &policy, now + 60)
                 .is_none()
         );
+        cache.delete(&PasswordAttemptLimiter::realm_cache_key("corp"));
         assert!(
             limiter
                 .admit_at("corp", "carol@example.com", &policy, now + 101)
@@ -624,48 +643,91 @@ mod tests {
     fn a_shared_window_expiry_starts_the_count_over() {
         let cache = shared_cache();
         let limiter = PasswordAttemptLimiter::with_shared_cache(cache);
+        let policy = policy(1, 1);
+        let admission = limiter
+            .admit("corp", "alice@example.com", &policy)
+            .expect("first window admits");
+        let first_generation = admission.account_generation;
+        std::mem::forget(admission);
+        assert!(
+            limiter
+                .admit("corp", "alice@example.com", &policy)
+                .is_none()
+        );
+        // TTL expiry opens a new window with a different generation token.
+        std::thread::sleep(std::time::Duration::from_millis(1_200));
+        let second = limiter
+            .admit("corp", "alice@example.com", &policy)
+            .expect("TTL expiry starts a new window");
+        assert_ne!(
+            second.account_generation, first_generation,
+            "TTL expiry must create a different generation"
+        );
+        std::mem::forget(second);
+    }
+
+    #[test]
+    fn different_caller_clocks_cannot_reset_a_live_shared_window() {
+        let cache = shared_cache();
+        let limiter = PasswordAttemptLimiter::with_shared_cache(cache);
         let policy = policy(1, 300);
         let now = 1_700_000_000;
-        let admission = limiter
+        let first = limiter
             .admit_at("corp", "alice@example.com", &policy, now)
-            .expect("first window admits");
-        std::mem::forget(admission);
+            .expect("first admission");
+        std::mem::forget(first);
+        // A fast replica clock far in the future must not reset the live
+        // TTL window, and replaying an old timestamp must not either.
+        assert!(
+            limiter
+                .admit_at("corp", "alice@example.com", &policy, now + 10_000)
+                .is_none(),
+            "a fast caller clock must not reset a live window"
+        );
+        assert!(
+            limiter
+                .admit_at("corp", "alice@example.com", &policy, now)
+                .is_none(),
+            "repeating a timestamp must not reset a live window"
+        );
+    }
+
+    #[test]
+    fn a_shared_success_refunds_one_admission_on_both_axes() {
+        let cache = shared_cache();
+        let limiter = PasswordAttemptLimiter::with_shared_cache(cache);
+        let policy = policy_with_realm(2, 3, 300);
+        let now = 1_700_000_000;
+        let first = limiter
+            .admit_at("corp", "alice@example.com", &policy, now)
+            .expect("first admission");
+        let second = limiter
+            .admit_at("corp", "alice@example.com", &policy, now)
+            .expect("second account admission");
+        std::mem::forget(second);
+        limiter.succeeded_at(first, now + 1);
+
+        // One account slot and one realm slot return: Alice gets exactly one
+        // more admission, then her account is full; another account uses the
+        // final realm slot.
+        assert!(
+            limiter
+                .admit_at("corp", "alice@example.com", &policy, now + 1)
+                .is_some()
+        );
         assert!(
             limiter
                 .admit_at("corp", "alice@example.com", &policy, now + 1)
                 .is_none()
         );
-        // After the window passes, the count starts over.
         assert!(
             limiter
-                .admit_at("corp", "alice@example.com", &policy, now + 301)
+                .admit_at("corp", "bob@example.com", &policy, now + 1)
                 .is_some()
         );
-    }
-
-    #[test]
-    fn a_shared_success_refunds_both_axes() {
-        let cache = shared_cache();
-        let limiter = PasswordAttemptLimiter::with_shared_cache(cache);
-        let policy = policy_with_realm(10, 2, 300);
-        let now = 1_700_000_000;
-        let first = limiter
-            .admit_at("corp", "alice@example.com", &policy, now)
-            .expect("first admission");
-        let _second = limiter
-            .admit_at("corp", "bob@example.com", &policy, now)
-            .expect("second admission");
-        std::mem::forget(_second);
-        limiter.succeeded_at(first, now + 1);
-        // The realm's count is one lower, so one login more is admitted.
         assert!(
             limiter
                 .admit_at("corp", "carol@example.com", &policy, now + 1)
-                .is_some()
-        );
-        assert!(
-            limiter
-                .admit_at("corp", "dave@example.com", &policy, now + 1)
                 .is_none()
         );
     }
@@ -674,27 +736,36 @@ mod tests {
     fn a_stale_shared_success_refunds_neither_newer_window() {
         let cache = shared_cache();
         let limiter = PasswordAttemptLimiter::with_shared_cache(cache);
-        let policy = policy(2, 100);
-        let now = 1_700_000_000;
+        let policy = policy(2, 1);
         let stale = limiter
-            .admit_at("corp", "alice@example.com", &policy, now)
+            .admit("corp", "alice@example.com", &policy)
             .expect("stale admission");
-        // The window rolls: a new admission counts in a new window.
+        // TTL expiry rolls the window even though wall-clock timestamps may
+        // repeat: the new admission carries a different generation.
+        std::thread::sleep(std::time::Duration::from_millis(1_200));
         let fresh = limiter
-            .admit_at("corp", "alice@example.com", &policy, now + 101)
+            .admit("corp", "alice@example.com", &policy)
             .expect("new window admits");
+        assert_ne!(
+            fresh.account_generation, stale.account_generation,
+            "a new TTL window must have a different generation"
+        );
+        assert_ne!(
+            fresh.realm_generation, stale.realm_generation,
+            "a new TTL window must have a different generation"
+        );
         // Refunding the stale admission must not touch the new window.
-        limiter.succeeded_at(stale, now + 102);
+        limiter.succeeded(stale);
         // The new window still holds its one count, so exactly one more
         // login fits before the account budget is spent again.
         assert!(
             limiter
-                .admit_at("corp", "alice@example.com", &policy, now + 103)
+                .admit("corp", "alice@example.com", &policy)
                 .is_some()
         );
         assert!(
             limiter
-                .admit_at("corp", "alice@example.com", &policy, now + 104)
+                .admit("corp", "alice@example.com", &policy)
                 .is_none()
         );
         std::mem::forget(fresh);
@@ -751,6 +822,7 @@ mod tests {
             self.inner.take(key)
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn reserve_counter_pair(
             &self,
             _first_key: &str,
@@ -758,7 +830,8 @@ mod tests {
             _second_key: &str,
             _second_max: u32,
             _window_seconds: u64,
-            _now: u64,
+            _first_candidate: ulid::Ulid,
+            _second_candidate: ulid::Ulid,
         ) -> QidResult<Option<qid_core::CounterPairWindows>> {
             Err(QidError::Internal {
                 message: "injected pair reservation failure".to_string(),
@@ -768,11 +841,10 @@ mod tests {
         fn release_counter_pair(
             &self,
             _first_key: &str,
-            _first_window_start: u64,
+            _first_generation: ulid::Ulid,
             _second_key: &str,
-            _second_window_start: u64,
+            _second_generation: ulid::Ulid,
             _window_seconds: u64,
-            _now: u64,
         ) -> QidResult<()> {
             Err(QidError::Internal {
                 message: "injected pair release failure".to_string(),

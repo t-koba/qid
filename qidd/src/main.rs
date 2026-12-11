@@ -102,6 +102,7 @@ impl SharedCache for PrefixedSharedCache {
         self.inner.take(&self.key(key))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reserve_counter_pair(
         &self,
         first_key: &str,
@@ -109,7 +110,8 @@ impl SharedCache for PrefixedSharedCache {
         second_key: &str,
         second_max: u32,
         window_seconds: u64,
-        now: u64,
+        first_candidate: qid_core::Ulid,
+        second_candidate: qid_core::Ulid,
     ) -> QidResult<Option<qid_core::CounterPairWindows>> {
         self.inner.reserve_counter_pair(
             &self.key(first_key),
@@ -117,26 +119,25 @@ impl SharedCache for PrefixedSharedCache {
             &self.key(second_key),
             second_max,
             window_seconds,
-            now,
+            first_candidate,
+            second_candidate,
         )
     }
 
     fn release_counter_pair(
         &self,
         first_key: &str,
-        first_window_start: u64,
+        first_generation: qid_core::Ulid,
         second_key: &str,
-        second_window_start: u64,
+        second_generation: qid_core::Ulid,
         window_seconds: u64,
-        now: u64,
     ) -> QidResult<()> {
         self.inner.release_counter_pair(
             &self.key(first_key),
-            first_window_start,
+            first_generation,
             &self.key(second_key),
-            second_window_start,
+            second_generation,
             window_seconds,
-            now,
         )
     }
 }

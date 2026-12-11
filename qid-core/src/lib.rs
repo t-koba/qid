@@ -32,3 +32,6 @@ pub use models::*;
 pub use plan::RuntimePlan;
 pub use tenant::{RealmId, TenantId};
 pub use throttle::FailureBudget;
+// Re-exported for shared-cache generation tokens without adding dependencies
+// to downstream crates that already depend on qid-core.
+pub use ulid::Ulid;

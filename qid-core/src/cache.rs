@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
+use ulid::Ulid;
 
 // ---------------------------------------------------------------------------
 // Generic cache
@@ -25,15 +26,16 @@ struct CacheEntry {
 
 /// The windows one atomic pair admission reserved.
 ///
-/// Each window start names the fixed window the admission counted in. A
-/// later release refunds only the admission whose stored window still
-/// matches, so a stale release never spends a newer window's room.
+/// Each generation is an opaque per-window token. A later release refunds
+/// only the admission whose stored generation still matches, so a stale
+/// release never spends a newer window's room even when wall-clock
+/// timestamps repeat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CounterPairWindows {
-    /// The fixed-window start the first counter counted in.
-    pub first_window_start: u64,
-    /// The fixed-window start the second counter counted in.
-    pub second_window_start: u64,
+    /// The generation token the first counter counted in.
+    pub first_generation: Ulid,
+    /// The generation token the second counter counted in.
+    pub second_generation: Ulid,
 }
 
 /// Generic key-value cache with TTL support.
@@ -53,13 +55,18 @@ pub trait SharedCache: Send + Sync {
     fn take(&self, key: &str) -> Option<Vec<u8>>;
     /// Atomically reserve one admission on two fixed-window counters.
     ///
-    /// Both counters share `window_seconds` anchored at `now` (Unix seconds).
-    /// A missing or expired counter counts as zero in a new window starting
-    /// at `now`. When both counters have room, both increment and the
-    /// reserved windows return; otherwise neither counter changes and
-    /// `Ok(None)` returns, so a denied request spends neither axis. A zero
-    /// window always admits without storing. Any backend failure returns
+    /// Cache TTL is authoritative: a missing or expired key (per the
+    /// backend's TTL: monotonic `Instant` expiry for memory, key expiration
+    /// for Redis) counts as zero in a new window storing `first_candidate`
+    /// / `second_candidate`; a live key counts in its stored generation and
+    /// keeps its existing token and TTL. Callers supply fresh
+    /// `Ulid::new()` candidates per reservation. When both counters have
+    /// room, both increment and the stored generations return; otherwise
+    /// neither counter changes and `Ok(None)` returns, so a denied request
+    /// spends neither axis. A zero window always admits without storing.
+    /// No wall-clock timestamp is consulted. Any backend failure returns
     /// `Err` so the caller fails closed.
+    #[allow(clippy::too_many_arguments)]
     fn reserve_counter_pair(
         &self,
         _first_key: &str,
@@ -67,7 +74,8 @@ pub trait SharedCache: Send + Sync {
         _second_key: &str,
         _second_max: u32,
         _window_seconds: u64,
-        _now: u64,
+        _first_candidate: Ulid,
+        _second_candidate: Ulid,
     ) -> QidResult<Option<CounterPairWindows>> {
         Err(QidError::Internal {
             message: "shared cache pair reservation is not supported by this backend".to_string(),
@@ -75,19 +83,19 @@ pub trait SharedCache: Send + Sync {
     }
     /// Refund one admission reserved by [`SharedCache::reserve_counter_pair`].
     ///
-    /// Each counter decrements only when its live window still starts at the
-    /// reserved start; a missing, expired, corrupted, or newer window is left
-    /// alone, so a stale refund never spends a newer window's room. A zero
-    /// window is a no-op. Any backend failure returns `Err` so the caller
-    /// keeps the count.
+    /// Each counter decrements only when its live generation still equals
+    /// the reserved generation; a missing, expired, corrupted, or newer
+    /// generation is left alone, so a stale refund never spends a newer
+    /// window's room. A zero window is a no-op. No wall-clock timestamp is
+    /// consulted. Any backend failure returns `Err` so the caller keeps
+    /// the count.
     fn release_counter_pair(
         &self,
         _first_key: &str,
-        _first_window_start: u64,
+        _first_generation: Ulid,
         _second_key: &str,
-        _second_window_start: u64,
+        _second_generation: Ulid,
         _window_seconds: u64,
-        _now: u64,
     ) -> QidResult<()> {
         Err(QidError::Internal {
             message: "shared cache pair release is not supported by this backend".to_string(),
@@ -95,26 +103,27 @@ pub trait SharedCache: Send + Sync {
     }
 }
 
-/// Parse a fixed-window counter value of `count:window_start`.
-fn parse_counter_value(value: &[u8]) -> QidResult<(u32, u64)> {
+/// Parse a fixed-window counter value of `count:generation`, where
+/// `generation` is the canonical 26-character ULID naming the window.
+fn parse_counter_value(value: &[u8]) -> QidResult<(u32, Ulid)> {
     let text = std::str::from_utf8(value).map_err(|_| QidError::Internal {
         message: "shared cache counter entry is invalid".to_string(),
     })?;
-    let (count_text, start_text) = text.split_once(':').ok_or_else(|| QidError::Internal {
+    let (count_text, generation_text) = text.split_once(':').ok_or_else(|| QidError::Internal {
         message: "shared cache counter entry is invalid".to_string(),
     })?;
     let count = count_text.parse::<u32>().map_err(|_| QidError::Internal {
         message: "shared cache counter entry is invalid".to_string(),
     })?;
-    let window_start = start_text.parse::<u64>().map_err(|_| QidError::Internal {
+    let generation = Ulid::from_string(generation_text).map_err(|_| QidError::Internal {
         message: "shared cache counter entry is invalid".to_string(),
     })?;
-    Ok((count, window_start))
+    Ok((count, generation))
 }
 
-/// Format a fixed-window counter value of `count:window_start`.
-fn format_counter_value(count: u32, window_start: u64) -> Vec<u8> {
-    format!("{count}:{window_start}").into_bytes()
+/// Format a fixed-window counter value of `count:generation`.
+fn format_counter_value(count: u32, generation: Ulid) -> Vec<u8> {
+    format!("{count}:{generation}").into_bytes()
 }
 
 #[derive(Default)]
@@ -444,6 +453,7 @@ impl SharedCache for MemoryCache {
         value
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reserve_counter_pair(
         &self,
         first_key: &str,
@@ -451,12 +461,13 @@ impl SharedCache for MemoryCache {
         second_key: &str,
         second_max: u32,
         window_seconds: u64,
-        now: u64,
+        first_candidate: Ulid,
+        second_candidate: Ulid,
     ) -> QidResult<Option<CounterPairWindows>> {
         if window_seconds == 0 {
             return Ok(Some(CounterPairWindows {
-                first_window_start: now,
-                second_window_start: now,
+                first_generation: first_candidate,
+                second_generation: second_candidate,
             }));
         }
         let now_instant = Instant::now();
@@ -464,69 +475,113 @@ impl SharedCache for MemoryCache {
             message: format!("memory cache lock poisoned: {error}"),
         })?;
         let previous = store.next_expiration();
+        // TTL is authoritative: only the monotonic expiry decides liveness.
+        // No caller wall clock is consulted.
         store.remove_expired(now_instant);
         // One key naming both axes counts once against the tighter bound.
         if first_key == second_key {
             let max = first_max.min(second_max);
-            let (count, _) = Self::live_counter(&store, first_key, window_seconds, now)?;
-            if count >= max {
+            if let Some(entry) = store.entries.get(first_key) {
+                let (count, generation) = parse_counter_value(&entry.value)?;
+                if count >= max {
+                    self.update_deadline_if_changed(&store, previous);
+                    return Ok(None);
+                }
+                Self::increment_live_counter(&mut store, first_key, count, generation)?;
                 self.update_deadline_if_changed(&store, previous);
-                return Ok(None);
+                return Ok(Some(CounterPairWindows {
+                    first_generation: generation,
+                    second_generation: generation,
+                }));
             }
-            let start = Self::counter_window_start(&store, first_key, window_seconds, now)?;
-            Self::increment_counter(
+            // Missing or expired key opens a new window with the candidate.
+            let expires_at = Self::new_counter_expiration(window_seconds, now_instant)?;
+            Self::insert_new_counter(
                 &mut store,
                 first_key.to_string(),
-                count,
-                start,
-                window_seconds,
-                now_instant,
-            )?;
+                first_candidate,
+                expires_at,
+            );
             self.update_deadline_if_changed(&store, previous);
             return Ok(Some(CounterPairWindows {
-                first_window_start: start,
-                second_window_start: start,
+                first_generation: first_candidate,
+                second_generation: first_candidate,
             }));
         }
-        let (first_count, _) = Self::live_counter(&store, first_key, window_seconds, now)?;
-        let (second_count, _) = Self::live_counter(&store, second_key, window_seconds, now)?;
+        let first_live = match store.entries.get(first_key) {
+            Some(entry) => Some(parse_counter_value(&entry.value)?),
+            None => None,
+        };
+        let second_live = match store.entries.get(second_key) {
+            Some(entry) => Some(parse_counter_value(&entry.value)?),
+            None => None,
+        };
+        let first_count = first_live.map(|(count, _)| count).unwrap_or(0);
+        let second_count = second_live.map(|(count, _)| count).unwrap_or(0);
         if first_count >= first_max || second_count >= second_max {
             self.update_deadline_if_changed(&store, previous);
             return Ok(None);
         }
-        let first_start = Self::counter_window_start(&store, first_key, window_seconds, now)?;
-        let second_start = Self::counter_window_start(&store, second_key, window_seconds, now)?;
-        Self::increment_counter(
-            &mut store,
-            first_key.to_string(),
-            first_count,
-            first_start,
-            window_seconds,
-            now_instant,
-        )?;
-        Self::increment_counter(
-            &mut store,
-            second_key.to_string(),
-            second_count,
-            second_start,
-            window_seconds,
-            now_instant,
-        )?;
+        let first_generation = first_live
+            .map(|(_, generation)| generation)
+            .unwrap_or(first_candidate);
+        let second_generation = second_live
+            .map(|(_, generation)| generation)
+            .unwrap_or(second_candidate);
+        // Validate the shared TTL before mutating either axis. If the clock
+        // cannot represent it, an existing counter must not be incremented
+        // while creation of the other counter fails.
+        let new_expiration = if first_live.is_none() || second_live.is_none() {
+            Some(Self::new_counter_expiration(window_seconds, now_instant)?)
+        } else {
+            None
+        };
+        match first_live {
+            Some((count, generation)) => {
+                Self::increment_live_counter(&mut store, first_key, count, generation)?;
+            }
+            None => {
+                let expires_at = new_expiration.ok_or_else(|| QidError::Internal {
+                    message: "memory cache counter expiry was not prepared".to_string(),
+                })?;
+                Self::insert_new_counter(
+                    &mut store,
+                    first_key.to_string(),
+                    first_candidate,
+                    expires_at,
+                );
+            }
+        }
+        match second_live {
+            Some((count, generation)) => {
+                Self::increment_live_counter(&mut store, second_key, count, generation)?;
+            }
+            None => {
+                let expires_at = new_expiration.ok_or_else(|| QidError::Internal {
+                    message: "memory cache counter expiry was not prepared".to_string(),
+                })?;
+                Self::insert_new_counter(
+                    &mut store,
+                    second_key.to_string(),
+                    second_candidate,
+                    expires_at,
+                );
+            }
+        }
         self.update_deadline_if_changed(&store, previous);
         Ok(Some(CounterPairWindows {
-            first_window_start: first_start,
-            second_window_start: second_start,
+            first_generation,
+            second_generation,
         }))
     }
 
     fn release_counter_pair(
         &self,
         first_key: &str,
-        first_window_start: u64,
+        first_generation: Ulid,
         second_key: &str,
-        second_window_start: u64,
+        second_generation: Ulid,
         window_seconds: u64,
-        now: u64,
     ) -> QidResult<()> {
         if window_seconds == 0 {
             return Ok(());
@@ -538,138 +593,97 @@ impl SharedCache for MemoryCache {
         store.remove_expired(Instant::now());
         if first_key == second_key {
             // One key naming both axes refunds once when either reserved
-            // window still matches; a newer window never matches both.
-            let expected = if first_window_start == second_window_start {
-                first_window_start
-            } else {
-                let Some(entry) = store.entries.get(first_key) else {
-                    self.update_deadline_if_changed(&store, previous);
-                    return Ok(());
-                };
-                let (_, live_start) = parse_counter_value(&entry.value)?;
-                if live_start != first_window_start && live_start != second_window_start {
-                    self.update_deadline_if_changed(&store, previous);
-                    return Ok(());
-                }
-                live_start
+            // generation still matches; a newer generation matches neither.
+            let Some(entry) = store.entries.get(first_key) else {
+                self.update_deadline_if_changed(&store, previous);
+                return Ok(());
             };
-            Self::refund_counter(&mut store, first_key, expected, window_seconds, now)?;
+            let (_, live) = parse_counter_value(&entry.value)?;
+            if live != first_generation && live != second_generation {
+                self.update_deadline_if_changed(&store, previous);
+                return Ok(());
+            }
+            Self::refund_live_counter(&mut store, first_key)?;
             self.update_deadline_if_changed(&store, previous);
             return Ok(());
         }
-        Self::refund_counter(
-            &mut store,
-            first_key,
-            first_window_start,
-            window_seconds,
-            now,
-        )?;
-        Self::refund_counter(
-            &mut store,
-            second_key,
-            second_window_start,
-            window_seconds,
-            now,
-        )?;
+        Self::refund_if_generation_matches(&mut store, first_key, first_generation)?;
+        Self::refund_if_generation_matches(&mut store, second_key, second_generation)?;
         self.update_deadline_if_changed(&store, previous);
         Ok(())
     }
 }
 
 impl MemoryCache {
-    /// The live count of one counter; missing or expired counts as zero.
-    fn live_counter(
-        store: &CacheStore,
-        key: &str,
-        window_seconds: u64,
-        now: u64,
-    ) -> QidResult<(u32, u64)> {
-        let Some(entry) = store.entries.get(key) else {
-            return Ok((0, now));
-        };
-        let (count, window_start) = parse_counter_value(&entry.value)?;
-        if now >= window_start.saturating_add(window_seconds) {
-            return Ok((0, now));
-        }
-        Ok((count, window_start))
+    /// Calculate a new-window deadline before mutating shared counters.
+    fn new_counter_expiration(window_seconds: u64, now_instant: Instant) -> QidResult<Instant> {
+        now_instant
+            .checked_add(Duration::from_secs(window_seconds))
+            .ok_or_else(|| QidError::Internal {
+                message: "memory cache TTL exceeds the monotonic clock range".to_string(),
+            })
     }
 
-    /// The window one admission counts in: the live window, or `now`.
-    fn counter_window_start(
-        store: &CacheStore,
-        key: &str,
-        window_seconds: u64,
-        now: u64,
-    ) -> QidResult<u64> {
-        let Some(entry) = store.entries.get(key) else {
-            return Ok(now);
-        };
-        let (_, window_start) = parse_counter_value(&entry.value)?;
-        if now >= window_start.saturating_add(window_seconds) {
-            return Ok(now);
-        }
-        Ok(window_start)
-    }
-
-    /// Increment one counter without extending its fixed window.
-    fn increment_counter(
+    /// Insert a new-window counter with its prevalidated deadline.
+    fn insert_new_counter(
         store: &mut CacheStore,
         key: String,
-        live_count: u32,
-        window_start: u64,
-        window_seconds: u64,
-        now_instant: Instant,
-    ) -> QidResult<()> {
-        let live = store.entries.get(key.as_str()).is_some_and(|entry| {
-            parse_counter_value(&entry.value).is_ok_and(|(_, start)| start == window_start)
-        });
-        let expires_at = if live {
-            let existing = store
-                .entries
-                .get(key.as_str())
-                .map(|entry| entry.expires_at);
-            existing.unwrap_or(now_instant + Duration::from_secs(window_seconds))
-        } else {
-            now_instant
-                .checked_add(Duration::from_secs(window_seconds))
-                .ok_or_else(|| QidError::Internal {
-                    message: "memory cache TTL exceeds the monotonic clock range".to_string(),
-                })?
-        };
+        candidate: Ulid,
+        expires_at: Instant,
+    ) {
         store.insert(
             key,
             CacheEntry {
-                value: format_counter_value(live_count.saturating_add(1), window_start),
+                value: format_counter_value(1, candidate),
                 expires_at,
             },
         );
+    }
+
+    /// Increment a live counter without changing its generation or TTL.
+    fn increment_live_counter(
+        store: &mut CacheStore,
+        key: &str,
+        live_count: u32,
+        generation: Ulid,
+    ) -> QidResult<()> {
+        let Some(entry) = store.entries.get_mut(key) else {
+            return Err(QidError::Internal {
+                message: "shared cache counter entry is missing".to_string(),
+            });
+        };
+        entry.value = format_counter_value(live_count.saturating_add(1), generation);
         Ok(())
     }
 
-    /// Refund one counter only when its live window still matches.
-    fn refund_counter(
+    /// Refund one live counter, removing it when its last admission returns.
+    fn refund_live_counter(store: &mut CacheStore, key: &str) -> QidResult<()> {
+        let Some(entry) = store.entries.get(key) else {
+            return Ok(());
+        };
+        let (count, generation) = parse_counter_value(&entry.value)?;
+        if count <= 1 {
+            store.remove(key);
+        } else if let Some(entry) = store.entries.get_mut(key) {
+            entry.value = format_counter_value(count - 1, generation);
+        }
+        Ok(())
+    }
+
+    /// Refund one counter only when its live generation still matches.
+    fn refund_if_generation_matches(
         store: &mut CacheStore,
         key: &str,
-        expected_start: u64,
-        window_seconds: u64,
-        now: u64,
+        expected: Ulid,
     ) -> QidResult<()> {
         let Some(entry) = store.entries.get(key) else {
             return Ok(());
         };
-        let (count, window_start) = parse_counter_value(&entry.value)?;
-        if window_start != expected_start {
+        let (_, live) = parse_counter_value(&entry.value)?;
+        if live != expected {
             return Ok(());
         }
-        if now >= window_start.saturating_add(window_seconds) {
-            return Ok(());
-        }
-        if count <= 1 {
-            store.remove(key);
-        } else if let Some(entry) = store.entries.get_mut(key) {
-            entry.value = format_counter_value(count - 1, window_start);
-        }
-        Ok(())
+        Self::refund_live_counter(store, key)
     }
 }
 
@@ -819,6 +833,7 @@ pub mod redis_cache {
             .flatten()
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn reserve_counter_pair(
             &self,
             first_key: &str,
@@ -826,12 +841,13 @@ pub mod redis_cache {
             second_key: &str,
             second_max: u32,
             window_seconds: u64,
-            now: u64,
+            first_candidate: super::Ulid,
+            second_candidate: super::Ulid,
         ) -> crate::error::QidResult<Option<super::CounterPairWindows>> {
             if window_seconds == 0 {
                 return Ok(Some(super::CounterPairWindows {
-                    first_window_start: now,
-                    second_window_start: now,
+                    first_generation: first_candidate,
+                    second_generation: second_candidate,
                 }));
             }
             let mut conn = self
@@ -844,44 +860,45 @@ pub mod redis_cache {
                 r#"
 local function parse(v)
   if v == false then return 0, nil end
-  local s, e = string.match(v, "^(%d+):(%d+)$")
+  local s, e = string.match(v, "^(%d+):([^:]+)$")
   if not s then return redis.error_reply("invalid counter") end
-  return tonumber(s), tonumber(e)
+  if #e ~= 26 or not string.match(e, "^[0-9A-HJKMNP-TV-Z]+$") then return redis.error_reply("invalid counter") end
+  return tonumber(s), e
 end
-local now = tonumber(ARGV[1])
-local window = tonumber(ARGV[2])
-local a_max = tonumber(ARGV[3])
-local b_max = tonumber(ARGV[4])
+local window = tonumber(ARGV[1])
+local a_max = tonumber(ARGV[2])
+local b_max = tonumber(ARGV[3])
+local a_cand = ARGV[4]
+local b_cand = ARGV[5]
 if KEYS[1] == KEYS[2] then
   local cap = math.min(a_max, b_max)
-  local count, start = parse(redis.call('GET', KEYS[1]))
-  local live = start ~= nil and now < start + window
-  if live and count >= cap then return {0} end
-  local w = live and start or now
-  local n = (live and count or 0) + 1
-  if live then
-    redis.call('SET', KEYS[1], n .. ':' .. w, 'KEEPTTL')
+  local count, gen = parse(redis.call('GET', KEYS[1]))
+  if gen ~= nil then
+    if count >= cap then return {0} end
+    local n = count + 1
+    redis.call('SET', KEYS[1], n .. ':' .. gen, 'KEEPTTL')
+    return {1, gen, gen}
   else
-    redis.call('SET', KEYS[1], n .. ':' .. w, 'EX', window)
+    redis.call('SET', KEYS[1], '1:' .. a_cand, 'EX', window)
+    return {1, a_cand, a_cand}
   end
-  return {1, w, w}
 end
-local a_count, a_start = parse(redis.call('GET', KEYS[1]))
-local b_count, b_start = parse(redis.call('GET', KEYS[2]))
-local a_live = a_start ~= nil and now < a_start + window
-local b_live = b_start ~= nil and now < b_start + window
-if (a_live and a_count or 0) >= a_max then return {0} end
-if (b_live and b_count or 0) >= b_max then return {0} end
-local a_w = a_live and a_start or now
-local b_w = b_live and b_start or now
-local a_n = (a_live and a_count or 0) + 1
-local b_n = (b_live and b_count or 0) + 1
-if a_live then
+local a_count, a_gen = parse(redis.call('GET', KEYS[1]))
+local b_count, b_gen = parse(redis.call('GET', KEYS[2]))
+local a_live = a_gen ~= nil and a_count or 0
+local b_live = b_gen ~= nil and b_count or 0
+if a_live >= a_max then return {0} end
+if b_live >= b_max then return {0} end
+local a_w = a_gen or a_cand
+local b_w = b_gen or b_cand
+local a_n = a_live + 1
+local b_n = b_live + 1
+if a_gen then
   redis.call('SET', KEYS[1], a_n .. ':' .. a_w, 'KEEPTTL')
 else
   redis.call('SET', KEYS[1], a_n .. ':' .. a_w, 'EX', window)
 end
-if b_live then
+if b_gen then
   redis.call('SET', KEYS[2], b_n .. ':' .. b_w, 'KEEPTTL')
 else
   redis.call('SET', KEYS[2], b_n .. ':' .. b_w, 'EX', window)
@@ -889,23 +906,80 @@ end
 return {1, a_w, b_w}
 "#,
             );
-            let result: Vec<i64> = script
+            let result: Value = script
                 .key(first_key)
                 .key(second_key)
-                .arg(now)
                 .arg(window_seconds)
                 .arg(first_max)
                 .arg(second_max)
+                .arg(first_candidate.to_string())
+                .arg(second_candidate.to_string())
                 .invoke(&mut *conn)
                 .map_err(|e| crate::error::QidError::Internal {
                     message: format!("redis cache pair reservation failed: {e}"),
                 })?;
-            match result.as_slice() {
-                [1, first_start, second_start] => Ok(Some(super::CounterPairWindows {
-                    first_window_start: *first_start as u64,
-                    second_window_start: *second_start as u64,
-                })),
-                [0] => Ok(None),
+            match result {
+                Value::Array(items) => {
+                    match items.as_slice() {
+                        [Value::Int(0)] => Ok(None),
+                        [Value::Int(1), first, second] => {
+                            let first_text = match first {
+                            Value::BulkString(bytes) => std::str::from_utf8(bytes).map_err(|_| {
+                                crate::error::QidError::Internal {
+                                    message: "redis cache pair reservation returned an unexpected reply"
+                                        .to_string(),
+                                }
+                            })?,
+                            Value::SimpleString(text) => text.as_str(),
+                            _ => {
+                                return Err(crate::error::QidError::Internal {
+                                    message: "redis cache pair reservation returned an unexpected reply"
+                                        .to_string(),
+                                });
+                            }
+                        };
+                            let second_text = match second {
+                            Value::BulkString(bytes) => std::str::from_utf8(bytes).map_err(|_| {
+                                crate::error::QidError::Internal {
+                                    message: "redis cache pair reservation returned an unexpected reply"
+                                        .to_string(),
+                                }
+                            })?,
+                            Value::SimpleString(text) => text.as_str(),
+                            _ => {
+                                return Err(crate::error::QidError::Internal {
+                                    message: "redis cache pair reservation returned an unexpected reply"
+                                        .to_string(),
+                                });
+                            }
+                        };
+                            let first_generation =
+                                super::Ulid::from_string(first_text).map_err(|_| {
+                                    crate::error::QidError::Internal {
+                                    message:
+                                        "redis cache pair reservation returned an unexpected reply"
+                                            .to_string(),
+                                }
+                                })?;
+                            let second_generation =
+                                super::Ulid::from_string(second_text).map_err(|_| {
+                                    crate::error::QidError::Internal {
+                                    message:
+                                        "redis cache pair reservation returned an unexpected reply"
+                                            .to_string(),
+                                }
+                                })?;
+                            Ok(Some(super::CounterPairWindows {
+                                first_generation,
+                                second_generation,
+                            }))
+                        }
+                        _ => Err(crate::error::QidError::Internal {
+                            message: "redis cache pair reservation returned an unexpected reply"
+                                .to_string(),
+                        }),
+                    }
+                }
                 _ => Err(crate::error::QidError::Internal {
                     message: "redis cache pair reservation returned an unexpected reply"
                         .to_string(),
@@ -916,11 +990,10 @@ return {1, a_w, b_w}
         fn release_counter_pair(
             &self,
             first_key: &str,
-            first_window_start: u64,
+            first_generation: super::Ulid,
             second_key: &str,
-            second_window_start: u64,
+            second_generation: super::Ulid,
             window_seconds: u64,
-            now: u64,
         ) -> crate::error::QidResult<()> {
             if window_seconds == 0 {
                 return Ok(());
@@ -936,44 +1009,39 @@ return {1, a_w, b_w}
 local function refund(key, expected)
   local v = redis.call('GET', key)
   if v == false then return end
-  local s, e = string.match(v, "^(%d+):(%d+)$")
+  local s, e = string.match(v, "^(%d+):([^:]+)$")
   if not s then return redis.error_reply("invalid counter") end
+  if #e ~= 26 or not string.match(e, "^[0-9A-HJKMNP-TV-Z]+$") then return redis.error_reply("invalid counter") end
+  if e ~= expected then return end
   local count = tonumber(s)
-  local start = tonumber(e)
-  local window = tonumber(ARGV[2])
-  local now = tonumber(ARGV[1])
-  if start ~= tonumber(expected) then return end
-  if not (now < start + window) then return end
   if count <= 1 then
     redis.call('DEL', key)
   else
-    redis.call('SET', key, (count - 1) .. ':' .. start, 'KEEPTTL')
+    redis.call('SET', key, (count - 1) .. ':' .. e, 'KEEPTTL')
   end
 end
 if KEYS[1] == KEYS[2] then
   local v = redis.call('GET', KEYS[1])
   if v ~= false then
-    local s, e = string.match(v, "^(%d+):(%d+)$")
+    local s, e = string.match(v, "^(%d+):([^:]+)$")
     if not s then return redis.error_reply("invalid counter") end
-    local start = tonumber(e)
-    if start == tonumber(ARGV[3]) or start == tonumber(ARGV[4]) then
-      refund(KEYS[1], start)
+    if #e ~= 26 or not string.match(e, "^[0-9A-HJKMNP-TV-Z]+$") then return redis.error_reply("invalid counter") end
+    if e == ARGV[1] or e == ARGV[2] then
+      refund(KEYS[1], e)
     end
   end
   return {1}
 end
-refund(KEYS[1], ARGV[3])
-refund(KEYS[2], ARGV[4])
+refund(KEYS[1], ARGV[1])
+refund(KEYS[2], ARGV[2])
 return {1}
 "#,
             );
-            let _: Vec<i64> = script
+            let _: Value = script
                 .key(first_key)
                 .key(second_key)
-                .arg(now)
-                .arg(window_seconds)
-                .arg(first_window_start)
-                .arg(second_window_start)
+                .arg(first_generation.to_string())
+                .arg(second_generation.to_string())
                 .invoke(&mut *conn)
                 .map_err(|e| crate::error::QidError::Internal {
                     message: format!("redis cache pair release failed: {e}"),
@@ -1224,7 +1292,7 @@ mod tests {
         ASSERTION_SCOPE_OAUTH_JWT_BEARER, ASSERTION_SCOPE_OAUTH_PRIVATE_KEY_JWT,
         ASSERTION_SCOPE_PAR_PRIVATE_KEY_JWT, CacheEntry, CacheExpiryReaper, CacheExpiryState,
         CacheStore, DpopState, MemoryCache, SharedCache, assertion_replay_key, cache_expiry_reaper,
-        cache_store_id,
+        cache_store_id, parse_counter_value,
     };
     use std::sync::{Arc, Barrier, Condvar, Mutex, Weak};
     use std::time::{Duration, Instant};
@@ -1705,5 +1773,170 @@ mod tests {
                 "client_assertion jti already used (replay detected)",
             )
             .unwrap();
+    }
+
+    #[test]
+    fn counter_pair_candidates_do_not_reset_a_live_window() {
+        use ulid::Ulid;
+        let cache = MemoryCache::new();
+        let first = cache
+            .reserve_counter_pair("acct", 2, "realm", 10, 60, Ulid::new(), Ulid::new())
+            .expect("first reservation")
+            .expect("room below caps");
+        // Different candidates (as different replica clocks would supply)
+        // must not reset the live window: the stored generations return and
+        // both axes keep counting.
+        let second = cache
+            .reserve_counter_pair("acct", 2, "realm", 10, 60, Ulid::new(), Ulid::new())
+            .expect("second reservation")
+            .expect("room below caps");
+        assert_eq!(second.first_generation, first.first_generation);
+        assert_eq!(second.second_generation, first.second_generation);
+        // The budget is spent after two admissions; a third is denied and
+        // spends neither axis.
+        assert!(
+            cache
+                .reserve_counter_pair("acct", 2, "realm", 10, 60, Ulid::new(), Ulid::new())
+                .expect("third reservation")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn unrepresentable_pair_ttl_does_not_partially_reserve() {
+        use ulid::Ulid;
+        let cache = MemoryCache::new();
+        let initial = cache
+            .reserve_counter_pair("acct", 5, "realm", 5, 60, Ulid::new(), Ulid::new())
+            .expect("initial reservation")
+            .expect("room below caps");
+
+        assert!(
+            cache
+                .reserve_counter_pair(
+                    "acct",
+                    5,
+                    "new-realm",
+                    5,
+                    u64::MAX,
+                    Ulid::new(),
+                    Ulid::new(),
+                )
+                .is_err()
+        );
+
+        let (account_count, account_generation) =
+            parse_counter_value(&cache.get("acct").expect("account counter remains"))
+                .expect("valid account counter");
+        assert_eq!(
+            account_count, 1,
+            "failed reservation must not increment account"
+        );
+        assert_eq!(account_generation, initial.first_generation);
+        assert!(cache.get("new-realm").is_none());
+    }
+
+    #[test]
+    fn counter_pair_ttl_expiry_creates_a_different_generation() {
+        use ulid::Ulid;
+        let cache = MemoryCache::new();
+        let first = cache
+            .reserve_counter_pair("acct", 5, "realm", 5, 1, Ulid::new(), Ulid::new())
+            .expect("first reservation")
+            .expect("room below caps");
+        std::thread::sleep(std::time::Duration::from_millis(1_200));
+        let second = cache
+            .reserve_counter_pair("acct", 5, "realm", 5, 1, Ulid::new(), Ulid::new())
+            .expect("second reservation")
+            .expect("TTL expiry must admit again");
+        assert_ne!(
+            second.first_generation, first.first_generation,
+            "TTL expiry must create a different generation"
+        );
+        assert_ne!(
+            second.second_generation, first.second_generation,
+            "TTL expiry must create a different generation"
+        );
+    }
+
+    #[test]
+    fn counter_pair_stale_release_keeps_the_newer_window() {
+        use ulid::Ulid;
+        let cache = MemoryCache::new();
+        let stale = cache
+            .reserve_counter_pair("acct", 2, "realm", 2, 1, Ulid::new(), Ulid::new())
+            .expect("stale reservation")
+            .expect("room below caps");
+        std::thread::sleep(std::time::Duration::from_millis(1_200));
+        let fresh = cache
+            .reserve_counter_pair("acct", 2, "realm", 2, 1, Ulid::new(), Ulid::new())
+            .expect("fresh reservation")
+            .expect("new window admits");
+        assert_ne!(fresh.first_generation, stale.first_generation);
+        // Refunding the stale generations must leave the newer window alone,
+        // even though wall-clock timestamps could repeat.
+        cache
+            .release_counter_pair(
+                "acct",
+                stale.first_generation,
+                "realm",
+                stale.second_generation,
+                1,
+            )
+            .expect("stale release");
+        // The fresh window still holds one count, so one more fits and the
+        // next is denied.
+        assert!(
+            cache
+                .reserve_counter_pair("acct", 2, "realm", 2, 1, Ulid::new(), Ulid::new())
+                .expect("reservation")
+                .is_some()
+        );
+        assert!(
+            cache
+                .reserve_counter_pair("acct", 2, "realm", 2, 1, Ulid::new(), Ulid::new())
+                .expect("reservation")
+                .is_none()
+        );
+        let _ = fresh;
+    }
+
+    #[test]
+    fn counter_pair_single_key_counts_once_and_refunds_once() {
+        use ulid::Ulid;
+        let cache = MemoryCache::new();
+        let first = cache
+            .reserve_counter_pair("same", 2, "same", 5, 60, Ulid::new(), Ulid::new())
+            .expect("reservation")
+            .expect("room below caps");
+        assert_eq!(first.first_generation, first.second_generation);
+        let second = cache
+            .reserve_counter_pair("same", 2, "same", 5, 60, Ulid::new(), Ulid::new())
+            .expect("reservation")
+            .expect("room below caps");
+        assert_eq!(second.first_generation, first.first_generation);
+        // Tighter bound (2) is spent; a third is denied.
+        assert!(
+            cache
+                .reserve_counter_pair("same", 2, "same", 5, 60, Ulid::new(), Ulid::new())
+                .expect("reservation")
+                .is_none()
+        );
+        // Refunding one admission frees exactly one slot.
+        cache
+            .release_counter_pair(
+                "same",
+                first.first_generation,
+                "same",
+                first.second_generation,
+                60,
+            )
+            .expect("release");
+        assert!(
+            cache
+                .reserve_counter_pair("same", 2, "same", 5, 60, Ulid::new(), Ulid::new())
+                .expect("reservation")
+                .is_some()
+        );
     }
 }

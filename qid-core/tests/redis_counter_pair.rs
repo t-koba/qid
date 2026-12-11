@@ -77,6 +77,7 @@ fn redis_counter_pair_lua_paths() {
     denied_by_either_axis_leaves_other_untouched(&url);
     concurrent_pair_reservations_never_exceed_cap(&url);
     successful_refund_decrements_both_windows(&url);
+    same_key_counter_uses_tighter_cap_and_rejects_zero(&url);
     ttl_expiry_creates_new_generation_and_stale_refund_keeps_newer(&url);
 }
 
@@ -265,6 +266,67 @@ fn successful_refund_decrements_both_windows(url: &str) {
         "refunded room must admit again"
     );
     cleanup(&cache, &[first, second]);
+}
+
+#[allow(clippy::expect_used)] // Fixture setup failures are test failures.
+fn same_key_counter_uses_tighter_cap_and_rejects_zero(url: &str) {
+    let window = 60u64;
+    let cache = connect(url);
+    let (key, _) = fresh_keys("same-key");
+
+    assert!(
+        cache
+            .reserve_counter_pair(&key, 0, &key, 5, window, Ulid::new(), Ulid::new())
+            .expect("zero-limit reservation failed")
+            .is_none()
+    );
+    assert!(
+        counter(&cache, &key).is_none(),
+        "zero limit must not create a counter"
+    );
+
+    let first = cache
+        .reserve_counter_pair(&key, 2, &key, 5, window, Ulid::new(), Ulid::new())
+        .expect("pair reservation failed")
+        .expect("admission below the tighter cap must succeed");
+    let second = cache
+        .reserve_counter_pair(&key, 2, &key, 5, window, Ulid::new(), Ulid::new())
+        .expect("pair reservation failed")
+        .expect("second admission below the tighter cap must succeed");
+    assert_eq!(first.first_generation, first.second_generation);
+    assert_eq!(second.first_generation, first.first_generation);
+    assert!(
+        cache
+            .reserve_counter_pair(&key, 2, &key, 5, window, Ulid::new(), Ulid::new())
+            .expect("pair reservation failed")
+            .is_none()
+    );
+    assert_eq!(counter(&cache, &key), Some((2, first.first_generation)));
+
+    cache
+        .release_counter_pair(
+            &key,
+            first.first_generation,
+            &key,
+            first.second_generation,
+            window,
+        )
+        .expect("single-key refund failed");
+    assert_eq!(counter(&cache, &key), Some((1, first.first_generation)));
+    assert!(
+        cache
+            .reserve_counter_pair(&key, 2, &key, 5, window, Ulid::new(), Ulid::new())
+            .expect("pair reservation failed")
+            .is_some()
+    );
+    assert!(
+        cache
+            .reserve_counter_pair(&key, 2, &key, 5, window, Ulid::new(), Ulid::new())
+            .expect("pair reservation failed")
+            .is_none()
+    );
+
+    cleanup(&cache, &[key]);
 }
 
 #[allow(clippy::expect_used)] // Fixture setup failures are test failures.

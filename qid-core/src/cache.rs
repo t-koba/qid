@@ -481,6 +481,10 @@ impl SharedCache for MemoryCache {
         // One key naming both axes counts once against the tighter bound.
         if first_key == second_key {
             let max = first_max.min(second_max);
+            if max == 0 {
+                self.update_deadline_if_changed(&store, previous);
+                return Ok(None);
+            }
             if let Some(entry) = store.entries.get(first_key) {
                 let (count, generation) = parse_counter_value(&entry.value)?;
                 if count >= max {
@@ -872,6 +876,7 @@ local a_cand = ARGV[4]
 local b_cand = ARGV[5]
 if KEYS[1] == KEYS[2] then
   local cap = math.min(a_max, b_max)
+  if cap == 0 then return {0} end
   local count, gen = parse(redis.call('GET', KEYS[1]))
   if gen ~= nil then
     if count >= cap then return {0} end
@@ -1834,6 +1839,27 @@ mod tests {
         );
         assert_eq!(account_generation, initial.first_generation);
         assert!(cache.get("new-realm").is_none());
+    }
+
+    #[test]
+    fn counter_pair_same_key_zero_limit_denies_without_creating_a_counter() {
+        use ulid::Ulid;
+        let cache = MemoryCache::new();
+        assert!(
+            cache
+                .reserve_counter_pair("zero", 0, "zero", 5, 60, Ulid::new(), Ulid::new())
+                .expect("zero-limit reservation")
+                .is_none()
+        );
+        assert!(cache.get("zero").is_none());
+
+        assert!(
+            cache
+                .reserve_counter_pair("zero", 5, "zero", 0, 60, Ulid::new(), Ulid::new())
+                .expect("zero-limit reservation")
+                .is_none()
+        );
+        assert!(cache.get("zero").is_none());
     }
 
     #[test]

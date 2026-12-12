@@ -13,6 +13,61 @@ fn scim_resource_id_batch_uses_portable_positional_placeholders() {
     );
 }
 
+async fn sqlite_repo() -> super::SqlRepository {
+    use super::{SqlDatabaseKind, SqlRepository};
+
+    sqlx::any::install_default_drivers();
+    let repo = SqlRepository {
+        pool: sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap(),
+        database_kind: SqlDatabaseKind::Sqlite,
+    };
+    repo.migrate().await.unwrap();
+    repo
+}
+
+#[tokio::test]
+async fn scim_root_page_preserves_descending_order_across_id_batches() {
+    use crate::{ScimRepository, ScimResourceSort};
+    use qid_core::tenant::RealmId;
+
+    let repo = sqlite_repo().await;
+    let count = super::SCIM_RESOURCE_ID_BATCH_SIZE + 1;
+    sqlx::query("INSERT INTO realms (id, tenant_id, issuer) VALUES ('realm', 'tenant', 'https://example.com')")
+        .execute(&repo.pool).await.unwrap();
+    sqlx::query(
+        "WITH RECURSIVE ids(n) AS (
+            VALUES (1) UNION ALL SELECT n + 1 FROM ids WHERE n < $1
+         )
+         INSERT INTO scim_users (id, realm_id, user_name)
+         SELECT printf('u%06d', n), 'realm', printf('user%d', n) FROM ids",
+    )
+    .bind(i64::try_from(count).unwrap())
+    .execute(&repo.pool)
+    .await
+    .unwrap();
+
+    let (total, page) = repo
+        .query_scim_resources_page(
+            &RealmId("realm".into()),
+            ScimResourceSort::IdDescending,
+            None,
+            0,
+            count,
+        )
+        .await
+        .unwrap();
+    assert_eq!(total, count);
+    assert_eq!(page.len(), count);
+    for (resource, n) in page.iter().zip((1..=count).rev()) {
+        assert_eq!(resource.id(), format!("u{n:06}"));
+    }
+    repo.close().await;
+}
+
 #[tokio::test]
 async fn scim_page_indexes_match_realm_and_id_order() {
     let pool = SqlitePoolOptions::new()
@@ -752,23 +807,14 @@ async fn scim_filter_backfill_resumes_and_preserves_source_rows() {
 
 #[tokio::test]
 async fn scim_complex_value_mutations_write_only_the_posting_delta() {
-    use super::{ComplexValueIndex, SqlDatabaseKind, SqlRepository};
+    use super::ComplexValueIndex;
     use crate::{
         HrBatch, HrReceipt, HrUserChange, ScimGroupFilter, ScimListFilter, ScimRepository,
         ScimUserFilter,
     };
     use serde_json::json;
 
-    sqlx::any::install_default_drivers();
-    let repo = SqlRepository {
-        pool: sqlx::any::AnyPoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap(),
-        database_kind: SqlDatabaseKind::Sqlite,
-    };
-    repo.migrate().await.unwrap();
+    let repo = sqlite_repo().await;
     sqlx::query("CREATE TABLE writes (op TEXT NOT NULL, key TEXT NOT NULL)")
         .execute(&repo.pool)
         .await

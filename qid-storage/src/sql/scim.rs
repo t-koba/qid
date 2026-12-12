@@ -875,6 +875,52 @@ impl SqlRepository {
         RESOURCE_SOURCES.get(usize::from(rank)).copied()
     }
 
+    async fn scim_type_rows(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        realm: &str,
+        (table, rank): (&str, u8),
+        sort: ScimResourceSort,
+        after: Option<&ScimResourceCursor>,
+        (offset, limit): (usize, usize),
+    ) -> QidResult<Vec<ScimResource>> {
+        use sqlx::FromRow;
+        let Some(condition) = resource_condition(sort, rank, after, self.scim_id_collation(), 2)
+        else {
+            return Ok(Vec::new());
+        };
+        let order_by = self.scim_id_order(sort == ScimResourceSort::IdDescending);
+        // A lower-rank TypeThenId cursor has no anchor, so LIMIT still uses $2.
+        let anchor = after.filter(|_| !condition.is_empty());
+        let limit_param = if anchor.is_some() { 3 } else { 2 };
+        let offset_clause = if after.is_none() { " OFFSET $3" } else { "" };
+        let mut query = sqlx::query(AssertSqlSafe(format!(
+            "SELECT * FROM {table} WHERE realm_id = $1{condition} ORDER BY {order_by} LIMIT ${limit_param}{offset_clause}"
+        )))
+        .bind(realm);
+        if let Some(cursor) = anchor {
+            query = query.bind(&cursor.id);
+        }
+        query = query.bind(page_bound(limit));
+        if after.is_none() {
+            query = query.bind(page_bound(offset));
+        }
+        query
+            .try_map(|row| {
+                Ok(match rank {
+                    0 => ScimResource::User(ScimUserRow::from_row(&row)?.into()),
+                    1 => ScimResource::Group(ScimGroupRow::from_row(&row)?.into()),
+                    2 => ScimResource::Device(ScimDeviceRow::from_row(&row)?.into()),
+                    _ => ScimResource::EventSubscription(
+                        ScimEventSubscriptionRow::from_row(&row)?.into(),
+                    ),
+                })
+            })
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(storage_to_qid_error)
+    }
+
     async fn query_scim_resource_type_page(
         &self,
         realm_id: &RealmId,
@@ -884,13 +930,10 @@ impl SqlRepository {
         after: Option<&ScimResourceCursor>,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimResource>)> {
-        let Some((table, rank)) = Self::scim_resource_type_table(resource_type) else {
+        let Some(source @ (table, _)) = Self::scim_resource_type_table(resource_type) else {
             return Ok((0, Vec::new()));
         };
-        // One snapshot transaction is the same-view snapshot: the filtered
-        // COUNT and the bounded page read the same snapshot, and only the
-        // requested page keys plus their rows are fetched with
-        // database-bounded LIMIT/OFFSET.
+        // Count and bounded rows share one read snapshot.
         let mut tx = self
             .pool
             .begin_with(match self.database_kind {
@@ -908,56 +951,12 @@ impl SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         let total = total.max(0) as usize;
-        if limit == 0 || (after.is_none() && offset >= total) {
-            tx.commit().await.map_err(storage_to_qid_error)?;
-            return Ok((total, Vec::new()));
-        }
-        let Some(condition) = resource_condition(sort, rank, after, self.scim_id_collation(), 2)
-        else {
-            tx.commit().await.map_err(storage_to_qid_error)?;
-            return Ok((total, Vec::new()));
-        };
-        let order_by = self.scim_id_order(sort == ScimResourceSort::IdDescending);
-        // A TypeThenId continuation from a lower-rank type needs no anchor
-        // predicate; keep positional parameters dense so PostgreSQL never
-        // sees a LIMIT $3 without a $2.
-        let has_anchor = after.is_some() && !condition.is_empty();
-        let (limit_param, offset_clause) = if has_anchor {
-            (3usize, String::new())
-        } else if after.is_some() {
-            (2usize, String::new())
+        let page = if limit == 0 || offset >= total {
+            Vec::new()
         } else {
-            (2usize, " OFFSET $3".to_owned())
+            self.scim_type_rows(&mut tx, realm, source, sort, after, (offset, limit))
+                .await?
         };
-        let statement = AssertSqlSafe(format!(
-            "SELECT id, CAST({rank} AS BIGINT) AS resource_type_rank FROM {table} WHERE realm_id = $1{condition} ORDER BY {order_by} LIMIT ${limit_param}{offset_clause}"
-        ));
-        let keys: Vec<(String, i64)> = if has_anchor {
-            let anchor = after.map(|cursor| cursor.id.as_str()).unwrap_or("");
-            sqlx::query_as(statement)
-                .bind(realm)
-                .bind(anchor)
-                .bind(page_bound(limit))
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?
-        } else if after.is_some() {
-            sqlx::query_as(statement)
-                .bind(realm)
-                .bind(page_bound(limit))
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?
-        } else {
-            sqlx::query_as(statement)
-                .bind(realm)
-                .bind(page_bound(limit))
-                .bind(page_bound(offset))
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?
-        };
-        let page = scim_resources_for_keys(&mut tx, realm, keys).await?;
         tx.commit().await.map_err(storage_to_qid_error)?;
         Ok((total, page))
     }
@@ -2205,34 +2204,27 @@ impl ScimRepository for SqlRepository {
             return Ok((total, page));
         }
         // Default order: page through resource types in rank order.
-        use sqlx::FromRow;
-        let id_collation = self.scim_id_collation();
         #[cfg(test)]
         scim_page_after_count_gate().await;
         let mut page = Vec::new();
-        for ((table, rank), window) in RESOURCE_SOURCES
+        for (source, window) in RESOURCE_SOURCES
             .into_iter()
             .zip(scim_type_windows(counts, offset, limit))
         {
             if window.is_empty() {
                 continue;
             }
-            let rows = sqlx::query(AssertSqlSafe(format!(
-                "SELECT * FROM {table} WHERE realm_id = $1 ORDER BY id COLLATE {id_collation} ASC LIMIT $2 OFFSET $3"
-            )))
-            .bind(realm)
-            .bind(page_bound(window.len()))
-            .bind(page_bound(window.start))
-            .try_map(|row| Ok(match rank {
-                0 => ScimResource::User(ScimUserRow::from_row(&row)?.into()),
-                1 => ScimResource::Group(ScimGroupRow::from_row(&row)?.into()),
-                2 => ScimResource::Device(ScimDeviceRow::from_row(&row)?.into()),
-                _ => ScimResource::EventSubscription(ScimEventSubscriptionRow::from_row(&row)?.into()),
-            }))
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(storage_to_qid_error)?;
-            page.extend(rows);
+            page.extend(
+                self.scim_type_rows(
+                    &mut tx,
+                    realm,
+                    source,
+                    sort,
+                    None,
+                    (window.start, window.len()),
+                )
+                .await?,
+            );
         }
         tx.commit().await.map_err(storage_to_qid_error)?;
         Ok((total, page))

@@ -1,7 +1,7 @@
 //! Reads and non-creating writes for Device and EventSubscription.
 use super::{
     custom::Projection,
-    list::{Pagination, SearchQuery, SearchRequest, index_page, pagination_error},
+    list::{Pagination, SearchQuery, SearchRequest, SortQuery, index_page, pagination_error},
 };
 use axum::{
     extract::{Extension, OriginalUri, Path, State, rejection::PathRejection},
@@ -98,21 +98,20 @@ fn collection_filter<T: AuxiliaryResource>(raw: &str) -> QidResult<ScimResourceF
 async fn collection_page<R: Repository, T: AuxiliaryResource>(
     repo: &R,
     realm: &RealmId,
-    filter: Option<&ScimResourceFilter>,
+    filter: Option<ScimResourceFilter>,
+    order: ScimResourceSort,
     offset: usize,
     limit: usize,
 ) -> QidResult<(usize, Vec<T>)> {
-    let Some(filter) = filter else {
-        return T::page(repo, realm, offset, limit).await;
+    let filter = match filter {
+        Some(filter) => filter,
+        None if order == ScimResourceSort::TypeThenId => {
+            return T::page(repo, realm, offset, limit).await;
+        }
+        None => ScimResourceFilter::ResourceType(T::RESOURCE_TYPE.to_owned()),
     };
     let (total, rows) = repo
-        .query_scim_resources_page(
-            realm,
-            ScimResourceSort::TypeThenId,
-            Some(filter),
-            offset,
-            limit,
-        )
+        .query_scim_resources_page(realm, order, Some(&filter), offset, limit)
         .await?;
     let records = rows
         .into_iter()
@@ -128,18 +127,25 @@ pub(crate) async fn list<R: Repository, T: AuxiliaryResource>(
     State(state): State<Arc<SharedState<R>>>,
     OriginalUri(uri): OriginalUri,
     context: Option<Extension<ScimRequestContext>>,
+    sort: Result<axum::extract::Query<SortQuery>, axum::extract::rejection::QueryRejection>,
     query: Result<axum::extract::Query<super::ListQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     let Some(query) = super::scim_query(query) else {
         return super::malformed_scim_query_response();
     };
+    let Some(sort) = super::scim_query(sort) else {
+        return super::malformed_scim_query_response();
+    };
     let projection = match Projection::auxiliary(uri.query(), T::SCHEMA, |key| {
-        matches!(key, "realm" | "startIndex" | "count" | "cursor" | "filter")
+        matches!(
+            key,
+            "realm" | "startIndex" | "count" | "cursor" | "filter" | "sortBy" | "sortOrder"
+        )
     }) {
         Ok(value) => value,
         Err(error) => return super::scim_validation_error(error),
     };
-    list_response::<R, T>(state, uri.path(), context, query, projection).await
+    list_response::<R, T>(state, uri.path(), context, query, sort, projection).await
 }
 
 pub(crate) async fn search<R: Repository, T: AuxiliaryResource>(
@@ -156,15 +162,18 @@ pub(crate) async fn search<R: Repository, T: AuxiliaryResource>(
         Ok(parts) => parts,
         Err(error) => return super::scim_validation_error(error),
     };
-    if sort.is_requested() {
-        return super::scim_validation_error(QidError::BadRequest {
-            message: "sorting is not supported for this collection".into(),
-        });
-    }
     if let Err(error) = projection.validate_auxiliary(T::SCHEMA) {
         return super::scim_validation_error(error);
     }
-    list_response::<R, T>(state, parent_path(uri.path()), context, query, projection).await
+    list_response::<R, T>(
+        state,
+        parent_path(uri.path()),
+        context,
+        query,
+        sort,
+        projection,
+    )
+    .await
 }
 
 async fn list_response<R: Repository, T: AuxiliaryResource>(
@@ -172,8 +181,13 @@ async fn list_response<R: Repository, T: AuxiliaryResource>(
     collection: &str,
     context: Option<Extension<ScimRequestContext>>,
     query: super::ListQuery,
+    sort: SortQuery,
     projection: Projection,
 ) -> Response {
+    let sort = match sort.resource_sort(Some(T::SCHEMA)) {
+        Ok(sort) => sort,
+        Err(error) => return super::scim_validation_error(error),
+    };
     let filter = match query
         .filter
         .as_deref()
@@ -190,9 +204,17 @@ async fn list_response<R: Repository, T: AuxiliaryResource>(
             .is_some_and(|count| count > super::MAX_LIST_RESULTS)
     {
         let scope = projection.auxiliary_scope();
+        let sorted;
+        let collection_scope = match sort.scope {
+            None => T::COLLECTION,
+            Some([field, direction]) => {
+                sorted = format!("{}:{field}:{direction}", T::COLLECTION);
+                &sorted
+            }
+        };
         match Pagination::new(
             &state,
-            T::COLLECTION,
+            collection_scope,
             &realm,
             &query,
             scope
@@ -212,7 +234,8 @@ async fn list_response<R: Repository, T: AuxiliaryResource>(
     let (total, records) = match collection_page::<_, T>(
         state.repo.as_ref(),
         &RealmId(realm),
-        filter.as_ref(),
+        filter,
+        sort.order,
         offset,
         limit,
     )

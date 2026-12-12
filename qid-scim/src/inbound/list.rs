@@ -167,16 +167,7 @@ pub(super) struct ListSort<T> {
 
 type SortField<T> = (&'static str, fn(bool) -> T);
 
-pub(super) struct RootSort {
-    pub(super) order: ScimResourceSort,
-    pub(super) scope: Option<[&'static str; 2]>,
-}
-
 impl SortQuery {
-    pub(super) fn is_requested(&self) -> bool {
-        self.sort_by.is_some() || self.sort_order.is_some()
-    }
-
     pub(super) fn user_sort(&self) -> QidResult<ListSort<ScimUserSort>> {
         self.parse(
             (ScimUserSort::Id, ScimUserSort::IdDescending),
@@ -213,7 +204,10 @@ impl SortQuery {
         )
     }
 
-    pub(super) fn root_sort(&self) -> QidResult<RootSort> {
+    pub(super) fn resource_sort(
+        &self,
+        schema: Option<&str>,
+    ) -> QidResult<ListSort<ScimResourceSort>> {
         let bad_request = |message: &str| QidError::BadRequest {
             message: message.into(),
         };
@@ -221,16 +215,19 @@ impl SortQuery {
             if self.sort_order.is_some() {
                 return Err(bad_request("sortOrder requires sortBy"));
             }
-            return Ok(RootSort {
+            return Ok(ListSort {
                 order: ScimResourceSort::TypeThenId,
                 scope: None,
             });
         };
+        let field = schema
+            .and_then(|schema| super::qualified_attribute(field, schema))
+            .unwrap_or(field);
         if !field.eq_ignore_ascii_case("id") {
-            return Err(bad_request("Cross-resource sortBy must be id"));
+            return Err(bad_request("sortBy must be id"));
         }
         let (direction, descending) = self.direction()?;
-        Ok(RootSort {
+        Ok(ListSort {
             order: if descending {
                 ScimResourceSort::IdDescending
             } else {

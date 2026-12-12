@@ -1131,7 +1131,7 @@ first result; a `count` above 200 is invalid there. A nonempty cursor takes
 precedence over `startIndex` and continues only the original collection and
 resolved realm; User/Group cursors also bind the filter and normalized sort,
 Root cursors bind the raw filter and normalized sort; Device and EventSubscription
-cursors bind the raw filter, projection parameter and its paths. Pass `nextCursor` as
+cursors bind the raw filter, normalized sort, projection parameter and its paths. Pass `nextCursor` as
 `cursor` in the URL or JSON SearchRequest body and repeat the filter and sort
 where applicable. On continuation, an omitted `count` uses the default of 100,
 so omission is valid only when the cursor encodes 100; otherwise send the exact
@@ -1159,13 +1159,17 @@ precedence; supplied server-owned `id` and `meta` fields are ignored.
 POSTs to the Device and EventSubscription collection URLs (without `/.search`) are create-only and return `201 Created` for a new ID. IDs are unique across realms within each resource type. Reusing an existing ID, even in the authenticated realm, returns a SCIM `409 Conflict` with `scimType: uniqueness` and leaves the existing resource unchanged. The authenticated context, not a supplied body realm, determines ownership.
 
 Device and EventSubscription collection GETs accept only `realm`, `startIndex`,
-`count`, `cursor`, `filter`, `attributes`, and `excludedAttributes`.
+`count`, `cursor`, `filter`, `sortBy`, `sortOrder`, `attributes`, and `excludedAttributes`.
 `POST <base>/Devices/.search` and `POST <base>/EventSubscriptions/.search`
 return the same lists using the SearchRequest schema and realm/cursor rules
 above. Only `realm` and `cursor` may appear in the search URL. Send the other
 parameters in JSON, using arrays of individual paths for `attributes` or
-`excludedAttributes` instead of comma-separated strings. Neither `sortBy`
-nor `sortOrder` is supported. For example, to list active flags and locations:
+`excludedAttributes` instead of comma-separated strings. Both methods accept
+`sortBy=id` (bare or qualified with the collection's schema) and optional
+`sortOrder=ascending` (default) or `descending`. Paths and directions are
+case-insensitive. `sortOrder` requires `sortBy`. Repeat an explicit sort on
+cursor continuation: even ascending ID sort has a distinct scope from no sort.
+For example, to list active flags and locations:
 
 ```json
 {"schemas":["urn:ietf:params:scim:api:messages:2.0:SearchRequest"],"attributes":["active","meta"],"count":10}
@@ -1206,7 +1210,7 @@ include `nextCursor` only when results remain. Zero or negative counts on an
 index request or empty-cursor first page return an empty page with the full
 matching total in the resolved realm. The SCIM ListResponse includes `schemas`, `totalResults`, `startIndex`,
 `itemsPerPage`, and `Resources` (plus `nextCursor` when a cursor is issued).
-Unsupported filters, sorting, malformed values, and unknown query keys return a SCIM
+Unsupported filters or sorts, malformed values, and unknown query keys return a SCIM
 Error with HTTP `400`. Unsupported or malformed filter expressions report
 `scimType: invalidFilter`; invalid cursors report `invalidCursor`.
 

@@ -39,7 +39,7 @@ pub(crate) async fn search_root<R: Repository>(
         Ok(query) => query,
         Err(error) => return super::scim_validation_error(error),
     };
-    let sort = match sort.root_sort() {
+    let sort = match sort.resource_sort(None) {
         Ok(sort) => sort,
         Err(error) => return super::scim_validation_error(error),
     };

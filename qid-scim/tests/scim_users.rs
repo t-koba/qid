@@ -10413,6 +10413,12 @@ async fn exercise_auxiliary_collection_pagination(app: &Router) {
         for (query, start_index, expected_ids) in [
             ("", 1, 0..100),
             ("?startIndex=2&count=2", 2, 1..3),
+            ("?sortBy=ID&count=2", 1, 0..2),
+            (
+                "?sortBy=id&sortOrder=descending&startIndex=2&count=1",
+                2,
+                199..200,
+            ),
             ("?startIndex=201&count=2", 201, 200..201),
             ("?startIndex=2&count=0", 2, 0..0),
             ("?startIndex=-2&count=1", 1, 0..1),
@@ -10495,7 +10501,9 @@ async fn exercise_auxiliary_collection_pagination(app: &Router) {
             "Realm=other",
             "filter=id+eq+%22000%22&filter=id+eq+%22001%22",
             "filter%5B%5D=id+eq+%22000%22",
-            "sortBy=id",
+            "sortBy=externalId",
+            "sortBy=id&sortOrder=desc",
+            "sortBy=id&sortBy=id",
             "cursor=opaque",
             "start_index=2",
             "startIndex=1.5",

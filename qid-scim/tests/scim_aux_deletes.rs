@@ -901,9 +901,35 @@ async fn auxiliary_search_shares_collection_scope_and_locations() {
         .await;
         assert_eq!(next["Resources"][0]["id"], "second", "{next}");
         assert!(next.get("nextCursor").is_none());
+        let schema = resource["schemas"][0]
+            .as_str()
+            .unwrap()
+            .to_ascii_uppercase();
+        let (_, _, descending) = request(
+            &app,
+            Method::GET,
+            &format!(
+                "{base}?sortBy={schema}:Id&sortOrder=Descending&cursor=&count=1&attributes=id"
+            ),
+            "corp",
+            None,
+            Value::Null,
+        )
+        .await;
+        assert_eq!(descending["totalResults"], 2, "{descending}");
+        assert_eq!(descending["Resources"][0]["id"], "second");
+        assert!(descending["Resources"][0].get(field).is_none());
+        let mut continuation = json!({"cursor":descending["nextCursor"].as_str().unwrap(), "count":1, "attributes":["id"], "sortBy":"ID", "sortOrder":"descending"});
+        let (_, _, last) = search(continuation.clone()).await;
+        assert_eq!(last["Resources"][0]["id"], ".search", "{last}");
+        continuation["sortOrder"] = json!("ascending");
+        assert_eq!(search(continuation).await.2["scimType"], "invalidCursor");
+        let (_, _, ascending) = search(json!({"sortBy":format!("{schema}:ID"),"count":1})).await;
+        assert_eq!(ascending["Resources"][0]["id"], ".search");
         for invalid in [
             json!({"cursor":cursor,"count":1,"attributes":[field]}),
-            json!({"sortBy":"id"}),
+            json!({"cursor":cursor,"count":1,"attributes":[field,"meta"],"sortBy":"id"}),
+            json!({"sortBy":"urn:other:id"}),
             json!({"sortOrder":"ascending"}),
             json!({"unknown":1}),
             json!({"attributes":["unknown"]}),
@@ -912,7 +938,7 @@ async fn auxiliary_search_shares_collection_scope_and_locations() {
             assert_eq!(search(invalid).await.0, StatusCode::BAD_REQUEST);
         }
         let (_, _, filtered) =
-            search(json!({"filter":"id eq \"second\"", "excludedAttributes":[field]})).await;
+            search(json!({"sortBy":"id","sortOrder":"descending","filter":"id eq \"second\"", "excludedAttributes":[field]})).await;
         assert_eq!(filtered["totalResults"], 1);
         assert_eq!(filtered["Resources"][0]["id"], "second");
         assert!(filtered["Resources"][0].get(field).is_none());

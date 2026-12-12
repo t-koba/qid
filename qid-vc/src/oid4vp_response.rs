@@ -12,7 +12,7 @@
 //! their OAuth error code and status.
 //!
 //! The handler verifies a non-consuming session snapshot keyed by `state` with
-//! [`peek_oid4vp_session`](crate::oid4vp_session::peek_oid4vp_session),
+//! [`peek_oid4vp_session`],
 //! then atomically finalizes the outcome with
 //! [`SharedCache::take_and_replace_if_matches`](qid_core::cache::SharedCache::take_and_replace_if_matches):
 //! only when the session is still live and the result still equals the exact

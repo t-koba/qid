@@ -62,6 +62,7 @@ fn redis_take_and_replace_lua_paths() {
     replacement_write_error_keeps_both_live(&url);
     zero_ttl_stays_immediately_expired(&url);
     concurrent_commits_have_single_winner(&url);
+    get_distinguishes_missing_and_empty(&url);
 }
 
 #[allow(clippy::expect_used)]
@@ -165,6 +166,24 @@ fn zero_ttl_stays_immediately_expired(url: &str) {
     assert_eq!(cache.get(&take), None);
     assert_eq!(cache.get(&matched), None);
     cleanup(&cache, &[take, matched]);
+}
+
+#[allow(clippy::expect_used)]
+fn get_distinguishes_missing_and_empty(url: &str) {
+    let cache = connect(url);
+    let (missing, empty) = fresh_keys("get-empty");
+    // A never-written key is absent, not an empty value.
+    assert_eq!(cache.get(&missing), None);
+    assert_eq!(cache.get(&empty), None);
+    // A stored empty value must round-trip as `Some(empty)`, distinct from
+    // the absent (`None`) case above; connection or backend failures stay
+    // fail-closed as `None` via `RedisCache::get`.
+    cache.set(&empty, Vec::new(), 60).expect("fixture failed");
+    assert_eq!(cache.get(&empty), Some(Vec::new()));
+    // Removing the empty value returns the key to absent.
+    cache.delete(&empty);
+    assert_eq!(cache.get(&empty), None);
+    cleanup(&cache, &[missing, empty]);
 }
 
 #[allow(clippy::expect_used)]

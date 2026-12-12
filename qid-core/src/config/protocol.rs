@@ -906,7 +906,7 @@ pub struct VcProtocolConfig {
 ///
 /// All `Option` members are required when `enabled` is true; there is no
 /// default-on behavior and no hard-coded deployment TTL or algorithm policy.
-/// Validation happens at startup via [`VcVerifierConfig::validate`] plus the
+/// Validation happens at startup via `VcVerifierConfig::validate` plus the
 /// realm/key-reference checks in `QidConfig::validate_vc_verifier`.
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

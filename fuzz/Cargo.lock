@@ -2553,6 +2553,7 @@ dependencies = [
  "ulid",
  "unicode-normalization",
  "url",
+ "x509-parser",
  "zeroize",
 ]
 

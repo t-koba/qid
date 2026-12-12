@@ -36,7 +36,6 @@ qid-core = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tower = { workspace = true }
 p256 = { workspace = true }
-openid4vp = { git = "https://github.com/spruceid/openid4vp", rev = "aa4c33c29dff26223c8e5f52d85ac7b03ae4b86d" }
 rcgen = { workspace = true }
 anyhow = { workspace = true }
 x509-cert = "0.2"

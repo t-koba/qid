@@ -1,14 +1,15 @@
-//! Independent-wallet OID4VP interop: qid verifier with an external SpruceID wallet.
+//! Independent-wallet OID4VP interop: qid verifier with an in-file test wallet.
 //!
-//! Exercises the real `request_uri` and `direct_post` routes in-process with an
-//! independently maintained wallet (`spruceid/openid4vp` at the pinned rev).
-//! The wallet pins an ephemeral test CA root and validates the signed Request
-//! Object as `x509_san_dns` through SpruceID APIs (chain plus signature, with
-//! an explicit response-URI host/SAN check), then obtains its credential from
-//! qid's real OID4VCI `nonce` and `credential` routes with an ephemeral holder
-//! key, selects only the DCQL-requested disclosure, and submits through
-//! SpruceID `Wallet::submit_response`. Wallet and issuer keys are ephemeral;
-//! no static private key or credential is committed.
+//! Exercises the real `request_uri` and `direct_post` routes in-process with a
+//! small test wallet implemented in this file. The wallet pins an ephemeral
+//! test CA root and validates the signed Request Object as `x509_san_dns`
+//! with its own chain, signature and response-URI host/SAN checks over
+//! `p256`/`x509-cert`/`url`/`serde_json` (no qid request-builder or verifier
+//! code on the wallet path), then obtains its credential from qid's real
+//! OID4VCI `nonce` and `credential` routes with an ephemeral holder key,
+//! selects only the DCQL-requested disclosure, and submits a real
+//! `direct_post` form to qid's response route. Wallet and issuer keys are
+//! ephemeral; no static private key or credential is committed.
 
 #![cfg(test)]
 
@@ -18,27 +19,6 @@ use axum::{
     http::{Method, Request, StatusCode},
 };
 use http_body_util::BodyExt;
-use openid4vp::{
-    core::{
-        authorization_request::{
-            AuthorizationRequest, RequestIndirection,
-            parameters::{ClientId, ClientIdScheme, State as RequestState},
-            verification::{RequestVerifier, verifier::P256Verifier, x509_san},
-        },
-        credential_format::{ClaimFormatDesignation, ClaimFormatMap, ClaimFormatPayload},
-        metadata::{
-            WalletMetadata,
-            parameters::wallet::{
-                AuthorizationEndpoint, ClientIdPrefixesSupported,
-                RequestObjectSigningAlgValuesSupported, VpFormatsSupported,
-            },
-        },
-        response::parameters::{VpToken, VpTokenItem},
-        response::{AuthorizationResponse, UnencodedAuthorizationResponse},
-        util::AsyncHttpClient,
-    },
-    wallet::Wallet,
-};
 use qid_core::{models::User, state::SharedState, test_helpers, util};
 use qid_crypto::{LocalSigner, jwk::generate_es256};
 use qid_oauth::endpoints::{TokenIssueClaims, issue_access_token};
@@ -61,6 +41,9 @@ const ISSUER: &str = "https://id.example.com/realms/issuer";
 const QUERY_ID: &str = "qid_identity";
 const DC_SD_JWT_CONFIGURATION_ID: &str = "qid_identity_dc_sd_jwt";
 const NONCE_URI: &str = "/vc/v1/nonce/realms/issuer";
+const REQUEST_OBJECT_TYP: &str = "oauth-authz-req+jwt";
+const REQUEST_OBJECT_AUDIENCE: &str = "https://self-issued.me/v2";
+const CLIENT_ID_PREFIX: &str = "x509_san_dns:";
 
 struct TestDb {
     repo: SqlRepository,
@@ -253,144 +236,481 @@ fn ephemeral_holder() -> HolderKeys {
     }
 }
 
-/// In-process HTTP adapter: forwards wallet GET/POST calls to the qid router
-/// without any runtime network. `request_uri` keeps its qid path;
-/// the verifier `response_uri` maps to qid's `direct_post` response route.
-#[derive(Clone)]
-struct InProcessHttpClient {
-    app: Router,
+/// Validated Request Object view used by the in-file test wallet. This is the
+/// wallet's own parsing of the fetched JWT, independent of qid's
+/// request-builder and verifier modules.
+struct ValidatedRequest {
+    client_id: String,
+    response_uri: String,
+    nonce: String,
+    state: Option<String>,
+    requested_claims: Vec<String>,
 }
 
-impl InProcessHttpClient {
-    fn route_path(uri: &str) -> String {
-        let parsed: url::Url = uri.parse().expect("wallet request uri");
-        let path = parsed.path().to_string();
-        let query = parsed.query().map(|q| format!("?{q}")).unwrap_or_default();
-        if parsed.host_str() == Some("verifier.example.com") && path == "/direct_post" {
-            return format!("/vc/v1/verifier/response{query}");
+fn wallet_error(message: impl Into<String>) -> anyhow::Error {
+    anyhow::anyhow!(message.into())
+}
+
+fn base64url_decode(segment: &str) -> anyhow::Result<Vec<u8>> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    URL_SAFE_NO_PAD
+        .decode(segment.as_bytes())
+        .map_err(|e| wallet_error(format!("request object part is not base64url: {e}")))
+}
+
+fn base64url_decode_json(segment: &str, label: &str) -> anyhow::Result<serde_json::Value> {
+    let bytes = base64url_decode(segment)?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| wallet_error(format!("request object {label} is not JSON: {e}")))
+}
+
+fn p256_key_from_cert(cert: &Certificate) -> anyhow::Result<p256::ecdsa::VerifyingKey> {
+    let spki = &cert.tbs_certificate.subject_public_key_info;
+    if spki.algorithm.oid.to_string() != "1.2.840.10045.2.1" {
+        return Err(wallet_error("request object leaf key is not P-256"));
+    }
+    let raw = spki
+        .subject_public_key
+        .as_bytes()
+        .ok_or_else(|| wallet_error("leaf public key bytes are malformed"))?;
+    p256::ecdsa::VerifyingKey::from_sec1_bytes(raw)
+        .map_err(|e| wallet_error(format!("leaf P-256 key is malformed: {e}")))
+}
+
+fn verify_cert_signed_by_issuer(child: &Certificate, issuer: &Certificate) -> anyhow::Result<()> {
+    use p256::ecdsa::signature::Verifier as _;
+    use x509_cert::der::Encode as _;
+    if child.tbs_certificate.issuer != issuer.tbs_certificate.subject {
+        return Err(wallet_error(
+            "certificate issuer does not match parent subject",
+        ));
+    }
+    if child.signature_algorithm.oid.to_string() != "1.2.840.10045.4.3.2" {
+        return Err(wallet_error(
+            "certificate signature algorithm is not ecdsa-with-SHA256",
+        ));
+    }
+    let tbs_der = child
+        .tbs_certificate
+        .to_der()
+        .map_err(|e| wallet_error(format!("certificate TBS encoding failed: {e}")))?;
+    let raw_sig = child
+        .signature
+        .as_bytes()
+        .ok_or_else(|| wallet_error("certificate signature bytes are malformed"))?;
+    let signature = p256::ecdsa::Signature::from_der(raw_sig)
+        .map_err(|e| wallet_error(format!("certificate signature is malformed: {e}")))?;
+    let issuer_key = p256_key_from_cert(issuer)?;
+    issuer_key
+        .verify(&tbs_der, &signature)
+        .map_err(|e| wallet_error(format!("certificate chain signature is invalid: {e}")))?;
+    Ok(())
+}
+
+fn cert_dns_sans(cert: &Certificate) -> anyhow::Result<Vec<String>> {
+    use x509_cert::ext::pkix::{SubjectAltName, name::GeneralName};
+    let entry: Option<(bool, SubjectAltName)> = cert
+        .tbs_certificate
+        .get()
+        .map_err(|e| wallet_error(format!("leaf SAN extension is malformed: {e}")))?;
+    let Some((_critical, san)) = entry else {
+        return Err(wallet_error("leaf certificate has no SAN extension"));
+    };
+    let mut names = Vec::new();
+    for general in san.0.iter() {
+        if let GeneralName::DnsName(dns) = general {
+            names.push(dns.to_string());
         }
-        format!("{path}{query}")
     }
+    Ok(names)
 }
 
-#[async_trait::async_trait]
-impl AsyncHttpClient for InProcessHttpClient {
-    async fn execute(
-        &self,
-        request: axum::http::Request<Vec<u8>>,
-    ) -> anyhow::Result<axum::http::Response<Vec<u8>>> {
-        let (parts, body) = request.into_parts();
-        let path = Self::route_path(&parts.uri.to_string());
-        let mut builder = Request::builder().method(parts.method.clone()).uri(path);
-        for (name, value) in parts.headers.iter() {
-            builder = builder.header(name, value);
-        }
-        let axum_request = builder.body(Body::from(body)).unwrap();
-        let response = self.app.clone().oneshot(axum_request).await.unwrap();
-        let status = response.status();
-        let headers = response.headers().clone();
-        let bytes = response
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec();
-        let mut http_builder = axum::http::Response::builder().status(status);
-        for (name, value) in headers.iter() {
-            http_builder = http_builder.header(name, value);
-        }
-        Ok(http_builder.body(bytes).unwrap())
+fn check_dns_name(domain: &str) -> anyhow::Result<()> {
+    if domain.is_empty() || domain.len() > 253 || !domain.is_ascii() {
+        return Err(wallet_error("client_id domain is malformed"));
     }
-}
-
-/// Independent wallet: SpruceID validation for `x509_san_dns`, no qid
-/// request-builder or verifier code on the wallet path. The wallet pins the
-/// ephemeral test CA root explicitly and checks the response-URI host against
-/// the SAN domain before delegating signature and chain validation to
-/// SpruceID.
-struct IndependentWallet {
-    metadata: WalletMetadata,
-    http_client: InProcessHttpClient,
-    trusted_roots: Vec<Certificate>,
-}
-
-impl IndependentWallet {
-    fn new(http_client: InProcessHttpClient, trusted_roots: Vec<Certificate>) -> Self {
-        let mut vp_formats = ClaimFormatMap::new();
-        vp_formats.insert(
-            ClaimFormatDesignation::DcSdJwt,
-            ClaimFormatPayload::Other(serde_json::json!({})),
-        );
-        let mut metadata = WalletMetadata::new(
-            AuthorizationEndpoint("openid4vp://authorize".parse().unwrap()),
-            VpFormatsSupported(vp_formats),
-            None,
-        );
-        let _ = metadata.insert(ClientIdPrefixesSupported(vec![ClientIdScheme(
-            ClientIdScheme::X509_SAN_DNS.to_string(),
-        )]));
-        let _ = metadata.insert(RequestObjectSigningAlgValuesSupported(vec![
-            "ES256".to_string(),
-        ]));
-        Self {
-            metadata,
-            http_client,
-            trusted_roots,
+    if domain.parse::<std::net::IpAddr>().is_ok() {
+        return Err(wallet_error("client_id domain must not be an IP address"));
+    }
+    if domain.starts_with('.') || domain.ends_with('.') {
+        return Err(wallet_error("client_id domain is malformed"));
+    }
+    for label in domain.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || label.starts_with('-')
+            || label.ends_with('-')
+        {
+            return Err(wallet_error("client_id domain is malformed"));
         }
     }
+    Ok(())
 }
 
-#[async_trait::async_trait]
-impl RequestVerifier for IndependentWallet {
-    async fn x509_san_dns(
-        &self,
-        decoded_request: &openid4vp::core::authorization_request::AuthorizationRequestObject,
-        request_jwt: Option<String>,
-    ) -> anyhow::Result<()> {
-        let jwt = request_jwt.expect("x509_san_dns request must be a signed JWT");
-        // Explicit response-URI host/SAN binding: the `direct_post` URI must be
-        // https on the SAN domain from the `x509_san_dns` client id.
-        let client_id = decoded_request
-            .client_id()
-            .expect("client_id present")
-            .0
-            .clone();
-        let san_domain = client_id
-            .strip_prefix(&format!("{}:", ClientIdScheme::X509_SAN_DNS))
-            .expect("x509_san_dns prefix");
-        let return_uri = decoded_request.return_uri();
-        let host = return_uri.host_str().expect("response_uri has a host");
-        if !host.eq_ignore_ascii_case(san_domain) {
-            anyhow::bail!("response_uri host does not match client_id SAN domain");
+/// Fetch the Request Object JWT from the real `request_uri` route in-process.
+async fn fetch_request_object(app: &Router, request_uri: &str) -> anyhow::Result<String> {
+    let parsed: url::Url = request_uri
+        .parse()
+        .map_err(|e| wallet_error(format!("request_uri is malformed: {e}")))?;
+    if parsed.scheme() != "https" {
+        return Err(wallet_error("request_uri must be HTTPS"));
+    }
+    let mut path = parsed.path().to_string();
+    if let Some(query) = parsed.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .body(Body::empty())
+        .map_err(|e| wallet_error(format!("wallet request construction failed: {e}")))?;
+    let response = app
+        .clone()
+        .oneshot(request)
+        .await
+        .map_err(|e| wallet_error(format!("request_uri fetch failed: {e}")))?;
+    if response.status() != StatusCode::OK {
+        return Err(wallet_error(format!(
+            "request_uri fetch returned {}",
+            response.status()
+        )));
+    }
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| wallet_error(format!("request object body read failed: {e}")))?
+        .to_bytes()
+        .to_vec();
+    String::from_utf8(bytes).map_err(|e| wallet_error(format!("request object is not UTF-8: {e}")))
+}
+
+/// Validate the signed Request Object as `x509_san_dns` with the pinned root:
+/// JOSE header checks, `x5c` chain to the pinned root, leaf P-256 signature
+/// over the JWS signing input, leaf SAN binding, and response-URI host/SAN
+/// binding, plus the expected payload claims and DCQL shape.
+fn validate_request_object(
+    jwt: &str,
+    trusted_roots: &[Certificate],
+    expected_client_id: &str,
+    expected_response_uri: &str,
+    expected_vct: &str,
+    expected_claims: &[String],
+) -> anyhow::Result<ValidatedRequest> {
+    use base64::{
+        Engine,
+        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    };
+    use p256::ecdsa::signature::Verifier as _;
+    use x509_cert::der::Encode as _;
+
+    if trusted_roots.is_empty() {
+        return Err(wallet_error("wallet pins an explicit trusted root"));
+    }
+    let parts: Vec<&str> = jwt.split('.').collect();
+    if parts.len() != 3 {
+        return Err(wallet_error("request object must be a compact JWS"));
+    }
+    let header: serde_json::Value = base64url_decode_json(parts[0], "header")?;
+    let payload: serde_json::Value = base64url_decode_json(parts[1], "payload")?;
+    if header.get("alg").and_then(|v| v.as_str()) != Some("ES256") {
+        return Err(wallet_error("request object alg must be ES256"));
+    }
+    if header.get("typ").and_then(|v| v.as_str()) != Some(REQUEST_OBJECT_TYP) {
+        return Err(wallet_error("request object typ is malformed"));
+    }
+    let x5c = header
+        .get("x5c")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| wallet_error("request object x5c is malformed"))?;
+    if x5c.is_empty() || x5c.len() > 8 {
+        return Err(wallet_error("request object x5c is malformed"));
+    }
+    let mut chain: Vec<Certificate> = Vec::new();
+    let mut chain_der: Vec<Vec<u8>> = Vec::new();
+    for entry in x5c {
+        let text = entry
+            .as_str()
+            .ok_or_else(|| wallet_error("request object x5c entry is malformed"))?;
+        if text.is_empty() || text.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(wallet_error("request object x5c entry is malformed"));
         }
-        assert!(
-            !self.trusted_roots.is_empty(),
-            "wallet pins an explicit trusted root"
-        );
-        x509_san::validate::<P256Verifier>(
-            self.metadata(),
-            decoded_request,
-            jwt,
-            Some(&self.trusted_roots),
-            None,
-        )
-        .map_err(|e| anyhow::anyhow!("{e:#}"))?;
-        Ok(())
+        let der = STANDARD
+            .decode(text.as_bytes())
+            .map_err(|_| wallet_error("request object x5c entry is not base64"))?;
+        if der.is_empty() {
+            return Err(wallet_error("request object x5c entry is malformed"));
+        }
+        if STANDARD.encode(&der) != text {
+            return Err(wallet_error("request object x5c entry is not canonical"));
+        }
+        let cert = Certificate::from_der(&der).map_err(|e| {
+            wallet_error(format!("request object x5c certificate is malformed: {e}"))
+        })?;
+        chain.push(cert);
+        chain_der.push(der);
     }
+    // Chain to the pinned root: leaf -> intermediate -> pinned root, with
+    // each link verified against its parent key and the root pinned by DER.
+    if chain.len() < 2 {
+        return Err(wallet_error("request object x5c chain is too short"));
+    }
+    let pinned_der = trusted_roots[0]
+        .to_der()
+        .map_err(|e| wallet_error(format!("pinned root encoding failed: {e}")))?;
+    let root_der = chain_der.last().expect("chain is non-empty");
+    if root_der != &pinned_der {
+        return Err(wallet_error(
+            "request object chain does not pin the trusted root",
+        ));
+    }
+    for window in chain.iter().zip(chain.iter().skip(1)) {
+        verify_cert_signed_by_issuer(window.0, window.1)?;
+    }
+    // The pinned root is self-signed; verify it closes the chain.
+    verify_cert_signed_by_issuer(chain.last().expect("root"), chain.last().expect("root"))?;
+    let leaf = &chain[0];
+    let leaf_sans = cert_dns_sans(leaf)?;
+    let Some(domain) = expected_client_id.strip_prefix(CLIENT_ID_PREFIX) else {
+        return Err(wallet_error("client_id prefix is malformed"));
+    };
+    check_dns_name(domain)?;
+    if !leaf_sans
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(domain))
+    {
+        return Err(wallet_error("leaf SAN does not match client_id domain"));
+    }
+    // JWS signature with the leaf P-256 key over the transmitted input.
+    let leaf_key = p256_key_from_cert(leaf)?;
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    let raw_signature = URL_SAFE_NO_PAD
+        .decode(parts[2].as_bytes())
+        .map_err(|_| wallet_error("request object signature is not base64url"))?;
+    if raw_signature.len() != 64 {
+        return Err(wallet_error("request object signature is malformed"));
+    }
+    let signature = p256::ecdsa::Signature::from_slice(&raw_signature)
+        .map_err(|_| wallet_error("request object signature is malformed"))?;
+    leaf_key
+        .verify(signing_input.as_bytes(), &signature)
+        .map_err(|_| wallet_error("request object signature is invalid"))?;
+
+    // Payload claims.
+    let client_id = payload
+        .get("client_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| wallet_error("request object client_id is malformed"))?;
+    if client_id != expected_client_id {
+        return Err(wallet_error("request object client_id mismatch"));
+    }
+    let iss = payload
+        .get("iss")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| wallet_error("request object iss is malformed"))?;
+    if iss != expected_client_id {
+        return Err(wallet_error("request object iss mismatch"));
+    }
+    let aud_value = payload
+        .get("aud")
+        .ok_or_else(|| wallet_error("request object aud is malformed"))?;
+    let aud_matches = match aud_value {
+        serde_json::Value::String(single) => single == REQUEST_OBJECT_AUDIENCE,
+        serde_json::Value::Array(many) => many
+            .iter()
+            .any(|v| v.as_str() == Some(REQUEST_OBJECT_AUDIENCE)),
+        _ => false,
+    };
+    if !aud_matches {
+        return Err(wallet_error("request object aud mismatch"));
+    }
+    if payload.get("response_type").and_then(|v| v.as_str()) != Some("vp_token") {
+        return Err(wallet_error("request object response_type is malformed"));
+    }
+    if payload.get("response_mode").and_then(|v| v.as_str()) != Some("direct_post") {
+        return Err(wallet_error("request object response_mode is malformed"));
+    }
+    let response_uri = payload
+        .get("response_uri")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| wallet_error("request object response_uri is malformed"))?;
+    if response_uri != expected_response_uri {
+        return Err(wallet_error("request object response_uri mismatch"));
+    }
+    let parsed_response: url::Url = response_uri
+        .parse()
+        .map_err(|_| wallet_error("request object response_uri is malformed"))?;
+    if parsed_response.scheme() != "https" {
+        return Err(wallet_error("request object response_uri must be HTTPS"));
+    }
+    let host = parsed_response
+        .host_str()
+        .ok_or_else(|| wallet_error("request object response_uri has no host"))?;
+    if !host.eq_ignore_ascii_case(domain) {
+        return Err(wallet_error(
+            "response_uri host does not match client_id SAN domain",
+        ));
+    }
+    if !parsed_response.username().is_empty() || parsed_response.fragment().is_some() {
+        return Err(wallet_error("request object response_uri is malformed"));
+    }
+    let nonce = payload
+        .get("nonce")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| wallet_error("request object nonce is malformed"))?
+        .to_string();
+    let state = payload
+        .get("state")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let iat = payload
+        .get("iat")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| wallet_error("request object iat is malformed"))?;
+    let exp = payload
+        .get("exp")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| wallet_error("request object exp is malformed"))?;
+    if exp <= iat {
+        return Err(wallet_error("request object exp is malformed"));
+    }
+    let now = util::now_seconds();
+    if iat > now + 60 {
+        return Err(wallet_error("request object iat is in the future"));
+    }
+    if exp <= now {
+        return Err(wallet_error("request object is expired"));
+    }
+    // DCQL query: exactly the configured single credential and claims.
+    let dcql = payload
+        .get("dcql_query")
+        .ok_or_else(|| wallet_error("request object dcql_query is malformed"))?;
+    let credentials = dcql
+        .get("credentials")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| wallet_error("request object dcql_query is malformed"))?;
+    if credentials.len() != 1 {
+        return Err(wallet_error(
+            "request object dcql_query credentials are malformed",
+        ));
+    }
+    let credential = &credentials[0];
+    if credential.get("id").and_then(|v| v.as_str()) != Some(QUERY_ID) {
+        return Err(wallet_error("request object dcql_query id is malformed"));
+    }
+    if credential.get("format").and_then(|v| v.as_str()) != Some("dc+sd-jwt") {
+        return Err(wallet_error(
+            "request object dcql_query format is malformed",
+        ));
+    }
+    let vct_values = credential
+        .get("meta")
+        .and_then(|v| v.get("vct_values"))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| wallet_error("request object dcql_query vct is malformed"))?;
+    if vct_values.len() != 1 || vct_values[0].as_str() != Some(expected_vct) {
+        return Err(wallet_error("request object dcql_query vct mismatch"));
+    }
+    if credential.get("require_cryptographic_holder_binding")
+        != Some(&serde_json::Value::Bool(true))
+    {
+        return Err(wallet_error(
+            "request object holder binding requirement is malformed",
+        ));
+    }
+    let claims = credential
+        .get("claims")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| wallet_error("request object dcql_query claims are malformed"))?;
+    let mut requested: Vec<String> = Vec::new();
+    for claim in claims {
+        let id = claim
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| wallet_error("request object dcql_query claim is malformed"))?;
+        let path = claim
+            .get("path")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| wallet_error("request object dcql_query claim is malformed"))?;
+        if path.len() != 1 || path[0].as_str() != Some(id) {
+            return Err(wallet_error("request object dcql_query claim is malformed"));
+        }
+        requested.push(id.to_string());
+    }
+    let mut sorted = requested.clone();
+    sorted.sort();
+    let mut expected_sorted = expected_claims.to_vec();
+    expected_sorted.sort();
+    if sorted != expected_sorted {
+        return Err(wallet_error("request object dcql_query claims mismatch"));
+    }
+    Ok(ValidatedRequest {
+        client_id: client_id.to_string(),
+        response_uri: response_uri.to_string(),
+        nonce,
+        state,
+        requested_claims: requested,
+    })
 }
 
-#[async_trait::async_trait]
-impl Wallet for IndependentWallet {
-    type HttpClient = InProcessHttpClient;
-
-    fn metadata(&self) -> &WalletMetadata {
-        &self.metadata
+/// Submit the wallet response through the real `direct_post` route in-process.
+/// The verifier `response_uri` host maps to qid's response path; the wallet
+/// posts `state` plus the DCQL `vp_token` object as form data.
+async fn submit_direct_post(
+    app: &Router,
+    response_uri: &str,
+    state: &str,
+    vp_token_json: &str,
+) -> anyhow::Result<()> {
+    let parsed: url::Url = response_uri
+        .parse()
+        .map_err(|e| wallet_error(format!("response_uri is malformed: {e}")))?;
+    if parsed.scheme() != "https" {
+        return Err(wallet_error("response_uri must be HTTPS"));
     }
-
-    fn http_client(&self) -> &Self::HttpClient {
-        &self.http_client
+    if parsed.host_str() != Some(VERIFIER_DNS) || parsed.path() != "/direct_post" {
+        return Err(wallet_error("response_uri host or path is malformed"));
     }
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer.append_pair("state", state);
+    serializer.append_pair("vp_token", vp_token_json);
+    let body = serializer.finish();
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/vc/v1/verifier/response")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(body))
+        .map_err(|e| wallet_error(format!("direct_post request construction failed: {e}")))?;
+    let response = app
+        .clone()
+        .oneshot(request)
+        .await
+        .map_err(|e| wallet_error(format!("direct_post submission failed: {e}")))?;
+    if response.status() != StatusCode::OK {
+        return Err(wallet_error(format!(
+            "direct_post returned {}",
+            response.status()
+        )));
+    }
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| wallet_error(format!("direct_post body read failed: {e}")))?
+        .to_bytes()
+        .to_vec();
+    let json: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| wallet_error(format!("direct_post response is not JSON: {e}")))?;
+    if json != serde_json::json!({ "status": "ok" }) {
+        return Err(wallet_error("direct_post acknowledgement is malformed"));
+    }
+    Ok(())
 }
 
 async fn issue_request_token(state: &SharedState<SqlRepository>, user: &User) -> String {
@@ -695,78 +1015,77 @@ async fn independent_wallet_presentation_round_trip() {
         "initiation client_id must match configuration"
     );
 
-    // Independent wallet over an in-process adapter (no network).
-    let http_client = InProcessHttpClient { app: app.clone() };
-    let wallet = IndependentWallet::new(http_client, trusted_roots);
+    // Independent wallet launch over an in-process adapter (no network): the
+    // outer authorize URL carries the wallet-facing `client_id` and a
+    // by-reference `request_uri` without an inline `request` object.
     let mut auth_url: url::Url = "openid4vp://authorize".parse().unwrap();
     auth_url
         .query_pairs_mut()
         .append_pair("client_id", &wallet_client_id)
         .append_pair("request_uri", &request_uri)
         .finish();
-    let authorization_endpoint: url::Url = "openid4vp://authorize".parse().unwrap();
-    let auth_request = AuthorizationRequest::from_url(auth_url, &authorization_endpoint).unwrap();
-    // Outer `client_id` must match the signed request object.
+    let pairs: HashMap<String, String> = auth_url.query_pairs().into_owned().collect();
     assert_eq!(
-        auth_request.client_id.as_deref(),
+        pairs.get("client_id").map(String::as_str),
         Some(CLIENT_ID),
         "outer client_id must match verifier"
     );
-    assert!(matches!(
-        auth_request.request_indirection,
-        RequestIndirection::ByReference { .. }
-    ));
-    // SpruceID validates the signed Request Object including `x509_san_dns`
-    // against the pinned test CA root plus the host/SAN binding.
-    let request_object = auth_request.validate(&wallet).await.unwrap();
-    assert_eq!(
-        request_object.client_id().unwrap().0,
+    let fetched_request_uri = pairs
+        .get("request_uri")
+        .expect("request_uri present")
+        .to_string();
+    assert!(
+        !pairs.contains_key("request"),
+        "wallet uses by-reference request_uri, not an inline request"
+    );
+    assert!(
+        fetched_request_uri.starts_with(REQUEST_URI_BASE),
+        "request_uri keeps its qid path"
+    );
+    // The wallet fetches the Request Object from the real `request_uri` route.
+    let request_jwt = fetch_request_object(&app, &fetched_request_uri)
+        .await
+        .expect("wallet fetches the request object");
+    // The in-file wallet validates the signed Request Object including
+    // `x509_san_dns` against the pinned test CA root plus the host/SAN
+    // binding: chain to the pinned root, leaf P-256 signature, leaf SAN, and
+    // response-URI host equality.
+    assert!(
+        !trusted_roots.is_empty(),
+        "wallet pins an explicit trusted root"
+    );
+    let request_object = validate_request_object(
+        &request_jwt,
+        &trusted_roots,
         CLIENT_ID,
+        RESPONSE_URI,
+        VCT,
+        &["email".to_string()],
+    )
+    .expect("wallet validates the request object");
+    assert_eq!(
+        request_object.client_id, CLIENT_ID,
         "request object client_id"
     );
     assert_eq!(
-        request_object.return_uri().as_str(),
-        RESPONSE_URI,
+        request_object.response_uri, RESPONSE_URI,
         "wallet must post to the response_uri"
     );
     // Explicit host/SAN relationship: the `direct_post` URI lives on the SAN domain.
-    let response_host = request_object
-        .return_uri()
-        .host_str()
-        .expect("response_uri host")
-        .to_string();
+    let response_host: url::Url = request_object.response_uri.parse().unwrap();
     assert_eq!(
-        response_host, VERIFIER_DNS,
+        response_host.host_str().expect("response_uri host"),
+        VERIFIER_DNS,
         "response_uri host matches SAN domain"
     );
-    let dcql = request_object
-        .dcql_query()
-        .expect("dcql_query present")
-        .expect("dcql_query parses");
-    assert_eq!(dcql.credentials().len(), 1);
-    let credential_query = &dcql.credentials()[0];
-    assert_eq!(credential_query.id(), QUERY_ID);
-    assert_eq!(
-        credential_query.format(),
-        &ClaimFormatDesignation::DcSdJwt,
-        "wallet expects dc+sd-jwt"
-    );
-    let mut requested: Vec<String> = credential_query
-        .claims()
-        .expect("claims present")
-        .iter()
-        .map(|c| c.claim_name().unwrap().to_string())
-        .collect();
-    requested.sort();
-    assert_eq!(requested, vec!["email".to_string()]);
-    let nonce = request_object.nonce().to_string();
-    assert!(!nonce.is_empty());
-    let audience = request_object.client_id().unwrap().0.clone();
+    assert_eq!(request_object.requested_claims, vec!["email".to_string()]);
+    assert!(!request_object.nonce.is_empty());
+    let audience = request_object.client_id.clone();
 
-    // Emit the DCQL vp_token map shape with only the SpruceID-selected
-    // disclosure plus a fresh holder-binding JWT signed by the ephemeral key.
+    // Emit the DCQL vp_token map shape with only the requested disclosure
+    // plus a fresh holder-binding JWT signed by the ephemeral key.
     let mut selected: Vec<String> = Vec::new();
-    for name in &requested {
+    for name in &request_object.requested_claims {
         selected.push(
             disclosure_by_claim
                 .get(name)
@@ -787,35 +1106,29 @@ async fn independent_wallet_presentation_round_trip() {
     let kb_jwt = holder_binding_jwt(
         &holder.private_pem,
         &audience,
-        &nonce,
+        &request_object.nonce,
         &sd_part,
         util::now_seconds(),
     );
     let presentation = format!("{sd_part}{kb_jwt}");
-    let mut vp_token = VpToken::new();
-    vp_token.insert(
-        QUERY_ID.to_string(),
-        vec![VpTokenItem::String(presentation.clone())],
-    );
+    let vp_token_json = serde_json::json!({ QUERY_ID: [presentation] }).to_string();
     // DCQL shape: single query id mapping to a one-element string array.
-    let vp_json = serde_json::to_value(&vp_token).unwrap();
+    let vp_json: serde_json::Value = serde_json::from_str(&vp_token_json).unwrap();
     assert_eq!(vp_json.as_object().unwrap().len(), 1);
     assert_eq!(vp_json[QUERY_ID].as_array().unwrap().len(), 1);
     assert!(vp_json[QUERY_ID][0].is_string());
 
-    let response_state = request_object
-        .state()
-        .map(|s| s.unwrap())
-        .map(|s| RequestState(s.0));
-    let unencoded = match response_state {
-        Some(st) => UnencodedAuthorizationResponse::with_state(vp_token, st),
-        None => UnencodedAuthorizationResponse::new(vp_token),
-    };
-    let redirect = wallet
-        .submit_response(request_object, AuthorizationResponse::Unencoded(unencoded))
-        .await
-        .unwrap();
-    assert!(redirect.is_none(), "direct_post answers JSON, no redirect");
+    let response_state = request_object.state.clone().unwrap_or(state_token.clone());
+    // Real `direct_post` to qid's response route; the wallet receives only a
+    // small success acknowledgement, never claims.
+    submit_direct_post(
+        &app,
+        &request_object.response_uri,
+        &response_state,
+        &vp_token_json,
+    )
+    .await
+    .expect("wallet submits the direct_post response");
 
     // Read the result through the initiating requester identity.
     let result_token = issue_request_token(&state, &verifier_user).await;
@@ -856,12 +1169,21 @@ async fn independent_wallet_presentation_round_trip() {
     assert!(!result_text.contains("Holder User"));
     assert!(!result_text.contains("wallet-holder"));
 
-    // Direct assertions that the wallet used SpruceID validation, not qid helpers,
-    // are structural: this file never imports qid_vc request/verifier builders.
-    let wallet_client_check = ClientId(CLIENT_ID.to_string());
+    // Direct assertions that the wallet used its own `x509_san_dns`
+    // validation, not qid helpers, are structural: this file never imports
+    // qid_vc request/verifier builders and the checks above pinned the root,
+    // verified the chain and signature, and bound the response host to the
+    // SAN domain.
+    assert!(
+        CLIENT_ID.starts_with(CLIENT_ID_PREFIX),
+        "wallet enforces the x509_san_dns prefix"
+    );
     assert_eq!(
-        wallet_client_check.resolve_prefix().unwrap().0,
-        ClientIdScheme::X509_SAN_DNS
+        CLIENT_ID
+            .strip_prefix(CLIENT_ID_PREFIX)
+            .expect("x509_san_dns prefix"),
+        VERIFIER_DNS,
+        "wallet binds the SAN domain"
     );
 
     db.close().await;

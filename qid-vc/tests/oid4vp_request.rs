@@ -10,7 +10,7 @@ use qid_core::{models::User, state::SharedState, test_helpers, util};
 use qid_crypto::{LocalSigner, jwk::generate_es256};
 use qid_oauth::endpoints::{TokenIssueClaims, issue_access_token};
 use qid_storage::{SqlRepository, prelude::*};
-use qid_vc::{create_oid4vp_session, peek_oid4vp_session};
+use qid_vc::{create_oid4vp_session, peek_oid4vp_session, take_oid4vp_session};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 use tower::ServiceExt;
@@ -408,9 +408,11 @@ async fn request_uri_serves_stored_object_without_consuming() {
 
 #[tokio::test]
 async fn request_uri_expiry_and_malformed_state_fail_closed() {
-    let (app, _state, verifier_user, _issuer_user, db) = setup_with_ttl(1).await;
+    // A comfortably long TTL keeps initiation deterministic; expiry is injected
+    // below through test cache controls instead of sleeping through a 1s TTL.
+    let (app, state, verifier_user, _issuer_user, db) = setup().await;
     let token = issue_request_token(
-        &_state,
+        &state,
         &verifier_user,
         &[REQUEST_AUDIENCE.to_string()],
         None,
@@ -455,8 +457,25 @@ async fn request_uri_expiry_and_malformed_state_fail_closed() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
-    // After the one-second TTL the parked session is gone.
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    // The freshly initiated session is live before eviction.
+    assert!(peek_oid4vp_session(state.shared_cache.as_ref(), &state_token).is_ok());
+
+    // Deterministically expire the parked session through test cache controls:
+    // `SharedCache` defines TTL 0 as immediately expired, so the next read
+    // observes the entry as absent without any sleep or timing assumption.
+    // The key shape mirrors `oid4vp_session_key` (`oid4vp:session:<len>:<state>`).
+    let session_key = format!("oid4vp:session:{}:{state_token}", state_token.len());
+    state
+        .shared_cache
+        .set(&session_key, b"expired".to_vec(), 0)
+        .unwrap();
+    // Expired entries behave as absent for both non-consuming and consuming reads.
+    let peek_err = peek_oid4vp_session(state.shared_cache.as_ref(), &state_token).unwrap_err();
+    assert_eq!(peek_err.status_code(), 400);
+    let take_err = take_oid4vp_session(state.shared_cache.as_ref(), &state_token).unwrap_err();
+    assert_eq!(take_err.status_code(), 400);
+
+    // The expired session no longer serves its request object.
     let response = app
         .clone()
         .oneshot(

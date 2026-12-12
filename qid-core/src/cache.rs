@@ -847,7 +847,10 @@ pub mod redis_cache {
     impl SharedCache for RedisCache {
         fn get(&self, key: &str) -> Option<Vec<u8>> {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.get(key).ok()
+            // `Option<Vec<u8>>` keeps a missing key (`Nil` -> `None`) distinct
+            // from a stored empty value (`Some(empty)`); transport or server
+            // errors stay `None` via `ok()` so callers fail closed.
+            conn.get::<_, Option<Vec<u8>>>(key).ok().flatten()
         }
 
         fn set(&self, key: &str, value: Vec<u8>, ttl_seconds: u64) -> crate::error::QidResult<()> {

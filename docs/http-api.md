@@ -553,6 +553,11 @@ scopes without `openid` release nothing. Discovery advertises
 `trust_frameworks_supported` and `claims_in_verified_claims_supported` only when
 the realm profile is configured for release.
 
+The OpenID ASC draft mechanisms (Transformed Claims and Selective Abort/Omit)
+are not offered: `::` aliases never transform values and `_asc` rule groups
+are ignored, so requests keep IDA Errata 1 semantics. Support is revisited
+when the draft settles its consent semantics for predefined results.
+
 ## PEP, AuthZEN, Captive Portal
 
 AuthZEN-style evaluation is the generic subject/resource/action access surface. The PEP decision API is the richer low-latency PDP surface for proxies, gateways, service meshes, resource servers, and qpx-like edges that need decision metadata and qid-owned obligations.

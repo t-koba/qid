@@ -111,7 +111,12 @@ fn cors_headers(config: &CorsConfig) -> AllowHeaders {
 /// blocked by the cookie-oriented CSRF check. Every other state-changing
 /// route stays under strict same-origin CSRF protection.
 pub fn is_csrf_exempt_path(path: &str, paths: &ServerPaths) -> bool {
-    if path == paths.token
+    // `/person-token` is the signature-authenticated AAuth agent entrypoint
+    // (kept in sync with `qid_oidc::aauth::PERSON_TOKEN_PATH` by exact string
+    // match: qid-http must not depend on qid-oidc). The interaction and
+    // consent paths are browser-session routes and stay protected.
+    if path == "/person-token"
+        || path == paths.token
         || path == paths.introspect
         || path == paths.revoke
         || path == paths.par
@@ -2091,6 +2096,17 @@ mod tests {
         ));
         assert!(!is_csrf_exempt_path(
             &paths.auth_email_magic_link_verify,
+            &paths
+        ));
+        // The AAuth person-token agent entrypoint is exempt as a
+        // signature-authenticated route, while the browser-session
+        // interaction and consent routes stay under CSRF protection.
+        assert!(is_csrf_exempt_path("/person-token", &paths));
+        assert!(!is_csrf_exempt_path("/person-token/interaction", &paths));
+        assert!(!is_csrf_exempt_path("/person-token/pending/abc", &paths));
+        assert!(!is_csrf_exempt_path("/person-token/consents", &paths));
+        assert!(!is_csrf_exempt_path(
+            "/person-token/consents/revoke",
             &paths
         ));
         assert!(!is_csrf_exempt_path(&paths.authorize, &paths));

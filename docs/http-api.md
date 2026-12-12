@@ -1638,7 +1638,7 @@ secret; production issuance must use the issuer-scoped form, which binds the
 Person Server issuer as well as the person and resource. The secret is
 independent of signing keys: rotating signing keys does not change subjects,
 while rotating the secret changes every `sub` and requires operator action.
-No person-token endpoints exist yet: only discovery above is served.
+Discovery advertises only `issuer` and `jwks_uri`; the consent endpoints below exist internally but are not advertised.
 
 Agent requests are signed per the RFC 9421 profile (`qid_oidc::aauth::verify_agent_request`):
 `Signature-Key` carries the agent JWK inline as `hwk=<base64url>`, `Signature-Input`
@@ -1649,7 +1649,18 @@ signature over that base. `created` must be within 60 seconds of server time, an
 `AAuth-Error` header carrying only the machine code (`invalid_request`, `invalid_input`,
 `invalid_signature`, `unsupported_algorithm`, `invalid_key`, `unknown_key`).
 
-Person-token consent interactions and grants are stored internally with enrollment-bound expiry; no person-token endpoints are advertised yet.
+Person-token consent (step 5b) endpoints exist internally on the Person Server host but are not advertised in discovery. All are Person Server-host only (any other host gets `404`). Person-token JWT issuance is not offered yet: a signed agent request that matches an active consent grant gets `501 unsupported` until step 5c.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| `POST` | `/person-token` | Signed agent entrypoint. Verifies the agent signature first (failures keep the §5.4 `AAuth-Error` denial shape). The JSON body must be an object with a canonical `resource` origin (`400 invalid_request` otherwise); `mission_s256`, `upstream_token` and `subagent_token` must be absent or null, unknown fields are rejected, `capabilities` must be an array of strings when present, and `justification` is accepted and ignored. An active grant for the exact (realm, issuer, agent, key, user, resource) tuple answers `501 unsupported`; without one the agent must name the `interaction` capability or the user is unreachable (`403 user_unreachable`). Otherwise a pending interaction is stored and the agent gets `202` with `Cache-Control: no-store`, `Retry-After: 5`, `Location: /person-token/pending/{id}` and `AAuth-Requirement: requirement=interaction; url="{issuer}/person-token/interaction"; code="{grouped}"`. This path is exempt from CSRF protection as a signature-authenticated route (in sync with `qid_oidc::aauth::PERSON_TOKEN_PATH`). |
+| `GET` | `/person-token/interaction?code=` | Browser-session lookup for the bound user (`401` without an active same-realm session). The code is normalized (trim, strip `-`/space, uppercase, `I`/`L` to `1`, `O` to `0`) and must be 16 Crockford symbols (`410 invalid_code` otherwise, as for unknown codes, codes bound to another user, and non-pending interactions). A pending interaction past its expiry is `408 expired`. Success is `200` with `{interaction_id, agent_id, resource, status: pending, created_at, expires_at}` only. |
+| `POST` | `/person-token/interaction` | Browser-session decision (session required first). The body carries `{code, decision}` where the code normalizes as above (`410 invalid_code` for a bad shape or unknown code) and the decision is exactly `approve` or `deny` (`400 invalid_request` otherwise). A code bound to another session is `403 invalid_code` without touching storage. The decision commits atomically with its audit event: approve answers `200` with `{status: approved, interaction_id, agent_id, resource, expires_at, grant_expires_at}`, deny answers `200` with `{status: denied, interaction_id, agent_id, resource}`. A raced or replayed code is `410 invalid_code`; an interaction that can no longer be decided is `409 interaction_unavailable`. |
+| `GET` | `/person-token/pending/:id` | Signed agent poll. Verifies the agent signature first, then loads the interaction by id; a missing interaction or one bound to another agent or key is `404 not_found`. Pending interactions report `202` with `Cache-Control: no-store`, `Retry-After: 5` and `{status: pending, expires_at}`; approved ones report `200` with `{status: approved, agent_id, resource, expires_at}` and no token; denied ones report `403` with `{error: denied, status: denied, detail}`; superseded codes are `410 invalid_code`; expired interactions are `408 expired`. |
+| `GET` | `/person-token/consents` | Browser-session listing of the user's own grants under the issuer, including revoked and expired rows with their `active` state. |
+| `POST` | `/person-token/consents/revoke` | Browser-session revocation (CSRF-protected like every other session route). The body names `{agent_id, agent_key_thumbprint, resource}` with a canonical resource origin. The revocation commits atomically with its audit event; unknown grants are `404 not_found`, success is `200` with `{revoked: true, agent_id, resource}`. |
+
+The user code is 16 Crockford symbols (no `I`, `L`, `O`, `U`) shown grouped as `XXXX-XXXX-XXXX-XXXX`; only the SHA-256 base64url of the domain-separated normalized code (`aauth-person-token-code-v1:{code}`) is stored. Interactions expire at most 600 seconds after creation (also bounded by the enrollment expiry); grants and decisions carry audit events (`aauth.person_token_consent.granted`, `.denied`, `.revoked`). Error bodies are `application/problem+json` (`{error, detail?, status?}`) with `Cache-Control: no-store` on consent responses.
 
 ## Device, workload, SPIFFE
 

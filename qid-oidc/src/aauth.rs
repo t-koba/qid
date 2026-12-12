@@ -3,17 +3,23 @@
 //! Paths follow draft-hardt-oauth-aauth-protocol-11 section 11.2 (metadata
 //! documents at well-known URLs; the Person Server document is
 //! `aauth-person.json`) and section 11.4 (JWKS discovery), as published in
-//! OpenID AAuth Protocol 1.0 draft 00. Only discovery is served: no
-//! authorization, token, or enrollment endpoints are advertised, and
-//! absent endpoints are how a Person Server says it does not offer them.
+//! OpenID AAuth Protocol 1.0 draft 00. Discovery stays minimal (only `issuer`
+//! and `jwks_uri`): step 5b adds internal person-token consent interactions
+//! (signed agent polling plus browser-session user decisions) without
+//! advertising them, and person-token JWT issuance is not offered yet.
 
 use axum::{
-    Router,
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Json},
+    Extension, Router,
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Json, Response},
 };
-use qid_core::{config::person_server_host_key, state::SharedState};
+use qid_core::{
+    config::{normalize_person_server_origin, person_server_host_key},
+    state::SharedState,
+};
+use rand::RngCore as _;
 use sha2::Digest as _;
 use std::sync::Arc;
 
@@ -22,7 +28,28 @@ pub const PERSON_SERVER_METADATA_PATH: &str = "/.well-known/aauth-person.json";
 /// Person Server JWKS path on the Person Server host (draft §11.4).
 pub const PERSON_SERVER_JWKS_PATH: &str = "/.well-known/jwks.json";
 
-/// Routes serving the minimal Person Server discovery surface.
+/// Person-token request path (step 5b agent entrypoint).
+///
+/// The CSRF layer exempts exactly this path (see `is_csrf_exempt_path` in
+/// qid-http, kept in sync with this constant): the agent request is
+/// signature-authenticated and never a browser-cookie flow. The
+/// interaction and consent paths below stay under CSRF protection.
+pub const PERSON_TOKEN_PATH: &str = "/person-token";
+/// Browser-session interaction decision paths (never CSRF-exempt).
+pub const PERSON_TOKEN_INTERACTION_PATH: &str = "/person-token/interaction";
+/// Signed agent polling path template (never CSRF-exempt).
+pub const PERSON_TOKEN_PENDING_PATH: &str = "/person-token/pending/:id";
+/// Browser-session consent listing path (never CSRF-exempt).
+pub const PERSON_TOKEN_CONSENTS_PATH: &str = "/person-token/consents";
+/// Browser-session consent revocation path (never CSRF-exempt).
+pub const PERSON_TOKEN_CONSENT_REVOKE_PATH: &str = "/person-token/consents/revoke";
+
+/// Routes serving the Person Server discovery and consent surfaces.
+///
+/// Discovery stays minimal (`issuer` and `jwks_uri` only); the 5b consent
+/// endpoints exist internally but are not advertised. Every route is served
+/// on the Person Server host only. Signature verification replays are
+/// guarded by the [`AauthReplayCache`] carried as an [`Extension`].
 pub fn routes<R: qid_storage::prelude::Repository>() -> Router<Arc<SharedState<R>>> {
     Router::new()
         .route(
@@ -33,6 +60,28 @@ pub fn routes<R: qid_storage::prelude::Repository>() -> Router<Arc<SharedState<R
             PERSON_SERVER_JWKS_PATH,
             axum::routing::get(person_server_jwks::<R>),
         )
+        .route(
+            PERSON_TOKEN_PATH,
+            axum::routing::post(post_person_token::<R>),
+        )
+        .route(
+            PERSON_TOKEN_INTERACTION_PATH,
+            axum::routing::get(get_person_token_interaction::<R>)
+                .post(post_person_token_interaction::<R>),
+        )
+        .route(
+            PERSON_TOKEN_PENDING_PATH,
+            axum::routing::get(poll_person_token::<R>),
+        )
+        .route(
+            PERSON_TOKEN_CONSENTS_PATH,
+            axum::routing::get(list_person_token_consents::<R>),
+        )
+        .route(
+            PERSON_TOKEN_CONSENT_REVOKE_PATH,
+            axum::routing::post(revoke_person_token_consent::<R>),
+        )
+        .layer(Extension(Arc::new(AauthReplayCache::new())))
 }
 
 /// Realm whose configured Person Server issuer matches the request Host.
@@ -823,16 +872,1031 @@ where
     Ok(enrollment)
 }
 
+// ---------------------------------------------------------------------------
+// Person-token consent interactions (step 5b).
+//
+// The agent asks for a person token with a signed `POST /person-token`.
+// Without an active consent grant, the Person Server records a pending
+// interaction and tells the agent out of band (via the `AAuth-Requirement`
+// header) where the user can see the user code and decide. The user
+// approves or denies from a browser session; the agent polls the signed
+// `GET /person-token/pending/:id` endpoint until the decision lands.
+// Consents can be listed and revoked from the same browser session.
+//
+// Discovery still advertises only `issuer` and `jwks_uri`: these endpoints
+// exist internally but are not advertised, and person-token JWT issuance
+// itself is not offered yet (signed requests that reach an active grant
+// get `501 unsupported` until step 5c).
+//
+// Error bodies are `application/problem+json` (`{error, detail?, status?}`)
+// except for signature verification failures, which keep the §5.4
+// `AAuth-Error` denial shape, and the poll `denied` body below.
+// ---------------------------------------------------------------------------
+
+/// Problem response: `application/problem+json` with the machine `error`,
+/// an optional human `detail`, and the numeric `status`.
+fn problem(status: StatusCode, error: &str, detail: Option<&str>) -> Response {
+    let mut body = serde_json::Map::new();
+    body.insert(
+        "error".to_owned(),
+        serde_json::Value::String(error.to_owned()),
+    );
+    if let Some(detail) = detail {
+        body.insert(
+            "detail".to_owned(),
+            serde_json::Value::String(detail.to_owned()),
+        );
+    }
+    body.insert(
+        "status".to_owned(),
+        serde_json::Value::from(status.as_u16()),
+    );
+    (
+        status,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/problem+json"),
+        )],
+        Json(serde_json::Value::Object(body)),
+    )
+        .into_response()
+}
+
+/// Build a response header value without panicking: inputs here are ULIDs,
+/// normalized origins, and generated codes, so construction cannot fail, but
+/// a failure still closes as a server problem instead of panicking.
+fn header_value(value: &str) -> Option<HeaderValue> {
+    HeaderValue::from_str(value).ok()
+}
+
+/// `Cache-Control: no-store` for responses that carry consent material.
+fn no_store_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers
+}
+
+/// Require an active browser session for `realm`.
+///
+/// Mirrors `qid_resource::session_auth` locally: the session cookie named by
+/// the realm's `browser_session.cookie_name` must identify a stored session
+/// that is still active (`qid_session::session_is_active`) and bound to the
+/// same realm. Anything else is a 401 problem with no disclosure.
+async fn active_session<R>(
+    state: &SharedState<R>,
+    headers: &HeaderMap,
+    realm: &qid_core::config::RealmConfig,
+) -> Result<qid_core::models::Session, Response>
+where
+    R: qid_storage::prelude::Repository,
+{
+    let denied = || {
+        problem(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            Some("authentication required"),
+        )
+    };
+    let cookie = qid_http::extract_cookie(headers, &realm.sessions.browser.cookie_name);
+    let Some(cookie) = cookie else {
+        return Err(denied());
+    };
+    let session = state
+        .repo
+        .get_session(&cookie)
+        .await
+        .map_err(|_| problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None))?;
+    let Some(session) = session else {
+        return Err(denied());
+    };
+    if session.realm_id != realm.id {
+        return Err(denied());
+    }
+    if !qid_session::session_is_active(&session, qid_core::util::now_seconds()) {
+        return Err(denied());
+    }
+    Ok(session)
+}
+
+/// Resolve the Person Server realm, issuer, and realm id for a request, or
+/// answer 404 when the host maps to no realm or the realm disables the
+/// surface. Callers match on the `Result` and return the response directly.
+fn person_token_scope<R>(
+    state: &SharedState<R>,
+    headers: &HeaderMap,
+) -> Option<(
+    qid_core::config::RealmConfig,
+    String,
+    qid_core::tenant::RealmId,
+)>
+where
+    R: qid_storage::prelude::Repository,
+{
+    let realm = realm_for_host(state, host_header(headers).as_deref())?;
+    let issuer = realm.protocols.aauth.normalized_person_server_issuer()?;
+    Some((
+        realm.clone(),
+        issuer,
+        qid_core::tenant::RealmId::from(realm.id.as_str()),
+    ))
+}
+
+/// Crockford base-32 alphabet (no `I`, `L`, `O`, or `U`).
+const INTERACTION_CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// Domain separator for interaction code hashes.
+const INTERACTION_CODE_HASH_LABEL: &str = "aauth-person-token-code-v1";
+
+/// Generate a fresh interaction user code: 16 Crockford symbols derived
+/// from 10 `OsRng` bytes (80 bits as sixteen 5-bit groups), returned as the
+/// grouped display form (`XXXX-XXXX-XXXX-XXXX`) and the normalized form.
+fn generate_interaction_code() -> (String, String) {
+    let mut bytes = [0u8; 10];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let mut symbols = String::with_capacity(16);
+    let mut accumulator: u32 = 0;
+    let mut held: u32 = 0;
+    for byte in bytes {
+        accumulator = (accumulator << 8) | u32::from(byte);
+        held += 8;
+        while held >= 5 {
+            held -= 5;
+            let index = ((accumulator >> held) & 31) as usize;
+            symbols.push(INTERACTION_CODE_ALPHABET[index] as char);
+        }
+    }
+    debug_assert_eq!(held, 0);
+    debug_assert_eq!(symbols.len(), 16);
+    let grouped = format!(
+        "{}-{}-{}-{}",
+        &symbols[0..4],
+        &symbols[4..8],
+        &symbols[8..12],
+        &symbols[12..16]
+    );
+    (grouped, symbols)
+}
+
+/// Normalize a user-entered interaction code: trim, drop `-`/space
+/// separators, uppercase, and fold the visually ambiguous Crockford inputs
+/// (`I`/`L` to `1`, `O` to `0`). Anything that is not then 16 Crockford
+/// symbols is rejected.
+fn normalize_interaction_code(raw: &str) -> Option<String> {
+    let mut normalized = String::with_capacity(16);
+    for character in raw.trim().chars() {
+        if character == '-' || character == ' ' {
+            continue;
+        }
+        normalized.push(match character.to_ascii_uppercase() {
+            'I' | 'L' => '1',
+            'O' => '0',
+            other => other,
+        });
+    }
+    if normalized.len() != 16 {
+        return None;
+    }
+    if !normalized
+        .bytes()
+        .all(|byte| INTERACTION_CODE_ALPHABET.contains(&byte))
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// Opaque lookup key for an interaction code: the SHA-256 of the
+/// domain-separated normalized code, base64url without padding. The raw
+/// code is never stored.
+fn interaction_code_hash(normalized: &str) -> String {
+    qid_core::util::sha256_base64url(format!("{INTERACTION_CODE_HASH_LABEL}:{normalized}"))
+}
+
+/// Escape `"` and `\` for the quoted-string parameters of the
+/// `AAuth-Requirement` header.
+fn escape_header_quoted(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character == '"' || character == '\\' {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
+/// Signed agent entrypoint: open a consent interaction for `resource`, or
+/// report the active grant state.
+///
+/// Verification runs first: any signature failure answers with the §5.4
+/// denial. The JSON body must be an object with a canonical
+/// `normalize_person_server_origin` `resource`; the `mission_s256`,
+/// `upstream_token`, and `subagent_token` fields must be absent or null,
+/// unknown fields are rejected, `capabilities` must be an array of strings
+/// when present, and `justification` is accepted and ignored. An active
+/// grant for the exact (realm, issuer, agent, key, user, resource) tuple
+/// answers `501 unsupported`: no token is issued and no interaction is
+/// opened. Without an active grant the agent must name the `interaction`
+/// capability, otherwise the user is unreachable (`403`). Otherwise a
+/// pending interaction is stored and the agent is told where to send the
+/// user and which code to show them (`202` with `Location`, `Retry-After`,
+/// and `AAuth-Requirement`).
+async fn post_person_token<R>(
+    State(state): State<Arc<SharedState<R>>>,
+    Extension(replay): Extension<Arc<AauthReplayCache>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response
+where
+    R: qid_storage::prelude::Repository,
+{
+    let Some((realm, issuer, realm_id)) = person_token_scope(&state, &headers) else {
+        return problem(StatusCode::NOT_FOUND, "not_found", None);
+    };
+    let now = qid_core::util::now_seconds();
+    let signed = match extract_signed_request("POST", PERSON_TOKEN_PATH, &headers) {
+        Ok(signed) => signed,
+        Err(error) => return error.denial_response(),
+    };
+    let enrollment = match verify_agent_request(
+        state.repo.as_ref(),
+        &realm_id,
+        &issuer,
+        &signed,
+        &replay,
+        now,
+    )
+    .await
+    {
+        Ok(enrollment) => enrollment,
+        Err(error) => return error.denial_response(),
+    };
+    let invalid = |detail: &str| problem(StatusCode::BAD_REQUEST, "invalid_request", Some(detail));
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => return invalid("invalid JSON body"),
+    };
+    let Some(object) = value.as_object() else {
+        return invalid("body must be a JSON object");
+    };
+    for key in object.keys() {
+        match key.as_str() {
+            "resource" | "capabilities" | "justification" | "mission_s256" | "upstream_token"
+            | "subagent_token" => {}
+            _ => return invalid("unknown field"),
+        }
+    }
+    for key in ["mission_s256", "upstream_token", "subagent_token"] {
+        if object.get(key).is_some_and(|value| !value.is_null()) {
+            return invalid("field is not supported");
+        }
+    }
+    let Some(resource_raw) = object.get("resource").and_then(|value| value.as_str()) else {
+        return invalid("resource is required");
+    };
+    let Some(resource) = normalize_person_server_origin(resource_raw) else {
+        return invalid("invalid resource origin");
+    };
+    let capabilities: Option<Vec<String>> = match object.get("capabilities") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Array(items)) => {
+            let mut capabilities = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(capability) = item.as_str() else {
+                    return invalid("capabilities must be strings");
+                };
+                capabilities.push(capability.to_owned());
+            }
+            Some(capabilities)
+        }
+        Some(_) => return invalid("capabilities must be an array"),
+    };
+    // `justification` is accepted and ignored.
+    let Some(thumbprint) = qid_core::aauth::jwk_thumbprint(&enrollment.public_key_jwk) else {
+        return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None);
+    };
+    let grant = match state
+        .repo
+        .aauth_person_token_consent_grant(
+            &realm_id,
+            &issuer,
+            &enrollment.agent_id,
+            &thumbprint,
+            &enrollment.user_id,
+            &resource,
+            now,
+        )
+        .await
+    {
+        Ok(grant) => grant,
+        Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None),
+    };
+    if grant.is_some() {
+        return problem(
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported",
+            Some("person-token issuance is not available"),
+        );
+    }
+    if !capabilities
+        .as_ref()
+        .is_some_and(|capabilities| capabilities.iter().any(|item| item == "interaction"))
+    {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "user_unreachable",
+            Some("user interaction is required"),
+        );
+    }
+    let (grouped, normalized) = generate_interaction_code();
+    let expires_at = now
+        .saturating_add(qid_core::aauth::AAUTH_PERSON_TOKEN_INTERACTION_TTL_SECONDS)
+        .min(enrollment.expires_at_epoch_seconds);
+    let interaction = qid_core::aauth::PersonTokenInteraction {
+        id: ulid::Ulid::new().to_string(),
+        code_hash: interaction_code_hash(&normalized),
+        realm_id: realm.id.clone(),
+        person_server_issuer: issuer.clone(),
+        agent_id: enrollment.agent_id.clone(),
+        agent_key_thumbprint: thumbprint,
+        user_id: enrollment.user_id.clone(),
+        resource,
+        status: qid_core::aauth::PersonTokenInteractionStatus::Pending,
+        created_at: now,
+        expires_at,
+        decided_at: None,
+    };
+    if state
+        .repo
+        .put_aauth_person_token_interaction(&interaction)
+        .await
+        .is_err()
+    {
+        return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None);
+    }
+    let requirement = format!(
+        "requirement=interaction; url=\"{}\"; code=\"{}\"",
+        escape_header_quoted(&format!("{issuer}/person-token/interaction")),
+        escape_header_quoted(&grouped),
+    );
+    let mut response_headers = no_store_headers();
+    response_headers.insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    let Some(location) = header_value(&format!("/person-token/pending/{}", interaction.id)) else {
+        return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None);
+    };
+    response_headers.insert(header::LOCATION, location);
+    let Some(requirement) = header_value(&requirement) else {
+        return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None);
+    };
+    response_headers.insert("aauth-requirement", requirement);
+    (
+        StatusCode::ACCEPTED,
+        response_headers,
+        Json(serde_json::json!({
+            "status": "pending",
+            "expires_at": interaction.expires_at,
+        })),
+    )
+        .into_response()
+}
+
+/// Browser-session interaction lookup by user code.
+///
+/// Requires an active same-realm session first (401 otherwise). The `code`
+/// query parameter normalizes as [`normalize_interaction_code`]; anything
+/// else is `410 invalid_code`, as are unknown codes, codes bound to another
+/// user, and non-pending interactions. A pending interaction past its expiry
+/// is `408 expired`.
+async fn get_person_token_interaction<R>(
+    State(state): State<Arc<SharedState<R>>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response
+where
+    R: qid_storage::prelude::Repository,
+{
+    let Some((realm, issuer, realm_id)) = person_token_scope(&state, &headers) else {
+        return problem(StatusCode::NOT_FOUND, "not_found", None);
+    };
+    let session = match active_session(&state, &headers, &realm).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let now = qid_core::util::now_seconds();
+    let invalid_code = || problem(StatusCode::GONE, "invalid_code", None);
+    let Some(code_raw) = query.get("code") else {
+        return invalid_code();
+    };
+    let Some(normalized) = normalize_interaction_code(code_raw) else {
+        return invalid_code();
+    };
+    let interaction = match state
+        .repo
+        .aauth_person_token_interaction_by_code_hash(
+            &realm_id,
+            &issuer,
+            &interaction_code_hash(&normalized),
+        )
+        .await
+    {
+        Ok(Some(interaction)) => interaction,
+        Ok(None) => return invalid_code(),
+        Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None),
+    };
+    if interaction.user_id != session.user_id {
+        return invalid_code();
+    }
+    if interaction.status != qid_core::aauth::PersonTokenInteractionStatus::Pending {
+        return invalid_code();
+    }
+    if now >= interaction.expires_at {
+        return problem(
+            StatusCode::REQUEST_TIMEOUT,
+            "expired",
+            Some("interaction expired"),
+        );
+    }
+    (
+        StatusCode::OK,
+        no_store_headers(),
+        Json(serde_json::json!({
+            "interaction_id": interaction.id,
+            "agent_id": interaction.agent_id,
+            "resource": interaction.resource,
+            "status": "pending",
+            "created_at": interaction.created_at,
+            "expires_at": interaction.expires_at,
+        })),
+    )
+        .into_response()
+}
+
+/// Browser-session interaction decision.
+///
+/// The session is required first; the body carries `{code, decision}` where
+/// the code normalizes as [`normalize_interaction_code`] (`410
+/// invalid_code` otherwise) and the decision is exactly `approve` or `deny`
+/// (`400 invalid_request` otherwise). Unknown codes are `410`, and a code
+/// bound to another user is `403 invalid_code` without touching storage.
+/// The decision commits atomically with its audit event: approve returns
+/// the interaction and grant expiries, deny returns the denial, a raced or
+/// replayed code is `410 invalid_code`, an unknown code is `410`, a user
+/// mismatch is `403 invalid_code`, and an interaction that can no longer be
+/// decided is `409 interaction_unavailable`.
+async fn post_person_token_interaction<R>(
+    State(state): State<Arc<SharedState<R>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response
+where
+    R: qid_storage::prelude::Repository,
+{
+    use qid_core::aauth::{
+        PersonTokenConsentDecision, PersonTokenConsentDecisionOutcome, PersonTokenInteractionStatus,
+    };
+    let Some((realm, issuer, realm_id)) = person_token_scope(&state, &headers) else {
+        return problem(StatusCode::NOT_FOUND, "not_found", None);
+    };
+    let session = match active_session(&state, &headers, &realm).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let now = qid_core::util::now_seconds();
+    let invalid_code = || problem(StatusCode::GONE, "invalid_code", None);
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                Some("invalid JSON body"),
+            );
+        }
+    };
+    let Some(object) = value.as_object() else {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            Some("body must be a JSON object"),
+        );
+    };
+    let Some(code_raw) = object.get("code").and_then(|value| value.as_str()) else {
+        return invalid_code();
+    };
+    let Some(normalized) = normalize_interaction_code(code_raw) else {
+        return invalid_code();
+    };
+    let decision = match object.get("decision").and_then(|value| value.as_str()) {
+        Some("approve") => PersonTokenConsentDecision::Approve,
+        Some("deny") => PersonTokenConsentDecision::Deny,
+        _ => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                Some("decision must be approve or deny"),
+            );
+        }
+    };
+    let code_hash = interaction_code_hash(&normalized);
+    let interaction = match state
+        .repo
+        .aauth_person_token_interaction_by_code_hash(&realm_id, &issuer, &code_hash)
+        .await
+    {
+        Ok(Some(interaction)) => interaction,
+        Ok(None) => return invalid_code(),
+        Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None),
+    };
+    if interaction.user_id != session.user_id {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "invalid_code",
+            Some("code is not bound to this session"),
+        );
+    }
+    let action = match decision {
+        PersonTokenConsentDecision::Approve => "aauth.person_token_consent.granted",
+        PersonTokenConsentDecision::Deny => "aauth.person_token_consent.denied",
+    };
+    let audit = qid_core::models::AuditEvent {
+        id: ulid::Ulid::new().to_string(),
+        realm_id: Some(realm.id.clone()),
+        actor: session.user_id.clone(),
+        action: action.to_owned(),
+        target_type: "user".to_owned(),
+        target_id: session.user_id.clone(),
+        reason: String::new(),
+        metadata_json: serde_json::json!({
+            "agent_id": interaction.agent_id,
+            "resource": interaction.resource,
+            "interaction_id": interaction.id,
+        }),
+        created_at: now,
+        previous_hash: None,
+        event_hash: None,
+    };
+    match state
+        .repo
+        .decide_aauth_person_token_interaction(
+            &realm_id,
+            &issuer,
+            &code_hash,
+            &session.user_id,
+            decision,
+            now,
+            &audit,
+        )
+        .await
+    {
+        Err(_) => problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None),
+        Ok(PersonTokenConsentDecisionOutcome::Decided { interaction, grant }) => {
+            if interaction.status == PersonTokenInteractionStatus::Approved {
+                let grant_expires_at = grant
+                    .map(|grant| grant.expires_at)
+                    .unwrap_or(interaction.expires_at);
+                (
+                    StatusCode::OK,
+                    no_store_headers(),
+                    Json(serde_json::json!({
+                        "status": "approved",
+                        "interaction_id": interaction.id,
+                        "agent_id": interaction.agent_id,
+                        "resource": interaction.resource,
+                        "expires_at": interaction.expires_at,
+                        "grant_expires_at": grant_expires_at,
+                    })),
+                )
+                    .into_response()
+            } else {
+                (
+                    StatusCode::OK,
+                    no_store_headers(),
+                    Json(serde_json::json!({
+                        "status": "denied",
+                        "interaction_id": interaction.id,
+                        "agent_id": interaction.agent_id,
+                        "resource": interaction.resource,
+                    })),
+                )
+                    .into_response()
+            }
+        }
+        Ok(PersonTokenConsentDecisionOutcome::UserMismatch) => problem(
+            StatusCode::FORBIDDEN,
+            "invalid_code",
+            Some("code is not bound to this session"),
+        ),
+        Ok(PersonTokenConsentDecisionOutcome::NotFound) => invalid_code(),
+        Ok(PersonTokenConsentDecisionOutcome::Unavailable(existing)) => match existing.status {
+            PersonTokenInteractionStatus::Approved
+            | PersonTokenInteractionStatus::Denied
+            | PersonTokenInteractionStatus::Superseded => invalid_code(),
+            _ => problem(
+                StatusCode::CONFLICT,
+                "interaction_unavailable",
+                Some("interaction can no longer be decided"),
+            ),
+        },
+    }
+}
+
+/// Signed agent poll for one interaction.
+///
+/// Verifies the agent signature first (denial on error), then loads the
+/// interaction by id. A missing interaction or one bound to another agent
+/// or key is `404 not_found` with no disclosure. Pending interactions
+/// report `202` with `Retry-After`; approved ones report `200` without any
+/// token; denied ones report the denial; superseded codes are `410
+/// invalid_code`; expired interactions (pending past expiry or otherwise
+/// expired) are `408 expired`.
+async fn poll_person_token<R>(
+    State(state): State<Arc<SharedState<R>>>,
+    Extension(replay): Extension<Arc<AauthReplayCache>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response
+where
+    R: qid_storage::prelude::Repository,
+{
+    use qid_core::aauth::PersonTokenInteractionStatus;
+    let Some((realm, issuer, realm_id)) = person_token_scope(&state, &headers) else {
+        return problem(StatusCode::NOT_FOUND, "not_found", None);
+    };
+    let _ = &realm;
+    let now = qid_core::util::now_seconds();
+    let path = format!("/person-token/pending/{id}");
+    let signed = match extract_signed_request("GET", &path, &headers) {
+        Ok(signed) => signed,
+        Err(error) => return error.denial_response(),
+    };
+    let enrollment = match verify_agent_request(
+        state.repo.as_ref(),
+        &realm_id,
+        &issuer,
+        &signed,
+        &replay,
+        now,
+    )
+    .await
+    {
+        Ok(enrollment) => enrollment,
+        Err(error) => return error.denial_response(),
+    };
+    let interaction = match state
+        .repo
+        .aauth_person_token_interaction_by_id(&realm_id, &issuer, &id)
+        .await
+    {
+        Ok(Some(interaction)) => interaction,
+        Ok(None) => return problem(StatusCode::NOT_FOUND, "not_found", None),
+        Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None),
+    };
+    let Some(thumbprint) = qid_core::aauth::jwk_thumbprint(&enrollment.public_key_jwk) else {
+        return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None);
+    };
+    if interaction.agent_id != enrollment.agent_id || interaction.agent_key_thumbprint != thumbprint
+    {
+        return problem(StatusCode::NOT_FOUND, "not_found", None);
+    }
+    match interaction.status {
+        PersonTokenInteractionStatus::Pending => {
+            if now < interaction.expires_at {
+                let mut response_headers = no_store_headers();
+                response_headers.insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+                (
+                    StatusCode::ACCEPTED,
+                    response_headers,
+                    Json(serde_json::json!({
+                        "status": "pending",
+                        "expires_at": interaction.expires_at,
+                    })),
+                )
+                    .into_response()
+            } else {
+                problem(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "expired",
+                    Some("interaction expired"),
+                )
+            }
+        }
+        PersonTokenInteractionStatus::Approved => (
+            StatusCode::OK,
+            no_store_headers(),
+            Json(serde_json::json!({
+                "status": "approved",
+                "agent_id": interaction.agent_id,
+                "resource": interaction.resource,
+                "expires_at": interaction.expires_at,
+            })),
+        )
+            .into_response(),
+        PersonTokenInteractionStatus::Denied => (
+            StatusCode::FORBIDDEN,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/problem+json"),
+            )],
+            Json(serde_json::json!({
+                "error": "denied",
+                "status": "denied",
+                "detail": "the user denied the interaction",
+            })),
+        )
+            .into_response(),
+        PersonTokenInteractionStatus::Superseded => problem(StatusCode::GONE, "invalid_code", None),
+        PersonTokenInteractionStatus::Expired => problem(
+            StatusCode::REQUEST_TIMEOUT,
+            "expired",
+            Some("interaction expired"),
+        ),
+    }
+}
+
+/// Browser-session consent listing: every grant for the session user under
+/// this issuer, including revoked and expired rows with their `active` state.
+async fn list_person_token_consents<R>(
+    State(state): State<Arc<SharedState<R>>>,
+    headers: HeaderMap,
+) -> Response
+where
+    R: qid_storage::prelude::Repository,
+{
+    let Some((realm, issuer, realm_id)) = person_token_scope(&state, &headers) else {
+        return problem(StatusCode::NOT_FOUND, "not_found", None);
+    };
+    let session = match active_session(&state, &headers, &realm).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let now = qid_core::util::now_seconds();
+    let grants = match state
+        .repo
+        .list_aauth_person_token_consent_grants(&realm_id, &issuer, &session.user_id)
+        .await
+    {
+        Ok(grants) => grants,
+        Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None),
+    };
+    let consents = grants
+        .iter()
+        .map(|grant| {
+            serde_json::json!({
+                "agent_id": grant.agent_id,
+                "agent_key_thumbprint": grant.agent_key_thumbprint,
+                "resource": grant.resource,
+                "granted_at": grant.granted_at,
+                "expires_at": grant.expires_at,
+                "revoked_at": grant.revoked_at,
+                "active": grant.is_active_at(now),
+            })
+        })
+        .collect::<Vec<_>>();
+    (
+        StatusCode::OK,
+        no_store_headers(),
+        Json(serde_json::json!({ "consents": consents })),
+    )
+        .into_response()
+}
+
+/// Browser-session consent revocation (CSRF-protected like every other
+/// session route): the body names `{agent_id, agent_key_thumbprint,
+/// resource}` with a canonical resource origin. The revocation commits
+/// atomically with its audit event; unknown grants are `404 not_found`.
+async fn revoke_person_token_consent<R>(
+    State(state): State<Arc<SharedState<R>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response
+where
+    R: qid_storage::prelude::Repository,
+{
+    let Some((realm, issuer, realm_id)) = person_token_scope(&state, &headers) else {
+        return problem(StatusCode::NOT_FOUND, "not_found", None);
+    };
+    let session = match active_session(&state, &headers, &realm).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let now = qid_core::util::now_seconds();
+    let invalid = |detail: &str| problem(StatusCode::BAD_REQUEST, "invalid_request", Some(detail));
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => return invalid("invalid JSON body"),
+    };
+    let Some(object) = value.as_object() else {
+        return invalid("body must be a JSON object");
+    };
+    let Some(agent_id) = object
+        .get("agent_id")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+    else {
+        return invalid("agent_id is required");
+    };
+    let Some(agent_key_thumbprint) = object
+        .get("agent_key_thumbprint")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+    else {
+        return invalid("agent_key_thumbprint is required");
+    };
+    let Some(resource_raw) = object.get("resource").and_then(|value| value.as_str()) else {
+        return invalid("resource is required");
+    };
+    let Some(resource) = normalize_person_server_origin(resource_raw) else {
+        return invalid("invalid resource origin");
+    };
+    let audit = qid_core::models::AuditEvent {
+        id: ulid::Ulid::new().to_string(),
+        realm_id: Some(realm.id.clone()),
+        actor: session.user_id.clone(),
+        action: "aauth.person_token_consent.revoked".to_owned(),
+        target_type: "user".to_owned(),
+        target_id: session.user_id.clone(),
+        reason: String::new(),
+        metadata_json: serde_json::json!({
+            "agent_id": agent_id,
+            "resource": resource,
+        }),
+        created_at: now,
+        previous_hash: None,
+        event_hash: None,
+    };
+    match state
+        .repo
+        .revoke_aauth_person_token_consent_grant(
+            &realm_id,
+            &issuer,
+            agent_id,
+            agent_key_thumbprint,
+            &session.user_id,
+            &resource,
+            now,
+            &audit,
+        )
+        .await
+    {
+        Err(_) => problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None),
+        Ok(false) => problem(StatusCode::NOT_FOUND, "not_found", None),
+        Ok(true) => (
+            StatusCode::OK,
+            no_store_headers(),
+            Json(serde_json::json!({
+                "revoked": true,
+                "agent_id": agent_id,
+                "resource": resource,
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod signing_support {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+
+    pub(super) const ISSUER: &str = "https://ps.example.com";
+
+    pub(super) fn components() -> [&'static str; 4] {
+        ["@method", "@authority", "@path", "signature-key"]
+    }
+
+    pub(super) fn ed_keys() -> (serde_json::Value, String) {
+        let generated = qid_crypto::jwk::generate_eddsa("test-ed").unwrap();
+        (
+            serde_json::to_value(&generated.public_jwk).unwrap(),
+            generated.private_pem,
+        )
+    }
+
+    pub(super) fn ec_keys() -> (serde_json::Value, String) {
+        let generated = qid_crypto::jwk::generate_es256("test-ec").unwrap();
+        (
+            serde_json::to_value(&generated.public_jwk).unwrap(),
+            generated.private_pem,
+        )
+    }
+
+    pub(super) fn ed_sign(private_pem: &str, message: &[u8]) -> Vec<u8> {
+        use ed25519_dalek::pkcs8::DecodePrivateKey as _;
+        let signing = ed25519_dalek::SigningKey::from_pkcs8_pem(private_pem).expect("ed test key");
+        use ed25519_dalek::Signer as _;
+        let signature: ed25519_dalek::Signature = signing.sign(message);
+        signature.to_bytes().to_vec()
+    }
+
+    pub(super) fn ec_sign(private_pem: &str, message: &[u8]) -> Vec<u8> {
+        use p256::pkcs8::DecodePrivateKey as _;
+        let signing = p256::ecdsa::SigningKey::from_pkcs8_pem(private_pem).expect("ec test key");
+        use p256::ecdsa::signature::Signer as _;
+        let signature: p256::ecdsa::Signature = signing.sign(message);
+        signature.to_bytes().to_vec()
+    }
+
+    pub(super) fn hwk(public_jwk: &serde_json::Value) -> String {
+        use base64::Engine as _;
+        format!(
+            "hwk={}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(public_jwk).unwrap())
+        )
+    }
+
+    pub(super) fn input(
+        label: &str,
+        components: &[&str],
+        created: u64,
+        alg: Option<&str>,
+    ) -> String {
+        let mut out = format!(
+            "{label}=({})",
+            components
+                .iter()
+                .map(|name| format!("\"{name}\""))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        out.push_str(&format!(";created={created}"));
+        if let Some(alg) = alg {
+            out.push_str(&format!(";alg=\"{alg}\""));
+        }
+        out
+    }
+
+    pub(super) fn sig(label: &str, raw: &[u8]) -> String {
+        use base64::Engine as _;
+        format!(
+            "{label}=:{}:",
+            base64::engine::general_purpose::STANDARD.encode(raw)
+        )
+    }
+
+    /// Hand-rolled signature base from the documented format (independent of
+    /// [`signature_base`): pins the wire encoding the signer must produce.
+    pub(super) fn hand_base(
+        method: &str,
+        authority: &str,
+        path: &str,
+        key: &str,
+        params_text: &str,
+        order: &[&str],
+    ) -> Vec<u8> {
+        let mut lines = Vec::new();
+        for component in order {
+            let value = match *component {
+                "@method" => method.to_ascii_uppercase(),
+                "@authority" => authority.to_ascii_lowercase(),
+                "@path" => path.to_owned(),
+                "signature-key" => key.to_owned(),
+                _ => unreachable!("test covered set"),
+            };
+            lines.push(format!("\"{component}\": {value}"));
+        }
+        lines.push(format!("\"@signature-params\": {params_text}"));
+        lines.join("\n").into_bytes()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn signed_request(
+        method: &str,
+        authority: &str,
+        path: &str,
+        public_jwk: &serde_json::Value,
+        sign: impl Fn(&[u8]) -> Vec<u8>,
+        label: &str,
+        components: &[&str],
+        created: u64,
+        alg: Option<&str>,
+    ) -> AauthSignedRequest {
+        let key = hwk(public_jwk);
+        let signature_input = input(label, components, created, alg);
+        let params_text = signature_input[signature_input.find('(').unwrap()..].to_owned();
+        let base = hand_base(method, authority, path, &key, &params_text, components);
+        AauthSignedRequest {
+            method: method.to_owned(),
+            authority: authority.to_ascii_lowercase(),
+            path: path.to_owned(),
+            signature_key: key,
+            signature_input,
+            signature: sig(label, &sign(&base)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod agent_verify_tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+    use super::signing_support::*;
     use super::*;
     use qid_core::models::{AuditEvent, User};
     use qid_storage::SqlRepository;
     use qid_storage::prelude::{CiamRepository, RealmRepository, UserRepository};
 
-    const ISSUER: &str = "https://ps.example.com";
     const NOW: u64 = 1_700_000_000;
 
     struct Fixture {
@@ -910,122 +1974,6 @@ mod agent_verify_tests {
             .expect("enroll");
     }
 
-    fn ed_keys() -> (serde_json::Value, String) {
-        let generated = qid_crypto::jwk::generate_eddsa("test-ed").unwrap();
-        (
-            serde_json::to_value(&generated.public_jwk).unwrap(),
-            generated.private_pem,
-        )
-    }
-
-    fn ec_keys() -> (serde_json::Value, String) {
-        let generated = qid_crypto::jwk::generate_es256("test-ec").unwrap();
-        (
-            serde_json::to_value(&generated.public_jwk).unwrap(),
-            generated.private_pem,
-        )
-    }
-
-    fn ed_sign(private_pem: &str, message: &[u8]) -> Vec<u8> {
-        use ed25519_dalek::pkcs8::DecodePrivateKey as _;
-        let signing = ed25519_dalek::SigningKey::from_pkcs8_pem(private_pem).expect("ed test key");
-        use ed25519_dalek::Signer as _;
-        let signature: ed25519_dalek::Signature = signing.sign(message);
-        signature.to_bytes().to_vec()
-    }
-
-    fn ec_sign(private_pem: &str, message: &[u8]) -> Vec<u8> {
-        use p256::pkcs8::DecodePrivateKey as _;
-        let signing = p256::ecdsa::SigningKey::from_pkcs8_pem(private_pem).expect("ec test key");
-        use p256::ecdsa::signature::Signer as _;
-        let signature: p256::ecdsa::Signature = signing.sign(message);
-        signature.to_bytes().to_vec()
-    }
-
-    fn hwk(public_jwk: &serde_json::Value) -> String {
-        use base64::Engine as _;
-        format!(
-            "hwk={}",
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(serde_json::to_vec(public_jwk).unwrap())
-        )
-    }
-
-    fn input(label: &str, components: &[&str], created: u64, alg: Option<&str>) -> String {
-        let mut out = format!(
-            "{label}=({})",
-            components
-                .iter()
-                .map(|name| format!("\"{name}\""))
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
-        out.push_str(&format!(";created={created}"));
-        if let Some(alg) = alg {
-            out.push_str(&format!(";alg=\"{alg}\""));
-        }
-        out
-    }
-
-    fn sig(label: &str, raw: &[u8]) -> String {
-        use base64::Engine as _;
-        format!(
-            "{label}=:{}:",
-            base64::engine::general_purpose::STANDARD.encode(raw)
-        )
-    }
-
-    /// Hand-rolled signature base from the documented format (independent of
-    /// [`signature_base`): pins the wire encoding the signer must produce.
-    fn hand_base(
-        method: &str,
-        authority: &str,
-        path: &str,
-        key: &str,
-        params_text: &str,
-        order: &[&str],
-    ) -> Vec<u8> {
-        let mut lines = Vec::new();
-        for component in order {
-            let value = match *component {
-                "@method" => method.to_ascii_uppercase(),
-                "@authority" => authority.to_ascii_lowercase(),
-                "@path" => path.to_owned(),
-                "signature-key" => key.to_owned(),
-                _ => unreachable!("test covered set"),
-            };
-            lines.push(format!("\"{component}\": {value}"));
-        }
-        lines.push(format!("\"@signature-params\": {params_text}"));
-        lines.join("\n").into_bytes()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn signed_request(
-        method: &str,
-        authority: &str,
-        path: &str,
-        public_jwk: &serde_json::Value,
-        sign: impl Fn(&[u8]) -> Vec<u8>,
-        label: &str,
-        components: &[&str],
-        created: u64,
-        alg: Option<&str>,
-    ) -> AauthSignedRequest {
-        let key = hwk(public_jwk);
-        let signature_input = input(label, components, created, alg);
-        let params_text = signature_input[signature_input.find('(').unwrap()..].to_owned();
-        let base = hand_base(method, authority, path, &key, &params_text, components);
-        AauthSignedRequest {
-            method: method.to_owned(),
-            authority: authority.to_ascii_lowercase(),
-            path: path.to_owned(),
-            signature_key: key,
-            signature_input,
-            signature: sig(label, &sign(&base)),
-        }
-    }
-
     async fn verify(
         fixture: &Fixture,
         request: &AauthSignedRequest,
@@ -1033,10 +1981,6 @@ mod agent_verify_tests {
         now: u64,
     ) -> Result<qid_core::aauth::AgentEnrollment, AauthVerifyError> {
         verify_agent_request(&fixture.repo, &fixture.realm, ISSUER, request, replay, now).await
-    }
-
-    fn components() -> [&'static str; 4] {
-        ["@method", "@authority", "@path", "signature-key"]
     }
 
     #[test]
@@ -1753,5 +2697,898 @@ mod agent_verify_tests {
             let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
             assert_eq!(json, serde_json::json!({ "error": error.code() }));
         }
+    }
+}
+
+#[cfg(test)]
+mod person_token_tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::signing_support::*;
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use http_body_util::BodyExt as _;
+    use qid_core::models::{AuditEvent, Session, User};
+    use qid_storage::SqlRepository;
+    use qid_storage::prelude::*;
+    use tower::ServiceExt as _;
+
+    const REALM: &str = "r";
+    const OWNER: &str = "owner";
+    const OTHER: &str = "other";
+    const AGENT: &str = "aauth:alice@example.com";
+    const AGENT_TWO: &str = "aauth:bob@example.com";
+    const RESOURCE: &str = "https://api.example.com";
+    const COOKIE_NAME: &str = "qid-pt-session";
+    const OWNER_SESSION: &str = "sid-owner";
+    const OTHER_SESSION: &str = "sid-other";
+
+    struct ConsentFixture {
+        state: Arc<SharedState<SqlRepository>>,
+        app: axum::Router,
+        public_jwk: serde_json::Value,
+        private_pem: String,
+    }
+
+    fn enrollment_audit(id: &str) -> AuditEvent {
+        AuditEvent {
+            id: id.into(),
+            realm_id: Some(REALM.into()),
+            actor: "admin".into(),
+            action: "aauth.agent_enrollment.put".into(),
+            target_type: "user".into(),
+            target_id: OWNER.into(),
+            reason: String::new(),
+            metadata_json: serde_json::json!({}),
+            created_at: qid_core::util::now_seconds(),
+            previous_hash: None,
+            event_hash: None,
+        }
+    }
+
+    async fn fixture() -> ConsentFixture {
+        let mut config = qid_core::test_helpers::test_config();
+        config.realms[0].id = REALM.to_string();
+        config.realms[0].protocols.aauth.person_server_issuer = Some(ISSUER.to_string());
+        config.realms[0].sessions.browser.cookie_name = COOKIE_NAME.to_string();
+
+        let dir = std::env::temp_dir().join(format!("qid_aauth_consent_{}", ulid::Ulid::new()));
+        std::fs::create_dir(&dir).expect("isolated consent fixture");
+        let repo = SqlRepository::connect(&format!("sqlite:{}", dir.join("c.db").display()))
+            .await
+            .expect("connect consent fixture");
+        repo.migrate().await.expect("migrate consent fixture");
+        repo.create_realm(
+            &"tenant".into(),
+            &REALM.into(),
+            "https://id.example.com",
+            None,
+        )
+        .await
+        .expect("realm");
+        for user in [OWNER, OTHER] {
+            repo.create_user(&User {
+                id: user.into(),
+                realm_id: REALM.into(),
+                email: None,
+                email_verified: false,
+                display_name: None,
+                failed_login_attempts: 0,
+                locked_until: None,
+                org: None,
+            })
+            .await
+            .expect("user");
+        }
+        let now = qid_core::util::now_seconds();
+        for (id, user) in [(OWNER_SESSION, OWNER), (OTHER_SESSION, OTHER)] {
+            repo.create_session(&Session {
+                id: id.into(),
+                realm_id: REALM.into(),
+                user_id: user.into(),
+                auth_time: now,
+                acr: None,
+                amr: vec!["pwd".into()],
+                idle_expires_at: now + 3600,
+                absolute_expires_at: now + 3600,
+                revoked: false,
+                created_at: now,
+                cnf: None,
+            })
+            .await
+            .expect("session");
+        }
+        let (public_jwk, private_pem) = ed_keys();
+        repo.put_aauth_agent_enrollment(
+            &qid_core::aauth::AgentEnrollment {
+                realm_id: REALM.into(),
+                person_server_issuer: ISSUER.into(),
+                agent_id: AGENT.into(),
+                user_id: OWNER.into(),
+                public_key_jwk: public_jwk.clone(),
+                created_at_epoch_seconds: now - 3600,
+                expires_at_epoch_seconds: now + 3600,
+                revoked_at_epoch_seconds: None,
+            },
+            &enrollment_audit("enroll"),
+        )
+        .await
+        .expect("enroll");
+        let repo = Arc::new(repo);
+        let signer = Arc::new(qid_crypto::LocalSigner::from_secret(
+            "test",
+            b"test-secret-for-tests",
+        ));
+        let state = Arc::new(
+            SharedState::new(
+                config,
+                Arc::clone(&repo),
+                signer,
+                serde_json::json!({"keys": []}),
+            )
+            .expect("shared state"),
+        );
+        let app = routes::<SqlRepository>().with_state(Arc::clone(&state));
+        ConsentFixture {
+            state,
+            app,
+            public_jwk,
+            private_pem,
+        }
+    }
+
+    async fn enroll_second_agent(fixture: &ConsentFixture) -> (serde_json::Value, String) {
+        let (public_jwk, private_pem) = ed_keys();
+        let now = qid_core::util::now_seconds();
+        fixture
+            .state
+            .repo
+            .put_aauth_agent_enrollment(
+                &qid_core::aauth::AgentEnrollment {
+                    realm_id: REALM.into(),
+                    person_server_issuer: ISSUER.into(),
+                    agent_id: AGENT_TWO.into(),
+                    user_id: OWNER.into(),
+                    public_key_jwk: public_jwk.clone(),
+                    created_at_epoch_seconds: now - 3600,
+                    expires_at_epoch_seconds: now + 3600,
+                    revoked_at_epoch_seconds: None,
+                },
+                &enrollment_audit("enroll-two"),
+            )
+            .await
+            .expect("enroll second agent");
+        (public_jwk, private_pem)
+    }
+
+    fn signed_headers(
+        method: &str,
+        path: &str,
+        public_jwk: &serde_json::Value,
+        private_pem: &str,
+        created: u64,
+        label: &str,
+    ) -> HeaderMap {
+        let signed = signed_request(
+            method,
+            "ps.example.com",
+            path,
+            public_jwk,
+            |base| ed_sign(private_pem, base),
+            label,
+            &components(),
+            created,
+            Some("EdDSA"),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("ps.example.com"));
+        headers.insert(
+            "signature-key",
+            signed.signature_key.parse().expect("signature-key"),
+        );
+        headers.insert(
+            "signature-input",
+            signed.signature_input.parse().expect("signature-input"),
+        );
+        headers.insert("signature", signed.signature.parse().expect("signature"));
+        headers
+    }
+
+    fn with_session(mut headers: HeaderMap, session_id: &str) -> HeaderMap {
+        headers.insert(
+            "cookie",
+            format!("{COOKIE_NAME}={session_id}")
+                .parse()
+                .expect("cookie"),
+        );
+        headers
+    }
+
+    async fn send(
+        app: axum::Router,
+        method: Method,
+        uri: &str,
+        headers: HeaderMap,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, HeaderMap, serde_json::Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in &headers {
+            builder = builder.header(name, value);
+        }
+        let request = builder
+            .body(body.map_or_else(Body::empty, |json| {
+                Body::from(serde_json::to_vec(&json).expect("json body"))
+            }))
+            .expect("request");
+        let response = app.oneshot(request).await.expect("response");
+        let status = response.status();
+        let response_headers = response.headers().clone();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let json = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("json response")
+        };
+        (status, response_headers, json)
+    }
+
+    fn requirement_code(headers: &HeaderMap) -> String {
+        let value = headers
+            .get("aauth-requirement")
+            .expect("aauth-requirement")
+            .to_str()
+            .expect("ascii");
+        let start = value.find("code=\"").expect("code param") + 6;
+        let rest = &value[start..];
+        let end = rest.find('"').expect("code end");
+        rest[..end].to_owned()
+    }
+
+    fn pending_location_id(headers: &HeaderMap) -> String {
+        headers
+            .get("location")
+            .expect("location")
+            .to_str()
+            .expect("ascii")
+            .strip_prefix("/person-token/pending/")
+            .expect("pending location")
+            .to_owned()
+    }
+
+    async fn open_interaction(
+        fixture: &ConsentFixture,
+        created: u64,
+        label: &str,
+        body: serde_json::Value,
+    ) -> (String, String) {
+        let headers = signed_headers(
+            "POST",
+            PERSON_TOKEN_PATH,
+            &fixture.public_jwk,
+            &fixture.private_pem,
+            created,
+            label,
+        );
+        let (status, headers, json) = send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_PATH,
+            headers,
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+        assert_eq!(
+            headers
+                .get("cache-control")
+                .expect("cache")
+                .to_str()
+                .expect("ascii"),
+            "no-store"
+        );
+        assert_eq!(
+            headers
+                .get("retry-after")
+                .expect("retry")
+                .to_str()
+                .expect("ascii"),
+            "5"
+        );
+        (pending_location_id(&headers), requirement_code(&headers))
+    }
+
+    fn realm_id() -> qid_core::tenant::RealmId {
+        qid_core::tenant::RealmId::from(REALM)
+    }
+
+    #[tokio::test]
+    async fn signed_post_without_grant_opens_interaction() {
+        let fixture = fixture().await;
+        let now = qid_core::util::now_seconds();
+        let (id, code) = open_interaction(
+            &fixture,
+            now,
+            "open",
+            serde_json::json!({
+                "resource": RESOURCE,
+                "capabilities": ["interaction"],
+                "justification": "demo",
+            }),
+        )
+        .await;
+        let stored = fixture
+            .state
+            .repo
+            .aauth_person_token_interaction_by_id(&realm_id(), ISSUER, &id)
+            .await
+            .expect("lookup")
+            .expect("stored interaction");
+        assert_eq!(stored.agent_id, AGENT);
+        assert_eq!(stored.user_id, OWNER);
+        assert_eq!(stored.resource, RESOURCE);
+        // The stored hash must never equal the raw code in either form.
+        assert_ne!(stored.code_hash, code);
+        assert_ne!(stored.code_hash, code.replace('-', ""));
+        assert_eq!(stored.expires_at - stored.created_at, 600);
+    }
+
+    #[tokio::test]
+    async fn interaction_lookup_needs_session_and_binding() {
+        let fixture = fixture().await;
+        let now = qid_core::util::now_seconds();
+        let (_, code) = open_interaction(
+            &fixture,
+            now,
+            "open",
+            serde_json::json!({
+                "resource": RESOURCE,
+                "capabilities": ["interaction"],
+            }),
+        )
+        .await;
+        let uri = format!("{PERSON_TOKEN_INTERACTION_PATH}?code={code}");
+        // Unknown host never reaches the session check.
+        let bare = HeaderMap::new();
+        let (status, _, json) = send(fixture.app.clone(), Method::GET, &uri, bare, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+
+        let host = {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", HeaderValue::from_static("ps.example.com"));
+            headers
+        };
+        let (status, _, json) =
+            send(fixture.app.clone(), Method::GET, &uri, host.clone(), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
+
+        // Wrong user.
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::GET,
+            &uri,
+            with_session(host.clone(), OTHER_SESSION),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::GONE, "{json}");
+        assert_eq!(json["error"], "invalid_code");
+
+        // Bound session, with separator/case folding.
+        let folded = code.replace('-', " ").to_lowercase();
+        let folded_uri = format!(
+            "{PERSON_TOKEN_INTERACTION_PATH}?code={}",
+            folded.replace(' ', "%20")
+        );
+        let (status, headers, json) = send(
+            fixture.app.clone(),
+            Method::GET,
+            &folded_uri,
+            with_session(host, OWNER_SESSION),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["status"], "pending");
+        assert_eq!(json["agent_id"], AGENT);
+        assert_eq!(json["resource"], RESOURCE);
+        assert!(
+            json.get("interaction_id")
+                .and_then(|v| v.as_str())
+                .is_some()
+        );
+        assert!(json.get("code_hash").is_none());
+        assert_eq!(
+            headers
+                .get("cache-control")
+                .expect("cache")
+                .to_str()
+                .expect("ascii"),
+            "no-store"
+        );
+    }
+
+    #[tokio::test]
+    async fn deny_flow_polls_denied_and_rejects_reuse() {
+        let fixture = fixture().await;
+        let now = qid_core::util::now_seconds();
+        let (id, code) = open_interaction(
+            &fixture,
+            now,
+            "open",
+            serde_json::json!({
+                "resource": RESOURCE,
+                "capabilities": ["interaction"],
+            }),
+        )
+        .await;
+        let host = {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", HeaderValue::from_static("ps.example.com"));
+            headers
+        };
+        // A mismatched session cannot decide.
+        let (status, _, _) = send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_INTERACTION_PATH,
+            with_session(host.clone(), OTHER_SESSION),
+            Some(serde_json::json!({"code": code, "decision": "approve"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Deny as the bound user.
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_INTERACTION_PATH,
+            with_session(host.clone(), OWNER_SESSION),
+            Some(serde_json::json!({"code": code, "decision": "deny"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["status"], "denied");
+
+        // The agent poll observes the denial.
+        let poll = format!("/person-token/pending/{id}");
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::GET,
+            &poll,
+            signed_headers(
+                "GET",
+                &poll,
+                &fixture.public_jwk,
+                &fixture.private_pem,
+                now + 1,
+                "poll",
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+        assert_eq!(json["error"], "denied");
+        assert_eq!(json["status"], "denied");
+
+        // Reusing the code is gone.
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_INTERACTION_PATH,
+            with_session(host, OWNER_SESSION),
+            Some(serde_json::json!({"code": code, "decision": "approve"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GONE, "{json}");
+        assert_eq!(json["error"], "invalid_code");
+    }
+
+    #[tokio::test]
+    async fn approve_flow_grants_consent_and_blocks_issuance() {
+        let fixture = fixture().await;
+        let now = qid_core::util::now_seconds();
+        let (id, code) = open_interaction(
+            &fixture,
+            now,
+            "open",
+            serde_json::json!({
+                "resource": RESOURCE,
+                "capabilities": ["interaction", "token"],
+            }),
+        )
+        .await;
+        let host = {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", HeaderValue::from_static("ps.example.com"));
+            headers
+        };
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_INTERACTION_PATH,
+            with_session(host.clone(), OWNER_SESSION),
+            Some(serde_json::json!({"code": code, "decision": "approve"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["status"], "approved");
+        assert!(
+            json.get("grant_expires_at")
+                .and_then(|v| v.as_u64())
+                .is_some()
+        );
+
+        let thumbprint = qid_core::aauth::jwk_thumbprint(&fixture.public_jwk).expect("thumbprint");
+        let grant = fixture
+            .state
+            .repo
+            .aauth_person_token_consent_grant(
+                &realm_id(),
+                ISSUER,
+                AGENT,
+                &thumbprint,
+                OWNER,
+                RESOURCE,
+                now + 2,
+            )
+            .await
+            .expect("grant lookup")
+            .expect("active grant");
+        assert!(grant.is_active_at(now + 2));
+
+        // The agent poll observes approval without any token.
+        let poll = format!("/person-token/pending/{id}");
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::GET,
+            &poll,
+            signed_headers(
+                "GET",
+                &poll,
+                &fixture.public_jwk,
+                &fixture.private_pem,
+                now + 3,
+                "poll",
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["status"], "approved");
+        assert!(json.get("token").is_none());
+
+        // The owner's own grants list the consent.
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::GET,
+            PERSON_TOKEN_CONSENTS_PATH,
+            with_session(host.clone(), OWNER_SESSION),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let consents = json["consents"].as_array().expect("consents");
+        assert_eq!(consents.len(), 1);
+        assert_eq!(consents[0]["agent_id"], AGENT);
+        assert_eq!(consents[0]["active"], true);
+
+        // With an active grant the agent gets 501, not a new interaction.
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_PATH,
+            signed_headers(
+                "POST",
+                PERSON_TOKEN_PATH,
+                &fixture.public_jwk,
+                &fixture.private_pem,
+                now + 4,
+                "again",
+            ),
+            Some(serde_json::json!({
+                "resource": RESOURCE,
+                "capabilities": ["interaction"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{json}");
+        assert_eq!(json["error"], "unsupported");
+
+        // Reusing the code is gone.
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_INTERACTION_PATH,
+            with_session(host, OWNER_SESSION),
+            Some(serde_json::json!({"code": code, "decision": "approve"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GONE, "{json}");
+    }
+
+    #[tokio::test]
+    async fn post_validates_body_host_and_signature() {
+        let fixture = fixture().await;
+        let now = qid_core::util::now_seconds();
+        let sign = |label: &str, created: u64, body: serde_json::Value| {
+            send(
+                fixture.app.clone(),
+                Method::POST,
+                PERSON_TOKEN_PATH,
+                signed_headers(
+                    "POST",
+                    PERSON_TOKEN_PATH,
+                    &fixture.public_jwk,
+                    &fixture.private_pem,
+                    created,
+                    label,
+                ),
+                Some(body),
+            )
+        };
+
+        // Unknown host.
+        let mut foreign = signed_headers(
+            "POST",
+            PERSON_TOKEN_PATH,
+            &fixture.public_jwk,
+            &fixture.private_pem,
+            now,
+            "foreign",
+        );
+        foreign.insert("host", HeaderValue::from_static("other.example.com"));
+        let (status, _, _) = send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_PATH,
+            foreign,
+            Some(serde_json::json!({"resource": RESOURCE, "capabilities": ["interaction"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Unsigned.
+        let mut bare = HeaderMap::new();
+        bare.insert("host", HeaderValue::from_static("ps.example.com"));
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_PATH,
+            bare,
+            Some(serde_json::json!({"resource": RESOURCE, "capabilities": ["interaction"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
+
+        // Missing capabilities and capabilities without interaction.
+        for (index, (label, body)) in [
+            ("no-caps", serde_json::json!({"resource": RESOURCE})),
+            (
+                "other-caps",
+                serde_json::json!({"resource": RESOURCE, "capabilities": ["token"]}),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Distinct `created` values: identical signatures would replay.
+            let (status, _, json) = sign(label, now + 10 + index as u64, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+            assert_eq!(json["error"], "user_unreachable");
+        }
+
+        // Invalid resource and malformed bodies.
+        for (index, (label, body)) in [
+            ("bad-origin", serde_json::json!({"resource": "not-an-origin", "capabilities": ["interaction"]})),
+            ("http-origin", serde_json::json!({"resource": "http://api.example.com", "capabilities": ["interaction"]})),
+            ("unknown-field", serde_json::json!({"resource": RESOURCE, "capabilities": ["interaction"], "extra": 1})),
+            ("subagent", serde_json::json!({"resource": RESOURCE, "capabilities": ["interaction"], "subagent_token": "x"})),
+            ("bad-caps", serde_json::json!({"resource": RESOURCE, "capabilities": "interaction"})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (status, _, json) = sign(label, now + 20 + index as u64, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+            assert_eq!(json["error"], "invalid_request");
+        }
+
+        // Bad decision shape and unknown code on the decision endpoint.
+        let host = {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", HeaderValue::from_static("ps.example.com"));
+            headers
+        };
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_INTERACTION_PATH,
+            with_session(host.clone(), OWNER_SESSION),
+            Some(serde_json::json!({"code": "XXXX-XXXX-XXXX-XXXX", "decision": "maybe"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_INTERACTION_PATH,
+            with_session(host, OWNER_SESSION),
+            Some(serde_json::json!({"code": "XXXX-XXXX-XXXX-XXXX", "decision": "approve"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GONE, "{json}");
+        assert_eq!(json["error"], "invalid_code");
+    }
+
+    #[tokio::test]
+    async fn expired_interaction_reports_expired() {
+        let fixture = fixture().await;
+        let now = qid_core::util::now_seconds();
+        let (grouped, normalized) = generate_interaction_code();
+        let _ = grouped;
+        let thumbprint = qid_core::aauth::jwk_thumbprint(&fixture.public_jwk).expect("thumbprint");
+        fixture
+            .state
+            .repo
+            .put_aauth_person_token_interaction(&qid_core::aauth::PersonTokenInteraction {
+                id: ulid::Ulid::new().to_string(),
+                code_hash: interaction_code_hash(&normalized),
+                realm_id: REALM.into(),
+                person_server_issuer: ISSUER.into(),
+                agent_id: AGENT.into(),
+                agent_key_thumbprint: thumbprint,
+                user_id: OWNER.into(),
+                resource: "https://expired.example.com".into(),
+                status: qid_core::aauth::PersonTokenInteractionStatus::Pending,
+                created_at: now - 700,
+                expires_at: now - 100,
+                decided_at: None,
+            })
+            .await
+            .expect("store expired interaction");
+        let host = {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", HeaderValue::from_static("ps.example.com"));
+            headers
+        };
+        let uri = format!(
+            "{PERSON_TOKEN_INTERACTION_PATH}?code={}",
+            grouped.replace('-', "%2D")
+        );
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::GET,
+            &uri,
+            with_session(host.clone(), OWNER_SESSION),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT, "{json}");
+        assert_eq!(json["error"], "expired");
+
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_INTERACTION_PATH,
+            with_session(host, OWNER_SESSION),
+            Some(serde_json::json!({"code": grouped, "decision": "approve"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert_eq!(json["error"], "interaction_unavailable");
+    }
+
+    #[tokio::test]
+    async fn revoke_own_consent_then_agent_gets_new_interaction() {
+        let fixture = fixture().await;
+        let now = qid_core::util::now_seconds();
+        let (_, code) = open_interaction(
+            &fixture,
+            now,
+            "open",
+            serde_json::json!({
+                "resource": RESOURCE,
+                "capabilities": ["interaction"],
+            }),
+        )
+        .await;
+        let host = {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", HeaderValue::from_static("ps.example.com"));
+            headers
+        };
+        let (status, _, _) = send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_INTERACTION_PATH,
+            with_session(host.clone(), OWNER_SESSION),
+            Some(serde_json::json!({"code": code, "decision": "approve"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let thumbprint = qid_core::aauth::jwk_thumbprint(&fixture.public_jwk).expect("thumbprint");
+        let revoke = serde_json::json!({
+            "agent_id": AGENT,
+            "agent_key_thumbprint": thumbprint,
+            "resource": RESOURCE,
+        });
+        // Unknown grant.
+        let (status, _, _) = send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_CONSENT_REVOKE_PATH,
+            with_session(host.clone(), OTHER_SESSION),
+            Some(serde_json::json!({
+                "agent_id": AGENT,
+                "agent_key_thumbprint": thumbprint,
+                "resource": RESOURCE,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_CONSENT_REVOKE_PATH,
+            with_session(host.clone(), OWNER_SESSION),
+            Some(revoke),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["revoked"], true);
+
+        // The revoked grant no longer blocks the agent: a new interaction opens.
+        let (status, headers, _) = send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_PATH,
+            signed_headers(
+                "POST",
+                PERSON_TOKEN_PATH,
+                &fixture.public_jwk,
+                &fixture.private_pem,
+                now + 5,
+                "reopen",
+            ),
+            Some(serde_json::json!({
+                "resource": RESOURCE,
+                "capabilities": ["interaction"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(headers.get("aauth-requirement").is_some());
+    }
+
+    #[tokio::test]
+    async fn wrong_agent_poll_is_not_found() {
+        let fixture = fixture().await;
+        let now = qid_core::util::now_seconds();
+        let (id, _) = open_interaction(
+            &fixture,
+            now,
+            "open",
+            serde_json::json!({
+                "resource": RESOURCE,
+                "capabilities": ["interaction"],
+            }),
+        )
+        .await;
+        let (other_jwk, other_private) = enroll_second_agent(&fixture).await;
+        let poll = format!("/person-token/pending/{id}");
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::GET,
+            &poll,
+            signed_headers("GET", &poll, &other_jwk, &other_private, now + 1, "poll"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
     }
 }

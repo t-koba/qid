@@ -1273,7 +1273,9 @@ pub trait CiamRepository: Send + Sync + 'static {
     /// pass. When no pending rows remain it re-runs the indexed lookup once,
     /// so a concurrent backfill that thumbprinted the match between the
     /// first lookup and the legacy page cannot turn a hit into a miss.
-    /// The file backend derives the same lookup on load.
+    /// The file backend derives the same lookup on load, excluding rows
+    /// that fail current enrollment validation: such legacy rows stay
+    /// persisted and listable/revocable but never authenticate.
     async fn aauth_agent_enrollment_by_thumbprint(
         &self,
         realm: &qid_core::tenant::RealmId,

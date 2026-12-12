@@ -855,6 +855,10 @@ impl CiamRepository for FileRepository {
         .map(|_| ())
     }
 
+    // Admin-visible binding read: returns legacy rows failing current
+    // validation too (revocation resolves the bound user through this), like
+    // the SQL backend's row read. Authentication must use the thumbprint
+    // lookup, which excludes such rows.
     async fn aauth_agent_enrollment(
         &self,
         realm: &RealmId,
@@ -880,6 +884,9 @@ impl CiamRepository for FileRepository {
         issuer: &str,
         thumbprint: &str,
     ) -> QidResult<Option<AgentEnrollment>> {
+        // Auth-facing: legacy rows failing current `validate()` are never
+        // returned here even if indexed (the index itself already excludes
+        // them); they stay listable/revocable via the admin paths below.
         let store = self.store.read().await;
         let key = super::aauth::thumbprint_key(&realm.0, issuer, thumbprint);
         Ok(store
@@ -890,10 +897,14 @@ impl CiamRepository for FileRepository {
                 enrollment.realm_id == realm.0
                     && enrollment.person_server_issuer == issuer
                     && store.aauth_enrollment_user_matches(enrollment)
+                    && enrollment.validate().is_ok()
             })
             .cloned())
     }
 
+    // Admin-visible listing: includes legacy rows failing current
+    // validation so operators can see and revoke them. Never use this for
+    // authentication; use the thumbprint lookup instead.
     async fn list_aauth_agent_enrollments(
         &self,
         realm: &RealmId,
@@ -997,6 +1008,8 @@ impl CiamRepository for FileRepository {
             &interaction.person_server_issuer,
             &interaction.agent_id,
         );
+        // Auth-facing gate: legacy enrollments failing current validation
+        // can never back a new interaction, even with matching key material.
         let matches_enrollment = store
             .aauth_agent_enrollments
             .get(&enrollment_key)
@@ -1005,6 +1018,7 @@ impl CiamRepository for FileRepository {
                     && enrollment.person_server_issuer == interaction.person_server_issuer
                     && enrollment.agent_id == interaction.agent_id
                     && enrollment.user_id == interaction.user_id
+                    && enrollment.validate().is_ok()
             })
             .is_some_and(|enrollment| {
                 enrollment_thumbprint(enrollment).as_deref()
@@ -1188,6 +1202,8 @@ impl CiamRepository for FileRepository {
             &existing.person_server_issuer,
             &existing.agent_id,
         );
+        // Auth-facing gate: a legacy enrollment can never approve a
+        // pending interaction; the request stays unavailable.
         let usable = store
             .aauth_agent_enrollments
             .get(&enrollment_key)
@@ -1196,6 +1212,7 @@ impl CiamRepository for FileRepository {
                     && enrollment.person_server_issuer == existing.person_server_issuer
                     && enrollment.agent_id == existing.agent_id
                     && enrollment.user_id == existing.user_id
+                    && enrollment.validate().is_ok()
             })
             .is_some_and(|enrollment| {
                 enrollment_thumbprint(enrollment).as_deref()

@@ -259,6 +259,11 @@ struct Store {
     ciam_attestations: HashMap<String, qid_core::identity_assurance::Attestation>,
     #[serde(skip)]
     attestation_expiries: BTreeSet<(u64, String)>,
+    // Single persisted map for agent enrollments, including legacy rows
+    // that fail current `AgentEnrollment::validate()`. Legacy rows are
+    // preserved across saves and stay listable/revocable, but derived
+    // auth state (thumbprint index) and auth-facing reads only admit rows
+    // passing current validation; new writes stay strict via `put`.
     #[serde(default)]
     aauth_agent_enrollments: HashMap<String, qid_core::aauth::AgentEnrollment>,
     // Derived on load and maintained with the rows under the store lock.
@@ -432,6 +437,21 @@ impl FileRepository {
                 })?;
         }
         let process_lock = acquire_process_lock(&p)?;
+        // The exclusive process lock is held, so no live writer can be
+        // staging: an abandoned `<store>.tmp` from a crashed save is never
+        // read or published, only unlinked. Anything other than absence
+        // (e.g. a directory at the stage path) fails closed naming only the path.
+        let stage_path = p.with_added_extension("tmp");
+        if let Err(e) = std::fs::remove_file(&stage_path)
+            && e.kind() != ErrorKind::NotFound
+        {
+            return Err(QidError::Internal {
+                message: format!(
+                    "failed to remove abandoned store stage file '{}': {e}",
+                    stage_path.display()
+                ),
+            });
+        }
         let mut store: Store = match tokio::fs::read_to_string(&p).await {
             Ok(content) => serde_json::from_str(&content).map_err(|e| QidError::Internal {
                 message: format!("failed to parse store file: {e}"),
@@ -460,6 +480,12 @@ impl FileRepository {
                 .attestation_expiries
                 .insert((a.expires_at_epoch_seconds, user.clone()));
         }
+        // Owner/key mismatches are structural corruption and fail closed.
+        // Rows failing current `validate()` are legacy enrollments written
+        // under older rules: they stay in `aauth_agent_enrollments` so a
+        // later flush preserves them, keep their expiry for cleanup, but
+        // are excluded from the auth-facing thumbprint index and reads
+        // (they remain listable/revocable via the admin paths).
         for (key, enrollment) in &store.aauth_agent_enrollments {
             if key
                 != &aauth::enrollment_key(
@@ -468,7 +494,6 @@ impl FileRepository {
                     &enrollment.agent_id,
                 )
                 || !store.aauth_enrollment_user_matches(enrollment)
-                || enrollment.validate().is_err()
             {
                 return Err(QidError::Internal {
                     message: "invalid stored aauth enrollment or owner".into(),

@@ -1815,3 +1815,47 @@ async fn scim_batch_respects_interval_flush_mode() {
     repo.flush().await.unwrap();
     assert_ne!(tokio::fs::read(&file.0).await.unwrap(), before);
 }
+
+#[tokio::test]
+async fn abandoned_stage_file_is_removed_on_open_without_publish() {
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("kept", "h", Some(200)))
+        .await
+        .unwrap();
+    drop(repo);
+    // Crash residue: garbage bytes at the derived stage path, never valid store JSON.
+    let stage = file.0.with_added_extension("tmp");
+    std::fs::write(&stage, b"garbage-not-json").unwrap();
+    // Reopen holds the exclusive lock first, then unlinks the stage without reading it.
+    let repo = file.reopen().await;
+    assert_family(&repo, "kept", "h", Some(200)).await;
+    assert!(!stage.exists(), "abandoned stage must be gone");
+    // A new save succeeds and persists through another reopen.
+    repo.create_token_family(&family("next", "h2", None))
+        .await
+        .unwrap();
+    assert!(!stage.exists());
+    drop(repo);
+    let reopened = file.reopen().await;
+    assert_family(&reopened, "kept", "h", Some(200)).await;
+    assert_family(&reopened, "next", "h2", None).await;
+    assert!(!stage.exists());
+    drop(reopened);
+    // A directory at the stage path cannot be unlinked as a file: open fails
+    // naming the path and never touches the committed store.
+    std::fs::create_dir(&stage).unwrap();
+    let error = FileRepository::new(file.0.to_str().unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, QidError::Internal { .. }),
+        "expected internal error, got {error:?}"
+    );
+    assert!(
+        error.to_string().contains(&stage.display().to_string()),
+        "error must name the stage path: {error}"
+    );
+    std::fs::remove_dir(&stage).unwrap();
+    let repo = file.reopen().await;
+    assert_family(&repo, "kept", "h", Some(200)).await;
+}

@@ -49,12 +49,13 @@ fn matches_string(selector: &Value, actual: &str) -> bool {
     }
 }
 
-fn matches_age(selector: &Value, age: u64) -> bool {
+fn matches_age(selector: &Value, age: u64, consented: bool) -> bool {
     match selector {
         Value::Null => true,
         Value::Object(fields) => {
             fields.is_empty()
-                || (fields.len() == 1
+                || (consented
+                    && fields.len() == 1
                     && fields
                         .get("max_age")
                         .and_then(Value::as_u64)
@@ -77,7 +78,7 @@ fn rfc3339(seconds: u64) -> Option<String> {
 /// verification `time` supports `max_age` in seconds. Unsupported verification constraints
 /// (including evidence) suppress the envelope; unmatched claims are omitted individually.
 /// Consent `verified_claims` releases the framework; `verified_claims.time` is reserved
-/// for the timestamp, and other fields each require `verified_claims.<name>`.
+/// for the timestamp (including any age comparison), and other fields each require `verified_claims.<name>`.
 pub fn project(
     request: &Value,
     snapshot: &Attestation<'_>,
@@ -95,13 +96,6 @@ pub fn project(
         || now >= snapshot.expires_at_epoch_seconds
         || framework.trim().is_empty()
         || !release.allowed_frameworks.contains(&framework)
-        || !verification
-            .iter()
-            .all(|(name, selector)| match name.as_str() {
-                "trust_framework" => matches_string(selector, framework),
-                "time" => matches_age(selector, age),
-                _ => false,
-            })
     {
         return None;
     }
@@ -119,11 +113,20 @@ pub fn project(
         })
         .flat_map(|g| g.granted_claims.iter().map(String::as_str))
         .collect();
-    if !permissions.contains("verified_claims") {
+    let disclose_time = permissions.contains("verified_claims.time");
+    if !permissions.contains("verified_claims")
+        || !verification
+            .iter()
+            .all(|(name, selector)| match name.as_str() {
+                "trust_framework" => matches_string(selector, framework),
+                "time" => matches_age(selector, age, disclose_time),
+                _ => false,
+            })
+    {
         return None;
     }
     let mut proof = json!({"trust_framework": framework});
-    if verification.contains_key("time") && permissions.contains("verified_claims.time") {
+    if verification.contains_key("time") && disclose_time {
         proof["time"] = Value::String(rfc3339(snapshot.verified_at_epoch_seconds)?);
     }
     let mut claims = Map::new();
@@ -201,7 +204,7 @@ mod tests {
                 "verified_claims.other",
             ]),
         ];
-        let request = json!({"verification":{"trust_framework":{"values":["other","tf"]},"time":{"max_age":10}},
+        let mut request = json!({"verification":{"trust_framework":{"values":["other","tf"]},"time":{"max_age":10}},
             "claims":{"given_name":{"values":["GIVEN_NAME"]},"family_name":{"value":"wrong"},"other":null,"time":null}});
         assert_eq!(
             project(&request, &snapshot, &release(&grants)),
@@ -209,6 +212,11 @@ mod tests {
                 json!({"verification":{"trust_framework":"tf","time":"1970-01-01T00:01:40Z"},"claims":{"given_name":"GIVEN_NAME"}})
             )
         );
+        assert!(project(&request, &snapshot, &release(&grants[..1])).is_none());
+        request["verification"]["time"] = json!({"max_age":9});
+        assert!(project(&request, &snapshot, &release(&grants)).is_none());
+        assert!(project(&request, &snapshot, &release(&grants[..1])).is_none());
+        request["verification"]["time"] = Value::Null;
         let proof = json!({"verification":{"trust_framework":"tf"},"claims":{}});
         assert_eq!(
             project(&request, &snapshot, &release(&grants[..1])),
@@ -239,13 +247,12 @@ mod tests {
     fn verification_failures_suppress_even_with_framework_consent() {
         let claims = BTreeMap::new();
         let snapshot = snapshot(&claims);
-        let grants = [grant(&["verified_claims"])];
+        let grants = [grant(&["verified_claims", "verified_claims.time"])];
         let release = release(&grants);
         for request in [
             json!({"verification":{}}),
             json!({"verification":{},"claims":null}),
             json!({"verification":{"evidence":null},"claims":{}}),
-            json!({"verification":{"time":{"max_age":9}},"claims":{}}),
             json!({"verification":{"time":{"max_age":-1}},"claims":{}}),
             json!({"verification":{"trust_framework":{"value":"TF"}},"claims":{}}),
             json!({"verification":{"trust_framework":{"values":["tf",null]}},"claims":{}}),

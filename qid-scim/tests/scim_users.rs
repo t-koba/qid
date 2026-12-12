@@ -1933,7 +1933,7 @@ async fn scim_collection_query_validation_returns_scim_errors() {
     .to_string();
     assert_scim_bad_request(
         post_search(&app, "Groups/.search", invalid_group_search).await,
-        Some("Group sortBy must be displayName or externalId"),
+        Some("Group sortBy must be id, displayName or externalId"),
     )
     .await;
 }

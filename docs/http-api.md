@@ -537,12 +537,14 @@ or a JSON `cursor` in the body, and mismatched values return HTTP 400.
 
 Supported subset:
 
-- `filter` is absent, exactly `id eq "<string>"`, exactly
-  `externalId eq "<string>"`, or exactly `meta.resourceType eq "<string>"`
-  (attribute name and `eq` case-insensitive, value must be a quoted string,
-  comparison case-exact). The same ID in different types remains distinct; an
-  external ID may match multiple Users, Groups, or Devices. Resources without
-  `externalId`, including EventSubscriptions, do not match. The type value must
+- `filter` is optional. Use `eq` on `id`, `externalId`, or `meta.resourceType`.
+  A type comparison may also be joined with one ID or external ID comparison
+  using `and` in either order, e.g. `meta.resourceType eq "Group" and externalId eq "team-1"`.
+  Paths and operators are case-insensitive; values are quoted, case-exact strings.
+  Both predicates apply before counting and paging. The same ID in different
+  types remains distinct; an external ID may match multiple Users, Groups, or
+  Devices. Resources without `externalId`, including EventSubscriptions, do not
+  match external ID filters. The type value must
   be one canonical `meta.resourceType` (`User`, `Group`, `Device`, or
   `EventSubscription`, case-sensitive); any other quoted string matches nothing.
   Every other or malformed filter returns HTTP 400 and is never ignored.

@@ -1168,76 +1168,15 @@ impl ScimRepository for FileRepository {
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimResource>)> {
-        // One read guard is the same-view snapshot.
         let store = self.store.read().await;
-        let realm = realm_id.as_str();
-        if let Some(ScimResourceFilter::ExternalId(target)) = filter {
-            let ids = [
-                store.scim_users.exact_external_id_ids(realm, target),
-                store.scim_groups.exact_external_id_ids(realm, target),
-                store.scim_devices.exact_external_id_ids(realm, target),
-                None,
-            ];
-            return Ok(indexed_resource_page(
-                &store, ids, sort, offset, None, limit,
-            ));
-        }
-        if let Some(ScimResourceFilter::ResourceType(target)) = filter {
-            let Some(ids) = resource_type_selection(&store, realm, target) else {
-                return Ok((0, Vec::new()));
-            };
-            return Ok(indexed_resource_page(
-                &store, ids, sort, offset, None, limit,
-            ));
-        }
-        if let Some(ScimResourceFilter::Id(target)) = filter {
-            let user_hit = store
-                .scim_users
-                .by_realm_ids
-                .get(realm)
-                .is_some_and(|ids| ids.contains(target));
-            let group_hit = store
-                .scim_groups
-                .by_realm_ids
-                .get(realm)
-                .is_some_and(|ids| ids.contains(target));
-            let device_hit = store
-                .scim_devices
-                .by_realm
-                .get(realm)
-                .is_some_and(|ids| ids.contains(target));
-            let subscription_hit = store
-                .scim_event_subscriptions
-                .by_realm
-                .get(realm)
-                .is_some_and(|ids| ids.contains(target));
-            let mut ranks = Vec::new();
-            if user_hit {
-                ranks.push(0u8);
-            }
-            if group_hit {
-                ranks.push(1u8);
-            }
-            if device_hit {
-                ranks.push(2u8);
-            }
-            if subscription_hit {
-                ranks.push(3u8);
-            }
-            let total = ranks.len();
-            if limit == 0 || offset >= total {
-                return Ok((total, Vec::new()));
-            }
-            let page = ranks
-                .into_iter()
-                .skip(offset)
-                .take(limit)
-                .filter_map(|rank| resource_from_key(&store, rank, target))
-                .collect();
-            return Ok((total, page));
-        }
         Ok(global_resource_page(
-            &store, realm, sort, offset, None, limit,
+            &store,
+            realm_id.as_str(),
+            sort,
+            filter,
+            offset,
+            None,
+            limit,
         ))
     }
 
@@ -1254,61 +1193,12 @@ impl ScimRepository for FileRepository {
                 message: "invalid cross-resource cursor key".into(),
             });
         }
-        if let Some(ScimResourceFilter::ExternalId(target)) = filter {
-            let store = self.store.read().await;
-            let realm = realm_id.as_str();
-            let ids = [
-                store.scim_users.exact_external_id_ids(realm, target),
-                store.scim_groups.exact_external_id_ids(realm, target),
-                store.scim_devices.exact_external_id_ids(realm, target),
-                None,
-            ];
-            return Ok(indexed_resource_page(
-                &store,
-                ids,
-                sort,
-                0,
-                Some(after),
-                limit,
-            ));
-        }
-        if let Some(ScimResourceFilter::ResourceType(target)) = filter {
-            let store = self.store.read().await;
-            let realm = realm_id.as_str();
-            let Some(ids) = resource_type_selection(&store, realm, target) else {
-                return Ok((0, Vec::new()));
-            };
-            return Ok(indexed_resource_page(
-                &store,
-                ids,
-                sort,
-                0,
-                Some(after),
-                limit,
-            ));
-        }
-        if let Some(ScimResourceFilter::Id(target)) = filter {
-            // Exact-ID Search can match at most one row per type; fetch this
-            // bounded set once and apply the cursor tuple locally.
-            let exact_id = ScimResourceFilter::Id(target.clone());
-            let (total, resources) = self
-                .query_scim_resources_page(realm_id, sort, Some(&exact_id), 0, 4)
-                .await?;
-            let page = resources
-                .into_iter()
-                .filter(|resource| sort.follows(resource, after))
-                .take(limit)
-                .collect();
-            return Ok((total, page));
-        }
-
-        // A single read guard keeps count and keyset page in the same view.
         let store = self.store.read().await;
-        let realm = realm_id.as_str();
         Ok(global_resource_page(
             &store,
-            realm,
+            realm_id.as_str(),
             sort,
+            filter,
             0,
             Some(after),
             limit,
@@ -1320,16 +1210,47 @@ fn global_resource_page(
     store: &super::Store,
     realm: &str,
     sort: ScimResourceSort,
+    filter: Option<&ScimResourceFilter>,
     offset: usize,
     after: Option<&ScimResourceCursor>,
     limit: usize,
 ) -> (usize, Vec<ScimResource>) {
-    let ids = [
-        store.scim_users.by_realm_ids.get(realm),
-        store.scim_groups.by_realm_ids.get(realm),
-        store.scim_devices.by_realm.get(realm),
-        store.scim_event_subscriptions.by_realm.get(realm),
-    ];
+    let ids = if let Some(lookup) = filter.and_then(ScimResourceFilter::external_lookup) {
+        std::array::from_fn(|rank| match rank {
+            _ if !lookup.includes(rank as u8) => None,
+            0 => store.scim_users.exact_external_id_ids(realm, lookup.value),
+            1 => store.scim_groups.exact_external_id_ids(realm, lookup.value),
+            2 => store
+                .scim_devices
+                .exact_external_id_ids(realm, lookup.value),
+            _ => None,
+        })
+    } else if let Some(ScimResourceFilter::ResourceType(target)) = filter {
+        resource_type_selection(store, realm, target).unwrap_or_default()
+    } else {
+        [
+            store.scim_users.by_realm_ids.get(realm),
+            store.scim_groups.by_realm_ids.get(realm),
+            store.scim_devices.by_realm.get(realm),
+            store.scim_event_subscriptions.by_realm.get(realm),
+        ]
+    };
+    if let Some(lookup) = filter.and_then(ScimResourceFilter::id_lookup) {
+        // At most one hit per type; equal IDs always sort by ascending rank.
+        let hits = [0u8, 1, 2, 3].map(|rank| {
+            (lookup.includes(rank) && ids[usize::from(rank)]?.contains(lookup.value))
+                .then_some(rank)
+        });
+        let ranks = hits.into_iter().flatten();
+        let total = ranks.clone().count();
+        let page = ranks
+            .filter(|&rank| sort.follows(rank, lookup.value, after))
+            .skip(offset)
+            .take(limit)
+            .filter_map(|rank| resource_from_key(store, rank, lookup.value))
+            .collect();
+        return (total, page);
+    }
     if sort == ScimResourceSort::TypeThenId && after.is_none() {
         let counts = ids.map(|set| set.map_or(0, BTreeSet::len));
         let mut page = Vec::new();

@@ -800,9 +800,55 @@ pub enum ScimResourceFilter {
     /// `Device`, or `EventSubscription`, case-sensitive). Any other quoted
     /// string matches nothing.
     ResourceType(String),
+    /// Restrict an exact ID lookup to a canonical resource type.
+    TypedId { resource_type: String, id: String },
+    /// Restrict an exact external ID lookup to a canonical resource type.
+    TypedExternalId {
+        resource_type: String,
+        external_id: String,
+    },
+}
+
+pub(crate) struct ScimLookup<'a> {
+    pub value: &'a str,
+    resource_type: Option<&'a str>,
+}
+
+impl ScimLookup<'_> {
+    pub fn includes(&self, rank: u8) -> bool {
+        self.resource_type
+            .is_none_or(|name| ScimResourceFilter::resource_type_rank_for(name) == Some(rank))
+    }
 }
 
 impl ScimResourceFilter {
+    pub(crate) fn id_lookup(&self) -> Option<ScimLookup<'_>> {
+        let (value, resource_type) = match self {
+            Self::Id(id) => (id, None),
+            Self::TypedId { resource_type, id } => (id, Some(resource_type.as_str())),
+            _ => return None,
+        };
+        Some(ScimLookup {
+            value,
+            resource_type,
+        })
+    }
+
+    pub(crate) fn external_lookup(&self) -> Option<ScimLookup<'_>> {
+        let (value, resource_type) = match self {
+            Self::ExternalId(id) => (id, None),
+            Self::TypedExternalId {
+                resource_type,
+                external_id,
+            } => (external_id, Some(resource_type.as_str())),
+            _ => return None,
+        };
+        Some(ScimLookup {
+            value,
+            resource_type,
+        })
+    }
+
     /// Deterministic type rank for a canonical `meta.resourceType` value.
     pub(crate) fn resource_type_rank_for(value: &str) -> Option<u8> {
         match value {
@@ -854,12 +900,11 @@ impl ScimResourceSort {
         }
     }
 
-    pub(crate) fn follows(self, resource: &ScimResource, after: &ScimResourceCursor) -> bool {
-        self.compare(
-            (resource.resource_type_rank(), resource.id()),
-            (after.type_rank, &after.id),
-        )
-        .is_gt()
+    pub(crate) fn follows(self, rank: u8, id: &str, after: Option<&ScimResourceCursor>) -> bool {
+        after.is_none_or(|cursor| {
+            self.compare((rank, id), (cursor.type_rank, &cursor.id))
+                .is_gt()
+        })
     }
 
     /// Per-type seek in traversal direction. None skips an exhausted type.

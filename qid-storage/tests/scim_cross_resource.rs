@@ -873,6 +873,81 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
         assert_keyset_pages(repo, &realm_a, sort, None).await;
     }
     assert_mutation_safe_keyset(repo, &realm_a, prefix).await;
+
+    let typed_id = ScimResourceFilter::TypedId {
+        resource_type: "EventSubscription".into(),
+        id: tie.clone(),
+    };
+    let (total, page) = repo
+        .query_scim_resources_page(&realm_a, descending, Some(&typed_id), 0, 1)
+        .await
+        .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(kind_rank(&page[0]), 3);
+    assert_eq!(page[0].id(), tie);
+    assert_keyset_pages(repo, &realm_a, descending, Some(&typed_id)).await;
+
+    let typed_external = |name: &str| ScimResourceFilter::TypedExternalId {
+        resource_type: name.into(),
+        external_id: format!("{prefix}-shared"),
+    };
+    for filter in [
+        typed_external("EventSubscription"),
+        typed_external("group"),
+        ScimResourceFilter::TypedId {
+            resource_type: "Bogus".into(),
+            id: tie,
+        },
+    ] {
+        assert_eq!(
+            repo.query_scim_resources_page(&realm_a, descending, Some(&filter), 0, 1)
+                .await
+                .unwrap(),
+            (0, vec![])
+        );
+    }
+    let filter = typed_external("Group");
+    let mut extra = group(&format!("{prefix}-extra"), &realm_a.0, "extra");
+    extra.external_id = Some(format!("{prefix}-shared"));
+    repo.create_scim_group(&extra).await.unwrap();
+    for sort in SORTS {
+        let (total, page) = repo
+            .query_scim_resources_page(&realm_a, sort, Some(&filter), 0, 2)
+            .await
+            .unwrap();
+        assert_eq!(total, 2);
+        assert!(page.iter().all(|r| kind_rank(r) == 1));
+        let tail = repo
+            .query_scim_resources_page(&realm_a, sort, Some(&filter), 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(tail, (2, vec![page[1].clone()]));
+        assert_eq!(
+            repo.query_scim_resources_page_after(
+                &realm_a,
+                sort,
+                Some(&filter),
+                &resource_cursor(&page[0]),
+                1
+            )
+            .await
+            .unwrap(),
+            tail
+        );
+        if sort == ScimResourceSort::TypeThenId {
+            // Lower-rank anchors require no SQL seek parameter.
+            let before = ScimResourceCursor {
+                type_rank: 0,
+                id: "zzz".into(),
+            };
+            assert_eq!(
+                repo.query_scim_resources_page_after(&realm_a, sort, Some(&filter), &before, 2)
+                    .await
+                    .unwrap(),
+                (2, page)
+            );
+        }
+    }
 }
 
 // Deterministic churn: writers only insert; each read asserts its own

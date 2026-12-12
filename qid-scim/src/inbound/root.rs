@@ -1,7 +1,8 @@
 //! Cross-resource SCIM Search (`POST <base>/.search`).
 //!
 //! Deliberately documented subset: no filter, exact `id eq`, exact
-//! `externalId eq`, or exact `meta.resourceType eq`, no `sortBy`
+//! `externalId eq`, optionally restricted by `meta.resourceType eq`, or
+//! the type alone. No `sortBy`
 //! (type-then-ID) or `sortBy=id` with either global ID direction, bounded
 //! index/cursor pagination bound to the resolved realm, raw filter, and
 //! normalized sort.
@@ -115,6 +116,31 @@ fn parse_root_search_filter(filter_value: Option<&str>) -> QidResult<Option<Scim
     let Some(raw) = filter_value else {
         return Ok(None);
     };
+    use ScimResourceFilter::*;
+    let (left, right) = filter::root_terms(raw)?;
+    let left = parse_root_term(left)?;
+    let Some(right) = right else {
+        return Ok(Some(left));
+    };
+    let combined = match (left, parse_root_term(right)?) {
+        (ResourceType(resource_type), Id(id)) | (Id(id), ResourceType(resource_type)) => {
+            TypedId { resource_type, id }
+        }
+        (ResourceType(resource_type), ExternalId(external_id))
+        | (ExternalId(external_id), ResourceType(resource_type)) => TypedExternalId {
+            resource_type,
+            external_id,
+        },
+        _ => {
+            return Err(QidError::BadRequest {
+                message: "SCIM root conjunction requires resource type and id or externalId".into(),
+            });
+        }
+    };
+    Ok(Some(combined))
+}
+
+fn parse_root_term(raw: &str) -> QidResult<ScimResourceFilter> {
     let parsed = filter::parse_eq_filter(raw, &["id", "externalId", "meta.resourceType"])?;
     let filter = match parsed.value {
         filter::EqFilterValue::String(value) if parsed.attribute.eq_ignore_ascii_case("id") => {
@@ -132,7 +158,7 @@ fn parse_root_search_filter(filter_value: Option<&str>) -> QidResult<Option<Scim
             });
         }
     };
-    Ok(Some(filter))
+    Ok(filter)
 }
 
 fn render_root_resource(

@@ -1327,15 +1327,85 @@ async fn assert_resource_type_search<R: Repository>(repo: Arc<R>) {
         );
     }
 
+    for (filter, rank) in [
+        (r#"meta.resourceType eq "User" and id eq "shared""#, 0),
+        (
+            r#"ID Eq "shared" AnD META.RESOURCETYPE eq "EventSubscription""#,
+            3,
+        ),
+        (
+            r#"EXTERNALID EQ "ext-shared" AND meta.resourceType eq "Device""#,
+            2,
+        ),
+        (
+            r#"meta.resourceType eq "Group" and externalId eq "ext-shared""#,
+            1,
+        ),
+    ] {
+        let body = search_body(serde_json::json!({"filter":filter}));
+        let response = root_post(&app, "", body, Some("corp")).await;
+        assert_eq!(response.status(), StatusCode::OK, "{filter}");
+        let page = response_json(response).await;
+        assert_eq!(page["totalResults"], 1);
+        assert_eq!(resource_key(&page["Resources"][0]), ("shared".into(), rank));
+    }
+    for filter in [
+        r#"meta.resourceType eq "user" and id eq "shared""#,
+        r#"meta.resourceType eq "User" and id eq "SHARED""#,
+        r#"meta.resourceType eq "EventSubscription" and externalId eq "ext-shared""#,
+    ] {
+        let body = search_body(serde_json::json!({"filter":filter}));
+        let response = root_post(&app, "", body, Some("corp")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_json(response).await["totalResults"], 0);
+    }
+
+    for id in ["one", "two"] {
+        repo.create_scim_group(&ScimGroup {
+            id: id.into(),
+            realm_id: "corp".into(),
+            display_name: id.into(),
+            external_id: Some("é \" and or".into()),
+            members_json: serde_json::json!([]),
+        })
+        .await
+        .unwrap();
+    }
+    let filter = r#"externalId eq "é \" and or" and meta.resourceType eq "Group""#;
+    let mut body = search_body(
+        serde_json::json!({"filter":filter, "sortBy":"id", "sortOrder":"descending", "count":1}),
+    );
+    let first = response_json(root_post(&app, "", body.clone(), Some("corp")).await).await;
+    assert_eq!(first["totalResults"], 2);
+    assert_eq!(first["Resources"][0]["id"], "two");
+    body["cursor"] = first["nextCursor"].clone();
+    let second = response_json(root_post(&app, "", body.clone(), Some("corp")).await).await;
+    assert_eq!(second["Resources"][0]["id"], "one");
+    body["filter"] = filter.replace("Group", "Device").into();
+    assert_eq!(
+        root_post(&app, "", body, Some("corp")).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+
     // The narrow grammar still rejects non-equality and mistyped predicates.
     for bad in [
-        serde_json::json!({"schemas": [SEARCH_SCHEMA], "filter": "meta.resourceType eq true"}),
-        serde_json::json!({"schemas": [SEARCH_SCHEMA], "filter": "meta.resourceType ne \"User\""}),
-        serde_json::json!({"schemas": [SEARCH_SCHEMA], "filter": "resourceType eq \"User\""}),
-        serde_json::json!({"schemas": [SEARCH_SCHEMA], "filter": "meta.resourceType pr"}),
-        serde_json::json!({"schemas": [SEARCH_SCHEMA], "filter": "meta.resourceType eq \"User\" and id eq \"a1\""}),
+        r#"meta.resourceType eq true"#,
+        r#"meta.resourceType ne "User""#,
+        r#"resourceType eq "User""#,
+        "meta.resourceType pr",
+        r#"meta.resourceType eq "User" or id eq "a1""#,
+        r#"meta.resourceType eq "User" and id ne "a1""#,
+        r#"meta.resourceType eq "User" and id eq true"#,
+        r#"meta.resourceType eq "User" and meta.resourceType eq "User""#,
+        r#"id eq "a1" and externalId eq "a1""#,
+        r#"meta.resourceType eq "User" and id eq "a1" and id eq "a1""#,
+        &format!(
+            r#"meta.resourceType eq "User" and id eq "{}""#,
+            "x".repeat(2020)
+        ),
     ] {
-        let response = root_post(&app, "", bad, Some("corp")).await;
+        let body = search_body(serde_json::json!({"filter":bad}));
+        let response = root_post(&app, "", body, Some("corp")).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 }

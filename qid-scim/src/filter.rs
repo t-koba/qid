@@ -419,6 +419,20 @@ fn filter_controls(mask: &str) -> impl Iterator<Item = (usize, usize, &'static s
     })
 }
 
+/// Root Search permits at most one conjunction, outside quoted literals.
+pub(crate) fn root_terms(filter: &str) -> QidResult<(&str, Option<&str>)> {
+    check_filter_length(filter)?;
+    let mask = without_quoted_values(filter);
+    let mut controls = filter_controls(&mask);
+    match (controls.next(), controls.next()) {
+        (None, None) => Ok((filter, None)),
+        (Some((start, end, "and")), None) => Ok((&filter[..start], Some(&filter[end..]))),
+        _ => Err(QidError::BadRequest {
+            message: "unsupported SCIM root filter expression".into(),
+        }),
+    }
+}
+
 fn parse_list_filter<T>(
     filter: &str,
     parse_atom: impl Fn(&str) -> QidResult<Option<T>>,

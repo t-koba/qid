@@ -12,7 +12,7 @@ use crate::{
         caseless_equality_key, caseless_sort_key, complex_values, filter_keys, numeric_bounds,
         string_key, substring_keys, value_shape,
     },
-    traits::{AuxScimRow, scim_type_windows},
+    traits::{AuxScimRow, ScimLookup, scim_type_windows},
 };
 
 const SCIM_BACKFILL_BATCH_SIZE: usize = 128;
@@ -966,18 +966,26 @@ impl SqlRepository {
         &self,
         realm_id: &RealmId,
         sort: ScimResourceSort,
-        id: &str,
+        lookup: ScimLookup<'_>,
         offset: usize,
         after: Option<&ScimResourceCursor>,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimResource>)> {
+        let id = lookup.value;
         // One primary-key hit at most per type. All sorts break equal IDs by
         // ascending rank, so these ranks give both the total and the page keys.
         let mut args = FilterArguments::default();
         let predicate = self.scim_exact_predicate("id", id, true, &mut args);
-        let selects = RESOURCE_SOURCES.map(|(table, rank)| {
-            format!("SELECT {rank} FROM {table} WHERE realm_id = $1 AND {predicate}")
-        });
+        let selects: Vec<_> = RESOURCE_SOURCES
+            .into_iter()
+            .filter(|&(_, rank)| lookup.includes(rank))
+            .map(|(table, rank)| {
+                format!("SELECT {rank} FROM {table} WHERE realm_id = $1 AND {predicate}")
+            })
+            .collect();
+        if selects.is_empty() {
+            return Ok((0, Vec::new()));
+        }
         let mut tx = self
             .pool
             .begin_with(match self.database_kind {
@@ -996,12 +1004,7 @@ impl SqlRepository {
         let total = ranks.len();
         let keys = ranks
             .into_iter()
-            .filter(|&rank| {
-                after.is_none_or(|cursor| {
-                    sort.compare((rank as u8, id), (cursor.type_rank, &cursor.id))
-                        .is_gt()
-                })
-            })
+            .filter(|&rank| sort.follows(rank as u8, id, after))
             .skip(offset)
             .take(limit)
             .map(|rank| (id.to_owned(), rank))
@@ -1015,11 +1018,19 @@ impl SqlRepository {
         &self,
         realm_id: &RealmId,
         sort: ScimResourceSort,
-        external_id: &str,
+        lookup: ScimLookup<'_>,
         offset: usize,
         after: Option<&ScimResourceCursor>,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimResource>)> {
+        let external_id = lookup.value;
+        let sources: Vec<_> = RESOURCE_SOURCES
+            .into_iter()
+            .filter(|&(_, rank)| rank != 3 && lookup.includes(rank))
+            .collect();
+        if sources.is_empty() {
+            return Ok((0, Vec::new()));
+        }
         // PostgreSQL text cannot contain NUL, matching the existing per-type
         // externalId equality predicate's no-match behavior for this value.
         if self.database_kind == SqlDatabaseKind::Postgres && external_id.contains('\0') {
@@ -1034,14 +1045,16 @@ impl SqlRepository {
             .await
             .map_err(storage_to_qid_error)?;
         let id_collation = self.scim_id_collation();
-        let sources = [("scim_users", 0u8), ("scim_groups", 1), ("scim_devices", 2)];
 
         let mut count_args = FilterArguments::default();
         let count_predicate =
             self.scim_exact_predicate("external_id", external_id, true, &mut count_args);
-        let count_sources = sources.map(|(table, _)| {
-            format!("SELECT id FROM {table} WHERE realm_id = $1 AND {count_predicate}")
-        });
+        let count_sources: Vec<_> = sources
+            .iter()
+            .map(|(table, _)| {
+                format!("SELECT id FROM {table} WHERE realm_id = $1 AND {count_predicate}")
+            })
+            .collect();
         let (total,): (i64,) = sqlx::query_as_with(
             AssertSqlSafe(format!(
                 "SELECT COUNT(*) FROM ({}) AS scim_external_id_matches",
@@ -1062,10 +1075,12 @@ impl SqlRepository {
         let page_predicate =
             self.scim_exact_predicate("external_id", external_id, true, &mut page_args);
         let mut selects = Vec::with_capacity(sources.len());
+        let mut has_anchor = false;
         for (table, rank) in sources {
             let Some(condition) = resource_condition(sort, rank, after, id_collation, 3) else {
                 continue;
             };
+            has_anchor |= !condition.is_empty();
             selects.push(format!(
                 "SELECT id, {rank} AS resource_type_rank FROM {table} WHERE realm_id = $1 AND {page_predicate}{condition}"
             ));
@@ -1075,19 +1090,19 @@ impl SqlRepository {
             return Ok((total, Vec::new()));
         }
         let order_by = self.resource_order(sort);
-        let limit_parameter = if after.is_some() { 4 } else { 3 };
+        let limit_parameter = if has_anchor { 4 } else { 3 };
         let offset_clause = if after.is_some() {
             String::new()
         } else {
             " OFFSET $4".to_owned()
         };
         let statement = AssertSqlSafe(format!(
-            "SELECT id, resource_type_rank FROM ({}) ORDER BY {order_by} LIMIT ${limit_parameter}{offset_clause}",
+            "SELECT id, resource_type_rank FROM ({}) AS resources ORDER BY {order_by} LIMIT ${limit_parameter}{offset_clause}",
             selects.join(" UNION ALL "),
         ));
         let encode_error = |error| storage_to_qid_error(sqlx::Error::Encode(error));
         let mut args = page_args.bind(realm_id)?;
-        if let Some(cursor) = after {
+        if let Some(cursor) = after.filter(|_| has_anchor) {
             args.add(cursor.id.as_str()).map_err(encode_error)?;
         }
         args.add(page_bound(limit)).map_err(encode_error)?;
@@ -2139,7 +2154,7 @@ impl ScimRepository for SqlRepository {
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimResource>)> {
-        if let Some(ScimResourceFilter::ExternalId(external_id)) = filter {
+        if let Some(external_id) = filter.and_then(ScimResourceFilter::external_lookup) {
             return self
                 .query_scim_external_id_page(realm_id, sort, external_id, offset, None, limit)
                 .await;
@@ -2149,7 +2164,7 @@ impl ScimRepository for SqlRepository {
                 .query_scim_resource_type_page(realm_id, sort, resource_type, offset, None, limit)
                 .await;
         }
-        if let Some(ScimResourceFilter::Id(id)) = filter {
+        if let Some(id) = filter.and_then(ScimResourceFilter::id_lookup) {
             return self
                 .query_scim_id_page(realm_id, sort, id, offset, None, limit)
                 .await;
@@ -2236,7 +2251,7 @@ impl ScimRepository for SqlRepository {
                 message: "invalid cross-resource cursor key".into(),
             });
         }
-        if let Some(ScimResourceFilter::ExternalId(external_id)) = filter {
+        if let Some(external_id) = filter.and_then(ScimResourceFilter::external_lookup) {
             return self
                 .query_scim_external_id_page(realm_id, sort, external_id, 0, Some(after), limit)
                 .await;
@@ -2246,7 +2261,7 @@ impl ScimRepository for SqlRepository {
                 .query_scim_resource_type_page(realm_id, sort, resource_type, 0, Some(after), limit)
                 .await;
         }
-        if let Some(ScimResourceFilter::Id(id)) = filter {
+        if let Some(id) = filter.and_then(ScimResourceFilter::id_lookup) {
             return self
                 .query_scim_id_page(realm_id, sort, id, 0, Some(after), limit)
                 .await;

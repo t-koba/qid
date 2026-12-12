@@ -309,9 +309,9 @@ pub(crate) fn validate_code_selectors(code: &AuthorizationCode) -> QidResult<()>
 pub(crate) fn validate_family_selector(family: &TokenFamily) -> QidResult<()> {
     if family.userinfo_verified_claims.is_some()
         && (family.revoked
-            || !family
+            || family
                 .refresh_expires_at
-                .is_some_and(|t| i64::try_from(t).is_ok()))
+                .is_none_or(|t| i64::try_from(t).is_err()))
     {
         return Err(QidError::Storage {
             message: "selector requires an unrevoked family with a finite deadline".into(),

@@ -1162,7 +1162,7 @@ async fn assert_auxiliary_cursor_contract<R: Repository>(repo: std::sync::Arc<R>
             id: id.to_string(),
             realm_id: realm.to_string(),
             active: true,
-            external_id: None,
+            external_id: (id != "dev-002").then(|| "Ref".into()),
             display_name: Some(format!("device {id}")),
             mud_url: None,
             manufacturer: Some("Lab".into()),
@@ -1192,6 +1192,51 @@ async fn assert_auxiliary_cursor_contract<R: Repository>(repo: std::sync::Arc<R>
         .unwrap();
     }
     let app = test_app(repo.clone());
+    let unsupported = realm_request(
+        &app,
+        Method::GET,
+        "EventSubscriptions?filter=externalId+eq+%22Ref%22",
+        "corp",
+        json!({}),
+    )
+    .await;
+    assert_scim_bad_request(unsupported, None).await;
+    let devices = "/scim/v2/Devices?realm=corp&count=1&attributes=displayName";
+    let filtered = format!("{devices}&filter=externalId+eq+%22Ref%22");
+    let first = get_json(&app, &format!("{filtered}&cursor="), None).await;
+    assert_eq!(first["totalResults"], 2);
+    assert_eq!(first["Resources"][0]["id"], "dev-001");
+    assert!(first["Resources"][0].get("externalId").is_none());
+    let cursor = first["nextCursor"].as_str().unwrap();
+    let next = get_json(&app, &format!("{filtered}&cursor={cursor}"), None).await;
+    assert_eq!(next["Resources"][0]["id"], "dev-003");
+    assert!(next.get("nextCursor").is_none());
+    for changed in [
+        filtered.replace("Ref", "ref"),
+        filtered.replace("displayName", "meta"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("{changed}&cursor={cursor}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response_json(response).await["scimType"], "invalidCursor");
+    }
+    let qualified =
+        format!("{devices}&filter={CORE_DEVICE_SCHEMA}:EXTERNALID+EQ+%22Ref%22&startIndex=2");
+    assert_eq!(
+        get_json(&app, &qualified, None).await["Resources"],
+        next["Resources"]
+    );
+    assert_eq!(
+        get_json(&app, &filtered.replace("Ref", "ref"), None).await["totalResults"],
+        0
+    );
     for (resource, first_id, second_id, third_id) in [
         ("Devices", "dev-001", "dev-002", "dev-003"),
         ("EventSubscriptions", "sub-001", "sub-002", "sub-003"),
@@ -1216,6 +1261,16 @@ async fn assert_auxiliary_cursor_contract<R: Repository>(repo: std::sync::Arc<R>
         };
         let qualified = format!("{schema}:{field}");
         let base = format!("/scim/v2/{resource}?realm=other&count=1");
+        for name in [
+            "id".to_owned(),
+            format!("{}:ID", schema.to_ascii_uppercase()),
+        ] {
+            let uri = format!("{base}&filter={name}+EQ+%22{second_id}%22");
+            let page = get_json(&app, &uri, Some("corp")).await;
+            assert_eq!(page["totalResults"], 1);
+            assert_eq!(page["Resources"][0]["id"], second_id);
+            assert_eq!(get_json(&app, &uri, None).await["totalResults"], 0);
+        }
         let selected = get_json(
             &app,
             &format!(
@@ -10422,6 +10477,11 @@ async fn exercise_auxiliary_collection_pagination(app: &Router) {
             "realm=corp&realm=other",
             "Realm=other",
             "filter=displayName%20eq%20%22Other%20device%22",
+            "filter=id+eq+true",
+            "filter=id+ne+%22000%22",
+            "filter=id+eq+%22000%22&filter=id+eq+%22001%22",
+            "filter=urn:other:id+eq+%22000%22",
+            "filter%5B%5D=id+eq+%22000%22",
             "sortBy=id",
             "cursor=opaque",
             "start_index=2",

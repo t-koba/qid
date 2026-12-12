@@ -16,7 +16,7 @@ use qid_core::{
 };
 use qid_storage::{
     Repository, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimMutation, ScimMutationResult,
-    ScimMutator,
+    ScimMutator, ScimResource, ScimResourceFilter, ScimResourceSort,
 };
 use serde_json::Value;
 use std::{collections::HashSet, sync::Arc};
@@ -28,7 +28,7 @@ use super::{
 };
 use crate::{
     CORE_DEVICE_SCHEMA, QID_DEVICE_METADATA_SCHEMA, QID_EVENT_SUBSCRIPTION_SCHEMA,
-    ScimRequestContext, event_subscription_response,
+    ScimRequestContext, event_subscription_response, filter,
     response::{self, check_if_match, parent_path, resource_location, resource_response},
     scim_device_response, validate_realm_callback,
 };
@@ -37,6 +37,8 @@ use crate::{
 pub(crate) trait AuxiliaryResource: Clone + PartialEq + Send + Sync + 'static {
     const COLLECTION: &'static str;
     const SCHEMA: &'static str;
+    const RESOURCE_TYPE: &'static str;
+    fn from_resource(resource: ScimResource) -> Option<Self>;
     fn id(&self) -> &str;
     async fn find<R: Repository>(repo: &R, id: &str) -> QidResult<Option<Self>>;
     async fn page<R: Repository>(
@@ -67,6 +69,61 @@ pub(crate) trait AuxiliaryResource: Clone + PartialEq + Send + Sync + 'static {
     ) -> QidResult<Option<ScimMutationResult<Self>>>;
 }
 
+fn collection_filter<T: AuxiliaryResource>(raw: &str) -> QidResult<ScimResourceFilter> {
+    let (attribute, value) = filter::parse_eq_filter_with(raw, |path| {
+        let name = super::qualified_attribute(path, T::SCHEMA).unwrap_or(path);
+        (name.eq_ignore_ascii_case("id")
+            || (T::SCHEMA == CORE_DEVICE_SCHEMA && name.eq_ignore_ascii_case("externalId")))
+        .then_some(name)
+    })?;
+    let filter::EqFilterValue::String(value) = value else {
+        return Err(QidError::BadRequest {
+            message: "SCIM filter value must be a quoted string".into(),
+        });
+    };
+    let resource_type = T::RESOURCE_TYPE.to_owned();
+    Ok(if attribute.eq_ignore_ascii_case("id") {
+        ScimResourceFilter::TypedId {
+            resource_type,
+            id: value,
+        }
+    } else {
+        ScimResourceFilter::TypedExternalId {
+            resource_type,
+            external_id: value,
+        }
+    })
+}
+
+async fn collection_page<R: Repository, T: AuxiliaryResource>(
+    repo: &R,
+    realm: &RealmId,
+    filter: Option<&ScimResourceFilter>,
+    offset: usize,
+    limit: usize,
+) -> QidResult<(usize, Vec<T>)> {
+    let Some(filter) = filter else {
+        return T::page(repo, realm, offset, limit).await;
+    };
+    let (total, rows) = repo
+        .query_scim_resources_page(
+            realm,
+            ScimResourceSort::TypeThenId,
+            Some(filter),
+            offset,
+            limit,
+        )
+        .await?;
+    let records = rows
+        .into_iter()
+        .map(T::from_resource)
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| QidError::Storage {
+            message: "unexpected resource type in typed SCIM search".into(),
+        })?;
+    Ok((total, records))
+}
+
 pub(crate) async fn list<R: Repository, T: AuxiliaryResource>(
     State(state): State<Arc<SharedState<R>>>,
     OriginalUri(uri): OriginalUri,
@@ -77,9 +134,18 @@ pub(crate) async fn list<R: Repository, T: AuxiliaryResource>(
         return super::malformed_scim_query_response();
     };
     let projection = match Projection::auxiliary(uri.query(), T::SCHEMA, |key| {
-        matches!(key, "realm" | "startIndex" | "count" | "cursor")
+        matches!(key, "realm" | "startIndex" | "count" | "cursor" | "filter")
     }) {
         Ok(value) => value,
+        Err(error) => return super::scim_validation_error(error),
+    };
+    let filter = match query
+        .filter
+        .as_deref()
+        .map(collection_filter::<T>)
+        .transpose()
+    {
+        Ok(filter) => filter,
         Err(error) => return super::scim_validation_error(error),
     };
     let realm = crate::scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
@@ -108,7 +174,14 @@ pub(crate) async fn list<R: Repository, T: AuxiliaryResource>(
         || index_page(query.start_index, query.count),
         |page| (page.start, page.count),
     );
-    let (total, records) = match T::page(state.repo.as_ref(), &RealmId(realm), offset, limit).await
+    let (total, records) = match collection_page::<_, T>(
+        state.repo.as_ref(),
+        &RealmId(realm),
+        filter.as_ref(),
+        offset,
+        limit,
+    )
+    .await
     {
         Ok(page) => page,
         Err(error) => return super::scim_backend_error(error),
@@ -337,6 +410,13 @@ fn device_field(
 #[axum::async_trait]
 impl AuxiliaryResource for ScimDeviceRecord {
     const COLLECTION: &'static str = "Devices";
+    const RESOURCE_TYPE: &'static str = "Device";
+    fn from_resource(resource: ScimResource) -> Option<Self> {
+        match resource {
+            ScimResource::Device(record) => Some(record),
+            _ => None,
+        }
+    }
     const SCHEMA: &'static str = CORE_DEVICE_SCHEMA;
     fn id(&self) -> &str {
         &self.id
@@ -459,6 +539,13 @@ impl AuxiliaryResource for ScimDeviceRecord {
 #[axum::async_trait]
 impl AuxiliaryResource for ScimEventSubscriptionRecord {
     const COLLECTION: &'static str = "EventSubscriptions";
+    const RESOURCE_TYPE: &'static str = "EventSubscription";
+    fn from_resource(resource: ScimResource) -> Option<Self> {
+        match resource {
+            ScimResource::EventSubscription(record) => Some(record),
+            _ => None,
+        }
+    }
     const SCHEMA: &'static str = QID_EVENT_SUBSCRIPTION_SCHEMA;
     fn id(&self) -> &str {
         &self.id

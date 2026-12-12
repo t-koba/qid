@@ -162,7 +162,7 @@ pub(crate) fn parse_value_path<'a>(
     })
 }
 
-fn parse_eq_filter_with<'a, A>(
+pub(crate) fn parse_eq_filter_with<'a, A>(
     filter: &'a str,
     field: impl FnOnce(&'a str) -> Option<A>,
 ) -> QidResult<(A, EqFilterValue)> {

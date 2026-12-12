@@ -680,7 +680,16 @@ fn strip_cfg_test_modules(source: &str) -> String {
                 }
                 continue;
             }
-            if indent == attribute_indent && trimmed.starts_with("mod ") && trimmed.ends_with('{') {
+            let item = trimmed
+                .strip_prefix("pub ")
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix("pub(")?
+                        .split_once(')')
+                        .map(|(_, rest)| rest.trim_start())
+                })
+                .unwrap_or(trimmed);
+            if indent == attribute_indent && item.starts_with("mod ") && item.ends_with('{') {
                 test_module_indent = Some(attribute_indent);
                 if line.ends_with('\n') {
                     filtered.push('\n');
@@ -967,12 +976,21 @@ Router::new().route("/public", get(handler));
 mod tests {
     Router::new().route("/test-only", get(handler));
 }
+#[cfg(test)]
+pub(crate) mod fixtures {
+    Router::new().route("/crate-test", get(handler));
+}
+#[cfg(test)]
+pub mod helpers {
+    Router::new().route("/public-test", get(handler));
+}
 Router::new().route("/also-public", get(handler));
 "#;
         let routes = extract_route_literals_from_source(source, &BTreeMap::new());
-        assert!(routes.contains("/public"));
-        assert!(!routes.contains("/test-only"));
-        assert!(routes.contains("/also-public"));
+        assert_eq!(
+            routes,
+            BTreeSet::from(["/public".into(), "/also-public".into()])
+        );
     }
 
     #[test]

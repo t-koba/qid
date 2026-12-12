@@ -417,14 +417,15 @@ fn java_command() -> String {
     std::env::var("JAVA").unwrap_or_else(|_| "java".to_string())
 }
 
-/// Fixed sanitized wallet failure diagnostics safe to surface in assertions.
-///
-/// The pinned JVM harness prints only these fixed `eudi-wallet: ...` lines to
-/// stderr and never logs keys, credentials, claims, URLs, or paths (see
-/// `tests/eudi-wallet/src/main/kotlin/qid/eudiwallet/Main.kt`). Anything else
-/// on stdout/stderr — stack traces, dynamic exceptions, URLs, file paths — is
-/// untrusted and discarded in favor of the generic fallback.
+/// Only exact harness messages or fixed JVM categories may reach assertions.
+const JVM_LINKAGE: &str = "eudi-wallet: JVM linkage failed";
+const JVM_LAUNCH: &str = "eudi-wallet: JVM launch failed";
 const EUDI_WALLET_FAILURE_REASONS: &[&str] = &[
+    JVM_LINKAGE,
+    "eudi-wallet: startup failed",
+    "eudi-wallet: client initialization failed",
+    "eudi-wallet: configuration failed",
+    "eudi-wallet: wallet execution failed",
     "eudi-wallet: credential cannot satisfy dcql query",
     "eudi-wallet: credential is malformed",
     "eudi-wallet: dcql claims are missing",
@@ -451,24 +452,76 @@ const EUDI_WALLET_FAILURE_REASONS: &[&str] = &[
 
 const EUDI_WALLET_GENERIC_FAILURE: &str = "eudi-wallet: wallet failed";
 
-/// Extract only a recognized fixed `eudi-wallet: ...` line from captured
-/// stderr, discarding arbitrary output (stack traces, dynamic exceptions,
-/// URLs, file paths, credentials, claims, keys).
+/// Before main runs the JVM may emit only a launcher error or exception.
+/// Prefer explicit harness errors and never return any part of stderr.
 fn eudi_wallet_failure_reason(stderr: &str) -> &'static str {
-    for line in stderr.lines() {
-        let candidate = line.trim();
+    let mut fallback = EUDI_WALLET_GENERIC_FAILURE;
+    for line in stderr.lines().map(str::trim) {
         if let Some(reason) = EUDI_WALLET_FAILURE_REASONS
             .iter()
-            .find(|reason| **reason == candidate)
+            .find(|reason| **reason == line)
         {
             return reason;
         }
+        let exception = line
+            .strip_prefix("Exception in thread \"main\" ")
+            .or_else(|| line.strip_prefix("Caused by: "))
+            .unwrap_or(line);
+        if matches!(
+            exception.split(':').next(),
+            Some(
+                "java.lang.NoClassDefFoundError"
+                    | "java.lang.ClassNotFoundException"
+                    | "java.lang.NoSuchMethodError"
+                    | "java.lang.NoSuchFieldError"
+                    | "java.lang.UnsupportedClassVersionError"
+                    | "java.lang.ExceptionInInitializerError"
+                    | "java.lang.LinkageError"
+                    | "java.util.ServiceConfigurationError"
+            )
+        ) || line.starts_with("Error: LinkageError occurred while loading main class ")
+        {
+            fallback = JVM_LINKAGE;
+        } else if fallback != JVM_LINKAGE
+            && [
+                "Error: Unable to access jarfile ",
+                "Error: Invalid or corrupt jarfile ",
+                "Error: Could not find or load main class ",
+                "Error: Unable to initialize main class ",
+                "Error: Could not create the Java Virtual Machine.",
+                "no main manifest attribute, in ",
+            ]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        {
+            fallback = JVM_LAUNCH;
+        }
     }
-    EUDI_WALLET_GENERIC_FAILURE
+    fallback
 }
 
 #[test]
 fn eudi_wallet_failure_reason_returns_only_fixed_messages() {
+    for (stderr, expected) in [
+        (
+            "Error: Unable to access jarfile /tmp/example.jar",
+            JVM_LAUNCH,
+        ),
+        (
+            "Error: Unable to initialize main class Example\nCaused by: java.lang.NoClassDefFoundError: private/Class",
+            JVM_LINKAGE,
+        ),
+        (
+            "Exception in thread \"main\" java.lang.NoSuchMethodError: details",
+            JVM_LINKAGE,
+        ),
+        (
+            "java.lang.LinkageError: details\neudi-wallet: configuration failed",
+            "eudi-wallet: configuration failed",
+        ),
+    ] {
+        assert_eq!(eudi_wallet_failure_reason(stderr), expected);
+    }
     assert_eq!(
         eudi_wallet_failure_reason("eudi-wallet: request resolution failed\n"),
         "eudi-wallet: request resolution failed"
@@ -729,7 +782,7 @@ async fn eudi_wallet_presentation_round_trip() {
 
     let output = output
         .expect("EUDI wallet run timed out")
-        .expect("spawn EUDI wallet");
+        .unwrap_or_else(|_| panic!("{JVM_LAUNCH}"));
     assert!(
         output.status.success(),
         "EUDI wallet exited without completing direct_post ({}: {})",

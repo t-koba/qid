@@ -46,16 +46,20 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach 
     compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
 }
 
-// Single runnable jar for the Rust test to spawn.
+// Keep service descriptors and signed dependencies intact on the JVM class path.
+val runtimeJars = configurations.runtimeClasspath.get().filter { it.extension == "jar" }
+val walletRuntime = tasks.register<Sync>("walletRuntime") {
+    from(runtimeJars)
+    into(layout.buildDirectory.dir("libs/runtime"))
+    duplicatesStrategy = DuplicatesStrategy.FAIL
+}
+
 tasks.register<Jar>("walletJar") {
+    dependsOn(walletRuntime)
     archiveFileName.set("eudi-wallet.jar")
-    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     from(sourceSets.main.get().output)
-    dependsOn(configurations.runtimeClasspath)
-    from({
-        configurations.runtimeClasspath.get().filter { it.name.endsWith(".jar") }.map { zipTree(it) }
-    })
     manifest {
         attributes["Main-Class"] = "qid.eudiwallet.MainKt"
+        attributes["Class-Path"] = runtimeJars.joinToString(" ") { "runtime/${it.name}" }
     }
 }

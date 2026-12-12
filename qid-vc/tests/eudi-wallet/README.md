@@ -80,7 +80,8 @@ argument. Fields: `deepLink`, `credential` (real qid-issued `dc+sd-jwt`),
 `holderPrivateJwk` (ephemeral P-256 private JWK with `d`), `trustedRootDer`
 (base64 STANDARD DER of the ephemeral test root), `requestUri`,
 `responseUri`, and `loopbackBase` (`http://127.0.0.1:<port>`). The harness
-never logs keys, credentials, or claims; failures are sanitized.
+never logs keys, credentials, or claims. Rust reports only fixed harness
+messages or JVM launch/linkage categories, never raw process output.
 
 ## Build
 
@@ -89,8 +90,13 @@ pinned SHA-256 in `.github/workflows/test.yml`. Exact dependency versions in
 `build.gradle.kts` align with the v1.0.0 source catalogs (Kotlin `2.4.20`,
 Ktor `3.6.0`, kotlinx-serialization `1.11.0`, coroutines `1.11.0`, Nimbus
 JOSE+JWT `10.9.1`, Nimbus OAuth2 SDK `11.37`); dynamic and changing module
-versions are rejected. With Gradle `9.8.0`, build the fat test jar using
-`gradle -p qid-vc/tests/eudi-wallet walletJar --no-daemon`; Linux CI runs the
+versions are rejected. With Gradle `9.8.0`, build the thin test jar using
+`gradle -p qid-vc/tests/eudi-wallet walletJar --no-daemon`. Keep
+`build/libs/eudi-wallet.jar` together with its sibling `runtime/` directory:
+`java -jar` uses the manifest class path to load the original dependency
+jars, preserving service descriptors and signatures.
+
+Linux CI runs the
 ignored Rust test explicitly; see
 `.github/workflows/test.yml` (`oid4vp-eudi-wallet` job) and
 `scripts/check-rust-test-selection.sh`. Java/Gradle are absent from some

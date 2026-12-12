@@ -55,10 +55,12 @@ import java.util.Date
 
 private const val EXPECTED_VCT = "https://id.example.com/vc/v1/types/qid_identity/v1"
 
+private class ReportedFailure : IllegalStateException()
+
 private fun fail(message: String): Nothing {
     // Sanitized: never echo keys, credentials, claims, or URLs with secrets.
     System.err.println("eudi-wallet: $message")
-    throw IllegalStateException(message)
+    throw ReportedFailure()
 }
 
 private data class WalletInput(
@@ -180,8 +182,8 @@ private fun loopbackClient(
     return client
 }
 
-private suspend fun runWallet(input: WalletInput, pinnedRoot: X509Certificate, httpClient: HttpClient) {
-    val config = OpenId4VPConfig(
+private fun walletConfig(pinnedRoot: X509Certificate) =
+    OpenId4VPConfig(
         vpFormatsSupported = VpFormatsSupported(
             sdJwtVc = VpFormatsSupported.SdJwtVc.HAIP,
         ),
@@ -191,6 +193,8 @@ private suspend fun runWallet(input: WalletInput, pinnedRoot: X509Certificate, h
             },
         ),
     )
+
+private suspend fun runWallet(input: WalletInput, config: OpenId4VPConfig, httpClient: HttpClient) {
     val wallet = OpenId4Vp.overRedirects(config, httpClient)
     val resolution = try {
         wallet.resolveRequestUri(input.deepLink)
@@ -274,7 +278,7 @@ private suspend fun runWallet(input: WalletInput, pinnedRoot: X509Certificate, h
     }
 }
 
-fun main(args: Array<String>) {
+private fun startup(args: Array<String>): WalletInput {
     if (args.size != 1) fail("usage: eudi-wallet <input-json>")
     val input = try {
         readInput(args[0])
@@ -288,13 +292,32 @@ fun main(args: Array<String>) {
         fail("input is malformed")
     }
 
-    val pinnedRoot = parsePinnedRoot(input.trustedRootDerBase64)
-    val httpClient = loopbackClient(input.requestUri, input.responseUri, input.loopbackBase)
+    return input
+}
+
+fun main(args: Array<String>) {
+    var failure = "startup failed"
     try {
-        runBlocking { runWallet(input, pinnedRoot, httpClient) }
-    } finally {
-        httpClient.close()
+        val input = startup(args)
+        val pinnedRoot = parsePinnedRoot(input.trustedRootDerBase64)
+        failure = "client initialization failed"
+        val httpClient = loopbackClient(input.requestUri, input.responseUri, input.loopbackBase)
+        try {
+            failure = "configuration failed"
+            val config = walletConfig(pinnedRoot)
+            failure = "wallet execution failed"
+            runBlocking { runWallet(input, config, httpClient) }
+        } finally {
+            httpClient.close()
+        }
+        println("eudi-wallet: dispatch accepted")
+        return
+    } catch (_: ReportedFailure) {
+        // fail() already reported the specific reason.
+    } catch (_: LinkageError) {
+        System.err.println("eudi-wallet: JVM linkage failed")
+    } catch (_: Throwable) {
+        System.err.println("eudi-wallet: $failure")
     }
-    // Success carries no claims, keys, or credentials.
-    println("eudi-wallet: dispatch accepted")
+    kotlin.system.exitProcess(1)
 }

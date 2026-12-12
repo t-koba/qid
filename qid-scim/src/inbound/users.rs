@@ -173,7 +173,14 @@ pub(crate) async fn create_user<R: Repository>(
     metrics::counter!("qid_scim_operations_total", "operation" => "create_user").increment(1);
     let mut req = parse_body!(raw, super::parse_create_user);
     req.realm = super::realm_opt(context.as_ref().map(|ext| &ext.0), req.realm);
-    let projection = Projection::for_write(&req.custom);
+    let projection = match Projection::user_write(
+        uri.query(),
+        custom::configured(&state, req.realm.get_or_insert_with(super::default_realm)),
+        || Projection::for_write(&req.custom),
+    ) {
+        Ok(projection) => projection,
+        Err(error) => return super::scim_validation_error(error),
+    };
     match create_user_record(&state, req).await {
         Ok(user) => {
             let location = resource_location(uri.path(), &user.id);
@@ -301,7 +308,14 @@ pub(crate) async fn replace_user<R: Repository>(
         Ok(expected) => expected,
         Err(error) => return error.into_response(),
     };
-    let projection = Projection::for_write(&req.custom);
+    let projection = match Projection::user_write(
+        uri.query(),
+        custom::configured(&state, &existing.realm_id),
+        || Projection::for_write(&req.custom),
+    ) {
+        Ok(projection) => projection,
+        Err(error) => return super::scim_validation_error(error),
+    };
     match replace_user_record(&state, &id, req, expected, Some(&existing.realm_id)).await {
         Ok(user) => user_response(&state, StatusCode::OK, user, &projection, &location),
         Err(e) => e.into_response(),
@@ -404,7 +418,14 @@ pub(crate) async fn patch_user<R: Repository>(
         Ok(expected) => expected,
         Err(error) => return error.into_response(),
     };
-    let projection = Projection::for_patch(&req);
+    let projection = match Projection::user_write(
+        uri.query(),
+        custom::configured(&state, &user.realm_id),
+        || Projection::for_patch(&req),
+    ) {
+        Ok(projection) => projection,
+        Err(error) => return super::scim_validation_error(error),
+    };
     match patch_user_record(&state, &id, req, expected, Some(&user.realm_id)).await {
         Ok(user) => user_response(&state, StatusCode::OK, user, &projection, &location),
         Err(e) => e.into_response(),

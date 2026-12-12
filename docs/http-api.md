@@ -714,9 +714,18 @@ and PUT ignore client-supplied `readOnly` values; PUT preserves any stored
 `schemas`) must supply its required attributes, even if PUT would otherwise
 preserve a stored value. PUT preserves entirely omitted extensions and omitted
 optional attributes. Clients cannot change an assigned `immutable` value.
-Write responses include `returned:request` attributes only when explicitly
-written. An opaque resource version covers all stored custom values, so even a
-change to a non-returned value invalidates an earlier ETag. Directory and HR
+
+Direct User and Group creates (POST), PUT and PATCH accept the same URL
+`attributes` or `excludedAttributes` selection as item GET (RFC 7644 §3.9).
+Invalid selection returns HTTP 400 before mutation. Selection affects only the
+response body, not the write, ETag or location headers. By default, writes
+return `returned:request` attributes supplied in the body. `attributes` selects
+instead, including stored request-only values; `excludedAttributes` subtracts
+from the default response. `always` remains visible and `never` stays hidden.
+Bulk operations do not accept this selection.
+
+An opaque resource version covers all stored custom values, so even a change
+to a non-returned value invalidates an earlier ETag. Directory and HR
 updates preserve client-owned custom attributes.
 
 User and Group PATCH bodies require a JSON object with a non-empty `Operations`

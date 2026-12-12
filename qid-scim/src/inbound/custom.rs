@@ -555,6 +555,30 @@ impl Projection {
         Self::parse_query(query, |_| true)
     }
 
+    pub(super) fn group_item(query: Option<&str>) -> QidResult<Self> {
+        let projection = Self::from_query(query)?;
+        projection.validate_group_selection()?;
+        Ok(projection)
+    }
+
+    pub(super) fn user_write(
+        query: Option<&str>,
+        schemas: &Schemas,
+        written: impl FnOnce() -> Self,
+    ) -> QidResult<Self> {
+        let projection = Self::from_query(query)?;
+        projection.validate_selection(schemas)?;
+        // Inclusion replaces the default response set, including implicit
+        // requests for attributes supplied in the write body.
+        if projection.has_inclusion() {
+            return Ok(projection);
+        }
+        Ok(Self {
+            excluded: projection.excluded,
+            ..written()
+        })
+    }
+
     fn parse_query(query: Option<&str>, allowed: impl Fn(&str) -> bool) -> QidResult<Self> {
         let mut projection = Self::default();
         for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {

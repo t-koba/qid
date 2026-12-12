@@ -137,17 +137,16 @@ pub(crate) async fn create_group<R: Repository>(
     ScimJson(raw): ScimJson<serde_json::Value>,
 ) -> impl IntoResponse {
     metrics::counter!("qid_scim_operations_total", "operation" => "create_group").increment(1);
+    let projection = match Projection::group_item(uri.query()) {
+        Ok(projection) => projection,
+        Err(error) => return super::scim_validation_error(error),
+    };
     let mut req = parse_body!(raw, super::parse_create_group);
     req.realm = super::realm_opt(context.as_ref().map(|ext| &ext.0), req.realm);
     match create_group_record(&state, req).await {
         Ok(group) => {
             let location = resource_location(uri.path(), &group.id);
-            response::scim_group_response(
-                StatusCode::CREATED,
-                group,
-                &location,
-                &Projection::default(),
-            )
+            response::scim_group_response(StatusCode::CREATED, group, &location, &projection)
         }
         Err(e) => super::scim_create_error(e, "Group"),
     }
@@ -179,17 +178,13 @@ pub(crate) async fn get_group<R: Repository>(
     context: Option<Extension<ScimRequestContext>>,
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
-    RawQuery(raw): RawQuery,
 ) -> Response {
     let Some(id) = super::scim_path(path) else {
         return super::malformed_scim_path_response();
     };
     let location = resource_location(parent_path(uri.path()), &id);
     metrics::counter!("qid_scim_operations_total", "operation" => "get_group").increment(1);
-    let projection = match Projection::from_query(raw.as_deref()).and_then(|projection| {
-        projection.validate_group_selection()?;
-        Ok(projection)
-    }) {
+    let projection = match Projection::group_item(uri.query()) {
         Ok(projection) => projection,
         Err(error) => return super::scim_validation_error(error),
     };
@@ -230,6 +225,10 @@ pub(crate) async fn replace_group<R: Repository>(
     };
     let location = resource_location(parent_path(uri.path()), &id);
     metrics::counter!("qid_scim_operations_total", "operation" => "replace_group").increment(1);
+    let projection = match Projection::group_item(uri.query()) {
+        Ok(projection) => projection,
+        Err(error) => return super::scim_validation_error(error),
+    };
     let mut req = parse_body!(raw, super::parse_create_group);
     let existing = match super::write::checked_resource(
         state.repo.get_scim_group(&id).await,
@@ -247,9 +246,7 @@ pub(crate) async fn replace_group<R: Repository>(
         Err(error) => return error.into_response(),
     };
     match replace_group_record(&state, &id, req, expected, Some(&existing.realm_id)).await {
-        Ok(group) => {
-            response::scim_group_response(StatusCode::OK, group, &location, &Projection::default())
-        }
+        Ok(group) => response::scim_group_response(StatusCode::OK, group, &location, &projection),
         Err(e) => e.into_response(),
     }
 }
@@ -299,6 +296,10 @@ pub(crate) async fn patch_group<R: Repository>(
     };
     let location = resource_location(parent_path(uri.path()), &id);
     metrics::counter!("qid_scim_operations_total", "operation" => "patch_group").increment(1);
+    let projection = match Projection::group_item(uri.query()) {
+        Ok(projection) => projection,
+        Err(error) => return super::scim_validation_error(error),
+    };
     let req = parse_body!(raw, |body| super::parse_patch(body, "patch request"));
     let group = match super::write::checked_resource(
         state.repo.get_scim_group(&id).await,
@@ -315,9 +316,7 @@ pub(crate) async fn patch_group<R: Repository>(
         Err(error) => return error.into_response(),
     };
     match patch_group_record(&state, &id, req, expected, Some(&group.realm_id)).await {
-        Ok(group) => {
-            response::scim_group_response(StatusCode::OK, group, &location, &Projection::default())
-        }
+        Ok(group) => response::scim_group_response(StatusCode::OK, group, &location, &projection),
         Err(e) => e.into_response(),
     }
 }

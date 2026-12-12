@@ -943,6 +943,12 @@ pub struct FedCmProtocolConfig {
 pub struct AauthProtocolConfig {
     #[serde(default)]
     pub person_server_issuer: Option<String>,
+    /// Filesystem path to the Person Server subject secret used to key
+    /// future person-token `sub` derivation. The path string is not itself
+    /// a secret. Optional and read only at state construction, never at
+    /// config validation; absent means no issuance secret is loaded.
+    #[serde(default)]
+    pub subject_secret_file: Option<String>,
 }
 
 impl AauthProtocolConfig {
@@ -959,6 +965,22 @@ impl AauthProtocolConfig {
     }
 
     pub(crate) fn validate(&self, realm: &str) -> QidResult<()> {
+        if let Some(path) = self.subject_secret_file.as_deref() {
+            if path.trim().is_empty() {
+                return Err(QidError::Config {
+                    message: format!(
+                        "realm {realm} protocols.aauth.subject_secret_file must not be blank"
+                    ),
+                });
+            }
+            if self.person_server_issuer.is_none() {
+                return Err(QidError::Config {
+                    message: format!(
+                        "realm {realm} protocols.aauth.subject_secret_file requires protocols.aauth.person_server_issuer"
+                    ),
+                });
+            }
+        }
         let Some(issuer) = self.person_server_issuer.as_deref() else {
             return Ok(());
         };

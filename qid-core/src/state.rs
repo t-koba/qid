@@ -16,6 +16,11 @@ const DECISION_CACHE_NAMESPACE: &str = "pep:decision";
 const SESSION_CACHE_NAMESPACE: &str = "session";
 const SESSION_L1_TTL_SECONDS: u64 = 30;
 
+/// Minimum AAuth Person Server subject-secret size, in bytes.
+pub const AAUTH_SUBJECT_SECRET_MIN_BYTES: usize = 32;
+/// Maximum AAuth Person Server subject-secret size, in bytes.
+pub const AAUTH_SUBJECT_SECRET_MAX_BYTES: usize = 4096;
+
 /// Realm credential operations, implemented by the cryptographic service.
 /// The returned pair is (valid, rehash required).
 #[async_trait::async_trait]
@@ -78,6 +83,10 @@ pub struct SharedState<Repository> {
     /// budgets instead of inheriting counters.
     pub vc_nonce_budgets: RwLock<HashMap<String, Arc<dyn AttemptBudget>>>,
     native_mtls_metadata_key: Vec<u8>,
+    /// AAuth Person Server subject secrets, keyed by realm id. Private
+    /// material is only retained in zeroizing memory and never exposed via
+    /// `Debug` or serialization; use [`SharedState::aauth_subject_secret`].
+    aauth_subject_secrets: BTreeMap<String, zeroize::Zeroizing<Vec<u8>>>,
     /// Dedicated workload CAs, keyed by realm; no deployment-wide fallback.
     pub workload_cas: BTreeMap<String, WorkloadCaMaterial>,
     /// Process-local bound for background reset persistence, delivery and audit.
@@ -116,6 +125,19 @@ impl<Repository> SharedState<Repository> {
             16
         };
         let shared_cache: Arc<dyn SharedCache> = Arc::new(MemoryCache::new());
+        let mut aauth_subject_secrets: BTreeMap<String, zeroize::Zeroizing<Vec<u8>>> =
+            BTreeMap::new();
+        for realm in &config.realms {
+            if let Some(path) = realm.protocols.aauth.subject_secret_file.as_deref() {
+                let secret = load_aauth_subject_secret(path).map_err(|err| match err {
+                    QidError::Config { message } => QidError::Config {
+                        message: format!("realm {} {message}", realm.id),
+                    },
+                    other => other,
+                })?;
+                aauth_subject_secrets.insert(realm.id.clone(), secret);
+            }
+        }
         Ok(Self {
             password_credentials: BTreeMap::new(),
             config,
@@ -135,6 +157,7 @@ impl<Repository> SharedState<Repository> {
             saml_decrypt_budgets: RwLock::new(HashMap::new()),
             vc_nonce_budgets: RwLock::new(HashMap::new()),
             native_mtls_metadata_key: random_pepper(),
+            aauth_subject_secrets,
             workload_cas: BTreeMap::new(),
             notification_transport: None,
             notification_delivery_slots: Arc::new(tokio::sync::Semaphore::new(delivery_limit)),
@@ -155,6 +178,17 @@ impl<Repository> SharedState<Repository> {
     pub fn verify_native_mtls_metadata(&self, thumbprint: &str, proof: &str) -> bool {
         let expected = self.native_mtls_metadata_proof(thumbprint);
         crate::util::constant_time_eq(expected.as_bytes(), proof.as_bytes())
+    }
+
+    /// Borrow the loaded AAuth subject secret for a realm, if configured.
+    ///
+    /// Returns a byte slice without cloning or exposing the zeroizing
+    /// buffer through `Debug` or serialization. Absent when the realm did
+    /// not configure `protocols.aauth.subject_secret_file`.
+    pub fn aauth_subject_secret(&self, realm_id: &str) -> Option<&[u8]> {
+        self.aauth_subject_secrets
+            .get(realm_id)
+            .map(|secret| secret.as_slice())
     }
 
     pub fn with_workload_ca(
@@ -314,6 +348,49 @@ impl<Repository> SharedState<Repository> {
             .and_then(|guard| guard.as_ref().map(|(name, _)| name.clone()))
             .unwrap_or_default()
     }
+}
+
+/// Load one AAuth Person Server subject secret from a configured file path.
+///
+/// The path string is deployment configuration, never secret material: it is
+/// used verbatim as a filesystem path (relative paths resolve against the
+/// process working directory like other file paths, including `..`
+/// components and `QID_`-supplied env overrides), without canonicalization
+/// and without reading at config validation time. The read is bounded to
+/// [`AAUTH_SUBJECT_SECRET_MAX_BYTES`] plus one byte so an oversized file is
+/// rejected without loading it fully. Fails closed when the file cannot be
+/// read or holds fewer than [`AAUTH_SUBJECT_SECRET_MIN_BYTES`] or more than
+/// [`AAUTH_SUBJECT_SECRET_MAX_BYTES`] bytes. Errors name only the config
+/// field, never the file contents.
+pub fn load_aauth_subject_secret(path: &str) -> QidResult<zeroize::Zeroizing<Vec<u8>>> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path).map_err(|_| QidError::Config {
+        message: "protocols.aauth.subject_secret_file cannot be read".to_string(),
+    })?;
+    let mut bytes = Vec::new();
+    file.take(AAUTH_SUBJECT_SECRET_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| QidError::Config {
+            message: "protocols.aauth.subject_secret_file cannot be read".to_string(),
+        })?;
+    if bytes.len() < AAUTH_SUBJECT_SECRET_MIN_BYTES {
+        return Err(QidError::Config {
+            message: format!(
+                "protocols.aauth.subject_secret_file must hold at least {} bytes",
+                AAUTH_SUBJECT_SECRET_MIN_BYTES
+            ),
+        });
+    }
+    if bytes.len() > AAUTH_SUBJECT_SECRET_MAX_BYTES {
+        return Err(QidError::Config {
+            message: format!(
+                "protocols.aauth.subject_secret_file must hold at most {} bytes",
+                AAUTH_SUBJECT_SECRET_MAX_BYTES
+            ),
+        });
+    }
+    Ok(zeroize::Zeroizing::new(bytes))
 }
 
 fn random_pepper() -> Vec<u8> {
@@ -505,5 +582,112 @@ mod tests {
         first.session_cache_delete("sid-1");
 
         assert_eq!(second.session_cache_get("sid-1"), None);
+    }
+
+    fn write_secret_file(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> String {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).expect("write test secret");
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn aauth_subject_secret_loader_accepts_bounds_and_rejects_bad_sources() {
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let valid = write_secret_file(&dir, "valid.bin", &[7u8; 32]);
+        let secret = super::load_aauth_subject_secret(&valid).expect("valid secret loads");
+        assert_eq!(secret.len(), 32);
+        assert!(secret.iter().all(|&b| b == 7));
+
+        let maxed = write_secret_file(&dir, "max.bin", &[9u8; 4096]);
+        assert_eq!(
+            super::load_aauth_subject_secret(&maxed)
+                .expect("max secret loads")
+                .len(),
+            4096
+        );
+
+        let short = write_secret_file(&dir, "short.bin", &[1u8; 31]);
+        let err = super::load_aauth_subject_secret(&short)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("protocols.aauth.subject_secret_file"),
+            "short secret must fail, got: {err}"
+        );
+
+        let oversize = write_secret_file(&dir, "big.bin", &[2u8; 4097]);
+        let err = super::load_aauth_subject_secret(&oversize)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("protocols.aauth.subject_secret_file"),
+            "oversize secret must fail, got: {err}"
+        );
+
+        let missing = dir
+            .path()
+            .join("missing.bin")
+            .to_string_lossy()
+            .into_owned();
+        let err = super::load_aauth_subject_secret(&missing)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("protocols.aauth.subject_secret_file"),
+            "unreadable secret must fail, got: {err}"
+        );
+    }
+
+    #[test]
+    fn shared_state_loads_configured_aauth_secret_and_rejects_bad_source() {
+        // Absent field means no issuance secret.
+        let bare = SharedState::new(
+            config(),
+            Arc::new(()),
+            Arc::new(TestSigner),
+            serde_json::json!({"keys": []}),
+        )
+        .expect("bare state");
+        assert!(bare.aauth_subject_secret("corp").is_none());
+
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let expected = vec![42u8; 64];
+        let path = write_secret_file(&dir, "subject.bin", &expected);
+        let mut configured = config();
+        configured.realms[0].protocols.aauth.person_server_issuer =
+            Some("https://ps.example.com".to_string());
+        configured.realms[0].protocols.aauth.subject_secret_file = Some(path);
+        let loaded = SharedState::new(
+            configured,
+            Arc::new(()),
+            Arc::new(TestSigner),
+            serde_json::json!({"keys": []}),
+        )
+        .expect("configured state");
+        assert_eq!(
+            loaded.aauth_subject_secret("corp").unwrap(),
+            expected.as_slice()
+        );
+        assert!(loaded.aauth_subject_secret("other").is_none());
+
+        // A bad configured source fails state construction closed.
+        let mut broken = config();
+        broken.realms[0].protocols.aauth.person_server_issuer =
+            Some("https://ps.example.com".to_string());
+        broken.realms[0].protocols.aauth.subject_secret_file =
+            Some(dir.path().join("absent.bin").to_string_lossy().into_owned());
+        let err = SharedState::new(
+            broken,
+            Arc::new(()),
+            Arc::new(TestSigner),
+            serde_json::json!({"keys": []}),
+        )
+        .err()
+        .expect("bad source must fail")
+        .to_string();
+        assert!(
+            err.contains("corp") && err.contains("protocols.aauth.subject_secret_file"),
+            "bad source must fail closed, got: {err}"
+        );
     }
 }

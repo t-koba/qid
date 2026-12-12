@@ -713,16 +713,29 @@ Validation rules:
 | `vc` | Dedicated issuer key reference and credential lifetime ceiling; the deployment serves qid-private VC routes plus OID4VCI `jwt_vc_json` for supported asymmetric issuer signers; `dc+sd-jwt` additionally requires a valid HTTPS `server.public_base_url`. |
 | `workload` | SPIFFE, SVID, RATS/EAT, token exchange, CA key reference. |
 | `network_aaa` | RADIUS/TLS/EAP/CAPPORT/CoA/accounting/directory authority. |
-| `aauth` | Opt-in Person Server discovery only (`person_server_issuer`). Disabled unless set. |
+| `aauth` | Opt-in Person Server discovery (`person_server_issuer`) plus an optional future-issuance subject secret file (`subject_secret_file`). Disabled unless set. |
 
-`protocols.aauth` carries only `person_server_issuer`: a dedicated Person
-Server identifier (`https` scheme, lowercase ASCII host, and no port, path,
-query, fragment, or userinfo; no trailing slash) that identifies one realm's
-Person Server. It defaults to absent (Person Server surface off). One realm
-per Person Server issuer: configuring the same identifier on two realms fails
+`protocols.aauth` carries `person_server_issuer` and an optional
+`subject_secret_file`. `person_server_issuer` is a dedicated Person Server
+identifier (`https` scheme, lowercase ASCII host, and no port, path, query,
+fragment, or userinfo; no trailing slash) that identifies one realm's Person
+Server. It defaults to absent (Person Server surface off). One realm per
+Person Server issuer: configuring the same identifier on two realms fails
 configuration loading. The Person Server is served on its own host only (see
 [AAuth Person Server](http-api.md#aauth-person-server)); the main public host
 never serves its metadata.
+
+`subject_secret_file` is optional and defaults to absent. It names a private,
+deployment-managed file holding the raw bytes used to key future person-token
+`sub` derivation (this file path string is not itself a secret and no endpoint
+is advertised yet). It is required only when person-token issuance is enabled,
+which is not advertised yet; discovery works without it. When set, the file
+must hold between 32 and 4096 bytes, every replica must use the same bytes,
+and the file itself is never logged or committed. Validation rejects a blank
+path and a path without `person_server_issuer`, but never reads the file:
+secrets load once at state construction and fail startup closed when unreadable
+or out of bounds. Rotating the file contents changes every derived subject
+and requires operator action; rotating JWT signing keys does not.
 
 `protocols.ciam` carries `consent`, `identity_proofing`, and `attestation` with
 `trusted_admin_ids`, `release_client_ids`, `allowed_frameworks`, and

@@ -6057,3 +6057,68 @@ fn aauth_person_server_issuer_rejects_duplicates() {
         Some("https://ps-second.example.com".to_string());
     config.validate().unwrap();
 }
+
+#[test]
+fn aauth_subject_secret_file_defaults_absent_and_deserializes() {
+    let config = minimal_config();
+    assert!(
+        config.realms[0]
+            .protocols
+            .aauth
+            .subject_secret_file
+            .is_none()
+    );
+    config.validate().unwrap();
+
+    let parsed: ProtocolConfig = serde_json::from_value(serde_json::json!({
+        "aauth": {
+            "person_server_issuer": "https://ps.example.com",
+            "subject_secret_file": "secrets/ps-subject.bin"
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        parsed.aauth.subject_secret_file.as_deref(),
+        Some("secrets/ps-subject.bin")
+    );
+
+    let bare: ProtocolConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert!(bare.aauth.subject_secret_file.is_none());
+    assert!(bare.aauth.person_server_issuer.is_none());
+}
+
+#[test]
+fn aauth_subject_secret_file_rejects_blank_and_issuerless_association() {
+    let mut config = minimal_config();
+    config.realms[0].protocols.aauth.person_server_issuer =
+        Some("https://ps.example.com".to_string());
+    config.realms[0].protocols.aauth.subject_secret_file = Some("   ".to_string());
+    let err = config.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("protocols.aauth.subject_secret_file"),
+        "blank path must fail, got: {err}"
+    );
+
+    let mut config = minimal_config();
+    config.realms[0].protocols.aauth.subject_secret_file =
+        Some("secrets/ps-subject.bin".to_string());
+    let err = config.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("protocols.aauth.subject_secret_file") && err.contains("person_server_issuer"),
+        "issuerless secret file must fail, got: {err}"
+    );
+}
+
+#[test]
+fn aauth_subject_secret_file_accepts_relative_parent_paths_without_reading() {
+    let mut config = minimal_config();
+    config.realms[0].protocols.aauth.person_server_issuer =
+        Some("https://ps.example.com".to_string());
+    config.realms[0].protocols.aauth.subject_secret_file =
+        Some("../secrets/ps-subject.bin".to_string());
+    // Validation never touches the filesystem: a missing file still passes.
+    config.validate().unwrap();
+    assert!(
+        !std::path::Path::new("../secrets/ps-subject.bin").exists() || config.validate().is_ok()
+    );
+}

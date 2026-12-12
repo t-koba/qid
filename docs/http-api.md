@@ -1631,11 +1631,14 @@ always the configured identifier byte for byte.
 | `GET` | `/.well-known/aauth-person.json` | Person Server Metadata for the realm mapped from the request `Host`. Returns `{issuer, jwks_uri}` with `issuer` exactly the configured origin and `jwks_uri` on that origin. No authorization/token endpoints are advertised. `404` on a wrong host or when the realm disables the surface. |
 | `GET` | `/.well-known/jwks.json` | Person Server JWKS for the realm mapped from the request `Host`, served through the existing JWKS machinery. `404` on a wrong host or when the realm disables the surface. |
 
-Pairwise subjects (`qid_core::aauth::pairwise_subject`) are HMAC-SHA256 over a
+Pairwise subjects (`qid_core::aauth::pairwise_subject_for_issuer`, legacy
+`qid_core::aauth::pairwise_subject`) are HMAC-SHA256 over a
 domain-separated, length-prefixed message keyed by the Person Server-held
-secret. The secret is independent of signing keys: rotating signing keys does
-not change subjects, while rotating the secret changes every `sub` and requires
-operator action.
+secret; production issuance must use the issuer-scoped form, which binds the
+Person Server issuer as well as the person and resource. The secret is
+independent of signing keys: rotating signing keys does not change subjects,
+while rotating the secret changes every `sub` and requires operator action.
+No person-token endpoints exist yet: only discovery above is served.
 
 Agent requests are signed per the RFC 9421 profile (`qid_oidc::aauth::verify_agent_request`):
 `Signature-Key` carries the agent JWK inline as `hwk=<base64url>`, `Signature-Input`

@@ -9,8 +9,8 @@
 //! secret is a deliberate break (every derived `sub` changes) and requires
 //! operator action (re-provision downstream identifiers).
 //!
-//! Construction: HMAC-SHA256 keyed by the Person Server secret over a
-//! domain-separated message:
+//! Construction (legacy [`pairwise_subject`]): HMAC-SHA256 keyed by the
+//! Person Server secret over a domain-separated message:
 //!
 //! ```text
 //! label || 0x00 || len(person_id) || person_id || len(audience) || audience
@@ -20,6 +20,10 @@
 //! big-endian. Length-prefixing keeps field splits unambiguous
 //! (`ab|cd` vs `a|bcd` derive differently). Output is the full 32-byte
 //! digest encoded as base64url without padding (43 characters).
+//!
+//! Production issuance must use [`pairwise_subject_for_issuer`], which binds
+//! the Person Server issuer as well (`aauth-ps-subject-v2`). The legacy
+//! helper is preserved for existing tests and non-issuer comparisons only.
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
@@ -28,7 +32,62 @@ use sha2::{Digest, Sha256};
 /// Domain-separation label for AAuth Person Server pairwise subjects.
 pub const AAUTH_PS_SUBJECT_LABEL: &[u8] = b"aauth-ps-subject-v1";
 
+/// Domain-separation label for issuer-scoped AAuth Person Server pairwise subjects.
+pub const AAUTH_PS_SUBJECT_ISSUER_LABEL: &[u8] = b"aauth-ps-subject-v2";
+
+/// Derive the production pairwise subject for a person at a resource
+/// audience under one Person Server issuer.
+///
+/// HMAC-SHA256 keyed by the Person Server secret over:
+///
+/// ```text
+/// label || 0x00 || len(issuer) || issuer || len(person_id) || person_id || len(audience) || audience
+/// ```
+///
+/// where `label` is `b"aauth-ps-subject-v2"` and lengths are 8-byte
+/// big-endian. The issuer binding keeps the same person and resource apart
+/// across Person Servers even when they share secret bytes. Returns `None`
+/// when the key is shorter than 32 bytes or any other input is empty;
+/// understrength keys, an empty issuer, person id, or resource audience must
+/// never silently derive. All other inputs produce a
+/// fixed-length 43-character base64url (no padding) value.
+///
+/// The derivation takes no signing-key input by design: rotating JWT signing
+/// keys never changes subjects, while rotating the Person Server secret
+/// changes every `sub`.
+pub fn pairwise_subject_for_issuer(
+    ps_secret: &[u8],
+    person_server_issuer: &str,
+    person_id: &str,
+    resource_audience: &str,
+) -> Option<String> {
+    if ps_secret.len() < 32
+        || person_server_issuer.is_empty()
+        || person_id.is_empty()
+        || resource_audience.is_empty()
+    {
+        return None;
+    }
+    let mut mac = Hmac::<Sha256>::new_from_slice(ps_secret).ok()?;
+    mac.update(AAUTH_PS_SUBJECT_ISSUER_LABEL);
+    mac.update(&[0x00]);
+    for field in [
+        person_server_issuer.as_bytes(),
+        person_id.as_bytes(),
+        resource_audience.as_bytes(),
+    ] {
+        mac.update(&(field.len() as u64).to_be_bytes());
+        mac.update(field);
+    }
+    Some(URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
+}
+
 /// Derive a pairwise subject for a person at a resource audience.
+///
+/// Legacy form without issuer binding, preserved for existing tests and
+/// non-issuer comparisons only. Production issuance must use
+/// [`pairwise_subject_for_issuer`], which additionally domain-separates the
+/// Person Server issuer.
 ///
 /// Returns `None` when any input is empty: an empty secret, person id, or
 /// resource audience must never silently derive. All other inputs produce a
@@ -53,7 +112,7 @@ pub fn pairwise_subject(
 
 #[cfg(test)]
 mod tests {
-    use super::pairwise_subject;
+    use super::{pairwise_subject, pairwise_subject_for_issuer};
 
     const SECRET_A: &[u8] = b"0123456789abcdef0123456789abcdef";
     const SECRET_B: &[u8] = b"fedcba9876543210fedcba9876543210";
@@ -107,6 +166,125 @@ mod tests {
             None
         );
         assert_eq!(pairwise_subject(SECRET_A, "alice", ""), None);
+    }
+
+    #[test]
+    fn issuer_scoped_subject_is_stable_and_fixed_length() {
+        let first = pairwise_subject_for_issuer(
+            SECRET_A,
+            "https://ps.example.com",
+            "alice",
+            "https://api.example.com",
+        )
+        .unwrap();
+        let second = pairwise_subject_for_issuer(
+            SECRET_A,
+            "https://ps.example.com",
+            "alice",
+            "https://api.example.com",
+        )
+        .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 43);
+        assert!(
+            first
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        );
+    }
+
+    #[test]
+    fn issuer_scoped_subject_binds_issuer_person_resource_and_secret() {
+        let base = pairwise_subject_for_issuer(
+            SECRET_A,
+            "https://ps.example.com",
+            "alice",
+            "https://api.example.com",
+        )
+        .unwrap();
+        // Same secret, person and audience but a different issuer derive differently.
+        assert_ne!(
+            base,
+            pairwise_subject_for_issuer(
+                SECRET_A,
+                "https://ps-other.example.com",
+                "alice",
+                "https://api.example.com",
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            base,
+            pairwise_subject_for_issuer(
+                SECRET_A,
+                "https://ps.example.com",
+                "bob",
+                "https://api.example.com",
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            base,
+            pairwise_subject_for_issuer(
+                SECRET_A,
+                "https://ps.example.com",
+                "alice",
+                "https://other.example.com",
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            base,
+            pairwise_subject_for_issuer(
+                SECRET_B,
+                "https://ps.example.com",
+                "alice",
+                "https://api.example.com",
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn issuer_scoped_subject_has_no_field_split_ambiguity() {
+        let left =
+            pairwise_subject_for_issuer(SECRET_A, "https://ps.example.com", "ab", "cd").unwrap();
+        let right =
+            pairwise_subject_for_issuer(SECRET_A, "https://ps.example.com", "a", "bcd").unwrap();
+        assert_ne!(left, right);
+        let left = pairwise_subject_for_issuer(SECRET_A, "ab", "cd", "ef").unwrap();
+        let right = pairwise_subject_for_issuer(SECRET_A, "a", "bcd", "ef").unwrap();
+        assert_ne!(left, right);
+    }
+
+    #[test]
+    fn issuer_scoped_subject_refuses_short_key_and_empty_inputs() {
+        assert_eq!(
+            pairwise_subject_for_issuer(
+                b"short",
+                "https://ps.example.com",
+                "alice",
+                "https://api.example.com"
+            ),
+            None
+        );
+        assert_eq!(
+            pairwise_subject_for_issuer(SECRET_A, "", "alice", "https://api.example.com"),
+            None
+        );
+        assert_eq!(
+            pairwise_subject_for_issuer(
+                SECRET_A,
+                "https://ps.example.com",
+                "",
+                "https://api.example.com"
+            ),
+            None
+        );
+        assert_eq!(
+            pairwise_subject_for_issuer(SECRET_A, "https://ps.example.com", "alice", ""),
+            None
+        );
     }
 }
 

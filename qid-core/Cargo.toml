@@ -49,6 +49,7 @@ test-utils = []
 [dev-dependencies]
 insta = { workspace = true }
 proptest = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

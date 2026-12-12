@@ -1,0 +1,319 @@
+//! Single-snapshot projection for OpenID Connect for Identity Assurance, Errata 1 §5.
+//! The caller authenticates the client, checks account lifecycle and binding, validates
+//! the external attestation and its evidence (including revocation), and supplies current
+//! grants. This module neither verifies evidence nor fills gaps from profile data.
+
+use std::collections::{BTreeMap, HashSet};
+
+use serde_json::{Map, Value, json};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+use crate::CiamConsentGrant;
+
+/// One proofing event. Only strings explicitly verified together belong in `claims`.
+pub struct Attestation<'a> {
+    pub realm_id: &'a str,
+    pub user_id: &'a str,
+    pub trust_framework: &'a str,
+    pub verified_at_epoch_seconds: u64,
+    /// Exclusive upper bound.
+    pub expires_at_epoch_seconds: u64,
+    pub claims: &'a BTreeMap<String, String>,
+}
+
+/// Exact target and caller policy. Empty lists authorize nothing in their category.
+pub struct Release<'a> {
+    pub realm_id: &'a str,
+    pub user_id: &'a str,
+    pub client_id: &'a str,
+    pub allowed_frameworks: &'a [&'a str],
+    pub allowed_claims: &'a [&'a str],
+    pub grants: &'a [CiamConsentGrant],
+    pub now_epoch_seconds: u64,
+}
+
+fn matches_string(selector: &Value, actual: &str) -> bool {
+    match selector {
+        Value::Null => true,
+        Value::Object(fields) if fields.is_empty() => true,
+        Value::Object(fields) if fields.len() == 1 => {
+            fields.get("value").is_some_and(|v| v == actual)
+                || fields
+                    .get("values")
+                    .and_then(Value::as_array)
+                    .is_some_and(|vs| {
+                        vs.iter().all(Value::is_string) && vs.iter().any(|v| v == actual)
+                    })
+        }
+        _ => false,
+    }
+}
+
+fn matches_age(selector: &Value, age: u64) -> bool {
+    match selector {
+        Value::Null => true,
+        Value::Object(fields) => {
+            fields.is_empty()
+                || (fields.len() == 1
+                    && fields
+                        .get("max_age")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|max| age <= max))
+        }
+        _ => false,
+    }
+}
+
+fn rfc3339(seconds: u64) -> Option<String> {
+    OffsetDateTime::from_unix_timestamp(seconds.try_into().ok()?)
+        .ok()?
+        .format(&Rfc3339)
+        .ok()
+}
+
+/// Takes and returns the **value** of `verified_claims`; `None` means omit it.
+/// Requires `verification` and `claims` objects; `{}` for claims requests proofing only.
+/// Leaves accept null or an empty object, strings support `value` or `values`, and
+/// verification `time` supports `max_age` in seconds. Unsupported verification constraints
+/// (including evidence) suppress the envelope; unmatched claims are omitted individually.
+/// Consent `verified_claims` releases the framework; `verified_claims.time` is reserved
+/// for the timestamp, and other fields each require `verified_claims.<name>`.
+pub fn project(
+    request: &Value,
+    snapshot: &Attestation<'_>,
+    release: &Release<'_>,
+) -> Option<Value> {
+    let fields = request.as_object()?;
+    let verification = fields.get("verification")?.as_object()?;
+    let requested = fields.get("claims")?.as_object()?;
+    let framework = snapshot.trust_framework;
+    let now = release.now_epoch_seconds;
+    let age = now.checked_sub(snapshot.verified_at_epoch_seconds)?;
+    if fields.len() != 2
+        || snapshot.realm_id != release.realm_id
+        || snapshot.user_id != release.user_id
+        || now >= snapshot.expires_at_epoch_seconds
+        || framework.trim().is_empty()
+        || !release.allowed_frameworks.contains(&framework)
+        || !verification
+            .iter()
+            .all(|(name, selector)| match name.as_str() {
+                "trust_framework" => matches_string(selector, framework),
+                "time" => matches_age(selector, age),
+                _ => false,
+            })
+    {
+        return None;
+    }
+
+    let permissions: HashSet<_> = release
+        .grants
+        .iter()
+        .filter(|g| {
+            !g.revoked
+                && g.granted_at_epoch_seconds <= now
+                && g.realm_id == release.realm_id
+                && g.user_id == release.user_id
+                && g.client_id == release.client_id
+                && g.validate().is_ok()
+        })
+        .flat_map(|g| g.granted_claims.iter().map(String::as_str))
+        .collect();
+    if !permissions.contains("verified_claims") {
+        return None;
+    }
+    let mut proof = json!({"trust_framework": framework});
+    if verification.contains_key("time") && permissions.contains("verified_claims.time") {
+        proof["time"] = Value::String(rfc3339(snapshot.verified_at_epoch_seconds)?);
+    }
+    let mut claims = Map::new();
+    for (name, selector) in requested {
+        if name == "time"
+            || name.trim().is_empty()
+            || !release.allowed_claims.contains(&name.as_str())
+            || !permissions.contains(format!("verified_claims.{name}").as_str())
+        {
+            continue;
+        }
+        if let Some(value) = snapshot
+            .claims
+            .get(name)
+            .filter(|v| matches_string(selector, v))
+        {
+            claims.insert(name.clone(), Value::String(value.clone()));
+        }
+    }
+    Some(json!({"verification": proof, "claims": claims}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grant(permissions: &[&str]) -> CiamConsentGrant {
+        CiamConsentGrant {
+            id: permissions.join(","),
+            realm_id: "r".into(),
+            user_id: "u".into(),
+            client_id: "c".into(),
+            granted_claims: permissions.iter().map(|s| s.to_string()).collect(),
+            terms_version: None,
+            granted_at_epoch_seconds: 1,
+            revoked: false,
+        }
+    }
+
+    fn release(grants: &[CiamConsentGrant]) -> Release<'_> {
+        Release {
+            realm_id: "r",
+            user_id: "u",
+            client_id: "c",
+            allowed_frameworks: &["tf"],
+            allowed_claims: &["given_name", "family_name", "time"],
+            grants,
+            now_epoch_seconds: 110,
+        }
+    }
+
+    fn snapshot(claims: &BTreeMap<String, String>) -> Attestation<'_> {
+        Attestation {
+            realm_id: "r",
+            user_id: "u",
+            trust_framework: "tf",
+            verified_at_epoch_seconds: 100,
+            expires_at_epoch_seconds: 120,
+            claims,
+        }
+    }
+
+    #[test]
+    fn independent_field_release_and_proofing_only() {
+        let claims = ["given_name", "family_name", "time", "other"]
+            .map(|s| (s.to_string(), s.to_uppercase()))
+            .into();
+        let snapshot = snapshot(&claims);
+        let grants = [
+            grant(&["verified_claims"]),
+            grant(&[
+                "verified_claims.time",
+                "verified_claims.given_name",
+                "verified_claims.family_name",
+                "verified_claims.other",
+            ]),
+        ];
+        let request = json!({"verification":{"trust_framework":{"values":["other","tf"]},"time":{"max_age":10}},
+            "claims":{"given_name":{"values":["GIVEN_NAME"]},"family_name":{"value":"wrong"},"other":null,"time":null}});
+        assert_eq!(
+            project(&request, &snapshot, &release(&grants)),
+            Some(
+                json!({"verification":{"trust_framework":"tf","time":"1970-01-01T00:01:40Z"},"claims":{"given_name":"GIVEN_NAME"}})
+            )
+        );
+        let proof = json!({"verification":{"trust_framework":"tf"},"claims":{}});
+        assert_eq!(
+            project(&request, &snapshot, &release(&grants[..1])),
+            Some(proof.clone())
+        );
+        assert_eq!(
+            project(
+                &json!({"verification":{},"claims":{}}),
+                &snapshot,
+                &release(&grants)
+            ),
+            Some(proof)
+        );
+        assert_eq!(
+            project(
+                &json!({"verification":{"trust_framework":null},"claims":{"family_name":null}}),
+                &snapshot,
+                &release(&grants)
+            ),
+            Some(
+                json!({"verification":{"trust_framework":"tf"},"claims":{"family_name":"FAMILY_NAME"}})
+            )
+        );
+        assert!(project(&request, &snapshot, &release(&grants[1..])).is_none());
+    }
+
+    #[test]
+    fn verification_failures_suppress_even_with_framework_consent() {
+        let claims = BTreeMap::new();
+        let snapshot = snapshot(&claims);
+        let grants = [grant(&["verified_claims"])];
+        let release = release(&grants);
+        for request in [
+            json!({"verification":{}}),
+            json!({"verification":{},"claims":null}),
+            json!({"verification":{"evidence":null},"claims":{}}),
+            json!({"verification":{"time":{"max_age":9}},"claims":{}}),
+            json!({"verification":{"time":{"max_age":-1}},"claims":{}}),
+            json!({"verification":{"trust_framework":{"value":"TF"}},"claims":{}}),
+            json!({"verification":{"trust_framework":{"values":["tf",null]}},"claims":{}}),
+        ] {
+            assert!(
+                project(&request, &snapshot, &release).is_none(),
+                "{request}"
+            );
+        }
+    }
+
+    #[test]
+    fn account_validity_policy_and_active_grants_are_mandatory() {
+        let claims = BTreeMap::new();
+        let snapshot = snapshot(&claims);
+        let request = json!({"verification":{},"claims":{}});
+        let base = grant(&["verified_claims"]);
+        let valid = release(std::slice::from_ref(&base));
+        for invalid in [
+            Release {
+                now_epoch_seconds: 99,
+                ..valid
+            },
+            Release {
+                now_epoch_seconds: 120,
+                ..valid
+            },
+            Release {
+                allowed_frameworks: &[],
+                ..valid
+            },
+        ] {
+            assert!(project(&request, &snapshot, &invalid).is_none());
+        }
+        for wrong in [
+            Attestation {
+                realm_id: "other",
+                ..snapshot
+            },
+            Attestation {
+                user_id: "other",
+                ..snapshot
+            },
+        ] {
+            assert!(project(&request, &wrong, &valid).is_none());
+        }
+        let invalid = [
+            CiamConsentGrant {
+                revoked: true,
+                ..base.clone()
+            },
+            CiamConsentGrant {
+                granted_at_epoch_seconds: 111,
+                ..base.clone()
+            },
+            CiamConsentGrant {
+                realm_id: "other".into(),
+                ..base.clone()
+            },
+            CiamConsentGrant {
+                user_id: "other".into(),
+                ..base.clone()
+            },
+            CiamConsentGrant {
+                client_id: "other".into(),
+                ..base
+            },
+        ];
+        assert!(project(&request, &snapshot, &release(&invalid)).is_none());
+    }
+}

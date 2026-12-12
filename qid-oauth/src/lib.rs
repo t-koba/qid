@@ -3,6 +3,7 @@
 //!
 //! Phase 0: token endpoint, introspection, revocation.
 
+pub mod client_metadata;
 pub mod dpop;
 pub mod endpoints;
 pub mod grant_management;

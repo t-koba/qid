@@ -714,6 +714,12 @@ Validation rules:
 | `workload` | SPIFFE, SVID, RATS/EAT, token exchange, CA key reference. |
 | `network_aaa` | RADIUS/TLS/EAP/CAPPORT/CoA/accounting/directory authority. |
 
+`protocols.ciam` carries `consent`, `identity_proofing`, and `attestation` with
+`trusted_admin_ids`, `release_client_ids`, `allowed_frameworks`, and
+`allowed_claims`. Release requires proofing and consent together with OIDC and its
+authorization code flow, nonempty framework and claim allow-lists, and an explicit
+`release_client_ids` entry for the requesting client.
+
 ### SCIM Bulk limits
 
 Set positive integers in `realms[].protocols.scim` to override these defaults:

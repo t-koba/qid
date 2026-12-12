@@ -297,6 +297,36 @@ fn openid_configuration_response<R: Repository>(
         "response_modes_supported".to_string(),
         json!(response_modes_supported(oauth, true)),
     );
+    if realm.protocols.ciam.identity_proofing
+        && realm.protocols.ciam.consent
+        && oidc_config.enabled
+        && oidc_config.authorization_code.enabled
+        && !realm
+            .protocols
+            .ciam
+            .attestation
+            .allowed_frameworks
+            .is_empty()
+        && !realm.protocols.ciam.attestation.allowed_claims.is_empty()
+        && !realm
+            .protocols
+            .ciam
+            .attestation
+            .release_client_ids
+            .is_empty()
+    {
+        let mut frameworks = realm.protocols.ciam.attestation.allowed_frameworks.clone();
+        frameworks.sort();
+        frameworks.dedup();
+        let mut claims = realm.protocols.ciam.attestation.allowed_claims.clone();
+        claims.sort();
+        claims.dedup();
+        metadata.insert("trust_frameworks_supported".to_string(), json!(frameworks));
+        metadata.insert(
+            "claims_in_verified_claims_supported".to_string(),
+            json!(claims),
+        );
+    }
     Json(Value::Object(metadata)).into_response()
 }
 
@@ -840,7 +870,7 @@ async fn userinfo<R: Repository>(
     ) {
         return invalid_token(&error.to_string());
     }
-    let user_id = decoded.user_id;
+    let user_id = decoded.user_id.clone();
     let sub = match qid_oauth::endpoints::userinfo_subject(
         &state,
         realm,
@@ -858,6 +888,13 @@ async fn userinfo<R: Repository>(
     result.insert("sub".to_string(), serde_json::Value::String(sub));
 
     let scopes: Vec<&str> = decoded.scope.split(' ').collect();
+    // Opt-in verified_claims for UserInfo only. The presented access token
+    // stays bound to its refresh family; absence omits silently and never
+    // changes the existing error behavior. Selectors and envelopes never
+    // enter introspection, audit, or logs.
+    if let Some(envelope) = userinfo_verified_claims(&state, realm, &decoded).await {
+        result.insert("verified_claims".to_string(), envelope);
+    }
     if scopes.contains(&"email")
         && let Ok(Some(user)) = state.repo.get_user_by_id(&user_id).await
         && let Some(email) = user.email
@@ -872,6 +909,77 @@ async fn userinfo<R: Repository>(
     }
 
     Json(result).into_response()
+}
+
+/// Project the family-bound `userinfo` selector for the presented access token.
+/// Returns `None` (omit silently) when the family, policy, attestation, or
+/// consent state does not permit release. Storage errors omit as well so the
+/// existing UserInfo behavior is unchanged.
+async fn userinfo_verified_claims<R: Repository>(
+    state: &SharedState<R>,
+    realm: &qid_core::config::RealmConfig,
+    decoded: &qid_oauth::endpoints::DecodedAccessToken,
+) -> Option<Value> {
+    let family_id = decoded.family_id.as_deref()?;
+    let family = state.repo.get_token_family(family_id).await.ok()??;
+    if family.revoked
+        || family.realm_id != decoded.realm_id
+        || family.realm_id != realm.id
+        || family.user_id != decoded.user_id
+        || family.client_id != decoded.client_id
+    {
+        return None;
+    }
+    let deadline = family.refresh_expires_at?;
+    let now = util::now_seconds();
+    if now >= deadline {
+        return None;
+    }
+    let selector = family.userinfo_verified_claims.clone()?;
+    if !family.scopes.iter().any(|s| s == "openid")
+        || !decoded.scope.split(' ').any(|s| s == "openid")
+    {
+        return None;
+    }
+    let client = state
+        .repo
+        .get_client_by_client_id(&RealmId::from(realm.id.clone()), &decoded.client_id)
+        .await
+        .ok()?
+        .filter(|client| client.realm_id == realm.id && client.client_id == decoded.client_id)?;
+    let policy =
+        qid_core::identity_assurance::release_policy(realm, &client, &family.scopes, false)?;
+    let narrowed = qid_core::identity_assurance::select(selector.0, policy)?;
+    let snapshot = state
+        .repo
+        .current_ciam_attestation(&RealmId::from(realm.id.clone()), &decoded.user_id, now)
+        .await
+        .ok()??;
+    let grants = state
+        .repo
+        .list_ciam_consent_grants(
+            &RealmId::from(realm.id.clone()),
+            &decoded.user_id,
+            Some(decoded.client_id.as_str()),
+        )
+        .await
+        .ok()?;
+    let allowed_frameworks: Vec<&str> = policy
+        .allowed_frameworks
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let allowed_claims: Vec<&str> = policy.allowed_claims.iter().map(String::as_str).collect();
+    let context = qid_core::identity_assurance::Release {
+        realm_id: &realm.id,
+        user_id: &decoded.user_id,
+        client_id: &decoded.client_id,
+        allowed_frameworks: &allowed_frameworks,
+        allowed_claims: &allowed_claims,
+        grants: &grants,
+        now_epoch_seconds: now,
+    };
+    qid_core::identity_assurance::release(&Value::Object(narrowed.0), Some(&snapshot), &context)
 }
 
 #[derive(Debug, Deserialize)]

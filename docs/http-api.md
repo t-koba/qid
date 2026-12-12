@@ -542,6 +542,17 @@ The authorization code carries separate selectors. Only the UserInfo selector
 can continue to the token family, subject to current policy at redemption.
 This is not consent and does not enable discovery or disclosure of verified data.
 
+The profile releases `verified_claims` in the ID Token and at UserInfo. Each
+release rechecks the current policy, a current attestation, and active exact
+consent grants (`verified_claims`, optional `verified_claims.time`, and
+`verified_claims.<name>` per requested claim). Revocation, withdrawal, or expiry
+omits silently from both surfaces. UserInfo uses the refresh family bound to the
+presented access token and requires `openid` in both the family and the presented
+scope; a refreshed access token keeps the family binding, while narrowed refresh
+scopes without `openid` release nothing. Discovery advertises
+`trust_frameworks_supported` and `claims_in_verified_claims_supported` only when
+the realm profile is configured for release.
+
 ## PEP, AuthZEN, Captive Portal
 
 AuthZEN-style evaluation is the generic subject/resource/action access surface. The PEP decision API is the richer low-latency PDP surface for proxies, gateways, service meshes, resource servers, and qpx-like edges that need decision metadata and qid-owned obligations.

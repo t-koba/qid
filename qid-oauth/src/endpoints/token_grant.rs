@@ -181,6 +181,7 @@ pub(super) async fn redeem_code<R: Repository>(
         access_token: None,
         access_expires_at: None,
         session_id: auth_code.session_id.as_deref(),
+        verified_claims: None,
     };
     if cimd {
         let (access_token, expires_in) = issue_access_token(
@@ -205,6 +206,53 @@ pub(super) async fn redeem_code<R: Repository>(
             issued_token_type: None,
         });
     }
+    // Opt-in verified_claims for the ID Token only. The stored selector is
+    // narrowed against the current policy, then projected against a current
+    // attestation and active exact consent grants. Absence, withdrawal and
+    // lookup errors omit silently: optional claims must never fail an otherwise
+    // valid redemption. Selectors and envelopes never enter access, refresh,
+    // introspection, audit, or logs.
+    let id_token_verified_claims = async {
+        let selector = auth_code.id_token_verified_claims.clone()?;
+        let policy = qid_core::identity_assurance::release_policy(realm, client, &scopes, cimd)?;
+        let narrowed = qid_core::identity_assurance::select(selector.0, policy)?;
+        let now = qid_core::util::now_seconds();
+        let realm_id = RealmId::from(realm.id.clone());
+        let snapshot = state
+            .repo
+            .current_ciam_attestation(&realm_id, &auth_code.user_id, now)
+            .await
+            .ok()??;
+        let grants = state
+            .repo
+            .list_ciam_consent_grants(
+                &realm_id,
+                &auth_code.user_id,
+                Some(auth_code.client_id.as_str()),
+            )
+            .await
+            .ok()?;
+        let allowed_frameworks: Vec<&str> = policy
+            .allowed_frameworks
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let allowed_claims: Vec<&str> = policy.allowed_claims.iter().map(String::as_str).collect();
+        qid_core::identity_assurance::release(
+            &serde_json::Value::Object(narrowed.0),
+            Some(&snapshot),
+            &qid_core::identity_assurance::Release {
+                realm_id: &realm.id,
+                user_id: &auth_code.user_id,
+                client_id: &auth_code.client_id,
+                allowed_frameworks: &allowed_frameworks,
+                allowed_claims: &allowed_claims,
+                grants: &grants,
+                now_epoch_seconds: now,
+            },
+        )
+    }
+    .await;
     let pair = issue_token_pair(
         state,
         &issuer,
@@ -250,6 +298,7 @@ pub(super) async fn redeem_code<R: Repository>(
                 access_token: Some(&pair.access_token),
                 access_expires_at: None,
                 session_id: None,
+                verified_claims: id_token_verified_claims.as_ref(),
             },
             sub_override.as_deref(),
         )?),
@@ -385,6 +434,7 @@ pub async fn client_credentials_grant<R: Repository>(
             access_token: None,
             access_expires_at: None,
             session_id: None,
+            verified_claims: None,
         },
         pairwise_subject.as_deref(),
     )
@@ -746,6 +796,7 @@ pub async fn refresh_token_grant<R: Repository>(
             access_token: None,
             access_expires_at: Some(refresh_deadline),
             session_id: None,
+            verified_claims: None,
         },
     )?;
     let refresh = sign_refresh_token(

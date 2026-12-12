@@ -206,6 +206,7 @@ async fn issue_request_token(
             access_token: None,
             access_expires_at: None,
             session_id: None,
+            verified_claims: None,
             audience: Some(audiences),
             resource: None,
             authorization_details: None,

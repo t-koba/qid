@@ -44,6 +44,9 @@ pub struct DecodedAccessToken {
     pub realm_id: String,
     pub exp: u64,
     pub scope: String,
+    /// Owning refresh family, when the token was issued in one. Internal
+    /// only: never serialized into introspection responses, logs, or JWTs.
+    pub family_id: Option<String>,
     pub cnf: Option<serde_json::Value>,
     pub aud: Vec<String>,
     pub resource: Vec<String>,
@@ -702,6 +705,7 @@ pub async fn decode_access_token<R: Repository>(
         realm_id: record.realm_id,
         exp: record.expires_at,
         scope: record.scopes.join(" "),
+        family_id: record.family_id,
         cnf: record.cnf,
         aud: record.audience,
         resource: record.resource,

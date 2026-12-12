@@ -509,6 +509,7 @@ pub(crate) async fn device_code_grant<R: Repository>(
             access_token: None,
             access_expires_at: None,
             session_id: None,
+            verified_claims: None,
         },
         pairwise_subject.as_deref(),
         None,

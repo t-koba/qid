@@ -164,6 +164,19 @@ fn rfc3339(seconds: u64) -> Option<String> {
         .ok()
 }
 
+/// Current snapshot plus active exact grants, or omit. The snapshot must be
+/// current; `None` omits without signalling. Merges the supplied grants with
+/// the caller policy before projecting.
+pub fn release(
+    request: &Value,
+    snapshot: Option<&Attestation>,
+    release: &Release<'_>,
+) -> Option<Value> {
+    let snapshot = snapshot?;
+    snapshot.validate_current(release.now_epoch_seconds).ok()?;
+    project(request, snapshot, release)
+}
+
 /// Takes and returns the **value** of `verified_claims`; `None` means omit it.
 /// Requires `verification` and `claims` objects; `{}` for claims requests proofing only.
 /// Leaves accept null or an empty object, strings support `value` or `values`, and

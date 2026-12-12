@@ -239,6 +239,7 @@ async fn issue_request_token(state: &SharedState<SqlRepository>, user: &User) ->
             access_token: None,
             access_expires_at: None,
             session_id: None,
+            verified_claims: None,
             audience: Some(&[REQUEST_AUDIENCE.to_string()]),
             resource: None,
             authorization_details: None,

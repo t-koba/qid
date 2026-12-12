@@ -37,6 +37,9 @@ pub struct TokenIssueClaims<'a> {
     /// Originating browser session, when the issuance was authorized in one.
     /// Persisted with the family; refresh fails closed once it ends.
     pub session_id: Option<&'a str>,
+    /// Projected `verified_claims` envelope for the ID Token only. Never
+    /// copied into access tokens, refresh tokens, or the stored family.
+    pub verified_claims: Option<&'a serde_json::Value>,
 }
 
 #[expect(
@@ -67,6 +70,7 @@ pub async fn issue_token_pair<R: Repository>(
         .min(refresh_expires_at);
     let access_claims = TokenIssueClaims {
         access_expires_at: Some(refresh_expires_at),
+        verified_claims: None,
         ..claims
     };
 
@@ -420,6 +424,9 @@ pub fn issue_id_token<R: Repository>(
     if let Some(code) = claims.authorization_code {
         let c_hash = left_most_128_hash_base64url(code.as_bytes());
         extra.insert("c_hash".to_string(), serde_json::Value::String(c_hash));
+    }
+    if let Some(envelope) = claims.verified_claims {
+        extra.insert("verified_claims".to_string(), envelope.clone());
     }
 
     let sub = sub_override.unwrap_or(&user.id);

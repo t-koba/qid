@@ -37,6 +37,7 @@ import io.ktor.client.request.url
 import io.ktor.http.HttpMethod
 import io.ktor.http.URLProtocol
 import io.ktor.http.Url
+import io.ktor.http.encodedPath
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -234,7 +235,7 @@ private suspend fun runWallet(input: WalletInput, pinnedRoot: X509Certificate, h
         fail("holder key is malformed")
     }
     val issued = try {
-        with(NimbusSdJwtOps) { unverifiedIssuanceFrom(input.credential).getOrThrow() }
+        with(DefaultSdJwtOps) { unverifiedIssuanceFrom(input.credential).getOrThrow() }
     } catch (_: Exception) {
         fail("credential is malformed")
     }
@@ -249,7 +250,7 @@ private suspend fun runWallet(input: WalletInput, pinnedRoot: X509Certificate, h
         }
     }
     val serializedPresentation = try {
-        with(NimbusSdJwtOps) {
+        with(DefaultSdJwtOps) {
             presentation.serializeWithKeyBinding(keyBindingJwt).getOrThrow()
         }
     } catch (_: Exception) {

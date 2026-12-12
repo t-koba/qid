@@ -471,6 +471,18 @@ async fn sql_authentication_ownership_migration_drops_orphans_and_preserves_live
     .execute(&pool)
     .await
     .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../migrations/20250630000004_token_family_refresh_deadline.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../migrations/20261212000003_verified_claims_selectors.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
     assert_eq!(
         serde_json::to_value(repo.get_authorization_code("live").await.unwrap()).unwrap(),
         code

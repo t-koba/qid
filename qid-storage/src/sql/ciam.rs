@@ -888,7 +888,49 @@ impl CiamRepository for SqlRepository {
         revoked_at_epoch_seconds: u64,
         audit: &AuditEvent,
     ) -> QidResult<bool> {
-        let bound = self.aauth_agent_enrollment(realm, issuer, agent_id).await?;
+        let mut tx = self
+            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        // Read the binding inside the write transaction (PostgreSQL locks
+        // the enrollment row) so owner, prior state, the update, and the
+        // audit are one atomic decision: a concurrent put cannot swap the
+        // owner, and a concurrent revocation cannot be overwritten,
+        // between the read and the update.
+        let bound: Option<AgentEnrollment> = {
+            let row: Option<(String, String, i64, i64, Option<i64>)> = sqlx::query_as(
+                match self.database_kind {
+                    SqlDatabaseKind::Sqlite => {
+                        "SELECT a.user_id, a.public_key_jwk, a.created_at, a.expires_at, a.revoked_at FROM aauth_agent_enrollments a JOIN users u ON u.id = a.user_id AND u.realm_id = a.realm_id WHERE a.realm_id = $1 AND a.person_server_issuer = $2 AND a.agent_id = $3"
+                    }
+                    SqlDatabaseKind::Postgres => {
+                        "SELECT a.user_id, a.public_key_jwk, a.created_at, a.expires_at, a.revoked_at FROM aauth_agent_enrollments a JOIN users u ON u.id = a.user_id AND u.realm_id = a.realm_id WHERE a.realm_id = $1 AND a.person_server_issuer = $2 AND a.agent_id = $3 FOR UPDATE OF a"
+                    }
+                },
+            )
+            .bind(realm.as_str())
+            .bind(issuer)
+            .bind(agent_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage_to_qid_error)?;
+            match row {
+                Some((user_id, public_key, created, expires, revoked)) => Some(AgentEnrollment {
+                    realm_id: realm.0.clone(),
+                    person_server_issuer: issuer.into(),
+                    agent_id: agent_id.into(),
+                    user_id,
+                    public_key_jwk: serde_json::from_str(&public_key).map_err(|_| {
+                        QidError::Internal {
+                            message: "invalid stored aauth enrollment key".into(),
+                        }
+                    })?,
+                    created_at_epoch_seconds: created.try_into().unwrap_or_default(),
+                    expires_at_epoch_seconds: expires.try_into().unwrap_or_default(),
+                    revoked_at_epoch_seconds: revoked.map(|value| value as u64),
+                }),
+                None => None,
+            }
+        };
         let expected = bound
             .as_ref()
             .map(|enrollment| enrollment.user_id.as_str())
@@ -899,28 +941,29 @@ impl CiamRepository for SqlRepository {
             expected,
             "aauth.agent_enrollment.revoke",
         )?;
-        let mut tx = self
-            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
-        let mut updated = match bound {
-            Some(enrollment) => enrollment,
-            None => {
-                // Unknown bindings still record the audit, mirroring
-                // attestation revocation.
-                Self::append_audit_event_in(&mut tx, audit).await?;
-                tx.commit().await.map_err(storage_to_qid_error)?;
-                return Ok(false);
-            }
+        let Some(mut updated) = bound else {
+            // Unknown bindings still record the audit, mirroring
+            // attestation revocation.
+            Self::append_audit_event_in(&mut tx, audit).await?;
+            tx.commit().await.map_err(storage_to_qid_error)?;
+            return Ok(false);
         };
-        // Idempotent revocation keeps the earlier timestamp.
+        // Idempotent revocation keeps the earlier timestamp; the
+        // `revoked_at IS NULL` guard makes concurrent revocations safe
+        // even where the read lock cannot serialize them.
         if updated.revoked_at_epoch_seconds.is_none() {
             updated.revoked_at_epoch_seconds = Some(revoked_at_epoch_seconds);
+            updated.validate()?;
+            let result = sqlx::query("UPDATE aauth_agent_enrollments SET revoked_at = $1 WHERE realm_id = $2 AND person_server_issuer = $3 AND agent_id = $4 AND revoked_at IS NULL")
+                .bind(updated.revoked_at_epoch_seconds.map(|value| value as i64))
+                .bind(realm.as_str()).bind(issuer).bind(agent_id)
+                .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
+            if result.rows_affected() != 1 {
+                return Err(QidError::Internal {
+                    message: "aauth enrollment changed during revocation".into(),
+                });
+            }
         }
-        updated.validate()?;
-        sqlx::query("UPDATE aauth_agent_enrollments SET revoked_at = $1 WHERE realm_id = $2 AND person_server_issuer = $3 AND agent_id = $4")
-            .bind(updated.revoked_at_epoch_seconds.map(|value| value as i64))
-            .bind(realm.as_str()).bind(issuer).bind(agent_id)
-            .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
         Self::append_audit_event_in(&mut tx, audit).await?;
         tx.commit().await.map_err(storage_to_qid_error)?;
         Ok(true)

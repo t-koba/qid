@@ -332,6 +332,17 @@ async fn file_and_sqlite_aauth_enrollment_lifecycle() {
                 .await
                 .is_err()
         );
+        // A fresh, unrevoked enrollment for the revocation failure below:
+        // idempotent re-revocation of alice's row writes nothing, so the
+        // persistence-boundary failure is exercised on bob's row instead.
+        let bob = AgentEnrollment {
+            agent_id: "aauth:bob@example.com".into(),
+            expires_at_epoch_seconds: 30,
+            ..enrollment()
+        };
+        repo.put_aauth_agent_enrollment(&bob, &audit("seed-bob", "put"))
+            .await
+            .unwrap();
         // Fail replacement, revocation, cleanup and cascade at the persistence boundary.
         let mut sql = if matches!(repo, AnyRepository::Sql(_)) {
             let mut conn = sqlx::AnyConnection::connect(&url).await.unwrap();
@@ -366,12 +377,27 @@ async fn file_and_sqlite_aauth_enrollment_lifecycle() {
             repo.revoke_aauth_agent_enrollment(
                 &realm,
                 ISSUER,
-                "aauth:alice@example.com",
+                "aauth:bob@example.com",
                 13,
                 &audit("failed-revoke", "revoke"),
             )
             .await
             .is_err()
+        );
+        assert_eq!(
+            repo.aauth_agent_enrollment(&realm, ISSUER, "aauth:bob@example.com")
+                .await
+                .unwrap()
+                .and_then(|enrollment| enrollment.revoked_at_epoch_seconds),
+            None
+        );
+        assert!(
+            !repo
+                .list_audit_events(Some(&realm), 50)
+                .await
+                .unwrap()
+                .iter()
+                .any(|event| event.id == "failed-revoke")
         );
         assert!(
             repo.delete_expired_aauth_agent_enrollments(20, 1)

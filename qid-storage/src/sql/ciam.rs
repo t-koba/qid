@@ -793,7 +793,8 @@ impl CiamRepository for SqlRepository {
                 message: "aauth enrollment serialization failed".into(),
             })?;
         // Rows written before the thumbprint column existed carry NULL and
-        // stay invisible to thumbprint lookup until a re-put refreshes them.
+        // stay invisible to thumbprint lookup until repair or a re-put
+        // refreshes them. Fresh puts are recorded as checked.
         let thumbprint = qid_core::aauth::jwk_thumbprint(&enrollment.public_key_jwk);
         // Prevent deletion and ID reuse between checking ownership and replacement.
         let mut tx = self
@@ -815,8 +816,8 @@ impl CiamRepository for SqlRepository {
                 resource: "aauth enrollment owner".into(),
             });
         }
-        sqlx::query("INSERT INTO aauth_agent_enrollments (realm_id, person_server_issuer, agent_id, user_id, public_key_jwk, key_thumbprint, created_at, expires_at, revoked_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) \
-            ON CONFLICT(realm_id, person_server_issuer, agent_id) DO UPDATE SET user_id = excluded.user_id, public_key_jwk = excluded.public_key_jwk, key_thumbprint = excluded.key_thumbprint, created_at = excluded.created_at, expires_at = excluded.expires_at, revoked_at = excluded.revoked_at")
+        sqlx::query("INSERT INTO aauth_agent_enrollments (realm_id, person_server_issuer, agent_id, user_id, public_key_jwk, key_thumbprint, key_thumbprint_checked, created_at, expires_at, revoked_at) VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8,$9) \
+            ON CONFLICT(realm_id, person_server_issuer, agent_id) DO UPDATE SET user_id = excluded.user_id, public_key_jwk = excluded.public_key_jwk, key_thumbprint = excluded.key_thumbprint, key_thumbprint_checked = 1, created_at = excluded.created_at, expires_at = excluded.expires_at, revoked_at = excluded.revoked_at")
             .bind(&enrollment.realm_id).bind(&enrollment.person_server_issuer).bind(&enrollment.agent_id).bind(&enrollment.user_id).bind(public_key).bind(thumbprint)
             .bind(enrollment.created_at_epoch_seconds as i64).bind(enrollment.expires_at_epoch_seconds as i64).bind(enrollment.revoked_at_epoch_seconds.map(|value| value as i64))
             .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
@@ -868,9 +869,12 @@ impl CiamRepository for SqlRepository {
             // Rows predating the thumbprint column have NULL thumbprints.
             // Repair them on read (bounded scan, persisted back
             // best-effort) so upgraded databases keep working without a
-            // rewrite of every enrollment.
+            // rewrite of every enrollment. Every examined row stops
+            // occupying future pages: repairable rows persist the computed
+            // thumbprint, while unthumbprintable rows are durably marked
+            // checked without becoming authenticatable.
             let legacy: Vec<(String, String, String, i64, i64, Option<i64>)> = sqlx::query_as(
-                "SELECT user_id, agent_id, public_key_jwk, created_at, expires_at, revoked_at FROM aauth_agent_enrollments WHERE realm_id = $1 AND person_server_issuer = $2 AND key_thumbprint IS NULL ORDER BY agent_id ASC LIMIT 1000",
+                "SELECT user_id, agent_id, public_key_jwk, created_at, expires_at, revoked_at FROM aauth_agent_enrollments WHERE realm_id = $1 AND person_server_issuer = $2 AND key_thumbprint IS NULL AND key_thumbprint_checked = 0 ORDER BY agent_id ASC LIMIT 1000",
             )
             .bind(realm.as_str()).bind(issuer).fetch_all(&self.pool).await.map_err(storage_to_qid_error)?;
             let mut found = None;
@@ -884,17 +888,27 @@ impl CiamRepository for SqlRepository {
             ) in legacy
             {
                 let Ok(jwk) = serde_json::from_str::<serde_json::Value>(&legacy_key) else {
+                    sqlx::query(
+                        "UPDATE aauth_agent_enrollments SET key_thumbprint_checked = 1 WHERE realm_id = $1 AND person_server_issuer = $2 AND agent_id = $3 AND key_thumbprint IS NULL AND key_thumbprint_checked = 0",
+                    )
+                    .bind(realm.as_str()).bind(issuer).bind(&legacy_agent)
+                    .execute(&self.pool).await.map_err(storage_to_qid_error)?;
                     continue;
                 };
                 let Some(computed) = qid_core::aauth::jwk_thumbprint(&jwk) else {
+                    sqlx::query(
+                        "UPDATE aauth_agent_enrollments SET key_thumbprint_checked = 1 WHERE realm_id = $1 AND person_server_issuer = $2 AND agent_id = $3 AND key_thumbprint IS NULL AND key_thumbprint_checked = 0",
+                    )
+                    .bind(realm.as_str()).bind(issuer).bind(&legacy_agent)
+                    .execute(&self.pool).await.map_err(storage_to_qid_error)?;
                     continue;
                 };
-                let _ = sqlx::query(
-                    "UPDATE aauth_agent_enrollments SET key_thumbprint = $1 WHERE realm_id = $2 AND person_server_issuer = $3 AND agent_id = $4 AND key_thumbprint IS NULL",
+                let repaired = sqlx::query(
+                    "UPDATE aauth_agent_enrollments SET key_thumbprint = $1, key_thumbprint_checked = 1 WHERE realm_id = $2 AND person_server_issuer = $3 AND agent_id = $4 AND key_thumbprint IS NULL AND key_thumbprint_checked = 0",
                 )
                 .bind(&computed).bind(realm.as_str()).bind(issuer).bind(&legacy_agent)
-                .execute(&self.pool).await;
-                if computed == thumbprint && found.is_none() {
+                .execute(&self.pool).await.map_err(storage_to_qid_error)?;
+                if computed == thumbprint && found.is_none() && repaired.rows_affected() == 1 {
                     found = Some(AgentEnrollment {
                         realm_id: realm.0.clone(),
                         person_server_issuer: issuer.into(),

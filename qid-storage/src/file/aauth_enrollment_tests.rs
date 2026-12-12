@@ -651,3 +651,87 @@ async fn file_and_sqlite_aauth_enrollment_thumbprint_lookup() {
         }
     }
 }
+
+#[tokio::test]
+async fn sqlite_legacy_thumbprint_repair_pages_past_checked_invalid_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("paged-repair.db").display());
+    let repo = AnyRepository::connect(&url).await.unwrap();
+    seed(&repo).await;
+    let realm = RealmId::from("r");
+    let valid_jwk = serde_json::json!({"kty": "OKP", "crv": "Ed25519", "x": "paged-legacy-key"});
+    let thumbprint = qid_core::aauth::jwk_thumbprint(&valid_jwk).expect("thumbprint");
+    // The seeded enrollment uses a different key, so the direct thumbprint
+    // hit misses and the bounded legacy repair runs.
+    assert_ne!(
+        thumbprint,
+        qid_core::aauth::jwk_thumbprint(&enrollment().public_key_jwk).unwrap()
+    );
+    let invalid_jwk = serde_json::json!({"kty": "OKP", "crv": "Ed25519"});
+    assert!(qid_core::aauth::jwk_thumbprint(&invalid_jwk).is_none());
+    let valid_agent = "aauth:legacy-zzzz@example.com";
+    let mut conn = sqlx::AnyConnection::connect(&url).await.unwrap();
+    for index in 0..1000 {
+        let agent_id = format!("aauth:legacy-{index:04}@example.com");
+        assert!(agent_id.as_str() < valid_agent);
+        sqlx::query("INSERT INTO aauth_agent_enrollments (realm_id, person_server_issuer, agent_id, user_id, public_key_jwk, created_at, expires_at, revoked_at, key_thumbprint) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULL)")
+            .bind("r").bind(ISSUER).bind(agent_id).bind("u")
+            .bind(invalid_jwk.to_string()).bind(10i64).bind(20i64).bind(None::<i64>)
+            .execute(&mut conn).await.unwrap();
+    }
+    sqlx::query("INSERT INTO aauth_agent_enrollments (realm_id, person_server_issuer, agent_id, user_id, public_key_jwk, created_at, expires_at, revoked_at, key_thumbprint) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULL)")
+        .bind("r").bind(ISSUER).bind(valid_agent).bind("u")
+        .bind(valid_jwk.to_string()).bind(10i64).bind(20i64).bind(None::<i64>)
+        .execute(&mut conn).await.unwrap();
+    drop(conn);
+    // The valid row sorts after the 1000 invalid rows, so the first bounded
+    // page only inspects invalid rows and misses.
+    assert!(
+        repo.aauth_agent_enrollment_by_thumbprint(&realm, ISSUER, &thumbprint)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut conn = sqlx::AnyConnection::connect(&url).await.unwrap();
+    let marked: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM aauth_agent_enrollments WHERE realm_id = $1 AND person_server_issuer = $2 AND key_thumbprint IS NULL AND key_thumbprint_checked = 1")
+            .bind("r").bind(ISSUER)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(marked.0, 1000);
+    let valid_state: (Option<String>, i64) =
+        sqlx::query_as("SELECT key_thumbprint, key_thumbprint_checked FROM aauth_agent_enrollments WHERE agent_id = $1")
+            .bind(valid_agent)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(valid_state, (None, 0));
+    drop(conn);
+    // The next lookup pages past the checked rows, repairs the valid row,
+    // and returns it with its owner.
+    let found = repo
+        .aauth_agent_enrollment_by_thumbprint(&realm, ISSUER, &thumbprint)
+        .await
+        .unwrap()
+        .expect("valid legacy row repaired after paging past checked rows");
+    assert_eq!(found.agent_id, valid_agent);
+    assert_eq!(found.user_id, "u");
+    let mut conn = sqlx::AnyConnection::connect(&url).await.unwrap();
+    let stored: (Option<String>, i64) =
+        sqlx::query_as("SELECT key_thumbprint, key_thumbprint_checked FROM aauth_agent_enrollments WHERE agent_id = $1")
+            .bind(valid_agent)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(stored, (Some(thumbprint), 1));
+    // Invalid rows stay marked without becoming authenticatable.
+    let invalid_sample: (Option<String>, i64) =
+        sqlx::query_as("SELECT key_thumbprint, key_thumbprint_checked FROM aauth_agent_enrollments WHERE agent_id = $1")
+            .bind("aauth:legacy-0000@example.com")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(invalid_sample, (None, 1));
+    drop(conn);
+}

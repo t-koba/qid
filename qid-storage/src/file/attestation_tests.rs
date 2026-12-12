@@ -27,6 +27,22 @@ fn proof() -> Attestation {
     }
 }
 
+fn audit(id: &str, op: &str) -> AuditEvent {
+    AuditEvent {
+        id: id.into(),
+        realm_id: Some("r".into()),
+        actor: "admin".into(),
+        action: format!("ciam.attestation.{op}"),
+        target_type: "user".into(),
+        target_id: "u".into(),
+        reason: String::new(),
+        metadata_json: serde_json::json!({}),
+        created_at: 10,
+        previous_hash: None,
+        event_hash: None,
+    }
+}
+
 async fn seed(repo: &impl crate::Repository) {
     for realm in ["r", "peer"] {
         repo.create_realm(
@@ -39,7 +55,9 @@ async fn seed(repo: &impl crate::Repository) {
         .unwrap();
     }
     repo.create_user(&account("u")).await.unwrap();
-    repo.put_ciam_attestation(&proof(), 10).await.unwrap();
+    repo.put_ciam_attestation(&proof(), 10, &audit("seed", "put"))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -73,8 +91,14 @@ async fn file_and_sqlite_attestation_lifecycle() {
                 .as_object_mut()
                 .unwrap()
                 .extend(change.as_object().unwrap().clone());
+            let snapshot: Attestation = serde_json::from_value(value).unwrap();
+            let event = AuditEvent {
+                realm_id: Some(snapshot.realm_id.clone()),
+                target_id: snapshot.user_id.clone(),
+                ..audit("invalid", "put")
+            };
             assert!(
-                repo.put_ciam_attestation(&serde_json::from_value(value).unwrap(), 15)
+                repo.put_ciam_attestation(&snapshot, 15, &event)
                     .await
                     .is_err(),
                 "{change}"
@@ -91,7 +115,16 @@ async fn file_and_sqlite_attestation_lifecycle() {
         })
         .await
         .unwrap();
-        repo.revoke_ciam_attestation(&peer, "u").await.unwrap();
+        repo.revoke_ciam_attestation(
+            &peer,
+            "u",
+            &AuditEvent {
+                realm_id: Some("peer".into()),
+                ..audit("peer", "revoke")
+            },
+        )
+        .await
+        .unwrap();
         assert!(
             repo.current_ciam_attestation(&peer, "u", 10)
                 .await
@@ -117,6 +150,41 @@ async fn file_and_sqlite_attestation_lifecycle() {
             expires_at_epoch_seconds: 30,
             ..proof()
         };
+        let put = audit("replace", "put");
+        let revoke = audit("remove", "revoke");
+        for bad in [
+            AuditEvent {
+                actor: " ".into(),
+                ..put.clone()
+            },
+            AuditEvent {
+                realm_id: None,
+                ..put.clone()
+            },
+            AuditEvent {
+                target_type: "client".into(),
+                ..put.clone()
+            },
+            AuditEvent {
+                target_id: "v".into(),
+                ..put.clone()
+            },
+            revoke.clone(),
+            audit("seed", "put"),
+        ] {
+            assert!(
+                repo.put_ciam_attestation(&replacement, 11, &bad)
+                    .await
+                    .is_err()
+            );
+        }
+        for bad in [&put, &audit("seed", "revoke")] {
+            assert!(
+                repo.revoke_ciam_attestation(&realm, "u", bad)
+                    .await
+                    .is_err()
+            );
+        }
         // Fail replacement, revocation, cleanup and cascade at the persistence boundary.
         let mut sql = if matches!(repo, AnyRepository::Sql(_)) {
             let mut conn = sqlx::AnyConnection::connect(&url).await.unwrap();
@@ -126,8 +194,16 @@ async fn file_and_sqlite_attestation_lifecycle() {
             std::fs::create_dir(path.with_extension("tmp")).unwrap();
             None
         };
-        assert!(repo.put_ciam_attestation(&replacement, 11).await.is_err());
-        assert!(repo.revoke_ciam_attestation(&realm, "u").await.is_err());
+        assert!(
+            repo.put_ciam_attestation(&replacement, 11, &put)
+                .await
+                .is_err()
+        );
+        assert!(
+            repo.revoke_ciam_attestation(&realm, "u", &revoke)
+                .await
+                .is_err()
+        );
         assert!(repo.cleanup_expired_ciam_attestations(20, 1).await.is_err());
         assert!(repo.delete_user("u", Some("r")).await.is_err());
         assert_eq!(
@@ -144,7 +220,9 @@ async fn file_and_sqlite_attestation_lifecycle() {
         } else {
             std::fs::remove_dir(path.with_extension("tmp")).unwrap();
         }
-        repo.put_ciam_attestation(&replacement, 11).await.unwrap();
+        repo.put_ciam_attestation(&replacement, 11, &put)
+            .await
+            .unwrap();
         for id in ["v", "w"] {
             repo.create_user(&account(id)).await.unwrap();
             repo.put_ciam_attestation(
@@ -153,6 +231,10 @@ async fn file_and_sqlite_attestation_lifecycle() {
                     ..proof()
                 },
                 10,
+                &AuditEvent {
+                    target_id: id.into(),
+                    ..audit(id, "put")
+                },
             )
             .await
             .unwrap();
@@ -172,14 +254,25 @@ async fn file_and_sqlite_attestation_lifecycle() {
                 .unwrap(),
             Some(replacement)
         );
-        repo.revoke_ciam_attestation(&realm, "u").await.unwrap();
+        repo.revoke_ciam_attestation(&realm, "u", &revoke)
+            .await
+            .unwrap();
         assert!(
             repo.current_ciam_attestation(&realm, "u", 11)
                 .await
                 .unwrap()
                 .is_none()
         );
-        repo.put_ciam_attestation(&proof(), 11).await.unwrap();
+        let events = repo.list_audit_events(Some(&realm), 10).await.unwrap();
+        assert_eq!(events.len(), 5);
+        for expected in [put, revoke] {
+            let event = events.iter().find(|e| e.id == expected.id).unwrap();
+            assert_eq!(event.action, expected.action);
+            assert!(event.event_hash.is_some());
+        }
+        repo.put_ciam_attestation(&proof(), 11, &audit("restore", "put"))
+            .await
+            .unwrap();
         repo.delete_user("u", Some("r")).await.unwrap();
         repo.create_user(&account("u")).await.unwrap();
         assert!(
@@ -196,9 +289,10 @@ async fn cancelled_attestation_write_completes_rollback() {
     use super::persistence_tests::{TestFile, assert_pending, complete, pause_next_write};
     let (file, repo) = TestFile::new().await;
     seed(&repo).await;
-    let (reached, resume) = pause_next_write(&repo, true);
+    let (reached, resume) = pause_next_write(&repo, false);
     let realm = RealmId::from("r");
-    let mut revoke = Box::pin(repo.revoke_ciam_attestation(&realm, "u"));
+    let revoke = audit("remove", "revoke");
+    let mut revoke = Box::pin(repo.revoke_ciam_attestation(&realm, "u", &revoke));
     assert_pending(revoke.as_mut()).await;
     complete(reached).await.unwrap();
     drop(revoke);
@@ -210,6 +304,7 @@ async fn cancelled_attestation_write_completes_rollback() {
             .unwrap(),
         Some(proof())
     );
+    assert_eq!(repo.list_audit_events(None, 10).await.unwrap().len(), 1);
     drop(repo);
     assert_eq!(
         file.reopen()

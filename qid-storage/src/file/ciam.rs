@@ -729,10 +729,21 @@ impl CiamRepository for FileRepository {
         Ok(profiles)
     }
 
-    async fn put_ciam_attestation(&self, snapshot: &Attestation, now: u64) -> QidResult<()> {
+    async fn put_ciam_attestation(
+        &self,
+        snapshot: &Attestation,
+        now: u64,
+        audit: &AuditEvent,
+    ) -> QidResult<()> {
+        crate::domain::validate_attestation_audit(
+            audit,
+            &snapshot.realm_id,
+            &snapshot.user_id,
+            "ciam.attestation.put",
+        )?;
         snapshot.validate_current(now)?;
         let snapshot = snapshot.clone();
-        self.change_attestations(move |store| {
+        self.change_attestations(Some(audit), move |store| {
             if !store.owns_attestation(&snapshot) {
                 return Err(QidError::NotFound {
                     resource: "attestation owner".into(),
@@ -763,8 +774,19 @@ impl CiamRepository for FileRepository {
             .cloned())
     }
 
-    async fn revoke_ciam_attestation(&self, realm: &RealmId, user: &str) -> QidResult<()> {
-        self.change_attestations(|store| {
+    async fn revoke_ciam_attestation(
+        &self,
+        realm: &RealmId,
+        user: &str,
+        audit: &AuditEvent,
+    ) -> QidResult<()> {
+        crate::domain::validate_attestation_audit(
+            audit,
+            realm.as_str(),
+            user,
+            "ciam.attestation.revoke",
+        )?;
+        self.change_attestations(Some(audit), |store| {
             Ok(store
                 .ciam_attestations
                 .get(user)
@@ -779,7 +801,7 @@ impl CiamRepository for FileRepository {
 
     async fn cleanup_expired_ciam_attestations(&self, now: u64, limit: u32) -> QidResult<u64> {
         crate::oidc_continuation::validate_cleanup(now, limit)?;
-        self.change_attestations(|store| {
+        self.change_attestations(None, |store| {
             Ok(store
                 .attestation_expiries
                 .iter()
@@ -794,10 +816,21 @@ impl CiamRepository for FileRepository {
 
 impl FileRepository {
     async fn write_locked_store(&self, save_guard: &impl Sync, store: &Store) -> QidResult<()> {
+        self.persist_unless_cancelled(save_guard, store, || false)
+            .await
+    }
+
+    async fn persist_unless_cancelled(
+        &self,
+        save_guard: &impl Sync,
+        store: &Store,
+        cancelled: impl FnOnce() -> bool,
+    ) -> QidResult<()> {
         let content = serde_json::to_string(store).map_err(|_| QidError::Internal {
             message: "failed to serialize store".into(),
         })?;
-        self.write_store_content_locked(save_guard, &content).await
+        self.write_store_unless_cancelled(save_guard, &content, cancelled)
+            .await
     }
 
     async fn insert_password_reset_token(
@@ -981,22 +1014,33 @@ impl Store {
 impl FileRepository {
     async fn change_attestations(
         &self,
+        audit: Option<&AuditEvent>,
         select: impl FnOnce(&Store) -> QidResult<Vec<(String, Option<Attestation>)>> + Send,
     ) -> QidResult<u64> {
         let guard = self.save_lock.clone().lock_owned().await;
         let mut store = self.store.clone().write_owned().await;
         let mut changes = select(&store)?;
-        if changes.is_empty() {
+        if changes.is_empty() && audit.is_none() {
             return Ok(0);
         }
+        let audit_len = store.audit_events.len();
+        if let Some(event) = audit {
+            push_audit_event(&mut store.audit_events, event)?;
+        }
+        let audited = audit.is_some();
+        let (caller, _alive) = tokio::sync::oneshot::channel::<()>();
         // Move both guards into the task: cancellation cannot expose tentative
-        // state, and rollback touches only the selected rows and expiry keys.
+        // state, and rollback restores rows, expiry keys and the audit tail.
         let repo = self.clone();
         tokio::spawn(async move {
             for (user, next) in &mut changes {
                 *next = store.replace_attestation(user, next.take());
             }
-            if let Err(error) = repo.write_locked_store(&guard, &store).await {
+            if let Err(error) = repo
+                .persist_unless_cancelled(&guard, &store, || audited && caller.is_closed())
+                .await
+            {
+                store.audit_events.truncate(audit_len);
                 for (user, previous) in changes {
                     store.replace_attestation(&user, previous);
                 }

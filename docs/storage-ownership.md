@@ -194,7 +194,12 @@ may supply the snapshot and clock. Claims are separate from editable profiles;
 `time` is reserved for the verification timestamp. `current_ciam_attestation`
 requires the same account and `verified_at <= now < expires_at` (epoch seconds).
 It does not authorize disclosure. `revoke_ciam_attestation` removes only the
-matching binding; deleting its user or realm also removes it. Scheduled
+matching binding; deleting its user or realm also removes it. Put and explicit
+revoke (even if already absent) commit together with a fresh audit event from
+the trusted administrator caller. It must name a nonblank actor, the exact realm,
+`user` and account ID, and `ciam.attestation.put` or `ciam.attestation.revoke`
+respectively. Duplicate event IDs abort the write. Keep claims out of the audit.
+Scheduled
 `push-cleanup` reclaims expired snapshots in bounded expiry order. This is an
 internal repository contract, not a proofing endpoint or client capability.
 

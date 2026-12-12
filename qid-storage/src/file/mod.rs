@@ -558,6 +558,16 @@ impl FileRepository {
         _save_guard: &G,
         content: &str,
     ) -> QidResult<()> {
+        self.write_store_unless_cancelled(_save_guard, content, || false)
+            .await
+    }
+
+    async fn write_store_unless_cancelled<G: Sync>(
+        &self,
+        _save_guard: &G,
+        content: &str,
+        cancelled: impl FnOnce() -> bool,
+    ) -> QidResult<()> {
         // Fsync the temporary store before atomic replacement; sync its parent below.
         let tmp_path = self.path.with_extension("tmp");
         tokio::fs::write(&tmp_path, content)
@@ -580,6 +590,13 @@ impl FileRepository {
             message: format!("failed to fsync temp store file: {e}"),
         })?;
         std::mem::drop(file);
+        // Once rename starts, the writer must finish even if its caller leaves.
+        if cancelled() {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(QidError::Internal {
+                message: "store write cancelled".into(),
+            });
+        }
         tokio::fs::rename(&tmp_path, &self.path)
             .await
             .map_err(|e| QidError::Internal {

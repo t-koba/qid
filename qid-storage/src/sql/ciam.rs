@@ -673,7 +673,18 @@ impl CiamRepository for SqlRepository {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
-    async fn put_ciam_attestation(&self, snapshot: &Attestation, now: u64) -> QidResult<()> {
+    async fn put_ciam_attestation(
+        &self,
+        snapshot: &Attestation,
+        now: u64,
+        audit: &AuditEvent,
+    ) -> QidResult<()> {
+        crate::domain::validate_attestation_audit(
+            audit,
+            &snapshot.realm_id,
+            &snapshot.user_id,
+            "ciam.attestation.put",
+        )?;
         snapshot.validate_current(now)?;
         let claims = serde_json::to_string(&snapshot.claims).map_err(|_| QidError::Internal {
             message: "attestation serialization failed".into(),
@@ -703,6 +714,7 @@ impl CiamRepository for SqlRepository {
             .bind(&snapshot.user_id).bind(&snapshot.realm_id).bind(&snapshot.trust_framework)
             .bind(snapshot.verified_at_epoch_seconds as i64).bind(snapshot.expires_at_epoch_seconds as i64).bind(claims)
             .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
+        Self::append_audit_event_in(&mut tx, audit).await?;
         tx.commit().await.map_err(storage_to_qid_error)
     }
 
@@ -732,14 +744,29 @@ impl CiamRepository for SqlRepository {
         Ok(snapshot.validate_current(now).is_ok().then_some(snapshot))
     }
 
-    async fn revoke_ciam_attestation(&self, realm: &RealmId, user: &str) -> QidResult<()> {
+    async fn revoke_ciam_attestation(
+        &self,
+        realm: &RealmId,
+        user: &str,
+        audit: &AuditEvent,
+    ) -> QidResult<()> {
+        crate::domain::validate_attestation_audit(
+            audit,
+            realm.as_str(),
+            user,
+            "ciam.attestation.revoke",
+        )?;
+        let mut tx = self
+            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
         sqlx::query("DELETE FROM ciam_attestations WHERE user_id = $1 AND realm_id = $2")
             .bind(user)
             .bind(realm.as_str())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(storage_to_qid_error)?;
-        Ok(())
+        Self::append_audit_event_in(&mut tx, audit).await?;
+        tx.commit().await.map_err(storage_to_qid_error)
     }
 
     async fn cleanup_expired_ciam_attestations(&self, now: u64, limit: u32) -> QidResult<u64> {

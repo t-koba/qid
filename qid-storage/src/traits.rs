@@ -1218,6 +1218,7 @@ pub trait CiamRepository: Send + Sync + 'static {
         &self,
         snapshot: &qid_core::identity_assurance::Attestation,
         now: u64,
+        audit: &AuditEvent,
     ) -> QidResult<()>;
     /// A current snapshot is not itself permission to release claims.
     async fn current_ciam_attestation(
@@ -1230,6 +1231,7 @@ pub trait CiamRepository: Send + Sync + 'static {
         &self,
         realm: &qid_core::tenant::RealmId,
         user: &str,
+        audit: &AuditEvent,
     ) -> QidResult<()>;
     async fn cleanup_expired_ciam_attestations(&self, now: u64, limit: u32) -> QidResult<u64>;
 

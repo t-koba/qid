@@ -286,9 +286,9 @@ delegate!(FedCmRepository {
 });
 
 delegate!(CiamRepository {
-    put_ciam_attestation(&self, snapshot: &qid_core::identity_assurance::Attestation, now: u64) -> QidResult<()>;
+    put_ciam_attestation(&self, snapshot: &qid_core::identity_assurance::Attestation, now: u64, audit: &qid_core::models::AuditEvent) -> QidResult<()>;
     current_ciam_attestation(&self, realm: &qid_core::tenant::RealmId, user: &str, now: u64) -> QidResult<Option<qid_core::identity_assurance::Attestation>>;
-    revoke_ciam_attestation(&self, realm: &qid_core::tenant::RealmId, user: &str) -> QidResult<()>;
+    revoke_ciam_attestation(&self, realm: &qid_core::tenant::RealmId, user: &str, audit: &qid_core::models::AuditEvent) -> QidResult<()>;
     cleanup_expired_ciam_attestations(&self, now: u64, limit: u32) -> QidResult<u64>;
 
     store_ciam_consent_grant(&self, grant: &qid_core::models::CiamConsentGrant) -> QidResult<()>;

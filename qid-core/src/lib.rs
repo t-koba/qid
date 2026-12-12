@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod aauth;
 pub mod cache;
 pub mod config;
 pub mod dpop;

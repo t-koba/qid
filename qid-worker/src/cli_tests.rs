@@ -69,6 +69,110 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
     stored["aauth_agent_enrollments"]["1:22:23:rhttps://ps.example.comaauth:alice@example.com"] = serde_json::json!({"realm_id":"r", "person_server_issuer":"https://ps.example.com", "agent_id":"aauth:alice@example.com", "user_id":"u", "public_key_jwk":{"kty":"OKP","crv":"Ed25519","x":"abc"}, "created_at_epoch_seconds":1, "expires_at_epoch_seconds":2, "revoked_at_epoch_seconds":null});
     stored["dcr_iat_uses"] = serde_json::json!({"1": {"fixture-fingerprint": 1}});
     std::fs::write(&store, serde_json::to_vec(&stored).unwrap()).unwrap();
+    // Seed AAuth person-token consent state through the repository API so key
+    // shapes stay canonical: one expired pending interaction approved into an
+    // expired grant (both eligible for cleanup), plus one active
+    // interaction/grant pair that cleanup must keep.
+    {
+        use qid_core::aauth::{
+            AgentEnrollment, PersonTokenConsentDecision, PersonTokenInteraction,
+            PersonTokenInteractionStatus,
+        };
+        let seeded = AnyRepository::connect(store.to_str().unwrap())
+            .await
+            .unwrap();
+        let agent_jwk = serde_json::json!({"kty":"OKP","crv":"Ed25519","x":"abc"});
+        let thumbprint = qid_core::aauth::jwk_thumbprint(&agent_jwk).expect("agent thumbprint");
+        let audit = |id: &str, action: &str, created_at: u64| AuditEvent {
+            id: id.into(),
+            realm_id: Some("r".into()),
+            actor: "u".into(),
+            action: action.into(),
+            target_type: "user".into(),
+            target_id: "u".into(),
+            reason: String::new(),
+            metadata_json: serde_json::json!({}),
+            created_at,
+            previous_hash: None,
+            event_hash: None,
+        };
+        seeded
+            .put_aauth_person_token_interaction(&PersonTokenInteraction {
+                id: "expired-interaction".into(),
+                code_hash: "expired-code-hash".into(),
+                realm_id: "r".into(),
+                person_server_issuer: "https://ps.example.com".into(),
+                agent_id: "aauth:alice@example.com".into(),
+                agent_key_thumbprint: thumbprint.clone(),
+                user_id: "u".into(),
+                resource: "https://api.example.com".into(),
+                status: PersonTokenInteractionStatus::Pending,
+                created_at: 1,
+                expires_at: 2,
+                decided_at: None,
+            })
+            .await
+            .unwrap();
+        seeded
+            .decide_aauth_person_token_interaction(
+                &RealmId::from("r"),
+                "https://ps.example.com",
+                "expired-code-hash",
+                "u",
+                PersonTokenConsentDecision::Approve,
+                1,
+                &audit("grant-expired", "aauth.person_token_consent.granted", 1),
+            )
+            .await
+            .unwrap();
+        let live = qid_core::util::now_seconds();
+        seeded
+            .put_aauth_agent_enrollment(
+                &AgentEnrollment {
+                    realm_id: "r".into(),
+                    person_server_issuer: "https://ps.example.com".into(),
+                    agent_id: "aauth:bob@example.com".into(),
+                    user_id: "u".into(),
+                    public_key_jwk: agent_jwk,
+                    created_at_epoch_seconds: 1,
+                    expires_at_epoch_seconds: live + 7200,
+                    revoked_at_epoch_seconds: None,
+                },
+                &audit("enroll-bob", "aauth.agent_enrollment.put", 1),
+            )
+            .await
+            .unwrap();
+        seeded
+            .put_aauth_person_token_interaction(&PersonTokenInteraction {
+                id: "active-interaction".into(),
+                code_hash: "active-code-hash".into(),
+                realm_id: "r".into(),
+                person_server_issuer: "https://ps.example.com".into(),
+                agent_id: "aauth:bob@example.com".into(),
+                agent_key_thumbprint: thumbprint,
+                user_id: "u".into(),
+                resource: "https://api.example.com".into(),
+                status: PersonTokenInteractionStatus::Pending,
+                created_at: live - 10,
+                expires_at: live + 590,
+                decided_at: None,
+            })
+            .await
+            .unwrap();
+        seeded
+            .decide_aauth_person_token_interaction(
+                &RealmId::from("r"),
+                "https://ps.example.com",
+                "active-code-hash",
+                "u",
+                PersonTokenConsentDecision::Approve,
+                live,
+                &audit("grant-active", "aauth.person_token_consent.granted", live),
+            )
+            .await
+            .unwrap();
+        drop(seeded);
+    }
     let args = Args::try_parse_from([
         "qid-worker",
         "--config",
@@ -78,10 +182,11 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
     .unwrap();
     let result = run(args).await.unwrap();
     assert_eq!(result["command"], "push_cleanup");
-    assert_eq!(result["deleted"], 4);
+    assert_eq!(result["deleted"], 6);
     assert_eq!(result["selector_rows_cleared"], 0);
     assert_eq!(result["ciam_attestations_deleted"], 1);
     assert_eq!(result["aauth_agent_enrollments_deleted"], 1);
+    assert_eq!(result["aauth_person_token_records_deleted"], 2);
     assert_eq!(result["admin_elevations_deleted"], 1);
     assert_eq!(result["dcr_iat_uses_deleted"], 1);
     let repo = AnyRepository::connect(store.to_str().unwrap())
@@ -93,6 +198,35 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
             .unwrap()
             .is_none()
     );
+    // Person-token cleanup deletes only expired records: the expired
+    // interaction and its grant are gone, the active pair remains.
+    let person_realm = RealmId::from("r");
+    assert!(
+        repo.aauth_person_token_interaction_by_id(
+            &person_realm,
+            "https://ps.example.com",
+            "expired-interaction"
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        repo.aauth_person_token_interaction_by_id(
+            &person_realm,
+            "https://ps.example.com",
+            "active-interaction"
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    let grants = repo
+        .list_aauth_person_token_consent_grants(&person_realm, "https://ps.example.com", "u")
+        .await
+        .unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].agent_id, "aauth:bob@example.com");
     assert!(
         repo.list_audit_events(None, 10)
             .await

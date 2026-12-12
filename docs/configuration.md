@@ -740,6 +740,20 @@ secrets load once at state construction and fail startup closed when unreadable
 or out of bounds. Rotating the file contents changes every derived subject
 and requires operator action; rotating JWT signing keys does not.
 
+Only the direct profile is supported: one Person Server per realm, served on
+its dedicated HTTPS host, with no federation/broker, missions, upstream
+tokens, or subagent delegation (the `mission_s256`, `upstream_token`, and
+`subagent_token` request fields are rejected). Agents authenticate only
+through a prior enrollment for the user; unknown keys are rejected before any
+consent state is touched. Person tokens identify the person to the named
+resource only: they carry no scope, account, or other authority, and the
+Person Server performs no resource-side enforcement — the resource server
+validates the token against the advertised JWKS and enforces access.
+Revoking consent or the enrollment stops future issuance; already-issued
+tokens stay valid until their `exp` (at most one hour). Expired interactions
+and grants are reclaimed by `qid-worker push-cleanup` (see [Push and protocol
+state cleanup](operations.md#push-and-protocol-state-cleanup)).
+
 `protocols.ciam` carries `consent`, `identity_proofing`, and `attestation` with
 `trusted_admin_ids`, `release_client_ids`, `allowed_frameworks`, and
 `allowed_claims`. Release requires proofing and consent together with OIDC and its

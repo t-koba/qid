@@ -2976,6 +2976,30 @@ mod person_token_tests {
     }
 
     async fn build_fixture(with_secret: bool) -> ConsentFixture {
+        let signer: Arc<dyn qid_core::jwt::Signer> = Arc::new(
+            qid_crypto::LocalSigner::from_secret("test", b"test-secret-for-tests"),
+        );
+        build_fixture_with_signer(with_secret, signer, serde_json::json!({"keys": []})).await
+    }
+
+    /// Issuing fixture whose Person Server signer is ES256 with the matching
+    /// public JWKS advertised, so the routed end-to-end test can verify the
+    /// issued person token externally against `/.well-known/jwks.json` only.
+    async fn es256_issuing_fixture() -> ConsentFixture {
+        let generated = qid_crypto::jwk::generate_es256("test-ps-es256").expect("ps signing key");
+        let signer: Arc<dyn qid_core::jwt::Signer> = Arc::new(
+            qid_crypto::LocalSigner::from_ec_pem("test-ps-es256", generated.private_pem.as_bytes())
+                .expect("ps signer"),
+        );
+        let jwks = serde_json::json!({"keys": [serde_json::to_value(&generated.public_jwk).expect("ps jwk")]});
+        build_fixture_with_signer(true, signer, jwks).await
+    }
+
+    async fn build_fixture_with_signer(
+        with_secret: bool,
+        signer: Arc<dyn qid_core::jwt::Signer>,
+        jwks: serde_json::Value,
+    ) -> ConsentFixture {
         let mut config = qid_core::test_helpers::test_config();
         config.realms[0].id = REALM.to_string();
         config.realms[0].protocols.aauth.person_server_issuer = Some(ISSUER.to_string());
@@ -3050,18 +3074,8 @@ mod person_token_tests {
         .await
         .expect("enroll");
         let repo = Arc::new(repo);
-        let signer = Arc::new(qid_crypto::LocalSigner::from_secret(
-            "test",
-            b"test-secret-for-tests",
-        ));
         let state = Arc::new(
-            SharedState::new(
-                config,
-                Arc::clone(&repo),
-                signer,
-                serde_json::json!({"keys": []}),
-            )
-            .expect("shared state"),
+            SharedState::new(config, Arc::clone(&repo), signer, jwks).expect("shared state"),
         );
         let app = routes::<SqlRepository>().with_state(Arc::clone(&state));
         ConsentFixture {
@@ -4391,6 +4405,203 @@ mod person_token_tests {
         assert_eq!(
             json["person_token_endpoint"],
             format!("{ISSUER}{PERSON_TOKEN_PATH}")
+        );
+    }
+
+    #[tokio::test]
+    async fn end_to_end_token_verifies_externally_against_advertised_jwks() {
+        use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+
+        // ES256 issuing fixture: the resource side sees only the advertised
+        // JWKS, never the signer itself.
+        let fixture = es256_issuing_fixture().await;
+        let now = qid_core::util::now_seconds();
+
+        // Routed enroll(seed)->signed POST 202: the fixture enrolls the agent,
+        // so the signed request opens a consent interaction.
+        let (id, code) = open_interaction(
+            &fixture,
+            now,
+            "open",
+            serde_json::json!({
+                "resource": RESOURCE,
+                "capabilities": ["interaction", "token"],
+            }),
+        )
+        .await;
+
+        // Browser approve, then the signed agent poll observes the approval.
+        approve_code(&fixture, &code).await;
+        let poll = format!("/person-token/pending/{id}");
+        let (status, _, poll_json) = send(
+            fixture.app.clone(),
+            Method::GET,
+            &poll,
+            signed_headers(
+                "GET",
+                &poll,
+                &fixture.public_jwk,
+                &fixture.private_pem,
+                now + 3,
+                "poll",
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{poll_json}");
+        assert_eq!(poll_json["status"], "approved");
+
+        // Routed metadata advertises the person-token endpoint while the
+        // fixture is operational (subject secret plus a real signer).
+        let mut host = HeaderMap::new();
+        host.insert("host", HeaderValue::from_static("ps.example.com"));
+        let (status, _, metadata) = send(
+            fixture.app.clone(),
+            Method::GET,
+            PERSON_SERVER_METADATA_PATH,
+            host.clone(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{metadata}");
+        assert_eq!(
+            metadata["person_token_endpoint"],
+            format!("{ISSUER}{PERSON_TOKEN_PATH}")
+        );
+
+        // Signed POST again with the now-active grant: 200 with the token.
+        let (status, headers, json) = post_with_grant(&fixture, now + 4, "again").await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            headers
+                .get("cache-control")
+                .expect("cache")
+                .to_str()
+                .expect("ascii"),
+            "no-store"
+        );
+        let token = json
+            .get("person_token")
+            .and_then(|value| value.as_str())
+            .expect("person_token");
+        let expires_in = json
+            .get("expires_in")
+            .and_then(|value| value.as_u64())
+            .expect("expires_in");
+
+        // External resource-side verification uses only the advertised JWKS
+        // fetched through the router on the Person Server host.
+        let (status, _, advertised_jwks) = send(
+            fixture.app.clone(),
+            Method::GET,
+            PERSON_SERVER_JWKS_PATH,
+            host,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{advertised_jwks}");
+        let keys = advertised_jwks
+            .get("keys")
+            .and_then(|value| value.as_array())
+            .expect("jwks keys");
+
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 3, "compact JWT");
+        let header = qid_core::jwt::decode_jwt_json_part(parts[0]).expect("header JSON");
+        assert_eq!(
+            header.get("typ").and_then(|value| value.as_str()),
+            Some("aa-person+jwt")
+        );
+        assert_eq!(
+            header.get("alg").and_then(|value| value.as_str()),
+            Some("ES256")
+        );
+        let kid = header
+            .get("kid")
+            .and_then(|value| value.as_str())
+            .expect("kid");
+        let signing_key = keys
+            .iter()
+            .find(|key| key.get("kid").and_then(|value| value.as_str()) == Some(kid))
+            .expect("advertised signing key");
+        let decoding = DecodingKey::from_ec_components(
+            signing_key
+                .get("x")
+                .and_then(|value| value.as_str())
+                .expect("x"),
+            signing_key
+                .get("y")
+                .and_then(|value| value.as_str())
+                .expect("y"),
+        )
+        .expect("advertised EC key");
+        let mut validation = Validation::new(Algorithm::ES256);
+        validation.set_audience(&[RESOURCE]);
+        validation.set_issuer(&[ISSUER]);
+        validation.set_required_spec_claims(&["exp", "iss", "aud"]);
+        let verified = jsonwebtoken::decode::<serde_json::Value>(token, &decoding, &validation)
+            .expect("external signature verification");
+        let claims = verified.claims.as_object().expect("claims object");
+        let mut names: Vec<&str> = claims.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["aud", "cnf", "dwk", "exp", "iat", "iss", "jti", "sub"],
+            "no scope/account or extra authority claims, got {}",
+            verified.claims
+        );
+        assert_eq!(
+            claims.get("iss").and_then(|value| value.as_str()),
+            Some(ISSUER)
+        );
+        assert_eq!(
+            claims.get("aud").and_then(|value| value.as_str()),
+            Some(RESOURCE)
+        );
+        let expected_sub =
+            qid_core::aauth::pairwise_subject_for_issuer(SUBJECT_SECRET, ISSUER, OWNER, RESOURCE)
+                .expect("directed sub");
+        assert_eq!(
+            claims.get("sub").and_then(|value| value.as_str()),
+            Some(expected_sub.as_str())
+        );
+        assert_eq!(
+            claims.get("dwk").and_then(|value| value.as_str()),
+            Some("aauth-person.json")
+        );
+        let enrolled_thumbprint =
+            qid_core::aauth::jwk_thumbprint(&fixture.public_jwk).expect("enrolled thumbprint");
+        assert_eq!(
+            qid_core::aauth::jwk_thumbprint(&claims["cnf"]["jwk"]),
+            Some(enrolled_thumbprint)
+        );
+        let iat = claims
+            .get("iat")
+            .and_then(|value| value.as_u64())
+            .expect("iat");
+        let exp = claims
+            .get("exp")
+            .and_then(|value| value.as_u64())
+            .expect("exp");
+        assert!(exp > now, "token must not already be expired");
+        assert!(exp <= iat + 3600, "token lives at most one hour");
+        assert_eq!(expires_in, exp - iat);
+
+        // Negatives: a tampered signature fails, and the token does not
+        // validate for a different resource audience.
+        let mut tampered = token.to_owned();
+        let last = tampered.pop().expect("signature");
+        tampered.push(if last == 'A' { 'B' } else { 'A' });
+        assert!(
+            jsonwebtoken::decode::<serde_json::Value>(&tampered, &decoding, &validation).is_err(),
+            "tampered signature must not verify"
+        );
+        let mut wrong_audience = Validation::new(Algorithm::ES256);
+        wrong_audience.set_audience(&["https://other.example.com"]);
+        wrong_audience.set_issuer(&[ISSUER]);
+        assert!(
+            jsonwebtoken::decode::<serde_json::Value>(token, &decoding, &wrong_audience).is_err(),
+            "wrong audience must not validate"
         );
     }
 

@@ -449,7 +449,7 @@ contain uncommitted records. Never promote it as a backup.
 external scheduler to invoke it repeatedly with the current QID configuration;
 QID does not schedule the command. Each invocation deletes up to `--limit`
 expired records independently for push, OIDC authorization continuations, CIAM attestations,
-AAuth agent enrollments, admin
+AAuth agent enrollments, AAuth person-token interactions and grants, admin
 elevations, and DCR initial access token usage (default `100`, range
 `1..=1000`). With file storage, the worker can open the store only when the
 server or another process does not hold its exclusive lock. The live file store
@@ -471,8 +471,8 @@ cannot disappear from a rolling quota early. Pending registrations retain the
 original-issuance horizon and must also be expired. Enrolled and revoked
 authenticator records are retained. Expired OIDC continuations, including
 consumed records, CIAM attestations, AAuth agent enrollments (revoked or not),
-and DCR usage counters become eligible for removal at their
-expiry. Without the external schedule, expired state remains stored until cleanup
+AAuth person-token interactions and grants, and DCR usage counters become
+eligible for removal at their expiry. Without the external schedule, expired state remains stored until cleanup
 runs.
 
 ```sh

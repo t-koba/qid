@@ -865,7 +865,49 @@ impl CiamRepository for SqlRepository {
         )
         .bind(realm.as_str()).bind(issuer).bind(thumbprint).fetch_optional(&self.pool).await.map_err(storage_to_qid_error)?;
         let Some((user_id, agent_id, public_key, created, expires, revoked)) = row else {
-            return Ok(None);
+            // Rows predating the thumbprint column have NULL thumbprints.
+            // Repair them on read (bounded scan, persisted back
+            // best-effort) so upgraded databases keep working without a
+            // rewrite of every enrollment.
+            let legacy: Vec<(String, String, String, i64, i64, Option<i64>)> = sqlx::query_as(
+                "SELECT user_id, agent_id, public_key_jwk, created_at, expires_at, revoked_at FROM aauth_agent_enrollments WHERE realm_id = $1 AND person_server_issuer = $2 AND key_thumbprint IS NULL ORDER BY agent_id ASC LIMIT 1000",
+            )
+            .bind(realm.as_str()).bind(issuer).fetch_all(&self.pool).await.map_err(storage_to_qid_error)?;
+            let mut found = None;
+            for (
+                legacy_user,
+                legacy_agent,
+                legacy_key,
+                legacy_created,
+                legacy_expires,
+                legacy_revoked,
+            ) in legacy
+            {
+                let Ok(jwk) = serde_json::from_str::<serde_json::Value>(&legacy_key) else {
+                    continue;
+                };
+                let Some(computed) = qid_core::aauth::jwk_thumbprint(&jwk) else {
+                    continue;
+                };
+                let _ = sqlx::query(
+                    "UPDATE aauth_agent_enrollments SET key_thumbprint = $1 WHERE realm_id = $2 AND person_server_issuer = $3 AND agent_id = $4 AND key_thumbprint IS NULL",
+                )
+                .bind(&computed).bind(realm.as_str()).bind(issuer).bind(&legacy_agent)
+                .execute(&self.pool).await;
+                if computed == thumbprint && found.is_none() {
+                    found = Some(AgentEnrollment {
+                        realm_id: realm.0.clone(),
+                        person_server_issuer: issuer.into(),
+                        agent_id: legacy_agent,
+                        user_id: legacy_user,
+                        public_key_jwk: jwk,
+                        created_at_epoch_seconds: legacy_created.try_into().unwrap_or_default(),
+                        expires_at_epoch_seconds: legacy_expires.try_into().unwrap_or_default(),
+                        revoked_at_epoch_seconds: legacy_revoked.map(|value| value as u64),
+                    });
+                }
+            }
+            return Ok(found);
         };
         Ok(Some(AgentEnrollment {
             realm_id: realm.0.clone(),
@@ -985,7 +1027,7 @@ impl CiamRepository for SqlRepository {
         // even where the read lock cannot serialize them.
         if updated.revoked_at_epoch_seconds.is_none() {
             updated.revoked_at_epoch_seconds = Some(revoked_at_epoch_seconds);
-            updated.validate()?;
+            updated.validate_revocation(revoked_at_epoch_seconds)?;
             let result = sqlx::query("UPDATE aauth_agent_enrollments SET revoked_at = $1 WHERE realm_id = $2 AND person_server_issuer = $3 AND agent_id = $4 AND revoked_at IS NULL")
                 .bind(updated.revoked_at_epoch_seconds.map(|value| value as i64))
                 .bind(realm.as_str()).bind(issuer).bind(agent_id)

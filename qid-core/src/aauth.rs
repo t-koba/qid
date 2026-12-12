@@ -298,6 +298,25 @@ impl AgentEnrollment {
         Ok(())
     }
 
+    /// Validate only a revocation transition, without re-checking the
+    /// stored key against current enrollment rules: hardening enrollment
+    /// validation must never make a previously stored credential
+    /// irrevocable. The transition requires the revocation time to be in
+    /// storage range and not before creation.
+    pub fn validate_revocation(
+        &self,
+        revoked_at_epoch_seconds: u64,
+    ) -> Result<(), crate::error::QidError> {
+        if revoked_at_epoch_seconds < self.created_at_epoch_seconds
+            || i64::try_from(revoked_at_epoch_seconds).is_err()
+        {
+            return Err(invalid_agent_enrollment(
+                "invalid aauth agent enrollment revocation time",
+            ));
+        }
+        Ok(())
+    }
+
     /// Usable for authentication at `now`: unrevoked and inside
     /// `[created_at, expires_at)`.
     pub fn is_usable_at(&self, now: u64) -> bool {
@@ -448,6 +467,20 @@ mod agent_enrollment_tests {
         oversized.public_key_jwk =
             json!({"kty": "oct", "x": "a".repeat(super::AAUTH_AGENT_JWK_MAX_BYTES)});
         assert!(oversized.validate().is_err());
+    }
+
+    #[test]
+    fn revocation_transition_ignores_legacy_key_shape() {
+        // A key accepted by earlier, looser enrollment rules (e.g. an RSA
+        // JWK carrying `oth: []`) must remain revocable even though full
+        // validation rejects it now.
+        let mut legacy = enrollment();
+        legacy.public_key_jwk = serde_json::json!({"kty": "RSA", "n": "x", "e": "AQAB", "oth": []});
+        assert!(legacy.validate().is_err());
+        assert!(legacy.validate_revocation(15).is_ok());
+        assert!(legacy.validate_revocation(10).is_ok());
+        assert!(legacy.validate_revocation(9).is_err());
+        assert!(legacy.validate_revocation(u64::MAX).is_err());
     }
 
     #[test]

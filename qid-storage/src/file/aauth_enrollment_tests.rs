@@ -81,6 +81,72 @@ async fn seed(repo: &impl crate::Repository) {
 }
 
 #[tokio::test]
+async fn sqlite_legacy_enrollment_null_thumbprint_found_and_revocable() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("store.db").display());
+    let repo = AnyRepository::connect(&url).await.unwrap();
+    seed(&repo).await;
+    let realm = RealmId::from("r");
+    // Insert pre-thumbprint rows directly (NULL thumbprint), as written
+    // before migration 20261212000005: one with a currently valid key, one
+    // with a key shape earlier rules accepted (`oth: []`) that current
+    // validation rejects.
+    let legacy_jwk = serde_json::json!({"kty": "OKP", "crv": "Ed25519", "x": "legacy-key"});
+    let thumbprint = qid_core::aauth::jwk_thumbprint(&legacy_jwk).expect("thumbprint");
+    let oth_jwk = serde_json::json!({"kty": "RSA", "n": "abc", "e": "AQAB", "oth": []});
+    let mut conn = sqlx::AnyConnection::connect(&url).await.unwrap();
+    sqlx::query("INSERT INTO aauth_agent_enrollments (realm_id, person_server_issuer, agent_id, user_id, public_key_jwk, created_at, expires_at, revoked_at, key_thumbprint) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULL)")
+        .bind("r").bind(ISSUER).bind("aauth:legacy@example.com").bind("u")
+        .bind(legacy_jwk.to_string()).bind(10i64).bind(20i64).bind(None::<i64>)
+        .execute(&mut conn).await.unwrap();
+    sqlx::query("INSERT INTO aauth_agent_enrollments (realm_id, person_server_issuer, agent_id, user_id, public_key_jwk, created_at, expires_at, revoked_at, key_thumbprint) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULL)")
+        .bind("r").bind(ISSUER).bind("aauth:legacy-oth@example.com").bind("u")
+        .bind(oth_jwk.to_string()).bind(10i64).bind(20i64).bind(None::<i64>)
+        .execute(&mut conn).await.unwrap();
+    drop(conn);
+    let found = repo
+        .aauth_agent_enrollment_by_thumbprint(&realm, ISSUER, &thumbprint)
+        .await
+        .unwrap()
+        .expect("legacy row repaired and found");
+    assert_eq!(found.agent_id, "aauth:legacy@example.com");
+    assert_eq!(found.user_id, "u");
+    // The stored thumbprint was persisted by the repair.
+    let mut conn = sqlx::AnyConnection::connect(&url).await.unwrap();
+    let stored: Option<(String,)> =
+        sqlx::query_as("SELECT key_thumbprint FROM aauth_agent_enrollments WHERE agent_id = $1")
+            .bind("aauth:legacy@example.com")
+            .fetch_optional(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(stored.map(|(value,)| value), Some(thumbprint.clone()));
+    drop(conn);
+    // Revocation succeeds for both rows: the repaired one, and the `oth`
+    // one whose key fails current enrollment validation.
+    for agent_id in ["aauth:legacy@example.com", "aauth:legacy-oth@example.com"] {
+        assert!(
+            repo.revoke_aauth_agent_enrollment(
+                &realm,
+                ISSUER,
+                agent_id,
+                15,
+                &audit(&format!("legacy-revoke-{agent_id}"), "revoke"),
+            )
+            .await
+            .unwrap(),
+            "{agent_id}"
+        );
+    }
+    assert_eq!(
+        repo.aauth_agent_enrollment(&realm, ISSUER, "aauth:legacy@example.com")
+            .await
+            .unwrap()
+            .and_then(|enrollment| enrollment.revoked_at_epoch_seconds),
+        Some(15)
+    );
+}
+
+#[tokio::test]
 async fn file_and_sqlite_aauth_enrollment_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.json");

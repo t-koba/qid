@@ -941,9 +941,9 @@ impl CiamRepository for FileRepository {
             let mut updated = existing.clone();
             // Idempotent revocation keeps the earlier timestamp.
             if updated.revoked_at_epoch_seconds.is_none() {
+                updated.validate_revocation(revoked_at_epoch_seconds)?;
                 updated.revoked_at_epoch_seconds = Some(revoked_at_epoch_seconds);
             }
-            updated.validate()?;
             Ok(vec![(key.clone(), Some(updated))])
         })
         .await

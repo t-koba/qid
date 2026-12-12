@@ -16,10 +16,32 @@ async fn json_body(response: axum::response::Response) -> serde_json::Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-async fn setup(config: qid_core::config::QidConfig, jwks: serde_json::Value) -> Router {
+/// Owned temporary directory, removed on drop (declare it before the
+/// router so the router and its pools drop first).
+struct TestDirectory(std::path::PathBuf);
+
+impl TestDirectory {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("qid_aauth_{}", ulid::Ulid::new()));
+        std::fs::create_dir(&path).expect("create isolated AAuth test directory");
+        Self(path)
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn setup(
+    config: qid_core::config::QidConfig,
+    jwks: serde_json::Value,
+) -> (TestDirectory, Router) {
     // One file-backed sqlite database per test: `:memory:` pools do not share
     // tables across connections, so migrations plus backfills would fail.
-    let path = std::env::temp_dir().join(format!("qid_aauth_{}.db", ulid::Ulid::new()));
+    let directory = TestDirectory::new();
+    let path = directory.0.join("aauth.db");
     let url = format!("sqlite:{}", path.display());
     let repo = Arc::new(
         SqlRepository::connect(&url)
@@ -32,7 +54,7 @@ async fn setup(config: qid_core::config::QidConfig, jwks: serde_json::Value) -> 
         b"test-secret-for-tests",
     ));
     let state = Arc::new(SharedState::new(config, repo, signer, jwks).expect("shared state"));
-    qid_oidc::routes(&state.paths).with_state(state)
+    (directory, qid_oidc::routes(&state.paths).with_state(state))
 }
 
 fn get(path: &str, host: Option<&str>) -> Request<Body> {
@@ -46,7 +68,7 @@ fn get(path: &str, host: Option<&str>) -> Request<Body> {
 #[tokio::test]
 async fn disabled_everywhere_returns_404() {
     let config = test_helpers::test_config();
-    let app = setup(config, serde_json::json!({"keys": []})).await;
+    let (_directory, app) = setup(config, serde_json::json!({"keys": []})).await;
     for path in [
         qid_oidc::aauth::PERSON_SERVER_METADATA_PATH,
         qid_oidc::aauth::PERSON_SERVER_JWKS_PATH,
@@ -65,7 +87,7 @@ async fn wrong_host_and_main_host_return_404() {
     let mut config = test_helpers::test_config();
     config.realms[0].protocols.aauth.person_server_issuer =
         Some("https://ps.example.com".to_string());
-    let app = setup(config, serde_json::json!({"keys": []})).await;
+    let (_directory, app) = setup(config, serde_json::json!({"keys": []})).await;
     // Wrong host.
     let response = app
         .clone()
@@ -103,7 +125,7 @@ async fn correct_host_serves_exact_metadata_and_jwks() {
     config.realms[0].protocols.aauth.person_server_issuer =
         Some("https://ps.example.com".to_string());
     let jwks = serde_json::json!({"keys": [{"kty": "EC", "crv": "P-256", "kid": "ps-key-1"}]});
-    let app = setup(config, jwks.clone()).await;
+    let (_directory, app) = setup(config, jwks.clone()).await;
 
     let response = app
         .clone()

@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use qid_core::identity_assurance::Attestation;
 
 use super::*;
 
@@ -670,6 +671,82 @@ impl CiamRepository for SqlRepository {
         .await
         .map_err(storage_to_qid_error)?;
         Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    async fn put_ciam_attestation(&self, snapshot: &Attestation, now: u64) -> QidResult<()> {
+        snapshot.validate_current(now)?;
+        let claims = serde_json::to_string(&snapshot.claims).map_err(|_| QidError::Internal {
+            message: "attestation serialization failed".into(),
+        })?;
+        // Prevent deletion and ID reuse between checking ownership and replacement.
+        let mut tx = self
+            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        let owner: Option<(String,)> = sqlx::query_as(match self.database_kind {
+            SqlDatabaseKind::Sqlite => "SELECT id FROM users WHERE id = $1 AND realm_id = $2",
+            SqlDatabaseKind::Postgres => {
+                "SELECT id FROM users WHERE id = $1 AND realm_id = $2 FOR KEY SHARE"
+            }
+        })
+        .bind(&snapshot.user_id)
+        .bind(&snapshot.realm_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage_to_qid_error)?;
+        if owner.is_none() {
+            return Err(QidError::NotFound {
+                resource: "attestation owner".into(),
+            });
+        }
+        sqlx::query("INSERT INTO ciam_attestations (user_id, realm_id, trust_framework, verified_at, expires_at, claims_json) VALUES ($1,$2,$3,$4,$5,$6) \
+            ON CONFLICT(user_id) DO UPDATE SET realm_id = excluded.realm_id, trust_framework = excluded.trust_framework, verified_at = excluded.verified_at, expires_at = excluded.expires_at, claims_json = excluded.claims_json")
+            .bind(&snapshot.user_id).bind(&snapshot.realm_id).bind(&snapshot.trust_framework)
+            .bind(snapshot.verified_at_epoch_seconds as i64).bind(snapshot.expires_at_epoch_seconds as i64).bind(claims)
+            .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
+        tx.commit().await.map_err(storage_to_qid_error)
+    }
+
+    async fn current_ciam_attestation(
+        &self,
+        realm: &RealmId,
+        user: &str,
+        now: u64,
+    ) -> QidResult<Option<Attestation>> {
+        let row: Option<(String,i64,i64,String)> = sqlx::query_as(
+            "SELECT a.trust_framework, a.verified_at, a.expires_at, a.claims_json FROM ciam_attestations a \
+             JOIN users u ON u.id = a.user_id AND u.realm_id = a.realm_id WHERE a.user_id = $1 AND a.realm_id = $2")
+            .bind(user).bind(realm.as_str()).fetch_optional(&self.pool).await.map_err(storage_to_qid_error)?;
+        let Some((trust_framework, verified, expires, claims)) = row else {
+            return Ok(None);
+        };
+        let snapshot = Attestation {
+            realm_id: realm.0.clone(),
+            user_id: user.into(),
+            trust_framework,
+            verified_at_epoch_seconds: verified.try_into().unwrap_or_default(),
+            expires_at_epoch_seconds: expires.try_into().unwrap_or_default(),
+            claims: serde_json::from_str(&claims).map_err(|_| QidError::Internal {
+                message: "invalid stored attestation claims".into(),
+            })?,
+        };
+        Ok(snapshot.validate_current(now).is_ok().then_some(snapshot))
+    }
+
+    async fn revoke_ciam_attestation(&self, realm: &RealmId, user: &str) -> QidResult<()> {
+        sqlx::query("DELETE FROM ciam_attestations WHERE user_id = $1 AND realm_id = $2")
+            .bind(user)
+            .bind(realm.as_str())
+            .execute(&self.pool)
+            .await
+            .map_err(storage_to_qid_error)?;
+        Ok(())
+    }
+
+    async fn cleanup_expired_ciam_attestations(&self, now: u64, limit: u32) -> QidResult<u64> {
+        crate::oidc_continuation::validate_cleanup(now, limit)?;
+        // Recheck expiry after any concurrent replacement in PostgreSQL.
+        sqlx::query("DELETE FROM ciam_attestations WHERE expires_at <= $1 AND user_id IN (SELECT user_id FROM ciam_attestations WHERE expires_at <= $1 ORDER BY expires_at, user_id LIMIT $2)")
+            .bind(now as i64).bind(i64::from(limit)).execute(&self.pool).await.map(|r|r.rows_affected()).map_err(storage_to_qid_error)
     }
 }
 

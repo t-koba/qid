@@ -39,7 +39,7 @@ pub(super) fn validate_creation(c: &OidcAuthorizationContinuation, now: u64) -> 
 pub(super) fn validate_cleanup(now: u64, limit: u32) -> QidResult<()> {
     if !(1..=1000).contains(&limit) || i64::try_from(now).is_err() {
         return Err(QidError::BadRequest {
-            message: "invalid OIDC continuation cleanup bound".into(),
+            message: "invalid expiry cleanup bound".into(),
         });
     }
     Ok(())

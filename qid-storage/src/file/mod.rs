@@ -24,6 +24,8 @@ use crate::{
 };
 
 mod admin;
+#[cfg(test)]
+mod attestation_tests;
 mod audit;
 mod ciam;
 mod client;
@@ -247,6 +249,10 @@ struct Store {
     #[serde(default)]
     password_reset_tokens: HashMap<String, PasswordResetToken>,
     #[serde(default)]
+    ciam_attestations: HashMap<String, qid_core::identity_assurance::Attestation>,
+    #[serde(skip)]
+    attestation_expiries: BTreeSet<(u64, String)>,
+    #[serde(default)]
     ciam_profiles: HashMap<String, CiamProgressiveProfile>,
     workload_identities: HashMap<String, WorkloadIdentity>,
     #[serde(default)]
@@ -413,6 +419,21 @@ impl FileRepository {
             }
         };
         store.dcr_rebuild_index();
+        // A missing realm remains inaccessible until create_realm purges its
+        // orphaned users. Missing users, in contrast, could allow ID reuse.
+        for (user, a) in &store.ciam_attestations {
+            if user != &a.user_id
+                || !store.attestation_user_matches(a)
+                || a.validate_current(a.verified_at_epoch_seconds).is_err()
+            {
+                return Err(QidError::Internal {
+                    message: "invalid stored attestation or owner".into(),
+                });
+            }
+            store
+                .attestation_expiries
+                .insert((a.expires_at_epoch_seconds, user.clone()));
+        }
         let migrated_dcr = store.dcr_iat_uses.migrated;
         for (id, row) in &store.admin_elevations {
             if row.id != *id {

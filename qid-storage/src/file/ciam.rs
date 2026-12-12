@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use qid_core::identity_assurance::Attestation;
 
 use super::{audit::push_audit_event, insert::validate_new_record, *};
 
@@ -727,14 +728,72 @@ impl CiamRepository for FileRepository {
         });
         Ok(profiles)
     }
+
+    async fn put_ciam_attestation(&self, snapshot: &Attestation, now: u64) -> QidResult<()> {
+        snapshot.validate_current(now)?;
+        let snapshot = snapshot.clone();
+        self.change_attestations(move |store| {
+            if !store.owns_attestation(&snapshot) {
+                return Err(QidError::NotFound {
+                    resource: "attestation owner".into(),
+                });
+            }
+            Ok(vec![(snapshot.user_id.clone(), Some(snapshot))])
+        })
+        .await
+        .map(|_| ())
+    }
+
+    async fn current_ciam_attestation(
+        &self,
+        realm: &RealmId,
+        user: &str,
+        now: u64,
+    ) -> QidResult<Option<Attestation>> {
+        let store = self.store.read().await;
+        Ok(store
+            .ciam_attestations
+            .get(user)
+            .filter(|a| {
+                a.realm_id == realm.0
+                    && a.user_id == user
+                    && store.owns_attestation(a)
+                    && a.validate_current(now).is_ok()
+            })
+            .cloned())
+    }
+
+    async fn revoke_ciam_attestation(&self, realm: &RealmId, user: &str) -> QidResult<()> {
+        self.change_attestations(|store| {
+            Ok(store
+                .ciam_attestations
+                .get(user)
+                .filter(|a| a.realm_id == realm.0)
+                .map(|_| (user.to_owned(), None))
+                .into_iter()
+                .collect())
+        })
+        .await
+        .map(|_| ())
+    }
+
+    async fn cleanup_expired_ciam_attestations(&self, now: u64, limit: u32) -> QidResult<u64> {
+        crate::oidc_continuation::validate_cleanup(now, limit)?;
+        self.change_attestations(|store| {
+            Ok(store
+                .attestation_expiries
+                .iter()
+                .take_while(|(expiry, _)| *expiry <= now)
+                .take(limit as usize)
+                .map(|(_, user)| (user.clone(), None))
+                .collect())
+        })
+        .await
+    }
 }
 
 impl FileRepository {
-    async fn write_locked_store(
-        &self,
-        save_guard: &tokio::sync::MutexGuard<'_, ()>,
-        store: &Store,
-    ) -> QidResult<()> {
+    async fn write_locked_store(&self, save_guard: &impl Sync, store: &Store) -> QidResult<()> {
         let content = serde_json::to_string(store).map_err(|_| QidError::Internal {
             message: "failed to serialize store".into(),
         })?;
@@ -887,4 +946,67 @@ fn validate_identity_link(
         });
     }
     Ok(())
+}
+
+impl Store {
+    fn owns_attestation(&self, a: &Attestation) -> bool {
+        self.realm_issuers.contains_key(&a.realm_id) && self.attestation_user_matches(a)
+    }
+
+    pub(super) fn attestation_user_matches(&self, a: &Attestation) -> bool {
+        self.users
+            .get(&a.user_id)
+            .is_some_and(|u| u.id == a.user_id && u.realm_id == a.realm_id)
+    }
+
+    pub(super) fn replace_attestation(
+        &mut self,
+        user: &str,
+        next: Option<Attestation>,
+    ) -> Option<Attestation> {
+        let previous = self.ciam_attestations.remove(user);
+        if let Some(a) = &previous {
+            self.attestation_expiries
+                .remove(&(a.expires_at_epoch_seconds, user.to_owned()));
+        }
+        if let Some(a) = next {
+            self.attestation_expiries
+                .insert((a.expires_at_epoch_seconds, user.to_owned()));
+            self.ciam_attestations.insert(user.to_owned(), a);
+        }
+        previous
+    }
+}
+
+impl FileRepository {
+    async fn change_attestations(
+        &self,
+        select: impl FnOnce(&Store) -> QidResult<Vec<(String, Option<Attestation>)>> + Send,
+    ) -> QidResult<u64> {
+        let guard = self.save_lock.clone().lock_owned().await;
+        let mut store = self.store.clone().write_owned().await;
+        let mut changes = select(&store)?;
+        if changes.is_empty() {
+            return Ok(0);
+        }
+        // Move both guards into the task: cancellation cannot expose tentative
+        // state, and rollback touches only the selected rows and expiry keys.
+        let repo = self.clone();
+        tokio::spawn(async move {
+            for (user, next) in &mut changes {
+                *next = store.replace_attestation(user, next.take());
+            }
+            if let Err(error) = repo.write_locked_store(&guard, &store).await {
+                for (user, previous) in changes {
+                    store.replace_attestation(&user, previous);
+                }
+                return Err(error);
+            }
+            Ok(changes.len() as u64)
+        })
+        .await
+        .map_err(|_| QidError::Internal {
+            message: "attestation storage task failed".into(),
+        })?
+    }
 }

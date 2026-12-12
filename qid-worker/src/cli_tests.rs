@@ -63,6 +63,9 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
     // Seed an already expired counter without waiting for a live token to expire.
     let mut stored: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
+    stored["realm_issuers"]["r"] = serde_json::json!("https://r.example.org");
+    stored["users"]["u"] = serde_json::json!({"id":"u", "realm_id":"r", "email_verified":false});
+    stored["ciam_attestations"]["u"] = serde_json::json!({"user_id":"u", "realm_id":"r", "trust_framework":"test", "verified_at_epoch_seconds":1, "expires_at_epoch_seconds":2, "claims":{}});
     stored["dcr_iat_uses"] = serde_json::json!({"1": {"fixture-fingerprint": 1}});
     std::fs::write(&store, serde_json::to_vec(&stored).unwrap()).unwrap();
     let args = Args::try_parse_from([
@@ -74,7 +77,8 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
     .unwrap();
     let result = run(args).await.unwrap();
     assert_eq!(result["command"], "push_cleanup");
-    assert_eq!(result["deleted"], 2);
+    assert_eq!(result["deleted"], 3);
+    assert_eq!(result["ciam_attestations_deleted"], 1);
     assert_eq!(result["admin_elevations_deleted"], 1);
     assert_eq!(result["dcr_iat_uses_deleted"], 1);
     let repo = AnyRepository::connect(store.to_str().unwrap())

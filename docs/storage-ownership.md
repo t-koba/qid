@@ -186,7 +186,17 @@ configuration values already overwritten by the old sentinel alias.
 ## ciam
 
 Model types: `CiamConsentGrant`, `CiamVerificationChallengeRecord`,
-`CiamIdentityLink`, `PasswordResetToken`, `CiamProgressiveProfile`.
+`CiamIdentityLink`, `PasswordResetToken`, `CiamProgressiveProfile`, `Attestation`.
+
+`put_ciam_attestation` atomically replaces one proofing snapshot per existing
+user in the exact realm. Only a trusted caller that has verified the evidence
+may supply the snapshot and clock. Claims are separate from editable profiles;
+`time` is reserved for the verification timestamp. `current_ciam_attestation`
+requires the same account and `verified_at <= now < expires_at` (epoch seconds).
+It does not authorize disclosure. `revoke_ciam_attestation` removes only the
+matching binding; deleting its user or realm also removes it. Scheduled
+`push-cleanup` reclaims expired snapshots in bounded expiry order. This is an
+internal repository contract, not a proofing endpoint or client capability.
 
 | write | owner key | identity key | mutable fields | same-owner collision | enforcement (file:line) |
 |---|---|---|---|---|---|

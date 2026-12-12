@@ -15,7 +15,7 @@ name differs. No migration changes are required.
 | --- | --- | --- |
 | Realm root | `realm_issuers`, `realm_tenants` (`realms`) | Explicit root delete |
 | Realm live state | `users`, `clients`, `sessions`, `token_families`, `access_tokens`, `devices`, `scim_users`, `scim_groups`, `fedcm_identities`, `workload_identities`, `policy_bundles` | Existing realm FK `ON DELETE CASCADE` |
-| Realm and user live state | `ciam_consent_grants`, `ciam_verification_challenges`, `password_reset_tokens`, `ciam_profiles` | Existing realm and user cascades |
+| Realm and user live state | `ciam_consent_grants`, `ciam_verification_challenges`, `password_reset_tokens`, `ciam_profiles`, `ciam_attestations` | Existing realm and user cascades |
 | User-only live state | `credentials_password`, `webauthn_credentials` (`credentials_webauthn`), `totp_credentials` (`credentials_totp`) | Existing user cascades; users are exclusively realm-owned |
 | Realm live state without realm FK | `authorization_codes`, `device_authorization_grants`, `backchannel_authentication_grants`, `ciam_identity_links` | Explicit realm deletes; existing user cascades also retained. Pending grants have NULL user owners |
 | Realm live state without FK | `service_accounts`, `par_requests`, `vc_credential_statuses`, `workload_certificates`, `custom_domains`, `ciam_brands`, `app_catalog_entries`, `scim_devices`, `scim_event_subscriptions`, `ssf_streams`, `ssf_set_replay` | Explicit realm deletes, even when the realm parent is already absent |

@@ -93,7 +93,7 @@ impl RealmRepository for FileRepository {
 }
 
 impl FileRepository {
-    async fn persist_candidate<G: Sync>(
+    pub(super) async fn persist_candidate<G: Sync>(
         &self,
         guard: &G,
         store: &mut Store,

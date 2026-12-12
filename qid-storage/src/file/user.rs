@@ -50,15 +50,31 @@ impl UserRepository for FileRepository {
     }
 
     async fn delete_user(&self, id: &str, realm: Option<&str>) -> QidResult<()> {
-        let mut store = self.store.write().await;
+        let guard = match self.flush_mode {
+            FileFlushMode::Immediate => Some(self.save_lock.clone().lock_owned().await),
+            FileFlushMode::Interval(_) => None,
+        };
+        let mut store = self.store.clone().write_owned().await;
         if realm.is_some_and(|realm| store.users.get(id).is_none_or(|u| u.realm_id != realm)) {
             return Err(QidError::NotFound {
                 resource: format!("user {id}"),
             });
         }
-        store.remove_auth_state(&std::collections::HashSet::from([id.to_string()]), None);
-        drop(store);
-        self.save().await
+        let users = std::collections::HashSet::from([id.to_owned()]);
+        if let Some(guard) = guard {
+            let mut candidate = store.clone();
+            candidate.remove_auth_state(&users, None);
+            let repo = self.clone();
+            tokio::spawn(async move { repo.persist_candidate(&guard, &mut store, candidate).await })
+                .await
+                .map_err(|_| QidError::Internal {
+                    message: "user deletion task failed".into(),
+                })?
+        } else {
+            store.remove_auth_state(&users, None);
+            self.dirty.store(true, Ordering::Release);
+            Ok(())
+        }
     }
 
     async fn update_user(&self, user: &User, realm: Option<&str>) -> QidResult<()> {
@@ -206,6 +222,9 @@ impl Store {
         self.users.retain(|user, _| !users.contains(user));
         self.credentials_password
             .retain(|user, _| !users.contains(user));
+        for user in users {
+            self.replace_attestation(user, None);
+        }
         self.ciam_profiles
             .retain(|_, profile| !users.contains(&profile.user_id) && !in_realm(&profile.realm_id));
         self.ciam_consent_grants

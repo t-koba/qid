@@ -1212,6 +1212,27 @@ pub trait FedCmRepository: Send + Sync + 'static {
 
 #[async_trait]
 pub trait CiamRepository: Send + Sync + 'static {
+    /// Replace the entire snapshot for an existing account. The trusted caller
+    /// verifies proofing evidence and supplies the current epoch second.
+    async fn put_ciam_attestation(
+        &self,
+        snapshot: &qid_core::identity_assurance::Attestation,
+        now: u64,
+    ) -> QidResult<()>;
+    /// A current snapshot is not itself permission to release claims.
+    async fn current_ciam_attestation(
+        &self,
+        realm: &qid_core::tenant::RealmId,
+        user: &str,
+        now: u64,
+    ) -> QidResult<Option<qid_core::identity_assurance::Attestation>>;
+    async fn revoke_ciam_attestation(
+        &self,
+        realm: &qid_core::tenant::RealmId,
+        user: &str,
+    ) -> QidResult<()>;
+    async fn cleanup_expired_ciam_attestations(&self, now: u64, limit: u32) -> QidResult<u64>;
+
     /// Store a CIAM consent grant.
     ///
     /// Grant IDs are global: an existing ID is bound to its incumbent owner

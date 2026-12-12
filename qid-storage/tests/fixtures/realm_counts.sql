@@ -51,6 +51,8 @@ SELECT 'ciam_identity_links' AS resource, COUNT(*) AS total FROM ciam_identity_l
 UNION ALL
 SELECT 'password_reset_tokens' AS resource, COUNT(*) AS total FROM password_reset_tokens WHERE realm_id = (SELECT realm_id FROM scope)
 UNION ALL
+SELECT 'ciam_attestations' AS resource, COUNT(*) AS total FROM ciam_attestations WHERE realm_id = (SELECT realm_id FROM scope)
+UNION ALL
 SELECT 'ciam_profiles' AS resource, COUNT(*) AS total FROM ciam_profiles WHERE realm_id = (SELECT realm_id FROM scope)
 UNION ALL
 SELECT 'workload_identities' AS resource, COUNT(*) AS total FROM workload_identities WHERE realm_id = (SELECT realm_id FROM scope)

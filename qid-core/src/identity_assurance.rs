@@ -8,17 +8,43 @@ use std::collections::{BTreeMap, HashSet};
 use serde_json::{Map, Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use crate::CiamConsentGrant;
+use crate::{CiamConsentGrant, QidError, QidResult};
 
 /// One proofing event. Only strings explicitly verified together belong in `claims`.
-pub struct Attestation<'a> {
-    pub realm_id: &'a str,
-    pub user_id: &'a str,
-    pub trust_framework: &'a str,
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Attestation {
+    pub realm_id: String,
+    pub user_id: String,
+    pub trust_framework: String,
     pub verified_at_epoch_seconds: u64,
     /// Exclusive upper bound.
     pub expires_at_epoch_seconds: u64,
-    pub claims: &'a BTreeMap<String, String>,
+    pub claims: BTreeMap<String, String>,
+}
+
+impl Attestation {
+    /// Structural and temporal validity only; this does not authenticate evidence.
+    pub fn validate_current(&self, now: u64) -> QidResult<()> {
+        let valid_name =
+            |s: &str| !s.is_empty() && s.trim() == s && !s.chars().any(char::is_control);
+        if !valid_name(&self.realm_id)
+            || !valid_name(&self.user_id)
+            || !valid_name(&self.trust_framework)
+            || self
+                .claims
+                .keys()
+                .any(|name| name == "time" || !valid_name(name))
+            || self.verified_at_epoch_seconds == 0
+            || self.verified_at_epoch_seconds > now
+            || now >= self.expires_at_epoch_seconds
+            || rfc3339(self.expires_at_epoch_seconds).is_none()
+        {
+            return Err(QidError::BadRequest {
+                message: "invalid or non-current identity attestation".into(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Exact target and caller policy. Empty lists authorize nothing in their category.
@@ -79,15 +105,11 @@ fn rfc3339(seconds: u64) -> Option<String> {
 /// (including evidence) suppress the envelope; unmatched claims are omitted individually.
 /// Consent `verified_claims` releases the framework; `verified_claims.time` is reserved
 /// for the timestamp (including any age comparison), and other fields each require `verified_claims.<name>`.
-pub fn project(
-    request: &Value,
-    snapshot: &Attestation<'_>,
-    release: &Release<'_>,
-) -> Option<Value> {
+pub fn project(request: &Value, snapshot: &Attestation, release: &Release<'_>) -> Option<Value> {
     let fields = request.as_object()?;
     let verification = fields.get("verification")?.as_object()?;
     let requested = fields.get("claims")?.as_object()?;
-    let framework = snapshot.trust_framework;
+    let framework = snapshot.trust_framework.as_str();
     let now = release.now_epoch_seconds;
     let age = now.checked_sub(snapshot.verified_at_epoch_seconds)?;
     if fields.len() != 2
@@ -178,14 +200,14 @@ mod tests {
         }
     }
 
-    fn snapshot(claims: &BTreeMap<String, String>) -> Attestation<'_> {
+    fn snapshot(claims: &BTreeMap<String, String>) -> Attestation {
         Attestation {
-            realm_id: "r",
-            user_id: "u",
-            trust_framework: "tf",
+            realm_id: "r".into(),
+            user_id: "u".into(),
+            trust_framework: "tf".into(),
             verified_at_epoch_seconds: 100,
             expires_at_epoch_seconds: 120,
-            claims,
+            claims: claims.clone(),
         }
     }
 
@@ -289,12 +311,12 @@ mod tests {
         }
         for wrong in [
             Attestation {
-                realm_id: "other",
-                ..snapshot
+                realm_id: "other".into(),
+                ..snapshot.clone()
             },
             Attestation {
-                user_id: "other",
-                ..snapshot
+                user_id: "other".into(),
+                ..snapshot.clone()
             },
         ] {
             assert!(project(&request, &wrong, &valid).is_none());

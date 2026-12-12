@@ -156,14 +156,14 @@ pub(crate) fn cursor_scope_fingerprint(
     collection: &str,
     realm: &str,
     filter: Option<&str>,
-    sort: Option<[&str; 2]>,
+    scope_fields: Option<[&str; 2]>,
 ) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update([u8::from(filter.is_some())]);
     for field in [collection, realm, filter.unwrap_or("")]
         .into_iter()
-        .chain(sort.into_iter().flatten())
+        .chain(scope_fields.into_iter().flatten())
     {
         hasher.update((field.len() as u64).to_be_bytes());
         hasher.update(field.as_bytes());

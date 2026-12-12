@@ -1151,6 +1151,7 @@ async fn scim_auxiliary_over_cap_index_is_capped_with_followable_cursor() {
 
 async fn assert_auxiliary_cursor_contract<R: Repository>(repo: std::sync::Arc<R>) {
     use qid_storage::{ScimDeviceRecord, ScimEventSubscriptionRecord};
+    use serde_json::json;
     for (id, realm) in [
         ("dev-001", "corp"),
         ("dev-002", "corp"),
@@ -1164,8 +1165,8 @@ async fn assert_auxiliary_cursor_contract<R: Repository>(repo: std::sync::Arc<R>
             external_id: None,
             display_name: Some(format!("device {id}")),
             mud_url: None,
-            manufacturer: None,
-            model: None,
+            manufacturer: Some("Lab".into()),
+            model: Some("A".into()),
             os: None,
             os_version: None,
             last_seen: None,
@@ -1207,6 +1208,88 @@ async fn assert_auxiliary_cursor_contract<R: Repository>(repo: std::sync::Arc<R>
         assert_eq!(index["itemsPerPage"], 1, "{resource}");
         assert_eq!(index["Resources"][0]["id"], first_id, "{resource}");
         assert!(index.get("nextCursor").is_none(), "{resource}");
+
+        let (schema, field) = if resource == "Devices" {
+            (CORE_DEVICE_SCHEMA, "displayName")
+        } else {
+            (EVENT_SUBSCRIPTION_SCHEMA, "eventTypes")
+        };
+        let qualified = format!("{schema}:{field}");
+        let base = format!("/scim/v2/{resource}?realm=other&count=1");
+        let selected = get_json(
+            &app,
+            &format!(
+                "{base}&cursor=&ATTRIBUTES={},META&excludedAttributes=id,schemas",
+                qualified.to_ascii_uppercase()
+            ),
+            Some("corp"),
+        )
+        .await;
+        let full = &index["Resources"][0];
+        assert_eq!(
+            selected["Resources"],
+            json!([{
+                "id": first_id, "schemas": [schema], "meta": full["meta"], (field): full[field]
+            }])
+        );
+        let resume = format!("{base}&cursor={}", selected["nextCursor"].as_str().unwrap());
+        let continued = get_json(
+            &app,
+            &format!("{resume}&attributes=meta,{qualified}&excludedAttributes=schemas,id"),
+            Some("corp"),
+        )
+        .await;
+        assert_eq!(continued["Resources"][0]["id"], second_id);
+        assert!(continued["Resources"][0].get(field).is_some());
+        for changed in [
+            "attributes=meta&excludedAttributes=id,schemas".to_owned(),
+            format!("attributes=meta,{qualified}"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("{resume}&{changed}"))
+                        .extension(qid_scim::ScimRequestContext {
+                            realm_id: "corp".into(),
+                        })
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response_json(response).await["scimType"], "invalidCursor");
+        }
+        let excluded = get_json(
+            &app,
+            &format!("{base}&excludedAttributes={schema}"),
+            Some("corp"),
+        )
+        .await;
+        let row = &excluded["Resources"][0];
+        assert_eq!(row["id"], first_id);
+        assert!(row.get(field).is_none() && row.get("meta").is_none());
+        if resource == "Devices" {
+            assert_eq!(row[DEVICE_EXTENSION_SCHEMA], full[DEVICE_EXTENSION_SCHEMA]);
+            let extension = DEVICE_EXTENSION_SCHEMA.to_ascii_uppercase();
+            let partial = get_json(&app, &format!("{base}&attributes={extension}:MODEL&excludedAttributes={extension}:manufacturer"), Some("corp")).await;
+            assert_eq!(
+                partial["Resources"],
+                json!([{
+                    "id": first_id, "schemas": [schema, DEVICE_EXTENSION_SCHEMA], DEVICE_EXTENSION_SCHEMA: {"model":"A"}
+                }])
+            );
+            let removed = get_json(
+                &app,
+                &format!("{base}&attributes={extension}:model&excludedAttributes={extension}"),
+                Some("corp"),
+            )
+            .await;
+            assert_eq!(
+                removed["Resources"],
+                json!([{"id": first_id, "schemas": [schema]}])
+            );
+        }
 
         // An empty cursor starts cursor pagination at the first page.
         let first = get_json(
@@ -4379,6 +4462,24 @@ async fn sqlite_backend_failures_use_scim_errors_at_resource_and_collection_rout
             .unwrap_or_else(|error| panic!("{statement} for fault injection: {error}"));
     }
     pool.close().await;
+
+    // Invalid projection is rejected before accessing either missing table.
+    for uri in [
+        "/scim/v2/Devices?attributes=callback",
+        "/scim/v2/Devices?excludedAttributes=model",
+        "/scim/v2/Devices?attributes=urn:ietf:params:scim:schemas:core:2.0:DEVICE",
+        "/scim/v2/EventSubscriptions?excludedAttributes=active",
+        "/scim/v2/EventSubscriptions?attributes=id&ATTRIBUTES=meta",
+        "/scim/v2/EventSubscriptions?attributes=callback,",
+        "/scim/v2/Devices?excludedAttributes%5B%5D=displayName",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_scim_bad_request(response, None).await;
+    }
 
     for uri in [
         "/scim/v2/Users",

@@ -1123,7 +1123,8 @@ Each continued page remains capped at 200, even when the encoded count exceeds
 first result; a `count` above 200 is invalid there. A nonempty cursor takes
 precedence over `startIndex` and continues only the original collection and
 resolved realm; User/Group cursors also bind the filter and normalized sort,
-while Root cursors bind the raw filter and normalized sort. Pass `nextCursor` as
+Root cursors bind the raw filter and normalized sort; Device and EventSubscription
+cursors bind both projection lists. Pass `nextCursor` as
 `cursor` in the URL or JSON SearchRequest body and repeat the filter and sort
 where applicable. On continuation, an omitted `count` uses the default of 100,
 so omission is valid only when the cursor encodes 100; otherwise send the exact
@@ -1151,7 +1152,19 @@ precedence; supplied server-owned `id` and `meta` fields are ignored.
 Device and EventSubscription POSTs are create-only and return `201 Created` for a new ID. IDs are unique across realms within each resource type. Reusing an existing ID, even in the authenticated realm, returns a SCIM `409 Conflict` with `scimType: uniqueness` and leaves the existing resource unchanged. The authenticated context, not a supplied body realm, determines ownership.
 
 Device and EventSubscription collection GETs accept only `realm`, `startIndex`,
-`count`, and `cursor`. Results are ordered by ID within the resolved realm; an
+`count`, `cursor`, `attributes`, and `excludedAttributes`. The last two take
+comma-separated paths from the corresponding resource type in root search
+above. Projection parameter names and attribute paths (including schema
+prefixes) are ASCII case-insensitive; a bare Device schema URN uses URN
+lexical comparison. Duplicate parameters, empty paths and paths for another
+type return HTTP 400. Responses retain canonical names, `id` and `schemas`;
+exclusion overrides inclusion for other fields, including `meta`. Empty
+DeviceMetadata objects and their schema URI are omitted. For example,
+`GET <base>/Devices?attributes=displayName,meta` keeps the same version and
+location as an unprojected response. Repeat both projection lists on cursor
+continuation; order, surrounding whitespace and path case do not affect scope.
+
+Results are ordered by ID within the resolved realm; an
 authenticated realm takes precedence over the query parameter. `startIndex` defaults
 to 1; values below 1 select the first result. Pagination uses the shared count
 and cursor rules above, including over-cap index behavior and continuation
@@ -1166,7 +1179,7 @@ Error with HTTP `400`; invalid cursors report `invalidCursor`.
 Device and EventSubscription writes accept only the implemented attribute names;
 any other name is rejected with `400` instead of being dropped.
 
-The Device resource advertises the implemented RFC 9944 core subset: required, mutable `active`, optional mutable `displayName` and `mudUrl`, and the common SCIM `externalId`. This SCIM `active` value is provisioning data only; it is not bound to QID authentication-device records or access enforcement. The resource does not advertise the read-only `groups` attribute or RFC 9944 protocol-specific extensions because they are not implemented. QID's optional `https://github.com/t-koba/qid/scim/schemas/DeviceMetadata` extension carries the existing `manufacturer`, `model`, `os`, `osVersion` and `lastSeen` values; those fields are not claimed as an RFC 9944 extension. `POST <base>/Devices` takes required `active`, optional `id` (the server assigns one when it is omitted), `externalId`, `displayName`, `mudUrl`, the optional QID metadata extension, and the `realm` scoping attribute the User and Group writes share. Responses include only set optional attributes; `active` is always returned, and the QID extension schema is listed only when at least one metadata attribute is present.
+The Device resource advertises the implemented RFC 9944 core subset: required, mutable `active`, optional mutable `displayName` and `mudUrl`, and the common SCIM `externalId`. This SCIM `active` value is provisioning data only; it is not bound to QID authentication-device records or access enforcement. The resource does not advertise the read-only `groups` attribute or RFC 9944 protocol-specific extensions because they are not implemented. QID's optional `https://github.com/t-koba/qid/scim/schemas/DeviceMetadata` extension carries the existing `manufacturer`, `model`, `os`, `osVersion` and `lastSeen` values; those fields are not claimed as an RFC 9944 extension. `POST <base>/Devices` takes required `active`, optional `id` (the server assigns one when it is omitted), `externalId`, `displayName`, `mudUrl`, the optional QID metadata extension, and the `realm` scoping attribute the User and Group writes share. Responses include only set optional attributes; `active` is returned by default, and the QID extension schema is listed only when at least one metadata attribute is present.
 
 `POST <base>/EventSubscriptions` takes `id` (optional), `callback`, `eventTypes`, `enabled` (default `true`), the same `realm` scoping attribute, and `createdAt`, which is server-owned, so a supplied value is accepted and ignored. A `schemas` entry outside the implemented schemas is rejected the same way. Responses do not echo `realm`, because ownership follows the authenticated token.
 

@@ -25,7 +25,7 @@ pub use outbound::{
 pub use response::negotiation::scim_auth_error_response;
 
 use axum::{
-    Json, Router,
+    Router,
     extract::{Extension, OriginalUri, Path, Request, State, rejection::PathRejection},
     http::{HeaderMap, Method, StatusCode, header},
     middleware::{self, Next},
@@ -33,7 +33,7 @@ use axum::{
     routing::{any, get, post},
 };
 use qid_core::state::SharedState;
-use qid_core::{tenant::RealmId, web::is_json_media_type};
+use qid_core::web::is_json_media_type;
 use qid_http::sole_header_value;
 use qid_storage::{ScimDeleteOutcome, ScimDeviceRecord, ScimEventSubscriptionRecord, prelude::*};
 use std::sync::Arc;
@@ -124,7 +124,7 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
         // RFC 9944: Device schema endpoint.
         .route(
             &scim_path(&base_path, "/Devices"),
-            get(list_devices::<R>).post(create_device::<R>),
+            get(inbound::auxiliary::list::<R, ScimDeviceRecord>).post(create_device::<R>),
         )
         .route(
             &scim_path(&base_path, "/Devices/:id"),
@@ -136,7 +136,8 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
         // qid-defined EventSubscription resource.
         .route(
             &scim_path(&base_path, "/EventSubscriptions"),
-            get(list_event_subscriptions::<R>).post(create_event_subscription::<R>),
+            get(inbound::auxiliary::list::<R, ScimEventSubscriptionRecord>)
+                .post(create_event_subscription::<R>),
         )
         .route(
             &scim_path(&base_path, "/EventSubscriptions/:id"),
@@ -213,60 +214,6 @@ fn normalize_base_path(base_path: &str) -> String {
 
 fn scim_path(base_path: &str, suffix: &str) -> String {
     format!("{base_path}{suffix}")
-}
-
-fn malformed_auxiliary_query_response() -> Response {
-    response::scim_error(
-        StatusCode::BAD_REQUEST,
-        "Malformed SCIM collection query parameter",
-    )
-}
-
-async fn list_devices<R: Repository>(
-    State(state): State<Arc<SharedState<R>>>,
-    OriginalUri(uri): OriginalUri,
-    context: Option<Extension<ScimRequestContext>>,
-    query: Result<
-        axum::extract::Query<inbound::AuxiliaryListQuery>,
-        axum::extract::rejection::QueryRejection,
-    >,
-) -> Response {
-    let Some(query) = inbound::scim_query(query) else {
-        return malformed_auxiliary_query_response();
-    };
-    let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
-    let pagination = if query.uses_signed_pagination() {
-        let pagination_result: Result<_, inbound::PaginationError> =
-            inbound::Pagination::new_auxiliary(&state, "Devices", &realm, &query);
-        match pagination_result {
-            Ok(pagination) => Some(pagination),
-            Err(error) => return inbound::pagination_error(error),
-        }
-    } else {
-        None
-    };
-    let (offset, limit) = pagination
-        .as_ref()
-        .map_or_else(|| query.page(), |page| (page.start, page.count));
-    let (total, devices) = match state
-        .repo
-        .list_scim_devices_page(&RealmId(realm), offset, limit)
-        .await
-    {
-        Ok(page) => page,
-        Err(error) => return inbound::scim_backend_error(error),
-    };
-    let resources: Vec<_> = devices
-        .into_iter()
-        .map(|record| {
-            let location = resource_location(uri.path(), &record.id);
-            scim_device_response(&record, &location).1
-        })
-        .collect();
-    match pagination {
-        Some(pagination) => pagination.response(total, resources),
-        None => Json(response::list_response_body(total, offset, resources)).into_response(),
-    }
 }
 
 async fn create_device<R: Repository>(
@@ -423,53 +370,6 @@ pub(crate) fn scim_device_response(
     }
     resource.insert("schemas".to_owned(), serde_json::json!(schemas));
     versioned_scim_resource(serde_json::Value::Object(resource), "Device", location)
-}
-
-async fn list_event_subscriptions<R: Repository>(
-    State(state): State<Arc<SharedState<R>>>,
-    OriginalUri(uri): OriginalUri,
-    context: Option<Extension<ScimRequestContext>>,
-    query: Result<
-        axum::extract::Query<inbound::AuxiliaryListQuery>,
-        axum::extract::rejection::QueryRejection,
-    >,
-) -> Response {
-    let Some(query) = inbound::scim_query(query) else {
-        return malformed_auxiliary_query_response();
-    };
-    let realm = scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
-    let pagination = if query.uses_signed_pagination() {
-        let pagination_result: Result<_, inbound::PaginationError> =
-            inbound::Pagination::new_auxiliary(&state, "EventSubscriptions", &realm, &query);
-        match pagination_result {
-            Ok(pagination) => Some(pagination),
-            Err(error) => return inbound::pagination_error(error),
-        }
-    } else {
-        None
-    };
-    let (offset, limit) = pagination
-        .as_ref()
-        .map_or_else(|| query.page(), |page| (page.start, page.count));
-    let (total, subs) = match state
-        .repo
-        .list_scim_event_subscriptions_page(&RealmId(realm), offset, limit)
-        .await
-    {
-        Ok(page) => page,
-        Err(error) => return inbound::scim_backend_error(error),
-    };
-    let resources: Vec<_> = subs
-        .into_iter()
-        .map(|record| {
-            let location = resource_location(uri.path(), &record.id);
-            event_subscription_response(&record, &location).1
-        })
-        .collect();
-    match pagination {
-        Some(pagination) => pagination.response(total, resources),
-        None => Json(response::list_response_body(total, offset, resources)).into_response(),
-    }
 }
 
 async fn create_event_subscription<R: Repository>(

@@ -1,9 +1,14 @@
-//! Non-creating writes for Device and EventSubscription.
+//! Lists and non-creating writes for Device and EventSubscription.
+use super::{
+    custom::Projection,
+    list::{Pagination, index_page, pagination_error},
+};
 use axum::{
     extract::{Extension, OriginalUri, Path, State, rejection::PathRejection},
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use qid_core::tenant::RealmId;
 use qid_core::{
     config::QidConfig,
     error::{QidError, QidResult},
@@ -30,6 +35,20 @@ use crate::{
 
 #[axum::async_trait]
 pub(crate) trait AuxiliaryResource: Clone + PartialEq + Send + Sync + 'static {
+    const COLLECTION: &'static str;
+    const SCHEMA: &'static str;
+    fn id(&self) -> &str;
+    async fn page<R: Repository>(
+        repo: &R,
+        realm: &RealmId,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<Self>)>;
+    fn projected(&self, collection: &str, projection: &Projection) -> Value {
+        let location = resource_location(collection, self.id());
+        projection.project_auxiliary(Self::SCHEMA, self.render(&location).1)
+    }
+
     const ATTRIBUTES: &'static [&'static str];
     const READ_ONLY: &'static [&'static str];
 
@@ -45,6 +64,63 @@ pub(crate) trait AuxiliaryResource: Clone + PartialEq + Send + Sync + 'static {
         id: &str,
         mutation: ScimMutator<'_, Self>,
     ) -> QidResult<Option<ScimMutationResult<Self>>>;
+}
+
+pub(crate) async fn list<R: Repository, T: AuxiliaryResource>(
+    State(state): State<Arc<SharedState<R>>>,
+    OriginalUri(uri): OriginalUri,
+    context: Option<Extension<ScimRequestContext>>,
+    query: Result<axum::extract::Query<super::ListQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let Some(query) = super::scim_query(query) else {
+        return super::malformed_scim_query_response();
+    };
+    let projection = match Projection::auxiliary(uri.query(), T::SCHEMA) {
+        Ok(value) => value,
+        Err(error) => return super::scim_validation_error(error),
+    };
+    let realm = crate::scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
+    let pagination = if query.cursor.is_some()
+        || query
+            .count
+            .is_some_and(|count| count > super::MAX_LIST_RESULTS)
+    {
+        let scope = projection.auxiliary_scope();
+        match Pagination::new(
+            &state,
+            T::COLLECTION,
+            &realm,
+            &query,
+            scope
+                .as_ref()
+                .map(|pair| pair.each_ref().map(String::as_str)),
+        ) {
+            Ok(page) => Some(page),
+            Err(error) => return pagination_error(error),
+        }
+    } else {
+        None
+    };
+    let (offset, limit) = pagination.as_ref().map_or_else(
+        || index_page(query.start_index, query.count),
+        |page| (page.start, page.count),
+    );
+    let (total, records) = match T::page(state.repo.as_ref(), &RealmId(realm), offset, limit).await
+    {
+        Ok(page) => page,
+        Err(error) => return super::scim_backend_error(error),
+    };
+    let resources = records
+        .iter()
+        .map(|record| record.projected(uri.path(), &projection))
+        .collect();
+    match pagination {
+        Some(page) => page.response(total, resources),
+        None => axum::Json(crate::response::list_response_body(
+            total, offset, resources,
+        ))
+        .into_response(),
+    }
 }
 
 pub(crate) async fn update<R: Repository, T: AuxiliaryResource>(
@@ -218,6 +294,20 @@ fn device_field(
 
 #[axum::async_trait]
 impl AuxiliaryResource for ScimDeviceRecord {
+    const COLLECTION: &'static str = "Devices";
+    const SCHEMA: &'static str = CORE_DEVICE_SCHEMA;
+    fn id(&self) -> &str {
+        &self.id
+    }
+    async fn page<R: Repository>(
+        repo: &R,
+        realm: &RealmId,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<Self>)> {
+        repo.list_scim_devices_page(realm, offset, limit).await
+    }
+
     const ATTRIBUTES: &'static [&'static str] = &[
         "schemas",
         "active",
@@ -323,6 +413,21 @@ impl AuxiliaryResource for ScimDeviceRecord {
 
 #[axum::async_trait]
 impl AuxiliaryResource for ScimEventSubscriptionRecord {
+    const COLLECTION: &'static str = "EventSubscriptions";
+    const SCHEMA: &'static str = QID_EVENT_SUBSCRIPTION_SCHEMA;
+    fn id(&self) -> &str {
+        &self.id
+    }
+    async fn page<R: Repository>(
+        repo: &R,
+        realm: &RealmId,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<Self>)> {
+        repo.list_scim_event_subscriptions_page(realm, offset, limit)
+            .await
+    }
+
     const ATTRIBUTES: &'static [&'static str] = &["schemas", "callback", "eventTypes", "enabled"];
     const READ_ONLY: &'static [&'static str] = &["id", "meta", "schemas", "realm", "createdAt"];
 

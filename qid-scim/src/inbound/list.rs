@@ -358,10 +358,11 @@ impl Pagination {
         collection: &str,
         realm: &str,
         query: &ListQuery,
-        sort: Option<[&str; 2]>,
+        scope_fields: Option<[&str; 2]>,
     ) -> Result<Self, PaginationError> {
         let secret = scim_cursor_secret(state, realm)?;
-        let scope = cursor_scope_fingerprint(collection, realm, query.filter.as_deref(), sort);
+        let scope =
+            cursor_scope_fingerprint(collection, realm, query.filter.as_deref(), scope_fields);
         // RFC 9865 §4: cursors take precedence over startIndex; an empty
         // cursor starts cursor pagination. A nonempty cursor requires the
         // repeated count to equal the count encoded in the cursor. An initial
@@ -426,16 +427,6 @@ impl Pagination {
             return Err(PaginationError::InvalidCursor);
         }
         Ok(pagination)
-    }
-
-    pub(crate) fn new_auxiliary<R: Repository>(
-        state: &SharedState<R>,
-        collection: &str,
-        realm: &str,
-        query: &super::AuxiliaryListQuery,
-    ) -> Result<Self, PaginationError> {
-        let list_query = query.to_list_query(realm.to_owned());
-        Self::new(state, collection, realm, &list_query, None)
     }
 
     pub(crate) fn response(self, total: usize, resources: Vec<Value>) -> Response {

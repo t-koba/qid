@@ -7,6 +7,7 @@
 //! index/cursor pagination bound to the resolved realm, raw filter, and
 //! normalized sort.
 
+use super::auxiliary::AuxiliaryResource;
 use super::custom::{self, Projection};
 use super::list::{Pagination, SearchQuery, SearchRequest};
 use axum::{
@@ -180,15 +181,10 @@ fn render_root_resource(
         }
         ScimResource::Device(device) => {
             let collection = format!("{base}/Devices");
-            let location = response::resource_location(&collection, &device.id);
-            projection.project_device(crate::scim_device_response(&device, &location).1)
+            device.projected(&collection, projection)
         }
         ScimResource::EventSubscription(subscription) => {
-            let collection = format!("{base}/EventSubscriptions");
-            let location = response::resource_location(&collection, &subscription.id);
-            projection.project_event_subscription(
-                crate::event_subscription_response(&subscription, &location).1,
-            )
+            subscription.projected(&format!("{base}/EventSubscriptions"), projection)
         }
     }
 }

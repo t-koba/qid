@@ -20,9 +20,9 @@ use serde_json::Map;
 use std::sync::Arc;
 
 use super::{
-    TokenIssueClaims, TokenRequest, TokenResponse, access_token_type_for_cnf,
-    authorization_code_grant, ciba_grant, client_credentials_grant, decode_access_token,
-    device_code_grant, issue_access_token, refresh_token_grant,
+    TokenIssueClaims, TokenRequest, TokenResponse, access_token_type_for_cnf, ciba_grant,
+    client_credentials_grant, decode_access_token, device_code_grant, issue_access_token,
+    refresh_token_grant,
 };
 
 pub async fn token<R: Repository>(
@@ -48,6 +48,7 @@ pub async fn token<R: Repository>(
 /// A small, explicit set of token endpoint failures uses stable OAuth error
 /// values. Every other failure keeps qid's ordinary error response.
 enum TokenEndpointError {
+    MetadataUnavailable,
     InvalidClient(QidError),
     InvalidRequest(QidError),
     InvalidGrant(QidError),
@@ -136,6 +137,11 @@ fn token_error_response<R: Repository>(
         })
         .flatten();
     match error {
+        TokenEndpointError::MetadataUnavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error":"temporarily_unavailable"})),
+        )
+            .into_response(),
         TokenEndpointError::InvalidClient(diagnostic) => categorical_token_error(
             nonce.as_deref(),
             StatusCode::UNAUTHORIZED,
@@ -287,12 +293,34 @@ async fn handle_token<R: Repository>(
     if !is_supported_grant_type(&req.grant_type) {
         return Err(TokenEndpointError::unsupported_grant_type());
     }
-    let client = super::find_client_across_realms(state, effective_client_id)
-        .await
-        .map_err(|err| match err {
-            QidError::Unauthorized { .. } => TokenEndpointError::InvalidClient(err),
-            other => TokenEndpointError::Other(other),
-        })?;
+    use crate::client_metadata::{self, MetadataError, ResolutionError};
+    let discovered = if req.grant_type == "authorization_code" {
+        client_metadata::resolve(state, effective_client_id)
+            .await
+            .map_err(|error| match error {
+                ResolutionError::Metadata(MetadataError::Transient) => {
+                    TokenEndpointError::MetadataUnavailable
+                }
+                ResolutionError::Metadata(_) => {
+                    TokenEndpointError::InvalidClient(QidError::Unauthorized {
+                        message: "invalid client metadata".into(),
+                    })
+                }
+                ResolutionError::Storage(e) => TokenEndpointError::Other(e),
+            })?
+    } else {
+        None
+    };
+    let cimd = discovered.is_some();
+    let client = match discovered {
+        Some(client) => client,
+        None => super::find_client_across_realms(state, effective_client_id)
+            .await
+            .map_err(|err| match err {
+                QidError::Unauthorized { .. } => TokenEndpointError::InvalidClient(err),
+                other => TokenEndpointError::Other(other),
+            })?,
+    };
     let realm_config = oauth_realm_config(state, &client.realm_id)?;
     let dpop_jkt = if let Some(ref dpop) = dpop_header {
         if !realm_config.protocols.oauth.dpop.enabled {
@@ -349,7 +377,9 @@ async fn handle_token<R: Repository>(
     let metric_grant_type = metric_grant_type_label(&req.grant_type);
     let metric_realm = client.realm_id.clone();
     let result = match req.grant_type.as_str() {
-        "authorization_code" => authorization_code_grant(state, req, &client, cnf.as_ref()).await,
+        "authorization_code" => {
+            super::token_grant::redeem_code(state, req, &client, cnf.as_ref(), cimd).await
+        }
         "client_credentials" => client_credentials_grant(state, req, &client, cnf.as_ref()).await,
         "refresh_token" => refresh_token_grant(state, req, &client, cnf.as_ref()).await,
         "urn:ietf:params:oauth:grant-type:token-exchange" => {

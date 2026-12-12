@@ -185,12 +185,18 @@ async fn resume<R: Repository>(
     {
         return Err(invalid());
     }
-    let client = state
-        .repo
-        .get_client_by_client_id(&realm_id, &req.client_id)
-        .await?
-        .ok_or_else(invalid)?;
-    validate_authorize_request(state, &resolved, &client)?;
+    let client = if resolved.cimd {
+        discover_client(state, &req.client_id)
+            .await?
+            .filter(|client| client.realm_id == req.realm_id)
+    } else {
+        state
+            .repo
+            .get_client_by_client_id(&realm_id, &req.client_id)
+            .await?
+    }
+    .ok_or_else(invalid)?;
+    validate_authorize_request(&state.config, &resolved, &client)?;
     let auth = factor::complete_password(state, &c, &verifier(&binding, &req.client_id)).await?;
     // Never resolve the original request or consume PAR again. max_age and
     // prompt were applied before password reauthentication; auth_time is that

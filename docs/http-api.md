@@ -65,6 +65,22 @@ Registered redirect URIs are validated: no wildcards, fragments or userinfo, HTT
 
 ## OAuth
 
+For [configured CIMD draft 03 clients](configuration.md#oauth-client-id-metadata-document-policy),
+send a direct authorization request with the exact document URL as `client_id`,
+`response_type=code`, an exact document `redirect_uri`, S256 PKCE, one approved
+`resource` and explicit approved `scope`. No `request`, `request_uri` or
+`authorization_details` is supported for these clients. Realm JARM and DPoP
+rules still apply. Discovery failures do not redirect.
+
+Redeem with `grant_type=authorization_code`, `client_id`, `code`, the same
+`redirect_uri` and `code_verifier` (public authentication method `none`).
+Omit `audience`, `resource`, `scope` and `authorization_details`; the grant
+binds the target and permissions. qid fetches the document again and checks
+the current redirect and policy before spending the code. Transient discovery
+failure returns 503 `temporarily_unavailable`; invalid metadata returns 401
+`invalid_client`. Success issues only an access token, never an ID or refresh
+token. No other grant discovers clients.
+
 Routes below are installed for OAuth. When `server.http_message_signatures.enabled` is true, token/introspection/revocation/DCR routes are placed behind HTTP Message Signature verification; public browser and approval routes remain unsigned.
 
 | Method | Path | Notes |

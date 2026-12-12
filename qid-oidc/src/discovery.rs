@@ -227,7 +227,7 @@ fn openid_configuration_response<R: Repository>(
             json!(check_session_iframe),
         );
     }
-    insert_optional_oauth_endpoints(&mut metadata, base, &state.paths, oauth);
+    insert_optional_oauth_endpoints(&mut metadata, base, &state.paths, realm);
     if oidc_config.logout.backchannel || oidc_config.logout.frontchannel {
         metadata.insert(
             "end_session_endpoint".to_string(),
@@ -340,7 +340,7 @@ fn oauth_authorization_server_response<R: Repository>(
         "authorization_endpoint".to_string(),
         json!(format!("{}{}", base, state.paths.authorize)),
     );
-    insert_optional_oauth_endpoints(&mut metadata, base, &state.paths, oauth);
+    insert_optional_oauth_endpoints(&mut metadata, base, &state.paths, realm);
     if oauth.is_some_and(|o| o.introspection.enabled) {
         metadata.insert(
             "introspection_endpoint".to_string(),
@@ -418,33 +418,37 @@ fn insert_optional_oauth_endpoints(
     metadata: &mut Map<String, Value>,
     base: &str,
     paths: &ServerPaths,
-    oauth: Option<&OAuthProtocolConfig>,
+    realm: &qid_core::config::RealmConfig,
 ) {
-    if oauth.is_some_and(|o| o.par.enabled) {
+    if qid_oauth::client_metadata::supported(realm) {
+        metadata.insert("client_id_metadata_document_supported".into(), json!(true));
+    }
+    let oauth = &realm.protocols.oauth;
+    if oauth.par.enabled {
         metadata.insert(
             "pushed_authorization_request_endpoint".to_string(),
             json!(format!("{}{}", base, paths.par)),
         );
-        if oauth.is_some_and(|o| o.require_pushed_authorization_requests) {
+        if oauth.require_pushed_authorization_requests {
             metadata.insert(
                 "require_pushed_authorization_requests".to_string(),
                 json!(true),
             );
         }
     }
-    if oauth.is_some_and(|o| o.device_authorization.enabled) {
+    if oauth.device_authorization.enabled {
         metadata.insert(
             "device_authorization_endpoint".to_string(),
             json!(format!("{}{}", base, paths.device_authorization)),
         );
     }
-    if oauth.is_some_and(|o| o.ciba.enabled) {
+    if oauth.ciba.enabled {
         metadata.insert(
             "backchannel_authentication_endpoint".to_string(),
             json!(format!("{}{}", base, paths.backchannel_authentication)),
         );
     }
-    if oauth.is_some_and(|o| o.dynamic_client_registration.enabled) {
+    if oauth.dynamic_client_registration.enabled {
         metadata.insert(
             "registration_endpoint".to_string(),
             json!(format!("{}{}", base, paths.dynamic_client_registration)),

@@ -24,6 +24,16 @@ pub async fn authorization_code_grant<R: Repository>(
     client: &Client,
     cnf: Option<&serde_json::Value>,
 ) -> QidResult<TokenResponse> {
+    redeem_code(state, req, client, cnf, false).await
+}
+
+pub(super) async fn redeem_code<R: Repository>(
+    state: &SharedState<R>,
+    req: &TokenRequest,
+    client: &Client,
+    cnf: Option<&serde_json::Value>,
+    cimd: bool,
+) -> QidResult<TokenResponse> {
     let code = req.code.as_deref().ok_or_else(|| QidError::BadRequest {
         message: "code required".to_string(),
     })?;
@@ -43,7 +53,8 @@ pub async fn authorization_code_grant<R: Repository>(
             message: "invalid code".to_string(),
         })?;
 
-    if auth_code.used
+    if code.starts_with(crate::client_metadata::CODE_PREFIX) != cimd
+        || auth_code.used
         || auth_code.expires_at <= qid_core::util::now_seconds()
         || auth_code.redirect_uri != redirect_uri
         || auth_code.client_id != client.client_id
@@ -51,6 +62,35 @@ pub async fn authorization_code_grant<R: Repository>(
     {
         return Err(QidError::Unauthorized {
             message: "invalid code".to_string(),
+        });
+    }
+
+    let scopes = auth_code.scopes.clone();
+    let realm = state
+        .config
+        .realms
+        .iter()
+        .find(|r| r.id == auth_code.realm_id)
+        .ok_or_else(|| QidError::NotFound {
+            resource: format!("realm {}", auth_code.realm_id),
+        })?;
+    let policy = realm.protocols.oauth.cimd_client(&client.client_id);
+    if cimd != policy.is_some()
+        || policy.is_some_and(|p| {
+            !client.redirect_uris.contains(&auth_code.redirect_uri)
+                || !p.allows(&auth_code.resource, &scopes)
+                || auth_code.authorization_details.is_some()
+                || req.authorization_details.is_some()
+                || auth_code.code_challenge.is_none()
+                || auth_code.code_challenge_method.as_deref() != Some("S256")
+                || req.client_id.as_deref() != Some(client.client_id.as_str())
+                || req.audience.is_some()
+                || req.resource.as_ref().is_some_and(|r| r != &p.resource)
+                || req.scope.as_ref().is_some_and(|s| s != &scopes.join(" "))
+        })
+    {
+        return Err(QidError::Unauthorized {
+            message: "invalid code".into(),
         });
     }
 
@@ -98,6 +138,14 @@ pub async fn authorization_code_grant<R: Repository>(
         });
     }
 
+    let audiences =
+        qid_core::oauth::resolve_token_audience(realm, &[], &auth_code.resource, &scopes, cnf);
+    // Check the discovered client's current target before consumption, but
+    // keep the existing spend-on-policy-failure behavior for registrations.
+    if cimd && let Err(error) = audiences {
+        return Err(error);
+    }
+
     let repo = &*state.repo;
     #[cfg(test)]
     let repo = tests::ObservedAuthCode(repo);
@@ -116,19 +164,47 @@ pub async fn authorization_code_grant<R: Repository>(
         });
     }
 
-    let scopes = auth_code.scopes.clone();
-    let realm = state
-        .config
-        .realms
-        .iter()
-        .find(|r| r.id == auth_code.realm_id)
-        .ok_or_else(|| QidError::NotFound {
-            resource: format!("realm {}", auth_code.realm_id),
-        })?;
+    let audiences = audiences?;
     let issuer = realm.issuer.clone();
-    let audiences =
-        qid_core::oauth::resolve_token_audience(realm, &[], &auth_code.resource, &scopes, cnf)?;
     let sub_override = super::token::pairwise_sub_override(realm, client, &user.id)?;
+    let claims = TokenIssueClaims {
+        audience: Some(&audiences),
+        resource: Some(&auth_code.resource),
+        authorization_details: auth_code.authorization_details.as_ref(),
+        cnf,
+        auth_time: auth_code.auth_time,
+        acr: auth_code.acr.as_deref(),
+        amr: Some(&auth_code.amr),
+        nonce: auth_code.nonce.as_deref(),
+        act: None,
+        authorization_code: Some(code),
+        access_token: None,
+        access_expires_at: None,
+        session_id: auth_code.session_id.as_deref(),
+    };
+    if cimd {
+        let (access_token, expires_in) = issue_access_token(
+            state,
+            &issuer,
+            &user,
+            &auth_code.client_id,
+            &auth_code.realm_id,
+            &scopes,
+            claims,
+            sub_override.as_deref(),
+        )
+        .await?;
+        log_token_issued(&auth_code.realm_id, &user.id);
+        return Ok(TokenResponse {
+            access_token,
+            expires_in,
+            token_type: access_token_type_for_cnf(cnf).into(),
+            refresh_token: None,
+            id_token: None,
+            scope: Some(scopes.join(" ")),
+            issued_token_type: None,
+        });
+    }
     let pair = issue_token_pair(
         state,
         &issuer,
@@ -136,21 +212,7 @@ pub async fn authorization_code_grant<R: Repository>(
         &auth_code.client_id,
         &auth_code.realm_id,
         &scopes,
-        TokenIssueClaims {
-            audience: Some(&audiences),
-            resource: Some(&auth_code.resource),
-            authorization_details: auth_code.authorization_details.as_ref(),
-            cnf,
-            auth_time: auth_code.auth_time,
-            acr: auth_code.acr.as_deref(),
-            amr: Some(&auth_code.amr),
-            nonce: auth_code.nonce.as_deref(),
-            act: None,
-            authorization_code: Some(code),
-            access_token: None,
-            access_expires_at: None,
-            session_id: auth_code.session_id.as_deref(),
-        },
+        claims,
         sub_override.as_deref(),
     )
     .await?;

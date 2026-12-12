@@ -36,9 +36,12 @@ use std::sync::Arc;
 use crate::{bad_request, discovery::escape_html_attr, not_found, unauthorized};
 
 pub use qid_core::oauth::AuthorizeRequest;
+use qid_oauth::client_metadata;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AuthorizeParameters {
+    #[serde(default)]
+    cimd: bool,
     client_id: String,
     response_type: String,
     redirect_uri: String,
@@ -480,7 +483,7 @@ async fn resolve_and_validate_authorize_request<R: Repository>(
     if resolved.max_age.is_none() {
         resolved.max_age = client.default_max_age;
     }
-    validate_authorize_request(state, &resolved, &client)?;
+    validate_authorize_request(&state.config, &resolved, &client)?;
     Ok((resolved, client))
 }
 
@@ -490,6 +493,7 @@ async fn resolve_authorize_request<R: Repository>(
     consume_par: bool,
 ) -> QidResult<(AuthorizeParameters, Client)> {
     let mut merged = AuthorizeParameters {
+        cimd: false,
         client_id: req.client_id.clone().unwrap_or_default(),
         response_type: req.response_type.clone().unwrap_or_default(),
         redirect_uri: req.redirect_uri.clone().unwrap_or_default(),
@@ -524,7 +528,11 @@ async fn resolve_authorize_request<R: Repository>(
 
     if req.request_uri.is_none() {
         if client.is_none() {
-            client = resolve_client_by_id(state, &merged.client_id).await?;
+            client = discover_client(state, &merged.client_id).await?;
+            merged.cimd = client.is_some();
+            if !merged.cimd {
+                client = resolve_client_by_id(state, &merged.client_id).await?;
+            }
         }
 
         // FAPI 2.0 Security Profile §5.2.3: when the realm requires a
@@ -1076,23 +1084,45 @@ fn merge_optional_authorize_param(
     }
 }
 
-fn validate_authorize_request<R: Repository>(
+impl AuthorizeParameters {
+    fn explicit_scopes(&self) -> Option<Vec<String>> {
+        self.scope
+            .as_deref()
+            .map(|s| s.split(' ').map(String::from).collect())
+    }
+}
+
+async fn discover_client<R: Repository>(
     state: &SharedState<R>,
+    id: &str,
+) -> QidResult<Option<Client>> {
+    client_metadata::resolve(state, id)
+        .await
+        .map_err(|error| match error {
+            client_metadata::ResolutionError::Storage(e) => e,
+            client_metadata::ResolutionError::Metadata(_) => {
+                unauthorized("client metadata unavailable")
+            }
+        })
+}
+
+fn validate_authorize_request(
+    config: &qid_core::config::QidConfig,
     req: &AuthorizeParameters,
     client: &Client,
 ) -> QidResult<()> {
-    let oidc = state
-        .config
+    let realm = config
         .realms
         .iter()
         .find(|r| r.id == client.realm_id)
-        .map(|realm| &realm.protocols.oidc)
         .ok_or_else(|| {
             tracing::warn!(realm = %client.realm_id, "client references missing realm");
             QidError::Config {
                 message: "authorization request is not available".to_string(),
             }
         })?;
+    let oidc = &realm.protocols.oidc;
+    let oauth = &realm.protocols.oauth;
     if !oidc.enabled || !oidc.authorization_code.enabled {
         return Err(bad_request("OIDC authorization code flow is disabled"));
     }
@@ -1106,18 +1136,6 @@ fn validate_authorize_request<R: Repository>(
     ) {
         return Err(bad_request("unsupported response_mode"));
     }
-    let oauth = state
-        .config
-        .realms
-        .iter()
-        .find(|r| r.id == client.realm_id)
-        .map(|realm| &realm.protocols.oauth)
-        .ok_or_else(|| {
-            tracing::warn!(realm = %client.realm_id, "client references missing realm");
-            QidError::Config {
-                message: "authorization request is not available".to_string(),
-            }
-        })?;
     if oauth.jarm.enabled && req.response_mode.as_deref() != Some("jwt") {
         return Err(bad_request("JARM response_mode=jwt is required"));
     }
@@ -1149,9 +1167,6 @@ fn validate_authorize_request<R: Repository>(
         return Err(unauthorized("grant type not allowed"));
     }
 
-    let realm = state
-        .realm(&client.realm_id)
-        .ok_or_else(|| not_found(format!("realm {}", client.realm_id)))?;
     if let (Some(challenge), Some("S256")) = (
         req.code_challenge.as_deref(),
         req.code_challenge_method.as_deref(),
@@ -1159,7 +1174,25 @@ fn validate_authorize_request<R: Repository>(
     {
         return Err(bad_request("invalid S256 PKCE challenge"));
     }
-    if realm.pkce_required
+    if req.cimd {
+        let scopes = req.explicit_scopes().unwrap_or_default();
+        if !client_metadata::supported(realm)
+            || req.authorization_details.is_some()
+            || !oauth
+                .cimd_client(&client.client_id)
+                .is_some_and(|policy| policy.allows(req.resource.as_slice(), &scopes))
+        {
+            return Err(bad_request("invalid client metadata authorization target"));
+        }
+    } else if config
+        .realms
+        .iter()
+        .any(|r| r.protocols.oauth.cimd_client(&client.client_id).is_some())
+    {
+        // A stored collision cannot enter through PAR, JAR or a continuation.
+        return Err(unauthorized("authorization request is not allowed"));
+    }
+    if (oidc.authorization_code.pkce_required || req.cimd)
         && (req.code_challenge.as_deref().unwrap_or("").is_empty()
             || req.code_challenge_method.as_deref() != Some("S256"))
     {
@@ -1236,7 +1269,12 @@ async fn issue_authorization_code<R: Repository>(
     auth_time: u64,
     req: &AuthorizeParameters,
 ) -> QidResult<String> {
-    let code = format!("ac_{}", ulid::Ulid::new());
+    let prefix = if req.cimd {
+        client_metadata::CODE_PREFIX
+    } else {
+        "ac_"
+    };
+    let code = format!("{prefix}{}", ulid::Ulid::new());
     let code_hash = qid_core::util::sha256_base64url(&code);
 
     let ttl = state
@@ -1257,17 +1295,13 @@ async fn issue_authorization_code<R: Repository>(
         amr: auth_result.amr.clone(),
         code_challenge: req.code_challenge.clone(),
         code_challenge_method: req.code_challenge_method.clone(),
-        scopes: req
-            .scope
-            .as_deref()
-            .map(|s| s.split(' ').map(String::from).collect())
-            .unwrap_or_else(|| {
-                let default_scope = state
-                    .realm(&client.realm_id)
-                    .map(|r| r.oidc_default_scope.clone())
-                    .unwrap_or_else(|| "openid".to_string());
-                vec![default_scope]
-            }),
+        scopes: req.explicit_scopes().unwrap_or_else(|| {
+            let default_scope = state
+                .realm(&client.realm_id)
+                .map(|r| r.oidc_default_scope.clone())
+                .unwrap_or_else(|| "openid".to_string());
+            vec![default_scope]
+        }),
         resource: req.resource.iter().cloned().collect(),
         authorization_details: req.authorization_details.clone(),
         expires_at: qid_core::util::now_seconds() + ttl,
@@ -1538,6 +1572,48 @@ fn jwk_thumbprint(key: &serde_json::Value) -> Option<String> {
 mod tests {
     use super::parse_request_object_payload;
     use base64::Engine;
+
+    #[test]
+    fn cimd_requires_explicit_target_and_s256_even_when_optional() {
+        use serde_json::json;
+        let mut config = qid_core::test_helpers::test_config();
+        let realm = &mut config.realms[0];
+        realm.protocols.oidc.authorization_code.pkce_required = false;
+        let id = "https://app.example.com/client.json";
+        let uri = "https://app.example.com/callback";
+        let resource = "https://api.example.com/";
+        realm.protocols.oauth.cimd_clients.push(
+            serde_json::from_value(json!({
+                "client_id":id,"resource":resource,"allowed_scopes":["read"],
+                "timeout_seconds":1,"max_bytes":1024,"address":"8.8.8.8"
+            }))
+            .unwrap(),
+        );
+        let client = serde_json::from_value(json!({
+            "id":id,"client_id":id,"realm_id":realm.id,"client_type":"public",
+            "token_endpoint_auth_method":"none","redirect_uris":[uri],"grant_types":["authorization_code"]
+        })).unwrap();
+        let params = json!({"client_id":id,"cimd":true,"response_type":"code","redirect_uri":uri,
+            "code_challenge":"a".repeat(43),"code_challenge_method":"S256","scope":"read","resource":resource});
+        let validate = |p| {
+            super::validate_authorize_request(&config, &serde_json::from_value(p).unwrap(), &client)
+        };
+        validate(params.clone()).unwrap();
+        for (key, value) in [
+            ("scope", json!(null)),
+            ("scope", json!("read write")),
+            ("resource", json!(null)),
+            ("code_challenge", json!(null)),
+            ("code_challenge_method", json!("plain")),
+            ("authorization_details", json!([{"type":"payment"}])),
+            ("redirect_uri", json!(format!("{uri}/"))),
+            ("cimd", json!(false)),
+        ] {
+            let mut invalid = params.clone();
+            invalid[key] = value;
+            assert!(validate(invalid).is_err(), "{key}");
+        }
+    }
 
     #[test]
     fn rejects_duplicate_request_object_payload_members() {

@@ -782,9 +782,13 @@ which is their default. See the [SCIM API](http-api.md#scim) for wire behavior.
 
 ### OAuth Client ID Metadata Document policy
 
-`realms[].protocols.oauth.cimd_clients` defaults to `[]`. Entries define local
-limits for public authorization-code clients. Loading the configuration does
-not fetch metadata, register clients, enable endpoint support or advertise CIMD.
+`realms[].protocols.oauth.cimd_clients` defaults to `[]`. Each entry opts one exact
+URL into the [public OAuth code flow](http-api.md#oauth) of CIMD draft 03.
+The realm must enable OIDC and authorization code and allow direct requests
+(no mandatory PAR or signed request object). Only such configured realms
+advertise `client_id_metadata_document_supported: true`. No metadata is
+fetched on startup, cached, or saved as a registration. A stored client of
+the same ID in any configured realm blocks discovery.
 All six fields are required per entry:
 
 - `client_id`: exact HTTPS document URL with a domain and a non-root path.

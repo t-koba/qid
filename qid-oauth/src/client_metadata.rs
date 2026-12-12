@@ -4,6 +4,10 @@
 //! explicitly configured HTTPS retrieval. Neither establishes trust, registers
 //! a client or enables an endpoint.
 
+mod resolver;
+#[cfg(test)]
+pub(crate) use resolver::DOCUMENT;
+pub use resolver::{CODE_PREFIX, ResolutionError, resolve, supported};
 mod transport;
 pub use transport::MetadataSource;
 

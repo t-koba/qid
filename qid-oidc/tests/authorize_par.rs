@@ -748,6 +748,11 @@ async fn discovery_metadata_only_advertises_implemented_bearer_grants() {
         None,
     )
     .await;
+    assert!(
+        metadata
+            .get("client_id_metadata_document_supported")
+            .is_none()
+    );
     let grant_types = metadata["grant_types_supported"].as_array().unwrap();
     assert!(!grant_types.contains(&serde_json::json!(
         "urn:ietf:params:oauth:grant-type:jwt-bearer"
@@ -1722,6 +1727,10 @@ async fn discovery_metadata_advertises_configured_protected_resources() {
             high_risk: false,
         },
     ];
+    config.realms[0].protocols.oauth.cimd_clients.push(serde_json::from_value(serde_json::json!({
+        "client_id":"https://app.example.com/client.json","resource":"https://api.example.com/profile",
+        "allowed_scopes":["profile"],"address":"8.8.8.8","timeout_seconds":1,"max_bytes":1024
+    })).unwrap());
     let (app, state) = setup_with_config(config).await;
 
     let metadata = get_json(
@@ -1730,6 +1739,7 @@ async fn discovery_metadata_advertises_configured_protected_resources() {
         None,
     )
     .await;
+    assert_eq!(metadata["client_id_metadata_document_supported"], true);
     let protected_resources = metadata["protected_resources"].as_array().unwrap();
     assert!(protected_resources.contains(&serde_json::json!("api://payments")));
     assert!(protected_resources.contains(&serde_json::json!("https://api.example.com/payments")));

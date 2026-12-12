@@ -293,6 +293,7 @@ delegate!(CiamRepository {
     cleanup_expired_ciam_attestations(&self, now: u64, limit: u32) -> QidResult<u64>;
     put_aauth_agent_enrollment(&self, enrollment: &qid_core::aauth::AgentEnrollment, audit: &qid_core::models::AuditEvent) -> QidResult<()>;
     aauth_agent_enrollment(&self, realm: &qid_core::tenant::RealmId, issuer: &str, agent_id: &str) -> QidResult<Option<qid_core::aauth::AgentEnrollment>>;
+    aauth_agent_enrollment_by_thumbprint(&self, realm: &qid_core::tenant::RealmId, issuer: &str, thumbprint: &str) -> QidResult<Option<qid_core::aauth::AgentEnrollment>>;
     list_aauth_agent_enrollments(&self, realm: &qid_core::tenant::RealmId, issuer: &str, user_id: &str) -> QidResult<Vec<qid_core::aauth::AgentEnrollment>>;
     revoke_aauth_agent_enrollment(&self, realm: &qid_core::tenant::RealmId, issuer: &str, agent_id: &str, revoked_at_epoch_seconds: u64, audit: &qid_core::models::AuditEvent) -> QidResult<bool>;
     delete_expired_aauth_agent_enrollments(&self, now: u64, limit: u32) -> QidResult<u64>;

@@ -4411,6 +4411,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "ciborium",
+ "ed25519-dalek",
  "hmac 0.12.1",
  "http-body-util",
  "jsonwebtoken 9.3.1",

@@ -37,6 +37,7 @@ urlencoding = { workspace = true }
 reqwest = { workspace = true }
 
 [dev-dependencies]
+ed25519-dalek = { workspace = true }
 qid-oauth = { workspace = true, features = ["test-utils"] }
 p256 = { workspace = true }
 ciborium = { workspace = true }

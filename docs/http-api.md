@@ -1637,6 +1637,15 @@ secret. The secret is independent of signing keys: rotating signing keys does
 not change subjects, while rotating the secret changes every `sub` and requires
 operator action.
 
+Agent requests are signed per the RFC 9421 profile (`qid_oidc::aauth::verify_agent_request`):
+`Signature-Key` carries the agent JWK inline as `hwk=<base64url>`, `Signature-Input`
+covers exactly `@method`, `@authority`, `@path` and `signature-key` with an integer
+`created`, and `Signature` carries the raw Ed25519 (`EdDSA`) or P-256 (`ES256`)
+signature over that base. `created` must be within 60 seconds of server time, and
+`(key thumbprint, created)` pairs are replay-guarded. Failures are HTTP 401 with an
+`AAuth-Error` header carrying only the machine code (`invalid_request`, `invalid_input`,
+`invalid_signature`, `unsupported_algorithm`, `invalid_key`, `unknown_key`).
+
 ## Device, workload, SPIFFE
 
 | Method | Path | Notes |

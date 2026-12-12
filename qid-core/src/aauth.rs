@@ -23,7 +23,7 @@
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 /// Domain-separation label for AAuth Person Server pairwise subjects.
 pub const AAUTH_PS_SUBJECT_LABEL: &[u8] = b"aauth-ps-subject-v1";
@@ -155,6 +155,78 @@ fn jwk_has_private_material(value: &serde_json::Value) -> bool {
     }
 }
 
+/// True when `value` is acceptable as an enrolled agent public key: a JSON
+/// object with a nonblank string `kty`, within
+/// [`AAUTH_AGENT_JWK_MAX_BYTES`], and no private key material at any depth
+/// (see [`AgentEnrollment`] field docs). This is the single public-key gate
+/// shared by enrollment validation, thumbprint computation, and signed agent
+/// request verification.
+pub fn is_enrollment_public_key_jwk(value: &serde_json::Value) -> bool {
+    let Ok(serialized) = serde_json::to_vec(value) else {
+        return false;
+    };
+    if serialized.len() > AAUTH_AGENT_JWK_MAX_BYTES {
+        return false;
+    }
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    if object
+        .get("kty")
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(|kty| kty.trim().is_empty())
+    {
+        return false;
+    }
+    !jwk_has_private_material(value)
+}
+
+/// Required JWK Thumbprint members (RFC 7638 section 3) per key type, in
+/// lexicographic order so serialization is the canonical form.
+fn thumbprint_required_members(kty: &str) -> Option<&'static [&'static str]> {
+    match kty {
+        "RSA" => Some(&["e", "kty", "n"]),
+        "EC" => Some(&["crv", "kty", "x", "y"]),
+        "OKP" => Some(&["crv", "kty", "x"]),
+        "oct" => Some(&["k", "kty"]),
+        _ => None,
+    }
+}
+
+/// Compute the JWK Thumbprint (RFC 7638, SHA-256, base64url without padding)
+/// of an enrollment public key.
+///
+/// Returns `None` for any JWK that enrollment rejects as a public key
+/// (non-object, blank `kty`, oversized, or private material at any depth) or
+/// that lacks the RFC 7638 required string members for its `kty` (including
+/// unknown key types). Extra members (`alg`, `kid`, `use`, `x5c`, ...) and
+/// member order never affect the output. Symmetric (`oct`) keys always yield
+/// `None` because enrollment rejects the `k` parameter as private material.
+pub fn jwk_thumbprint(jwk: &serde_json::Value) -> Option<String> {
+    if !is_enrollment_public_key_jwk(jwk) {
+        return None;
+    }
+    let object = jwk.as_object()?;
+    let kty = object.get("kty")?.as_str()?;
+    let members = thumbprint_required_members(kty.trim())?;
+    // The member lists above are alphabetical and `serde_json::Map` iterates
+    // in lexicographic order, so this serialization is the RFC 7638
+    // canonical form regardless of the input member order.
+    let mut canonical = serde_json::Map::new();
+    for name in members {
+        let value = object.get(*name)?.as_str()?;
+        if value.is_empty() {
+            return None;
+        }
+        canonical.insert(
+            (*name).to_string(),
+            serde_json::Value::String(value.to_owned()),
+        );
+    }
+    let json = serde_json::to_string(&canonical).ok()?;
+    Some(URL_SAFE_NO_PAD.encode(Sha256::digest(json.as_bytes())))
+}
+
 fn invalid_agent_enrollment(message: impl Into<String>) -> crate::error::QidError {
     crate::error::QidError::BadRequest {
         message: message.into(),
@@ -218,24 +290,7 @@ impl AgentEnrollment {
                 "invalid aauth agent enrollment revocation time",
             ));
         }
-        let serialized = serde_json::to_vec(&self.public_key_jwk)
-            .map_err(|_| invalid_agent_enrollment("invalid aauth agent enrollment public key"))?;
-        if serialized.len() > AAUTH_AGENT_JWK_MAX_BYTES {
-            return Err(invalid_agent_enrollment(
-                "invalid aauth agent enrollment public key",
-            ));
-        }
-        let Some(object) = self.public_key_jwk.as_object() else {
-            return Err(invalid_agent_enrollment(
-                "invalid aauth agent enrollment public key",
-            ));
-        };
-        if object
-            .get("kty")
-            .and_then(serde_json::Value::as_str)
-            .is_none_or(|kty| kty.trim().is_empty())
-            || jwk_has_private_material(&self.public_key_jwk)
-        {
+        if !is_enrollment_public_key_jwk(&self.public_key_jwk) {
             return Err(invalid_agent_enrollment(
                 "invalid aauth agent enrollment public key",
             ));
@@ -406,5 +461,82 @@ mod agent_enrollment_tests {
         revoked.revoked_at_epoch_seconds = Some(15);
         assert!(!revoked.is_usable_at(10));
         assert!(!revoked.is_usable_at(15));
+    }
+}
+
+#[cfg(test)]
+mod thumbprint_tests {
+    use super::jwk_thumbprint;
+    use serde_json::json;
+
+    /// RFC 7638 section 3.1 example: the required members hash to the
+    /// published value no matter the order or extra members.
+    #[test]
+    fn rfc7638_rsa_example_vector() {
+        let minimal = json!({
+            "e": "AQAB",
+            "kty": "RSA",
+            "n": "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw",
+        });
+        assert_eq!(
+            jwk_thumbprint(&minimal).as_deref(),
+            Some("NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs")
+        );
+        // The full RFC key carries `alg`/`kid` and unordered members without
+        // changing the thumbprint.
+        let full = json!({
+            "kty": "RSA",
+            "n": "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw",
+            "e": "AQAB",
+            "alg": "RS256",
+            "kid": "2011-04-29",
+        });
+        assert_eq!(jwk_thumbprint(&full), jwk_thumbprint(&minimal));
+    }
+
+    #[test]
+    fn thumbprint_covers_ec_and_okp_required_members() {
+        let ec = json!({
+            "kty": "EC",
+            "crv": "P-256",
+            "x": "MKBCTNIcKUSDii11ySs3526iDZ8AiTo9_TMdyneIMg",
+            "y": "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFy",
+        });
+        let first = jwk_thumbprint(&ec).expect("EC thumbprint");
+        assert_eq!(first, "w3OCmSa067BTaQ51DzVLPh9Fn91UcB3pbdrp4KI--f0");
+        // Member order and extra members do not affect the output.
+        let reordered = json!({
+            "kid": "extra",
+            "y": "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFy",
+            "kty": "EC",
+            "x": "MKBCTNIcKUSDii11ySs3526iDZ8AiTo9_TMdyneIMg",
+            "crv": "P-256",
+        });
+        assert_eq!(jwk_thumbprint(&reordered).as_deref(), Some(first.as_str()));
+
+        let okp = json!({"kty": "OKP", "crv": "Ed25519", "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"});
+        let okp_print = jwk_thumbprint(&okp).expect("OKP thumbprint");
+        assert_eq!(okp_print, "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k");
+        assert_ne!(okp_print, first);
+    }
+
+    #[test]
+    fn thumbprint_rejects_unenrollable_or_incomplete_jwks() {
+        // Unknown key type, missing/empty/non-string members, private
+        // material (including symmetric `k`), and non-objects all yield None.
+        for jwk in [
+            json!({"kty": "AKP", "x": "abc"}),
+            json!({"kty": "OKP", "crv": "Ed25519"}),
+            json!({"kty": "OKP", "crv": "Ed25519", "x": ""}),
+            json!({"kty": "OKP", "crv": "Ed25519", "x": 7}),
+            json!({"kty": "EC", "crv": "P-256", "x": "a"}),
+            json!({"kty": "RSA", "n": "x", "e": "AQAB", "d": "secret"}),
+            json!({"kty": "oct", "k": "secret"}),
+            json!({"kty": " "}),
+            json!({"n": "x"}),
+            json!("not-an-object"),
+        ] {
+            assert_eq!(jwk_thumbprint(&jwk), None, "{jwk}");
+        }
     }
 }

@@ -12,6 +12,24 @@ pub(super) fn enrollment_key(realm_id: &str, issuer: &str, agent_id: &str) -> St
     )
 }
 
+/// Length-prefix each scope so delimiter-bearing components cannot alias.
+/// Keys an enrollment lookup by its public-key thumbprint.
+pub(super) fn thumbprint_key(realm_id: &str, issuer: &str, thumbprint: &str) -> String {
+    format!(
+        "{}:{}:{}:{realm_id}{issuer}{thumbprint}",
+        realm_id.len(),
+        issuer.len(),
+        thumbprint.len()
+    )
+}
+
+/// RFC 7638 thumbprint of an enrollment's public key, if it has one.
+/// Enrollments without required key members (unknown key types) are stored
+/// but never indexed by thumbprint.
+pub(super) fn enrollment_thumbprint(enrollment: &AgentEnrollment) -> Option<String> {
+    qid_core::aauth::jwk_thumbprint(&enrollment.public_key_jwk)
+}
+
 impl Store {
     pub(super) fn owns_aauth_enrollment(&self, enrollment: &AgentEnrollment) -> bool {
         self.realm_issuers.contains_key(&enrollment.realm_id)
@@ -33,14 +51,118 @@ impl Store {
         if let Some(enrollment) = &previous {
             self.aauth_enrollment_expiries
                 .remove(&(enrollment.expires_at_epoch_seconds, key.to_owned()));
+            self.unpoint_aauth_thumbprint(key, enrollment);
         }
         if let Some(enrollment) = next {
+            let indexed = enrollment_thumbprint(&enrollment).map(|thumbprint| {
+                (
+                    enrollment.realm_id.clone(),
+                    enrollment.person_server_issuer.clone(),
+                    enrollment.agent_id.clone(),
+                    thumbprint,
+                )
+            });
             self.aauth_enrollment_expiries
                 .insert((enrollment.expires_at_epoch_seconds, key.to_owned()));
             self.aauth_agent_enrollments
                 .insert(key.to_owned(), enrollment);
+            if let Some((realm_id, issuer, agent_id, thumbprint)) = indexed {
+                self.point_aauth_thumbprint(key, &realm_id, &issuer, &agent_id, &thumbprint);
+            }
         }
         previous
+    }
+
+    /// Drop the thumbprint pointer at `key`, handing it to the smallest
+    /// remaining `agent_id` sharing the same key material, if any.
+    fn unpoint_aauth_thumbprint(&mut self, key: &str, removed: &AgentEnrollment) {
+        let Some(thumbprint) = enrollment_thumbprint(removed) else {
+            return;
+        };
+        let candidate = thumbprint_key(
+            &removed.realm_id,
+            &removed.person_server_issuer,
+            &thumbprint,
+        );
+        if self
+            .aauth_enrollment_thumbprints
+            .get(&candidate)
+            .is_none_or(|pointed| pointed != key)
+        {
+            return;
+        }
+        self.aauth_enrollment_thumbprints.remove(&candidate);
+        let mut best: Option<(String, String)> = None;
+        for (other_key, other) in &self.aauth_agent_enrollments {
+            if other.realm_id == removed.realm_id
+                && other.person_server_issuer == removed.person_server_issuer
+                && enrollment_thumbprint(other).as_deref() == Some(thumbprint.as_str())
+                && best
+                    .as_ref()
+                    .is_none_or(|(agent, _)| other.agent_id < *agent)
+            {
+                best = Some((other.agent_id.clone(), other_key.clone()));
+            }
+        }
+        if let Some((_, best_key)) = best {
+            self.aauth_enrollment_thumbprints
+                .insert(candidate, best_key);
+        }
+    }
+
+    /// Point the thumbprint entry at `key` when it is vacant or names a
+    /// larger `agent_id`, so shared key material resolves deterministically.
+    fn point_aauth_thumbprint(
+        &mut self,
+        key: &str,
+        realm_id: &str,
+        issuer: &str,
+        agent_id: &str,
+        thumbprint: &str,
+    ) {
+        let candidate = thumbprint_key(realm_id, issuer, thumbprint);
+        let replace = match self.aauth_enrollment_thumbprints.get(&candidate) {
+            None => true,
+            Some(other_key) => self
+                .aauth_agent_enrollments
+                .get(other_key)
+                .is_none_or(|other| agent_id < other.agent_id.as_str()),
+        };
+        if replace {
+            self.aauth_enrollment_thumbprints
+                .insert(candidate, key.to_owned());
+        }
+    }
+
+    /// Rebuild the thumbprint lookup from the rows. Used on load and after
+    /// bulk retains that bypass [`Self::replace_aauth_enrollment`].
+    pub(super) fn rebuild_aauth_thumbprint_index(&mut self) {
+        self.aauth_enrollment_thumbprints.clear();
+        let mut ordered: Vec<(String, String, String)> = self
+            .aauth_agent_enrollments
+            .iter()
+            .filter_map(|(key, enrollment)| {
+                enrollment_thumbprint(enrollment).map(|thumbprint| {
+                    (
+                        thumbprint_key(
+                            &enrollment.realm_id,
+                            &enrollment.person_server_issuer,
+                            &thumbprint,
+                        ),
+                        enrollment.agent_id.clone(),
+                        key.clone(),
+                    )
+                })
+            })
+            .collect();
+        // Sorted by binding key then agent: the first entry per binding is
+        // the smallest `agent_id`.
+        ordered.sort();
+        for (candidate, _, key) in ordered {
+            self.aauth_enrollment_thumbprints
+                .entry(candidate)
+                .or_insert(key);
+        }
     }
 }
 

@@ -792,6 +792,9 @@ impl CiamRepository for SqlRepository {
             serde_json::to_string(&enrollment.public_key_jwk).map_err(|_| QidError::Internal {
                 message: "aauth enrollment serialization failed".into(),
             })?;
+        // Rows written before the thumbprint column existed carry NULL and
+        // stay invisible to thumbprint lookup until a re-put refreshes them.
+        let thumbprint = qid_core::aauth::jwk_thumbprint(&enrollment.public_key_jwk);
         // Prevent deletion and ID reuse between checking ownership and replacement.
         let mut tx = self
             .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
@@ -812,9 +815,9 @@ impl CiamRepository for SqlRepository {
                 resource: "aauth enrollment owner".into(),
             });
         }
-        sqlx::query("INSERT INTO aauth_agent_enrollments (realm_id, person_server_issuer, agent_id, user_id, public_key_jwk, created_at, expires_at, revoked_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) \
-            ON CONFLICT(realm_id, person_server_issuer, agent_id) DO UPDATE SET user_id = excluded.user_id, public_key_jwk = excluded.public_key_jwk, created_at = excluded.created_at, expires_at = excluded.expires_at, revoked_at = excluded.revoked_at")
-            .bind(&enrollment.realm_id).bind(&enrollment.person_server_issuer).bind(&enrollment.agent_id).bind(&enrollment.user_id).bind(public_key)
+        sqlx::query("INSERT INTO aauth_agent_enrollments (realm_id, person_server_issuer, agent_id, user_id, public_key_jwk, key_thumbprint, created_at, expires_at, revoked_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) \
+            ON CONFLICT(realm_id, person_server_issuer, agent_id) DO UPDATE SET user_id = excluded.user_id, public_key_jwk = excluded.public_key_jwk, key_thumbprint = excluded.key_thumbprint, created_at = excluded.created_at, expires_at = excluded.expires_at, revoked_at = excluded.revoked_at")
+            .bind(&enrollment.realm_id).bind(&enrollment.person_server_issuer).bind(&enrollment.agent_id).bind(&enrollment.user_id).bind(public_key).bind(thumbprint)
             .bind(enrollment.created_at_epoch_seconds as i64).bind(enrollment.expires_at_epoch_seconds as i64).bind(enrollment.revoked_at_epoch_seconds.map(|value| value as i64))
             .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
         Self::append_audit_event_in(&mut tx, audit).await?;
@@ -839,6 +842,35 @@ impl CiamRepository for SqlRepository {
             realm_id: realm.0.clone(),
             person_server_issuer: issuer.into(),
             agent_id: agent_id.into(),
+            user_id,
+            public_key_jwk: serde_json::from_str(&public_key).map_err(|_| QidError::Internal {
+                message: "invalid stored aauth enrollment key".into(),
+            })?,
+            created_at_epoch_seconds: created.try_into().unwrap_or_default(),
+            expires_at_epoch_seconds: expires.try_into().unwrap_or_default(),
+            revoked_at_epoch_seconds: revoked.map(|value| value as u64),
+        }))
+    }
+
+    async fn aauth_agent_enrollment_by_thumbprint(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+        thumbprint: &str,
+    ) -> QidResult<Option<AgentEnrollment>> {
+        // Ties on shared key material resolve to the smallest `agent_id` so
+        // file and SQL backends agree.
+        let row: Option<(String, String, String, i64, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT a.user_id, a.agent_id, a.public_key_jwk, a.created_at, a.expires_at, a.revoked_at FROM aauth_agent_enrollments a JOIN users u ON u.id = a.user_id AND u.realm_id = a.realm_id WHERE a.realm_id = $1 AND a.person_server_issuer = $2 AND a.key_thumbprint = $3 ORDER BY a.agent_id ASC LIMIT 1",
+        )
+        .bind(realm.as_str()).bind(issuer).bind(thumbprint).fetch_optional(&self.pool).await.map_err(storage_to_qid_error)?;
+        let Some((user_id, agent_id, public_key, created, expires, revoked)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(AgentEnrollment {
+            realm_id: realm.0.clone(),
+            person_server_issuer: issuer.into(),
+            agent_id,
             user_id,
             public_key_jwk: serde_json::from_str(&public_key).map_err(|_| QidError::Internal {
                 message: "invalid stored aauth enrollment key".into(),

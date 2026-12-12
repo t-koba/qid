@@ -240,6 +240,80 @@ pub fn jwk_thumbprint_uri(jwk: &Jwk) -> QidResult<String> {
     ))
 }
 
+/// Decode one base64url (no padding) JWK coordinate without describing it.
+fn decode_coordinate(value: Option<&str>) -> QidResult<Vec<u8>> {
+    let encoded = value.ok_or_else(|| QidError::Crypto {
+        message: "public JWK is missing a key coordinate".to_string(),
+    })?;
+    URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| QidError::Crypto {
+            message: "public JWK has an undecodable key coordinate".to_string(),
+        })
+}
+
+/// Verify a raw Ed25519 signature over `message` with the `x` coordinate of a
+/// public JWK.
+///
+/// This verifies HTTP message signatures (RFC 9421 style), not JWTs: the
+/// caller supplies the exact signed bytes. Key material never appears in
+/// errors.
+pub fn verify_ed25519_signature(
+    public_jwk: &serde_json::Value,
+    message: &[u8],
+    signature: &[u8],
+) -> QidResult<()> {
+    use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
+    let x = decode_coordinate(public_jwk.get("x").and_then(serde_json::Value::as_str))?;
+    let x: [u8; 32] = x.as_slice().try_into().map_err(|_| QidError::Crypto {
+        message: "Ed25519 public JWK has an invalid key coordinate".to_string(),
+    })?;
+    let signature: [u8; 64] = signature.try_into().map_err(|_| QidError::Crypto {
+        message: "Ed25519 signature has an invalid length".to_string(),
+    })?;
+    let key = VerifyingKey::from_bytes(&x).map_err(|_| QidError::Crypto {
+        message: "Ed25519 public JWK has an invalid key coordinate".to_string(),
+    })?;
+    key.verify(message, &Signature::from_bytes(&signature))
+        .map_err(|_| QidError::Crypto {
+            message: "Ed25519 signature verification failed".to_string(),
+        })
+}
+
+/// Verify a raw ECDSA P-256/SHA-256 signature over `message` with the `x`/`y`
+/// coordinates of a public JWK. The signature is the fixed 64-byte `R || S`
+/// form used by HTTP message signatures (RFC 9421 style), not ASN.1 DER and
+/// not a JWT. Key material never appears in errors.
+pub fn verify_es256_signature(
+    public_jwk: &serde_json::Value,
+    message: &[u8],
+    signature: &[u8],
+) -> QidResult<()> {
+    use p256::ecdsa::{Signature, VerifyingKey};
+    let x = decode_coordinate(public_jwk.get("x").and_then(serde_json::Value::as_str))?;
+    let y = decode_coordinate(public_jwk.get("y").and_then(serde_json::Value::as_str))?;
+    if x.len() != 32 || y.len() != 32 {
+        return Err(QidError::Crypto {
+            message: "ES256 public JWK has an invalid key coordinate".to_string(),
+        });
+    }
+    let mut uncompressed = [0u8; 65];
+    uncompressed[0] = 0x04;
+    uncompressed[1..33].copy_from_slice(&x);
+    uncompressed[33..65].copy_from_slice(&y);
+    let key = VerifyingKey::from_sec1_bytes(&uncompressed).map_err(|_| QidError::Crypto {
+        message: "ES256 public JWK has an invalid key coordinate".to_string(),
+    })?;
+    let signature = Signature::from_slice(signature).map_err(|_| QidError::Crypto {
+        message: "ES256 signature has an invalid length".to_string(),
+    })?;
+    p256::ecdsa::signature::Verifier::verify(&key, message, &signature).map_err(|_| {
+        QidError::Crypto {
+            message: "ES256 signature verification failed".to_string(),
+        }
+    })
+}
+
 /// Compute a key ID from a JWK thumbprint.
 pub fn compute_kid(jwk: &Jwk) -> String {
     let mut thumbprint = HashMap::new();
@@ -254,7 +328,7 @@ pub fn compute_kid(jwk: &Jwk) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::generate_es256;
+    use super::{generate_eddsa, generate_es256, verify_ed25519_signature, verify_es256_signature};
 
     #[test]
     fn public_jwk_serialization_omits_unset_optional_members() {
@@ -268,5 +342,42 @@ mod tests {
         }
         assert_eq!(jwk["kty"], "EC");
         assert_eq!(jwk["crv"], "P-256");
+    }
+
+    #[test]
+    fn raw_ed25519_signatures_verify_and_reject_tampering() {
+        let generated = generate_eddsa("test-ed").unwrap();
+        let public = serde_json::to_value(&generated.public_jwk).unwrap();
+        use ed25519_dalek::pkcs8::DecodePrivateKey as _;
+        let signing = ed25519_dalek::SigningKey::from_pkcs8_pem(&generated.private_pem).unwrap();
+        use ed25519_dalek::Signer as _;
+        let message = b"verify me";
+        let signature = signing.sign(message);
+        verify_ed25519_signature(&public, message, &signature.to_bytes()).unwrap();
+        let mut tampered = message.to_vec();
+        tampered[0] ^= 1;
+        assert!(verify_ed25519_signature(&public, &tampered, &signature.to_bytes()).is_err());
+        let mut bad = signature.to_bytes();
+        bad[0] ^= 1;
+        assert!(verify_ed25519_signature(&public, message, &bad).is_err());
+        assert!(verify_ed25519_signature(&public, message, b"short").is_err());
+    }
+
+    #[test]
+    fn raw_es256_signatures_verify_and_reject_tampering() {
+        let generated = generate_es256("test-ec").unwrap();
+        let public = serde_json::to_value(&generated.public_jwk).unwrap();
+        let signing = {
+            use p256::pkcs8::DecodePrivateKey as _;
+            p256::ecdsa::SigningKey::from_pkcs8_pem(&generated.private_pem).unwrap()
+        };
+        use p256::ecdsa::signature::Signer as _;
+        let message = b"verify me";
+        let signature: p256::ecdsa::Signature = signing.sign(message);
+        verify_es256_signature(&public, message, &signature.to_bytes()).unwrap();
+        let mut tampered = message.to_vec();
+        tampered[0] ^= 1;
+        assert!(verify_es256_signature(&public, &tampered, &signature.to_bytes()).is_err());
+        assert!(verify_es256_signature(&public, message, b"short").is_err());
     }
 }

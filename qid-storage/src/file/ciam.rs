@@ -864,6 +864,26 @@ impl CiamRepository for FileRepository {
             .cloned())
     }
 
+    async fn aauth_agent_enrollment_by_thumbprint(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+        thumbprint: &str,
+    ) -> QidResult<Option<AgentEnrollment>> {
+        let store = self.store.read().await;
+        let key = super::aauth::thumbprint_key(&realm.0, issuer, thumbprint);
+        Ok(store
+            .aauth_enrollment_thumbprints
+            .get(&key)
+            .and_then(|enrollment_key| store.aauth_agent_enrollments.get(enrollment_key))
+            .filter(|enrollment| {
+                enrollment.realm_id == realm.0
+                    && enrollment.person_server_issuer == issuer
+                    && store.aauth_enrollment_user_matches(enrollment)
+            })
+            .cloned())
+    }
+
     async fn list_aauth_agent_enrollments(
         &self,
         realm: &RealmId,

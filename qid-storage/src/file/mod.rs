@@ -262,6 +262,11 @@ struct Store {
     // Derived on load and maintained with the rows under the store lock.
     #[serde(skip)]
     aauth_enrollment_expiries: BTreeSet<(u64, String)>,
+    /// Derived on load and maintained with the rows under the store lock:
+    /// thumbprint binding key -> enrollment key, smallest `agent_id` wins
+    /// when agents share key material.
+    #[serde(skip)]
+    aauth_enrollment_thumbprints: HashMap<String, String>,
     #[serde(default)]
     ciam_profiles: HashMap<String, CiamProgressiveProfile>,
     workload_identities: HashMap<String, WorkloadIdentity>,
@@ -463,6 +468,7 @@ impl FileRepository {
                 .aauth_enrollment_expiries
                 .insert((enrollment.expires_at_epoch_seconds, key.clone()));
         }
+        store.rebuild_aauth_thumbprint_index();
         let migrated_dcr = store.dcr_iat_uses.migrated;
         for (id, row) in &store.admin_elevations {
             if row.id != *id {

@@ -238,6 +238,7 @@ impl Store {
         });
         self.aauth_enrollment_expiries
             .retain(|(_, key)| self.aauth_agent_enrollments.contains_key(key));
+        self.rebuild_aauth_thumbprint_index();
         self.ciam_profiles
             .retain(|_, profile| !users.contains(&profile.user_id) && !in_realm(&profile.realm_id));
         self.ciam_consent_grants

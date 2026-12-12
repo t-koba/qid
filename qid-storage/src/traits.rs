@@ -1257,6 +1257,22 @@ pub trait CiamRepository: Send + Sync + 'static {
         issuer: &str,
         agent_id: &str,
     ) -> QidResult<Option<qid_core::aauth::AgentEnrollment>>;
+    /// Return the enrollment whose public key has the given RFC 7638
+    /// thumbprint under the exact (realm, issuer) binding, including
+    /// revocation state. When several agents share key material the smallest
+    /// `agent_id` wins so file and SQL backends agree. The caller decides
+    /// usability.
+    ///
+    /// SQL rows written before the thumbprint column existed carry NULL and
+    /// never match: they become visible only after a re-put recomputes the
+    /// column. The file backend derives the same lookup on load, so it is
+    /// unaffected by this caveat.
+    async fn aauth_agent_enrollment_by_thumbprint(
+        &self,
+        realm: &qid_core::tenant::RealmId,
+        issuer: &str,
+        thumbprint: &str,
+    ) -> QidResult<Option<qid_core::aauth::AgentEnrollment>>;
     /// List one user's enrollments under an issuer in deterministic
     /// `agent_id` order.
     async fn list_aauth_agent_enrollments(

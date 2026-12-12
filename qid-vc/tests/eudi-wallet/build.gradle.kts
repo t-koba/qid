@@ -1,7 +1,7 @@
 // Test-only EUDI wallet harness (never a qid runtime dependency).
 // Pinned releases (Apache-2.0):
 //   eu.europa.ec.eudi:eudi-lib-jvm-openid4vp-kt:1.0.0
-//   eu.europa.ec.euidw:eudi-lib-jvm-sdjwt-kt:1.0.0
+//   eu.europa.ec.eudi:eudi-lib-jvm-sdjwt-kt:1.0.0
 // Sources (v1.0.0 tags):
 //   https://github.com/eu-digital-identity-wallet/eudi-lib-jvm-openid4vp-kt
 //   https://github.com/eu-digital-identity-wallet/eudi-lib-jvm-sdjwt-kt
@@ -26,7 +26,7 @@ configurations.configureEach {
 
 dependencies {
     implementation("eu.europa.ec.eudi:eudi-lib-jvm-openid4vp-kt:1.0.0")
-    implementation("eu.europa.ec.euidw:eudi-lib-jvm-sdjwt-kt:1.0.0")
+    implementation("eu.europa.ec.eudi:eudi-lib-jvm-sdjwt-kt:1.0.0")
     implementation("io.ktor:ktor-client-core:3.6.0")
     implementation("io.ktor:ktor-client-cio:3.6.0")
     implementation("io.ktor:ktor-client-content-negotiation:3.6.0")

@@ -7,7 +7,7 @@ runtime dependency and ships no credentials, keys, or claims.
 ## Pinned wallet release
 
 - `eu.europa.ec.eudi:eudi-lib-jvm-openid4vp-kt:1.0.0` (Apache-2.0)
-- `eu.europa.ec.euidw:eudi-lib-jvm-sdjwt-kt:1.0.0` (Apache-2.0)
+- `eu.europa.ec.eudi:eudi-lib-jvm-sdjwt-kt:1.0.0` (Apache-2.0)
 - Sources: `https://github.com/eu-digital-identity-wallet/eudi-lib-jvm-openid4vp-kt`
   (tag `v1.0.0`) and
   `https://github.com/eu-digital-identity-wallet/eudi-lib-jvm-sdjwt-kt`

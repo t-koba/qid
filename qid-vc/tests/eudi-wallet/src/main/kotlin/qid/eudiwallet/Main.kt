@@ -3,7 +3,7 @@ package qid.eudiwallet
 // Test-only EUDI OID4VP wallet harness (never a qid runtime dependency).
 // Pinned Apache-2.0 v1.0.0 releases:
 //   eu.europa.ec.eudi:eudi-lib-jvm-openid4vp-kt
-//   eu.europa.ec.euidw:eudi-lib-jvm-sdjwt-kt
+//   eu.europa.ec.eudi:eudi-lib-jvm-sdjwt-kt
 // The OpenID4VP library resolves/validates the signed request_uri JAR,
 // x509_san_dns and DCQL, and dispatches its own direct_post. This file never
 // hand-parses the JAR or manually builds the authorization response.

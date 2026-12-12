@@ -3,7 +3,7 @@
 //!
 //! Pinned wallet (Apache-2.0, v1.0.0):
 //! `eu.europa.ec.eudi:eudi-lib-jvm-openid4vp-kt:1.0.0` and
-//! `eu.europa.ec.euidw:eudi-lib-jvm-sdjwt-kt:1.0.0` from
+//! `eu.europa.ec.eudi:eudi-lib-jvm-sdjwt-kt:1.0.0` from
 //! `https://github.com/eu-digital-identity-wallet/eudi-lib-jvm-openid4vp-kt`
 //! and `.../eudi-lib-jvm-sdjwt-kt` (tags `v1.0.0`). Harness sources live in
 //! `tests/eudi-wallet/` (`README.md`, `build.gradle.kts`, `Main.kt`).

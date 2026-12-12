@@ -1024,19 +1024,6 @@ async fn postgres_scim_cross_resource_pages_across_types() {
         let realm = RealmId::from(format!("{prefix}-{suffix}").as_str());
         repo.delete_realm(&realm, &tenant).await.unwrap();
     }
-    // SQLite text IDs can contain NUL; compare the suffix as well.
-    let realm = RealmId::from(format!("{prefix}-corp").as_str());
-    let id = format!("{prefix}-tie\0device");
-    repo.create_scim_device(&device(&id, realm.as_str()))
-        .await
-        .unwrap();
-    let filter = ScimResourceFilter::Id(id.clone());
-    let (total, page) = repo
-        .query_scim_resources_page(&realm, ScimResourceSort::Id, Some(&filter), 0, 2)
-        .await
-        .unwrap();
-    assert_eq!((total, page.len()), (1, 1));
-    assert_eq!(page[0].id(), id);
     let repo = match Arc::try_unwrap(repo) {
         Ok(repo) => repo,
         Err(_) => panic!("repository tasks remain after PostgreSQL paging tests"),

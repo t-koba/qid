@@ -52,6 +52,7 @@ pub async fn issue_token_pair<R: Repository>(
     scopes: &[String],
     claims: TokenIssueClaims<'_>,
     pairwise_subject: Option<&str>,
+    userinfo_verified_claims: Option<qid_core::models::VerifiedClaimsSelector>,
 ) -> QidResult<TokenPair> {
     let now = qid_core::util::now_seconds();
     let access_jti = generate_jti();
@@ -70,7 +71,7 @@ pub async fn issue_token_pair<R: Repository>(
     };
 
     let family = TokenFamily {
-        userinfo_verified_claims: None,
+        userinfo_verified_claims,
         id: family_id.clone(),
         user_id: user.id.clone(),
         client_id: client_id.to_string(),

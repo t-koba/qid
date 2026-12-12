@@ -8,7 +8,67 @@ use std::collections::{BTreeMap, HashSet};
 use serde_json::{Map, Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use crate::{CiamConsentGrant, QidError, QidResult};
+use crate::{
+    CiamConsentGrant, QidError, QidResult,
+    config::{AttestationPolicy, RealmConfig},
+    models::{Client, VerifiedClaimsSelector},
+};
+
+/// Call with the current registered client and the explicit authorization scopes
+/// (or scopes bound to an already selected code/family). Not a consent decision.
+pub fn release_policy<'a>(
+    realm: &'a RealmConfig,
+    client: &Client,
+    scopes: &[String],
+    cimd: bool,
+) -> Option<&'a AttestationPolicy> {
+    let protocols = &realm.protocols;
+    let policy = &protocols.ciam.attestation;
+    (!cimd
+        && client.realm_id == realm.id
+        && protocols.oauth.cimd_client(&client.client_id).is_none()
+        && protocols.oidc.enabled
+        && protocols.oidc.authorization_code.enabled
+        && client.grant_types.iter().any(|g| g == "authorization_code")
+        && scopes.iter().any(|s| s == "openid")
+        && protocols.ciam.identity_proofing
+        && protocols.ciam.consent
+        && !policy.allowed_claims.is_empty()
+        && !policy.allowed_frameworks.is_empty()
+        && policy.release_client_ids.contains(&client.client_id))
+    .then_some(policy)
+}
+
+/// Narrow one request without dropping a verification constraint. As in project,
+/// an explicitly empty claims object asks for proofing only.
+pub fn select(
+    mut fields: Map<String, Value>,
+    policy: &AttestationPolicy,
+) -> Option<VerifiedClaimsSelector> {
+    if fields.len() != 2 {
+        return None;
+    }
+    for (name, selector) in fields.get_mut("verification")?.as_object_mut()? {
+        match name.as_str() {
+            "trust_framework"
+                if matches_string(selector, |v| {
+                    policy.allowed_frameworks.iter().any(|f| f == v)
+                }) =>
+            {
+                if let Some(values) = selector.get_mut("values").and_then(Value::as_array_mut) {
+                    values.retain(|v| policy.allowed_frameworks.iter().any(|f| v == f));
+                }
+            }
+            "time" if matches_age(selector, 0, true) => (),
+            _ => return None,
+        }
+    }
+    let claims = fields.get_mut("claims")?.as_object_mut()?;
+    claims.retain(|name, selector| {
+        name != "time" && policy.allowed_claims.contains(name) && matches_string(selector, |_| true)
+    });
+    Some(VerifiedClaimsSelector(fields))
+}
 
 /// One proofing event. Only strings explicitly verified together belong in `claims`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -60,17 +120,21 @@ pub struct Release<'a> {
     pub now_epoch_seconds: u64,
 }
 
-fn matches_string(selector: &Value, actual: &str) -> bool {
+fn matches_string(selector: &Value, accepts: impl Fn(&str) -> bool) -> bool {
     match selector {
         Value::Null => true,
         Value::Object(fields) if fields.is_empty() => true,
         Value::Object(fields) if fields.len() == 1 => {
-            fields.get("value").is_some_and(|v| v == actual)
+            fields
+                .get("value")
+                .and_then(Value::as_str)
+                .is_some_and(&accepts)
                 || fields
                     .get("values")
                     .and_then(Value::as_array)
                     .is_some_and(|vs| {
-                        vs.iter().all(Value::is_string) && vs.iter().any(|v| v == actual)
+                        vs.iter().all(Value::is_string)
+                            && vs.iter().filter_map(Value::as_str).any(accepts)
                     })
         }
         _ => false,
@@ -142,7 +206,7 @@ pub fn project(request: &Value, snapshot: &Attestation, release: &Release<'_>) -
         || !verification
             .iter()
             .all(|(name, selector)| match name.as_str() {
-                "trust_framework" => matches_string(selector, framework),
+                "trust_framework" => matches_string(selector, |s| s == framework),
                 "time" => matches_age(selector, age, disclose_time),
                 _ => false,
             })
@@ -165,7 +229,7 @@ pub fn project(request: &Value, snapshot: &Attestation, release: &Release<'_>) -
         if let Some(value) = snapshot
             .claims
             .get(name)
-            .filter(|v| matches_string(selector, v))
+            .filter(|v| matches_string(selector, |s| s == *v))
         {
             claims.insert(name.clone(), Value::String(value.clone()));
         }

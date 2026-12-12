@@ -435,8 +435,8 @@ fn unmet_essential_acr(claims_json: Option<&str>, session_acr: &str) -> Option<S
 /// fall back to a string comparison.
 fn claims_documents_conflict(first: &str, second: &str) -> bool {
     match (
-        serde_json::from_str::<serde_json::Value>(first),
-        serde_json::from_str::<serde_json::Value>(second),
+        qid_core::web::parse_strict_json_value(first.as_bytes()),
+        qid_core::web::parse_strict_json_value(second.as_bytes()),
     ) {
         (Ok(a), Ok(b)) => a != b,
         _ => first != second,
@@ -1277,14 +1277,34 @@ async fn issue_authorization_code<R: Repository>(
     let code = format!("{prefix}{}", ulid::Ulid::new());
     let code_hash = qid_core::util::sha256_base64url(&code);
 
-    let ttl = state
-        .realm(&client.realm_id)
-        .map(|r| r.token_ttl.auth_code_ttl_seconds)
-        .unwrap_or(600);
-
+    let realm = state
+        .config
+        .realms
+        .iter()
+        .find(|r| r.id == client.realm_id)
+        .ok_or_else(|| bad_request("unknown realm"))?;
+    let ttl = realm.protocols.oauth.tokens.auth_code_ttl_seconds;
+    let scopes = req.explicit_scopes();
+    let policy = qid_core::identity_assurance::release_policy(
+        realm,
+        client,
+        scopes.as_deref().unwrap_or_default(),
+        req.cimd,
+    );
+    let document = policy
+        .and(req.claims.as_deref())
+        .and_then(|raw| qid_core::web::parse_strict_json_value(raw.as_bytes()).ok());
+    let selector = |destination: &str| {
+        let fields = document
+            .as_ref()?
+            .get(destination)?
+            .get("verified_claims")?
+            .as_object()?;
+        qid_core::identity_assurance::select(fields.clone(), policy?)
+    };
     let auth_code = AuthorizationCode {
-        id_token_verified_claims: None,
-        userinfo_verified_claims: None,
+        id_token_verified_claims: selector("id_token"),
+        userinfo_verified_claims: selector("userinfo"),
         code_hash,
         client_id: client.client_id.clone(),
         user_id: auth_result.user.id.clone(),
@@ -1297,13 +1317,7 @@ async fn issue_authorization_code<R: Repository>(
         amr: auth_result.amr.clone(),
         code_challenge: req.code_challenge.clone(),
         code_challenge_method: req.code_challenge_method.clone(),
-        scopes: req.explicit_scopes().unwrap_or_else(|| {
-            let default_scope = state
-                .realm(&client.realm_id)
-                .map(|r| r.oidc_default_scope.clone())
-                .unwrap_or_else(|| "openid".to_string());
-            vec![default_scope]
-        }),
+        scopes: scopes.unwrap_or_else(|| vec![realm.protocols.oidc.default_scope.clone()]),
         resource: req.resource.iter().cloned().collect(),
         authorization_details: req.authorization_details.clone(),
         expires_at: qid_core::util::now_seconds() + ttl,

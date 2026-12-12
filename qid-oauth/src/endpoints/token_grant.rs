@@ -214,6 +214,11 @@ pub(super) async fn redeem_code<R: Repository>(
         &scopes,
         claims,
         sub_override.as_deref(),
+        qid_core::identity_assurance::release_policy(realm, client, &scopes, cimd).and_then(
+            |policy| {
+                qid_core::identity_assurance::select(auth_code.userinfo_verified_claims?.0, policy)
+            },
+        ),
     )
     .await?;
 

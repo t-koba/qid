@@ -5976,6 +5976,7 @@ fn ciam_attestation_policy_is_exact_and_default_closed() {
     );
     for (field, names) in [
         ("trusted_admin_ids", vec!["admin", "admin"]),
+        ("release_client_ids", vec!["client", "client"]),
         ("allowed_frameworks", vec![" "]),
         ("allowed_claims", vec!["time"]),
         ("allowed_claims", vec!["name "]),

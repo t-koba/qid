@@ -511,6 +511,7 @@ pub(crate) async fn device_code_grant<R: Repository>(
             session_id: None,
         },
         pairwise_subject.as_deref(),
+        None,
     )
     .await?;
     Ok(TokenResponse {

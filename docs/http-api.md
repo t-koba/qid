@@ -520,6 +520,28 @@ if evidence becomes invalid; changing policy does not erase stored snapshots.
 Both operations commit with a user audit event and return `204` without proofed
 values. There is no admin readback or OIDC discovery or release of these snapshots.
 
+### OIDC verified claims requests
+
+To retain server-side request selectors, set `protocols.ciam.consent: true`
+and `protocols.ciam.attestation.release_client_ids: [example-rp]` alongside
+proofing and nonempty framework and claim lists above. This list defaults to
+empty and matches registered OAuth `client_id` values exactly in this realm;
+CIMD clients are excluded. Enable OIDC and its authorization code flow. The
+client must explicitly request `openid`; a default scope does not count.
+
+The merged `claims` document (direct, pushed or signed) must be duplicate-free
+JSON. `id_token.verified_claims` and `userinfo.verified_claims` each require
+exactly two objects: `verification` and `claims`. Only named, allowed claims
+are retained; `{}` asks for proofing alone. Leaves accept `null` or `{}`;
+strings, including `verification.trust_framework`, also accept a string `value`
+or an array of strings `values`. `verification.time` supports `max_age` in
+whole nonnegative seconds. Unsupported verification constraints suppress that
+destination, while unsupported individual claims are omitted.
+
+The authorization code carries separate selectors. Only the UserInfo selector
+can continue to the token family, subject to current policy at redemption.
+This is not consent and does not enable discovery or disclosure of verified data.
+
 ## PEP, AuthZEN, Captive Portal
 
 AuthZEN-style evaluation is the generic subject/resource/action access surface. The PEP decision API is the richer low-latency PDP surface for proxies, gateways, service meshes, resource servers, and qpx-like edges that need decision metadata and qid-owned obligations.

@@ -948,6 +948,7 @@ pub struct CiamProtocolConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct AttestationPolicy {
     pub trusted_admin_ids: Vec<String>,
+    pub release_client_ids: Vec<String>,
     pub allowed_frameworks: Vec<String>,
     pub allowed_claims: Vec<String>,
 }
@@ -956,6 +957,7 @@ impl AttestationPolicy {
     pub(super) fn validate(&self, realm: &str) -> QidResult<()> {
         for (field, names) in [
             ("trusted_admin_ids", &self.trusted_admin_ids),
+            ("release_client_ids", &self.release_client_ids),
             ("allowed_frameworks", &self.allowed_frameworks),
             ("allowed_claims", &self.allowed_claims),
         ] {

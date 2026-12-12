@@ -5298,3 +5298,117 @@ async fn authorize_with_request_uri_rejects_conflicting_dpop_jkt() {
     let post_response = post_form(app, conflicting, LOGIN_FORM).await;
     assert_eq!(post_response.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn verified_claims_handoff_is_explicit_and_rechecks_policy() {
+    let mut config = test_helpers::test_config();
+    let ciam = &mut config.realms[0].protocols.ciam;
+    ciam.identity_proofing = true;
+    ciam.consent = true;
+    ciam.attestation.release_client_ids = vec!["par-client".into()];
+    ciam.attestation.allowed_frameworks = vec!["local".into()];
+    ciam.attestation.allowed_claims = vec!["name".into()];
+    let (app, state) = setup_with_config(config.clone()).await;
+    let raw = r#"{"id_token":{"verified_claims":{"verification":{},"claims":{}}},"userinfo":{"verified_claims":{"verification":{"trust_framework":{"values":["local","other"]},"time":{"max_age":42}},"claims":{"name":{"value":"Example"},"other":null}}}}"#;
+    let query =
+        |doc: &str| authorize_query(&state, format!("&claims={}", urlencoding::encode(doc)));
+    for url in [
+        query(raw).replace("&scope=openid", ""),
+        query(&raw.replace("42", "1,\"max_age\":42")),
+    ] {
+        let code = login_and_extract_code(app.clone(), url).await;
+        let stored = state
+            .repo
+            .get_authorization_code(&util::sha256_base64url(&code))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            stored.id_token_verified_claims.is_none() && stored.userinfo_verified_claims.is_none()
+        );
+    }
+    let code =
+        login_and_extract_code(app.clone(), query(&raw.replace("\"time\"", "\"evidence\""))).await;
+    let stored = state
+        .repo
+        .get_authorization_code(&util::sha256_base64url(&code))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stored.id_token_verified_claims.is_some() && stored.userinfo_verified_claims.is_none());
+
+    config.realms[0]
+        .protocols
+        .ciam
+        .attestation
+        .release_client_ids
+        .clear();
+    let disabled = Arc::new(
+        SharedState::new(
+            config,
+            state.repo.clone(),
+            state.signer.clone(),
+            serde_json::json!({}),
+        )
+        .unwrap(),
+    );
+    let disabled_app = qid_oauth::routes(&disabled.paths).with_state(disabled);
+    // The second request carries the selector only inside a pushed signed request.
+    let jar = signed_request_object(
+        &state,
+        "ida",
+        "ida-key",
+        HashMap::from([("claims".into(), serde_json::from_str(raw).unwrap())]),
+    )
+    .await;
+    let uri = "urn:ietf:params:oauth:request_uri:ida";
+    store_par_request(
+        &state,
+        uri,
+        serde_json::json!({"client_id":"par-client","request":jar}),
+    )
+    .await;
+    let pushed = authorize_query(&state, format!("&request_uri={}", urlencoding::encode(uri)));
+    for (url, redeemer, enabled) in [
+        (query(raw), app.clone(), true),
+        (pushed, disabled_app, false),
+    ] {
+        let code = login_and_extract_code(app.clone(), url).await;
+        let stored = state
+            .repo
+            .get_authorization_code(&util::sha256_base64url(&code))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(stored.id_token_verified_claims).unwrap(),
+            serde_json::json!({"verification":{},"claims":{}})
+        );
+        assert_eq!(
+            serde_json::to_value(&stored.userinfo_verified_claims).unwrap(),
+            serde_json::json!({"verification":{"trust_framework":{"values":["local"]},"time":{"max_age":42}},"claims":{"name":{"value":"Example"}}})
+        );
+        let tokens = redeem_code(redeemer, state.paths.token.clone(), &code, PKCE_VERIFIER).await;
+        let decode = |key: &str| {
+            state
+                .signer
+                .decode_signature_only(tokens[key].as_str().unwrap())
+                .unwrap()
+                .claims
+        };
+        for key in ["access_token", "id_token", "refresh_token"] {
+            assert!(!decode(key).extra.contains_key("verified_claims"));
+        }
+        let refresh = decode("refresh_token");
+        let family = state
+            .repo
+            .get_token_family(refresh.extra["family_id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            family.userinfo_verified_claims,
+            stored.userinfo_verified_claims.filter(|_| enabled)
+        );
+    }
+}

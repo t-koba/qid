@@ -1,7 +1,10 @@
-//! Independent-wallet OID4VP interop: qid verifier with an in-file test wallet.
+//! In-file-wallet OID4VP self-check: qid verifier with an in-file test wallet.
 //!
-//! Exercises the real `request_uri` and `direct_post` routes in-process with a
-//! small test wallet implemented in this file. The wallet pins an ephemeral
+//! This is not independent-wallet evidence: it exercises the real `request_uri`
+//! and `direct_post` routes in-process with a small test wallet implemented in
+//! this file. Independent EUDI-wallet coverage lives in
+//! `tests/oid4vp_eudi_interop.rs`, which drives the separately maintained EUDI
+//! JVM wallet over loopback. The wallet below pins an ephemeral
 //! test CA root and validates the signed Request Object as `x509_san_dns`
 //! with its own chain, signature and response-URI host/SAN checks over
 //! `p256`/`x509-cert`/`url`/`serde_json` (no qid request-builder or verifier
@@ -869,7 +872,7 @@ fn holder_binding_jwt(
 }
 
 #[tokio::test]
-async fn independent_wallet_presentation_round_trip() {
+async fn in_file_wallet_presentation_round_trip() {
     let (verifier_pem, verifier_x5c, trusted_roots) = ephemeral_verifier_chain();
     let holder = ephemeral_holder();
 
@@ -1015,7 +1018,7 @@ async fn independent_wallet_presentation_round_trip() {
         "initiation client_id must match configuration"
     );
 
-    // Independent wallet launch over an in-process adapter (no network): the
+    // In-file wallet launch over an in-process adapter (no network): the
     // outer authorize URL carries the wallet-facing `client_id` and a
     // by-reference `request_uri` without an inline `request` object.
     let mut auth_url: url::Url = "openid4vp://authorize".parse().unwrap();

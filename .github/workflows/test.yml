@@ -327,6 +327,79 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo test -p qid-scim --locked --offline --test scim_interop pinned_scim2_tester_users_groups_smoke -- --ignored --exact --nocapture
 
+  oid4vp-eudi-wallet:
+    name: OID4VP EUDI Wallet
+    runs-on: ubuntu-latest
+    env:
+      GRADLE_VERSION: "9.8.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Fetch Rust dependencies for the offline test step
+        run: cargo fetch --locked
+      # EUDI wallet libraries are Apache-2.0 test-only peers pinned to v1.0.0;
+      # neither is a qid runtime dependency and no advisory waiver is added.
+      # The harness sources are in qid-vc/tests/eudi-wallet with exact pins.
+      - name: Restore pinned Gradle distribution
+        id: gradle-distro-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/qid-gradle-distro
+          key: qid-gradle-distro-${{ runner.os }}-${{ env.GRADLE_VERSION }}
+      - name: Install pinned Gradle
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Pinned Gradle 9.8.0 bin checksum from https://gradle.org/release-checksums/.
+          # The checksum is pinned here; it is never downloaded at build time.
+          expected_sha256="bafd5ce9cfaea0fbccfdc8439a1ac42fbd4cd9c89dc9a988228d8a2639a58e6c"
+          dir="$RUNNER_TEMP/qid-gradle-distro"
+          mkdir -p "$dir"
+          zip="$dir/gradle-${GRADLE_VERSION}-bin.zip"
+          if [[ ! -s "$zip" ]]; then
+            rm -f "$zip"
+            curl -fsSL --retry 5 --retry-all-errors --retry-max-time 60 \
+              "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" \
+              -o "$zip"
+          fi
+          # Verify both newly downloaded and restored cache entries.
+          echo "${expected_sha256}  $(basename "$zip")" | (cd "$dir" && sha256sum --check -)
+          rm -rf "$dir/gradle-${GRADLE_VERSION}"
+          unzip -q "$zip" -d "$dir"
+          gradle_bin="$dir/gradle-${GRADLE_VERSION}/bin"
+          # Use the pinned executable directly so runner-installed Gradle
+          # versions cannot affect either build step.
+          "$gradle_bin/gradle" --version
+      - name: Save pinned Gradle distribution
+        if: ${{ !cancelled() && steps.gradle-distro-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/qid-gradle-distro
+          key: qid-gradle-distro-${{ runner.os }}-${{ env.GRADLE_VERSION }}
+      - name: Build the pinned EUDI wallet harness
+        run: "$RUNNER_TEMP/qid-gradle-distro/gradle-${GRADLE_VERSION}/bin/gradle" -p qid-vc/tests/eudi-wallet walletJar --no-daemon
+      - name: Check exact EUDI wallet test selection
+        env:
+          RUSTFLAGS: "-D warnings"
+        shell: bash
+        run: |
+          test_name=eudi_wallet_presentation_round_trip
+          bash ./scripts/check-rust-test-selection.sh "$test_name" \
+            -p qid-vc --locked --offline --test oid4vp_eudi_interop "$test_name"
+      - name: Verify OID4VP with the EUDI wallet
+        env:
+          RUSTFLAGS: "-D warnings"
+          QID_EUDI_WALLET_JAR: ${{ github.workspace }}/qid-vc/tests/eudi-wallet/build/libs/eudi-wallet.jar
+        run: cargo test -p qid-vc --locked --offline --test oid4vp_eudi_interop eudi_wallet_presentation_round_trip -- --ignored --exact --nocapture
+
   postgres-push:
     name: PostgreSQL Push Storage
     runs-on: ubuntu-latest

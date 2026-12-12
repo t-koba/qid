@@ -33,7 +33,7 @@ identity-kit = { version = "=0.7.0", default-features = false, features = ["sd-j
 tempfile = { workspace = true }
 http-body-util = { workspace = true }
 qid-core = { workspace = true, features = ["test-utils"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true }
 tower = { workspace = true }
 p256 = { workspace = true }
 rcgen = { workspace = true }

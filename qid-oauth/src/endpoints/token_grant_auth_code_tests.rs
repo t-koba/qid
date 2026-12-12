@@ -331,6 +331,10 @@ async fn cimd_rejects_stale_grants_and_registration_transitions() {
             ),
         )
     };
+    // The original resource is bound to the code; redemption need not repeat it.
+    grant.code_hash = util::sha256_base64url("cimd_ac_implicit");
+    repo.create_authorization_code(&grant).await.unwrap();
+    assert_eq!(redeem("cimd_ac_implicit").await.status(), 200);
     grant.code_hash = util::sha256_base64url("ac_old");
     repo.create_authorization_code(&grant).await.unwrap();
     assert!(!redeem("ac_old").await.status().is_success());

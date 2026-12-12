@@ -121,9 +121,12 @@ pub struct AgentEnrollment {
     pub agent_id: String,
     /// Bound person account in the same realm.
     pub user_id: String,
-    /// Public key only: JSON object with a nonblank string `kty` and none of
-    /// the private parameters `d`, `p`, `q`, `dp`, `dq`, `qi`, `k`.
-    /// (`x5c` is a public certificate chain and is accepted.)
+    /// Public key only: JSON object with a nonblank string `kty` and no
+    /// private key material anywhere inside it: none of the private
+    /// parameters `d`, `p`, `q`, `dp`, `dq`, `qi`, `k` at any depth, and no
+    /// `oth` (RSA multi-prime parameters carry private primes, RFC 7518
+    /// section 6.3.2.7). (`x5c` is a public certificate chain and is
+    /// accepted.)
     pub public_key_jwk: serde_json::Value,
     pub created_at_epoch_seconds: u64,
     /// Exclusive upper bound.
@@ -136,6 +139,21 @@ pub const AAUTH_AGENT_JWK_MAX_BYTES: usize = 4096;
 
 /// Private JWK parameters that an enrollment must never carry.
 const AAUTH_AGENT_JWK_PRIVATE_PARAMS: [&str; 7] = ["d", "p", "q", "dp", "dq", "qi", "k"];
+
+/// Deep scan for private key material: a private parameter name or `oth`
+/// at any nesting depth (including inside arrays such as an RSA `oth`
+/// list) disqualifies the JWK as public key material.
+fn jwk_has_private_material(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => map.iter().any(|(name, nested)| {
+            name == "oth"
+                || AAUTH_AGENT_JWK_PRIVATE_PARAMS.contains(&name.as_str())
+                || jwk_has_private_material(nested)
+        }),
+        serde_json::Value::Array(items) => items.iter().any(jwk_has_private_material),
+        _ => false,
+    }
+}
 
 fn invalid_agent_enrollment(message: impl Into<String>) -> crate::error::QidError {
     crate::error::QidError::BadRequest {
@@ -216,9 +234,7 @@ impl AgentEnrollment {
             .get("kty")
             .and_then(serde_json::Value::as_str)
             .is_none_or(|kty| kty.trim().is_empty())
-            || AAUTH_AGENT_JWK_PRIVATE_PARAMS
-                .iter()
-                .any(|param| object.contains_key(*param))
+            || jwk_has_private_material(&self.public_key_jwk)
         {
             return Err(invalid_agent_enrollment(
                 "invalid aauth agent enrollment public key",
@@ -361,6 +377,13 @@ mod agent_enrollment_tests {
             json!({"kty": "OKP", "crv": "Ed25519", "x": "x", "dp": "s"}),
             json!({"kty": "OKP", "crv": "Ed25519", "x": "x", "dq": "s"}),
             json!({"kty": "OKP", "crv": "Ed25519", "x": "x", "qi": "s"}),
+            // RSA multi-prime `oth` carries private prime material
+            // (RFC 7518 6.3.2.7), including when nested names look benign.
+            json!({"kty": "RSA", "n": "x", "e": "AQAB", "oth": [{"r": "prime", "d": "exp", "t": "coef"}]}),
+            json!({"kty": "RSA", "n": "x", "e": "AQAB", "oth": []}),
+            // Private parameters nested in arrays/objects are still private.
+            json!({"kty": "RSA", "n": "x", "e": "AQAB", "x5c": [{"d": "nested"}]}),
+            json!({"kty": "RSA", "n": "x", "e": "AQAB", "extra": {"deep": [{"k": "nested"}]}}),
         ] {
             let mut invalid = enrollment();
             invalid.public_key_jwk = jwk.clone();

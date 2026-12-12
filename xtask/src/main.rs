@@ -660,11 +660,14 @@ fn strip_cfg_test_modules(source: &str) -> String {
 
     for line in source.split_inclusive('\n') {
         let content = line.strip_suffix('\n').unwrap_or(line);
-        let trimmed = content.trim();
+        let trimmed = content
+            .split_once("//")
+            .map_or(content, |(code, _)| code)
+            .trim();
         let indent = content.len() - content.trim_start().len();
 
         if let Some(module_indent) = test_module_indent {
-            if indent == module_indent && trimmed == "}" {
+            if indent == module_indent && trimmed.starts_with('}') {
                 test_module_indent = None;
             }
             if line.ends_with('\n') {
@@ -690,7 +693,7 @@ fn strip_cfg_test_modules(source: &str) -> String {
                 })
                 .unwrap_or(trimmed);
             if indent == attribute_indent && item.starts_with("mod ") && item.ends_with('{') {
-                test_module_indent = Some(attribute_indent);
+                test_module_indent = pending_test_module_indent.take();
                 if line.ends_with('\n') {
                     filtered.push('\n');
                 }
@@ -981,10 +984,12 @@ pub(crate) mod fixtures {
     Router::new().route("/crate-test", get(handler));
 }
 #[cfg(test)]
-pub mod helpers {
+pub mod helpers { // test router
     Router::new().route("/public-test", get(handler));
+} // helpers
+pub mod production {
+    Router::new().route("/also-public", get(handler));
 }
-Router::new().route("/also-public", get(handler));
 "#;
         let routes = extract_route_literals_from_source(source, &BTreeMap::new());
         assert_eq!(

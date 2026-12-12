@@ -713,7 +713,7 @@ Validation rules:
 | `vc` | Dedicated issuer key reference and credential lifetime ceiling; the deployment serves qid-private VC routes plus OID4VCI `jwt_vc_json` for supported asymmetric issuer signers; `dc+sd-jwt` additionally requires a valid HTTPS `server.public_base_url`. |
 | `workload` | SPIFFE, SVID, RATS/EAT, token exchange, CA key reference. |
 | `network_aaa` | RADIUS/TLS/EAP/CAPPORT/CoA/accounting/directory authority. |
-| `aauth` | Opt-in Person Server discovery (`person_server_issuer`) plus an optional future-issuance subject secret file (`subject_secret_file`). Disabled unless set. |
+| `aauth` | Opt-in Person Server discovery (`person_server_issuer`) plus the subject secret file (`subject_secret_file`) that enables person-token issuance. Disabled unless set. |
 
 `protocols.aauth` carries `person_server_issuer` and an optional
 `subject_secret_file`. `person_server_issuer` is a dedicated Person Server
@@ -726,10 +726,13 @@ configuration loading. The Person Server is served on its own host only (see
 never serves its metadata.
 
 `subject_secret_file` is optional and defaults to absent. It names a private,
-deployment-managed file holding the raw bytes used to key future person-token
-`sub` derivation (this file path string is not itself a secret and no endpoint
-is advertised yet). It is required only when person-token issuance is enabled,
-which is not advertised yet; discovery works without it. When set, the file
+deployment-managed file holding the raw bytes used to key person-token
+`sub` derivation (this file path string is not itself a secret). Person-token
+issuance is enabled exactly when this file is configured and the signer holds
+a key: the active-grant path then issues tokens and discovery advertises
+`person_token_endpoint`; without either, issuance fails closed with
+`501 unsupported` and the endpoint stays unadvertised. Discovery works without
+it. When set, the file
 must hold between 32 and 4096 bytes, every replica must use the same bytes,
 and the file itself is never logged or committed. Validation rejects a blank
 path and a path without `person_server_issuer`, but never reads the file:

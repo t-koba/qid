@@ -1,12 +1,14 @@
-//! Minimal AAuth Person Server discovery (draft-hardt-oauth-aauth-protocol-11, steps 1-2).
+//! AAuth Person Server (draft-hardt-oauth-aauth-protocol-11, steps 1-2, 5b-5c).
 //!
 //! Paths follow draft-hardt-oauth-aauth-protocol-11 section 11.2 (metadata
 //! documents at well-known URLs; the Person Server document is
 //! `aauth-person.json`) and section 11.4 (JWKS discovery), as published in
-//! OpenID AAuth Protocol 1.0 draft 00. Discovery stays minimal (only `issuer`
-//! and `jwks_uri`): step 5b adds internal person-token consent interactions
-//! (signed agent polling plus browser-session user decisions) without
-//! advertising them, and person-token JWT issuance is not offered yet.
+//! OpenID AAuth Protocol 1.0 draft 00. Discovery advertises `issuer` and
+//! `jwks_uri`, plus `person_token_endpoint` only when person-token issuance
+//! is operational (subject secret configured and a real signer present).
+//! Step 5b adds internal person-token consent interactions (signed agent
+//! polling plus browser-session user decisions); step 5c issues person-token
+//! JWTs on the active-grant path.
 
 use axum::{
     Extension, Router,
@@ -46,8 +48,9 @@ pub const PERSON_TOKEN_CONSENT_REVOKE_PATH: &str = "/person-token/consents/revok
 
 /// Routes serving the Person Server discovery and consent surfaces.
 ///
-/// Discovery stays minimal (`issuer` and `jwks_uri` only); the 5b consent
-/// endpoints exist internally but are not advertised. Every route is served
+/// Discovery advertises `issuer` and `jwks_uri`, plus `person_token_endpoint`
+/// only when issuance is operational; the 5b consent endpoints exist
+/// internally and are not advertised. Every route is served
 /// on the Person Server host only. Signature verification replays are
 /// guarded by the [`AauthReplayCache`] carried as an [`Extension`].
 pub fn routes<R: qid_storage::prelude::Repository>() -> Router<Arc<SharedState<R>>> {
@@ -167,13 +170,22 @@ async fn person_server_metadata<R: qid_storage::prelude::Repository>(
     };
     // Configured identifiers have no trailing slash (draft 11.1.1).
     let jwks_uri = format!("{issuer}{PERSON_SERVER_JWKS_PATH}");
-    // Minimal direct profile: only `issuer` and `jwks_uri`. No
-    // authorization/token endpoints exist yet, so none are advertised.
-    Json(serde_json::json!({
-        "issuer": issuer,
-        "jwks_uri": jwks_uri,
-    }))
-    .into_response()
+    // Direct profile: always `issuer` and `jwks_uri`, plus
+    // `person_token_endpoint` only when issuance is operational (a subject
+    // secret is configured for the realm and the signer holds a key).
+    let mut metadata = serde_json::Map::new();
+    metadata.insert(
+        "issuer".to_owned(),
+        serde_json::Value::String(issuer.clone()),
+    );
+    metadata.insert("jwks_uri".to_owned(), serde_json::Value::String(jwks_uri));
+    if state.aauth_subject_secret(&realm.id).is_some() && state.signer.algorithm() != "none" {
+        metadata.insert(
+            "person_token_endpoint".to_owned(),
+            serde_json::Value::String(format!("{issuer}{PERSON_TOKEN_PATH}")),
+        );
+    }
+    Json(serde_json::Value::Object(metadata)).into_response()
 }
 
 async fn person_server_jwks<R: qid_storage::prelude::Repository>(
@@ -989,10 +1001,10 @@ where
 // `GET /person-token/pending/:id` endpoint until the decision lands.
 // Consents can be listed and revoked from the same browser session.
 //
-// Discovery still advertises only `issuer` and `jwks_uri`: these endpoints
-// exist internally but are not advertised, and person-token JWT issuance
-// itself is not offered yet (signed requests that reach an active grant
-// get `501 unsupported` until step 5c).
+// Discovery advertises `issuer` and `jwks_uri`, plus `person_token_endpoint`
+// only when issuance is operational; the consent endpoints above exist
+// internally and stay unadvertised. A signed request that reaches an active
+// grant is issued a person-token JWT (step 5c).
 //
 // Error bodies are `application/problem+json` (`{error, detail?, status?}`)
 // except for signature verification failures, which keep the §5.4
@@ -1200,13 +1212,13 @@ fn escape_header_quoted(value: &str) -> String {
 /// `upstream_token`, and `subagent_token` fields must be absent or null,
 /// unknown fields are rejected, `capabilities` must be an array of strings
 /// when present, and `justification` is accepted and ignored. An active
-/// grant for the exact (realm, issuer, agent, key, user, resource) tuple
-/// answers `501 unsupported`: no token is issued and no interaction is
-/// opened. Without an active grant the agent must name the `interaction`
-/// capability, otherwise the user is unreachable (`403`). Otherwise a
-/// pending interaction is stored and the agent is told where to send the
-/// user and which code to show them (`202` with `Location`, `Retry-After`,
-/// and `AAuth-Requirement`).
+/// grant for the exact (realm, issuer, agent, key, user, resource) tuple is
+/// issued a person-token JWT (`200` with `person_token` and `expires_in`,
+/// draft sections 7.1.2 and 11.6.3); without one the agent must name the
+/// `interaction` capability, otherwise the user is unreachable (`403`).
+/// Otherwise a pending interaction is stored and the agent is told where to
+/// send the user and which code to show them (`202` with `Location`,
+/// `Retry-After`, and `AAuth-Requirement`).
 async fn post_person_token<R>(
     State(state): State<Arc<SharedState<R>>>,
     Extension(replay): Extension<Arc<AauthReplayCache>>,
@@ -1304,12 +1316,79 @@ where
         Ok(grant) => grant,
         Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None),
     };
-    if grant.is_some() {
-        return problem(
-            StatusCode::NOT_IMPLEMENTED,
-            "unsupported",
-            Some("person-token issuance is not available"),
-        );
+    if let Some(grant) = grant {
+        // Active-grant issuance (step 5c, draft sections 7.1.2 and 11.6.3):
+        // the token lives at most one hour and never outlives the agent
+        // enrollment or the consent grant.
+        let exp = now
+            .saturating_add(3600)
+            .min(enrollment.expires_at_epoch_seconds)
+            .min(grant.expires_at);
+        if exp > now {
+            let secret = match state.aauth_subject_secret(&realm.id) {
+                Some(secret) => secret.to_vec(),
+                None => {
+                    return problem(
+                        StatusCode::NOT_IMPLEMENTED,
+                        "unsupported",
+                        Some("person-token issuance is not configured"),
+                    );
+                }
+            };
+            if state.signer.algorithm() == "none" {
+                return problem(
+                    StatusCode::NOT_IMPLEMENTED,
+                    "unsupported",
+                    Some("person-token issuance is not configured"),
+                );
+            }
+            let Some(sub) = qid_core::aauth::pairwise_subject_for_issuer(
+                &secret,
+                &issuer,
+                &enrollment.user_id,
+                &resource,
+            ) else {
+                return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None);
+            };
+            // The enrolled JWK is validated public-only at enrollment time;
+            // strip a private `d` member defensively if one ever arrives here.
+            let mut cnf_jwk = enrollment.public_key_jwk.clone();
+            if let Some(object) = cnf_jwk.as_object_mut() {
+                object.remove("d");
+            }
+            let mut extra = std::collections::HashMap::new();
+            extra.insert(
+                "dwk".to_owned(),
+                serde_json::Value::String("aauth-person.json".to_owned()),
+            );
+            extra.insert("cnf".to_owned(), serde_json::json!({ "jwk": cnf_jwk }));
+            let claims = qid_core::jwt::JwtClaims {
+                iss: Some(issuer.clone()),
+                sub: Some(sub),
+                aud: Some(qid_core::jwt::Audience::Single(resource.clone())),
+                exp: Some(exp as usize),
+                nbf: None,
+                iat: Some(now as usize),
+                jti: Some(ulid::Ulid::new().to_string()),
+                extra,
+            };
+            let token = match state.signer.sign_with_typ(&claims, "aa-person+jwt") {
+                Ok(token) => token,
+                Err(_) => {
+                    return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None);
+                }
+            };
+            let headers = no_store_headers();
+            return (
+                StatusCode::OK,
+                headers,
+                Json(serde_json::json!({
+                    "person_token": token,
+                    "expires_in": exp - now,
+                })),
+            )
+                .into_response();
+        }
     }
     if !capabilities
         .as_ref()
@@ -2883,7 +2962,20 @@ mod person_token_tests {
         }
     }
 
+    /// Subject secret bytes backing person-token `sub` derivation in tests.
+    /// Kept at 32 bytes (the loader minimum) and shared by every fixture
+    /// that exercises issuance, so the expected `sub` is reproducible.
+    const SUBJECT_SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+
     async fn fixture() -> ConsentFixture {
+        build_fixture(true).await
+    }
+
+    async fn fixture_without_secret() -> ConsentFixture {
+        build_fixture(false).await
+    }
+
+    async fn build_fixture(with_secret: bool) -> ConsentFixture {
         let mut config = qid_core::test_helpers::test_config();
         config.realms[0].id = REALM.to_string();
         config.realms[0].protocols.aauth.person_server_issuer = Some(ISSUER.to_string());
@@ -2891,6 +2983,12 @@ mod person_token_tests {
 
         let dir = std::env::temp_dir().join(format!("qid_aauth_consent_{}", ulid::Ulid::new()));
         std::fs::create_dir(&dir).expect("isolated consent fixture");
+        if with_secret {
+            let secret_path = dir.join("ps-subject.bin");
+            std::fs::write(&secret_path, SUBJECT_SECRET).expect("subject secret");
+            config.realms[0].protocols.aauth.subject_secret_file =
+                Some(secret_path.to_string_lossy().into_owned());
+        }
         let repo = SqlRepository::connect(&format!("sqlite:{}", dir.join("c.db").display()))
             .await
             .expect("connect consent fixture");
@@ -3206,6 +3304,220 @@ mod person_token_tests {
         qid_core::tenant::RealmId::from(REALM)
     }
 
+    /// Approve the interaction behind `code` as the bound owner session.
+    async fn approve_code(fixture: &ConsentFixture, code: &str) -> serde_json::Value {
+        let host = {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", HeaderValue::from_static("ps.example.com"));
+            headers
+        };
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_INTERACTION_PATH,
+            with_session(host, OWNER_SESSION),
+            Some(serde_json::json!({ "code": code, "decision": "approve" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["status"], "approved");
+        json
+    }
+
+    /// Check a person-token issuance response end to end: `200` JSON shape,
+    /// `no-store`, exact JWT claim set, directed `sub`, bound `cnf.jwk`,
+    /// the 1h/enrollment/grant expiry bound, and a valid test-signer
+    /// signature. The HS256 fixture signer verifies directly.
+    fn assert_person_token(
+        fixture: &ConsentFixture,
+        json: &serde_json::Value,
+        grant: &qid_core::aauth::PersonTokenConsentGrant,
+        enrollment_expires_at: u64,
+    ) {
+        let token = json
+            .get("person_token")
+            .and_then(|value| value.as_str())
+            .expect("person_token");
+        let expires_in = json
+            .get("expires_in")
+            .and_then(|value| value.as_u64())
+            .expect("expires_in");
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 3, "compact JWT");
+        let header = qid_core::jwt::decode_jwt_json_part(parts[0]).expect("header JSON");
+        assert_eq!(
+            header.get("typ").and_then(|value| value.as_str()),
+            Some("aa-person+jwt")
+        );
+        let alg = header
+            .get("alg")
+            .and_then(|value| value.as_str())
+            .expect("alg");
+        assert_ne!(alg, "none");
+        let payload = qid_core::jwt::decode_jwt_json_part(parts[1]).expect("payload JSON");
+        let object = payload.as_object().expect("payload object");
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["aud", "cnf", "dwk", "exp", "iat", "iss", "jti", "sub"],
+            "no scope/account or extra authority claims, got {payload}"
+        );
+        assert_eq!(
+            payload.get("iss").and_then(|value| value.as_str()),
+            Some(ISSUER)
+        );
+        assert_eq!(
+            payload.get("dwk").and_then(|value| value.as_str()),
+            Some("aauth-person.json")
+        );
+        assert_eq!(
+            payload.get("aud").and_then(|value| value.as_str()),
+            Some(RESOURCE)
+        );
+        let expected_sub =
+            qid_core::aauth::pairwise_subject_for_issuer(SUBJECT_SECRET, ISSUER, OWNER, RESOURCE)
+                .expect("directed sub");
+        assert_eq!(
+            payload.get("sub").and_then(|value| value.as_str()),
+            Some(expected_sub.as_str())
+        );
+        assert_eq!(
+            payload.get("cnf"),
+            Some(&serde_json::json!({ "jwk": fixture.public_jwk }))
+        );
+        assert!(
+            payload["cnf"]["jwk"]
+                .as_object()
+                .is_some_and(|jwk| !jwk.contains_key("d")),
+            "no private JWK member, got {}",
+            payload["cnf"]
+        );
+        assert!(
+            payload
+                .get("jti")
+                .and_then(|value| value.as_str())
+                .is_some()
+        );
+        let iat = payload
+            .get("iat")
+            .and_then(|value| value.as_u64())
+            .expect("iat");
+        let exp = payload
+            .get("exp")
+            .and_then(|value| value.as_u64())
+            .expect("exp");
+        assert!(exp <= iat + 3600, "token lives at most one hour");
+        assert_eq!(
+            exp,
+            iat.saturating_add(3600)
+                .min(enrollment_expires_at)
+                .min(grant.expires_at),
+            "token never outlives the enrollment or the grant"
+        );
+        assert_eq!(expires_in, exp - iat);
+        let decoded = fixture
+            .state
+            .signer
+            .decode_signature_only(token)
+            .expect("test signer verifies the token");
+        assert_eq!(decoded.claims.sub.as_deref(), Some(expected_sub.as_str()));
+        assert_eq!(decoded.claims.iss.as_deref(), Some(ISSUER));
+    }
+
+    /// Re-enroll the fixture agent key with a new expiry (same agent, user
+    /// and JWK), so issuance bounds can be probed without touching the
+    /// already-recorded grant.
+    async fn reenroll_with_expiry(fixture: &ConsentFixture, expires_at: u64) {
+        let stored = fixture
+            .state
+            .repo
+            .aauth_agent_enrollment_by_thumbprint(
+                &realm_id(),
+                ISSUER,
+                &qid_core::aauth::jwk_thumbprint(&fixture.public_jwk).expect("thumbprint"),
+            )
+            .await
+            .expect("enrollment lookup")
+            .expect("enrollment");
+        fixture
+            .state
+            .repo
+            .put_aauth_agent_enrollment(
+                &qid_core::aauth::AgentEnrollment {
+                    expires_at_epoch_seconds: expires_at,
+                    ..stored
+                },
+                &enrollment_audit(&format!("reenroll-{expires_at}")),
+            )
+            .await
+            .expect("re-enroll");
+    }
+
+    /// Open an interaction, approve it, and return the recorded grant.
+    async fn approve_fixture_grant(
+        fixture: &ConsentFixture,
+        now: u64,
+        label: &str,
+    ) -> qid_core::aauth::PersonTokenConsentGrant {
+        let (_, code) = open_interaction(
+            fixture,
+            now,
+            label,
+            serde_json::json!({
+                "resource": RESOURCE,
+                "capabilities": ["interaction"],
+            }),
+        )
+        .await;
+        approve_code(fixture, &code).await;
+        let thumbprint = qid_core::aauth::jwk_thumbprint(&fixture.public_jwk).expect("thumbprint");
+        fixture
+            .state
+            .repo
+            .aauth_person_token_consent_grant(
+                &realm_id(),
+                ISSUER,
+                AGENT,
+                &thumbprint,
+                OWNER,
+                RESOURCE,
+                now + 1,
+            )
+            .await
+            .expect("grant lookup")
+            .expect("active grant")
+    }
+
+    /// Signed active-grant `POST /person-token`. The caller supplies
+    /// `created`: it must differ from the interaction-opening request's
+    /// `created` (the signature label itself is not part of the signed
+    /// base, so the same body and `created` would replay).
+    async fn post_with_grant(
+        fixture: &ConsentFixture,
+        created: u64,
+        label: &str,
+    ) -> (StatusCode, HeaderMap, serde_json::Value) {
+        let body = serde_json::json!({
+            "resource": RESOURCE,
+            "capabilities": ["interaction"],
+        });
+        send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_PATH,
+            signed_post_headers(
+                &fixture.public_jwk,
+                &fixture.private_pem,
+                created,
+                label,
+                &body,
+            ),
+            Some(body),
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn signed_post_without_grant_opens_interaction() {
         let fixture = fixture().await;
@@ -3388,7 +3700,7 @@ mod person_token_tests {
     }
 
     #[tokio::test]
-    async fn approve_flow_grants_consent_and_blocks_issuance() {
+    async fn approve_flow_grants_consent_and_issues_person_token() {
         let fixture = fixture().await;
         let now = qid_core::util::now_seconds();
         let (id, code) = open_interaction(
@@ -3476,12 +3788,13 @@ mod person_token_tests {
         assert_eq!(consents[0]["agent_id"], AGENT);
         assert_eq!(consents[0]["active"], true);
 
-        // With an active grant the agent gets 501, not a new interaction.
+        // With an active grant the agent is issued a person token, not a new
+        // interaction.
         let again_body = serde_json::json!({
             "resource": RESOURCE,
             "capabilities": ["interaction"],
         });
-        let (status, _, json) = send(
+        let (status, headers, json) = send(
             fixture.app.clone(),
             Method::POST,
             PERSON_TOKEN_PATH,
@@ -3495,8 +3808,28 @@ mod person_token_tests {
             Some(again_body),
         )
         .await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{json}");
-        assert_eq!(json["error"], "unsupported");
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            headers
+                .get("cache-control")
+                .expect("cache")
+                .to_str()
+                .expect("ascii"),
+            "no-store"
+        );
+        assert_person_token(
+            &fixture,
+            &json,
+            &grant,
+            fixture
+                .state
+                .repo
+                .aauth_agent_enrollment_by_thumbprint(&realm_id(), ISSUER, &thumbprint)
+                .await
+                .expect("enrollment lookup")
+                .expect("enrollment")
+                .expires_at_epoch_seconds,
+        );
 
         // Reusing the code is gone.
         let (status, _, json) = send(
@@ -3945,6 +4278,120 @@ mod person_token_tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
         assert_eq!(json["error"], "invalid_request");
+    }
+
+    #[tokio::test]
+    async fn active_grant_issuance_is_bounded_by_enrollment_expiry() {
+        let fixture = fixture().await;
+        let now = qid_core::util::now_seconds();
+        let grant = approve_fixture_grant(&fixture, now, "bound-enrollment").await;
+        // Shorten the enrollment below the grant expiry: the token must stop
+        // at the enrollment, not the grant.
+        let short = qid_core::util::now_seconds() + 900;
+        assert!(
+            short < grant.expires_at,
+            "fixture must allow the enrollment bound"
+        );
+        reenroll_with_expiry(&fixture, short).await;
+        let (status, headers, json) = post_with_grant(&fixture, now + 5, "issue").await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            headers
+                .get("cache-control")
+                .expect("cache")
+                .to_str()
+                .expect("ascii"),
+            "no-store"
+        );
+        assert_person_token(&fixture, &json, &grant, short);
+    }
+
+    #[tokio::test]
+    async fn active_grant_issuance_is_bounded_by_grant_expiry() {
+        let fixture = fixture().await;
+        let now = qid_core::util::now_seconds();
+        let grant = approve_fixture_grant(&fixture, now, "bound-grant").await;
+        // Extend the enrollment past the grant expiry: the token must stop
+        // at the grant, not the enrollment.
+        let long = qid_core::util::now_seconds() + 7200;
+        assert!(
+            grant.expires_at < long,
+            "fixture must allow the grant bound"
+        );
+        reenroll_with_expiry(&fixture, long).await;
+        let (status, headers, json) = post_with_grant(&fixture, now + 5, "issue").await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            headers
+                .get("cache-control")
+                .expect("cache")
+                .to_str()
+                .expect("ascii"),
+            "no-store"
+        );
+        assert_person_token(&fixture, &json, &grant, long);
+    }
+
+    #[tokio::test]
+    async fn issuance_without_subject_secret_is_unsupported_and_hidden() {
+        let fixture = fixture_without_secret().await;
+        let now = qid_core::util::now_seconds();
+        let grant = approve_fixture_grant(&fixture, now, "no-secret").await;
+        assert!(grant.is_active_at(now + 1));
+        // Discovery omits the endpoint when no subject secret is configured.
+        let host = {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", HeaderValue::from_static("ps.example.com"));
+            headers
+        };
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::GET,
+            PERSON_SERVER_METADATA_PATH,
+            host.clone(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["issuer"], ISSUER);
+        assert_eq!(
+            json["jwks_uri"],
+            format!("{ISSUER}{PERSON_SERVER_JWKS_PATH}")
+        );
+        assert!(
+            json.get("person_token_endpoint").is_none(),
+            "endpoint must stay hidden without a subject secret, got {json}"
+        );
+        // The active grant then fails closed instead of issuing.
+        let (status, _, json) = post_with_grant(&fixture, now + 5, "issue").await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{json}");
+        assert_eq!(json["error"], "unsupported");
+        assert!(json.get("person_token").is_none());
+    }
+
+    #[tokio::test]
+    async fn metadata_advertises_person_token_endpoint_when_operational() {
+        let fixture = fixture().await;
+        let mut host = HeaderMap::new();
+        host.insert("host", HeaderValue::from_static("ps.example.com"));
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::GET,
+            PERSON_SERVER_METADATA_PATH,
+            host,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["issuer"], ISSUER);
+        assert_eq!(
+            json["jwks_uri"],
+            format!("{ISSUER}{PERSON_SERVER_JWKS_PATH}")
+        );
+        assert_eq!(
+            json["person_token_endpoint"],
+            format!("{ISSUER}{PERSON_TOKEN_PATH}")
+        );
     }
 
     #[tokio::test]

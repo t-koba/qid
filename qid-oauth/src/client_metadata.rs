@@ -1,7 +1,11 @@
-//! Offline public authorization-code profile of
+//! Public authorization-code profile of
 //! [Client ID Metadata Document draft 03](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-client-id-metadata-document-03).
-//! This validates buffered metadata only. It neither authorizes network access
-//! nor establishes client trust, registers a client or enables an endpoint.
+//! Use [`validate_public_code_client`] offline or [`MetadataSource::fetch`] for
+//! explicitly configured HTTPS retrieval. Neither establishes trust, registers
+//! a client or enables an endpoint.
+
+mod transport;
+pub use transport::MetadataSource;
 
 use std::collections::BTreeSet;
 

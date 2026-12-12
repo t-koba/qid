@@ -576,6 +576,11 @@ impl Projection {
             }
             *slot = Some(value.into_owned());
         }
+        if projection.attributes.is_some() && projection.excluded.is_some() {
+            return Err(invalid(
+                "attributes and excludedAttributes are mutually exclusive",
+            ));
+        }
         Ok(projection)
     }
 

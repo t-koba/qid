@@ -1219,7 +1219,7 @@ async fn assert_auxiliary_cursor_contract<R: Repository>(repo: std::sync::Arc<R>
         let selected = get_json(
             &app,
             &format!(
-                "{base}&cursor=&ATTRIBUTES={},META&excludedAttributes=id,schemas",
+                "{base}&cursor=&ATTRIBUTES={},META",
                 qualified.to_ascii_uppercase()
             ),
             Some("corp"),
@@ -1235,15 +1235,15 @@ async fn assert_auxiliary_cursor_contract<R: Repository>(repo: std::sync::Arc<R>
         let resume = format!("{base}&cursor={}", selected["nextCursor"].as_str().unwrap());
         let continued = get_json(
             &app,
-            &format!("{resume}&attributes=meta,{qualified}&excludedAttributes=schemas,id"),
+            &format!("{resume}&attributes=meta,{qualified}"),
             Some("corp"),
         )
         .await;
         assert_eq!(continued["Resources"][0]["id"], second_id);
         assert!(continued["Resources"][0].get(field).is_some());
         for changed in [
-            "attributes=meta&excludedAttributes=id,schemas".to_owned(),
-            format!("attributes=meta,{qualified}"),
+            "attributes=meta".to_owned(),
+            format!("excludedAttributes=meta,{qualified}"),
         ] {
             let response = app
                 .clone()
@@ -1262,33 +1262,57 @@ async fn assert_auxiliary_cursor_contract<R: Repository>(repo: std::sync::Arc<R>
         }
         let excluded = get_json(
             &app,
-            &format!("{base}&excludedAttributes={schema}"),
+            &format!("{base}&cursor=&excludedAttributes={schema},id,schemas"),
             Some("corp"),
         )
         .await;
         let row = &excluded["Resources"][0];
         assert_eq!(row["id"], first_id);
         assert!(row.get(field).is_none() && row.get("meta").is_none());
+        let cursor = excluded["nextCursor"].as_str().unwrap();
+        let next = get_json(
+            &app,
+            &format!("{base}&cursor={cursor}&excludedAttributes=schemas,id,{schema}"),
+            Some("corp"),
+        )
+        .await;
+        assert_eq!(next["Resources"][0]["id"], second_id);
+        assert!(next["Resources"][0].get(field).is_none());
         if resource == "Devices" {
             assert_eq!(row[DEVICE_EXTENSION_SCHEMA], full[DEVICE_EXTENSION_SCHEMA]);
             let extension = DEVICE_EXTENSION_SCHEMA.to_ascii_uppercase();
-            let partial = get_json(&app, &format!("{base}&attributes={extension}:MODEL&excludedAttributes={extension}:manufacturer"), Some("corp")).await;
+            let partial = get_json(
+                &app,
+                &format!("{base}&attributes={extension}:MODEL"),
+                Some("corp"),
+            )
+            .await;
             assert_eq!(
                 partial["Resources"],
                 json!([{
                     "id": first_id, "schemas": [schema, DEVICE_EXTENSION_SCHEMA], DEVICE_EXTENSION_SCHEMA: {"model":"A"}
                 }])
             );
-            let removed = get_json(
+            let pruned = get_json(
                 &app,
-                &format!("{base}&attributes={extension}:model&excludedAttributes={extension}"),
+                &format!("{base}&excludedAttributes={extension}:manufacturer"),
                 Some("corp"),
             )
             .await;
             assert_eq!(
-                removed["Resources"],
-                json!([{"id": first_id, "schemas": [schema]}])
+                pruned["Resources"][0][DEVICE_EXTENSION_SCHEMA],
+                json!({"model":"A"})
             );
+            let removed = get_json(
+                &app,
+                &format!("{base}&excludedAttributes={extension}"),
+                Some("corp"),
+            )
+            .await;
+            let row = &removed["Resources"][0];
+            assert_eq!(row["schemas"], json!([schema]));
+            assert!(row.get(DEVICE_EXTENSION_SCHEMA).is_none());
+            assert_eq!(row[field], full[field]);
         }
 
         // An empty cursor starts cursor pagination at the first page.
@@ -2777,6 +2801,14 @@ async fn scim_group_projection_selects_and_excludes_members() {
             })
             .collect::<Vec<_>>()
             .join("&");
+        let response = realm_request(&app, Method::POST, "Groups/.search", "corp", search).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let searched = response_json(response).await;
+        if attributes.is_some() && excluded.is_some() {
+            // Combined selectors are supported only in the SearchRequest body.
+            assert_eq!(searched["Resources"], json!([expected]), "{query}");
+            continue;
+        }
         let response = realm_request(
             &app,
             Method::GET,
@@ -2793,9 +2825,7 @@ async fn scim_group_projection_selects_and_excludes_members() {
         assert_eq!(listed["totalResults"], 1);
         assert_eq!(listed["Resources"], json!([expected]), "{query}");
 
-        let response = realm_request(&app, Method::POST, "Groups/.search", "corp", search).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response_json(response).await, listed, "{query}");
+        assert_eq!(searched, listed, "{query}");
     }
 
     drop(app);
@@ -4463,8 +4493,14 @@ async fn sqlite_backend_failures_use_scim_errors_at_resource_and_collection_rout
     }
     pool.close().await;
 
-    // Invalid projection is rejected before accessing either missing table.
+    // Invalid projection is rejected before accessing the missing tables.
     for uri in [
+        "/scim/v2/Users?attributes=userName&excludedAttributes=emails",
+        "/scim/v2/Users/missing-user?excludedAttributes=emails&ATTRIBUTES=userName",
+        "/scim/v2/Groups?attributes=members&excludedAttributes=members.type",
+        "/scim/v2/Groups/missing-group?attributes=members&excludedAttributes=members.type",
+        "/scim/v2/Devices?attributes=displayName&EXCLUDEDATTRIBUTES=meta",
+        "/scim/v2/EventSubscriptions?excludedAttributes=meta&attributes=eventTypes",
         "/scim/v2/Devices?attributes=callback",
         "/scim/v2/Devices?excludedAttributes=model",
         "/scim/v2/Devices?attributes=urn:ietf:params:scim:schemas:core:2.0:DEVICE",
@@ -6528,7 +6564,15 @@ async fn configured_custom_user_extensions_round_trip_and_obey_metadata() {
         json!({"label": "Ops", "badges": [1, 2], "enabled": false, "score": 2.5,
           "expires": "2031-01-02T03:04:05Z", "picture": "-w", "link": "/Users/123", "key": "once"})
     );
-    let (_, selected) = custom_user_request(&app, Method::GET, &format!("{uri}?attributes={CUSTOM_URN}:memo,{CUSTOM_URN}:secret&excludedAttributes={CUSTOM_URN}:enabled"), Value::Null, None, StatusCode::OK).await;
+    let (_, selected) = custom_user_request(
+        &app,
+        Method::GET,
+        &format!("{uri}?attributes={CUSTOM_URN}:memo,{CUSTOM_URN}:secret"),
+        Value::Null,
+        None,
+        StatusCode::OK,
+    )
+    .await;
     assert_eq!(
         selected[CUSTOM_URN],
         json!({"memo": "by request", "enabled": false})

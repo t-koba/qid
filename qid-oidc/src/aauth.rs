@@ -223,7 +223,9 @@ mod host_tests {
 // - `Signature-Input: <label>=("c1" "c2" ...);created=<unix>;...` with exactly
 //   one label. Covered components must be exactly `@method`, `@authority`,
 //   `@path`, `signature-key` in any order (no duplicates, no `@signature-params`
-//   entry, no extras). `created` is a required non-negative integer; `alg`, when
+//   entry, no extras); `POST /person-token` additionally covers
+//   `content-digest` (exactly those five, in any order). `created` is a
+//   required non-negative integer; `alg`, when
 //   present, must name the key's algorithm. Unknown parameters are ignored.
 //   Anything structurally malformed (including a missing `created`) is
 //   `invalid_request`, not a cryptographic failure.
@@ -262,6 +264,15 @@ pub const AAUTH_REPLAY_CACHE_CAPACITY: usize = 10_000;
 
 /// Covered components every agent signature must carry, in any order.
 const AAUTH_REQUIRED_COMPONENTS: [&str; 4] = ["@method", "@authority", "@path", "signature-key"];
+/// Covered components a `POST /person-token` signature must carry, in any
+/// order: the base four plus the `content-digest` of the raw JSON body.
+const AAUTH_REQUIRED_POST_COMPONENTS: [&str; 5] = [
+    "@method",
+    "@authority",
+    "@path",
+    "content-digest",
+    "signature-key",
+];
 /// Algorithms this profile verifies.
 const AAUTH_SUPPORTED_ALGORITHMS: [&str; 2] = ["EdDSA", "ES256"];
 /// `AAuth-Error` parameters attached to `invalid_input` failures.
@@ -348,6 +359,10 @@ pub struct AauthSignedRequest {
     pub signature_input: String,
     /// Raw `Signature` header value.
     pub signature: String,
+    /// Raw `Content-Digest` header value when present (`POST /person-token`
+    /// requires `sha-256=:base64(SHA-256(body)):`; `GET` poll leaves this
+    /// empty).
+    pub content_digest: Option<String>,
 }
 
 fn single_header(headers: &HeaderMap, name: &str) -> Result<String, AauthVerifyError> {
@@ -387,6 +402,7 @@ pub fn extract_signed_request(
         signature_key: single_header(headers, "signature-key")?,
         signature_input: single_header(headers, "signature-input")?,
         signature: single_header(headers, "signature")?,
+        content_digest: single_header(headers, "content-digest").ok(),
     })
 }
 
@@ -704,6 +720,26 @@ fn check_components(components: &[String]) -> Result<(), AauthVerifyError> {
     Ok(())
 }
 
+/// Covered components a `POST /person-token` signature must carry: exactly
+/// the base four plus `content-digest`, in any order, with no duplicates and
+/// no extras (including no `@signature-params` entry).
+fn check_post_components(components: &[String]) -> Result<(), AauthVerifyError> {
+    if components.len() != AAUTH_REQUIRED_POST_COMPONENTS.len() {
+        return Err(AauthVerifyError::InvalidInput);
+    }
+    let mut presented = components.to_vec();
+    presented.sort();
+    let mut required: Vec<String> = AAUTH_REQUIRED_POST_COMPONENTS
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    required.sort();
+    if presented != required {
+        return Err(AauthVerifyError::InvalidInput);
+    }
+    Ok(())
+}
+
 /// Decode the inline JWK from a `hwk=<base64url>` `Signature-Key` value. Any
 /// other scheme or shape is `invalid_key`: only `hwk` is supported in this
 /// minimal profile.
@@ -798,6 +834,7 @@ fn signature_base(
             "@method" => request.method.to_ascii_uppercase(),
             "@authority" => request.authority.clone(),
             "@path" => request.path.clone(),
+            "content-digest" => request.content_digest.clone().unwrap_or_default(),
             "signature-key" => request.signature_key.clone(),
             _ => String::new(),
         };
@@ -828,8 +865,77 @@ pub async fn verify_agent_request<R>(
 where
     R: qid_storage::prelude::Repository,
 {
+    verify_inner(repo, realm, issuer, request, replay, now, false).await
+}
+
+/// Verify a signed `POST /person-token` agent request against its enrollment.
+///
+/// Behaves like [`verify_agent_request`] except the covered-component set must
+/// be exactly `@method`, `@authority`, `@path`, `content-digest`,
+/// `signature-key` (any order) and the `Content-Digest` header must be
+/// present. A missing digest header is `invalid_request`; a wrong component
+/// set is `invalid_input`. The caller still compares the presented digest
+/// against the raw body bytes (see [`verify_content_digest`]) after this
+/// returns.
+pub async fn verify_agent_post_request<R>(
+    repo: &R,
+    realm: &qid_core::tenant::RealmId,
+    issuer: &str,
+    request: &AauthSignedRequest,
+    replay: &AauthReplayCache,
+    now: u64,
+) -> Result<qid_core::aauth::AgentEnrollment, AauthVerifyError>
+where
+    R: qid_storage::prelude::Repository,
+{
+    verify_inner(repo, realm, issuer, request, replay, now, true).await
+}
+
+/// Compare a presented `Content-Digest` header against the raw body bytes.
+///
+/// The header must be exactly `sha-256=:base64(SHA-256(body)):`; a malformed
+/// shape is `invalid_request`. A well-formed but non-matching digest (bad
+/// base64 or a different hash) is `invalid_signature`, compared in constant
+/// time over the decoded bytes.
+fn verify_content_digest(presented: &str, body: &[u8]) -> Result<(), AauthVerifyError> {
+    let encoded = presented
+        .strip_prefix("sha-256=:")
+        .and_then(|rest| rest.strip_suffix(':'))
+        .filter(|inner| !inner.is_empty() && !inner.contains(':'))
+        .ok_or(AauthVerifyError::InvalidRequest)?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded))
+        .map_err(|_| AauthVerifyError::InvalidSignature)?;
+    let expected = sha2::Sha256::digest(body);
+    if decoded.len() != expected.len() || !qid_core::util::constant_time_eq(&decoded, &expected[..])
+    {
+        return Err(AauthVerifyError::InvalidSignature);
+    }
+    Ok(())
+}
+
+async fn verify_inner<R>(
+    repo: &R,
+    realm: &qid_core::tenant::RealmId,
+    issuer: &str,
+    request: &AauthSignedRequest,
+    replay: &AauthReplayCache,
+    now: u64,
+    require_digest: bool,
+) -> Result<qid_core::aauth::AgentEnrollment, AauthVerifyError>
+where
+    R: qid_storage::prelude::Repository,
+{
     let input = parse_signature_input(&request.signature_input)?;
-    check_components(&input.components)?;
+    if require_digest {
+        if request.content_digest.is_none() {
+            return Err(AauthVerifyError::InvalidRequest);
+        }
+        check_post_components(&input.components)?;
+    } else {
+        check_components(&input.components)?;
+    }
     if (now as i128 - input.created as i128).abs()
         > AAUTH_SIGNATURE_FRESHNESS_WINDOW_SECONDS as i128
     {
@@ -1118,7 +1224,7 @@ where
         Ok(signed) => signed,
         Err(error) => return error.denial_response(),
     };
-    let enrollment = match verify_agent_request(
+    let enrollment = match verify_agent_post_request(
         state.repo.as_ref(),
         &realm_id,
         &issuer,
@@ -1131,8 +1237,15 @@ where
         Ok(enrollment) => enrollment,
         Err(error) => return error.denial_response(),
     };
+    // The signature covers the presented digest; the digest must equal the
+    // raw body bytes before anything is parsed or acted on.
+    if let Err(error) =
+        verify_content_digest(signed.content_digest.as_deref().unwrap_or_default(), &body)
+    {
+        return error.denial_response();
+    }
     let invalid = |detail: &str| problem(StatusCode::BAD_REQUEST, "invalid_request", Some(detail));
-    let value: serde_json::Value = match serde_json::from_slice(&body) {
+    let value: serde_json::Value = match qid_core::web::parse_json_object(&body) {
         Ok(value) => value,
         Err(_) => return invalid("invalid JSON body"),
     };
@@ -1842,6 +1955,7 @@ mod signing_support {
         authority: &str,
         path: &str,
         key: &str,
+        digest: &str,
         params_text: &str,
         order: &[&str],
     ) -> Vec<u8> {
@@ -1851,6 +1965,7 @@ mod signing_support {
                 "@method" => method.to_ascii_uppercase(),
                 "@authority" => authority.to_ascii_lowercase(),
                 "@path" => path.to_owned(),
+                "content-digest" => digest.to_owned(),
                 "signature-key" => key.to_owned(),
                 _ => unreachable!("test covered set"),
             };
@@ -1858,6 +1973,25 @@ mod signing_support {
         }
         lines.push(format!("\"@signature-params\": {params_text}"));
         lines.join("\n").into_bytes()
+    }
+
+    pub(super) fn post_components() -> [&'static str; 5] {
+        [
+            "@method",
+            "@authority",
+            "@path",
+            "content-digest",
+            "signature-key",
+        ]
+    }
+
+    pub(super) fn content_digest_value(body: &[u8]) -> String {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        format!(
+            "sha-256=:{}:",
+            base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(body))
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1875,7 +2009,7 @@ mod signing_support {
         let key = hwk(public_jwk);
         let signature_input = input(label, components, created, alg);
         let params_text = signature_input[signature_input.find('(').unwrap()..].to_owned();
-        let base = hand_base(method, authority, path, &key, &params_text, components);
+        let base = hand_base(method, authority, path, &key, "", &params_text, components);
         AauthSignedRequest {
             method: method.to_owned(),
             authority: authority.to_ascii_lowercase(),
@@ -1883,6 +2017,7 @@ mod signing_support {
             signature_key: key,
             signature_input,
             signature: sig(label, &sign(&base)),
+            content_digest: None,
         }
     }
 }
@@ -1992,6 +2127,7 @@ mod agent_verify_tests {
             signature_key: "hwk=KEY".into(),
             signature_input: String::new(),
             signature: String::new(),
+            content_digest: None,
         };
         let params = "(\"@method\" \"@authority\" \"@path\" \"signature-key\");created=1700000000;alg=\"EdDSA\"";
         let base = signature_base(&request, &components().map(str::to_owned), params);
@@ -2895,6 +3031,41 @@ mod person_token_tests {
         headers
     }
 
+    fn signed_post_headers(
+        public_jwk: &serde_json::Value,
+        private_pem: &str,
+        created: u64,
+        label: &str,
+        body: &serde_json::Value,
+    ) -> HeaderMap {
+        let body_bytes = serde_json::to_vec(body).expect("json body");
+        let digest = content_digest_value(&body_bytes);
+        let key = hwk(public_jwk);
+        let comps = post_components();
+        let signature_input = input(label, &comps, created, Some("EdDSA"));
+        let params_text = signature_input[signature_input.find('(').unwrap()..].to_owned();
+        let base = hand_base(
+            "POST",
+            "ps.example.com",
+            PERSON_TOKEN_PATH,
+            &key,
+            &digest,
+            &params_text,
+            &comps,
+        );
+        let signature = sig(label, &ed_sign(private_pem, &base));
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("ps.example.com"));
+        headers.insert("signature-key", key.parse().expect("signature-key"));
+        headers.insert(
+            "signature-input",
+            signature_input.parse().expect("signature-input"),
+        );
+        headers.insert("signature", signature.parse().expect("signature"));
+        headers.insert("content-digest", digest.parse().expect("content-digest"));
+        headers
+    }
+
     fn with_session(mut headers: HeaderMap, session_id: &str) -> HeaderMap {
         headers.insert(
             "cookie",
@@ -2921,6 +3092,35 @@ mod person_token_tests {
                 Body::from(serde_json::to_vec(&json).expect("json body"))
             }))
             .expect("request");
+        let response = app.oneshot(request).await.expect("response");
+        let status = response.status();
+        let response_headers = response.headers().clone();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let json = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("json response")
+        };
+        (status, response_headers, json)
+    }
+
+    async fn send_raw(
+        app: axum::Router,
+        method: Method,
+        uri: &str,
+        headers: HeaderMap,
+        bytes: Vec<u8>,
+    ) -> (StatusCode, HeaderMap, serde_json::Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in &headers {
+            builder = builder.header(name, value);
+        }
+        let request = builder.body(Body::from(bytes)).expect("request");
         let response = app.oneshot(request).await.expect("response");
         let status = response.status();
         let response_headers = response.headers().clone();
@@ -2967,13 +3167,12 @@ mod person_token_tests {
         label: &str,
         body: serde_json::Value,
     ) -> (String, String) {
-        let headers = signed_headers(
-            "POST",
-            PERSON_TOKEN_PATH,
+        let headers = signed_post_headers(
             &fixture.public_jwk,
             &fixture.private_pem,
             created,
             label,
+            &body,
         );
         let (status, headers, json) = send(
             fixture.app.clone(),
@@ -3278,22 +3477,22 @@ mod person_token_tests {
         assert_eq!(consents[0]["active"], true);
 
         // With an active grant the agent gets 501, not a new interaction.
+        let again_body = serde_json::json!({
+            "resource": RESOURCE,
+            "capabilities": ["interaction"],
+        });
         let (status, _, json) = send(
             fixture.app.clone(),
             Method::POST,
             PERSON_TOKEN_PATH,
-            signed_headers(
-                "POST",
-                PERSON_TOKEN_PATH,
+            signed_post_headers(
                 &fixture.public_jwk,
                 &fixture.private_pem,
                 now + 4,
                 "again",
+                &again_body,
             ),
-            Some(serde_json::json!({
-                "resource": RESOURCE,
-                "capabilities": ["interaction"],
-            })),
+            Some(again_body),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{json}");
@@ -3316,18 +3515,18 @@ mod person_token_tests {
         let fixture = fixture().await;
         let now = qid_core::util::now_seconds();
         let sign = |label: &str, created: u64, body: serde_json::Value| {
+            let headers = signed_post_headers(
+                &fixture.public_jwk,
+                &fixture.private_pem,
+                created,
+                label,
+                &body,
+            );
             send(
                 fixture.app.clone(),
                 Method::POST,
                 PERSON_TOKEN_PATH,
-                signed_headers(
-                    "POST",
-                    PERSON_TOKEN_PATH,
-                    &fixture.public_jwk,
-                    &fixture.private_pem,
-                    created,
-                    label,
-                ),
+                headers,
                 Some(body),
             )
         };
@@ -3543,7 +3742,92 @@ mod person_token_tests {
         assert_eq!(json["revoked"], true);
 
         // The revoked grant no longer blocks the agent: a new interaction opens.
+        let reopen_body = serde_json::json!({
+            "resource": RESOURCE,
+            "capabilities": ["interaction"],
+        });
         let (status, headers, _) = send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_PATH,
+            signed_post_headers(
+                &fixture.public_jwk,
+                &fixture.private_pem,
+                now + 5,
+                "reopen",
+                &reopen_body,
+            ),
+            Some(reopen_body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(headers.get("aauth-requirement").is_some());
+    }
+
+    #[tokio::test]
+    async fn tampered_body_after_signing_is_rejected_without_effect() {
+        let fixture = fixture().await;
+        let now = qid_core::util::now_seconds();
+        let signed_body = serde_json::json!({
+            "resource": RESOURCE,
+            "capabilities": ["interaction"],
+        });
+        let headers = signed_post_headers(
+            &fixture.public_jwk,
+            &fixture.private_pem,
+            now,
+            "tampered",
+            &signed_body,
+        );
+        // Same headers (digest of the signed body) but altered bytes on the wire.
+        let tampered = serde_json::json!({
+            "resource": "https://evil.example.com",
+            "capabilities": ["interaction"],
+        });
+        let (status, response_headers, json) = send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_PATH,
+            headers,
+            Some(tampered),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
+        assert_eq!(json["error"], "invalid_signature");
+        assert!(response_headers.get("location").is_none());
+        assert!(response_headers.get("aauth-requirement").is_none());
+        // No grant was created for either resource.
+        let thumbprint = qid_core::aauth::jwk_thumbprint(&fixture.public_jwk).expect("thumbprint");
+        for resource in [RESOURCE, "https://evil.example.com"] {
+            let grant = fixture
+                .state
+                .repo
+                .aauth_person_token_consent_grant(
+                    &realm_id(),
+                    ISSUER,
+                    AGENT,
+                    &thumbprint,
+                    OWNER,
+                    resource,
+                    now + 1,
+                )
+                .await
+                .expect("grant lookup");
+            assert!(grant.is_none(), "{resource}");
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_digest_header_or_component_is_rejected() {
+        let fixture = fixture().await;
+        let now = qid_core::util::now_seconds();
+        let body = serde_json::json!({
+            "resource": RESOURCE,
+            "capabilities": ["interaction"],
+        });
+        // No digest header and a four-component signature: the POST verifier
+        // fails before parsing or storing.
+        let (status, _, json) = send(
             fixture.app.clone(),
             Method::POST,
             PERSON_TOKEN_PATH,
@@ -3552,17 +3836,115 @@ mod person_token_tests {
                 PERSON_TOKEN_PATH,
                 &fixture.public_jwk,
                 &fixture.private_pem,
-                now + 5,
-                "reopen",
+                now,
+                "no-digest",
             ),
-            Some(serde_json::json!({
-                "resource": RESOURCE,
-                "capabilities": ["interaction"],
-            })),
+            Some(body.clone()),
         )
         .await;
-        assert_eq!(status, StatusCode::ACCEPTED);
-        assert!(headers.get("aauth-requirement").is_some());
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
+        assert_eq!(json["error"], "invalid_request");
+
+        // A second missing-header attempt with a fresh label keeps the replay
+        // guard out of the way; the header-present-but-uncovered shape is
+        // covered by `uncovered_digest_header_is_rejected`.
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_PATH,
+            signed_headers(
+                "POST",
+                PERSON_TOKEN_PATH,
+                &fixture.public_jwk,
+                &fixture.private_pem,
+                now + 1,
+                "no-digest-component",
+            ),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
+        assert_eq!(json["error"], "invalid_request");
+    }
+
+    #[tokio::test]
+    async fn uncovered_digest_header_is_rejected() {
+        let fixture = fixture().await;
+        let now = qid_core::util::now_seconds();
+        let body = serde_json::json!({
+            "resource": RESOURCE,
+            "capabilities": ["interaction"],
+        });
+        // Digest header is present but the four-component signature does not
+        // cover it: the component set is wrong.
+        let mut headers = signed_headers(
+            "POST",
+            PERSON_TOKEN_PATH,
+            &fixture.public_jwk,
+            &fixture.private_pem,
+            now,
+            "uncovered",
+        );
+        let digest = content_digest_value(&serde_json::to_vec(&body).expect("json body"));
+        headers.insert("content-digest", digest.parse().expect("content-digest"));
+        let (status, _, json) = send(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_PATH,
+            headers,
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
+        assert_eq!(json["error"], "invalid_input");
+    }
+
+    #[tokio::test]
+    async fn duplicate_body_members_stay_rejected() {
+        let fixture = fixture().await;
+        let now = qid_core::util::now_seconds();
+        let raw = format!(
+            "{{\"resource\":\"{RESOURCE}\",\"resource\":\"https://evil.example.com\",\"capabilities\":[\"interaction\"]}}"
+        )
+        .into_bytes();
+        let digest = content_digest_value(&raw);
+        let key = hwk(&fixture.public_jwk);
+        let comps = post_components();
+        let signature_input = input("dup", &comps, now, Some("EdDSA"));
+        let params_text = signature_input[signature_input.find('(').unwrap()..].to_owned();
+        let base = hand_base(
+            "POST",
+            "ps.example.com",
+            PERSON_TOKEN_PATH,
+            &key,
+            &digest,
+            &params_text,
+            &comps,
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("ps.example.com"));
+        headers.insert("signature-key", key.parse().expect("signature-key"));
+        headers.insert(
+            "signature-input",
+            signature_input.parse().expect("signature-input"),
+        );
+        headers.insert(
+            "signature",
+            sig("dup", &ed_sign(&fixture.private_pem, &base))
+                .parse()
+                .expect("signature"),
+        );
+        headers.insert("content-digest", digest.parse().expect("content-digest"));
+        let (status, _, json) = send_raw(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_PATH,
+            headers,
+            raw,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["error"], "invalid_request");
     }
 
     #[tokio::test]

@@ -128,7 +128,7 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
         )
         .route(
             &scim_path(&base_path, "/Devices/:id"),
-            get(get_device::<R>)
+            get(inbound::auxiliary::get::<R, ScimDeviceRecord>)
                 .put(inbound::auxiliary::update::<R, ScimDeviceRecord>)
                 .patch(inbound::auxiliary::update::<R, ScimDeviceRecord>)
                 .delete(delete_device::<R>),
@@ -141,7 +141,7 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
         )
         .route(
             &scim_path(&base_path, "/EventSubscriptions/:id"),
-            get(get_event_subscription::<R>)
+            get(inbound::auxiliary::get::<R, ScimEventSubscriptionRecord>)
                 .put(inbound::auxiliary::update::<R, ScimEventSubscriptionRecord>)
                 .patch(inbound::auxiliary::update::<R, ScimEventSubscriptionRecord>)
                 .delete(delete_event_subscription::<R>),
@@ -250,38 +250,6 @@ async fn create_device<R: Repository>(
     let location = resource_location(uri.path(), &device.id);
     let (etag, value) = scim_device_response(&device, &location);
     resource_response(StatusCode::CREATED, &location, etag, value)
-}
-
-async fn get_device<R: Repository>(
-    State(state): State<Arc<SharedState<R>>>,
-    OriginalUri(uri): OriginalUri,
-    context: Option<Extension<ScimRequestContext>>,
-    headers: HeaderMap,
-    path: Result<Path<String>, PathRejection>,
-) -> impl IntoResponse {
-    let Some(id) = inbound::scim_path(path) else {
-        return inbound::malformed_scim_path_response();
-    };
-    match state.repo.get_scim_device(&id).await {
-        Ok(Some(device))
-            if context
-                .as_ref()
-                .is_none_or(|ctx| ctx.realm_id == device.realm_id) =>
-        {
-            let location = resource_location(parent_path(uri.path()), &device.id);
-            let (etag, value) = scim_device_response(&device, &location);
-            if headers.contains_key(header::IF_NONE_MATCH) {
-                match response::check_if_none_match(&headers, &etag) {
-                    Ok(true) => return response::not_modified_response(&etag, &location),
-                    Ok(false) => {}
-                    Err(detail) => return response::scim_error(StatusCode::BAD_REQUEST, detail),
-                }
-            }
-            resource_response(StatusCode::OK, &location, etag, value)
-        }
-        Ok(Some(_)) | Ok(None) => inbound::scim_not_found_error(),
-        Err(error) => inbound::scim_resource_error(error),
-    }
 }
 
 async fn delete_device<R: Repository>(
@@ -405,38 +373,6 @@ async fn create_event_subscription<R: Repository>(
     let location = resource_location(uri.path(), &sub.id);
     let (etag, value) = event_subscription_response(&sub, &location);
     resource_response(StatusCode::CREATED, &location, etag, value)
-}
-
-async fn get_event_subscription<R: Repository>(
-    State(state): State<Arc<SharedState<R>>>,
-    OriginalUri(uri): OriginalUri,
-    context: Option<Extension<ScimRequestContext>>,
-    headers: HeaderMap,
-    path: Result<Path<String>, PathRejection>,
-) -> impl IntoResponse {
-    let Some(id) = inbound::scim_path(path) else {
-        return inbound::malformed_scim_path_response();
-    };
-    match state.repo.get_scim_event_subscription(&id).await {
-        Ok(Some(sub))
-            if context
-                .as_ref()
-                .is_none_or(|ctx| ctx.realm_id == sub.realm_id) =>
-        {
-            let location = resource_location(parent_path(uri.path()), &sub.id);
-            let (etag, value) = event_subscription_response(&sub, &location);
-            if headers.contains_key(header::IF_NONE_MATCH) {
-                match response::check_if_none_match(&headers, &etag) {
-                    Ok(true) => return response::not_modified_response(&etag, &location),
-                    Ok(false) => {}
-                    Err(detail) => return response::scim_error(StatusCode::BAD_REQUEST, detail),
-                }
-            }
-            resource_response(StatusCode::OK, &location, etag, value)
-        }
-        Ok(Some(_)) | Ok(None) => inbound::scim_not_found_error(),
-        Err(error) => inbound::scim_resource_error(error),
-    }
 }
 
 async fn delete_event_subscription<R: Repository>(

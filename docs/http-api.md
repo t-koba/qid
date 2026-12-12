@@ -1156,16 +1156,19 @@ precedence; supplied server-owned `id` and `meta` fields are ignored.
 Device and EventSubscription POSTs are create-only and return `201 Created` for a new ID. IDs are unique across realms within each resource type. Reusing an existing ID, even in the authenticated realm, returns a SCIM `409 Conflict` with `scimType: uniqueness` and leaves the existing resource unchanged. The authenticated context, not a supplied body realm, determines ownership.
 
 Device and EventSubscription collection GETs accept only `realm`, `startIndex`,
-`count`, `cursor`, `attributes`, and `excludedAttributes`. The last two are
+`count`, `cursor`, `attributes`, and `excludedAttributes`. Item GETs support the same
+projection as collections: `attributes` and `excludedAttributes` are
 mutually exclusive and take comma-separated paths from the corresponding
 resource type in root search above. Projection parameter names and attribute paths (including schema
 prefixes) are ASCII case-insensitive; a bare Device schema URN uses URN
 lexical comparison. Duplicate parameters, empty paths and paths for another
-type return HTTP 400. Responses retain canonical names, `id` and `schemas`.
+type return HTTP 400 before resource lookup. Responses retain canonical names, `id` and `schemas`.
 `meta` follows selection. Empty DeviceMetadata objects and their schema URI
 are omitted. For example,
 `GET <base>/Devices?attributes=displayName,meta` keeps the same version and
-location as an unprojected response. Repeat the same projection parameter on cursor
+location as an unprojected response. Likewise, `GET <base>/Devices/<id>?attributes=displayName`
+omits `meta` but preserves `Content-Location` and the full resource ETag for
+`If-None-Match`. Repeat the same projection parameter on cursor
 continuation; order, surrounding whitespace and path case do not affect scope.
 
 Results are ordered by ID within the resolved realm; an

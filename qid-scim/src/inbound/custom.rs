@@ -1047,10 +1047,12 @@ impl Projection {
                     )))
     }
 
-    pub(super) fn auxiliary(query: Option<&str>, schema: &str) -> QidResult<Self> {
-        let projection = Self::parse_query(query, |key| {
-            matches!(key, "realm" | "startIndex" | "count" | "cursor")
-        })?;
+    pub(super) fn auxiliary(
+        query: Option<&str>,
+        schema: &str,
+        allowed: impl Fn(&str) -> bool,
+    ) -> QidResult<Self> {
+        let projection = Self::parse_query(query, allowed)?;
         projection.validate_paths(|path| {
             if Self::valid_auxiliary_path(path, schema) {
                 Ok(())

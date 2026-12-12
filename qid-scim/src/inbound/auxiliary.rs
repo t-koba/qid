@@ -1,4 +1,4 @@
-//! Lists and non-creating writes for Device and EventSubscription.
+//! Reads and non-creating writes for Device and EventSubscription.
 use super::{
     custom::Projection,
     list::{Pagination, index_page, pagination_error},
@@ -29,7 +29,7 @@ use super::{
 use crate::{
     CORE_DEVICE_SCHEMA, QID_DEVICE_METADATA_SCHEMA, QID_EVENT_SUBSCRIPTION_SCHEMA,
     ScimRequestContext, event_subscription_response,
-    response::{check_if_match, parent_path, resource_location, resource_response},
+    response::{self, check_if_match, parent_path, resource_location, resource_response},
     scim_device_response, validate_realm_callback,
 };
 
@@ -38,6 +38,7 @@ pub(crate) trait AuxiliaryResource: Clone + PartialEq + Send + Sync + 'static {
     const COLLECTION: &'static str;
     const SCHEMA: &'static str;
     fn id(&self) -> &str;
+    async fn find<R: Repository>(repo: &R, id: &str) -> QidResult<Option<Self>>;
     async fn page<R: Repository>(
         repo: &R,
         realm: &RealmId,
@@ -75,7 +76,9 @@ pub(crate) async fn list<R: Repository, T: AuxiliaryResource>(
     let Some(query) = super::scim_query(query) else {
         return super::malformed_scim_query_response();
     };
-    let projection = match Projection::auxiliary(uri.query(), T::SCHEMA) {
+    let projection = match Projection::auxiliary(uri.query(), T::SCHEMA, |key| {
+        matches!(key, "realm" | "startIndex" | "count" | "cursor")
+    }) {
         Ok(value) => value,
         Err(error) => return super::scim_validation_error(error),
     };
@@ -120,6 +123,45 @@ pub(crate) async fn list<R: Repository, T: AuxiliaryResource>(
             total, offset, resources,
         ))
         .into_response(),
+    }
+}
+
+pub(crate) async fn get<R: Repository, T: AuxiliaryResource>(
+    State(state): State<Arc<SharedState<R>>>,
+    OriginalUri(uri): OriginalUri,
+    context: Option<Extension<ScimRequestContext>>,
+    headers: HeaderMap,
+    path: Result<Path<String>, PathRejection>,
+) -> Response {
+    let Some(id) = scim_path(path) else {
+        return super::malformed_scim_path_response();
+    };
+    let projection = match Projection::auxiliary(uri.query(), T::SCHEMA, |_| true) {
+        Ok(value) => value,
+        Err(error) => return super::scim_validation_error(error),
+    };
+    let record = match T::find(state.repo.as_ref(), &id).await {
+        Ok(Some(record))
+            if context
+                .as_ref()
+                .is_none_or(|ctx| ctx.realm_id == record.realm()) =>
+        {
+            record
+        }
+        Ok(_) => return super::scim_not_found_error(),
+        Err(error) => return super::scim_resource_error(error),
+    };
+    let location = resource_location(parent_path(uri.path()), record.id());
+    let (etag, value) = record.render(&location);
+    match response::check_if_none_match(&headers, &etag) {
+        Ok(true) => response::not_modified_response(&etag, &location),
+        Ok(false) => resource_response(
+            StatusCode::OK,
+            &location,
+            etag,
+            projection.project_auxiliary(T::SCHEMA, value),
+        ),
+        Err(detail) => response::scim_error(StatusCode::BAD_REQUEST, detail),
     }
 }
 
@@ -299,6 +341,9 @@ impl AuxiliaryResource for ScimDeviceRecord {
     fn id(&self) -> &str {
         &self.id
     }
+    async fn find<R: Repository>(repo: &R, id: &str) -> QidResult<Option<Self>> {
+        repo.get_scim_device(id).await
+    }
     async fn page<R: Repository>(
         repo: &R,
         realm: &RealmId,
@@ -417,6 +462,9 @@ impl AuxiliaryResource for ScimEventSubscriptionRecord {
     const SCHEMA: &'static str = QID_EVENT_SUBSCRIPTION_SCHEMA;
     fn id(&self) -> &str {
         &self.id
+    }
+    async fn find<R: Repository>(repo: &R, id: &str) -> QidResult<Option<Self>> {
+        repo.get_scim_event_subscription(id).await
     }
     async fn page<R: Repository>(
         repo: &R,

@@ -233,6 +233,8 @@ pub struct OAuthProtocolConfig {
     pub tokens: TokenTtlConfig,
     #[serde(default)]
     pub resource_servers: Vec<OAuthResourceServerConfig>,
+    #[serde(default)]
+    pub cimd_clients: Vec<CimdClientConfig>,
     /// When true, authorization endpoint requires pushed authorization requests (PAR).
     /// Per FAPI 2.0 Security Profile §5.2.2.
     #[serde(default)]
@@ -256,8 +258,91 @@ impl Default for OAuthProtocolConfig {
             default_scope: default_oauth_scope(),
             tokens: TokenTtlConfig::default(),
             resource_servers: Vec::new(),
+            cimd_clients: Vec::new(),
             require_pushed_authorization_requests: false,
         }
+    }
+}
+
+impl OAuthProtocolConfig {
+    /// Exact lookup in this validated realm. Never normalize the supplied ID.
+    pub fn cimd_client(&self, client_id: &str) -> Option<&CimdClientConfig> {
+        self.cimd_clients
+            .iter()
+            .find(|policy| policy.client_id == client_id)
+    }
+}
+
+/// Local limits for one public Client ID Metadata Document, not a registration.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CimdClientConfig {
+    pub client_id: String,
+    pub address: std::net::IpAddr,
+    pub timeout_seconds: u64,
+    pub max_bytes: usize,
+    pub resource: String,
+    pub allowed_scopes: Vec<String>,
+}
+
+impl CimdClientConfig {
+    pub fn timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout_seconds)
+    }
+
+    /// Require one explicit target and a nonempty subset of the validated scope ceiling.
+    pub fn allows(&self, resources: &[String], scopes: &[String]) -> bool {
+        resources == std::slice::from_ref(&self.resource)
+            && !scopes.is_empty()
+            && scopes
+                .iter()
+                .all(|scope| self.allowed_scopes.contains(scope))
+    }
+
+    pub(super) fn validate(&self, realm: &RealmConfig, index: usize) -> QidResult<()> {
+        let invalid = |reason: &str| QidError::Config {
+            message: format!(
+                "realm {} protocols.oauth.cimd_clients[{index}]: {reason}",
+                realm.id
+            ),
+        };
+        if crate::oauth::cimd::source_url(
+            &self.client_id,
+            self.address,
+            self.timeout(),
+            self.max_bytes,
+        )
+        .is_none()
+        {
+            return Err(invalid(
+                "invalid client_id, address, timeout_seconds or max_bytes",
+            ));
+        }
+        let mut seen = HashSet::new();
+        // RFC 6749 §3.3 scope-token; this profile neither authenticates users nor issues refresh tokens.
+        if self.allowed_scopes.is_empty()
+            || self.allowed_scopes.iter().any(|scope| {
+                scope.is_empty()
+                    || matches!(scope.as_str(), "openid" | "offline_access")
+                    || !scope
+                        .bytes()
+                        .all(|b| matches!(b, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))
+                    || !seen.insert(scope)
+            })
+        {
+            return Err(invalid(
+                "empty, invalid, reserved or duplicate allowed_scopes",
+            ));
+        }
+        // Realm validation already established unique resource indicators.
+        crate::oauth::resolve_authorization_audience(
+            realm,
+            &[],
+            std::slice::from_ref(&self.resource),
+            &self.allowed_scopes,
+        )
+        .map_err(|_| invalid("unknown resource or allowed_scopes exceed server limits"))?;
+        Ok(())
     }
 }
 

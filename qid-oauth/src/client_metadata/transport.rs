@@ -1,14 +1,11 @@
-use std::{
-    net::IpAddr,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{net::IpAddr, sync::Arc, time::Duration};
 
+use qid_core::{config::CimdClientConfig, oauth::cimd};
 use reqwest::{Client, StatusCode, Url, dns, header::ACCEPT};
 
 use super::{
     MetadataError::{self, Invalid, Transient},
-    PublicCodeClient, valid_identifier, validate_public_code_client,
+    PublicCodeClient, validate_public_code_client,
 };
 
 /// Operator configuration for one exact metadata document. Never derive these
@@ -30,6 +27,17 @@ pub struct MetadataSource<'a> {
     pub max_bytes: usize,
 }
 
+impl<'a> From<&'a CimdClientConfig> for MetadataSource<'a> {
+    fn from(policy: &'a CimdClientConfig) -> Self {
+        Self {
+            client_id: &policy.client_id,
+            address: policy.address,
+            timeout: policy.timeout(),
+            max_bytes: policy.max_bytes,
+        }
+    }
+}
+
 impl MetadataSource<'_> {
     /// Return only validated public code metadata. See [`MetadataError`] for
     /// discovery outcomes; errors retain no request or response data.
@@ -39,19 +47,11 @@ impl MetadataSource<'_> {
     }
 
     fn request(&self, id: &str) -> Result<reqwest::RequestBuilder, MetadataError> {
-        if id != self.client_id
-            || !valid_identifier(id)
-            || !public_unicast(self.address)
-            || self.max_bytes == 0
-            || self.timeout.is_zero()
-            || Instant::now().checked_add(self.timeout).is_none()
-        {
+        if id != self.client_id {
             return Err(Invalid);
         }
-        let url = Url::parse(id).map_err(|_| Invalid)?;
-        if url.as_str() != id {
-            return Err(Invalid);
-        }
+        let url =
+            cimd::source_url(id, self.address, self.timeout, self.max_bytes).ok_or(Invalid)?;
         let domain = url.domain().ok_or(Invalid)?;
         let client = pinned_client(domain, self.address, self.timeout)
             .https_only(true)
@@ -128,40 +128,6 @@ async fn download(
     Ok((response.url().clone(), body))
 }
 
-// IANA IPv4/IPv6 Special-Purpose Address Registries (RFC 6890), including
-// globally reachable special assignments. Admit IPv6 only in the currently
-// allocated global unicast space (2000::/3). Revisit on registry changes.
-fn public_unicast(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => !matches!(
-            ip.octets(),
-            [0 | 10 | 127 | 224.., ..]
-                | [100, 64..=127, ..]
-                | [169, 254, ..]
-                | [172, 16..=31, ..]
-                | [192, 0, 0 | 2, _]
-                | [192, 31, 196, _]
-                | [192, 52, 193, _]
-                | [192, 88, 99, _]
-                | [192, 168, ..]
-                | [192, 175, 48, _]
-                | [198, 18 | 19, ..]
-                | [198, 51, 100, _]
-                | [203, 0, 113, _]
-        ),
-        IpAddr::V6(ip) => {
-            matches!(ip.segments(), [0x2000..=0x3fff, ..])
-                && !matches!(
-                    ip.segments(),
-                    [0x2001, 0..=0x1ff | 0xdb8, ..]
-                        | [0x2002, ..]
-                        | [0x2620, 0x4f, 0x8000, ..]
-                        | [0x3fff, 0..=0xfff, ..]
-                )
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,12 +138,17 @@ mod tests {
 
     #[test]
     fn exact_configured_domain_only() {
-        let mut source = MetadataSource {
-            client_id: "https://rp.example:8443/id?x=1",
+        let policy = CimdClientConfig {
+            client_id: "https://rp.example:8443/id?x=1".into(),
             address: "1.1.1.1".parse().unwrap(),
-            timeout: Duration::from_secs(2),
+            timeout_seconds: 2,
             max_bytes: 1024,
+            resource: "https://api.example/pay".into(),
+            allowed_scopes: vec!["read".into()],
         };
+        let mut source = MetadataSource::from(&policy);
+        assert_eq!(source.timeout, Duration::from_secs(2));
+        assert_eq!(source.max_bytes, 1024);
         assert!(source.request(source.client_id).is_ok());
         assert_eq!(
             source.request("https://rp.example:8443/id").err(),
@@ -205,46 +176,6 @@ mod tests {
         source.timeout = Duration::from_secs(1);
         source.max_bytes = 0;
         assert!(source.request(source.client_id).is_err());
-    }
-
-    #[test]
-    fn rejects_special_pins() {
-        for ip in [
-            "0.1.2.3",
-            "10.0.0.1",
-            "100.127.0.1",
-            "127.0.0.1",
-            "169.254.1.1",
-            "172.31.0.1",
-            "192.0.0.9",
-            "192.0.2.1",
-            "192.31.196.1",
-            "192.52.193.1",
-            "192.88.99.1",
-            "192.168.0.1",
-            "192.175.48.1",
-            "198.19.0.1",
-            "198.51.100.1",
-            "203.0.113.1",
-            "224.0.0.1",
-            "255.255.255.255",
-            "::",
-            "::1",
-            "::ffff:8.8.8.8",
-            "64:ff9b::1",
-            "100:0:0:1::1",
-            "2001:1ff::1",
-            "2001:db8::1",
-            "2002::1",
-            "2620:4f:8000::1",
-            "3fff:fff::1",
-            "5f00::1",
-            "fc00::1",
-            "fe80::1",
-            "ff02::1",
-        ] {
-            assert!(!public_unicast(ip.parse().unwrap()), "{ip}");
-        }
     }
 
     // Exercise the private HTTP exchange on loopback; public requests are HTTPS only.

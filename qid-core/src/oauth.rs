@@ -1,5 +1,7 @@
 //! Shared OAuth request types and validation helpers.
 
+pub mod cimd;
+
 use crate::{
     config::{OAuthResourceServerConfig, RealmConfig},
     error::{QidError, QidResult},
@@ -206,9 +208,6 @@ pub fn resolve_token_audience(
     scopes: &[String],
     cnf: Option<&serde_json::Value>,
 ) -> QidResult<Vec<String>> {
-    if realm.protocols.oauth.resource_servers.is_empty() {
-        return resolve_authorization_audience(realm, requested_audiences, resources, scopes);
-    }
     let audiences = resolve_authorization_audience(realm, requested_audiences, resources, scopes)?;
     for audience in &audiences {
         if let Some(server) =

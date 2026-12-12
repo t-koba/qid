@@ -780,6 +780,29 @@ they cannot be configured as required. `returned` is `default` unless otherwise
 set to `always`, `never`, or `request`. `writeOnly` attributes must use `never`,
 which is their default. See the [SCIM API](http-api.md#scim) for wire behavior.
 
+### OAuth Client ID Metadata Document policy
+
+`realms[].protocols.oauth.cimd_clients` defaults to `[]`. Entries define local
+limits for public authorization-code clients. Loading the configuration does
+not fetch metadata, register clients, enable endpoint support or advertise CIMD.
+All six fields are required per entry:
+
+- `client_id`: exact HTTPS document URL with a domain and a non-root path.
+  Use the serialized spelling (lowercase host, omit default port); no credentials,
+  dot segments or fragment. The query, if present, is part of the ID. Each ID
+  must be unique across all realms and distinct from every static client ID.
+- `address`: pinned public unicast IPv4 or IPv6 address, not a hostname or
+  special-purpose address. The URL supplies the TLS name and port. Operators
+  manage pin rotation and network egress controls.
+- `timeout_seconds` and `max_bytes`: positive integers limiting total retrieval
+  time and response body bytes, respectively.
+- `resource`: one exact indicator from a single server's `resources` list in
+  the same realm's `protocols.oauth.resource_servers`, not an audience fallback.
+- `allowed_scopes`: nonempty list of distinct OAuth scope tokens excluding
+  `openid` and `offline_access`. If the server lists scopes, each token must
+  appear there. The policy requires the explicit resource and a nonempty
+  subset of these scopes; it supplies no implicit scopes.
+
 ### OAuth introspection signing
 
 `realms[].protocols.oauth.introspection.jwt_response` enables the existing

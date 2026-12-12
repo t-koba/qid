@@ -1544,6 +1544,116 @@ realms:
     assert!(oidc.logout.frontchannel);
 }
 
+fn cimd_config() -> QidConfig {
+    let mut config = minimal_config();
+    config.realms[0].protocols.oauth = serde_json::from_value(serde_json::json!({
+        "resource_servers":[{"audience":"api://payments","resources":["https://api.example/pay"],"scopes":["read","write"]}],
+        "cimd_clients":[{"client_id":"https://rp.example/client?version=1","address":"1.1.1.1",
+            "timeout_seconds":2,"max_bytes":4096,"resource":"https://api.example/pay","allowed_scopes":["read"]}]
+    })).unwrap();
+    config
+}
+
+#[test]
+fn cimd_exact_lookup_and_request_limits() {
+    assert!(OAuthProtocolConfig::default().cimd_clients.is_empty());
+    let config = cimd_config();
+    config.validate().unwrap();
+    let oauth = &config.realms[0].protocols.oauth;
+    assert!(oauth.cimd_client("https://rp.example/client").is_none());
+    let policy = oauth
+        .cimd_client("https://rp.example/client?version=1")
+        .unwrap();
+    let resources = [policy.resource.clone()];
+    let read = ["read".to_string()];
+    assert!(policy.allows(&resources, &read));
+    assert!(!policy.allows(&[], &read));
+    assert!(!policy.allows(&["api://payments".into()], &read));
+    assert!(!policy.allows(&[policy.resource.clone(), policy.resource.clone()], &read));
+    assert!(!policy.allows(&resources, &[]));
+    assert!(!policy.allows(&resources, &["read".into(), "write".into()]));
+}
+
+#[test]
+fn cimd_rejects_invalid_sources_and_targets() {
+    let reject = |change: fn(&mut CimdClientConfig)| {
+        let mut config = cimd_config();
+        change(&mut config.realms[0].protocols.oauth.cimd_clients[0]);
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .message()
+                .contains("cimd_clients")
+        );
+    };
+    reject(|p| p.client_id = "https://RP.example/client".into());
+    reject(|p| p.client_id = "https://1.1.1.1/client".into());
+    reject(|p| p.address = "::1".parse().unwrap());
+    reject(|p| p.timeout_seconds = 0);
+    reject(|p| p.max_bytes = 0);
+    reject(|p| p.resource = "api://payments".into());
+    reject(|p| p.allowed_scopes.push("other".into()));
+    reject(|p| p.allowed_scopes.clear());
+    let mut config = cimd_config();
+    config.realms[0].protocols.oauth.resource_servers[0]
+        .scopes
+        .clear();
+    config.validate().unwrap();
+    for scope in [
+        "",
+        "read",
+        "read write",
+        "réad",
+        "a\\b",
+        "a\"b",
+        "openid",
+        "offline_access",
+    ] {
+        config.realms[0].protocols.oauth.cimd_clients[0].allowed_scopes =
+            vec!["read".into(), scope.into()];
+        assert!(config.validate().is_err(), "{scope}");
+    }
+}
+
+#[test]
+fn cimd_id_is_reserved_across_realms() {
+    let mut config = cimd_config();
+    let mut other = config.realms[0].clone();
+    other.id = "other".into();
+    other.issuer = "https://id.example.com/realms/other".into();
+    config.realms.push(other);
+    assert!(
+        config
+            .validate()
+            .unwrap_err()
+            .message()
+            .contains("duplicate CIMD")
+    );
+    let policy = config.realms[1].protocols.oauth.cimd_clients.pop().unwrap();
+    config.realms[1].clients.push(
+        serde_json::from_value(serde_json::json!({
+            "client_id":policy.client_id,"redirect_uris":["https://rp.example/cb"]
+        }))
+        .unwrap(),
+    );
+    assert!(
+        config
+            .validate()
+            .unwrap_err()
+            .message()
+            .contains("static client_id collision")
+    );
+    config.realms.reverse();
+    assert!(
+        config
+            .validate()
+            .unwrap_err()
+            .message()
+            .contains("static client_id collision")
+    );
+}
+
 #[test]
 fn oauth_resource_server_config_rejects_duplicates() {
     let mut config = minimal_config();

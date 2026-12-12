@@ -10,7 +10,8 @@ pub use transport::MetadataSource;
 use std::collections::BTreeSet;
 
 use qid_core::{
-    oauth::validate_redirect_uri, util::has_valid_percent_escapes, web::parse_strict_json_value,
+    oauth::{cimd, validate_redirect_uri},
+    web::parse_strict_json_value,
 };
 use serde_json::Value;
 
@@ -52,7 +53,7 @@ pub fn validate_public_code_client(
     fetch_url: &str,
     body: &[u8],
 ) -> Result<PublicCodeClient, MetadataError> {
-    if client_id != fetch_url || !valid_identifier(client_id) {
+    if client_id != fetch_url || cimd::identifier(client_id).is_none() {
         return Err(Invalid);
     }
     let doc = parse_strict_json_value(body).map_err(|_| Invalid)?;
@@ -62,7 +63,7 @@ pub fn validate_public_code_client(
     }
     if fields
         .get("jwks_uri")
-        .is_some_and(|v| v.as_str().and_then(https_path).is_none())
+        .is_some_and(|v| v.as_str().and_then(cimd::parse_https).is_none())
         || fields
             .keys()
             .any(|key| key.starts_with("client_secret") || matches!(key.as_str(), "jwks" | "jwk"))
@@ -122,39 +123,6 @@ fn strings(value: &Value) -> Result<Vec<&str>, MetadataError> {
         .iter()
         .map(nonempty)
         .collect()
-}
-
-fn valid_identifier(id: &str) -> bool {
-    let Some(path) = https_path(id) else {
-        return false;
-    };
-    !path.is_empty()
-        && !path.split('/').any(|s| {
-            matches!(
-                s.to_ascii_lowercase().replace("%2e", ".").as_str(),
-                "." | ".."
-            )
-        })
-}
-
-// Return the original path before WHATWG parsing can erase dot segments.
-fn https_path(uri: &str) -> Option<&str> {
-    let base = uri.split_once('?').map_or(uri, |(base, _)| base);
-    let (scheme, rest) = base.split_once("://")?;
-    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-    (scheme.eq_ignore_ascii_case("https")
-        && !authority.is_empty()
-        && !authority.contains('@')
-        && !authority.ends_with(':')
-        // RFC 3986 reserves raw brackets for IP literals in the authority.
-        && !uri[scheme.len() + 3 + authority.len()..].contains(['[', ']'])
-        && uri.is_ascii()
-        && has_valid_percent_escapes(uri)
-        && !uri
-            .bytes()
-            .any(|b| !b.is_ascii_graphic() || b"#<>\"{}|\\^`".contains(&b))
-        && url::Url::parse(uri).is_ok())
-    .then_some(path)
 }
 
 #[cfg(test)]

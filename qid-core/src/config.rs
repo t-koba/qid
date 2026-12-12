@@ -513,6 +513,12 @@ impl QidConfig {
         self.validate_vc_verifier_keys()?;
         self.validate_workload_ca_keys()?;
         let mut seen_ids = std::collections::HashSet::new();
+        // Static IDs may repeat across realms, but CIMD IDs must be globally unambiguous.
+        let mut reserved_ids: HashSet<_> = self
+            .realms
+            .iter()
+            .flat_map(|realm| realm.clients.iter().map(|client| &client.client_id))
+            .collect();
         let mut seen_registration_audiences = std::collections::HashSet::new();
         for realm in &self.realms {
             if !seen_ids.insert(&realm.id) {
@@ -521,6 +527,17 @@ impl QidConfig {
                 });
             }
             realm.validate()?;
+            for (index, policy) in realm.protocols.oauth.cimd_clients.iter().enumerate() {
+                policy.validate(realm, index)?;
+                if !reserved_ids.insert(&policy.client_id) {
+                    return Err(QidError::Config {
+                        message: format!(
+                            "realm {} protocols.oauth.cimd_clients[{index}]: duplicate CIMD or static client_id collision",
+                            realm.id
+                        ),
+                    });
+                }
+            }
             if realm.authentication.mfa.sms_recovery.enabled
                 && (!is_secure_https_url(&self.server.public_base_url)
                     || self.server.notification.is_none()

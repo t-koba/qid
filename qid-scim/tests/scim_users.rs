@@ -11286,6 +11286,12 @@ async fn assert_user_email_filters(app: &Router, repo: &impl Repository) {
         .await
         .unwrap();
     }
+    let uri = list_filter_uri(
+        "Users",
+        EMAIL_FILTER,
+        "&sortBy=id&sortOrder=descending&count=1",
+    );
+    assert_sorted_page(&get_json(app, &uri, None).await, 2, 1, &["b"]);
     for (filter, ids) in [
         (EMAIL_FILTER, &["a", "b"][..]),
         (
@@ -11494,6 +11500,12 @@ async fn assert_group_member_filters(app: &Router, repo: &impl Repository) {
         .unwrap();
     }
 
+    let uri = list_filter_uri(
+        "Groups",
+        r#"members.value eq "Maße Café""#,
+        "&sortBy=id&sortOrder=descending&count=1",
+    );
+    assert_sorted_page(&get_json(app, &uri, None).await, 2, 1, &["b"]);
     for (filter, ids) in [
         (
             r#"URN:IETF:params:scim:schemas:CORE:2.0:GROUP:Members.VALUE pr and URN:IETF:params:scim:schemas:CORE:2.0:GROUP:DISPLAYname eq "Alpha""#,
@@ -11698,7 +11710,9 @@ async fn assert_group_sort_routes<R: Repository>(app: &Router, repo: &R) {
     let base = "/scim/v2/Groups?realm=corp";
     let search = "Groups/.search?realm=corp";
     let default = get_json(app, base, None).await;
-    assert_sorted_page(&default, 7, 1, &["a", "b", "c", "d", "e", "f", "h"]);
+    let ids = &["a", "b", "c", "d", "e", "f", "h"];
+    assert_sorted_page(&default, ids.len(), 1, ids);
+    assert_id_sort(app, "Groups", CORE_GROUP_SCHEMA, ids).await;
     for (field, order, ids) in [
         ("DISPLAYname", None, ["d", "f", "h", "e", "b", "c", "a"]),
         (
@@ -11788,7 +11802,7 @@ async fn scim_group_sort_rejects_invalid_requests() {
     let (app, repo, path) = setup_with_store().await;
     for parameters in [
         "sortOrder=ascending",
-        "sortBy=id",
+        "sortBy=members",
         "sortBy=userName",
         "sortBy=displayName,externalId",
         "sortBy=",
@@ -11815,7 +11829,7 @@ async fn scim_group_sort_rejects_invalid_requests() {
     }
     for sort_by in [
         format!("{CORE_USER_SCHEMA}:userName"),
-        format!("{CORE_GROUP_SCHEMA}:id"),
+        format!("{CORE_USER_SCHEMA}:id"),
     ] {
         let get = app
             .clone()
@@ -11856,6 +11870,56 @@ async fn scim_group_sort_rejects_invalid_requests() {
     drop(app);
     drop(repo);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+async fn assert_id_sort(app: &Router, resource: &str, schema: &str, ids: &[&str]) {
+    use serde_json::json;
+    let search = format!("{resource}/.search?realm=corp");
+    let uri = format!("/scim/v2/{resource}?realm=corp&sortBy=id");
+    assert_sorted_page(&get_json(app, &uri, None).await, ids.len(), 1, ids);
+    for (query, order, expected) in [
+        ("", "ascending", ids.to_vec()),
+        (
+            "&sortBy=id&sortOrder=descending",
+            "descending",
+            ids.iter().rev().copied().collect(),
+        ),
+    ] {
+        let page = get_json(
+            app,
+            &format!("/scim/v2/{resource}?realm=corp&count=2{query}"),
+            None,
+        )
+        .await;
+        assert_sorted_page(&page, ids.len(), 1, &expected[..2]);
+        let mut body = json!({
+            "schemas": [SEARCH_SCHEMA], "sortBy": format!("{schema}:ID"),
+            "sortOrder": order, "cursor": page["nextCursor"], "count": 2,
+        });
+        let next = post_search(app, &search, body.to_string()).await;
+        assert_eq!(next.status(), StatusCode::OK);
+        assert_sorted_page(&response_json(next).await, ids.len(), 3, &expected[2..4]);
+        body["sortOrder"] = json!(if order == "ascending" {
+            "descending"
+        } else {
+            "ascending"
+        });
+        assert_eq!(
+            post_search(app, &search, body.to_string()).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let uri = list_filter_uri(
+        resource,
+        r#"id ne "c""#,
+        "&sortBy=id&sortOrder=descending&startIndex=2&count=1",
+    );
+    assert_sorted_page(
+        &get_json(app, &uri, None).await,
+        ids.len() - 1,
+        2,
+        &[ids[ids.len() - 2]],
+    );
 }
 
 fn assert_sorted_page(page: &serde_json::Value, total: usize, start: usize, ids: &[&str]) {
@@ -11914,7 +11978,9 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
     }
     let base = "/scim/v2/Users?realm=corp";
     let default = get_json(app, base, None).await;
-    assert_sorted_page(&default, 8, 1, &["a", "b", "c", "d", "e", "f", "h", "i"]);
+    let ids = &["a", "b", "c", "d", "e", "f", "h", "i"];
+    assert_sorted_page(&default, ids.len(), 1, ids);
+    assert_id_sort(app, "Users", CORE_USER_SCHEMA, ids).await;
     let ascending = get_json(app, &format!("{base}&sortBy=EXTERNALid"), None).await;
     assert_sorted_page(&ascending, 8, 1, &["i", "f", "d", "e", "c", "b", "a", "h"]);
     let search = "Users/.search?realm=corp";
@@ -12080,7 +12146,7 @@ async fn assert_user_sort_routes<R: Repository>(app: &Router, repo: &R) {
     }
     for sort_by in [
         format!("{CORE_GROUP_SCHEMA}:displayName"),
-        format!("{CORE_USER_SCHEMA}:id"),
+        format!("{CORE_GROUP_SCHEMA}:id"),
     ] {
         let get = app
             .clone()

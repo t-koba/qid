@@ -861,8 +861,8 @@ Profile.
 
 ### List sorting
 
-Users support `sortBy=userName` or `sortBy=externalId`; Groups support
-`sortBy=displayName` or `sortBy=externalId`. Pass `sortBy` and `sortOrder` as
+Users and Groups support `sortBy=id` and `sortBy=externalId`. Users also support
+`sortBy=userName` and Groups `sortBy=displayName`. Pass `sortBy` and `sortOrder` as
 query parameters on `GET <base>/Users` or `GET <base>/Groups`, or as JSON strings
 in the body of the corresponding `POST <base>/Users/.search` or
 `POST <base>/Groups/.search`. `sortOrder` accepts `ascending` (the default) or
@@ -878,7 +878,8 @@ or normalization. Unassigned `externalId` values sort last ascending and first
 descending; a stored empty string sorts as a value, not as missing. Equal keys use
 ascending resource ID in both directions. Sorting applies after filtering and
 before pagination, independently of which attributes are returned. Omitting
-both parameters keeps the default ID order. Sorting does not change write
+both parameters gives the same raw UTF-8 byte order and cursor scope as
+`sortBy=id` ascending. Descending ID order has a separate cursor scope. Sorting does not change write
 uniqueness, filtering, account lookup, or authentication.
 
 Both collections return HTTP 400 for unsupported sort fields, malformed or

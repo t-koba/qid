@@ -260,7 +260,7 @@ fn adapt_postgres_migrations(migrator: &mut Migrator) {
                 .replace("DATETIME", "BIGINT")
                 .replace("CURRENT_TIMESTAMP", POSTGRES_EPOCH_DEFAULT)
                 .replace("strftime('%s', 'now')", POSTGRES_EPOCH_DEFAULT)
-                .replace("substr(external_id, 1, 128) COLLATE BINARY", "substr(external_id, 1, 128) COLLATE \"C\"")
+                .replace("COLLATE BINARY", "COLLATE \"C\"")
                 .replace(
                     "LOWER(hostname) FROM custom_domains\n    GROUP BY LOWER(hostname) HAVING",
                     "LOWER(hostname COLLATE \"C\") FROM custom_domains\n    GROUP BY LOWER(hostname COLLATE \"C\") HAVING",

@@ -715,6 +715,11 @@ impl SqlRepository {
         }
     }
 
+    fn scim_id_order(&self, descending: bool) -> String {
+        let direction = if descending { "DESC" } else { "ASC" };
+        format!("id COLLATE {} {direction}", self.scim_id_collation())
+    }
+
     fn scim_string_order(&self, column: &str, descending: bool, nullable: bool) -> String {
         let direction = match (descending, nullable) {
             (false, false) => "ASC",
@@ -722,7 +727,6 @@ impl SqlRepository {
             (true, false) => "DESC",
             (true, true) => "DESC NULLS FIRST",
         };
-        let id_collation = self.scim_id_collation();
         let prefix = format!("substr({column}, 1, 128)");
         // SQLite substr on an empty blob returns NULL. Use the empty key
         // itself in that case so only an unassigned external ID sorts as NULL.
@@ -731,7 +735,10 @@ impl SqlRepository {
         } else {
             prefix
         };
-        format!("{prefix} {direction}, {column} {direction}, id COLLATE {id_collation} ASC")
+        format!(
+            "{prefix} {direction}, {column} {direction}, {}",
+            self.scim_id_order(false)
+        )
     }
 
     async fn scim_page<Row, T>(
@@ -1646,9 +1653,10 @@ impl ScimRepository for SqlRepository {
         offset: usize,
         limit: usize,
     ) -> QidResult<Vec<ScimUser>> {
-        let rows: Vec<ScimUserRow> = sqlx::query_as(
-            "SELECT * FROM scim_users WHERE realm_id = $1 ORDER BY id ASC LIMIT $2 OFFSET $3",
-        )
+        let rows: Vec<ScimUserRow> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM scim_users WHERE realm_id = $1 ORDER BY {} LIMIT $2 OFFSET $3",
+            self.scim_id_order(false)
+        )))
         .bind(realm_id.as_str())
         .bind(page_bound(limit))
         .bind(page_bound(offset))
@@ -1667,7 +1675,8 @@ impl ScimRepository for SqlRepository {
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimUser>)> {
         let order = match sort {
-            ScimUserSort::Id => "id ASC".into(),
+            ScimUserSort::Id => self.scim_id_order(false),
+            ScimUserSort::IdDescending => self.scim_id_order(true),
             ScimUserSort::UserNameAscending | ScimUserSort::UserNameDescending => self
                 .scim_string_order(
                     "user_name_sort_key",
@@ -1781,9 +1790,10 @@ impl ScimRepository for SqlRepository {
         offset: usize,
         limit: usize,
     ) -> QidResult<Vec<ScimGroup>> {
-        let rows: Vec<ScimGroupRow> = sqlx::query_as(
-            "SELECT * FROM scim_groups WHERE realm_id = $1 ORDER BY id ASC LIMIT $2 OFFSET $3",
-        )
+        let rows: Vec<ScimGroupRow> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM scim_groups WHERE realm_id = $1 ORDER BY {} LIMIT $2 OFFSET $3",
+            self.scim_id_order(false)
+        )))
         .bind(realm_id.as_str())
         .bind(page_bound(limit))
         .bind(page_bound(offset))
@@ -1802,7 +1812,8 @@ impl ScimRepository for SqlRepository {
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimGroup>)> {
         let order = match sort {
-            ScimGroupSort::Id => "id ASC".into(),
+            ScimGroupSort::Id => self.scim_id_order(false),
+            ScimGroupSort::IdDescending => self.scim_id_order(true),
             ScimGroupSort::DisplayName { descending } => {
                 self.scim_string_order("display_name_sort_key", descending, false)
             }

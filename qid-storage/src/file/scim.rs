@@ -184,9 +184,21 @@ impl<T: IndexedScimRow> ScimRows<T> {
         })
     }
 
+    fn ordered_ids(ids: &BTreeSet<String>, descending: bool) -> impl Iterator<Item = &String> {
+        let mut iter = ids.iter();
+        std::iter::from_fn(move || {
+            if descending {
+                iter.next_back()
+            } else {
+                iter.next()
+            }
+        })
+    }
+
     fn posting_page(
         &self,
         ids: Option<&BTreeSet<String>>,
+        descending: bool,
         offset: usize,
         limit: usize,
     ) -> (usize, Vec<T>)
@@ -202,7 +214,7 @@ impl<T: IndexedScimRow> ScimRows<T> {
         }
         (
             ids.len(),
-            ids.iter()
+            Self::ordered_ids(ids, descending)
                 .skip(offset)
                 .take(limit)
                 .map(|id| self.rows[id].clone())
@@ -210,11 +222,11 @@ impl<T: IndexedScimRow> ScimRows<T> {
         )
     }
 
-    fn realm_rows(&self, realm: &str) -> impl Iterator<Item = &T> {
+    fn realm_rows(&self, realm: &str, descending: bool) -> impl Iterator<Item = &T> {
         self.by_realm_ids
             .get(realm)
             .into_iter()
-            .flatten()
+            .flat_map(move |ids| Self::ordered_ids(ids, descending))
             .map(|id| &self.rows[id])
     }
 
@@ -292,7 +304,7 @@ impl<T: IndexedScimRow> ScimRows<T> {
     where
         T: Clone,
     {
-        self.posting_page(self.by_realm_ids.get(realm), offset, limit)
+        self.posting_page(self.by_realm_ids.get(realm), false, offset, limit)
     }
 }
 
@@ -917,12 +929,17 @@ impl ScimRepository for FileRepository {
             })
         };
         let (field, descending) = match sort {
-            ScimUserSort::Id => {
-                if let Some(ScimListFilter::Atom((ScimUserFilter::EmailValue(_), ids))) = &filter {
-                    return Ok(users.posting_page(*ids, offset, limit));
-                }
-                let rows = users.realm_rows(realm_id.as_str());
-                return Ok(filtered_page(rows.filter(matches), offset, limit));
+            ScimUserSort::Id | ScimUserSort::IdDescending => {
+                let descending = matches!(sort, ScimUserSort::IdDescending);
+                let ids = match &filter {
+                    None => users.by_realm_ids.get(realm_id.as_str()),
+                    Some(ScimListFilter::Atom((ScimUserFilter::EmailValue(_), ids))) => *ids,
+                    Some(_) => {
+                        let rows = users.realm_rows(realm_id.as_str(), descending);
+                        return Ok(filtered_page(rows.filter(matches), offset, limit));
+                    }
+                };
+                return Ok(users.posting_page(ids, descending, offset, limit));
             }
             ScimUserSort::UserNameAscending => (IndexField::Name, false),
             ScimUserSort::UserNameDescending => (IndexField::Name, true),
@@ -1038,16 +1055,17 @@ impl ScimRepository for FileRepository {
             })
         };
         let (field, descending) = match sort {
-            ScimGroupSort::Id => {
-                if let Some(ScimListFilter::Atom((ScimGroupFilter::MemberValue(_), ids))) = &filters
-                {
-                    return Ok(groups.posting_page(*ids, offset, limit));
-                }
-                return Ok(filtered_page(
-                    groups.realm_rows(realm_id.as_str()).filter(matches),
-                    offset,
-                    limit,
-                ));
+            ScimGroupSort::Id | ScimGroupSort::IdDescending => {
+                let descending = matches!(sort, ScimGroupSort::IdDescending);
+                let ids = match &filters {
+                    None => groups.by_realm_ids.get(realm_id.as_str()),
+                    Some(ScimListFilter::Atom((ScimGroupFilter::MemberValue(_), ids))) => *ids,
+                    Some(_) => {
+                        let rows = groups.realm_rows(realm_id.as_str(), descending);
+                        return Ok(filtered_page(rows.filter(matches), offset, limit));
+                    }
+                };
+                return Ok(groups.posting_page(ids, descending, offset, limit));
             }
             ScimGroupSort::DisplayName { descending } => (IndexField::Name, descending),
             ScimGroupSort::ExternalId { descending } => (IndexField::ExternalId, descending),

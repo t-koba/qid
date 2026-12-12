@@ -1096,12 +1096,19 @@ async fn postgres_scim_filtered_pages_follow_field_comparison_rules() {
         users[0].custom_attributes["urn:example:profile"]["badge"],
         7
     );
-    for (descending, expected) in [
-        (false, ["a", "b", "no-match"]),
-        (true, ["no-match", "a", "b"]),
+    for (sort, expected) in [
+        (ScimUserSort::IdDescending, ["no-match", "b", "a"]),
+        (
+            ScimUserSort::ExternalId { descending: false },
+            ["a", "b", "no-match"],
+        ),
+        (
+            ScimUserSort::ExternalId { descending: true },
+            ["no-match", "a", "b"],
+        ),
     ] {
         let (total, page) = repo
-            .query_scim_users(&realm, None, ScimUserSort::ExternalId { descending }, 0, 3)
+            .query_scim_users(&realm, None, sort, 0, 3)
             .await
             .unwrap();
         assert_eq!(total, 3);
@@ -1618,6 +1625,7 @@ async fn postgres_scim_filtered_pages_follow_field_comparison_rules() {
     );
 
     for (sort, expected) in [
+        (ScimGroupSort::IdDescending, ["no-match", "b", "a"]),
         (
             ScimGroupSort::DisplayName { descending: true },
             ["b", "a", "no-match"],

@@ -175,7 +175,7 @@ pub(super) struct RootSort {
 impl SortQuery {
     pub(super) fn user_sort(&self) -> QidResult<ListSort<ScimUserSort>> {
         self.parse(
-            ScimUserSort::Id,
+            (ScimUserSort::Id, ScimUserSort::IdDescending),
             &[
                 ("userName", |descending| {
                     if descending {
@@ -189,13 +189,13 @@ impl SortQuery {
                 }),
             ],
             super::CORE_USER_SCHEMA,
-            "User sortBy must be userName or externalId",
+            "User sortBy must be id, userName or externalId",
         )
     }
 
     pub(super) fn group_sort(&self) -> QidResult<ListSort<ScimGroupSort>> {
         self.parse(
-            ScimGroupSort::Id,
+            (ScimGroupSort::Id, ScimGroupSort::IdDescending),
             &[
                 ("displayName", |descending| ScimGroupSort::DisplayName {
                     descending,
@@ -205,7 +205,7 @@ impl SortQuery {
                 }),
             ],
             super::schemas::CORE_GROUP_SCHEMA,
-            "Group sortBy must be displayName or externalId",
+            "Group sortBy must be id, displayName or externalId",
         )
     }
 
@@ -243,7 +243,7 @@ impl SortQuery {
 
     fn parse<T>(
         &self,
-        default: T,
+        (default, id_descending): (T, T),
         fields: &[SortField<T>],
         schema: &str,
         unsupported_field: &str,
@@ -271,17 +271,23 @@ impl SortQuery {
             });
         };
         let field = super::patch_path::qualified_attribute(field, schema).unwrap_or(field);
-        let Some(&(field, order)) = fields
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(field))
-        else {
-            return Err(bad_request(unsupported_field));
-        };
         let (direction, descending) = match self.sort_order.as_deref() {
             None => ("ascending", false),
             Some(order) if order.eq_ignore_ascii_case("ascending") => ("ascending", false),
             Some(order) if order.eq_ignore_ascii_case("descending") => ("descending", true),
             Some(_) => return Err(bad_request("sortOrder must be ascending or descending")),
+        };
+        if field.eq_ignore_ascii_case("id") {
+            return Ok(ListSort {
+                order: if descending { id_descending } else { default },
+                scope: descending.then_some(["id", direction]),
+            });
+        }
+        let Some(&(field, order)) = fields
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(field))
+        else {
+            return Err(bad_request(unsupported_field));
         };
         Ok(ListSort {
             order: order(descending),

@@ -14,7 +14,7 @@ fn scim_resource_id_batch_uses_portable_positional_placeholders() {
 }
 
 #[tokio::test]
-async fn scim_aux_page_indexes_match_realm_and_id_order() {
+async fn scim_page_indexes_match_realm_and_id_order() {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -32,35 +32,40 @@ async fn scim_aux_page_indexes_match_realm_and_id_order() {
     MIGRATOR.run(&pool).await.unwrap();
 
     for (table, index, old_index) in [
+        ("scim_users", "idx_scim_users_realm_id_sort", None),
+        ("scim_groups", "idx_scim_groups_realm_id_sort", None),
         (
             "scim_devices",
             "idx_scim_devices_realm_id_sort",
-            "idx_scim_devices_realm",
+            Some("idx_scim_devices_realm"),
         ),
         (
             "scim_event_subscriptions",
             "idx_scim_event_subscriptions_realm_id_sort",
-            "idx_scim_event_subscriptions_realm",
+            Some("idx_scim_event_subscriptions_realm"),
         ),
     ] {
-        let plan = sqlx::query_as::<_, (i64, i64, i64, String)>(AssertSqlSafe(format!(
-            "EXPLAIN QUERY PLAN SELECT * FROM {table} WHERE realm_id = ? ORDER BY id ASC LIMIT ? OFFSET ?"
-        )))
-        .bind("realm")
-        .bind(1_i64)
-        .bind(0_i64)
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        assert!(
-            plan.iter().any(|(_, _, _, detail)| detail.contains(index)),
-            "{table}: {plan:?}"
-        );
-        assert!(
-            plan.iter()
-                .all(|(_, _, _, detail)| !detail.contains("USE TEMP B-TREE FOR ORDER BY")),
-            "{table}: {plan:?}"
-        );
+        for order in ["id ASC", "id COLLATE BINARY DESC"] {
+            let plan = sqlx::query_as::<_, (i64, i64, i64, String)>(AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN SELECT * FROM {table} WHERE realm_id = ? ORDER BY {order} LIMIT ? OFFSET ?"
+            )))
+            .bind("realm")
+            .bind(1_i64)
+            .bind(0_i64)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert!(
+                plan.iter().any(|(_, _, _, detail)| detail.contains(index)),
+                "{table}: {plan:?}"
+            );
+            assert!(
+                plan.iter()
+                    .all(|(_, _, _, detail)| !detail.contains("USE TEMP B-TREE FOR ORDER BY")),
+                "{table}: {plan:?}"
+            );
+        }
+        let Some(old_index) = old_index else { continue };
         let old_index_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?",
         )

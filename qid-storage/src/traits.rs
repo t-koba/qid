@@ -517,6 +517,7 @@ impl<T> ScimListFilter<T> {
 #[derive(Clone, Copy)]
 pub enum ScimUserSort {
     Id,
+    IdDescending,
     UserNameAscending,
     UserNameDescending,
     ExternalId { descending: bool },
@@ -527,6 +528,7 @@ pub enum ScimUserSort {
 #[derive(Clone, Copy)]
 pub enum ScimGroupSort {
     Id,
+    IdDescending,
     DisplayName { descending: bool },
     ExternalId { descending: bool },
 }

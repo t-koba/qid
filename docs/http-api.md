@@ -1012,13 +1012,13 @@ attributes, not `active`:
 | `/Users` | `userName`, `externalId`, `active`, and `enterprise.{department,employeeNumber,costCenter,organization,division}`. The Enterprise fields also accept the `urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:` prefix in place of `enterprise.`. |
 | `/Groups` | `displayName`, `externalId`. |
 
-User lists also accept `emails.value eq "address@example.com"`, and Group
-lists accept `members.value eq "member-id"`. A resource matches if at least
-one stored email or member, respectively, has a string `value` equal to the
-quoted literal under Unicode canonical caseless matching (`caseExact: false`).
-A resource without a matching string value does not match. These paths support
-`eq` only and can be combined with other predicates in either GET or Search.
-Email values in writes and responses are unchanged.
+User lists accept `eq`, `pr`, `co`, `sw`, and `ew` on `emails.value`.
+For example, `emails.value ew "@example.com"` matches a user once if any
+stored string `value` has that suffix, including a non-primary address.
+`emails.value pr` requires at least one non-empty string value. Group lists
+accept only `eq` on `members.value`, for example `members.value eq "member-id"`.
+Both paths use Unicode canonical caseless matching and can be combined with
+other predicates in GET and Search. Neither supports `ne` or bracket selectors.
 
 With `pr`, a string is present only if it is non-empty; missing and null
 optional strings do not match. The required `userName` and `displayName` are

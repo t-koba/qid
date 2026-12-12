@@ -543,6 +543,7 @@ pub enum ScimUserFilter {
     ExternalIdNotEqual(String),
     ActiveNotEqual(bool),
     EnterpriseNotEqual(ScimEnterpriseAttribute, String),
+    EmailValueSubstring(ScimSubstring, String),
     UserNameSubstring(ScimSubstring, String),
     ExternalIdSubstring(ScimSubstring, String),
     EnterpriseSubstring(ScimEnterpriseAttribute, ScimSubstring, String),
@@ -558,6 +559,7 @@ pub enum ScimUserFilter {
 
 #[derive(Debug, Clone, Copy)]
 pub enum ScimUserAttribute {
+    EmailValue,
     UserName,
     ExternalId,
     Active,

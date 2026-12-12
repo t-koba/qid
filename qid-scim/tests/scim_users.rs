@@ -11231,12 +11231,17 @@ async fn assert_user_email_filters(app: &Router, repo: &impl Repository) {
             "Alpha",
             json!([{"value":"massecafe\u{301}@example.test"}]),
         ),
-        ("c", "corp", "Empty", json!([])),
+        (
+            "c",
+            "corp",
+            "Empty",
+            json!([{}, {"value":null}, {"value":42}, {"value":""}]),
+        ),
         (
             "d",
             "corp",
             "Distinct",
-            json!([{"type":"work"}, {"value":"MaßeCafe@example.test"}]),
+            json!([{"type":"work"}, {"value":"MaßeCafe@example.test"}, {"value":"%_\0Tail"}]),
         ),
         (
             "e",
@@ -11268,7 +11273,17 @@ async fn assert_user_email_filters(app: &Router, repo: &impl Repository) {
             &["a", "b"][..],
         ),
         (r#"emails.value eq "alias@example.test""#, &["a"][..]),
-        (r#"emails.value eq """#, &[][..]),
+        (r#"emails.value eq """#, &["c"][..]),
+        ("Emails.VALUE PR", &["a", "b", "d"][..]),
+        (r#"emails.value co """#, &["a", "b", "d"][..]),
+        (r#"emails.value sw "MASSECAFE\u0301""#, &["a", "b"][..]),
+        (r#"emails.value ew "CAFÉ@example.test""#, &["a", "b"][..]),
+        (r#"emails.value co "%_\u0000t""#, &["d"][..]),
+        (
+            r#"emails.value co "%_" and not (emails.value sw "alias")"#,
+            &["d"][..],
+        ),
+        ("emails.value co true", &[][..]),
         (r#"emails.value eq "Café@example.test""#, &[][..]),
         ("emails.value eq true", &[][..]),
         (
@@ -11287,22 +11302,25 @@ async fn assert_user_email_filters(app: &Router, repo: &impl Repository) {
         assert_eq!(search.status(), StatusCode::OK);
         assert_eq!(response_json(search).await, get, "{filter}");
     }
+    let filter = r#"emails.value co "SSECafé""#;
     let uri = list_filter_uri(
         "Users",
-        EMAIL_FILTER,
+        filter,
         "&sortBy=userName&startIndex=2&count=1&attributes=id",
     );
     let get = get_json(app, &uri, None).await;
     assert_sorted_page(&get, 2, 2, &["a"]);
     let search = post_search(app, "Users/.search?realm=corp", json!({
-        "schemas":[SEARCH_SCHEMA], "filter":EMAIL_FILTER, "sortBy":"userName", "startIndex":2, "count":1, "attributes":["id"],
+        "schemas":[SEARCH_SCHEMA], "filter":filter, "sortBy":"userName", "startIndex":2, "count":1, "attributes":["id"],
     }).to_string()).await;
     assert_eq!(search.status(), StatusCode::OK);
     assert_eq!(response_json(search).await, get);
     for filter in [
-        "emails.value pr",
+        "emails.value pr true",
         r#"emails.value ne "a""#,
-        r#"emails.value co "a""#,
+        "emails.value co unquoted",
+        r#"emails.value sw "unterminated"#,
+        r#"emails[type eq "work"].value ew "a""#,
     ] {
         let get = app
             .clone()

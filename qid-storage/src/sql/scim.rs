@@ -319,8 +319,11 @@ impl ComplexValueIndex {
 
     fn predicate(&self, value: &str, args: &mut FilterArguments) -> String {
         let param = args.push(FilterValue::Bytes(caseless_equality_key(value)));
+        self.matching_ids(self.matches_key(param))
+    }
+
+    fn matching_ids(&self, matches: String) -> String {
         let Self { table, id, .. } = self;
-        let matches = self.matches_key(param);
         format!("id IN (SELECT {id} FROM {table} WHERE realm_id = $1 AND {matches})")
     }
 
@@ -1097,6 +1100,15 @@ impl SqlRepository {
             ScimUserFilter::EnterpriseNotEqual(attribute, value) => {
                 caseless_predicate(enterprise_key_column(*attribute), value, false, args)
             }
+            ScimUserFilter::EmailValueSubstring(op, value) => {
+                let index = ComplexValueIndex::EMAILS;
+                index.matching_ids(self.scim_substring_predicate(
+                    index.key,
+                    *op,
+                    &string_key(false, value),
+                    args,
+                ))
+            }
             ScimUserFilter::UserNameSubstring(op, value) => self.scim_substring_predicate(
                 "user_name_filter_key",
                 *op,
@@ -1117,6 +1129,10 @@ impl SqlRepository {
                     args,
                 ),
             ScimUserFilter::Present(attribute) => match attribute {
+                ScimUserAttribute::EmailValue => {
+                    let index = ComplexValueIndex::EMAILS;
+                    index.matching_ids(format!("length({}) > 0", index.key))
+                }
                 ScimUserAttribute::UserName => "octet_length(user_name) > 0".into(),
                 ScimUserAttribute::ExternalId => "octet_length(external_id) > 0".into(),
                 ScimUserAttribute::Active => "active IS NOT NULL".into(),

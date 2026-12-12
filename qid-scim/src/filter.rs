@@ -300,7 +300,6 @@ fn unescape_filter_value(value: &str) -> QidResult<String> {
 
 enum UserField<'a> {
     BuiltIn(ScimUserAttribute),
-    EmailValue,
     Custom(
         &'a CustomScimSchemaConfig,
         &'a CustomScimAttributeConfig,
@@ -312,6 +311,8 @@ fn user_attribute(attribute: &str) -> Option<ScimUserAttribute> {
     use ScimEnterpriseAttribute::*;
     Some(if attribute.eq_ignore_ascii_case("userName") {
         ScimUserAttribute::UserName
+    } else if attribute.eq_ignore_ascii_case("emails.value") {
+        ScimUserAttribute::EmailValue
     } else if attribute.eq_ignore_ascii_case("externalId") {
         ScimUserAttribute::ExternalId
     } else if attribute.eq_ignore_ascii_case("active") {
@@ -490,9 +491,6 @@ fn user_field<'a>(schemas: &'a Schemas, path: &str) -> Option<UserField<'a>> {
     if let Some(field) = user_attribute(path) {
         return Some(UserField::BuiltIn(field));
     }
-    if path.eq_ignore_ascii_case("emails.value") {
-        return Some(UserField::EmailValue);
-    }
     let (schema, attr) = filter_attribute(schemas, path)?;
     let kind = match attr.r#type.as_str() {
         "string" if !attr.case_exact => CaselessString,
@@ -517,9 +515,6 @@ fn parse_user_predicate(filter: &str, schemas: &Schemas) -> QidResult<Option<Sci
     };
     let field = match field {
         UserField::BuiltIn(field) => field,
-        UserField::EmailValue => {
-            return list_string_equality(comparison, ScimUserFilter::EmailValue);
-        }
         UserField::Custom(schema, attr, kind) => {
             let Some((comparison, literal)) = comparison else {
                 return Ok(Some(ScimUserFilter::Custom {
@@ -580,11 +575,16 @@ fn parse_user_predicate(filter: &str, schemas: &Schemas) -> QidResult<Option<Sci
         return Ok(Some(ScimUserFilter::Present(field)));
     };
     if matches!(comparison, Comparison::Range(_))
+        || (matches!(field, EmailValue) && comparison == Comparison::Ne)
         || (matches!(field, Active) && matches!(comparison, Comparison::Substring(_)))
     {
         return Err(comparison.unsupported());
     }
     Ok(match (field, comparison, parse_eq_filter_value(literal)?) {
+        (EmailValue, Comparison::Eq, String(value)) => Some(ScimUserFilter::EmailValue(value)),
+        (EmailValue, Comparison::Substring(op), String(value)) => {
+            Some(ScimUserFilter::EmailValueSubstring(op, value))
+        }
         (UserName, Comparison::Eq, String(value)) => Some(ScimUserFilter::UserName(value)),
         (UserName, Comparison::Ne, String(value)) => Some(ScimUserFilter::UserNameNotEqual(value)),
         (ExternalId, Comparison::Eq, String(value)) => Some(ScimUserFilter::ExternalId(value)),
@@ -609,26 +609,6 @@ fn parse_user_predicate(filter: &str, schemas: &Schemas) -> QidResult<Option<Sci
             Some(ScimUserFilter::EnterpriseSubstring(field, op, value))
         }
         _ => None,
-    })
-}
-
-// Multi-valued subattributes here support only equality, not scalar operators.
-fn list_string_equality<T>(
-    comparison: Option<(Comparison, &str)>,
-    atom: impl FnOnce(String) -> T,
-) -> QidResult<Option<T>> {
-    let literal = match comparison {
-        Some((Comparison::Eq, literal)) => literal,
-        Some((comparison, _)) => return Err(comparison.unsupported()),
-        None => {
-            return Err(QidError::BadRequest {
-                message: "unsupported SCIM filter operator: pr".into(),
-            });
-        }
-    };
-    Ok(match parse_eq_filter_value(literal)? {
-        EqFilterValue::String(value) => Some(atom(value)),
-        EqFilterValue::Bool(_) => None,
     })
 }
 
@@ -659,7 +639,13 @@ fn parse_group_predicate(filter: &str) -> QidResult<Option<ScimGroupFilter>> {
         }
     })?;
     let Some(field) = field else {
-        return list_string_equality(Some((comparison, literal)), ScimGroupFilter::MemberValue);
+        if comparison != Comparison::Eq {
+            return Err(comparison.unsupported());
+        }
+        return Ok(match parse_eq_filter_value(literal)? {
+            EqFilterValue::String(value) => Some(ScimGroupFilter::MemberValue(value)),
+            EqFilterValue::Bool(_) => None,
+        });
     };
     if matches!(comparison, Comparison::Range(_)) {
         return Err(comparison.unsupported());

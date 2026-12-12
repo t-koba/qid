@@ -1067,9 +1067,22 @@ async fn postgres_scim_filtered_pages_follow_field_comparison_rules() {
     }
     let email = |value: &str| ScimListFilter::Atom(ScimUserFilter::EmailValue(value.into()));
     let folded_email = email("MASSECAFE\u{301}\0@EXAMPLE.TEST");
-    for (filter, offset, expected_total, expected_id) in
-        [(&folded_email, 1, 2, "b"), (&email(""), 0, 1, "no-match")]
-    {
+    let substring = |op, value: &str| {
+        ScimListFilter::Atom(ScimUserFilter::EmailValueSubstring(op, value.into()))
+    };
+    for (filter, offset, expected_total, expected_id) in [
+        (&folded_email, 1, 2, "b"),
+        (&email(""), 0, 1, "no-match"),
+        (
+            &ScimListFilter::Atom(ScimUserFilter::Present(ScimUserAttribute::EmailValue)),
+            0,
+            2,
+            "a",
+        ),
+        (&substring(Contains, "CAFÉ\0@"), 0, 2, "a"),
+        (&substring(StartsWith, "MASSE"), 1, 2, "b"),
+        (&substring(EndsWith, "@EXAMPLE.TEST"), 1, 2, "b"),
+    ] {
         let (total, page) = repo
             .list_filtered_scim_users(&realm, filter, offset, 1)
             .await

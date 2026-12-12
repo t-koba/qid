@@ -859,6 +859,8 @@ impl ScimRepository for FileRepository {
                 ScimUserFilter::EnterpriseNotEqual(attribute, value) => {
                     matches_caseless(enterprise(attribute), value, false)
                 }
+                ScimUserFilter::EmailValueSubstring(op, value) => complex_values(&u.emails_json)
+                    .any(|email| op.matches(Some(email), false, value)),
                 ScimUserFilter::UserNameSubstring(op, value) => {
                     op.matches(Some(&u.user_name), false, value)
                 }
@@ -869,6 +871,9 @@ impl ScimRepository for FileRepository {
                     op.matches(enterprise(attribute), false, value)
                 }
                 ScimUserFilter::Present(attribute) => match attribute {
+                    ScimUserAttribute::EmailValue => {
+                        complex_values(&u.emails_json).any(|email| !email.is_empty())
+                    }
                     ScimUserAttribute::UserName => !u.user_name.is_empty(),
                     ScimUserAttribute::ExternalId => {
                         u.external_id.as_ref().is_some_and(|id| !id.is_empty())
@@ -895,7 +900,13 @@ impl ScimRepository for FileRepository {
                 if let Some(ScimListFilter::Atom((ScimUserFilter::EmailValue(_), ids))) = &filter {
                     return Ok(users.posting_page(*ids, offset, limit));
                 }
-                return Ok(filtered_page(users.values().filter(matches), offset, limit));
+                let rows = users
+                    .by_realm_ids
+                    .get(realm_id.as_str())
+                    .into_iter()
+                    .flatten()
+                    .map(|id| &users.rows[id]);
+                return Ok(filtered_page(rows.filter(matches), offset, limit));
             }
             ScimUserSort::UserNameAscending => (IndexField::Name, false),
             ScimUserSort::UserNameDescending => (IndexField::Name, true),

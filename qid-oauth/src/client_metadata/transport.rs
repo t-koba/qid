@@ -46,7 +46,7 @@ impl MetadataSource<'_> {
         validate_public_code_client(requested_id, actual.as_str(), &body)
     }
 
-    fn request(&self, id: &str) -> Result<reqwest::RequestBuilder, MetadataError> {
+    pub(super) fn request(&self, id: &str) -> Result<reqwest::RequestBuilder, MetadataError> {
         if id != self.client_id {
             return Err(Invalid);
         }

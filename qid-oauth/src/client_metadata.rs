@@ -5,8 +5,8 @@
 //! a client or enables an endpoint.
 
 mod resolver;
-#[cfg(test)]
-pub(crate) use resolver::DOCUMENT;
+#[cfg(any(test, feature = "test-utils"))]
+pub use resolver::with_document;
 pub use resolver::{CODE_PREFIX, ResolutionError, resolve, supported};
 mod transport;
 pub use transport::MetadataSource;

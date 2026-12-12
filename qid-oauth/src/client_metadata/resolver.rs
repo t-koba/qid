@@ -61,7 +61,7 @@ pub async fn resolve<R: Repository>(
         return Err(MetadataError::Invalid.into());
     }
     let source = MetadataSource::from(policy);
-    let doc = fetch(&source, id).await?;
+    let doc = fetch(state, &source, id).await?;
     Ok(Some(Client {
         id: id.into(),
         realm_id: realm.id.clone(),
@@ -89,16 +89,50 @@ pub async fn resolve<R: Repository>(
     }))
 }
 
-#[cfg(test)]
-tokio::task_local! {pub(crate) static DOCUMENT: Result<&'static [u8],MetadataError>;}
+#[cfg(any(test, feature = "test-utils"))]
+tokio::task_local! {
+    static DOCUMENT: Fixture;
+}
 
-async fn fetch(
+#[cfg(any(test, feature = "test-utils"))]
+struct Fixture {
+    state: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    id: &'static str,
+    body: Result<&'static [u8], MetadataError>,
+}
+
+/// Substitute only the transport result for one test state and client while
+/// polling this future. Other routers and spawned tasks never inherit it.
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn with_document<R: Repository, F: Future>(
+    state: std::sync::Arc<SharedState<R>>,
+    id: &'static str,
+    body: Result<&'static [u8], MetadataError>,
+    future: F,
+) -> F::Output {
+    DOCUMENT.scope(Fixture { state, id, body }, future).await
+}
+
+async fn fetch<R: Repository>(
+    _state: &SharedState<R>,
     source: &MetadataSource<'_>,
     id: &str,
 ) -> Result<super::PublicCodeClient, MetadataError> {
-    #[cfg(test)]
-    if let Ok(body) = DOCUMENT.try_with(|body| *body) {
-        return super::validate_public_code_client(id, source.client_id, body?);
+    #[cfg(any(test, feature = "test-utils"))]
+    if let Ok(Some(result)) = DOCUMENT.try_with(|fixture| {
+        let owner = fixture.state.downcast_ref::<SharedState<R>>()?;
+        std::ptr::eq(owner, _state).then_some((fixture.id, fixture.body))
+    }) {
+        let (key, body) = result;
+        let body = body?;
+        let request = source
+            .request(id)?
+            .build()
+            .map_err(|_| MetadataError::Invalid)?;
+        if key != id || body.len() > source.max_bytes {
+            return Err(MetadataError::Invalid);
+        }
+        return super::validate_public_code_client(id, request.url().as_str(), body);
     }
     source.fetch(id).await
 }

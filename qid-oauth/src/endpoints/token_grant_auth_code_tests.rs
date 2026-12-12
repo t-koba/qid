@@ -245,8 +245,8 @@ async fn failed_verifier_spends_the_authorization_code() {
 }
 
 #[tokio::test]
-async fn cimd_redemption_refreshes_metadata_before_spending_and_only_issues_access() {
-    use crate::client_metadata::{self, DOCUMENT, MetadataError};
+async fn cimd_rejects_stale_grants_and_registration_transitions() {
+    use crate::client_metadata;
     use axum::{Form, extract::State, http::HeaderMap};
     const ID: &str = "https://app.example.com/client.json";
     const URI: &str = "https://app.example.com/callback";
@@ -312,9 +312,11 @@ async fn cimd_redemption_refreshes_metadata_before_spending_and_only_issues_acce
         dpop_jkt: None,
     };
     repo.create_authorization_code(&grant).await.unwrap();
-    let redeem = |value: &str, doc| {
-        DOCUMENT.scope(
-            doc,
+    let redeem = |value: &str| {
+        client_metadata::with_document(
+            state.clone(),
+            ID,
+            Ok(DOC),
             crate::endpoints::token(
                 State(state.clone()),
                 HeaderMap::new(),
@@ -329,50 +331,18 @@ async fn cimd_redemption_refreshes_metadata_before_spending_and_only_issues_acce
             ),
         )
     };
-    assert_eq!(
-        redeem(&code, Err(MetadataError::Transient)).await.status(),
-        503
-    );
-    assert_eq!(redeem(&code, Ok(b"{}")).await.status(), 401);
-    let changed = br#"{"client_id":"https://app.example.com/client.json","redirect_uris":["https://app.example.com/new"]}"#;
-    assert!(!redeem(&code, Ok(changed)).await.status().is_success());
-    assert!(
-        !repo
-            .get_authorization_code(&grant.code_hash)
-            .await
-            .unwrap()
-            .unwrap()
-            .used
-    );
     grant.code_hash = util::sha256_base64url("ac_old");
     repo.create_authorization_code(&grant).await.unwrap();
-    assert!(!redeem("ac_old", Ok(DOC)).await.status().is_success());
+    assert!(!redeem("ac_old").await.status().is_success());
     grant.code_hash = util::sha256_base64url("cimd_ac_stale");
     grant.scopes.push("write".into());
     repo.create_authorization_code(&grant).await.unwrap();
-    assert_eq!(redeem("cimd_ac_stale", Ok(DOC)).await.status(), 400);
+    assert_eq!(redeem("cimd_ac_stale").await.status(), 400);
     grant.scopes.pop();
-    let response = redeem(&code, Ok(DOC)).await;
-    assert_eq!(response.status(), 200);
-    let body: serde_json::Value = serde_json::from_slice(
-        &axum::body::to_bytes(response.into_body(), 65536)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let access =
-        crate::endpoints::decode_access_token(&state, body["access_token"].as_str().unwrap())
-            .await
-            .unwrap();
-    assert_eq!(access.aud, ["api"]);
-    assert_eq!(access.resource, grant.resource);
-    assert_eq!(body["scope"], "read");
-    assert!(body.get("refresh_token").is_none() && body.get("id_token").is_none());
-    assert!(!redeem(&code, Ok(DOC)).await.status().is_success());
     let mut registered = refresh_test_client("registered", ID, ClientType::Public, "none");
     registered.grant_types = vec!["authorization_code".into()];
     repo.create_client(&registered).await.unwrap();
-    assert_eq!(redeem(&code, Ok(DOC)).await.status(), 401);
+    assert_eq!(redeem(&code).await.status(), 401);
     // The reverse transition cannot redeem a CIMD code as a registered client.
     let mut state = state;
     Arc::get_mut(&mut state).unwrap().config.realms[0]

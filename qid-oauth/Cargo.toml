@@ -13,6 +13,7 @@ rust-version.workspace = true
 [features]
 default = []
 gnap = []
+test-utils = []
 
 [dependencies]
 anyhow = { workspace = true }

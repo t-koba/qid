@@ -37,6 +37,7 @@ urlencoding = { workspace = true }
 reqwest = { workspace = true }
 
 [dev-dependencies]
+qid-oauth = { workspace = true, features = ["test-utils"] }
 p256 = { workspace = true }
 ciborium = { workspace = true }
 async-trait = { workspace = true }

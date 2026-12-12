@@ -74,8 +74,8 @@ rules still apply. Discovery failures do not redirect.
 
 Redeem with `grant_type=authorization_code`, `client_id`, `code`, the same
 `redirect_uri` and `code_verifier` (public authentication method `none`).
-Omit `audience`, `resource`, `scope` and `authorization_details`; the grant
-binds the target and permissions. qid fetches the document again and checks
+Omit `audience` and `authorization_details`. The code binds the target and
+permissions: omit `resource` and `scope` or repeat their exact values. qid fetches the document again and checks
 the current redirect and policy before spending the code. Transient discovery
 failure returns 503 `temporarily_unavailable`; invalid metadata returns 401
 `invalid_client`. Success issues only an access token, never an ID or refresh

@@ -946,5 +946,6 @@ async fn auxiliary_search_shares_collection_scope_and_locations() {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(error["scimType"], "invalidFilter");
     }
+    drop(app);
     std::fs::remove_dir_all(dir).unwrap();
 }

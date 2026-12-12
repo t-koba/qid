@@ -871,11 +871,17 @@ async fn sqlite_legacy_thumbprint_repair_lost_race_falls_back_to_fresh_lookup() 
 
 #[tokio::test]
 async fn sqlite_legacy_thumbprint_lookup_sees_concurrent_backfill() {
-    // Regression for the seq791 race: the indexed lookup misses a legacy
-    // NULL-thumbprint row, then another instance's startup backfill
-    // thumbprints it before the legacy pending page is read. Without the
-    // final indexed recheck the lookup would return `Ok(None)` though the
-    // enrollment exists.
+    // Deterministic regression guard for the final indexed recheck: the
+    // indexed lookup misses a legacy NULL-thumbprint row, ANOTHER handle's
+    // startup backfill thumbprints it, the legacy pending-page query in the
+    // SAME lookup then sees no pending row, and the final indexed recheck
+    // returns the enrollment. This replaces the earlier uncontrolled
+    // `tokio::join!` version, whose timing could let the backfill win before
+    // the initial indexed miss and therefore pass even with the recheck
+    // deleted. Interleaving is controlled through
+    // `SqlRepository::aauth_agent_enrollment_by_thumbprint_with_hook`, whose
+    // hook runs exactly between the initial indexed miss and the legacy
+    // page query.
     let dir = tempfile::tempdir().unwrap();
     let url = format!(
         "sqlite:{}",
@@ -900,26 +906,69 @@ async fn sqlite_legacy_thumbprint_lookup_sees_concurrent_backfill() {
         .bind("r").bind(ISSUER).bind(race_agent).bind("u")
         .bind(valid_jwk.to_string()).bind(10i64).bind(20i64).bind(None::<i64>)
         .execute(&mut conn).await.unwrap();
-    drop(conn);
-    for _ in 0..10 {
-        // Re-arm the pending state so every iteration races again.
-        let mut conn = sqlx::AnyConnection::connect(&url).await.unwrap();
-        sqlx::query("UPDATE aauth_agent_enrollments SET key_thumbprint = NULL, key_thumbprint_checked = 0 WHERE realm_id = $1 AND person_server_issuer = $2 AND agent_id = $3")
+    // Setup precondition: the row is pending, and nothing is indexed under
+    // the target thumbprint, so the lookup's initial indexed query misses.
+    let pending: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM aauth_agent_enrollments WHERE realm_id = $1 AND person_server_issuer = $2 AND agent_id = $3 AND key_thumbprint IS NULL AND key_thumbprint_checked = 0")
             .bind("r").bind(ISSUER).bind(race_agent)
-            .execute(&mut conn).await.unwrap();
-        drop(conn);
-        let (lookup, backfill) = tokio::join!(
-            repo.aauth_agent_enrollment_by_thumbprint(&realm, ISSUER, &thumbprint),
-            second.migrate(),
-        );
-        backfill.unwrap();
-        let found = lookup
-            .unwrap()
-            .expect("concurrent backfill must not turn a hit into a miss");
-        assert_eq!(found.agent_id, race_agent);
-        assert_eq!(found.user_id, "u");
-        assert_eq!(found.public_key_jwk, valid_jwk);
-    }
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(pending.0, 1);
+    let indexed_hit: Option<(i64,)> =
+        sqlx::query_as("SELECT 1 FROM aauth_agent_enrollments WHERE realm_id = $1 AND person_server_issuer = $2 AND key_thumbprint = $3 LIMIT 1")
+            .bind("r").bind(ISSUER).bind(&thumbprint)
+            .fetch_optional(&mut conn)
+            .await
+            .unwrap();
+    assert!(indexed_hit.is_none());
+    drop(conn);
+    let AnyRepository::Sql(repo_sql) = &repo else {
+        panic!("sqlite test requires SQL backend");
+    };
+    let found = repo_sql
+        .aauth_agent_enrollment_by_thumbprint_with_hook(&realm, ISSUER, &thumbprint, async {
+            // The hook runs after the initial indexed miss and before the
+            // legacy page query. Prove the ordering instead of assuming it:
+            // the row is still pending here ...
+            let mut conn = sqlx::AnyConnection::connect(&url).await.unwrap();
+            let still_pending: (i64,) =
+                sqlx::query_as("SELECT COUNT(*) FROM aauth_agent_enrollments WHERE realm_id = $1 AND person_server_issuer = $2 AND agent_id = $3 AND key_thumbprint IS NULL AND key_thumbprint_checked = 0")
+                    .bind("r").bind(ISSUER).bind(race_agent)
+                    .fetch_one(&mut conn)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                still_pending.0, 1,
+                "hook must run while the legacy row is still pending"
+            );
+            drop(conn);
+            // ... then ANOTHER handle backfills/thumbprints it (`migrate`
+            // also runs the thumbprint backfill) ...
+            second.migrate().await.unwrap();
+            // ... and the row is thumbprinted before the legacy page query
+            // runs, so that query sees no pending row and only the final
+            // indexed recheck can return the enrollment.
+            let mut conn = sqlx::AnyConnection::connect(&url).await.unwrap();
+            let thumbprinted: (Option<String>, i64) =
+                sqlx::query_as("SELECT key_thumbprint, key_thumbprint_checked FROM aauth_agent_enrollments WHERE agent_id = $1")
+                    .bind(race_agent)
+                    .fetch_one(&mut conn)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                thumbprinted,
+                (Some(thumbprint.clone()), 1),
+                "second handle must thumbprint the row before the legacy page is read"
+            );
+            drop(conn);
+        })
+        .await
+        .unwrap()
+        .expect("concurrent backfill must not turn a hit into a miss");
+    assert_eq!(found.agent_id, race_agent);
+    assert_eq!(found.user_id, "u");
+    assert_eq!(found.public_key_jwk, valid_jwk);
 }
 
 #[tokio::test]

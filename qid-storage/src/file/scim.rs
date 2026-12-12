@@ -276,6 +276,10 @@ impl<T: IndexedScimRow> ScimRows<T> {
             .get(&IndexKey::Value(external_id.as_bytes().to_vec()))
     }
 
+    fn realm_count(&self, realm: &str) -> usize {
+        self.by_realm_ids.get(realm).map_or(0, BTreeSet::len)
+    }
+
     fn id_page(&self, realm: &str, offset: usize, limit: usize) -> (usize, Vec<T>)
     where
         T: Clone,
@@ -916,12 +920,7 @@ impl ScimRepository for FileRepository {
     }
 
     async fn count_scim_users(&self, realm_id: &RealmId) -> QidResult<usize> {
-        let store = self.store.read().await;
-        Ok(store
-            .scim_users
-            .values()
-            .filter(|u| u.realm_id == realm_id.0)
-            .count())
+        Ok(self.store.read().await.scim_users.realm_count(&realm_id.0))
     }
 
     async fn update_scim_user(&self, user: &ScimUser) -> QidResult<()> {
@@ -1039,12 +1038,7 @@ impl ScimRepository for FileRepository {
     }
 
     async fn count_scim_groups(&self, realm_id: &RealmId) -> QidResult<usize> {
-        let store = self.store.read().await;
-        Ok(store
-            .scim_groups
-            .values()
-            .filter(|g| g.realm_id == realm_id.0)
-            .count())
+        Ok(self.store.read().await.scim_groups.realm_count(&realm_id.0))
     }
 
     async fn get_scim_group(&self, id: &str) -> QidResult<Option<ScimGroup>> {
@@ -1814,7 +1808,7 @@ mod aux_page_tests {
         let persisted = serde_json::to_value(&rows).unwrap();
         assert_eq!(persisted.as_object().unwrap().len(), 4);
         let mut restored: ScimRows<ScimUser> = serde_json::from_value(persisted).unwrap();
-        assert_eq!(restored.id_page("realm-b", 0, 10).0, 1);
+        assert_eq!(restored.realm_count("realm-b"), 1);
         assert_eq!(restored.id_page("realm-a", 1, 1).1[0].id, "u2");
 
         // Replacement removes/reinserts the ID, and deletion updates the count.
@@ -1823,9 +1817,10 @@ mod aux_page_tests {
         restored.insert_record("u2".to_owned(), replacement);
         assert_eq!(restored.id_page("realm-a", 1, 1).1[0].user_name, "renamed");
         assert_eq!(restored.remove("u1").unwrap().id, "u1");
-        assert_eq!(restored.id_page("realm-a", 0, 10).0, 2);
+        assert_eq!(restored.realm_count("realm-a"), 2);
 
         restored.delete_realm("realm-a");
+        assert_eq!(restored.realm_count("realm-a"), 0);
         assert_eq!(restored.id_page("realm-a", 0, 10), (0, Vec::new()));
         assert_eq!(restored.id_page("realm-b", 0, 10).1[0].id, "v2");
     }

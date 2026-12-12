@@ -1,7 +1,17 @@
 use async_trait::async_trait;
-use qid_core::{aauth::AgentEnrollment, identity_assurance::Attestation};
+use qid_core::{
+    aauth::{
+        AgentEnrollment, PersonTokenConsentDecision, PersonTokenConsentDecisionOutcome,
+        PersonTokenConsentGrant, PersonTokenInteraction, PersonTokenInteractionStatus,
+        consent_grant_expiry,
+    },
+    identity_assurance::Attestation,
+};
 
-use super::aauth::enrollment_key;
+use super::aauth::{
+    enrollment_key, enrollment_thumbprint, person_token_code_key, person_token_grant_key,
+    person_token_interaction_key,
+};
 use super::{audit::push_audit_event, insert::validate_new_record, *};
 
 #[async_trait]
@@ -962,6 +972,546 @@ impl CiamRepository for FileRepository {
                 .collect())
         })
         .await
+    }
+
+    async fn put_aauth_person_token_interaction(
+        &self,
+        interaction: &PersonTokenInteraction,
+    ) -> QidResult<()> {
+        interaction.validate()?;
+        if interaction.status != PersonTokenInteractionStatus::Pending {
+            return Err(QidError::BadRequest {
+                message: "aauth person token interaction must be pending".into(),
+            });
+        }
+        let interaction = interaction.clone();
+        let guard = self.save_lock.clone().lock_owned().await;
+        let mut store = self.store.clone().write_owned().await;
+        if !store.aauth_person_token_interaction_matches(&interaction) {
+            return Err(QidError::NotFound {
+                resource: "aauth person token interaction owner".into(),
+            });
+        }
+        let enrollment_key = enrollment_key(
+            &interaction.realm_id,
+            &interaction.person_server_issuer,
+            &interaction.agent_id,
+        );
+        let matches_enrollment = store
+            .aauth_agent_enrollments
+            .get(&enrollment_key)
+            .filter(|enrollment| {
+                enrollment.realm_id == interaction.realm_id
+                    && enrollment.person_server_issuer == interaction.person_server_issuer
+                    && enrollment.agent_id == interaction.agent_id
+                    && enrollment.user_id == interaction.user_id
+            })
+            .is_some_and(|enrollment| {
+                enrollment_thumbprint(enrollment).as_deref()
+                    == Some(interaction.agent_key_thumbprint.as_str())
+            });
+        if !matches_enrollment {
+            return Err(QidError::NotFound {
+                resource: "aauth person token interaction owner".into(),
+            });
+        }
+        let key = person_token_interaction_key(
+            &interaction.realm_id,
+            &interaction.person_server_issuer,
+            &interaction.id,
+        );
+        if store.aauth_person_token_interactions.contains_key(&key) {
+            return Err(QidError::Conflict {
+                message: "aauth person token interaction already exists".into(),
+            });
+        }
+        let code_key = person_token_code_key(
+            &interaction.realm_id,
+            &interaction.person_server_issuer,
+            &interaction.code_hash,
+        );
+        if store.aauth_person_token_code_index.contains_key(&code_key) {
+            return Err(QidError::Conflict {
+                message: "aauth person token interaction already exists".into(),
+            });
+        }
+        let mut superseded: Vec<(String, PersonTokenInteraction)> = Vec::new();
+        for (existing_key, existing) in &store.aauth_person_token_interactions {
+            if existing.status == PersonTokenInteractionStatus::Pending
+                && existing.realm_id == interaction.realm_id
+                && existing.person_server_issuer == interaction.person_server_issuer
+                && existing.agent_id == interaction.agent_id
+                && existing.agent_key_thumbprint == interaction.agent_key_thumbprint
+                && existing.user_id == interaction.user_id
+                && existing.resource == interaction.resource
+            {
+                let mut updated = existing.clone();
+                updated.status = PersonTokenInteractionStatus::Superseded;
+                updated.decided_at = Some(interaction.created_at);
+                superseded.push((existing_key.clone(), updated));
+            }
+        }
+        let mut changes: Vec<(String, Option<PersonTokenInteraction>)> = superseded
+            .into_iter()
+            .map(|(key, updated)| (key, Some(updated)))
+            .collect();
+        changes.push((key, Some(interaction)));
+        let (caller, _alive) = tokio::sync::oneshot::channel::<()>();
+        let repo = self.clone();
+        tokio::spawn(async move {
+            let mut previous: Vec<(String, Option<PersonTokenInteraction>)> = Vec::new();
+            for (key, next) in &mut changes {
+                previous.push((
+                    key.clone(),
+                    store.replace_aauth_person_token_interaction(key, next.take()),
+                ));
+            }
+            if let Err(error) = repo
+                .persist_unless_cancelled(&guard, &store, || caller.is_closed())
+                .await
+            {
+                for (key, prev) in previous {
+                    store.replace_aauth_person_token_interaction(&key, prev);
+                }
+                return Err(error);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| QidError::Internal {
+            message: "aauth person token storage task failed".into(),
+        })??;
+        Ok(())
+    }
+
+    async fn aauth_person_token_interaction_by_id(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+        id: &str,
+    ) -> QidResult<Option<PersonTokenInteraction>> {
+        let store = self.store.read().await;
+        Ok(store
+            .aauth_person_token_interactions
+            .get(&person_token_interaction_key(&realm.0, issuer, id))
+            .filter(|interaction| {
+                interaction.realm_id == realm.0
+                    && interaction.person_server_issuer == issuer
+                    && interaction.id == id
+            })
+            .cloned())
+    }
+
+    async fn aauth_person_token_interaction_by_code_hash(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+        code_hash: &str,
+    ) -> QidResult<Option<PersonTokenInteraction>> {
+        let store = self.store.read().await;
+        let code_key = person_token_code_key(&realm.0, issuer, code_hash);
+        Ok(store
+            .aauth_person_token_code_index
+            .get(&code_key)
+            .and_then(|key| store.aauth_person_token_interactions.get(key))
+            .filter(|interaction| {
+                interaction.realm_id == realm.0
+                    && interaction.person_server_issuer == issuer
+                    && interaction.code_hash == code_hash
+            })
+            .cloned())
+    }
+
+    async fn decide_aauth_person_token_interaction(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+        code_hash: &str,
+        expected_user: &str,
+        decision: PersonTokenConsentDecision,
+        now: u64,
+        audit: &AuditEvent,
+    ) -> QidResult<PersonTokenConsentDecisionOutcome> {
+        if i64::try_from(now).is_err() {
+            return Err(QidError::BadRequest {
+                message: "invalid aauth person token decision time".into(),
+            });
+        }
+        let guard = self.save_lock.clone().lock_owned().await;
+        let mut store = self.store.clone().write_owned().await;
+        let code_key = person_token_code_key(&realm.0, issuer, code_hash);
+        let key = match store.aauth_person_token_code_index.get(&code_key).cloned() {
+            Some(key) => key,
+            None => return Ok(PersonTokenConsentDecisionOutcome::NotFound),
+        };
+        let Some(existing) = store.aauth_person_token_interactions.get(&key).cloned() else {
+            return Ok(PersonTokenConsentDecisionOutcome::NotFound);
+        };
+        if existing.realm_id != realm.0 || existing.person_server_issuer != issuer {
+            return Ok(PersonTokenConsentDecisionOutcome::NotFound);
+        }
+        if existing.user_id != expected_user {
+            return Ok(PersonTokenConsentDecisionOutcome::UserMismatch);
+        }
+        if existing.status != PersonTokenInteractionStatus::Pending {
+            return Ok(PersonTokenConsentDecisionOutcome::Unavailable(existing));
+        }
+        if existing.expires_at <= now {
+            let mut expired = existing.clone();
+            expired.status = PersonTokenInteractionStatus::Expired;
+            expired.decided_at = Some(now);
+            expired.validate().map_err(|_| QidError::Internal {
+                message: "invalid stored aauth person token interaction".into(),
+            })?;
+            let (caller, _alive) = tokio::sync::oneshot::channel::<()>();
+            let repo = self.clone();
+            let mut slot = Some(expired.clone());
+            tokio::spawn(async move {
+                let previous = store.replace_aauth_person_token_interaction(&key, slot.take());
+                if let Err(error) = repo
+                    .persist_unless_cancelled(&guard, &store, || caller.is_closed())
+                    .await
+                {
+                    store.replace_aauth_person_token_interaction(&key, previous);
+                    return Err(error);
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| QidError::Internal {
+                message: "aauth person token storage task failed".into(),
+            })??;
+            return Ok(PersonTokenConsentDecisionOutcome::Unavailable(expired));
+        }
+        let enrollment_key = enrollment_key(
+            &existing.realm_id,
+            &existing.person_server_issuer,
+            &existing.agent_id,
+        );
+        let usable = store
+            .aauth_agent_enrollments
+            .get(&enrollment_key)
+            .filter(|enrollment| {
+                enrollment.realm_id == existing.realm_id
+                    && enrollment.person_server_issuer == existing.person_server_issuer
+                    && enrollment.agent_id == existing.agent_id
+                    && enrollment.user_id == existing.user_id
+            })
+            .is_some_and(|enrollment| {
+                enrollment_thumbprint(enrollment).as_deref()
+                    == Some(existing.agent_key_thumbprint.as_str())
+                    && enrollment.is_usable_at(now)
+            });
+        if !usable {
+            return Ok(PersonTokenConsentDecisionOutcome::Unavailable(existing));
+        }
+        let action = match decision {
+            PersonTokenConsentDecision::Approve => "aauth.person_token_consent.granted",
+            PersonTokenConsentDecision::Deny => "aauth.person_token_consent.denied",
+        };
+        crate::domain::validate_aauth_person_token_consent_audit(
+            audit,
+            &existing.realm_id,
+            &existing.user_id,
+            action,
+        )?;
+        let mut decided = existing.clone();
+        decided.decided_at = Some(now);
+        let grant = match decision {
+            PersonTokenConsentDecision::Approve => {
+                decided.status = PersonTokenInteractionStatus::Approved;
+                let enrollment_expires = store
+                    .aauth_agent_enrollments
+                    .get(&enrollment_key)
+                    .map(|enrollment| enrollment.expires_at_epoch_seconds)
+                    .unwrap_or(now);
+                let grant = PersonTokenConsentGrant {
+                    realm_id: existing.realm_id.clone(),
+                    person_server_issuer: existing.person_server_issuer.clone(),
+                    agent_id: existing.agent_id.clone(),
+                    agent_key_thumbprint: existing.agent_key_thumbprint.clone(),
+                    user_id: existing.user_id.clone(),
+                    resource: existing.resource.clone(),
+                    granted_at: now,
+                    expires_at: consent_grant_expiry(now, enrollment_expires),
+                    revoked_at: None,
+                };
+                grant.validate()?;
+                Some(grant)
+            }
+            PersonTokenConsentDecision::Deny => {
+                decided.status = PersonTokenInteractionStatus::Denied;
+                None
+            }
+        };
+        decided.validate()?;
+        let grant_key = grant.as_ref().map(|grant| {
+            person_token_grant_key(
+                &grant.realm_id,
+                &grant.person_server_issuer,
+                &grant.agent_id,
+                &grant.agent_key_thumbprint,
+                &grant.user_id,
+                &grant.resource,
+            )
+        });
+        let audit_len = store.audit_events.len();
+        push_audit_event(&mut store.audit_events, audit)?;
+        let (caller, _alive) = tokio::sync::oneshot::channel::<()>();
+        let repo = self.clone();
+        let mut interaction_slot = Some(decided.clone());
+        let mut grant_slot = grant.clone();
+        let grant_key_clone = grant_key.clone();
+        tokio::spawn(async move {
+            let previous_interaction =
+                store.replace_aauth_person_token_interaction(&key, interaction_slot.take());
+            let previous_grant = grant_key_clone.as_ref().map(|grant_key| {
+                store.replace_aauth_person_token_grant(grant_key, grant_slot.take())
+            });
+            if let Err(error) = repo
+                .persist_unless_cancelled(&guard, &store, || caller.is_closed())
+                .await
+            {
+                store.audit_events.truncate(audit_len);
+                store.replace_aauth_person_token_interaction(&key, previous_interaction);
+                if let (Some(grant_key), Some(previous)) =
+                    (grant_key_clone.as_ref(), previous_grant)
+                {
+                    store.replace_aauth_person_token_grant(grant_key, previous);
+                } else if let Some(grant_key) = grant_key_clone.as_ref() {
+                    store.aauth_person_token_grants.remove(grant_key);
+                }
+                return Err(error);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| QidError::Internal {
+            message: "aauth person token storage task failed".into(),
+        })??;
+        Ok(PersonTokenConsentDecisionOutcome::Decided {
+            interaction: decided,
+            grant,
+        })
+    }
+
+    async fn aauth_person_token_consent_grant(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+        agent_id: &str,
+        agent_key_thumbprint: &str,
+        user_id: &str,
+        resource: &str,
+        now: u64,
+    ) -> QidResult<Option<PersonTokenConsentGrant>> {
+        let store = self.store.read().await;
+        Ok(store
+            .aauth_person_token_grants
+            .get(&person_token_grant_key(
+                &realm.0,
+                issuer,
+                agent_id,
+                agent_key_thumbprint,
+                user_id,
+                resource,
+            ))
+            .filter(|grant| {
+                grant.realm_id == realm.0
+                    && grant.person_server_issuer == issuer
+                    && grant.agent_id == agent_id
+                    && grant.agent_key_thumbprint == agent_key_thumbprint
+                    && grant.user_id == user_id
+                    && grant.resource == resource
+                    && grant.is_active_at(now)
+            })
+            .cloned())
+    }
+
+    async fn list_aauth_person_token_consent_grants(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+        user_id: &str,
+    ) -> QidResult<Vec<PersonTokenConsentGrant>> {
+        let store = self.store.read().await;
+        let mut grants = store
+            .aauth_person_token_grants
+            .values()
+            .filter(|grant| {
+                grant.realm_id == realm.0
+                    && grant.person_server_issuer == issuer
+                    && grant.user_id == user_id
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        grants.sort_by(|a, b| {
+            a.agent_id
+                .cmp(&b.agent_id)
+                .then_with(|| a.resource.cmp(&b.resource))
+                .then_with(|| a.agent_key_thumbprint.cmp(&b.agent_key_thumbprint))
+        });
+        Ok(grants)
+    }
+
+    async fn revoke_aauth_person_token_consent_grant(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+        agent_id: &str,
+        agent_key_thumbprint: &str,
+        user_id: &str,
+        resource: &str,
+        revoked_at: u64,
+        audit: &AuditEvent,
+    ) -> QidResult<bool> {
+        crate::domain::validate_aauth_person_token_consent_audit(
+            audit,
+            realm.as_str(),
+            user_id,
+            "aauth.person_token_consent.revoked",
+        )?;
+        if i64::try_from(revoked_at).is_err() {
+            return Err(QidError::BadRequest {
+                message: "invalid aauth person token revocation time".into(),
+            });
+        }
+        let grant_key = person_token_grant_key(
+            &realm.0,
+            issuer,
+            agent_id,
+            agent_key_thumbprint,
+            user_id,
+            resource,
+        );
+        let guard = self.save_lock.clone().lock_owned().await;
+        let mut store = self.store.clone().write_owned().await;
+        let existing = store.aauth_person_token_grants.get(&grant_key).cloned();
+        if let Some(existing) = &existing {
+            if existing.realm_id != realm.0
+                || existing.person_server_issuer != issuer
+                || existing.agent_id != agent_id
+                || existing.agent_key_thumbprint != agent_key_thumbprint
+                || existing.user_id != user_id
+                || existing.resource != resource
+            {
+                return Err(QidError::Internal {
+                    message: "aauth person token grant key mismatch".into(),
+                });
+            }
+            if revoked_at < existing.granted_at {
+                return Err(QidError::BadRequest {
+                    message: "invalid aauth person token consent grant revocation time".into(),
+                });
+            }
+        }
+        let audit_len = store.audit_events.len();
+        push_audit_event(&mut store.audit_events, audit)?;
+        let next = existing.clone().map(|mut grant| {
+            if grant.revoked_at.is_none() {
+                grant.revoked_at = Some(revoked_at);
+            }
+            grant
+        });
+        if let Some(next) = &next {
+            next.validate()?;
+        }
+        let (caller, _alive) = tokio::sync::oneshot::channel::<()>();
+        let repo = self.clone();
+        let mut slot = next.clone();
+        let grant_key_clone = grant_key.clone();
+        tokio::spawn(async move {
+            let previous = if slot.is_some() {
+                store.replace_aauth_person_token_grant(&grant_key_clone, slot.take())
+            } else {
+                None
+            };
+            if let Err(error) = repo
+                .persist_unless_cancelled(&guard, &store, || caller.is_closed())
+                .await
+            {
+                store.audit_events.truncate(audit_len);
+                if previous.is_some() || next.is_some() {
+                    store.replace_aauth_person_token_grant(&grant_key_clone, previous);
+                }
+                return Err(error);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| QidError::Internal {
+            message: "aauth person token storage task failed".into(),
+        })??;
+        Ok(existing.is_some())
+    }
+
+    async fn cleanup_expired_aauth_person_token_records(
+        &self,
+        now: u64,
+        limit: u32,
+    ) -> QidResult<u64> {
+        if i64::try_from(now).is_err() || limit > 1000 {
+            return Err(QidError::BadRequest {
+                message: "invalid expiry cleanup bound".into(),
+            });
+        }
+        if limit == 0 {
+            return Ok(0);
+        }
+        let guard = self.save_lock.clone().lock_owned().await;
+        let mut store = self.store.clone().write_owned().await;
+        let mut candidates: Vec<(u64, u8, String)> = Vec::new();
+        for (key, interaction) in &store.aauth_person_token_interactions {
+            if interaction.expires_at <= now {
+                candidates.push((interaction.expires_at, 0, key.clone()));
+            }
+        }
+        for (key, grant) in &store.aauth_person_token_grants {
+            if grant.expires_at <= now {
+                candidates.push((grant.expires_at, 1, key.clone()));
+            }
+        }
+        candidates.sort();
+        candidates.truncate(limit as usize);
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let (caller, _alive) = tokio::sync::oneshot::channel::<()>();
+        let repo = self.clone();
+        tokio::spawn(async move {
+            let mut previous_interactions = Vec::new();
+            let mut previous_grants = Vec::new();
+            for (_, kind, key) in &candidates {
+                if *kind == 0 {
+                    previous_interactions.push((
+                        key.clone(),
+                        store.replace_aauth_person_token_interaction(key, None),
+                    ));
+                } else {
+                    previous_grants.push((
+                        key.clone(),
+                        store.replace_aauth_person_token_grant(key, None),
+                    ));
+                }
+            }
+            if let Err(error) = repo
+                .persist_unless_cancelled(&guard, &store, || caller.is_closed())
+                .await
+            {
+                for (key, prev) in previous_interactions {
+                    store.replace_aauth_person_token_interaction(&key, prev);
+                }
+                for (key, prev) in previous_grants {
+                    store.replace_aauth_person_token_grant(&key, prev);
+                }
+                return Err(error);
+            }
+            Ok(candidates.len() as u64)
+        })
+        .await
+        .map_err(|_| QidError::Internal {
+            message: "aauth person token storage task failed".into(),
+        })?
     }
 }
 

@@ -297,6 +297,14 @@ delegate!(CiamRepository {
     list_aauth_agent_enrollments(&self, realm: &qid_core::tenant::RealmId, issuer: &str, user_id: &str) -> QidResult<Vec<qid_core::aauth::AgentEnrollment>>;
     revoke_aauth_agent_enrollment(&self, realm: &qid_core::tenant::RealmId, issuer: &str, agent_id: &str, revoked_at_epoch_seconds: u64, audit: &qid_core::models::AuditEvent) -> QidResult<bool>;
     delete_expired_aauth_agent_enrollments(&self, now: u64, limit: u32) -> QidResult<u64>;
+    put_aauth_person_token_interaction(&self, interaction: &qid_core::aauth::PersonTokenInteraction) -> QidResult<()>;
+    aauth_person_token_interaction_by_id(&self, realm: &qid_core::tenant::RealmId, issuer: &str, id: &str) -> QidResult<Option<qid_core::aauth::PersonTokenInteraction>>;
+    aauth_person_token_interaction_by_code_hash(&self, realm: &qid_core::tenant::RealmId, issuer: &str, code_hash: &str) -> QidResult<Option<qid_core::aauth::PersonTokenInteraction>>;
+    decide_aauth_person_token_interaction(&self, realm: &qid_core::tenant::RealmId, issuer: &str, code_hash: &str, expected_user: &str, decision: qid_core::aauth::PersonTokenConsentDecision, now: u64, audit: &qid_core::models::AuditEvent) -> QidResult<qid_core::aauth::PersonTokenConsentDecisionOutcome>;
+    aauth_person_token_consent_grant(&self, realm: &qid_core::tenant::RealmId, issuer: &str, agent_id: &str, agent_key_thumbprint: &str, user_id: &str, resource: &str, now: u64) -> QidResult<Option<qid_core::aauth::PersonTokenConsentGrant>>;
+    list_aauth_person_token_consent_grants(&self, realm: &qid_core::tenant::RealmId, issuer: &str, user_id: &str) -> QidResult<Vec<qid_core::aauth::PersonTokenConsentGrant>>;
+    revoke_aauth_person_token_consent_grant(&self, realm: &qid_core::tenant::RealmId, issuer: &str, agent_id: &str, agent_key_thumbprint: &str, user_id: &str, resource: &str, revoked_at: u64, audit: &qid_core::models::AuditEvent) -> QidResult<bool>;
+    cleanup_expired_aauth_person_token_records(&self, now: u64, limit: u32) -> QidResult<u64>;
 
     store_ciam_consent_grant(&self, grant: &qid_core::models::CiamConsentGrant) -> QidResult<()>;
     list_ciam_consent_grants(&self, realm_id: &qid_core::tenant::RealmId, user_id: &str, client_id: Option<&str>) -> QidResult<Vec<qid_core::models::CiamConsentGrant>>;

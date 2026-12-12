@@ -25,6 +25,8 @@ use crate::{
 
 mod aauth;
 #[cfg(test)]
+mod aauth_consent_tests;
+#[cfg(test)]
 mod aauth_enrollment_tests;
 mod admin;
 #[cfg(test)]
@@ -268,6 +270,14 @@ struct Store {
     #[serde(skip)]
     aauth_enrollment_thumbprints: HashMap<String, String>,
     #[serde(default)]
+    aauth_person_token_interactions: HashMap<String, qid_core::aauth::PersonTokenInteraction>,
+    #[serde(default)]
+    aauth_person_token_grants: HashMap<String, qid_core::aauth::PersonTokenConsentGrant>,
+    /// Derived on load and maintained with the rows under the store lock:
+    /// code binding key -> interaction key.
+    #[serde(skip)]
+    aauth_person_token_code_index: HashMap<String, String>,
+    #[serde(default)]
     ciam_profiles: HashMap<String, CiamProgressiveProfile>,
     workload_identities: HashMap<String, WorkloadIdentity>,
     #[serde(default)]
@@ -469,6 +479,43 @@ impl FileRepository {
                 .insert((enrollment.expires_at_epoch_seconds, key.clone()));
         }
         store.rebuild_aauth_thumbprint_index();
+        for (key, interaction) in &store.aauth_person_token_interactions {
+            if key
+                != &aauth::person_token_interaction_key(
+                    &interaction.realm_id,
+                    &interaction.person_server_issuer,
+                    &interaction.id,
+                )
+                || !store.aauth_person_token_interaction_matches(interaction)
+                || interaction.validate().is_err()
+            {
+                return Err(QidError::Internal {
+                    message: "invalid stored aauth person token interaction or owner".into(),
+                });
+            }
+        }
+        for (key, grant) in &store.aauth_person_token_grants {
+            if key
+                != &aauth::person_token_grant_key(
+                    &grant.realm_id,
+                    &grant.person_server_issuer,
+                    &grant.agent_id,
+                    &grant.agent_key_thumbprint,
+                    &grant.user_id,
+                    &grant.resource,
+                )
+                || !store
+                    .users
+                    .get(&grant.user_id)
+                    .is_some_and(|user| user.id == grant.user_id && user.realm_id == grant.realm_id)
+                || grant.validate().is_err()
+            {
+                return Err(QidError::Internal {
+                    message: "invalid stored aauth person token grant or owner".into(),
+                });
+            }
+        }
+        store.rebuild_aauth_person_token_code_index();
         let migrated_dcr = store.dcr_iat_uses.migrated;
         for (id, row) in &store.admin_elevations {
             if row.id != *id {

@@ -1649,6 +1649,8 @@ signature over that base. `created` must be within 60 seconds of server time, an
 `AAuth-Error` header carrying only the machine code (`invalid_request`, `invalid_input`,
 `invalid_signature`, `unsupported_algorithm`, `invalid_key`, `unknown_key`).
 
+Person-token consent interactions and grants are stored internally with enrollment-bound expiry; no person-token endpoints are advertised yet.
+
 ## Device, workload, SPIFFE
 
 | Method | Path | Notes |

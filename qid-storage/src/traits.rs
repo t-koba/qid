@@ -1263,10 +1263,10 @@ pub trait CiamRepository: Send + Sync + 'static {
     /// `agent_id` wins so file and SQL backends agree. The caller decides
     /// usability.
     ///
-    /// SQL rows written before the thumbprint column existed carry NULL and
-    /// never match: they become visible only after a re-put recomputes the
-    /// column. The file backend derives the same lookup on load, so it is
-    /// unaffected by this caveat.
+    /// SQL rows written before the thumbprint column existed carry NULL;
+    /// lookup repairs a bounded page of them (and pages past rows already
+    /// checked) by computing and persisting the thumbprint. The file
+    /// backend derives the same lookup on load.
     async fn aauth_agent_enrollment_by_thumbprint(
         &self,
         realm: &qid_core::tenant::RealmId,
@@ -1297,6 +1297,88 @@ pub trait CiamRepository: Send + Sync + 'static {
     /// Delete expired enrollments (`expires_at <= now`, revoked or not) in
     /// expiry order, up to `limit` rows. Unaudited worker cleanup.
     async fn delete_expired_aauth_agent_enrollments(&self, now: u64, limit: u32) -> QidResult<u64>;
+
+    /// Store a pending person-token consent interaction for the exact bound
+    /// account and enrolled agent key. Duplicate interaction IDs or code
+    /// hashes conflict; existing pending interactions for the same
+    /// (realm, issuer, agent, key thumbprint, user, resource) tuple are
+    /// atomically superseded.
+    async fn put_aauth_person_token_interaction(
+        &self,
+        interaction: &qid_core::aauth::PersonTokenInteraction,
+    ) -> QidResult<()>;
+    /// Return the interaction for the exact (realm, issuer, interaction) binding.
+    async fn aauth_person_token_interaction_by_id(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+        id: &str,
+    ) -> QidResult<Option<qid_core::aauth::PersonTokenInteraction>>;
+    /// Return the interaction for the exact (realm, issuer, code hash) binding.
+    async fn aauth_person_token_interaction_by_code_hash(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+        code_hash: &str,
+    ) -> QidResult<Option<qid_core::aauth::PersonTokenInteraction>>;
+    /// Atomically decide the pending interaction for its code hash. See the
+    /// method docs in `qid-core` for the `NotFound`/`UserMismatch`/`Unavailable`
+    /// precedence and the no-audit expiry path.
+    #[allow(clippy::too_many_arguments)]
+    async fn decide_aauth_person_token_interaction(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+        code_hash: &str,
+        expected_user: &str,
+        decision: qid_core::aauth::PersonTokenConsentDecision,
+        now: u64,
+        audit: &AuditEvent,
+    ) -> QidResult<qid_core::aauth::PersonTokenConsentDecisionOutcome>;
+    /// Return the active grant for the exact consent tuple, if any.
+    #[allow(clippy::too_many_arguments)]
+    async fn aauth_person_token_consent_grant(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+        agent_id: &str,
+        agent_key_thumbprint: &str,
+        user_id: &str,
+        resource: &str,
+        now: u64,
+    ) -> QidResult<Option<qid_core::aauth::PersonTokenConsentGrant>>;
+    /// List one user's grants under an issuer in deterministic
+    /// `agent_id`/`resource`/`thumbprint` order, including revoked and expired rows.
+    async fn list_aauth_person_token_consent_grants(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+        user_id: &str,
+    ) -> QidResult<Vec<qid_core::aauth::PersonTokenConsentGrant>>;
+    /// Record revocation for an existing grant and return true. Revoking an
+    /// already-revoked grant keeps the earlier timestamp and returns true. An
+    /// unknown grant is a silent `Ok(false)` that still records the audit.
+    /// The write commits atomically with the audit.
+    #[allow(clippy::too_many_arguments)]
+    async fn revoke_aauth_person_token_consent_grant(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+        agent_id: &str,
+        agent_key_thumbprint: &str,
+        user_id: &str,
+        resource: &str,
+        revoked_at: u64,
+        audit: &AuditEvent,
+    ) -> QidResult<bool>;
+    /// Delete expired interactions (`expires_at <= now`, any status) and expired
+    /// grants (`expires_at <= now`, revoked or not) in expiry order, up to
+    /// `limit` rows in total (`0` deletes nothing). Unaudited worker cleanup.
+    async fn cleanup_expired_aauth_person_token_records(
+        &self,
+        now: u64,
+        limit: u32,
+    ) -> QidResult<u64>;
 
     /// Store a CIAM consent grant.
     ///

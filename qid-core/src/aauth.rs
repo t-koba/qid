@@ -751,3 +751,240 @@ mod thumbprint_tests {
         }
     }
 }
+
+/// Interaction time-to-live: pending person-token interactions expire 600s
+/// after creation.
+pub const AAUTH_PERSON_TOKEN_INTERACTION_TTL_SECONDS: u64 = 600;
+
+/// Maximum person-token consent lifetime: 30 days in seconds.
+pub const AAUTH_PERSON_TOKEN_CONSENT_MAX_SECONDS: u64 = 30 * 24 * 60 * 60;
+
+/// Maximum length for person-token identifier and binding fields.
+const PERSON_TOKEN_FIELD_MAX_LEN: usize = 1024;
+
+fn invalid_person_token(message: impl Into<String>) -> crate::error::QidError {
+    crate::error::QidError::BadRequest {
+        message: message.into(),
+    }
+}
+
+fn valid_person_token_field(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= PERSON_TOKEN_FIELD_MAX_LEN
+        && value.trim() == value
+        && !value.chars().any(char::is_control)
+}
+
+fn valid_person_token_agent(agent_id: &str) -> bool {
+    if !valid_person_token_field(agent_id) {
+        return false;
+    }
+    let Some(rest) = agent_id.strip_prefix("aauth:") else {
+        return false;
+    };
+    let Some((local, domain)) = rest.split_once('@') else {
+        return false;
+    };
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || rest.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    true
+}
+
+/// Lifecycle status of a person-token consent interaction.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonTokenInteractionStatus {
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+    Superseded,
+}
+
+/// A pending user-consent interaction for person-token issuance (step 5b).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PersonTokenInteraction {
+    pub id: String,
+    pub code_hash: String,
+    pub realm_id: String,
+    pub person_server_issuer: String,
+    pub agent_id: String,
+    pub agent_key_thumbprint: String,
+    pub user_id: String,
+    pub resource: String,
+    pub status: PersonTokenInteractionStatus,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub decided_at: Option<u64>,
+}
+
+impl PersonTokenInteraction {
+    /// Structural validity only; authentication and enrollment usability are
+    /// the storage and HTTP layers' jobs.
+    pub fn validate(&self) -> crate::error::QidResult<()> {
+        for field in [
+            &self.id,
+            &self.code_hash,
+            &self.realm_id,
+            &self.agent_id,
+            &self.agent_key_thumbprint,
+            &self.user_id,
+            &self.resource,
+        ] {
+            if !valid_person_token_field(field) {
+                return Err(invalid_person_token(
+                    "invalid aauth person token interaction field",
+                ));
+            }
+        }
+        if crate::config::normalize_person_server_origin(&self.person_server_issuer).is_none() {
+            return Err(invalid_person_token(
+                "invalid aauth person token interaction person server issuer",
+            ));
+        }
+        if crate::config::normalize_person_server_origin(&self.resource).is_none() {
+            return Err(invalid_person_token(
+                "invalid aauth person token interaction resource",
+            ));
+        }
+        if !valid_person_token_agent(&self.agent_id) {
+            return Err(invalid_person_token(
+                "invalid aauth person token interaction agent id",
+            ));
+        }
+        if self.created_at >= self.expires_at
+            || i64::try_from(self.created_at).is_err()
+            || i64::try_from(self.expires_at).is_err()
+            || self
+                .decided_at
+                .is_some_and(|decided| i64::try_from(decided).is_err())
+        {
+            return Err(invalid_person_token(
+                "invalid aauth person token interaction validity window",
+            ));
+        }
+        match (&self.status, self.decided_at) {
+            (PersonTokenInteractionStatus::Pending, None) => Ok(()),
+            (PersonTokenInteractionStatus::Pending, Some(_)) => Err(invalid_person_token(
+                "invalid aauth person token interaction decision time",
+            )),
+            (_, Some(decided)) if decided >= self.created_at => Ok(()),
+            _ => Err(invalid_person_token(
+                "invalid aauth person token interaction decision time",
+            )),
+        }
+    }
+
+    /// Pending and inside `[created_at, expires_at)`.
+    pub fn is_pending_at(&self, now: u64) -> bool {
+        self.status == PersonTokenInteractionStatus::Pending
+            && now >= self.created_at
+            && now < self.expires_at
+    }
+}
+
+/// A durable user-consent grant for person-token issuance.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PersonTokenConsentGrant {
+    pub realm_id: String,
+    pub person_server_issuer: String,
+    pub agent_id: String,
+    pub agent_key_thumbprint: String,
+    pub user_id: String,
+    pub resource: String,
+    pub granted_at: u64,
+    pub expires_at: u64,
+    pub revoked_at: Option<u64>,
+}
+
+impl PersonTokenConsentGrant {
+    /// Structural validity only.
+    pub fn validate(&self) -> crate::error::QidResult<()> {
+        for field in [
+            &self.realm_id,
+            &self.agent_id,
+            &self.agent_key_thumbprint,
+            &self.user_id,
+            &self.resource,
+        ] {
+            if !valid_person_token_field(field) {
+                return Err(invalid_person_token(
+                    "invalid aauth person token consent grant field",
+                ));
+            }
+        }
+        if crate::config::normalize_person_server_origin(&self.person_server_issuer).is_none() {
+            return Err(invalid_person_token(
+                "invalid aauth person token consent grant person server issuer",
+            ));
+        }
+        if crate::config::normalize_person_server_origin(&self.resource).is_none() {
+            return Err(invalid_person_token(
+                "invalid aauth person token consent grant resource",
+            ));
+        }
+        if !valid_person_token_agent(&self.agent_id) {
+            return Err(invalid_person_token(
+                "invalid aauth person token consent grant agent id",
+            ));
+        }
+        if self.granted_at >= self.expires_at
+            || i64::try_from(self.granted_at).is_err()
+            || i64::try_from(self.expires_at).is_err()
+            || self
+                .revoked_at
+                .is_some_and(|revoked| i64::try_from(revoked).is_err())
+        {
+            return Err(invalid_person_token(
+                "invalid aauth person token consent grant validity window",
+            ));
+        }
+        if self
+            .revoked_at
+            .is_some_and(|revoked| revoked < self.granted_at)
+        {
+            return Err(invalid_person_token(
+                "invalid aauth person token consent grant revocation time",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Unrevoked and inside `[granted_at, expires_at)`.
+    pub fn is_active_at(&self, now: u64) -> bool {
+        self.revoked_at.is_none() && now >= self.granted_at && now < self.expires_at
+    }
+}
+
+/// Consent expiry for a grant decided at `now` under an enrollment that
+/// expires at `enrollment_expires`: the earlier of `now + 30d` and the
+/// enrollment expiry, saturating on overflow.
+pub fn consent_grant_expiry(now: u64, enrollment_expires: u64) -> u64 {
+    now.saturating_add(AAUTH_PERSON_TOKEN_CONSENT_MAX_SECONDS)
+        .min(enrollment_expires)
+}
+
+/// User decision for a person-token consent interaction.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonTokenConsentDecision {
+    Approve,
+    Deny,
+}
+
+/// Outcome of deciding a person-token consent interaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PersonTokenConsentDecisionOutcome {
+    NotFound,
+    UserMismatch,
+    Unavailable(PersonTokenInteraction),
+    Decided {
+        interaction: PersonTokenInteraction,
+        grant: Option<PersonTokenConsentGrant>,
+    },
+}

@@ -239,6 +239,13 @@ impl Store {
         self.aauth_enrollment_expiries
             .retain(|(_, key)| self.aauth_agent_enrollments.contains_key(key));
         self.rebuild_aauth_thumbprint_index();
+        self.aauth_person_token_interactions
+            .retain(|_, interaction| {
+                !users.contains(&interaction.user_id) && !in_realm(&interaction.realm_id)
+            });
+        self.aauth_person_token_grants
+            .retain(|_, grant| !users.contains(&grant.user_id) && !in_realm(&grant.realm_id));
+        self.rebuild_aauth_person_token_code_index();
         self.ciam_profiles
             .retain(|_, profile| !users.contains(&profile.user_id) && !in_realm(&profile.realm_id));
         self.ciam_consent_grants

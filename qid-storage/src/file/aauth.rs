@@ -209,3 +209,131 @@ impl FileRepository {
         })?
     }
 }
+
+/// Length-prefix each scope so delimiter-bearing components cannot alias.
+/// Keys a person-token interaction by its (realm, issuer, interaction id).
+pub(super) fn person_token_interaction_key(realm_id: &str, issuer: &str, id: &str) -> String {
+    format!(
+        "{}:{}:{}:{realm_id}{issuer}{id}",
+        realm_id.len(),
+        issuer.len(),
+        id.len()
+    )
+}
+
+/// Length-prefix each scope so delimiter-bearing components cannot alias.
+/// Keys the code-hash lookup (realm, issuer, code hash) to an interaction key.
+pub(super) fn person_token_code_key(realm_id: &str, issuer: &str, code_hash: &str) -> String {
+    format!(
+        "{}:{}:{}:{realm_id}{issuer}{code_hash}",
+        realm_id.len(),
+        issuer.len(),
+        code_hash.len()
+    )
+}
+
+/// Length-prefix each scope so delimiter-bearing components cannot alias.
+/// Keys a consent grant by its exact tuple
+/// (realm, issuer, agent, thumbprint, user, resource).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn person_token_grant_key(
+    realm_id: &str,
+    issuer: &str,
+    agent_id: &str,
+    thumbprint: &str,
+    user_id: &str,
+    resource: &str,
+) -> String {
+    format!(
+        "{}:{}:{}:{}:{}:{}:{realm_id}{issuer}{agent_id}{thumbprint}{user_id}{resource}",
+        realm_id.len(),
+        issuer.len(),
+        agent_id.len(),
+        thumbprint.len(),
+        user_id.len(),
+        resource.len()
+    )
+}
+
+impl Store {
+    pub(super) fn aauth_person_token_interaction_matches(
+        &self,
+        interaction: &qid_core::aauth::PersonTokenInteraction,
+    ) -> bool {
+        self.users.get(&interaction.user_id).is_some_and(|user| {
+            user.id == interaction.user_id && user.realm_id == interaction.realm_id
+        })
+    }
+
+    pub(super) fn replace_aauth_person_token_interaction(
+        &mut self,
+        key: &str,
+        next: Option<qid_core::aauth::PersonTokenInteraction>,
+    ) -> Option<qid_core::aauth::PersonTokenInteraction> {
+        let previous = self.aauth_person_token_interactions.remove(key);
+        if let Some(interaction) = &previous {
+            let code_key = person_token_code_key(
+                &interaction.realm_id,
+                &interaction.person_server_issuer,
+                &interaction.code_hash,
+            );
+            if self
+                .aauth_person_token_code_index
+                .get(&code_key)
+                .is_some_and(|pointed| pointed == key)
+            {
+                self.aauth_person_token_code_index.remove(&code_key);
+            }
+        }
+        if let Some(interaction) = next {
+            let code_key = person_token_code_key(
+                &interaction.realm_id,
+                &interaction.person_server_issuer,
+                &interaction.code_hash,
+            );
+            self.aauth_person_token_interactions
+                .insert(key.to_owned(), interaction);
+            self.aauth_person_token_code_index
+                .insert(code_key, key.to_owned());
+        }
+        previous
+    }
+
+    pub(super) fn replace_aauth_person_token_grant(
+        &mut self,
+        key: &str,
+        next: Option<qid_core::aauth::PersonTokenConsentGrant>,
+    ) -> Option<qid_core::aauth::PersonTokenConsentGrant> {
+        let previous = self.aauth_person_token_grants.remove(key);
+        if let Some(grant) = next {
+            self.aauth_person_token_grants.insert(key.to_owned(), grant);
+        }
+        previous
+    }
+
+    /// Rebuild the code-hash lookup from the rows. Used on load and after
+    /// bulk retains that bypass [`Self::replace_aauth_person_token_interaction`].
+    pub(super) fn rebuild_aauth_person_token_code_index(&mut self) {
+        self.aauth_person_token_code_index.clear();
+        let mut ordered: Vec<(String, String)> = self
+            .aauth_person_token_interactions
+            .iter()
+            .map(|(key, interaction)| {
+                (
+                    person_token_code_key(
+                        &interaction.realm_id,
+                        &interaction.person_server_issuer,
+                        &interaction.code_hash,
+                    ),
+                    key.clone(),
+                )
+            })
+            .collect();
+        ordered.sort();
+        for (code_key, key) in ordered {
+            self.aauth_person_token_code_index
+                .entry(code_key)
+                .or_insert(key);
+        }
+    }
+}

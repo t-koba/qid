@@ -169,6 +169,22 @@ const RESOURCE_SOURCES: [(&str, u8); 4] = [
     ("scim_event_subscriptions", 3),
 ];
 
+async fn scim_resource_counts(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    realm: &str,
+) -> QidResult<(usize, [usize; RESOURCE_SOURCES.len()])> {
+    let columns = RESOURCE_SOURCES
+        .map(|(table, _)| format!("(SELECT COUNT(*) FROM {table} WHERE realm_id = $1)"));
+    let (users, groups, devices, subscriptions): (i64, i64, i64, i64) =
+        sqlx::query_as(AssertSqlSafe(format!("SELECT {}", columns.join(", "))))
+            .bind(realm)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(storage_to_qid_error)?;
+    let counts = [users, groups, devices, subscriptions].map(|count| count.max(0) as usize);
+    Ok((counts.into_iter().fold(0, usize::saturating_add), counts))
+}
+
 fn resource_condition(
     sort: ScimResourceSort,
     rank: u8,
@@ -2138,11 +2154,7 @@ impl ScimRepository for SqlRepository {
                 .query_scim_id_page(realm_id, sort, id, offset, None, limit)
                 .await;
         }
-        // One snapshot transaction is the same-view snapshot: the filtered
-        // COUNT and the bounded page read the same snapshot, and only the
-        // requested page rows are fetched with database-bounded LIMIT/OFFSET.
-        // SQLite uses a single read transaction snapshot; PostgreSQL uses
-        // REPEATABLE READ READ ONLY.
+        // Count and bounded page reads share one snapshot.
         let mut tx = self
             .pool
             .begin_with(match self.database_kind {
@@ -2152,35 +2164,21 @@ impl ScimRepository for SqlRepository {
             .await
             .map_err(storage_to_qid_error)?;
         let realm = realm_id.as_str();
-        let id_collation = self.scim_id_collation();
+        let (total, counts) = scim_resource_counts(&mut tx, realm).await?;
+        if limit == 0 || offset >= total {
+            tx.commit().await.map_err(storage_to_qid_error)?;
+            return Ok((total, Vec::new()));
+        }
         if sort != ScimResourceSort::TypeThenId {
             let order_by = self.resource_order(sort);
-            // Global ID order with resource type rank as the
-            // deterministic tie-break. The database orders the UNION ALL by
-            // (id, resource_type_rank); rows are then loaded only for the
-            // returned page, never as complete SQL collections or per-type
-            // local pages treated as globally ordered.
-            let (total,): (i64,) = sqlx::query_as(
-                    "SELECT COUNT(*) FROM (SELECT id FROM scim_users WHERE realm_id = $1 UNION ALL SELECT id FROM scim_groups WHERE realm_id = $2 UNION ALL SELECT id FROM scim_devices WHERE realm_id = $3 UNION ALL SELECT id FROM scim_event_subscriptions WHERE realm_id = $4)",
-                )
-                .bind(realm)
-                .bind(realm)
-                .bind(realm)
-                .bind(realm)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?;
-            let total = total.max(0) as usize;
-            if limit == 0 || offset >= total {
-                tx.commit().await.map_err(storage_to_qid_error)?;
-                return Ok((total, Vec::new()));
-            }
+            // Order globally by ID with type rank as the tie-break before loading rows.
+            let selects = RESOURCE_SOURCES.map(|(table, rank)| {
+                format!("SELECT id, {rank} AS resource_type_rank FROM {table} WHERE realm_id = $1")
+            });
             let keys: Vec<(String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
-                    "SELECT id, resource_type_rank FROM (SELECT id AS id, 0 AS resource_type_rank FROM scim_users WHERE realm_id = $1 UNION ALL SELECT id, 1 FROM scim_groups WHERE realm_id = $2 UNION ALL SELECT id, 2 FROM scim_devices WHERE realm_id = $3 UNION ALL SELECT id, 3 FROM scim_event_subscriptions WHERE realm_id = $4) ORDER BY {order_by} LIMIT $5 OFFSET $6",
-                )))
-                .bind(realm)
-                .bind(realm)
-                .bind(realm)
+                "SELECT id, resource_type_rank FROM ({}) AS resources ORDER BY {order_by} LIMIT $2 OFFSET $3",
+                selects.join(" UNION ALL "),
+            )))
                 .bind(realm)
                 .bind(page_bound(limit))
                 .bind(page_bound(offset))
@@ -2192,42 +2190,8 @@ impl ScimRepository for SqlRepository {
             return Ok((total, page));
         }
         // Default order: page through resource types in rank order.
-        let (user_total,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM scim_users WHERE realm_id = $1")
-                .bind(realm)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?;
-        let (group_total,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM scim_groups WHERE realm_id = $1")
-                .bind(realm)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?;
-        let (device_total,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM scim_devices WHERE realm_id = $1")
-                .bind(realm)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?;
-        let (subscription_total,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM scim_event_subscriptions WHERE realm_id = $1")
-                .bind(realm)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?;
-        let user_total = user_total.max(0) as usize;
-        let group_total = group_total.max(0) as usize;
-        let device_total = device_total.max(0) as usize;
-        let subscription_total = subscription_total.max(0) as usize;
-        let total = user_total
-            .saturating_add(group_total)
-            .saturating_add(device_total)
-            .saturating_add(subscription_total);
-        if limit == 0 || offset >= total {
-            tx.commit().await.map_err(storage_to_qid_error)?;
-            return Ok((total, Vec::new()));
-        }
+        let [user_total, group_total, device_total, subscription_total] = counts;
+        let id_collation = self.scim_id_collation();
         #[cfg(test)]
         scim_page_after_count_gate().await;
         let mut remaining_offset = offset;
@@ -2354,34 +2318,7 @@ impl ScimRepository for SqlRepository {
             .await
             .map_err(storage_to_qid_error)?;
         let realm = realm_id.as_str();
-        let (user_total,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM scim_users WHERE realm_id = $1")
-                .bind(realm)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?;
-        let (group_total,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM scim_groups WHERE realm_id = $1")
-                .bind(realm)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?;
-        let (device_total,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM scim_devices WHERE realm_id = $1")
-                .bind(realm)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?;
-        let (subscription_total,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM scim_event_subscriptions WHERE realm_id = $1")
-                .bind(realm)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?;
-        let total = [user_total, group_total, device_total, subscription_total]
-            .into_iter()
-            .map(|count| count.max(0) as usize)
-            .fold(0usize, usize::saturating_add);
+        let (total, _) = scim_resource_counts(&mut tx, realm).await?;
         if limit == 0 {
             tx.commit().await.map_err(storage_to_qid_error)?;
             return Ok((total, Vec::new()));

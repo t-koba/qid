@@ -11204,6 +11204,26 @@ async fn scim_user_email_filters_on_sqlite() {
     db.cleanup().await;
 }
 
+async fn assert_invalid_list_filter(app: &Router, resource: &str, filter: &str) {
+    let get = app
+        .clone()
+        .oneshot(
+            Request::get(list_filter_uri(resource, filter, ""))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let search = post_search(
+        app,
+        &format!("{resource}/.search?realm=corp"),
+        serde_json::json!({"schemas":[SEARCH_SCHEMA], "filter":filter}).to_string(),
+    )
+    .await;
+    assert_eq!(get.status(), StatusCode::BAD_REQUEST, "{filter}");
+    assert_eq!(search.status(), get.status());
+}
+
 async fn assert_user_email_filters(app: &Router, repo: &impl Repository) {
     use qid_core::models::ScimUser;
     use serde_json::json;
@@ -11269,6 +11289,10 @@ async fn assert_user_email_filters(app: &Router, repo: &impl Repository) {
     for (filter, ids) in [
         (EMAIL_FILTER, &["a", "b"][..]),
         (
+            r#"URN:IETF:params:scim:schemas:CORE:2.0:USER:Emails.VALUE eq "MaßeCafé@example.test" and URN:IETF:params:scim:schemas:CORE:2.0:USER:ACTIVE eq true"#,
+            &["a"][..],
+        ),
+        (
             r#"Emails.VALUE EQ "MASSECAFE\u0301@EXAMPLE.TEST""#,
             &["a", "b"][..],
         ),
@@ -11316,29 +11340,18 @@ async fn assert_user_email_filters(app: &Router, repo: &impl Repository) {
     assert_eq!(search.status(), StatusCode::OK);
     assert_eq!(response_json(search).await, get);
     for filter in [
+        "URN:IETF:params:scim:schemas:CORE:2.0:GROUP:externalId pr",
+        "URN:IETF:params:scim:schemas:CORE:2.0:USER:enterprise.department pr",
+        "URN:IETF:params:scim:schemas:CORE:2.0:USER:URN:IETF:params:scim:schemas:CORE:2.0:USER:userName pr",
+        "URN:IETF:params:scim:schemas:CORE:2.0:USER:emails.value.extra pr",
+        "URN:IETF:params:scim:schemas:CORE:2.0:USER pr",
         "emails.value pr true",
         r#"emails.value ne "a""#,
         "emails.value co unquoted",
         r#"emails.value sw "unterminated"#,
         r#"emails[type eq "work"].value ew "a""#,
     ] {
-        let get = app
-            .clone()
-            .oneshot(
-                Request::get(list_filter_uri("Users", filter, ""))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let search = post_search(
-            app,
-            "Users/.search?realm=corp",
-            json!({"schemas":[SEARCH_SCHEMA], "filter":filter}).to_string(),
-        )
-        .await;
-        assert_eq!(get.status(), StatusCode::BAD_REQUEST, "{filter}");
-        assert_eq!(search.status(), get.status());
+        assert_invalid_list_filter(app, "Users", filter).await;
     }
 
     for bulk in [false, true] {
@@ -11482,6 +11495,10 @@ async fn assert_group_member_filters(app: &Router, repo: &impl Repository) {
     }
 
     for (filter, ids) in [
+        (
+            r#"URN:IETF:params:scim:schemas:CORE:2.0:GROUP:Members.VALUE pr and URN:IETF:params:scim:schemas:CORE:2.0:GROUP:DISPLAYname eq "Alpha""#,
+            &["b"][..],
+        ),
         (r#"members.value eq "Maße Café""#, &["a", "b"][..]),
         (r#"MEMBERS.Value EQ "MASSE CAFE\u0301""#, &["a", "b"][..]),
         (r#"members.value eq """#, &["f"][..]),
@@ -11529,18 +11546,14 @@ async fn assert_group_member_filters(app: &Router, repo: &impl Repository) {
     assert_eq!(response_json(search).await, get);
     for filter in [
         r#"members.value ne "Maße Café""#,
+        "URN:IETF:params:scim:schemas:CORE:2.0:USER:externalId pr",
+        "URN:IETF:params:scim:schemas:CORE:2.0:GROUP:unknown pr",
         "members.value pr true",
         "members.value co unquoted",
         "members.type pr",
         r#"members[value eq "Café"]"#,
     ] {
-        let search = post_search(
-            app,
-            "Groups/.search?realm=corp",
-            json!({"schemas":[SEARCH_SCHEMA], "filter":filter}).to_string(),
-        )
-        .await;
-        assert_eq!(search.status(), StatusCode::BAD_REQUEST, "{filter}");
+        assert_invalid_list_filter(app, "Groups", filter).await;
     }
 
     for bulk in [false, true] {

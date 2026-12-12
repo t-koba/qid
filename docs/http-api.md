@@ -1012,6 +1012,14 @@ attributes, not `active`:
 | `/Users` | `userName`, `externalId`, `active`, and `enterprise.{department,employeeNumber,costCenter,organization,division}`. The Enterprise fields also accept the `urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:` prefix in place of `enterprise.`. |
 | `/Groups` | `displayName`, `externalId`. |
 
+In collection GET and SearchRequest filters, supported core paths can include
+the matching schema prefix, for example
+`urn:ietf:params:scim:schemas:core:2.0:User:emails.value` or
+`urn:ietf:params:scim:schemas:core:2.0:Group:displayName`.
+The entire qualified path, including the URN, is case-insensitive (RFC 7644
+§3.10). This does not change bare schema URN comparison. A core prefix cannot
+qualify an Enterprise or custom field or another qualified path.
+
 User lists support `emails.value` and Group lists support `members.value`
 with `eq`, `pr`, `co`, `sw`, and `ew` in both GET and Search. Each resource
 matches once if any stored string `value` matches. For example,

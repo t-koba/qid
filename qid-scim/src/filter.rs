@@ -1,6 +1,9 @@
 //! SCIM 2.0 filter parsing and helpers.
 
 use crate::inbound::custom::{Schemas, filter_attribute, valid_scalar};
+use crate::inbound::{
+    CORE_GROUP_SCHEMA, CORE_USER_SCHEMA, enterprise_attribute, qualified_attribute,
+};
 use caseless::Caseless;
 use qid_core::{
     config::{CustomScimAttributeConfig, CustomScimSchemaConfig},
@@ -65,9 +68,6 @@ impl Comparison {
         }
     }
 }
-
-const ENTERPRISE_USER_SCHEMA_FILTER_PREFIX: &str =
-    "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:";
 
 const MAX_FILTER_LENGTH: usize = 2048;
 
@@ -307,8 +307,9 @@ enum UserField<'a> {
     ),
 }
 
-fn user_attribute(attribute: &str) -> Option<ScimUserAttribute> {
+fn user_attribute(path: &str) -> Option<ScimUserAttribute> {
     use ScimEnterpriseAttribute::*;
+    let attribute = qualified_attribute(path, CORE_USER_SCHEMA).unwrap_or(path);
     Some(if attribute.eq_ignore_ascii_case("userName") {
         ScimUserAttribute::UserName
     } else if attribute.eq_ignore_ascii_case("emails.value") {
@@ -318,8 +319,7 @@ fn user_attribute(attribute: &str) -> Option<ScimUserAttribute> {
     } else if attribute.eq_ignore_ascii_case("active") {
         ScimUserAttribute::Active
     } else {
-        let key = strip_prefix_ascii_case(attribute, "enterprise.")
-            .or_else(|| strip_prefix_ascii_case(attribute, ENTERPRISE_USER_SCHEMA_FILTER_PREFIX))?;
+        let key = enterprise_attribute(path)?;
         let field = [
             Department,
             EmployeeNumber,
@@ -331,13 +331,6 @@ fn user_attribute(attribute: &str) -> Option<ScimUserAttribute> {
         .find(|field| field.key().eq_ignore_ascii_case(key))?;
         ScimUserAttribute::Enterprise(field)
     })
-}
-
-fn strip_prefix_ascii_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
-    value
-        .get(..prefix.len())
-        .filter(|candidate| candidate.eq_ignore_ascii_case(prefix))
-        .map(|_| &value[prefix.len()..])
 }
 
 // Each parenthesized level collects conjunctions before joining them with OR.
@@ -618,7 +611,8 @@ pub(crate) fn parse_group_filter(filter: &str) -> QidResult<ScimListFilter<ScimG
 
 fn parse_group_predicate(filter: &str) -> QidResult<Option<ScimGroupFilter>> {
     use ScimGroupAttribute::*;
-    let group_attribute = |attribute: &str| {
+    let group_attribute = |path: &str| {
+        let attribute = qualified_attribute(path, CORE_GROUP_SCHEMA).unwrap_or(path);
         if attribute.eq_ignore_ascii_case("displayName") {
             Some(DisplayName)
         } else if attribute.eq_ignore_ascii_case("members.value") {

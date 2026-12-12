@@ -15,7 +15,7 @@ fn strip_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     start.eq_ignore_ascii_case(prefix).then_some(rest)
 }
 
-pub(super) fn qualified_attribute<'a>(path: &'a str, schema: &str) -> Option<&'a str> {
+pub(crate) fn qualified_attribute<'a>(path: &'a str, schema: &str) -> Option<&'a str> {
     strip_prefix(path, schema)?.strip_prefix(':')
 }
 
@@ -44,6 +44,6 @@ pub(super) fn enterprise_container(path: &str) -> bool {
     path.eq_ignore_ascii_case("enterprise") || urn_lexically_eq(path, ENTERPRISE_USER_SCHEMA)
 }
 
-pub(super) fn enterprise_attribute(path: &str) -> Option<&str> {
+pub(crate) fn enterprise_attribute(path: &str) -> Option<&str> {
     qualified_attribute(path, ENTERPRISE_USER_SCHEMA).or_else(|| strip_prefix(path, "enterprise."))
 }

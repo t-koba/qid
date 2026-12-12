@@ -225,19 +225,27 @@ impl SortQuery {
         if !field.eq_ignore_ascii_case("id") {
             return Err(bad_request("Cross-resource sortBy must be id"));
         }
-        match self.sort_order.as_deref() {
-            None => Ok(RootSort {
-                order: ScimResourceSort::Id,
-                scope: Some(["id", "ascending"]),
-            }),
-            Some(order) if order.eq_ignore_ascii_case("ascending") => Ok(RootSort {
-                order: ScimResourceSort::Id,
-                scope: Some(["id", "ascending"]),
-            }),
-            Some(order) if order.eq_ignore_ascii_case("descending") => {
-                Err(bad_request("Cross-resource sortOrder must be ascending"))
-            }
-            Some(_) => Err(bad_request("sortOrder must be ascending")),
+        let (direction, descending) = self.direction()?;
+        Ok(RootSort {
+            order: if descending {
+                ScimResourceSort::IdDescending
+            } else {
+                ScimResourceSort::Id
+            },
+            scope: Some(["id", direction]),
+        })
+    }
+
+    fn direction(&self) -> QidResult<(&'static str, bool)> {
+        let order = self.sort_order.as_deref().unwrap_or("ascending");
+        if order.eq_ignore_ascii_case("ascending") {
+            Ok(("ascending", false))
+        } else if order.eq_ignore_ascii_case("descending") {
+            Ok(("descending", true))
+        } else {
+            Err(QidError::BadRequest {
+                message: "sortOrder must be ascending or descending".into(),
+            })
         }
     }
 
@@ -271,12 +279,7 @@ impl SortQuery {
             });
         };
         let field = super::patch_path::qualified_attribute(field, schema).unwrap_or(field);
-        let (direction, descending) = match self.sort_order.as_deref() {
-            None => ("ascending", false),
-            Some(order) if order.eq_ignore_ascii_case("ascending") => ("ascending", false),
-            Some(order) if order.eq_ignore_ascii_case("descending") => ("descending", true),
-            Some(_) => return Err(bad_request("sortOrder must be ascending or descending")),
-        };
+        let (direction, descending) = self.direction()?;
         if field.eq_ignore_ascii_case("id") {
             return Ok(ListSort {
                 order: if descending { id_descending } else { default },

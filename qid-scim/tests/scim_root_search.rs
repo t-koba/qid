@@ -383,6 +383,41 @@ async fn assert_mixed_contract<R: Repository>(repo: Arc<R>) {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response_json(response).await["totalResults"], 8);
 
+    // Only ID reverses; cursor boundaries can split the four shared IDs.
+    let mut expected = ids.clone();
+    expected.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut request = serde_json::json!({"sortBy":"ID", "sortOrder":"DESCENDING", "count":3});
+    for (index, chunk) in expected.chunks(3).enumerate() {
+        let response = root_post(&app, "", search_body(request.clone()), Some("corp")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let page = response_json(response).await;
+        assert_eq!(page["totalResults"], 8);
+        assert_eq!(
+            page["Resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(resource_key)
+                .collect::<Vec<_>>(),
+            chunk
+        );
+        if index == 0 {
+            for mut wrong in [serde_json::json!({}), serde_json::json!({"sortBy":"id"})] {
+                wrong["cursor"] = page["nextCursor"].clone();
+                wrong["count"] = 3.into();
+                assert_eq!(
+                    root_post(&app, "", search_body(wrong), Some("corp"))
+                        .await
+                        .status(),
+                    StatusCode::BAD_REQUEST
+                );
+            }
+        }
+        request["sortOrder"] = "descending".into();
+        request["cursor"] = page["nextCursor"].clone();
+    }
+    assert!(request["cursor"].is_null());
+
     // Global-ID cursor pages preserve type-rank ties across the boundary.
     let body = search_body(serde_json::json!({"sortBy": "id", "count": 3}));
     let response = root_post(&app, "", body, Some("corp")).await;
@@ -776,7 +811,7 @@ async fn assert_mixed_contract<R: Repository>(repo: Arc<R>) {
         serde_json::json!({"schemas": [SEARCH_SCHEMA], "sortBy": "userName"}),
         serde_json::json!({"schemas": [SEARCH_SCHEMA], "sortBy": "displayName"}),
         serde_json::json!({"schemas": [SEARCH_SCHEMA], "sortBy": "nope"}),
-        serde_json::json!({"schemas": [SEARCH_SCHEMA], "sortBy": "id", "sortOrder": "descending"}),
+        serde_json::json!({"schemas": [SEARCH_SCHEMA], "sortOrder": "descending"}),
         serde_json::json!({"schemas": [SEARCH_SCHEMA], "sortBy": "id", "sortOrder": "sideways"}),
         serde_json::json!({"schemas": [SEARCH_SCHEMA], "sortOrder": "ascending"}),
         serde_json::json!({"schemas": [SEARCH_SCHEMA], "attributes": ["nope"]}),

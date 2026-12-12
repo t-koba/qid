@@ -162,16 +162,27 @@ async fn scim_resources_for_keys(
         .collect()
 }
 
-fn scim_resource_key_after(
-    id: &str,
-    rank: u8,
+fn resource_condition(
     sort: ScimResourceSort,
-    after: &ScimResourceCursor,
-) -> bool {
-    match sort {
-        ScimResourceSort::TypeThenId => (rank, id) > (after.type_rank, after.id.as_str()),
-        ScimResourceSort::Id => (id, rank) > (after.id.as_str(), after.type_rank),
-    }
+    rank: u8,
+    after: Option<&ScimResourceCursor>,
+    collation: &str,
+    param: usize,
+) -> Option<String> {
+    use std::ops::Bound::*;
+    let op = match (
+        sort == ScimResourceSort::IdDescending,
+        sort.seek(rank, after)?,
+    ) {
+        (_, Unbounded) => return Some(String::new()),
+        (true, Included(_)) => "<=",
+        (true, Excluded(_)) => "<",
+        (false, Included(_)) => ">=",
+        (false, Excluded(_)) => ">",
+    };
+    Some(format!(
+        " AND id COLLATE {collation} {op} ${param} COLLATE {collation}"
+    ))
 }
 
 // User/group row updates can violate only the realm-scoped name constraint;
@@ -715,6 +726,15 @@ impl SqlRepository {
         }
     }
 
+    fn resource_order(&self, sort: ScimResourceSort) -> String {
+        let id = self.scim_id_order(sort == ScimResourceSort::IdDescending);
+        if sort == ScimResourceSort::TypeThenId {
+            format!("resource_type_rank ASC, {id}")
+        } else {
+            format!("{id}, resource_type_rank ASC")
+        }
+    }
+
     fn scim_id_order(&self, descending: bool) -> String {
         let direction = if descending { "DESC" } else { "ASC" };
         format!("id COLLATE {} {direction}", self.scim_id_collation())
@@ -876,25 +896,12 @@ impl SqlRepository {
             tx.commit().await.map_err(storage_to_qid_error)?;
             return Ok((total, Vec::new()));
         }
-        // Single-type pages keep ID-ascending order under both sorts; the
-        // cursor tuple only decides the seek bound for the selected rank.
-        let id_collation = self.scim_id_collation();
-        let condition = match (sort, after) {
-            (ScimResourceSort::TypeThenId, Some(cursor)) if rank < cursor.type_rank => {
-                tx.commit().await.map_err(storage_to_qid_error)?;
-                return Ok((total, Vec::new()));
-            }
-            (ScimResourceSort::TypeThenId, Some(cursor)) if rank > cursor.type_rank => {
-                String::new()
-            }
-            (ScimResourceSort::Id, Some(cursor)) if rank > cursor.type_rank => {
-                " AND id COLLATE ".to_owned() + id_collation + " >= $2 COLLATE " + id_collation
-            }
-            (_, Some(_)) => {
-                " AND id COLLATE ".to_owned() + id_collation + " > $2 COLLATE " + id_collation
-            }
-            _ => String::new(),
+        let Some(condition) = resource_condition(sort, rank, after, self.scim_id_collation(), 2)
+        else {
+            tx.commit().await.map_err(storage_to_qid_error)?;
+            return Ok((total, Vec::new()));
         };
+        let order_by = self.scim_id_order(sort == ScimResourceSort::IdDescending);
         // A TypeThenId continuation from a lower-rank type needs no anchor
         // predicate; keep positional parameters dense so PostgreSQL never
         // sees a LIMIT $3 without a $2.
@@ -907,7 +914,7 @@ impl SqlRepository {
             (2usize, " OFFSET $3".to_owned())
         };
         let statement = AssertSqlSafe(format!(
-            "SELECT id, CAST({rank} AS BIGINT) AS resource_type_rank FROM {table} WHERE realm_id = $1{condition} ORDER BY id COLLATE {id_collation} ASC LIMIT ${limit_param}{offset_clause}"
+            "SELECT id, CAST({rank} AS BIGINT) AS resource_type_rank FROM {table} WHERE realm_id = $1{condition} ORDER BY {order_by} LIMIT ${limit_param}{offset_clause}"
         ));
         let keys: Vec<(String, i64)> = if has_anchor {
             let anchor = after.map(|cursor| cursor.id.as_str()).unwrap_or("");
@@ -989,32 +996,10 @@ impl SqlRepository {
         let mut page_args = FilterArguments::default();
         let page_predicate =
             self.scim_exact_predicate("external_id", external_id, true, &mut page_args);
-        let anchor_parameter = if after.is_some() { 3 } else { 0 };
         let mut selects = Vec::with_capacity(sources.len());
         for (table, rank) in sources {
-            if let Some(cursor) = after
-                && sort == ScimResourceSort::TypeThenId
-                && rank < cursor.type_rank
-            {
+            let Some(condition) = resource_condition(sort, rank, after, id_collation, 3) else {
                 continue;
-            }
-            let condition = match (sort, after) {
-                (ScimResourceSort::TypeThenId, Some(cursor)) if rank == cursor.type_rank => {
-                    format!(
-                        " AND id COLLATE {id_collation} > ${anchor_parameter} COLLATE {id_collation}"
-                    )
-                }
-                (ScimResourceSort::Id, Some(cursor)) if rank > cursor.type_rank => {
-                    format!(
-                        " AND id COLLATE {id_collation} >= ${anchor_parameter} COLLATE {id_collation}"
-                    )
-                }
-                (ScimResourceSort::Id, Some(_)) => {
-                    format!(
-                        " AND id COLLATE {id_collation} > ${anchor_parameter} COLLATE {id_collation}"
-                    )
-                }
-                _ => String::new(),
             };
             selects.push(format!(
                 "SELECT id, {rank} AS resource_type_rank FROM {table} WHERE realm_id = $1 AND {page_predicate}{condition}"
@@ -1024,14 +1009,7 @@ impl SqlRepository {
             tx.commit().await.map_err(storage_to_qid_error)?;
             return Ok((total, Vec::new()));
         }
-        let order_by = match sort {
-            ScimResourceSort::TypeThenId => {
-                format!("resource_type_rank ASC, id COLLATE {id_collation} ASC")
-            }
-            ScimResourceSort::Id => {
-                format!("id COLLATE {id_collation} ASC, resource_type_rank ASC")
-            }
-        };
+        let order_by = self.resource_order(sort);
         let limit_parameter = if after.is_some() { 4 } else { 3 };
         let offset_clause = if after.is_some() {
             String::new()
@@ -2125,8 +2103,9 @@ impl ScimRepository for SqlRepository {
             .map_err(storage_to_qid_error)?;
         let realm = realm_id.as_str();
         let id_collation = self.scim_id_collation();
-        if sort == ScimResourceSort::Id {
-            // Global ID-ascending order with resource type rank as the
+        if sort != ScimResourceSort::TypeThenId {
+            let order_by = self.resource_order(sort);
+            // Global ID order with resource type rank as the
             // deterministic tie-break. The database orders the UNION ALL by
             // (id, resource_type_rank); rows are then loaded only for the
             // returned page, never as complete SQL collections or per-type
@@ -2167,7 +2146,7 @@ impl ScimRepository for SqlRepository {
             }
             let keys: Vec<(String, i64)> = if let Some(target) = id_filter {
                 sqlx::query_as(AssertSqlSafe(format!(
-                    "SELECT id, resource_type_rank FROM (SELECT id AS id, 0 AS resource_type_rank FROM scim_users WHERE realm_id = $1 AND id = $2 UNION ALL SELECT id, 1 FROM scim_groups WHERE realm_id = $3 AND id = $4 UNION ALL SELECT id, 2 FROM scim_devices WHERE realm_id = $5 AND id = $6 UNION ALL SELECT id, 3 FROM scim_event_subscriptions WHERE realm_id = $7 AND id = $8) ORDER BY id COLLATE {id_collation} ASC, resource_type_rank ASC LIMIT $9 OFFSET $10",
+                    "SELECT id, resource_type_rank FROM (SELECT id AS id, 0 AS resource_type_rank FROM scim_users WHERE realm_id = $1 AND id = $2 UNION ALL SELECT id, 1 FROM scim_groups WHERE realm_id = $3 AND id = $4 UNION ALL SELECT id, 2 FROM scim_devices WHERE realm_id = $5 AND id = $6 UNION ALL SELECT id, 3 FROM scim_event_subscriptions WHERE realm_id = $7 AND id = $8) ORDER BY {order_by} LIMIT $9 OFFSET $10",
                 )))
                 .bind(realm)
                 .bind(target)
@@ -2184,7 +2163,7 @@ impl ScimRepository for SqlRepository {
                 .map_err(storage_to_qid_error)?
             } else {
                 sqlx::query_as(AssertSqlSafe(format!(
-                    "SELECT id, resource_type_rank FROM (SELECT id AS id, 0 AS resource_type_rank FROM scim_users WHERE realm_id = $1 UNION ALL SELECT id, 1 FROM scim_groups WHERE realm_id = $2 UNION ALL SELECT id, 2 FROM scim_devices WHERE realm_id = $3 UNION ALL SELECT id, 3 FROM scim_event_subscriptions WHERE realm_id = $4) ORDER BY id COLLATE {id_collation} ASC, resource_type_rank ASC LIMIT $5 OFFSET $6",
+                    "SELECT id, resource_type_rank FROM (SELECT id AS id, 0 AS resource_type_rank FROM scim_users WHERE realm_id = $1 UNION ALL SELECT id, 1 FROM scim_groups WHERE realm_id = $2 UNION ALL SELECT id, 2 FROM scim_devices WHERE realm_id = $3 UNION ALL SELECT id, 3 FROM scim_event_subscriptions WHERE realm_id = $4) ORDER BY {order_by} LIMIT $5 OFFSET $6",
                 )))
                 .bind(realm)
                 .bind(realm)
@@ -2442,14 +2421,7 @@ impl ScimRepository for SqlRepository {
                 .await?;
             let page = resources
                 .into_iter()
-                .filter(|resource| {
-                    scim_resource_key_after(
-                        resource.id(),
-                        resource.resource_type_rank(),
-                        sort,
-                        after,
-                    )
-                })
+                .filter(|resource| sort.follows(resource, after))
                 .take(limit)
                 .collect();
             return Ok((total, page));
@@ -2508,31 +2480,15 @@ impl ScimRepository for SqlRepository {
         ];
         let mut selects = Vec::with_capacity(sources.len());
         for (table, rank) in sources {
-            let condition = match sort {
-                ScimResourceSort::TypeThenId if rank < after.type_rank => continue,
-                ScimResourceSort::TypeThenId if rank == after.type_rank => {
-                    format!(" AND id COLLATE {id_collation} > $2 COLLATE {id_collation}")
-                }
-                ScimResourceSort::TypeThenId => String::new(),
-                ScimResourceSort::Id if rank > after.type_rank => {
-                    format!(" AND id COLLATE {id_collation} >= $2 COLLATE {id_collation}")
-                }
-                ScimResourceSort::Id => {
-                    format!(" AND id COLLATE {id_collation} > $2 COLLATE {id_collation}")
-                }
+            let Some(condition) = resource_condition(sort, rank, Some(after), id_collation, 2)
+            else {
+                continue;
             };
             selects.push(format!(
                 "SELECT id, {rank} AS resource_type_rank FROM {table} WHERE realm_id = $1{condition}"
             ));
         }
-        let order_by = match sort {
-            ScimResourceSort::TypeThenId => {
-                format!("resource_type_rank ASC, id COLLATE {id_collation} ASC")
-            }
-            ScimResourceSort::Id => {
-                format!("id COLLATE {id_collation} ASC, resource_type_rank ASC")
-            }
-        };
+        let order_by = self.resource_order(sort);
         let keys: Vec<(String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT id, resource_type_rank FROM ({}) ORDER BY {order_by} LIMIT $3",
             selects.join(" UNION ALL "),

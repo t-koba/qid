@@ -726,8 +726,8 @@ fn aux_delete_mutator<'a, T: AuxScimRow + 'a>(
 ///
 /// The same ID string in different types names distinct resources and never
 /// collapses. `ScimResourceSort::TypeThenId` pages User, Group, Device,
-/// EventSubscription with ascending ID within each type; `ScimResourceSort::Id`
-/// pages all types in global ascending ID order with the same type rank as a
+/// EventSubscription with ascending ID within each type; global ID sorts
+/// page all types in either direction with the same type rank as a
 /// deterministic tie-break.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScimResource {
@@ -822,6 +822,50 @@ pub enum ScimResourceSort {
     TypeThenId,
     /// Global ascending ID with resource type rank as deterministic tie-break.
     Id,
+    /// Global descending ID, still breaking ties by ascending type rank.
+    IdDescending,
+}
+
+impl ScimResourceSort {
+    pub(crate) fn compare(
+        self,
+        (rank, id): (u8, &str),
+        (other, key): (u8, &str),
+    ) -> std::cmp::Ordering {
+        match self {
+            Self::TypeThenId => (rank, id).cmp(&(other, key)),
+            Self::Id => (id, rank).cmp(&(key, other)),
+            Self::IdDescending => key.cmp(id).then(rank.cmp(&other)),
+        }
+    }
+
+    pub(crate) fn follows(self, resource: &ScimResource, after: &ScimResourceCursor) -> bool {
+        self.compare(
+            (resource.resource_type_rank(), resource.id()),
+            (after.type_rank, &after.id),
+        )
+        .is_gt()
+    }
+
+    /// Per-type seek in traversal direction. None skips an exhausted type.
+    pub(crate) fn seek(
+        self,
+        rank: u8,
+        after: Option<&ScimResourceCursor>,
+    ) -> Option<std::ops::Bound<&str>> {
+        use std::ops::Bound::*;
+        let Some(cursor) = after else {
+            return Some(Unbounded);
+        };
+        if self == Self::TypeThenId && rank != cursor.type_rank {
+            return (rank > cursor.type_rank).then_some(Unbounded);
+        }
+        Some(if rank > cursor.type_rank {
+            Included(&cursor.id)
+        } else {
+            Excluded(&cursor.id)
+        })
+    }
 }
 
 #[async_trait]
@@ -1069,8 +1113,8 @@ pub trait ScimRepository: Send + Sync + 'static {
     }
     /// Return the exact realm-only filtered total and one ordered page from one
     /// same-view snapshot. `sort` selects the default resource-type-then-ID
-    /// order or global ID-ascending order with resource type rank as the
-    /// deterministic tie-break; an optional exact `id` or `externalId`
+    /// order or global ID order in either direction with resource type rank as the
+    /// deterministic tie-break; an optional exact `id`, `externalId` or resource type
     /// predicate is applied before pagination. A zero limit or an out-of-range offset returns
     /// the exact (filtered) total and an empty page.
     async fn query_scim_resources_page(

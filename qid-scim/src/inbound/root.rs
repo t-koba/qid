@@ -2,7 +2,7 @@
 //!
 //! Deliberately documented subset: no filter, exact `id eq`, exact
 //! `externalId eq`, or exact `meta.resourceType eq`, no `sortBy`
-//! (type-then-ID) or `sortBy=id` with ascending global order, bounded
+//! (type-then-ID) or `sortBy=id` with either global ID direction, bounded
 //! index/cursor pagination bound to the resolved realm, raw filter, and
 //! normalized sort.
 

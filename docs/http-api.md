@@ -548,10 +548,10 @@ Supported subset:
   Every other or malformed filter returns HTTP 400 and is never ignored.
 - `sortBy` is absent (default type-then-ID order: User, Group, Device,
   EventSubscription with ascending ID in each type) or exactly `id`
-  (case-insensitive) for global ID-ascending order with resource type rank as
-  the deterministic tie-break. `sortOrder`, when present, must be `ascending`
-  (case-insensitive). `descending`, any other field, stray `sortOrder`, or
-  malformed sort keys return HTTP 400.
+  (case-insensitive) for global ID order. With `sortBy=id`, `sortOrder` accepts
+  `ascending` (default) or `descending`, case-insensitively. Both directions
+  break ties in the type order above and have distinct cursor scopes. Other
+  fields or directions, stray `sortOrder`, or malformed sort keys return HTTP 400.
 - Pagination uses the shared SCIM collection cursor contract described below.
   Root cursors bind the `Root` collection, the resolved realm, the raw filter,
   and normalized sort; cursors from other collections, realms, filters, or

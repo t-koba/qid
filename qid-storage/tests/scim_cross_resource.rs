@@ -192,6 +192,12 @@ async fn assert_mutation_safe_keyset(repo: &AnyRepository, realm: &RealmId, pref
     assert_eq!(after_page, expected);
 }
 
+const SORTS: [ScimResourceSort; 3] = [
+    ScimResourceSort::TypeThenId,
+    ScimResourceSort::Id,
+    ScimResourceSort::IdDescending,
+];
+
 async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
     let tenant = TenantId::from(format!("{prefix}-tenant").as_str());
     let realm_a = RealmId::from(format!("{prefix}-corp").as_str());
@@ -212,6 +218,8 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
         let mut scim_user = user(&user_id, a, &format!("user-{suffix}"));
         if suffix == "a" {
             scim_user.external_id = Some(format!("{prefix}-external-user-a"));
+        } else {
+            scim_user.external_id = Some(format!("{prefix}-shared"));
         }
         repo.create_scim_user(&scim_user).await.unwrap();
 
@@ -222,12 +230,16 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
         );
         if suffix == "a" {
             scim_group.external_id = Some(format!("{prefix}-external-group-a"));
+        } else {
+            scim_group.external_id = Some(format!("{prefix}-shared"));
         }
         repo.create_scim_group(&scim_group).await.unwrap();
 
         let mut scim_device = device(&format!("{prefix}-d-{suffix}"), a);
         if suffix == "a" {
             scim_device.external_id = Some(format!("{prefix}-external-device-a"));
+        } else {
+            scim_device.external_id = Some(format!("{prefix}-shared"));
         }
         repo.create_scim_device(&scim_device).await.unwrap();
         repo.create_scim_event_subscription(&subscription(&format!("{prefix}-s-{suffix}"), a))
@@ -391,10 +403,40 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
     assert_eq!(other_id_total, 4);
     assert_id_order(&other_id);
 
+    let descending = ScimResourceSort::IdDescending;
+    let mut expected = full.clone();
+    // Stable sort keeps default type order for equal IDs.
+    expected.sort_by(|a, b| b.id().cmp(a.id()));
+    let (t, page) = repo
+        .query_scim_resources_page(&realm_a, descending, None, 1, 7)
+        .await
+        .unwrap();
+    assert_eq!(t, total);
+    assert_eq!(page, expected[1..8]);
+    let shared = ScimResourceFilter::ExternalId(format!("{prefix}-shared"));
+    let (t, first) = repo
+        .query_scim_resources_page(&realm_a, descending, Some(&shared), 0, 1)
+        .await
+        .unwrap();
+    assert_eq!(t, 3);
+    assert_eq!(first[0].id(), format!("{prefix}-u-b"));
+    let (t, rest) = repo
+        .query_scim_resources_page_after(
+            &realm_a,
+            descending,
+            Some(&shared),
+            &resource_cursor(&first[0]),
+            3,
+        )
+        .await
+        .unwrap();
+    assert_eq!(t, 3);
+    assert_eq!(rest.iter().map(kind_rank).collect::<Vec<_>>(), [1, 2]);
+
     // Exact `id eq` filtering.
     let tie = format!("{prefix}-tie");
     let tie_filter = ScimResourceFilter::Id(tie.clone());
-    for sort in [ScimResourceSort::TypeThenId, ScimResourceSort::Id] {
+    for sort in SORTS {
         let (t, page) = repo
             .query_scim_resources_page(&realm_a, sort, Some(&tie_filter), 0, usize::MAX)
             .await
@@ -432,7 +474,7 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
     // Single-type hit.
     let single = format!("{prefix}-u-a");
     let single_filter = ScimResourceFilter::Id(single.clone());
-    for sort in [ScimResourceSort::TypeThenId, ScimResourceSort::Id] {
+    for sort in SORTS {
         let (t, page) = repo
             .query_scim_resources_page(&realm_a, sort, Some(&single_filter), 0, usize::MAX)
             .await
@@ -448,7 +490,7 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
         (format!("{prefix}-external-device-a"), 2),
     ] {
         let filter = ScimResourceFilter::ExternalId(external_id.clone());
-        for sort in [ScimResourceSort::TypeThenId, ScimResourceSort::Id] {
+        for sort in SORTS {
             let (t, page) = repo
                 .query_scim_resources_page(&realm_a, sort, Some(&filter), 0, 32)
                 .await
@@ -496,7 +538,7 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
 
     // Missing ID and cross-realm isolation for the filter.
     let missing_filter = ScimResourceFilter::Id("no-such-id".to_owned());
-    for sort in [ScimResourceSort::TypeThenId, ScimResourceSort::Id] {
+    for sort in SORTS {
         let (t, page) = repo
             .query_scim_resources_page(&realm_a, sort, Some(&missing_filter), 0, usize::MAX)
             .await
@@ -601,7 +643,7 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
 
     // Canonical `resourceType` selection: each canonical value selects exactly
     // its own type with an exact total, realm isolation, offset boundaries and
-    // keyset continuation under both sorts; unknown values match nothing.
+    // keyset continuation under all sorts; unknown values match nothing.
     for (value, expected_rank) in [
         ("User", 0u8),
         ("Group", 1u8),
@@ -609,7 +651,7 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
         ("EventSubscription", 3u8),
     ] {
         let filter = ScimResourceFilter::ResourceType(value.to_owned());
-        for sort in [ScimResourceSort::TypeThenId, ScimResourceSort::Id] {
+        for sort in SORTS {
             let (total, full) = repo
                 .query_scim_resources_page(&realm_a, sort, Some(&filter), 0, 32)
                 .await
@@ -623,8 +665,8 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
             );
             for window in full.windows(2) {
                 assert!(
-                    window[0].id() <= window[1].id(),
-                    "{value} page is not ID-ascending for {sort:?}"
+                    (window[0].id() > window[1].id()) == (sort == ScimResourceSort::IdDescending),
+                    "{value} page has wrong ID order for {sort:?}"
                 );
             }
             assert_keyset_pages(repo, &realm_a, sort, Some(&filter)).await;
@@ -700,10 +742,10 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
         assert_eq!((t, page.len()), (0, 0), "{value} missing realm");
     }
     // Unknown `resourceType` values are case-sensitive and match nothing on
-    // both the index and cursor paths under both sorts.
+    // both the index and cursor paths under all sorts.
     for unknown in ["user", "Bogus"] {
         let filter = ScimResourceFilter::ResourceType(unknown.to_owned());
-        for sort in [ScimResourceSort::TypeThenId, ScimResourceSort::Id] {
+        for sort in SORTS {
             let (t, page) = repo
                 .query_scim_resources_page(&realm_a, sort, Some(&filter), 0, 32)
                 .await
@@ -788,7 +830,7 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
         .unwrap();
     assert_eq!((total, page.len()), (3, 0), "past-type user cursor");
 
-    for sort in [ScimResourceSort::TypeThenId, ScimResourceSort::Id] {
+    for sort in SORTS {
         assert_keyset_pages(repo, &realm_a, sort, None).await;
     }
     assert_mutation_safe_keyset(repo, &realm_a, prefix).await;

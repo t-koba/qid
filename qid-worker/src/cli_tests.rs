@@ -66,6 +66,7 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
     stored["realm_issuers"]["r"] = serde_json::json!("https://r.example.org");
     stored["users"]["u"] = serde_json::json!({"id":"u", "realm_id":"r", "email_verified":false});
     stored["ciam_attestations"]["u"] = serde_json::json!({"user_id":"u", "realm_id":"r", "trust_framework":"test", "verified_at_epoch_seconds":1, "expires_at_epoch_seconds":2, "claims":{}});
+    stored["aauth_agent_enrollments"]["1:22:23:rhttps://ps.example.comaauth:alice@example.com"] = serde_json::json!({"realm_id":"r", "person_server_issuer":"https://ps.example.com", "agent_id":"aauth:alice@example.com", "user_id":"u", "public_key_jwk":{"kty":"OKP","crv":"Ed25519","x":"abc"}, "created_at_epoch_seconds":1, "expires_at_epoch_seconds":2, "revoked_at_epoch_seconds":null});
     stored["dcr_iat_uses"] = serde_json::json!({"1": {"fixture-fingerprint": 1}});
     std::fs::write(&store, serde_json::to_vec(&stored).unwrap()).unwrap();
     let args = Args::try_parse_from([
@@ -77,9 +78,10 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
     .unwrap();
     let result = run(args).await.unwrap();
     assert_eq!(result["command"], "push_cleanup");
-    assert_eq!(result["deleted"], 3);
+    assert_eq!(result["deleted"], 4);
     assert_eq!(result["selector_rows_cleared"], 0);
     assert_eq!(result["ciam_attestations_deleted"], 1);
+    assert_eq!(result["aauth_agent_enrollments_deleted"], 1);
     assert_eq!(result["admin_elevations_deleted"], 1);
     assert_eq!(result["dcr_iat_uses_deleted"], 1);
     let repo = AnyRepository::connect(store.to_str().unwrap())

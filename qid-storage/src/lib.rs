@@ -291,6 +291,11 @@ delegate!(CiamRepository {
     current_ciam_attestation(&self, realm: &qid_core::tenant::RealmId, user: &str, now: u64) -> QidResult<Option<qid_core::identity_assurance::Attestation>>;
     revoke_ciam_attestation(&self, realm: &qid_core::tenant::RealmId, user: &str, audit: &qid_core::models::AuditEvent) -> QidResult<()>;
     cleanup_expired_ciam_attestations(&self, now: u64, limit: u32) -> QidResult<u64>;
+    put_aauth_agent_enrollment(&self, enrollment: &qid_core::aauth::AgentEnrollment, audit: &qid_core::models::AuditEvent) -> QidResult<()>;
+    aauth_agent_enrollment(&self, realm: &qid_core::tenant::RealmId, issuer: &str, agent_id: &str) -> QidResult<Option<qid_core::aauth::AgentEnrollment>>;
+    list_aauth_agent_enrollments(&self, realm: &qid_core::tenant::RealmId, issuer: &str, user_id: &str) -> QidResult<Vec<qid_core::aauth::AgentEnrollment>>;
+    revoke_aauth_agent_enrollment(&self, realm: &qid_core::tenant::RealmId, issuer: &str, agent_id: &str, revoked_at_epoch_seconds: u64, audit: &qid_core::models::AuditEvent) -> QidResult<bool>;
+    delete_expired_aauth_agent_enrollments(&self, now: u64, limit: u32) -> QidResult<u64>;
 
     store_ciam_consent_grant(&self, grant: &qid_core::models::CiamConsentGrant) -> QidResult<()>;
     list_ciam_consent_grants(&self, realm_id: &qid_core::tenant::RealmId, user_id: &str, client_id: Option<&str>) -> QidResult<Vec<qid_core::models::CiamConsentGrant>>;

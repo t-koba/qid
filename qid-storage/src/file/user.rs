@@ -233,6 +233,11 @@ impl Store {
         for user in users {
             self.replace_attestation(user, None);
         }
+        self.aauth_agent_enrollments.retain(|_, enrollment| {
+            !users.contains(&enrollment.user_id) && !in_realm(&enrollment.realm_id)
+        });
+        self.aauth_enrollment_expiries
+            .retain(|(_, key)| self.aauth_agent_enrollments.contains_key(key));
         self.ciam_profiles
             .retain(|_, profile| !users.contains(&profile.user_id) && !in_realm(&profile.realm_id));
         self.ciam_consent_grants

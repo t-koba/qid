@@ -1241,6 +1241,47 @@ pub trait CiamRepository: Send + Sync + 'static {
     ) -> QidResult<()>;
     async fn cleanup_expired_ciam_attestations(&self, now: u64, limit: u32) -> QidResult<u64>;
 
+    /// Insert or replace the agent enrollment for an existing account in the
+    /// exact realm. The trusted caller verifies enrollment evidence and
+    /// supplies the audit event. The write commits atomically with the audit.
+    async fn put_aauth_agent_enrollment(
+        &self,
+        enrollment: &qid_core::aauth::AgentEnrollment,
+        audit: &AuditEvent,
+    ) -> QidResult<()>;
+    /// Return the enrollment for the exact (realm, issuer, agent) binding,
+    /// including revocation state. The caller decides usability.
+    async fn aauth_agent_enrollment(
+        &self,
+        realm: &qid_core::tenant::RealmId,
+        issuer: &str,
+        agent_id: &str,
+    ) -> QidResult<Option<qid_core::aauth::AgentEnrollment>>;
+    /// List one user's enrollments under an issuer in deterministic
+    /// `agent_id` order.
+    async fn list_aauth_agent_enrollments(
+        &self,
+        realm: &qid_core::tenant::RealmId,
+        issuer: &str,
+        user_id: &str,
+    ) -> QidResult<Vec<qid_core::aauth::AgentEnrollment>>;
+    /// Record revocation for an existing enrollment and return true.
+    /// Revoking an already-revoked enrollment keeps the earlier timestamp
+    /// and returns true. An unknown binding is a silent `Ok(false)` no-op
+    /// that still records the audit. The write commits atomically with the
+    /// audit.
+    async fn revoke_aauth_agent_enrollment(
+        &self,
+        realm: &qid_core::tenant::RealmId,
+        issuer: &str,
+        agent_id: &str,
+        revoked_at_epoch_seconds: u64,
+        audit: &AuditEvent,
+    ) -> QidResult<bool>;
+    /// Delete expired enrollments (`expires_at <= now`, revoked or not) in
+    /// expiry order, up to `limit` rows. Unaudited worker cleanup.
+    async fn delete_expired_aauth_agent_enrollments(&self, now: u64, limit: u32) -> QidResult<u64>;
+
     /// Store a CIAM consent grant.
     ///
     /// Grant IDs are global: an existing ID is bound to its incumbent owner

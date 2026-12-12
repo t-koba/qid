@@ -1,6 +1,7 @@
 use async_trait::async_trait;
-use qid_core::identity_assurance::Attestation;
+use qid_core::{aauth::AgentEnrollment, identity_assurance::Attestation};
 
+use super::aauth::enrollment_key;
 use super::{audit::push_audit_event, insert::validate_new_record, *};
 
 #[async_trait]
@@ -811,6 +812,137 @@ impl CiamRepository for FileRepository {
         })
         .await
     }
+
+    async fn put_aauth_agent_enrollment(
+        &self,
+        enrollment: &AgentEnrollment,
+        audit: &AuditEvent,
+    ) -> QidResult<()> {
+        crate::domain::validate_aauth_enrollment_audit(
+            audit,
+            &enrollment.realm_id,
+            &enrollment.user_id,
+            "aauth.agent_enrollment.put",
+        )?;
+        enrollment.validate()?;
+        let enrollment = enrollment.clone();
+        self.change_aauth_enrollments(Some(audit), move |store| {
+            if !store.owns_aauth_enrollment(&enrollment) {
+                return Err(QidError::NotFound {
+                    resource: "aauth enrollment owner".into(),
+                });
+            }
+            Ok(vec![(
+                enrollment_key(
+                    &enrollment.realm_id,
+                    &enrollment.person_server_issuer,
+                    &enrollment.agent_id,
+                ),
+                Some(enrollment),
+            )])
+        })
+        .await
+        .map(|_| ())
+    }
+
+    async fn aauth_agent_enrollment(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+        agent_id: &str,
+    ) -> QidResult<Option<AgentEnrollment>> {
+        let store = self.store.read().await;
+        Ok(store
+            .aauth_agent_enrollments
+            .get(&enrollment_key(&realm.0, issuer, agent_id))
+            .filter(|enrollment| {
+                enrollment.realm_id == realm.0
+                    && enrollment.person_server_issuer == issuer
+                    && enrollment.agent_id == agent_id
+                    && store.aauth_enrollment_user_matches(enrollment)
+            })
+            .cloned())
+    }
+
+    async fn list_aauth_agent_enrollments(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+        user_id: &str,
+    ) -> QidResult<Vec<AgentEnrollment>> {
+        let store = self.store.read().await;
+        let mut enrollments = store
+            .aauth_agent_enrollments
+            .values()
+            .filter(|enrollment| {
+                enrollment.realm_id == realm.0
+                    && enrollment.person_server_issuer == issuer
+                    && enrollment.user_id == user_id
+                    && store.aauth_enrollment_user_matches(enrollment)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        enrollments.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
+        Ok(enrollments)
+    }
+
+    async fn revoke_aauth_agent_enrollment(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+        agent_id: &str,
+        revoked_at_epoch_seconds: u64,
+        audit: &AuditEvent,
+    ) -> QidResult<bool> {
+        // The binding identifies the account; a present enrollment pins the
+        // audit target to its bound user, while an unknown binding still
+        // records the audit (mirroring attestation revocation) and reports
+        // false below.
+        let bound = self.aauth_agent_enrollment(realm, issuer, agent_id).await?;
+        let expected = bound
+            .as_ref()
+            .map(|enrollment| enrollment.user_id.as_str())
+            .unwrap_or_else(|| audit.target_id.as_str());
+        crate::domain::validate_aauth_enrollment_audit(
+            audit,
+            realm.as_str(),
+            expected,
+            "aauth.agent_enrollment.revoke",
+        )?;
+        let key = enrollment_key(&realm.0, issuer, agent_id);
+        self.change_aauth_enrollments(Some(audit), |store| {
+            let Some(existing) = store
+                .aauth_agent_enrollments
+                .get(&key)
+                .filter(|enrollment| enrollment.realm_id == realm.0)
+            else {
+                return Ok(vec![]);
+            };
+            let mut updated = existing.clone();
+            // Idempotent revocation keeps the earlier timestamp.
+            if updated.revoked_at_epoch_seconds.is_none() {
+                updated.revoked_at_epoch_seconds = Some(revoked_at_epoch_seconds);
+            }
+            updated.validate()?;
+            Ok(vec![(key.clone(), Some(updated))])
+        })
+        .await
+        .map(|changed| changed == 1)
+    }
+
+    async fn delete_expired_aauth_agent_enrollments(&self, now: u64, limit: u32) -> QidResult<u64> {
+        crate::oidc_continuation::validate_cleanup(now, limit)?;
+        self.change_aauth_enrollments(None, |store| {
+            Ok(store
+                .aauth_enrollment_expiries
+                .iter()
+                .take_while(|(expiry, _)| *expiry <= now)
+                .take(limit as usize)
+                .map(|(_, key)| (key.clone(), None))
+                .collect())
+        })
+        .await
+    }
 }
 
 impl FileRepository {
@@ -823,7 +955,7 @@ impl FileRepository {
             .await
     }
 
-    async fn persist_unless_cancelled(
+    pub(super) async fn persist_unless_cancelled(
         &self,
         save_guard: &impl Sync,
         store: &Store,

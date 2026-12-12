@@ -37,7 +37,7 @@ pub(crate) struct Args {
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
-    /// Delete bounded batches of expired push, OIDC, CIAM attestation, admin elevation, and DCR usage records.
+    /// Delete bounded batches of expired push, OIDC, CIAM attestation, AAuth agent enrollment, admin elevation, and DCR usage records.
     /// Also clear expired verified_claims request selectors.
     /// Schedule repeated invocations externally; never deletes authenticator tombstones.
     PushCleanup {
@@ -410,6 +410,9 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<serde_json::Value> {
                 repo.cleanup_expired_oidc_continuations(now, limit).await?;
             let ciam_attestations_deleted =
                 repo.cleanup_expired_ciam_attestations(now, limit).await?;
+            let aauth_agent_enrollments_deleted = repo
+                .delete_expired_aauth_agent_enrollments(now, limit)
+                .await?;
             let admin_elevations_deleted =
                 repo.cleanup_expired_admin_elevations(now, limit).await?;
             let selector_rows_cleared = repo
@@ -420,7 +423,8 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<serde_json::Value> {
                 "command": "push_cleanup",
                 "selector_rows_cleared":selector_rows_cleared,
                 "ciam_attestations_deleted": ciam_attestations_deleted,
-                "deleted": ciam_attestations_deleted + push_deleted + oidc_continuations_deleted + admin_elevations_deleted + dcr_iat_uses_deleted,
+                "aauth_agent_enrollments_deleted": aauth_agent_enrollments_deleted,
+                "deleted": ciam_attestations_deleted + aauth_agent_enrollments_deleted + push_deleted + oidc_continuations_deleted + admin_elevations_deleted + dcr_iat_uses_deleted,
                 "push_deleted": push_deleted,
                 "oidc_continuations_deleted": oidc_continuations_deleted,
                 "admin_elevations_deleted": admin_elevations_deleted,

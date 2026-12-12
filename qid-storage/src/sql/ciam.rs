@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use qid_core::identity_assurance::Attestation;
+use qid_core::{aauth::AgentEnrollment, identity_assurance::Attestation};
 
 use super::*;
 
@@ -773,6 +773,163 @@ impl CiamRepository for SqlRepository {
         crate::oidc_continuation::validate_cleanup(now, limit)?;
         // Recheck expiry after any concurrent replacement in PostgreSQL.
         sqlx::query("DELETE FROM ciam_attestations WHERE expires_at <= $1 AND user_id IN (SELECT user_id FROM ciam_attestations WHERE expires_at <= $1 ORDER BY expires_at, user_id LIMIT $2)")
+            .bind(now as i64).bind(i64::from(limit)).execute(&self.pool).await.map(|r|r.rows_affected()).map_err(storage_to_qid_error)
+    }
+
+    async fn put_aauth_agent_enrollment(
+        &self,
+        enrollment: &AgentEnrollment,
+        audit: &AuditEvent,
+    ) -> QidResult<()> {
+        crate::domain::validate_aauth_enrollment_audit(
+            audit,
+            &enrollment.realm_id,
+            &enrollment.user_id,
+            "aauth.agent_enrollment.put",
+        )?;
+        enrollment.validate()?;
+        let public_key =
+            serde_json::to_string(&enrollment.public_key_jwk).map_err(|_| QidError::Internal {
+                message: "aauth enrollment serialization failed".into(),
+            })?;
+        // Prevent deletion and ID reuse between checking ownership and replacement.
+        let mut tx = self
+            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        let owner: Option<(String,)> = sqlx::query_as(match self.database_kind {
+            SqlDatabaseKind::Sqlite => "SELECT id FROM users WHERE id = $1 AND realm_id = $2",
+            SqlDatabaseKind::Postgres => {
+                "SELECT id FROM users WHERE id = $1 AND realm_id = $2 FOR KEY SHARE"
+            }
+        })
+        .bind(&enrollment.user_id)
+        .bind(&enrollment.realm_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage_to_qid_error)?;
+        if owner.is_none() {
+            return Err(QidError::NotFound {
+                resource: "aauth enrollment owner".into(),
+            });
+        }
+        sqlx::query("INSERT INTO aauth_agent_enrollments (realm_id, person_server_issuer, agent_id, user_id, public_key_jwk, created_at, expires_at, revoked_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) \
+            ON CONFLICT(realm_id, person_server_issuer, agent_id) DO UPDATE SET user_id = excluded.user_id, public_key_jwk = excluded.public_key_jwk, created_at = excluded.created_at, expires_at = excluded.expires_at, revoked_at = excluded.revoked_at")
+            .bind(&enrollment.realm_id).bind(&enrollment.person_server_issuer).bind(&enrollment.agent_id).bind(&enrollment.user_id).bind(public_key)
+            .bind(enrollment.created_at_epoch_seconds as i64).bind(enrollment.expires_at_epoch_seconds as i64).bind(enrollment.revoked_at_epoch_seconds.map(|value| value as i64))
+            .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
+        Self::append_audit_event_in(&mut tx, audit).await?;
+        tx.commit().await.map_err(storage_to_qid_error)
+    }
+
+    async fn aauth_agent_enrollment(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+        agent_id: &str,
+    ) -> QidResult<Option<AgentEnrollment>> {
+        let row: Option<(String, String, i64, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT a.user_id, a.public_key_jwk, a.created_at, a.expires_at, a.revoked_at FROM aauth_agent_enrollments a \
+             JOIN users u ON u.id = a.user_id AND u.realm_id = a.realm_id WHERE a.realm_id = $1 AND a.person_server_issuer = $2 AND a.agent_id = $3",
+        )
+        .bind(realm.as_str()).bind(issuer).bind(agent_id).fetch_optional(&self.pool).await.map_err(storage_to_qid_error)?;
+        let Some((user_id, public_key, created, expires, revoked)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(AgentEnrollment {
+            realm_id: realm.0.clone(),
+            person_server_issuer: issuer.into(),
+            agent_id: agent_id.into(),
+            user_id,
+            public_key_jwk: serde_json::from_str(&public_key).map_err(|_| QidError::Internal {
+                message: "invalid stored aauth enrollment key".into(),
+            })?,
+            created_at_epoch_seconds: created.try_into().unwrap_or_default(),
+            expires_at_epoch_seconds: expires.try_into().unwrap_or_default(),
+            revoked_at_epoch_seconds: revoked.map(|value| value as u64),
+        }))
+    }
+
+    async fn list_aauth_agent_enrollments(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+        user_id: &str,
+    ) -> QidResult<Vec<AgentEnrollment>> {
+        let rows: Vec<(String, String, i64, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT a.agent_id, a.public_key_jwk, a.created_at, a.expires_at, a.revoked_at FROM aauth_agent_enrollments a \
+             JOIN users u ON u.id = a.user_id AND u.realm_id = a.realm_id WHERE a.realm_id = $1 AND a.person_server_issuer = $2 AND a.user_id = $3 ORDER BY a.agent_id ASC",
+        )
+        .bind(realm.as_str()).bind(issuer).bind(user_id).fetch_all(&self.pool).await.map_err(storage_to_qid_error)?;
+        rows.into_iter()
+            .map(|(agent_id, public_key, created, expires, revoked)| {
+                Ok(AgentEnrollment {
+                    realm_id: realm.0.clone(),
+                    person_server_issuer: issuer.into(),
+                    agent_id,
+                    user_id: user_id.into(),
+                    public_key_jwk: serde_json::from_str(&public_key).map_err(|_| {
+                        QidError::Internal {
+                            message: "invalid stored aauth enrollment key".into(),
+                        }
+                    })?,
+                    created_at_epoch_seconds: created.try_into().unwrap_or_default(),
+                    expires_at_epoch_seconds: expires.try_into().unwrap_or_default(),
+                    revoked_at_epoch_seconds: revoked.map(|value| value as u64),
+                })
+            })
+            .collect()
+    }
+
+    async fn revoke_aauth_agent_enrollment(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+        agent_id: &str,
+        revoked_at_epoch_seconds: u64,
+        audit: &AuditEvent,
+    ) -> QidResult<bool> {
+        let bound = self.aauth_agent_enrollment(realm, issuer, agent_id).await?;
+        let expected = bound
+            .as_ref()
+            .map(|enrollment| enrollment.user_id.as_str())
+            .unwrap_or_else(|| audit.target_id.as_str());
+        crate::domain::validate_aauth_enrollment_audit(
+            audit,
+            realm.as_str(),
+            expected,
+            "aauth.agent_enrollment.revoke",
+        )?;
+        let mut tx = self
+            .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        let mut updated = match bound {
+            Some(enrollment) => enrollment,
+            None => {
+                // Unknown bindings still record the audit, mirroring
+                // attestation revocation.
+                Self::append_audit_event_in(&mut tx, audit).await?;
+                tx.commit().await.map_err(storage_to_qid_error)?;
+                return Ok(false);
+            }
+        };
+        // Idempotent revocation keeps the earlier timestamp.
+        if updated.revoked_at_epoch_seconds.is_none() {
+            updated.revoked_at_epoch_seconds = Some(revoked_at_epoch_seconds);
+        }
+        updated.validate()?;
+        sqlx::query("UPDATE aauth_agent_enrollments SET revoked_at = $1 WHERE realm_id = $2 AND person_server_issuer = $3 AND agent_id = $4")
+            .bind(updated.revoked_at_epoch_seconds.map(|value| value as i64))
+            .bind(realm.as_str()).bind(issuer).bind(agent_id)
+            .execute(&mut *tx).await.map_err(storage_to_qid_error)?;
+        Self::append_audit_event_in(&mut tx, audit).await?;
+        tx.commit().await.map_err(storage_to_qid_error)?;
+        Ok(true)
+    }
+
+    async fn delete_expired_aauth_agent_enrollments(&self, now: u64, limit: u32) -> QidResult<u64> {
+        crate::oidc_continuation::validate_cleanup(now, limit)?;
+        // Recheck expiry after any concurrent replacement in PostgreSQL.
+        sqlx::query("DELETE FROM aauth_agent_enrollments WHERE expires_at <= $1 AND (realm_id, person_server_issuer, agent_id) IN (SELECT realm_id, person_server_issuer, agent_id FROM aauth_agent_enrollments WHERE expires_at <= $1 ORDER BY expires_at, realm_id, person_server_issuer, agent_id LIMIT $2)")
             .bind(now as i64).bind(i64::from(limit)).execute(&self.pool).await.map(|r|r.rows_affected()).map_err(storage_to_qid_error)
     }
 }

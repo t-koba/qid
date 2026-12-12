@@ -186,7 +186,8 @@ configuration values already overwritten by the old sentinel alias.
 ## ciam
 
 Model types: `CiamConsentGrant`, `CiamVerificationChallengeRecord`,
-`CiamIdentityLink`, `PasswordResetToken`, `CiamProgressiveProfile`, `Attestation`.
+`CiamIdentityLink`, `PasswordResetToken`, `CiamProgressiveProfile`, `Attestation`,
+`AgentEnrollment`.
 
 `put_ciam_attestation` atomically replaces one proofing snapshot per existing
 user in the exact realm. Only a trusted caller that has verified the evidence
@@ -202,6 +203,22 @@ respectively. Duplicate event IDs abort the write. Keep claims out of the audit.
 The [admin API](http-api.md#ciam-proofing-snapshots) supplies the snapshot and
 server clock; it does not grant disclosure. Scheduled `push-cleanup` reclaims
 expired snapshots in bounded expiry order.
+
+`put_aauth_agent_enrollment` insert-or-replaces one agent enrollment per
+`(realm_id, person_server_issuer, agent_id)` binding for an existing user in
+the exact realm; the file key length-prefixes each scope so delimiter-bearing
+components cannot alias. `aauth_agent_enrollment` returns the stored record
+including revocation state, and `list_aauth_agent_enrollments` returns one
+user's enrollments under an issuer in `agent_id` order; the caller decides
+usability via `is_usable_at`. `revoke_aauth_agent_enrollment` records
+`revoked_at` and returns true, keeps the earlier timestamp on repeat, and
+returns false for an unknown binding. Deleting the bound user or realm also
+removes its enrollments (file: same `remove_auth_state` path as attestations;
+SQL: `ON DELETE CASCADE` foreign keys, like `ciam_attestations`). Put and
+revoke (even for an unknown binding) commit together with a fresh audit event
+naming `aauth.agent_enrollment.put` or `aauth.agent_enrollment.revoke`.
+Scheduled `push-cleanup` reclaims expired enrollments, revoked or not, in
+bounded expiry order.
 
 | write | owner key | identity key | mutable fields | same-owner collision | enforcement (file:line) |
 |---|---|---|---|---|---|

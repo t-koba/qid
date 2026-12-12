@@ -23,6 +23,9 @@ use crate::{
     VcRepository, WorkloadRepository,
 };
 
+mod aauth;
+#[cfg(test)]
+mod aauth_enrollment_tests;
 mod admin;
 #[cfg(test)]
 mod attestation_tests;
@@ -255,6 +258,11 @@ struct Store {
     #[serde(skip)]
     attestation_expiries: BTreeSet<(u64, String)>,
     #[serde(default)]
+    aauth_agent_enrollments: HashMap<String, qid_core::aauth::AgentEnrollment>,
+    // Derived on load and maintained with the rows under the store lock.
+    #[serde(skip)]
+    aauth_enrollment_expiries: BTreeSet<(u64, String)>,
+    #[serde(default)]
     ciam_profiles: HashMap<String, CiamProgressiveProfile>,
     workload_identities: HashMap<String, WorkloadIdentity>,
     #[serde(default)]
@@ -436,6 +444,24 @@ impl FileRepository {
             store
                 .attestation_expiries
                 .insert((a.expires_at_epoch_seconds, user.clone()));
+        }
+        for (key, enrollment) in &store.aauth_agent_enrollments {
+            if key
+                != &aauth::enrollment_key(
+                    &enrollment.realm_id,
+                    &enrollment.person_server_issuer,
+                    &enrollment.agent_id,
+                )
+                || !store.aauth_enrollment_user_matches(enrollment)
+                || enrollment.validate().is_err()
+            {
+                return Err(QidError::Internal {
+                    message: "invalid stored aauth enrollment or owner".into(),
+                });
+            }
+            store
+                .aauth_enrollment_expiries
+                .insert((enrollment.expires_at_epoch_seconds, key.clone()));
         }
         let migrated_dcr = store.dcr_iat_uses.migrated;
         for (id, row) in &store.admin_elevations {

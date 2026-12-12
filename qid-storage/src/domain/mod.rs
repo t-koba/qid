@@ -27,6 +27,27 @@ pub(crate) fn validate_attestation_audit(
     Ok(())
 }
 
+pub(crate) fn validate_aauth_enrollment_audit(
+    event: &AuditEvent,
+    realm: &str,
+    user: &str,
+    action: &str,
+) -> QidResult<()> {
+    if event.actor.trim().is_empty()
+        || event.realm_id.as_deref() != Some(realm)
+        || event.target_type != "user"
+        || event.target_id != user
+        || event.action != action
+    {
+        return Err(QidError::BadRequest {
+            message:
+                "aauth enrollment audit must identify the actor, operation and account in its realm"
+                    .into(),
+        });
+    }
+    Ok(())
+}
+
 /// Validate that a session can be created (no duplicate id).
 pub fn validate_session_creation(existing: Option<&Session>) -> QidResult<()> {
     if let Some(s) = existing {

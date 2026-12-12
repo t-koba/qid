@@ -1,0 +1,430 @@
+use super::*;
+use crate::AnyRepository;
+use qid_core::aauth::AgentEnrollment;
+use sqlx::Connection;
+
+const ISSUER: &str = "https://ps.example.com";
+const OTHER_ISSUER: &str = "https://other.example.com";
+
+fn account(id: &str, realm: &str) -> User {
+    User {
+        id: id.into(),
+        realm_id: realm.into(),
+        email: None,
+        email_verified: false,
+        display_name: None,
+        failed_login_attempts: 0,
+        locked_until: None,
+        org: None,
+    }
+}
+
+fn enrollment() -> AgentEnrollment {
+    AgentEnrollment {
+        realm_id: "r".into(),
+        person_server_issuer: ISSUER.into(),
+        agent_id: "aauth:alice@example.com".into(),
+        user_id: "u".into(),
+        public_key_jwk: serde_json::json!({"kty": "OKP", "crv": "Ed25519", "x": "abc"}),
+        created_at_epoch_seconds: 10,
+        expires_at_epoch_seconds: 20,
+        revoked_at_epoch_seconds: None,
+    }
+}
+
+fn sibling(agent: &str, user: &str, realm: &str, issuer: &str, expires: u64) -> AgentEnrollment {
+    AgentEnrollment {
+        realm_id: realm.into(),
+        person_server_issuer: issuer.into(),
+        agent_id: agent.into(),
+        user_id: user.into(),
+        public_key_jwk: serde_json::json!({"kty": "OKP", "crv": "Ed25519", "x": "abc"}),
+        created_at_epoch_seconds: 10,
+        expires_at_epoch_seconds: expires,
+        revoked_at_epoch_seconds: None,
+    }
+}
+
+fn audit(id: &str, op: &str) -> AuditEvent {
+    AuditEvent {
+        id: id.into(),
+        realm_id: Some("r".into()),
+        actor: "admin".into(),
+        action: format!("aauth.agent_enrollment.{op}"),
+        target_type: "user".into(),
+        target_id: "u".into(),
+        reason: String::new(),
+        metadata_json: serde_json::json!({}),
+        created_at: 10,
+        previous_hash: None,
+        event_hash: None,
+    }
+}
+
+async fn seed(repo: &impl crate::Repository) {
+    for realm in ["r", "peer"] {
+        repo.create_realm(
+            &"tenant".into(),
+            &realm.into(),
+            &format!("https://{realm}.example.org"),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    for (id, realm) in [("u", "r"), ("v", "r"), ("w", "peer")] {
+        repo.create_user(&account(id, realm)).await.unwrap();
+    }
+    repo.put_aauth_agent_enrollment(&enrollment(), &audit("seed", "put"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn file_and_sqlite_aauth_enrollment_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.json");
+    for url in [
+        path.display().to_string(),
+        format!("sqlite:{}", dir.path().join("store.db").display()),
+    ] {
+        let repo = AnyRepository::connect(&url).await.unwrap();
+        seed(&repo).await;
+        let realm = RealmId::from("r");
+        let peer = RealmId::from("peer");
+        for change in [
+            serde_json::json!({"realm_id":"peer"}),
+            serde_json::json!({"user_id":"missing"}),
+            serde_json::json!({"realm_id":""}),
+            serde_json::json!({"user_id":" "}),
+            serde_json::json!({"agent_id":" "}),
+            serde_json::json!({"person_server_issuer":"http://ps.example.com"}),
+            serde_json::json!({"person_server_issuer":"https://ps.example.com/"}),
+            serde_json::json!({"agent_id":"alice@example.com"}),
+            serde_json::json!({"agent_id":"aauth:alice"}),
+            serde_json::json!({"agent_id":"aauth:@example.com"}),
+            serde_json::json!({"agent_id":"aauth:alice@a@b"}),
+            serde_json::json!({"public_key_jwk":{"kty":"oct","k":"secret"}}),
+            serde_json::json!({"public_key_jwk":{"kty":"RSA","n":"x","e":"AQAB","d":"s"}}),
+            serde_json::json!({"public_key_jwk":{"n":"x"}}),
+            serde_json::json!({"created_at_epoch_seconds":20}),
+            serde_json::json!({"expires_at_epoch_seconds":10}),
+            serde_json::json!({"expires_at_epoch_seconds":u64::MAX}),
+            serde_json::json!({"revoked_at_epoch_seconds":9}),
+        ] {
+            let mut value = serde_json::to_value(enrollment()).unwrap();
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            let candidate: AgentEnrollment = serde_json::from_value(value).unwrap();
+            let event = AuditEvent {
+                realm_id: Some(candidate.realm_id.clone()),
+                target_id: candidate.user_id.clone(),
+                ..audit("invalid", "put")
+            };
+            assert!(
+                repo.put_aauth_agent_enrollment(&candidate, &event)
+                    .await
+                    .is_err(),
+                "{change}"
+            );
+        }
+        for bad in [
+            AuditEvent {
+                actor: " ".into(),
+                ..audit("bad-actor", "put")
+            },
+            AuditEvent {
+                realm_id: None,
+                ..audit("bad-realm", "put")
+            },
+            AuditEvent {
+                target_type: "client".into(),
+                ..audit("bad-target", "put")
+            },
+            AuditEvent {
+                target_id: "v".into(),
+                ..audit("bad-user", "put")
+            },
+            audit("seed", "put"),
+            AuditEvent {
+                action: "aauth.agent_enrollment.revoke".into(),
+                ..audit("bad-action", "put")
+            },
+        ] {
+            assert!(
+                repo.put_aauth_agent_enrollment(&enrollment(), &bad)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            repo.aauth_agent_enrollment(&realm, ISSUER, "aauth:alice@example.com")
+                .await
+                .unwrap(),
+            Some(enrollment())
+        );
+        for (realm_id, issuer, agent) in [
+            (&peer, ISSUER, "aauth:alice@example.com"),
+            (&realm, OTHER_ISSUER, "aauth:alice@example.com"),
+            (&realm, ISSUER, "aauth:ghost@example.com"),
+        ] {
+            assert!(
+                repo.aauth_agent_enrollment(realm_id, issuer, agent)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        // Insert-or-replace keeps one row per binding.
+        let replacement = AgentEnrollment {
+            public_key_jwk: serde_json::json!({"kty":"RSA","n":"x","e":"AQAB","x5c":["c"]}),
+            ..enrollment()
+        };
+        let put = audit("replace", "put");
+        repo.put_aauth_agent_enrollment(&replacement, &put)
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.aauth_agent_enrollment(&realm, ISSUER, "aauth:alice@example.com")
+                .await
+                .unwrap(),
+            Some(replacement.clone())
+        );
+        // List isolation across realms, issuers and users, in agent order.
+        for candidate in [
+            sibling("aauth:bob@example.com", "u", "r", ISSUER, 30),
+            sibling("aauth:v@example.com", "v", "r", ISSUER, 20),
+            sibling("aauth:alice@example.com", "u", "r", OTHER_ISSUER, 20),
+            sibling("aauth:alice@example.com", "w", "peer", ISSUER, 25),
+        ] {
+            let event = AuditEvent {
+                realm_id: Some(candidate.realm_id.clone()),
+                target_id: candidate.user_id.clone(),
+                ..audit(
+                    &format!("seed-{}-{}", candidate.user_id, candidate.agent_id),
+                    "put",
+                )
+            };
+            repo.put_aauth_agent_enrollment(&candidate, &event)
+                .await
+                .unwrap();
+        }
+        let listed = repo
+            .list_aauth_agent_enrollments(&realm, ISSUER, "u")
+            .await
+            .unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|enrollment| enrollment.agent_id.clone())
+                .collect::<Vec<_>>(),
+            ["aauth:alice@example.com", "aauth:bob@example.com"]
+        );
+        assert_eq!(
+            repo.list_aauth_agent_enrollments(&realm, ISSUER, "v")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            repo.list_aauth_agent_enrollments(&realm, OTHER_ISSUER, "u")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            repo.list_aauth_agent_enrollments(&peer, ISSUER, "w")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        // Unknown bindings report false but still record the audit.
+        assert!(
+            !repo
+                .revoke_aauth_agent_enrollment(
+                    &realm,
+                    ISSUER,
+                    "aauth:ghost@example.com",
+                    12,
+                    &AuditEvent {
+                        target_id: "ghost".into(),
+                        ..audit("ghost-revoke", "revoke")
+                    },
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            repo.list_audit_events(Some(&realm), 20)
+                .await
+                .unwrap()
+                .iter()
+                .any(|event| event.id == "ghost-revoke")
+        );
+        let revoke = audit("revoke", "revoke");
+        assert!(
+            repo.revoke_aauth_agent_enrollment(
+                &realm,
+                ISSUER,
+                "aauth:alice@example.com",
+                12,
+                &revoke
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            repo.aauth_agent_enrollment(&realm, ISSUER, "aauth:alice@example.com")
+                .await
+                .unwrap()
+                .and_then(|enrollment| enrollment.revoked_at_epoch_seconds),
+            Some(12)
+        );
+        // Idempotent revocation keeps the earlier timestamp.
+        assert!(
+            repo.revoke_aauth_agent_enrollment(
+                &realm,
+                ISSUER,
+                "aauth:alice@example.com",
+                14,
+                &audit("revoke-again", "revoke"),
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            repo.aauth_agent_enrollment(&realm, ISSUER, "aauth:alice@example.com")
+                .await
+                .unwrap()
+                .and_then(|enrollment| enrollment.revoked_at_epoch_seconds),
+            Some(12)
+        );
+        for bad in [
+            audit("revoke", "revoke"),
+            AuditEvent {
+                action: "aauth.agent_enrollment.put".into(),
+                ..audit("bad-action", "revoke")
+            },
+            AuditEvent {
+                target_id: "v".into(),
+                ..audit("bad-user", "revoke")
+            },
+        ] {
+            assert!(
+                repo.revoke_aauth_agent_enrollment(
+                    &realm,
+                    ISSUER,
+                    "aauth:alice@example.com",
+                    12,
+                    &bad
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert!(
+            repo.delete_expired_aauth_agent_enrollments(20, 0)
+                .await
+                .is_err()
+        );
+        // Fail replacement, revocation, cleanup and cascade at the persistence boundary.
+        let mut sql = if matches!(repo, AnyRepository::Sql(_)) {
+            let mut conn = sqlx::AnyConnection::connect(&url).await.unwrap();
+            sqlx::raw_sql("CREATE TRIGGER fail_replace BEFORE UPDATE ON aauth_agent_enrollments BEGIN SELECT RAISE(ABORT,'failure'); END; CREATE TRIGGER fail_remove BEFORE DELETE ON aauth_agent_enrollments BEGIN SELECT RAISE(ABORT,'failure'); END;").execute(&mut conn).await.unwrap();
+            Some(conn)
+        } else {
+            std::fs::create_dir(path.with_added_extension("tmp")).unwrap();
+            None
+        };
+        let failed_put = audit("failed-put", "put");
+        assert!(
+            repo.put_aauth_agent_enrollment(&replacement, &failed_put)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            repo.aauth_agent_enrollment(&realm, ISSUER, "aauth:alice@example.com")
+                .await
+                .unwrap()
+                .and_then(|enrollment| enrollment.revoked_at_epoch_seconds),
+            Some(12)
+        );
+        assert!(
+            !repo
+                .list_audit_events(Some(&realm), 50)
+                .await
+                .unwrap()
+                .iter()
+                .any(|event| event.id == "failed-put")
+        );
+        assert!(
+            repo.revoke_aauth_agent_enrollment(
+                &realm,
+                ISSUER,
+                "aauth:alice@example.com",
+                13,
+                &audit("failed-revoke", "revoke"),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            repo.delete_expired_aauth_agent_enrollments(20, 1)
+                .await
+                .is_err()
+        );
+        assert!(repo.delete_user("u", Some("r")).await.is_err());
+        assert!(repo.get_user_by_id("u").await.unwrap().is_some());
+        if let Some(conn) = sql.as_mut() {
+            sqlx::raw_sql("DROP TRIGGER fail_replace; DROP TRIGGER fail_remove;")
+                .execute(conn)
+                .await
+                .unwrap();
+        } else {
+            std::fs::remove_dir(path.with_added_extension("tmp")).unwrap();
+        }
+        // Expired rows go in expiry order regardless of revocation; the live
+        // bob (expires 30) and peer (expires 25) rows survive.
+        for expected in [1, 1, 1, 0] {
+            assert_eq!(
+                repo.delete_expired_aauth_agent_enrollments(20, 1)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        assert!(
+            repo.aauth_agent_enrollment(&realm, ISSUER, "aauth:alice@example.com")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            repo.list_aauth_agent_enrollments(&realm, ISSUER, "u")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        repo.delete_user("u", Some("r")).await.unwrap();
+        assert!(
+            repo.aauth_agent_enrollment(&realm, ISSUER, "aauth:bob@example.com")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Deleting the realm purges its remaining enrollments.
+        repo.delete_realm(&peer, &"tenant".into()).await.unwrap();
+        assert!(
+            repo.aauth_agent_enrollment(&peer, ISSUER, "aauth:alice@example.com")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}

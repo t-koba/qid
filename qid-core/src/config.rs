@@ -2346,6 +2346,11 @@ fn is_url_safe_realm_id(realm_id: &str) -> bool {
 
 fn validate_person_server_issuer_uniqueness(config: &QidConfig) -> QidResult<()> {
     use crate::config::protocol::person_server_host_key;
+    // The Person Server has a dedicated host: it must never share the main
+    // public host, or its discovery paths would be served there too.
+    let public_host = url::Url::parse(&config.server.public_base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase));
     let mut seen: std::collections::HashMap<(String, u16), &str> = std::collections::HashMap::new();
     for realm in &config.realms {
         let Some(issuer) = realm.protocols.aauth.person_server_issuer.as_deref() else {
@@ -2354,6 +2359,14 @@ fn validate_person_server_issuer_uniqueness(config: &QidConfig) -> QidResult<()>
         let Some(key) = person_server_host_key(issuer) else {
             continue;
         };
+        if public_host.as_deref() == Some(key.0.as_str()) {
+            return Err(QidError::Config {
+                message: format!(
+                    "protocols.aauth.person_server_issuer in realm {} must use a dedicated host different from server.public_base_url host {}",
+                    realm.id, key.0
+                ),
+            });
+        }
         if let Some(first) = seen.get(&key) {
             return Err(QidError::Config {
                 message: format!(

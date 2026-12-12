@@ -6042,6 +6042,16 @@ fn aauth_person_server_issuer_rejects_duplicates() {
         "duplicate PS issuer must fail, got: {err}"
     );
 
+    // The dedicated Person Server host must differ from the main public
+    // host (server.public_base_url in minimal_config is id.example.com).
+    config.realms[1].protocols.aauth.person_server_issuer =
+        Some("https://id.example.com".to_string());
+    let err = config.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("server.public_base_url"),
+        "PS issuer on the public host must fail, got: {err}"
+    );
+
     // A different host is a different Person Server issuer.
     config.realms[1].protocols.aauth.person_server_issuer =
         Some("https://ps-second.example.com".to_string());

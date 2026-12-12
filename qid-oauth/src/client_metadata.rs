@@ -21,10 +21,25 @@ pub struct PublicCodeClient {
     pub redirect_uris: BTreeSet<String>,
 }
 
-/// Invalid document, identifier mismatch or incompatible capabilities.
-#[derive(Debug, thiserror::Error)]
-#[error("invalid public client metadata")]
-pub struct InvalidMetadata;
+/// Redacted discovery failures (CIMD draft 03 §6.1). Only `Transient`
+/// permits a later retry; this module neither retries nor invalidates grants.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum MetadataError {
+    /// Network failure or timeout (including interrupted body reads),
+    /// HTTP 408, 429 or 5xx. No conclusion about the document's identity.
+    #[error("temporary client metadata retrieval failure")]
+    Transient,
+    /// Terminal: local policy, caller or fetch URL mismatch, redirects,
+    /// other non-200 responses, malformed documents or profile violations.
+    #[error("invalid public client metadata")]
+    Invalid,
+    /// Terminal: the document asserts a different client ID. Kept separate
+    /// so a refresh handler can invalidate grants on identity change.
+    #[error("client metadata identifier mismatch")]
+    ClientIdMismatch,
+}
+
+use MetadataError::Invalid;
 
 /// Match the requested identifier, actual fetch URL and document `client_id`
 /// byte for byte. Supply the original strings, not reserialized URLs.
@@ -36,21 +51,23 @@ pub fn validate_public_code_client(
     client_id: &str,
     fetch_url: &str,
     body: &[u8],
-) -> Result<PublicCodeClient, InvalidMetadata> {
+) -> Result<PublicCodeClient, MetadataError> {
     if client_id != fetch_url || !valid_identifier(client_id) {
-        return Err(InvalidMetadata);
+        return Err(Invalid);
     }
-    let doc = parse_strict_json_value(body).map_err(|_| InvalidMetadata)?;
-    let fields = doc.as_object().ok_or(InvalidMetadata)?;
-    if doc["client_id"].as_str() != Some(client_id)
-        || fields
-            .get("jwks_uri")
-            .is_some_and(|v| v.as_str().and_then(https_path).is_none())
+    let doc = parse_strict_json_value(body).map_err(|_| Invalid)?;
+    let fields = doc.as_object().ok_or(Invalid)?;
+    if nonempty(&doc["client_id"])? != client_id {
+        return Err(MetadataError::ClientIdMismatch);
+    }
+    if fields
+        .get("jwks_uri")
+        .is_some_and(|v| v.as_str().and_then(https_path).is_none())
         || fields
             .keys()
             .any(|key| key.starts_with("client_secret") || matches!(key.as_str(), "jwks" | "jwk"))
     {
-        return Err(InvalidMetadata);
+        return Err(Invalid);
     }
     for (field, required) in [
         ("grant_types", "authorization_code"),
@@ -59,7 +76,7 @@ pub fn validate_public_code_client(
         if let Some(value) = fields.get(field)
             && !strings(value)?.contains(&required)
         {
-            return Err(InvalidMetadata);
+            return Err(Invalid);
         }
     }
     let method = fields
@@ -72,18 +89,18 @@ pub fn validate_public_code_client(
             || method.is_some_and(|m| !methods.contains(&m))
             || methods.iter().any(|m| m.starts_with("client_secret"))
         {
-            return Err(InvalidMetadata);
+            return Err(Invalid);
         }
     } else if method.unwrap_or("none") != "none" {
-        return Err(InvalidMetadata);
+        return Err(Invalid);
     }
     let mut redirect_uris = BTreeSet::new();
     for uri in strings(&doc["redirect_uris"])? {
-        validate_redirect_uri(uri).map_err(|_| InvalidMetadata)?;
+        validate_redirect_uri(uri).map_err(|_| Invalid)?;
         redirect_uris.insert(uri.to_owned());
     }
     if redirect_uris.is_empty() {
-        return Err(InvalidMetadata);
+        return Err(Invalid);
     }
     Ok(PublicCodeClient {
         client_id: client_id.to_owned(),
@@ -91,17 +108,17 @@ pub fn validate_public_code_client(
     })
 }
 
-fn nonempty(value: &Value) -> Result<&str, InvalidMetadata> {
+fn nonempty(value: &Value) -> Result<&str, MetadataError> {
     value
         .as_str()
         .filter(|s| !s.is_empty() && s.trim() == *s && !s.contains(char::is_control))
-        .ok_or(InvalidMetadata)
+        .ok_or(Invalid)
 }
 
-fn strings(value: &Value) -> Result<Vec<&str>, InvalidMetadata> {
+fn strings(value: &Value) -> Result<Vec<&str>, MetadataError> {
     value
         .as_array()
-        .ok_or(InvalidMetadata)?
+        .ok_or(Invalid)?
         .iter()
         .map(nonempty)
         .collect()
@@ -153,14 +170,20 @@ mod tests {
     }
 
     #[test]
-    fn exact_binding_and_defaults() -> Result<(), InvalidMetadata> {
+    fn exact_binding_and_defaults() -> Result<(), MetadataError> {
         let body = document(ID).to_string();
         let client = validate_public_code_client(ID, ID, body.as_bytes())?;
         assert_eq!(client.client_id, ID);
         assert_eq!(client.redirect_uris, BTreeSet::from([CALLBACK.to_owned()]));
         let other = "https://rp.example/client?path=/../";
-        assert!(validate_public_code_client(ID, other, body.as_bytes()).is_err());
-        assert!(validate_public_code_client(other, other, body.as_bytes()).is_err());
+        assert_eq!(
+            validate_public_code_client(ID, other, body.as_bytes()).err(),
+            Some(Invalid)
+        );
+        assert_eq!(
+            validate_public_code_client(other, other, body.as_bytes()).err(),
+            Some(MetadataError::ClientIdMismatch)
+        );
         Ok(())
     }
 
@@ -230,12 +253,20 @@ mod tests {
         ] {
             let mut bad = doc.clone();
             bad[field] = value;
-            assert!(!accepts(&bad), "{field}");
+            assert_eq!(
+                validate_public_code_client(ID, ID, bad.to_string().as_bytes()).err(),
+                Some(Invalid),
+                "{field}"
+            );
         }
         for field in doc.as_object().into_iter().flat_map(|o| o.keys()) {
             let mut bad = doc.clone();
             bad[field] = Value::Null;
-            assert!(!accepts(&bad), "{field}");
+            assert_eq!(
+                validate_public_code_client(ID, ID, bad.to_string().as_bytes()).err(),
+                Some(Invalid),
+                "{field}"
+            );
         }
     }
 

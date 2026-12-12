@@ -6,7 +6,10 @@ use std::{
 
 use reqwest::{Client, StatusCode, Url, dns, header::ACCEPT};
 
-use super::{InvalidMetadata, PublicCodeClient, valid_identifier, validate_public_code_client};
+use super::{
+    MetadataError::{self, Invalid, Transient},
+    PublicCodeClient, valid_identifier, validate_public_code_client,
+};
 
 /// Operator configuration for one exact metadata document. Never derive these
 /// settings from an authorization request or from the metadata itself.
@@ -28,14 +31,14 @@ pub struct MetadataSource<'a> {
 }
 
 impl MetadataSource<'_> {
-    /// Return only validated public code metadata. Configuration, transport and
-    /// document errors all yield [`InvalidMetadata`] without URL or body details.
-    pub async fn fetch(&self, requested_id: &str) -> Result<PublicCodeClient, InvalidMetadata> {
+    /// Return only validated public code metadata. See [`MetadataError`] for
+    /// discovery outcomes; errors retain no request or response data.
+    pub async fn fetch(&self, requested_id: &str) -> Result<PublicCodeClient, MetadataError> {
         let (actual, body) = download(self.request(requested_id)?, self.max_bytes).await?;
         validate_public_code_client(requested_id, actual.as_str(), &body)
     }
 
-    fn request(&self, id: &str) -> Result<reqwest::RequestBuilder, InvalidMetadata> {
+    fn request(&self, id: &str) -> Result<reqwest::RequestBuilder, MetadataError> {
         if id != self.client_id
             || !valid_identifier(id)
             || !public_unicast(self.address)
@@ -43,17 +46,17 @@ impl MetadataSource<'_> {
             || self.timeout.is_zero()
             || Instant::now().checked_add(self.timeout).is_none()
         {
-            return Err(InvalidMetadata);
+            return Err(Invalid);
         }
-        let url = Url::parse(id).map_err(|_| InvalidMetadata)?;
+        let url = Url::parse(id).map_err(|_| Invalid)?;
         if url.as_str() != id {
-            return Err(InvalidMetadata);
+            return Err(Invalid);
         }
-        let domain = url.domain().ok_or(InvalidMetadata)?;
+        let domain = url.domain().ok_or(Invalid)?;
         let client = pinned_client(domain, self.address, self.timeout)
             .https_only(true)
             .build()
-            .map_err(|_| InvalidMetadata)?;
+            .map_err(|_| Invalid)?;
         Ok(client.get(url))
     }
 }
@@ -62,7 +65,7 @@ impl MetadataSource<'_> {
 struct NoDns;
 impl dns::Resolve for NoDns {
     fn resolve(&self, _: dns::Name) -> dns::Resolving {
-        Box::pin(async { Err(InvalidMetadata.into()) })
+        Box::pin(async { Err(Invalid.into()) })
     }
 }
 
@@ -80,26 +83,45 @@ fn pinned_client(domain: &str, address: IpAddr, timeout: Duration) -> reqwest::C
         .timeout(timeout)
 }
 
+// With redirects disabled and decompression off, failures during send or
+// streaming (including timeouts and premature EOF) mean an incomplete exchange.
+fn exchange_error(error: reqwest::Error) -> MetadataError {
+    if error.is_builder() || error.is_redirect() {
+        Invalid
+    } else {
+        Transient
+    }
+}
+
 async fn download(
     request: reqwest::RequestBuilder,
     limit: usize,
-) -> Result<(Url, Vec<u8>), InvalidMetadata> {
+) -> Result<(Url, Vec<u8>), MetadataError> {
     let mut response = request
         .header(ACCEPT, "application/json")
         .send()
         .await
-        .map_err(|_| InvalidMetadata)?;
-    if response.status() != StatusCode::OK
+        .map_err(exchange_error)?;
+    let status = response.status();
+    if status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+        )
+    {
+        return Err(Transient);
+    }
+    if status != StatusCode::OK
         || response
             .content_length()
             .is_some_and(|len| len > limit as u64)
     {
-        return Err(InvalidMetadata);
+        return Err(Invalid);
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| InvalidMetadata)? {
+    while let Some(chunk) = response.chunk().await.map_err(exchange_error)? {
         if chunk.len() > limit - body.len() {
-            return Err(InvalidMetadata);
+            return Err(Invalid);
         }
         body.extend_from_slice(&chunk);
     }
@@ -157,7 +179,10 @@ mod tests {
             max_bytes: 1024,
         };
         assert!(source.request(source.client_id).is_ok());
-        assert!(source.request("https://rp.example:8443/id").is_err());
+        assert_eq!(
+            source.request("https://rp.example:8443/id").err(),
+            Some(Invalid)
+        );
         for id in [
             "http://rp.example/id",
             "https://rp.example/",
@@ -230,12 +255,17 @@ mod tests {
         let client = pinned_client("rp.invalid", addr.ip(), Duration::from_secs(3)).build()?;
         let url = format!("http://rp.invalid:{}/id", addr.port());
         let chunks = "200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n1\r\n}\r\n0\r\n\r\n";
-        for (reply, limit, ok) in [
-            (chunks, 2, true),
-            (chunks, 1, false),
-            ("200 OK\r\nContent-Length: 3\r\n\r\n{}", 3, false),
-            ("206 Partial Content\r\n\r\n{}", 2, false),
-            ("302 Found\r\nLocation: /other\r\n\r\n", 2, false),
+        for (reply, limit, expected) in [
+            (chunks, 2, None),
+            (chunks, 1, Some(Invalid)),
+            ("200 OK\r\nContent-Length: 3\r\n\r\n{}", 3, Some(Transient)),
+            ("200 OK\r\nContent-Length: 3\r\n\r\n{}", 2, Some(Invalid)),
+            ("408 Request Timeout\r\n\r\n", 2, Some(Transient)),
+            ("429 Too Many Requests\r\n\r\n", 2, Some(Transient)),
+            ("503 Unavailable\r\n\r\n", 2, Some(Transient)),
+            ("404 Not Found\r\n\r\n", 2, Some(Invalid)),
+            ("206 Partial Content\r\n\r\n{}", 2, Some(Invalid)),
+            ("302 Found\r\nLocation: /other\r\n\r\n", 2, Some(Invalid)),
         ] {
             let serve = async {
                 let (mut stream, _) = listener.accept().await?;
@@ -257,7 +287,7 @@ mod tests {
             })
             .await?;
             sent?;
-            assert_eq!(result.is_ok(), ok);
+            assert_eq!(result.as_ref().err().copied(), expected, "{reply}");
             if let Ok((actual, body)) = result {
                 assert_eq!(actual.as_str(), url);
                 assert_eq!(body, b"{}");

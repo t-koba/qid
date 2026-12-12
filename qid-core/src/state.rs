@@ -368,7 +368,8 @@ pub fn load_aauth_subject_secret(path: &str) -> QidResult<zeroize::Zeroizing<Vec
     let file = std::fs::File::open(path).map_err(|_| QidError::Config {
         message: "protocols.aauth.subject_secret_file cannot be read".to_string(),
     })?;
-    let mut bytes = Vec::new();
+    // Zeroize even partial bytes if an I/O error or a length check fails.
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
     file.take(AAUTH_SUBJECT_SECRET_MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| QidError::Config {
@@ -390,7 +391,7 @@ pub fn load_aauth_subject_secret(path: &str) -> QidResult<zeroize::Zeroizing<Vec
             ),
         });
     }
-    Ok(zeroize::Zeroizing::new(bytes))
+    Ok(bytes)
 }
 
 fn random_pepper() -> Vec<u8> {

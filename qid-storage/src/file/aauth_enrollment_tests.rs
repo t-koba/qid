@@ -925,19 +925,19 @@ async fn sqlite_legacy_thumbprint_lookup_sees_concurrent_backfill() {
 #[tokio::test]
 async fn file_legacy_invalid_enrollment_preserved_but_not_authenticatable() {
     // Fixture only: a persisted store holding a valid enrollment plus one
-    // legacy row whose JWK current validation rejects (RSA `oth` carries
-    // private prime material, the same shape the SQLite legacy tests use).
-    // No real upgrade is performed; the fixture stands in for a store
-    // written under older rules.
-    let legacy_agent = "aauth:legacy-oth@example.com";
+    // legacy row current validation rejects (its validity window is empty,
+    // a shape older writers permitted) while its public key still
+    // thumbprints normally. No real upgrade is performed; the fixture
+    // stands in for a store written under older rules.
+    let legacy_agent = "aauth:legacy-invalid@example.com";
     let legacy_value = serde_json::json!({
         "realm_id": "r",
         "person_server_issuer": ISSUER,
         "agent_id": legacy_agent,
         "user_id": "u",
-        "public_key_jwk": {"kty": "RSA", "n": "abc", "e": "AQAB", "oth": []},
+        "public_key_jwk": {"kty": "OKP", "crv": "Ed25519", "x": "legacy-key"},
         "created_at_epoch_seconds": 10,
-        "expires_at_epoch_seconds": 20,
+        "expires_at_epoch_seconds": 10,
         "revoked_at_epoch_seconds": null
     });
     let legacy: AgentEnrollment = serde_json::from_value(legacy_value.clone()).unwrap();
@@ -1006,11 +1006,39 @@ async fn file_legacy_invalid_enrollment_preserved_but_not_authenticatable() {
             .collect::<Vec<_>>(),
         ["aauth:alice@example.com", legacy_agent]
     );
+    // The legacy public key has a real RFC 7638 thumbprint, but the legacy
+    // row itself (rejected by current validation for its empty validity
+    // window) is never indexed under it.
+    let legacy_thumbprint =
+        qid_core::aauth::jwk_thumbprint(&legacy.public_key_jwk).expect("thumbprint");
     assert!(
-        repo.aauth_agent_enrollment_by_thumbprint(&realm, ISSUER, "no-such-thumbprint")
+        repo.aauth_agent_enrollment_by_thumbprint(&realm, ISSUER, &legacy_thumbprint)
             .await
             .unwrap()
-            .is_none()
+            .is_none(),
+        "legacy row must not resolve by its key thumbprint"
+    );
+    // The person-token gate also rejects the legacy agent: a new interaction
+    // for its agent/thumbprint must error instead of silently succeeding.
+    let legacy_interaction = qid_core::aauth::PersonTokenInteraction {
+        id: "legacy-i".into(),
+        code_hash: "legacy-h".into(),
+        realm_id: "r".into(),
+        person_server_issuer: ISSUER.into(),
+        agent_id: legacy_agent.into(),
+        agent_key_thumbprint: legacy_thumbprint,
+        user_id: "u".into(),
+        resource: "https://api.example.com".into(),
+        status: qid_core::aauth::PersonTokenInteractionStatus::Pending,
+        created_at: 1000,
+        expires_at: 1600,
+        decided_at: None,
+    };
+    assert!(
+        repo.put_aauth_person_token_interaction(&legacy_interaction)
+            .await
+            .is_err(),
+        "legacy agent must not back a new person-token interaction"
     );
     // New writes stay strict: the legacy JWK is rejected on put.
     assert!(

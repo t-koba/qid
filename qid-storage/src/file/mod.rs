@@ -5,7 +5,7 @@ use qid_core::{
 };
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::ErrorKind;
 use std::ops::{Deref, DerefMut};
@@ -437,12 +437,16 @@ impl FileRepository {
                 })?;
         }
         let process_lock = acquire_process_lock(&p)?;
-        // The exclusive process lock is held, so no live writer can be
-        // staging: an abandoned `<store>.tmp` from a crashed save is never
-        // read or published, only unlinked. Anything other than absence
-        // (e.g. a directory at the stage path) fails closed naming only the path.
+        // The main lock does not cover the stage: `<store>.tmp` may be a
+        // live peer store with its own lock. Only unlink the stage while its
+        // own process lock is held; a busy stage is left untouched so a live
+        // peer keeps its data and later saves keep `AlreadyExists` behavior.
+        // Anything other than absence while we hold the stage lock (e.g. a
+        // directory at the stage path) fails closed naming only the path.
         let stage_path = p.with_added_extension("tmp");
-        if let Err(e) = std::fs::remove_file(&stage_path)
+        if std::fs::symlink_metadata(&stage_path).is_ok()
+            && let Some(_stage_lock) = try_acquire_process_lock(&stage_path)?
+            && let Err(e) = std::fs::remove_file(&stage_path)
             && e.kind() != ErrorKind::NotFound
         {
             return Err(QidError::Internal {
@@ -759,27 +763,132 @@ impl FileRepository {
 #[derive(Debug)]
 struct ProcessLock {
     _file: File,
+    lock_path: PathBuf,
+}
+
+impl Drop for ProcessLock {
+    fn drop(&mut self) {
+        if let Ok(mut held) = process_lock_registry().lock() {
+            held.remove(&self.lock_path);
+        }
+    }
+}
+
+fn process_lock_registry() -> &'static std::sync::Mutex<HashSet<PathBuf>> {
+    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+fn normalized_lock_path(path: &std::path::Path) -> PathBuf {
+    let lock_path = path.with_extension("lock");
+    std::path::absolute(&lock_path).unwrap_or(lock_path)
+}
+
+fn claim_in_process_lock(lock_path: &PathBuf) -> QidResult<bool> {
+    process_lock_registry()
+        .lock()
+        .map(|mut held| {
+            if held.contains(lock_path) {
+                false
+            } else {
+                held.insert(lock_path.clone());
+                true
+            }
+        })
+        .map_err(|_| QidError::Internal {
+            message: "file storage lock registry poisoned".into(),
+        })
+}
+
+fn release_in_process_lock(lock_path: &PathBuf) {
+    if let Ok(mut held) = process_lock_registry().lock() {
+        held.remove(lock_path);
+    }
+}
+
+fn already_locked_message(error: impl std::fmt::Display) -> QidError {
+    QidError::Internal {
+        message: format!(
+            "file storage is already locked by another process; use SQL storage for multi-process deployments: {error}"
+        ),
+    }
 }
 
 fn acquire_process_lock(path: &std::path::Path) -> QidResult<ProcessLock> {
-    let lock_path = path.with_extension("lock");
+    let lock_path = normalized_lock_path(path);
+    // `flock` does not exclude holders in the same process, so track live
+    // repositories here too before touching the OS lock.
+    if !claim_in_process_lock(&lock_path)? {
+        return Err(already_locked_message("held by this process"));
+    }
+    let file = acquire_process_lock_file(&lock_path);
+    match file {
+        Ok(file) => Ok(ProcessLock {
+            _file: file,
+            lock_path,
+        }),
+        Err(error) => {
+            release_in_process_lock(&lock_path);
+            Err(error)
+        }
+    }
+}
+
+/// Non-blocking try-acquire for the stage cleanup: `None` when another live
+/// repository (this process or another) holds the same lock path.
+fn try_acquire_process_lock(path: &std::path::Path) -> QidResult<Option<ProcessLock>> {
+    let lock_path = normalized_lock_path(path);
+    {
+        let held = process_lock_registry()
+            .lock()
+            .map_err(|_| QidError::Internal {
+                message: "file storage lock registry poisoned".into(),
+            })?;
+        if held.contains(&lock_path) {
+            return Ok(None);
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
 
-        let file = std::fs::OpenOptions::new()
+        match std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
             .share_mode(0)
             .open(&lock_path)
-            .map_err(|e| QidError::Internal {
-                message: format!(
-                    "file storage is already locked by another process; use SQL storage for multi-process deployments: {e}"
-                ),
-            })?;
-        return Ok(ProcessLock { _file: file });
+        {
+            Ok(file) => {
+                if !claim_in_process_lock(&lock_path)? {
+                    drop(file);
+                    return Ok(None);
+                }
+                Ok(Some(ProcessLock {
+                    _file: file,
+                    lock_path,
+                }))
+            }
+            Err(e) => {
+                // `ERROR_SHARING_VIOLATION` (32) / `ERROR_LOCK_VIOLATION` (33):
+                // another process holds the exclusive lock.
+                if e.raw_os_error() == Some(32) || e.raw_os_error() == Some(33) {
+                    return Ok(None);
+                }
+                // Best-effort cleanup must not delete a possibly-live peer, so
+                // an unreadable lock file also leaves the stage untouched.
+                // The main lock is already held, so this is unexpected; keep
+                // the failure visible only when it blocks staging later.
+                if e.kind() == ErrorKind::PermissionDenied {
+                    return Ok(None);
+                }
+                Err(QidError::Internal {
+                    message: format!("failed to open store lock file: {e}"),
+                })
+            }
+        }
     }
 
     #[cfg(not(windows))]
@@ -793,17 +902,54 @@ fn acquire_process_lock(path: &std::path::Path) -> QidResult<ProcessLock> {
             .map_err(|e| QidError::Internal {
                 message: format!("failed to open store lock file: {e}"),
             })?;
-        rustix::fs::flock(
-            &file,
-            rustix::fs::FlockOperation::NonBlockingLockExclusive,
-        )
-        .map_err(|e| QidError::Internal {
-            message: format!(
-                "file storage is already locked by another process; use SQL storage for multi-process deployments: {e}"
-            ),
-        })?;
-        Ok(ProcessLock { _file: file })
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(e) if e == rustix::io::Errno::WOULDBLOCK || e == rustix::io::Errno::AGAIN => {
+                return Ok(None);
+            }
+            Err(e) => {
+                return Err(already_locked_message(e));
+            }
+        }
+        if !claim_in_process_lock(&lock_path)? {
+            drop(file);
+            return Ok(None);
+        }
+        Ok(Some(ProcessLock {
+            _file: file,
+            lock_path,
+        }))
     }
+}
+
+#[cfg(windows)]
+fn acquire_process_lock_file(lock_path: &std::path::Path) -> QidResult<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(lock_path)
+        .map_err(already_locked_message)
+}
+
+#[cfg(not(windows))]
+fn acquire_process_lock_file(lock_path: &std::path::Path) -> QidResult<File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(|e| QidError::Internal {
+            message: format!("failed to open store lock file: {e}"),
+        })?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .map_err(already_locked_message)?;
+    Ok(file)
 }
 
 fn reject_duplicate_id(exists: bool, message: impl FnOnce() -> String) -> QidResult<()> {

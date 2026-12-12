@@ -1859,3 +1859,64 @@ async fn abandoned_stage_file_is_removed_on_open_without_publish() {
     let repo = file.reopen().await;
     assert_family(&repo, "kept", "h", Some(200)).await;
 }
+
+#[tokio::test]
+async fn stage_cleanup_leaves_live_peer_store_alone() {
+    // `<store>.tmp` may be a live peer repository, not crash residue: B's
+    // main file is A's stage path, and B's lock is the stage's own lock.
+    // Opening A must leave B's file (and lock) untouched.
+    let dir = tempfile::tempdir().unwrap();
+    let path_a = dir.path().join("store.json");
+    let path_b = path_a.with_added_extension("tmp");
+    assert_eq!(
+        path_b.with_extension("lock"),
+        path_a.with_added_extension("tmp").with_extension("lock"),
+        "fixture must align B's lock with A's stage lock"
+    );
+    let repo_b = FileRepository::new(path_b.to_str().unwrap()).await.unwrap();
+    repo_b
+        .create_token_family(&family("b-kept", "h-b", Some(200)))
+        .await
+        .unwrap();
+    assert!(path_b.exists(), "B's store must exist before A opens");
+    let before = std::fs::read(&path_b).unwrap();
+    // B's own stage path stays distinct; A must not touch it either.
+    let b_stage = path_b.with_added_extension("tmp");
+    assert!(!b_stage.exists());
+
+    let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
+    assert!(
+        path_b.exists(),
+        "opening A must not delete B's live main file"
+    );
+    assert_eq!(
+        std::fs::read(&path_b).unwrap(),
+        before,
+        "B's data must survive A opening"
+    );
+    assert!(!b_stage.exists());
+    // B stays usable while A is open; only its own stage comes and goes.
+    repo_b
+        .create_token_family(&family("b-next", "h-b2", None))
+        .await
+        .unwrap();
+    assert_family(&repo_b, "b-kept", "h-b", Some(200)).await;
+    assert_family(&repo_b, "b-next", "h-b2", None).await;
+    assert!(path_b.exists());
+    assert!(!b_stage.exists());
+    // A's stage path is occupied by B's live file, so A's save keeps the
+    // prior `AlreadyExists` failure instead of silently clobbering B.
+    assert!(
+        repo_a
+            .create_token_family(&family("a-next", "h-a", None))
+            .await
+            .is_err(),
+        "A's save must fail while its stage is B's live file"
+    );
+    assert!(path_b.exists());
+    assert!(!b_stage.exists());
+    let persisted: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path_b).unwrap()).unwrap();
+    assert!(persisted["token_families"]["b-kept"].is_object());
+    assert!(persisted["token_families"]["b-next"].is_object());
+}

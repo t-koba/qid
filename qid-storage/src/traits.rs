@@ -1270,7 +1270,10 @@ pub trait CiamRepository: Send + Sync + 'static {
     /// pending rows remain for the binding it returns a transient storage
     /// error (`aauth enrollment thumbprint repair incomplete`) instead of
     /// `None`, and the caller retries after the backfill or the next repair
-    /// pass. The file backend derives the same lookup on load.
+    /// pass. When no pending rows remain it re-runs the indexed lookup once,
+    /// so a concurrent backfill that thumbprinted the match between the
+    /// first lookup and the legacy page cannot turn a hit into a miss.
+    /// The file backend derives the same lookup on load.
     async fn aauth_agent_enrollment_by_thumbprint(
         &self,
         realm: &qid_core::tenant::RealmId,

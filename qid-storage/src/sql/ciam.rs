@@ -866,13 +866,13 @@ impl CiamRepository for SqlRepository {
         issuer: &str,
         thumbprint: &str,
     ) -> QidResult<Option<AgentEnrollment>> {
-        // Ties on shared key material resolve to the smallest `agent_id` so
-        // file and SQL backends agree.
-        let row: Option<(String, String, String, i64, i64, Option<i64>)> = sqlx::query_as(
-            "SELECT a.user_id, a.agent_id, a.public_key_jwk, a.created_at, a.expires_at, a.revoked_at FROM aauth_agent_enrollments a JOIN users u ON u.id = a.user_id AND u.realm_id = a.realm_id WHERE a.realm_id = $1 AND a.person_server_issuer = $2 AND a.key_thumbprint = $3 ORDER BY a.agent_id ASC LIMIT 1",
-        )
-        .bind(realm.as_str()).bind(issuer).bind(thumbprint).fetch_optional(&self.pool).await.map_err(storage_to_qid_error)?;
-        let Some((user_id, agent_id, public_key, created, expires, revoked)) = row else {
+        if let Some(hit) = self
+            .aauth_enrollment_by_thumbprint_indexed(realm, issuer, thumbprint)
+            .await?
+        {
+            return Ok(Some(hit));
+        }
+        {
             // Rows predating the thumbprint column have NULL thumbprints.
             // Repair them on read (bounded scan, persisted back
             // best-effort) so upgraded databases keep working without a
@@ -936,76 +936,53 @@ impl CiamRepository for SqlRepository {
                         // break) instead of fabricating the stale in-memory
                         // row, which may have been deleted, orphaned, or
                         // re-keyed since the page was read.
-                        let fresh: Option<(String, String, String, i64, i64, Option<i64>)> =
-                            sqlx::query_as(
-                                "SELECT a.user_id, a.agent_id, a.public_key_jwk, a.created_at, a.expires_at, a.revoked_at FROM aauth_agent_enrollments a JOIN users u ON u.id = a.user_id AND u.realm_id = a.realm_id WHERE a.realm_id = $1 AND a.person_server_issuer = $2 AND a.key_thumbprint = $3 ORDER BY a.agent_id ASC LIMIT 1",
-                            )
-                            .bind(realm.as_str())
-                            .bind(issuer)
-                            .bind(thumbprint)
-                            .fetch_optional(&self.pool)
-                            .await
-                            .map_err(storage_to_qid_error)?;
-                        if let Some((
-                            fresh_user,
-                            fresh_agent,
-                            fresh_key,
-                            fresh_created,
-                            fresh_expires,
-                            fresh_revoked,
-                        )) = fresh
+                        if let Some(fresh) = self
+                            .aauth_enrollment_by_thumbprint_indexed(realm, issuer, thumbprint)
+                            .await?
                         {
-                            found = Some(AgentEnrollment {
-                                realm_id: realm.0.clone(),
-                                person_server_issuer: issuer.into(),
-                                agent_id: fresh_agent,
-                                user_id: fresh_user,
-                                public_key_jwk: serde_json::from_str(&fresh_key).map_err(|_| {
-                                    QidError::Internal {
-                                        message: "invalid stored aauth enrollment key".into(),
-                                    }
-                                })?,
-                                created_at_epoch_seconds: fresh_created
-                                    .try_into()
-                                    .unwrap_or_default(),
-                                expires_at_epoch_seconds: fresh_expires
-                                    .try_into()
-                                    .unwrap_or_default(),
-                                revoked_at_epoch_seconds: fresh_revoked.map(|value| value as u64),
-                            });
+                            found = Some(fresh);
                         }
                     }
                 }
             }
-            if found.is_none() && page_full {
-                let more: Option<(i64,)> = sqlx::query_as(
-                    "SELECT 1 FROM aauth_agent_enrollments WHERE realm_id = $1 AND person_server_issuer = $2 AND key_thumbprint IS NULL AND key_thumbprint_checked = 0 LIMIT 1",
-                )
-                .bind(realm.as_str())
-                .bind(issuer)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(storage_to_qid_error)?;
-                if more.is_some() {
+            if found.is_none() {
+                let more_pending = if page_full {
+                    let more: Option<(i64,)> = sqlx::query_as(
+                        "SELECT 1 FROM aauth_agent_enrollments WHERE realm_id = $1 AND person_server_issuer = $2 AND key_thumbprint IS NULL AND key_thumbprint_checked = 0 LIMIT 1",
+                    )
+                    .bind(realm.as_str())
+                    .bind(issuer)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(storage_to_qid_error)?;
+                    more.is_some()
+                } else {
+                    false
+                };
+                if more_pending {
+                    // A full page with pending rows left cannot rule out a
+                    // smaller pending `agent_id` matching this thumbprint,
+                    // so report incomplete repair instead of returning a
+                    // rechecked larger-agent row ahead of it.
                     return Err(QidError::Storage {
                         message: "aauth enrollment thumbprint repair incomplete".into(),
                     });
                 }
+                // A concurrent startup backfill may have thumbprinted the
+                // matching row after the initial indexed miss and before the
+                // legacy page was read, leaving no pending row to repair.
+                // Re-run the indexed lookup once so that race returns the row
+                // instead of a false miss.
+                if let Some(rechecked) = self
+                    .aauth_enrollment_by_thumbprint_indexed(realm, issuer, thumbprint)
+                    .await?
+                {
+                    return Ok(Some(rechecked));
+                }
+                return Ok(None);
             }
             return Ok(found);
-        };
-        Ok(Some(AgentEnrollment {
-            realm_id: realm.0.clone(),
-            person_server_issuer: issuer.into(),
-            agent_id,
-            user_id,
-            public_key_jwk: serde_json::from_str(&public_key).map_err(|_| QidError::Internal {
-                message: "invalid stored aauth enrollment key".into(),
-            })?,
-            created_at_epoch_seconds: created.try_into().unwrap_or_default(),
-            expires_at_epoch_seconds: expires.try_into().unwrap_or_default(),
-            revoked_at_epoch_seconds: revoked.map(|value| value as u64),
-        }))
+        }
     }
 
     async fn list_aauth_agent_enrollments(
@@ -1844,6 +1821,40 @@ impl CiamRepository for SqlRepository {
 }
 
 impl SqlRepository {
+    async fn aauth_enrollment_by_thumbprint_indexed(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+        thumbprint: &str,
+    ) -> QidResult<Option<AgentEnrollment>> {
+        // Ties on shared key material resolve to the smallest `agent_id` so
+        // file and SQL backends agree.
+        let row: Option<(String, String, String, i64, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT a.user_id, a.agent_id, a.public_key_jwk, a.created_at, a.expires_at, a.revoked_at FROM aauth_agent_enrollments a JOIN users u ON u.id = a.user_id AND u.realm_id = a.realm_id WHERE a.realm_id = $1 AND a.person_server_issuer = $2 AND a.key_thumbprint = $3 ORDER BY a.agent_id ASC LIMIT 1",
+        )
+        .bind(realm.as_str())
+        .bind(issuer)
+        .bind(thumbprint)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage_to_qid_error)?;
+        let Some((user_id, agent_id, public_key, created, expires, revoked)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(AgentEnrollment {
+            realm_id: realm.0.clone(),
+            person_server_issuer: issuer.into(),
+            agent_id,
+            user_id,
+            public_key_jwk: serde_json::from_str(&public_key).map_err(|_| QidError::Internal {
+                message: "invalid stored aauth enrollment key".into(),
+            })?,
+            created_at_epoch_seconds: created.try_into().unwrap_or_default(),
+            expires_at_epoch_seconds: expires.try_into().unwrap_or_default(),
+            revoked_at_epoch_seconds: revoked.map(|value| value as u64),
+        }))
+    }
+
     pub(super) async fn backfill_aauth_enrollment_thumbprints(
         &self,
     ) -> Result<(), sqlx::migrate::MigrateError> {

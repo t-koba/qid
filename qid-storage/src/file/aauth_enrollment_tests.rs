@@ -868,3 +868,56 @@ async fn sqlite_legacy_thumbprint_repair_lost_race_falls_back_to_fresh_lookup() 
         .unwrap();
     drop(conn);
 }
+
+#[tokio::test]
+async fn sqlite_legacy_thumbprint_lookup_sees_concurrent_backfill() {
+    // Regression for the seq791 race: the indexed lookup misses a legacy
+    // NULL-thumbprint row, then another instance's startup backfill
+    // thumbprints it before the legacy pending page is read. Without the
+    // final indexed recheck the lookup would return `Ok(None)` though the
+    // enrollment exists.
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite:{}",
+        dir.path().join("concurrent-backfill.db").display()
+    );
+    let repo = AnyRepository::connect(&url).await.unwrap();
+    seed(&repo).await;
+    let second = AnyRepository::connect(&url).await.unwrap();
+    let realm = RealmId::from("r");
+    let valid_jwk =
+        serde_json::json!({"kty": "OKP", "crv": "Ed25519", "x": "concurrent-backfill-key"});
+    let thumbprint = qid_core::aauth::jwk_thumbprint(&valid_jwk).expect("thumbprint");
+    // The seeded enrollment uses a different key, so the direct thumbprint
+    // hit misses and the bounded legacy repair runs.
+    assert_ne!(
+        thumbprint,
+        qid_core::aauth::jwk_thumbprint(&enrollment().public_key_jwk).unwrap()
+    );
+    let race_agent = "aauth:legacy-concurrent@example.com";
+    let mut conn = sqlx::AnyConnection::connect(&url).await.unwrap();
+    sqlx::query("INSERT INTO aauth_agent_enrollments (realm_id, person_server_issuer, agent_id, user_id, public_key_jwk, created_at, expires_at, revoked_at, key_thumbprint) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULL)")
+        .bind("r").bind(ISSUER).bind(race_agent).bind("u")
+        .bind(valid_jwk.to_string()).bind(10i64).bind(20i64).bind(None::<i64>)
+        .execute(&mut conn).await.unwrap();
+    drop(conn);
+    for _ in 0..10 {
+        // Re-arm the pending state so every iteration races again.
+        let mut conn = sqlx::AnyConnection::connect(&url).await.unwrap();
+        sqlx::query("UPDATE aauth_agent_enrollments SET key_thumbprint = NULL, key_thumbprint_checked = 0 WHERE realm_id = $1 AND person_server_issuer = $2 AND agent_id = $3")
+            .bind("r").bind(ISSUER).bind(race_agent)
+            .execute(&mut conn).await.unwrap();
+        drop(conn);
+        let (lookup, backfill) = tokio::join!(
+            repo.aauth_agent_enrollment_by_thumbprint(&realm, ISSUER, &thumbprint),
+            second.migrate(),
+        );
+        backfill.unwrap();
+        let found = lookup
+            .unwrap()
+            .expect("concurrent backfill must not turn a hit into a miss");
+        assert_eq!(found.agent_id, race_agent);
+        assert_eq!(found.user_id, "u");
+        assert_eq!(found.public_key_jwk, valid_jwk);
+    }
+}

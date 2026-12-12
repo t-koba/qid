@@ -202,7 +202,11 @@ fn custom_presence_uses_the_same_readable_primitive_vocabulary_as_equality() {
 
 #[test]
 fn presence_does_not_expand_the_filter_grammar() {
-    for filter in [r#"externalId pr "value""#, "not externalId pr", "id pr"] {
+    for filter in [
+        r#"externalId pr "value""#,
+        "not externalId pr",
+        "unknown pr",
+    ] {
         assert!(parse_user_filter(filter, &[]).is_err(), "{filter}");
         assert!(parse_group_filter(filter).is_err(), "{filter}");
     }
@@ -285,12 +289,12 @@ fn list_filters_reject_any_unsupported_term() {
         "externalId pr (externalId pr)",
         "not not (externalId pr)",
         "(externalId pr or)",
-        "externalId eq false and not (id pr)",
+        "externalId eq false and not (unknown pr)",
         "not (externalId eq false) or (externalId xx true)",
         "not (emails[value eq true])",
         "externalId pr or not externalId pr",
         r#"externalId pr or emails[value eq "work"]"#,
-        "externalId pr or id pr",
+        "externalId pr or unknown pr",
         "externalId eq true and externalId eq",
         "externalId eq true or externalId eq",
     ] {

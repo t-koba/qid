@@ -280,6 +280,14 @@ impl<T: IndexedScimRow> ScimRows<T> {
         self.by_realm_ids.get(realm).map_or(0, BTreeSet::len)
     }
 
+    fn exact_id_page(&self, realm: &str, id: &str, offset: usize, limit: usize) -> (usize, Vec<T>)
+    where
+        T: Clone,
+    {
+        let row = self.rows.get(id).filter(|row| row.realm() == realm);
+        filtered_page(row.into_iter(), offset, limit)
+    }
+
     fn id_page(&self, realm: &str, offset: usize, limit: usize) -> (usize, Vec<T>)
     where
         T: Clone,
@@ -683,6 +691,10 @@ fn resources_from_keys(store: &super::Store, keys: Vec<(u8, String)>) -> Vec<Sci
         .collect()
 }
 
+fn differs_exactly(stored: Option<&str>, value: &str) -> bool {
+    stored.is_some_and(|id| !id.is_empty() && id != value)
+}
+
 /// The input is already in the requested order. Count every match, cloning only the page.
 fn filtered_page<'a, T: Clone + 'a>(
     matches: impl Iterator<Item = &'a T>,
@@ -831,6 +843,9 @@ impl ScimRepository for FileRepository {
     ) -> QidResult<(usize, Vec<ScimUser>)> {
         let store = self.store.read().await;
         let users = &store.scim_users;
+        if let Some(ScimListFilter::Atom(ScimUserFilter::Id(id))) = filter {
+            return Ok(users.exact_id_page(realm_id.as_str(), id, offset, limit));
+        }
         let filter = users.bind_complex_values(realm_id.as_str(), filter, |atom| match atom {
             ScimUserFilter::EmailValue(value) => Some(value),
             _ => None,
@@ -849,6 +864,8 @@ impl ScimRepository for FileRepository {
                 ScimUserFilter::UserName(value) => {
                     matches_caseless(Some(&u.user_name), value, true)
                 }
+                ScimUserFilter::Id(value) => u.id == *value,
+                ScimUserFilter::IdNotEqual(value) => differs_exactly(Some(&u.id), value),
                 ScimUserFilter::ExternalId(value) => u.external_id.as_ref() == Some(value),
                 ScimUserFilter::Active(value) => u.active == *value,
                 ScimUserFilter::Enterprise(attribute, value) => {
@@ -857,10 +874,9 @@ impl ScimRepository for FileRepository {
                 ScimUserFilter::UserNameNotEqual(value) => {
                     matches_caseless(Some(&u.user_name), value, false)
                 }
-                ScimUserFilter::ExternalIdNotEqual(value) => u
-                    .external_id
-                    .as_ref()
-                    .is_some_and(|id| !id.is_empty() && id != value),
+                ScimUserFilter::ExternalIdNotEqual(value) => {
+                    differs_exactly(u.external_id.as_deref(), value)
+                }
                 ScimUserFilter::ActiveNotEqual(value) => u.active != *value,
                 ScimUserFilter::EnterpriseNotEqual(attribute, value) => {
                     matches_caseless(enterprise(attribute), value, false)
@@ -869,6 +885,7 @@ impl ScimRepository for FileRepository {
                 ScimUserFilter::UserNameSubstring(op, value) => {
                     op.matches(Some(&u.user_name), false, value)
                 }
+                ScimUserFilter::IdSubstring(op, value) => op.matches(Some(&u.id), true, value),
                 ScimUserFilter::ExternalIdSubstring(op, value) => {
                     op.matches(u.external_id.as_deref(), true, value)
                 }
@@ -876,6 +893,7 @@ impl ScimRepository for FileRepository {
                     op.matches(enterprise(attribute), false, value)
                 }
                 ScimUserFilter::Present(attribute) => match attribute {
+                    ScimUserAttribute::Id => !u.id.is_empty(),
                     ScimUserAttribute::EmailValue => u.complex_present(),
                     ScimUserAttribute::UserName => !u.user_name.is_empty(),
                     ScimUserAttribute::ExternalId => {
@@ -972,6 +990,9 @@ impl ScimRepository for FileRepository {
     ) -> QidResult<(usize, Vec<ScimGroup>)> {
         let store = self.store.read().await;
         let groups = &store.scim_groups;
+        if let Some(ScimListFilter::Atom(ScimGroupFilter::Id(id))) = filters {
+            return Ok(groups.exact_id_page(realm_id.as_str(), id, offset, limit));
+        }
         let filters = groups.bind_complex_values(realm_id.as_str(), filters, |atom| match atom {
             ScimGroupFilter::MemberValue(value) => Some(value),
             _ => None,
@@ -987,15 +1008,17 @@ impl ScimRepository for FileRepository {
                 ScimGroupFilter::DisplayName(value) => {
                     matches_caseless(Some(&g.display_name), value, true)
                 }
+                ScimGroupFilter::Id(value) => g.id == *value,
+                ScimGroupFilter::IdNotEqual(value) => differs_exactly(Some(&g.id), value),
                 ScimGroupFilter::ExternalId(value) => g.external_id.as_ref() == Some(value),
                 ScimGroupFilter::DisplayNameNotEqual(value) => {
                     matches_caseless(Some(&g.display_name), value, false)
                 }
-                ScimGroupFilter::ExternalIdNotEqual(value) => g
-                    .external_id
-                    .as_ref()
-                    .is_some_and(|id| !id.is_empty() && id != value),
+                ScimGroupFilter::ExternalIdNotEqual(value) => {
+                    differs_exactly(g.external_id.as_deref(), value)
+                }
                 ScimGroupFilter::Substring(attribute, op, value) => match attribute {
+                    ScimGroupAttribute::Id => op.matches(Some(&g.id), true, value),
                     ScimGroupAttribute::MemberValue => g.complex_substring(*op, value),
                     ScimGroupAttribute::DisplayName => {
                         op.matches(Some(&g.display_name), false, value)
@@ -1004,6 +1027,7 @@ impl ScimRepository for FileRepository {
                         op.matches(g.external_id.as_deref(), true, value)
                     }
                 },
+                ScimGroupFilter::Present(ScimGroupAttribute::Id) => !g.id.is_empty(),
                 ScimGroupFilter::Present(ScimGroupAttribute::MemberValue) => g.complex_present(),
                 ScimGroupFilter::Present(ScimGroupAttribute::DisplayName) => {
                     !g.display_name.is_empty()

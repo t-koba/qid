@@ -1009,8 +1009,8 @@ attributes, not `active`:
 
 | List | Built-in filter attributes |
 | --- | --- |
-| `/Users` | `userName`, `externalId`, `active`, and `enterprise.{department,employeeNumber,costCenter,organization,division}`. The Enterprise fields also accept the `urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:` prefix in place of `enterprise.`. |
-| `/Groups` | `displayName`, `externalId`. |
+| `/Users` | `id`, `userName`, `externalId`, `active`, and `enterprise.{department,employeeNumber,costCenter,organization,division}`. The Enterprise fields also accept the `urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:` prefix in place of `enterprise.`. |
+| `/Groups` | `id`, `displayName`, `externalId`. |
 
 In collection GET and SearchRequest filters, supported core paths can include
 the matching schema prefix, for example
@@ -1030,7 +1030,7 @@ Both paths use Unicode canonical caseless matching and can be combined with
 other predicates. Neither supports `ne` or bracket selectors.
 
 With `pr`, a string is present only if it is non-empty; missing and null
-optional strings do not match. The required `userName` and `displayName` are
+optional strings do not match. The required `id`, `userName`, and `displayName` are
 present, and `active` is present for both `true` and `false`.
 
 With `ne`, a stored built-in string must be non-empty and differ from the
@@ -1038,7 +1038,7 @@ literal; missing and null strings never match. `active ne true` matches
 `active false` (and vice versa).
 
 For `eq`, `ne`, `co` (contains), `sw` (starts with), and `ew` (ends with),
-`externalId` on both resources is exact (`caseExact: true`): no case folding or
+`id` and `externalId` on both resources are exact (`caseExact: true`): no case folding or
 Unicode normalization. User `userName`, the Enterprise strings listed above,
 and Group `displayName` use Unicode canonical caseless matching
 (`caseExact: false`): normalize both strings to NFD, apply full default case

@@ -1439,6 +1439,7 @@ async fn postgres_scim_filtered_pages_follow_field_comparison_rules() {
     }
     for filter in [
         ScimUserFilter::Enterprise(ScimEnterpriseAttribute::Department, truncated_department),
+        ScimUserFilter::IdSubstring(Contains, "\0".into()),
         ScimUserFilter::ExternalId(external_id.to_uppercase()),
         ScimUserFilter::ExternalIdSubstring(Contains, "TERNAL-".into()),
         ScimUserFilter::ExternalIdSubstring(Contains, "\0".into()),
@@ -1499,6 +1500,21 @@ async fn postgres_scim_filtered_pages_follow_field_comparison_rules() {
         (
             ScimUserFilter::UserNameNotEqual(format!("{suffix}-USER-A")),
             vec![
+                format!("{suffix}-user-b"),
+                format!("{suffix}-user-no-match"),
+            ],
+        ),
+        (
+            ScimUserFilter::Id(format!("{suffix}-user-a")),
+            vec![format!("{suffix}-user-a")],
+        ),
+        (ScimUserFilter::Id(format!("{suffix}-user-A")), vec![]),
+        (ScimUserFilter::Id(format!("{suffix}-user-other")), vec![]),
+        (ScimUserFilter::Id("\0".into()), vec![]),
+        (
+            ScimUserFilter::IdNotEqual("\0".into()),
+            vec![
+                format!("{suffix}-user-a"),
                 format!("{suffix}-user-b"),
                 format!("{suffix}-user-no-match"),
             ],
@@ -1686,6 +1702,21 @@ async fn postgres_scim_filtered_pages_follow_field_comparison_rules() {
         (
             ScimGroupFilter::DisplayNameNotEqual("Research-A".into()),
             vec![
+                format!("{suffix}-group-b"),
+                format!("{suffix}-group-no-match"),
+            ],
+        ),
+        (
+            ScimGroupFilter::Id(format!("{suffix}-group-a")),
+            vec![format!("{suffix}-group-a")],
+        ),
+        (ScimGroupFilter::Id(format!("{suffix}-group-A")), vec![]),
+        (ScimGroupFilter::Id(format!("{suffix}-group-other")), vec![]),
+        (ScimGroupFilter::Id("\0".into()), vec![]),
+        (
+            ScimGroupFilter::IdNotEqual("\0".into()),
+            vec![
+                format!("{suffix}-group-a"),
                 format!("{suffix}-group-b"),
                 format!("{suffix}-group-no-match"),
             ],

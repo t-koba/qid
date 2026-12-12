@@ -314,6 +314,8 @@ fn user_attribute(path: &str) -> Option<ScimUserAttribute> {
         ScimUserAttribute::UserName
     } else if attribute.eq_ignore_ascii_case("emails.value") {
         ScimUserAttribute::EmailValue
+    } else if attribute.eq_ignore_ascii_case("id") {
+        ScimUserAttribute::Id
     } else if attribute.eq_ignore_ascii_case("externalId") {
         ScimUserAttribute::ExternalId
     } else if attribute.eq_ignore_ascii_case("active") {
@@ -580,7 +582,9 @@ fn parse_user_predicate(filter: &str, schemas: &Schemas) -> QidResult<Option<Sci
         }
         (UserName, Comparison::Eq, String(value)) => Some(ScimUserFilter::UserName(value)),
         (UserName, Comparison::Ne, String(value)) => Some(ScimUserFilter::UserNameNotEqual(value)),
+        (Id, Comparison::Eq, String(value)) => Some(ScimUserFilter::Id(value)),
         (ExternalId, Comparison::Eq, String(value)) => Some(ScimUserFilter::ExternalId(value)),
+        (Id, Comparison::Ne, String(value)) => Some(ScimUserFilter::IdNotEqual(value)),
         (ExternalId, Comparison::Ne, String(value)) => {
             Some(ScimUserFilter::ExternalIdNotEqual(value))
         }
@@ -594,6 +598,9 @@ fn parse_user_predicate(filter: &str, schemas: &Schemas) -> QidResult<Option<Sci
         }
         (UserName, Comparison::Substring(op), String(value)) => {
             Some(ScimUserFilter::UserNameSubstring(op, value))
+        }
+        (Id, Comparison::Substring(op), String(value)) => {
+            Some(ScimUserFilter::IdSubstring(op, value))
         }
         (ExternalId, Comparison::Substring(op), String(value)) => {
             Some(ScimUserFilter::ExternalIdSubstring(op, value))
@@ -617,6 +624,8 @@ fn parse_group_predicate(filter: &str) -> QidResult<Option<ScimGroupFilter>> {
             Some(DisplayName)
         } else if attribute.eq_ignore_ascii_case("members.value") {
             Some(MemberValue)
+        } else if attribute.eq_ignore_ascii_case("id") {
+            Some(Id)
         } else if attribute.eq_ignore_ascii_case("externalId") {
             Some(ExternalId)
         } else {
@@ -642,8 +651,12 @@ fn parse_group_predicate(filter: &str) -> QidResult<Option<ScimGroupFilter>> {
         (DisplayName, Comparison::Ne, EqFilterValue::String(value)) => {
             Some(ScimGroupFilter::DisplayNameNotEqual(value))
         }
+        (Id, Comparison::Eq, EqFilterValue::String(value)) => Some(ScimGroupFilter::Id(value)),
         (ExternalId, Comparison::Eq, EqFilterValue::String(value)) => {
             Some(ScimGroupFilter::ExternalId(value))
+        }
+        (Id, Comparison::Ne, EqFilterValue::String(value)) => {
+            Some(ScimGroupFilter::IdNotEqual(value))
         }
         (ExternalId, Comparison::Ne, EqFilterValue::String(value)) => {
             Some(ScimGroupFilter::ExternalIdNotEqual(value))

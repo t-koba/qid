@@ -12225,6 +12225,25 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
     }
     let app = test_app(Arc::new(repo));
     for resource in ["Users", "Groups"] {
+        let kind = resource.trim_end_matches('s');
+        let id_filter = format!(
+            r#"urn:ietf:params:scim:schemas:core:2.0:{kind}:ID pr and id ne "A" and not (id co "D") and (id sw "a" or id ew "d" or id eq "b")"#
+        );
+        assert_search_pages(&app, resource, &id_filter).await;
+        for (value, total) in [("a", 1), ("A", 0), ("b", 0), ("", 0)] {
+            let uri = format!(
+                "/scim/v2/{resource}?filter=id%20eq%20%22{value}%22&sortBy=externalId&sortOrder=descending"
+            );
+            let page = get_json(&app, &uri, None).await;
+            assert_eq!(page["totalResults"], total);
+            assert_eq!(page["Resources"].as_array().unwrap().len(), total);
+            if total == 1 {
+                assert_eq!(page["Resources"][0]["id"], value);
+                let past = get_json(&app, &format!("{uri}&startIndex=2"), None).await;
+                assert_eq!(past["totalResults"], 1);
+                assert_eq!(past["Resources"], json!([]));
+            }
+        }
         let compound = if resource == "Users" {
             r#"active eq true and externalId eq "" and userName pr"#
         } else {
@@ -12258,6 +12277,7 @@ async fn assert_filtered_pages(repo: qid_storage::AnyRepository) {
         for (filter, first_id, second_id, foreign_id) in [
             (r#"externalId eq """#, "a", "d", "b"),
             ("externalId pr", "e", "f", "g"),
+            (&id_filter, "a", "d", "b"),
             (compound, "a", "d", "b"),
             (&disjunction, "a", "d", "b"),
             (grouped, "a", "d", "b"),

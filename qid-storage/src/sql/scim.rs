@@ -794,36 +794,30 @@ impl SqlRepository {
         Ok((total, page))
     }
 
-    fn scim_external_id_predicate(
+    fn scim_exact_predicate(
         &self,
+        column: &'static str,
         value: &str,
         equal: bool,
         args: &mut FilterArguments,
     ) -> String {
-        let collation = match self.database_kind {
-            SqlDatabaseKind::Sqlite => "BINARY",
-            SqlDatabaseKind::Postgres => {
-                // PostgreSQL text cannot store or bind an actual zero byte.
-                if value.contains('\0') {
-                    return if equal {
-                        "FALSE"
-                    } else {
-                        "octet_length(external_id) > 0"
-                    }
-                    .into();
-                }
-                "\"C\""
-            }
-        };
-        let param = args.text(value);
-        if equal {
-            // Match the prefix index, then check the whole value.
-            format!(
-                "substr(external_id, 1, 128) COLLATE {collation} = substr(${param}, 1, 128) AND external_id COLLATE {collation} = ${param}"
-            )
-        } else {
-            format!("octet_length(external_id) > 0 AND external_id COLLATE {collation} <> ${param}")
+        let present = format!("octet_length({column}) > 0");
+        // PostgreSQL text cannot store or bind an actual zero byte.
+        if matches!(self.database_kind, SqlDatabaseKind::Postgres) && value.contains('\0') {
+            return if equal { "FALSE".into() } else { present };
         }
+        let collation = self.scim_id_collation();
+        let param = args.text(value);
+        if !equal {
+            return format!("{present} AND {column} COLLATE {collation} <> ${param}");
+        }
+        // Probe the primary key or external ID prefix index, then verify exact bytes.
+        let probe = if column == "id" {
+            format!("id = ${param}")
+        } else {
+            format!("substr(external_id, 1, 128) COLLATE {collation} = substr(${param}, 1, 128)")
+        };
+        format!("{probe} AND {column} COLLATE {collation} = ${param}")
     }
 
     fn scim_resource_type_table(resource_type: &str) -> Option<(&'static str, u8)> {
@@ -964,7 +958,8 @@ impl SqlRepository {
         let sources = [("scim_users", 0u8), ("scim_groups", 1), ("scim_devices", 2)];
 
         let mut count_args = FilterArguments::default();
-        let count_predicate = self.scim_external_id_predicate(external_id, true, &mut count_args);
+        let count_predicate =
+            self.scim_exact_predicate("external_id", external_id, true, &mut count_args);
         let count_sources = sources.map(|(table, _)| {
             format!("SELECT id FROM {table} WHERE realm_id = $1 AND {count_predicate}")
         });
@@ -985,7 +980,8 @@ impl SqlRepository {
         }
 
         let mut page_args = FilterArguments::default();
-        let page_predicate = self.scim_external_id_predicate(external_id, true, &mut page_args);
+        let page_predicate =
+            self.scim_exact_predicate("external_id", external_id, true, &mut page_args);
         let anchor_parameter = if after.is_some() { 3 } else { 0 };
         let mut selects = Vec::with_capacity(sources.len());
         for (table, rank) in sources {
@@ -1100,7 +1096,10 @@ impl SqlRepository {
                 caseless_predicate("user_name_filter_key", value, true, args)
             }
             ScimUserFilter::EmailValue(value) => ComplexValueIndex::EMAILS.predicate(value, args),
-            ScimUserFilter::ExternalId(value) => self.scim_external_id_predicate(value, true, args),
+            ScimUserFilter::Id(value) => self.scim_exact_predicate("id", value, true, args),
+            ScimUserFilter::ExternalId(value) => {
+                self.scim_exact_predicate("external_id", value, true, args)
+            }
             ScimUserFilter::Active(value) => {
                 format!("(active <> 0) = ${}", args.push(FilterValue::Bool(*value)))
             }
@@ -1110,8 +1109,11 @@ impl SqlRepository {
             ScimUserFilter::UserNameNotEqual(value) => {
                 caseless_predicate("user_name_filter_key", value, false, args)
             }
+            ScimUserFilter::IdNotEqual(value) => {
+                self.scim_exact_predicate("id", value, false, args)
+            }
             ScimUserFilter::ExternalIdNotEqual(value) => {
-                self.scim_external_id_predicate(value, false, args)
+                self.scim_exact_predicate("external_id", value, false, args)
             }
             ScimUserFilter::ActiveNotEqual(value) => {
                 format!("(active <> 0) <> ${}", args.push(FilterValue::Bool(*value)))
@@ -1128,6 +1130,9 @@ impl SqlRepository {
                 &string_key(false, value),
                 args,
             ),
+            ScimUserFilter::IdSubstring(op, value) => {
+                self.scim_substring_predicate(&self.scim_text_bytes("id"), *op, value, args)
+            }
             ScimUserFilter::ExternalIdSubstring(op, value) => self.scim_substring_predicate(
                 &self.scim_text_bytes("external_id"),
                 *op,
@@ -1144,6 +1149,7 @@ impl SqlRepository {
             ScimUserFilter::Present(attribute) => match attribute {
                 ScimUserAttribute::EmailValue => ComplexValueIndex::EMAILS.present(),
                 ScimUserAttribute::UserName => "octet_length(user_name) > 0".into(),
+                ScimUserAttribute::Id => "octet_length(id) > 0".into(),
                 ScimUserAttribute::ExternalId => "octet_length(external_id) > 0".into(),
                 ScimUserAttribute::Active => "active IS NOT NULL".into(),
                 ScimUserAttribute::Enterprise(attribute) => {
@@ -1287,8 +1293,9 @@ impl SqlRepository {
             ScimGroupFilter::DisplayName(value) => {
                 caseless_predicate("display_name_filter_key", value, true, args)
             }
+            ScimGroupFilter::Id(value) => self.scim_exact_predicate("id", value, true, args),
             ScimGroupFilter::ExternalId(value) => {
-                self.scim_external_id_predicate(value, true, args)
+                self.scim_exact_predicate("external_id", value, true, args)
             }
             ScimGroupFilter::MemberValue(value) => {
                 ComplexValueIndex::MEMBERS.predicate(value, args)
@@ -1296,8 +1303,11 @@ impl SqlRepository {
             ScimGroupFilter::DisplayNameNotEqual(value) => {
                 caseless_predicate("display_name_filter_key", value, false, args)
             }
+            ScimGroupFilter::IdNotEqual(value) => {
+                self.scim_exact_predicate("id", value, false, args)
+            }
             ScimGroupFilter::ExternalIdNotEqual(value) => {
-                self.scim_external_id_predicate(value, false, args)
+                self.scim_exact_predicate("external_id", value, false, args)
             }
             ScimGroupFilter::Substring(attribute, op, value) => match attribute {
                 ScimGroupAttribute::MemberValue => {
@@ -1309,6 +1319,9 @@ impl SqlRepository {
                     &string_key(false, value),
                     args,
                 ),
+                ScimGroupAttribute::Id => {
+                    self.scim_substring_predicate(&self.scim_text_bytes("id"), *op, value, args)
+                }
                 ScimGroupAttribute::ExternalId => self.scim_substring_predicate(
                     &self.scim_text_bytes("external_id"),
                     *op,
@@ -1322,6 +1335,7 @@ impl SqlRepository {
             ScimGroupFilter::Present(ScimGroupAttribute::DisplayName) => {
                 "octet_length(display_name) > 0".into()
             }
+            ScimGroupFilter::Present(ScimGroupAttribute::Id) => "octet_length(id) > 0".into(),
             ScimGroupFilter::Present(ScimGroupAttribute::ExternalId) => {
                 "octet_length(external_id) > 0".into()
             }

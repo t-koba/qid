@@ -536,15 +536,18 @@ pub enum ScimGroupSort {
 pub enum ScimUserFilter {
     UserName(String),
     EmailValue(String),
+    Id(String),
     ExternalId(String),
     Active(bool),
     Enterprise(ScimEnterpriseAttribute, String),
     UserNameNotEqual(String),
+    IdNotEqual(String),
     ExternalIdNotEqual(String),
     ActiveNotEqual(bool),
     EnterpriseNotEqual(ScimEnterpriseAttribute, String),
     EmailValueSubstring(ScimSubstring, String),
     UserNameSubstring(ScimSubstring, String),
+    IdSubstring(ScimSubstring, String),
     ExternalIdSubstring(ScimSubstring, String),
     EnterpriseSubstring(ScimEnterpriseAttribute, ScimSubstring, String),
     Present(ScimUserAttribute),
@@ -561,6 +564,7 @@ pub enum ScimUserFilter {
 pub enum ScimUserAttribute {
     EmailValue,
     UserName,
+    Id,
     ExternalId,
     Active,
     Enterprise(ScimEnterpriseAttribute),
@@ -599,9 +603,11 @@ pub enum ScimSubstring {
 #[derive(Debug)]
 pub enum ScimGroupFilter {
     DisplayName(String),
+    Id(String),
     ExternalId(String),
     MemberValue(String),
     DisplayNameNotEqual(String),
+    IdNotEqual(String),
     ExternalIdNotEqual(String),
     Substring(ScimGroupAttribute, ScimSubstring, String),
     Present(ScimGroupAttribute),
@@ -611,6 +617,7 @@ pub enum ScimGroupFilter {
 pub enum ScimGroupAttribute {
     MemberValue,
     DisplayName,
+    Id,
     ExternalId,
 }
 

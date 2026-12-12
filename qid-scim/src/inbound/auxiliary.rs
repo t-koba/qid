@@ -47,6 +47,25 @@ pub(crate) trait AuxiliaryResource: Clone + PartialEq + Send + Sync + 'static {
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<Self>)>;
+    fn selection(query: Option<&str>) -> QidResult<Projection> {
+        Projection::auxiliary(query, Self::SCHEMA, |_| true)
+    }
+
+    fn write_response(
+        &self,
+        status: StatusCode,
+        location: &str,
+        projection: Projection,
+    ) -> Response {
+        let (etag, value) = self.render(location);
+        resource_response(
+            status,
+            location,
+            etag,
+            projection.project_auxiliary(Self::SCHEMA, value),
+        )
+    }
+
     fn projected(&self, collection: &str, projection: &Projection) -> Value {
         let location = resource_location(collection, self.id());
         projection.project_auxiliary(Self::SCHEMA, self.render(&location).1)
@@ -267,7 +286,7 @@ pub(crate) async fn get<R: Repository, T: AuxiliaryResource>(
     let Some(id) = scim_path(path) else {
         return super::malformed_scim_path_response();
     };
-    let projection = match Projection::auxiliary(uri.query(), T::SCHEMA, |_| true) {
+    let projection = match T::selection(uri.query()) {
         Ok(value) => value,
         Err(error) => return super::scim_validation_error(error),
     };
@@ -307,6 +326,10 @@ pub(crate) async fn update<R: Repository, T: AuxiliaryResource>(
 ) -> Response {
     let Some(id) = scim_path(path) else {
         return super::malformed_scim_path_response();
+    };
+    let projection = match T::selection(uri.query()) {
+        Ok(value) => value,
+        Err(error) => return super::scim_validation_error(error),
     };
     let location = resource_location(parent_path(uri.path()), &id);
     let mut rejection = None;
@@ -350,8 +373,7 @@ pub(crate) async fn update<R: Repository, T: AuxiliaryResource>(
         },
         Err(error) => return WriteError::from(error).into_response(),
     };
-    let (etag, value) = resource.render(&location);
-    resource_response(StatusCode::OK, &location, etag, value)
+    resource.write_response(StatusCode::OK, &location, projection)
 }
 
 fn put_attributes<T: AuxiliaryResource>(mut raw: Value) -> QidResult<Value> {

@@ -38,7 +38,8 @@ use qid_http::sole_header_value;
 use qid_storage::{ScimDeleteOutcome, ScimDeviceRecord, ScimEventSubscriptionRecord, prelude::*};
 use std::sync::Arc;
 
-use response::{parent_path, resource_location, resource_response, versioned_scim_resource};
+use inbound::auxiliary::AuxiliaryResource;
+use response::{parent_path, resource_location, versioned_scim_resource};
 
 pub(crate) const ENTERPRISE_USER_SCHEMA: &str =
     "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
@@ -230,6 +231,10 @@ async fn create_device<R: Repository>(
     context: Option<Extension<ScimRequestContext>>,
     inbound::ScimJson(raw): inbound::ScimJson<serde_json::Value>,
 ) -> impl IntoResponse {
+    let projection = match ScimDeviceRecord::selection(uri.query()) {
+        Ok(value) => value,
+        Err(error) => return inbound::scim_validation_error(error),
+    };
     let req = match inbound::parse_create_device(raw) {
         Ok(req) => req,
         Err(error) => return inbound::scim_validation_error(error),
@@ -256,8 +261,7 @@ async fn create_device<R: Repository>(
         return inbound::scim_create_error(error, "Device");
     }
     let location = resource_location(uri.path(), &device.id);
-    let (etag, value) = scim_device_response(&device, &location);
-    resource_response(StatusCode::CREATED, &location, etag, value)
+    device.write_response(StatusCode::CREATED, &location, projection)
 }
 
 async fn delete_device<R: Repository>(
@@ -354,6 +358,10 @@ async fn create_event_subscription<R: Repository>(
     context: Option<Extension<ScimRequestContext>>,
     inbound::ScimJson(raw): inbound::ScimJson<serde_json::Value>,
 ) -> impl IntoResponse {
+    let projection = match ScimEventSubscriptionRecord::selection(uri.query()) {
+        Ok(value) => value,
+        Err(error) => return inbound::scim_validation_error(error),
+    };
     let req = match inbound::parse_create_event_subscription(raw) {
         Ok(req) => req,
         Err(error) => return inbound::scim_validation_error(error),
@@ -379,8 +387,7 @@ async fn create_event_subscription<R: Repository>(
         return inbound::scim_create_error(error, "EventSubscription");
     }
     let location = resource_location(uri.path(), &sub.id);
-    let (etag, value) = event_subscription_response(&sub, &location);
-    resource_response(StatusCode::CREATED, &location, etag, value)
+    sub.write_response(StatusCode::CREATED, &location, projection)
 }
 
 async fn delete_event_subscription<R: Repository>(

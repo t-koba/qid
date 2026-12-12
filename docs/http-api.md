@@ -1185,13 +1185,16 @@ match exactly, including case. For example,
 `GET <base>/Devices?filter=externalId%20eq%20%22Lab-1%22` selects devices
 with external ID `Lab-1`. Repeat the same filter on cursor continuation.
 
-Item GETs support the same
-projection as collections: `attributes` and `excludedAttributes` are
+Item GETs, POST creates, PUT and PATCH support the same URL response
+projection as collection GETs (RFC 7644 §3.9): `attributes` and `excludedAttributes` are
 mutually exclusive and take comma-separated paths from the corresponding
 resource type in root search above. Projection parameter names and attribute paths (including schema
 prefixes) are ASCII case-insensitive; a bare Device schema URN uses URN
 lexical comparison. Duplicate parameters, empty paths and paths for another
-type return HTTP 400 before resource lookup. Responses retain canonical names, `id` and `schemas`.
+type return HTTP 400 before lookup or mutation. Selection affects only the
+response body: writes still apply all submitted changes, the ETag covers the
+full resource, and `Content-Location` and create `Location` are unchanged.
+Responses retain canonical names, `id` and `schemas`.
 `meta` follows selection. Empty DeviceMetadata objects and their schema URI
 are omitted. For example,
 `GET <base>/Devices?attributes=displayName,meta` keeps the same version and
@@ -1199,7 +1202,7 @@ location as an unprojected response. Likewise, `GET <base>/Devices/<id>?attribut
 omits `meta` but preserves `Content-Location` and the full resource ETag for
 `If-None-Match`. Repeat the same projection parameter on cursor
 continuation, even when switching between GET and POST. Order, duplicate
-paths and path case do not affect scope. Only GET trims whitespace around paths.
+paths and path case do not affect scope. URL parameters trim whitespace around paths; JSON search arrays do not.
 
 Results are ordered by ID within the resolved realm; an
 authenticated realm takes precedence over the query parameter. `startIndex` defaults

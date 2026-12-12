@@ -456,6 +456,91 @@ async fn assert_write_rejections(
     assert_eq!(body, original_body);
 }
 
+async fn exercise_projected_writes(app: &Router) {
+    for (path, field, initial, payload) in [
+        (
+            DEVICE,
+            "active",
+            true,
+            json!({"id":"item", "active":true, "displayName":"phone", EXT:{"manufacturer":"Old manufacturer"}}),
+        ),
+        (
+            SUB,
+            "enabled",
+            false,
+            json!({"id":"item", "enabled":false, "callback":"https://events.example.com/hook", "eventTypes":["user.created"]}),
+        ),
+    ] {
+        let collection = path.trim_end_matches("/item");
+        let mut replacement = payload.clone();
+        replacement[field] = json!(!initial);
+        for (method, url, body, expected) in [
+            (Method::POST, collection, payload, initial),
+            (Method::PUT, path, replacement, !initial),
+            (
+                Method::PATCH,
+                path,
+                patch(json!([{"op":"replace", "path":field, "value":initial}])),
+                initial,
+            ),
+        ] {
+            let (status, _, error) = request(
+                app,
+                method.clone(),
+                &format!("{url}?attributes=id&excludedAttributes={field}"),
+                "corp",
+                None,
+                body.clone(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+            let (status, _, before) =
+                request(app, Method::GET, path, "corp", None, Value::Null).await;
+            if method == Method::POST {
+                assert_eq!(status, StatusCode::NOT_FOUND);
+            } else {
+                assert_eq!(before[field], !expected);
+            }
+            let query = if method == Method::PUT {
+                format!("excludedAttributes={field}")
+            } else {
+                "attributes=ID".into()
+            };
+            let (status, headers, selected) = request(
+                app,
+                method.clone(),
+                &format!("{url}?{query}"),
+                "corp",
+                None,
+                body,
+            )
+            .await;
+            if method == Method::POST {
+                assert_eq!(status, StatusCode::CREATED, "{selected}");
+                assert_eq!(headers[header::LOCATION], path);
+            } else {
+                assert_eq!(status, StatusCode::OK, "{selected}");
+            }
+            assert_eq!(headers[header::CONTENT_LOCATION], path);
+            let (_, current, full) =
+                request(app, Method::GET, path, "corp", None, Value::Null).await;
+            assert_eq!(headers[header::ETAG], current[header::ETAG]);
+            assert_eq!(full[field], expected);
+            assert!(selected.get(field).is_none());
+            let (_, _, projected) = request(
+                app,
+                Method::GET,
+                &format!("{path}?{query}"),
+                "corp",
+                None,
+                Value::Null,
+            )
+            .await;
+            assert_eq!(selected, projected);
+        }
+    }
+}
+
 #[tokio::test]
 async fn scim_aux_put_and_patch_preserve_identity_and_enforce_conditions() {
     let dir = std::env::temp_dir().join(format!("qid-scim-aux-{}", ulid::Ulid::new()));
@@ -464,19 +549,8 @@ async fn scim_aux_put_and_patch_preserve_identity_and_enforce_conditions() {
             .await
             .unwrap(),
     );
-    repo.create_scim_device(&ScimDeviceRecord {
-        manufacturer: Some("Old manufacturer".into()),
-        ..device("item", "corp")
-    })
-    .await
-    .unwrap();
-    repo.create_scim_event_subscription(&ScimEventSubscriptionRecord {
-        enabled: false,
-        ..subscription("item", "corp")
-    })
-    .await
-    .unwrap();
     let app = test_app(repo.clone());
+    exercise_projected_writes(&app).await;
 
     assert_write_rejections(
         &app,

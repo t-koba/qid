@@ -735,3 +735,68 @@ async fn sqlite_legacy_thumbprint_repair_pages_past_checked_invalid_rows() {
     assert_eq!(invalid_sample, (None, 1));
     drop(conn);
 }
+
+#[tokio::test]
+async fn sqlite_legacy_thumbprint_repair_lost_race_falls_back_to_fresh_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("race-repair.db").display());
+    let repo = AnyRepository::connect(&url).await.unwrap();
+    seed(&repo).await;
+    let realm = RealmId::from("r");
+    let valid_jwk = serde_json::json!({"kty": "OKP", "crv": "Ed25519", "x": "race-legacy-key"});
+    let thumbprint = qid_core::aauth::jwk_thumbprint(&valid_jwk).expect("thumbprint");
+    // The seeded enrollment uses a different key, so the direct thumbprint
+    // hit misses and the bounded legacy repair runs.
+    assert_ne!(
+        thumbprint,
+        qid_core::aauth::jwk_thumbprint(&enrollment().public_key_jwk).unwrap()
+    );
+    let race_agent = "aauth:legacy-race@example.com";
+    let mut conn = sqlx::AnyConnection::connect(&url).await.unwrap();
+    sqlx::query("INSERT INTO aauth_agent_enrollments (realm_id, person_server_issuer, agent_id, user_id, public_key_jwk, created_at, expires_at, revoked_at, key_thumbprint) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULL)")
+        .bind("r").bind(ISSUER).bind(race_agent).bind("u")
+        .bind(valid_jwk.to_string()).bind(10i64).bind(20i64).bind(None::<i64>)
+        .execute(&mut conn).await.unwrap();
+    // Simulate a competing lookup winning the repair race: persist the
+    // expected thumbprint, then IGNORE the outer conditional write so it
+    // reports 0 rows affected. `recursive_triggers` stays off, so the
+    // inner repair does not re-fire this trigger.
+    let escaped_agent = race_agent.replace('\'', "''");
+    let escaped_thumbprint = thumbprint.replace('\'', "''");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER aauth_race_sim BEFORE UPDATE ON aauth_agent_enrollments \
+         WHEN OLD.agent_id = '{escaped_agent}' AND OLD.key_thumbprint IS NULL AND NEW.key_thumbprint IS NOT NULL \
+         BEGIN \
+           UPDATE aauth_agent_enrollments SET key_thumbprint = '{escaped_thumbprint}', key_thumbprint_checked = 1 \
+           WHERE realm_id = OLD.realm_id AND person_server_issuer = OLD.person_server_issuer AND agent_id = OLD.agent_id; \
+           SELECT RAISE(IGNORE); \
+         END"
+    )))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    drop(conn);
+    // The loser's conditional repair affects 0 rows, so without the fresh
+    // indexed re-read this lookup would return None.
+    let found = repo
+        .aauth_agent_enrollment_by_thumbprint(&realm, ISSUER, &thumbprint)
+        .await
+        .unwrap()
+        .expect("lost repair race must fall back to the fresh thumbprint lookup");
+    assert_eq!(found.agent_id, race_agent);
+    assert_eq!(found.user_id, "u");
+    assert_eq!(found.public_key_jwk, valid_jwk);
+    let mut conn = sqlx::AnyConnection::connect(&url).await.unwrap();
+    let stored: (Option<String>, i64) =
+        sqlx::query_as("SELECT key_thumbprint, key_thumbprint_checked FROM aauth_agent_enrollments WHERE agent_id = $1")
+            .bind(race_agent)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(stored, (Some(thumbprint), 1));
+    sqlx::query("DROP TRIGGER IF EXISTS aauth_race_sim")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    drop(conn);
+}

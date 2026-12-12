@@ -908,17 +908,65 @@ impl CiamRepository for SqlRepository {
                 )
                 .bind(&computed).bind(realm.as_str()).bind(issuer).bind(&legacy_agent)
                 .execute(&self.pool).await.map_err(storage_to_qid_error)?;
-                if computed == thumbprint && found.is_none() && repaired.rows_affected() == 1 {
-                    found = Some(AgentEnrollment {
-                        realm_id: realm.0.clone(),
-                        person_server_issuer: issuer.into(),
-                        agent_id: legacy_agent,
-                        user_id: legacy_user,
-                        public_key_jwk: jwk,
-                        created_at_epoch_seconds: legacy_created.try_into().unwrap_or_default(),
-                        expires_at_epoch_seconds: legacy_expires.try_into().unwrap_or_default(),
-                        revoked_at_epoch_seconds: legacy_revoked.map(|value| value as u64),
-                    });
+                if computed == thumbprint && found.is_none() {
+                    if repaired.rows_affected() == 1 {
+                        found = Some(AgentEnrollment {
+                            realm_id: realm.0.clone(),
+                            person_server_issuer: issuer.into(),
+                            agent_id: legacy_agent,
+                            user_id: legacy_user,
+                            public_key_jwk: jwk,
+                            created_at_epoch_seconds: legacy_created.try_into().unwrap_or_default(),
+                            expires_at_epoch_seconds: legacy_expires.try_into().unwrap_or_default(),
+                            revoked_at_epoch_seconds: legacy_revoked.map(|value| value as u64),
+                        });
+                    } else if repaired.rows_affected() == 0 {
+                        // Lost race: a concurrent lookup repaired the same
+                        // legacy row first, so this conditional write matched
+                        // no rows. Re-read through the indexed thumbprint
+                        // lookup (same owner join and smallest-agent tie
+                        // break) instead of fabricating the stale in-memory
+                        // row, which may have been deleted, orphaned, or
+                        // re-keyed since the page was read.
+                        let fresh: Option<(String, String, String, i64, i64, Option<i64>)> =
+                            sqlx::query_as(
+                                "SELECT a.user_id, a.agent_id, a.public_key_jwk, a.created_at, a.expires_at, a.revoked_at FROM aauth_agent_enrollments a JOIN users u ON u.id = a.user_id AND u.realm_id = a.realm_id WHERE a.realm_id = $1 AND a.person_server_issuer = $2 AND a.key_thumbprint = $3 ORDER BY a.agent_id ASC LIMIT 1",
+                            )
+                            .bind(realm.as_str())
+                            .bind(issuer)
+                            .bind(thumbprint)
+                            .fetch_optional(&self.pool)
+                            .await
+                            .map_err(storage_to_qid_error)?;
+                        if let Some((
+                            fresh_user,
+                            fresh_agent,
+                            fresh_key,
+                            fresh_created,
+                            fresh_expires,
+                            fresh_revoked,
+                        )) = fresh
+                        {
+                            found = Some(AgentEnrollment {
+                                realm_id: realm.0.clone(),
+                                person_server_issuer: issuer.into(),
+                                agent_id: fresh_agent,
+                                user_id: fresh_user,
+                                public_key_jwk: serde_json::from_str(&fresh_key).map_err(|_| {
+                                    QidError::Internal {
+                                        message: "invalid stored aauth enrollment key".into(),
+                                    }
+                                })?,
+                                created_at_epoch_seconds: fresh_created
+                                    .try_into()
+                                    .unwrap_or_default(),
+                                expires_at_epoch_seconds: fresh_expires
+                                    .try_into()
+                                    .unwrap_or_default(),
+                                revoked_at_epoch_seconds: fresh_revoked.map(|value| value as u64),
+                            });
+                        }
+                    }
                 }
             }
             return Ok(found);

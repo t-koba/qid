@@ -2239,22 +2239,22 @@ mod tests {
         let write = HashSet::from(["scim.write"]);
         let general = HashSet::from(["scim"]);
 
-        assert_eq!(
-            scim_scope_denial(&axum::http::Method::POST, "/scim/v2/Users/.search", &read,),
-            None
-        );
-        assert_eq!(
-            scim_scope_denial(&axum::http::Method::POST, "/scim/v2/Groups/.search", &read,),
-            None
-        );
-        assert_eq!(
-            scim_scope_denial(&axum::http::Method::POST, "/scim/v2/.search", &read,),
-            None
-        );
-        assert_eq!(
-            scim_scope_denial(&axum::http::Method::POST, "/scim/v2/Users/.search", &write,),
-            Some(ScimScopeDenial::Read)
-        );
+        for path in [
+            "/scim/v2/.search",
+            "/scim/v2/Users/.search",
+            "/scim/v2/Groups/.search",
+            "/scim/v2/Devices/.search",
+            "/scim/v2/EventSubscriptions/.search",
+        ] {
+            assert_eq!(
+                scim_scope_denial(&axum::http::Method::POST, path, &read),
+                None
+            );
+            assert_eq!(
+                scim_scope_denial(&axum::http::Method::POST, path, &write),
+                Some(ScimScopeDenial::Read)
+            );
+        }
         assert_eq!(
             scim_scope_denial(&axum::http::Method::POST, "/scim/v2/Users", &read),
             Some(ScimScopeDenial::Write)

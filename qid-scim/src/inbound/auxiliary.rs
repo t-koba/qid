@@ -1,7 +1,7 @@
 //! Reads and non-creating writes for Device and EventSubscription.
 use super::{
     custom::Projection,
-    list::{Pagination, index_page, pagination_error},
+    list::{Pagination, SearchQuery, SearchRequest, index_page, pagination_error},
 };
 use axum::{
     extract::{Extension, OriginalUri, Path, State, rejection::PathRejection},
@@ -139,6 +139,41 @@ pub(crate) async fn list<R: Repository, T: AuxiliaryResource>(
         Ok(value) => value,
         Err(error) => return super::scim_validation_error(error),
     };
+    list_response::<R, T>(state, uri.path(), context, query, projection).await
+}
+
+pub(crate) async fn search<R: Repository, T: AuxiliaryResource>(
+    State(state): State<Arc<SharedState<R>>>,
+    OriginalUri(uri): OriginalUri,
+    context: Option<Extension<ScimRequestContext>>,
+    query: Result<axum::extract::Query<SearchQuery>, axum::extract::rejection::QueryRejection>,
+    ScimJson(body): ScimJson<SearchRequest>,
+) -> Response {
+    let Some(query) = super::scim_query(query) else {
+        return super::malformed_scim_query_response();
+    };
+    let (query, sort, projection) = match body.into_list(query) {
+        Ok(parts) => parts,
+        Err(error) => return super::scim_validation_error(error),
+    };
+    if sort.is_requested() {
+        return super::scim_validation_error(QidError::BadRequest {
+            message: "sorting is not supported for this collection".into(),
+        });
+    }
+    if let Err(error) = projection.validate_auxiliary(T::SCHEMA) {
+        return super::scim_validation_error(error);
+    }
+    list_response::<R, T>(state, parent_path(uri.path()), context, query, projection).await
+}
+
+async fn list_response<R: Repository, T: AuxiliaryResource>(
+    state: Arc<SharedState<R>>,
+    collection: &str,
+    context: Option<Extension<ScimRequestContext>>,
+    query: super::ListQuery,
+    projection: Projection,
+) -> Response {
     let filter = match query
         .filter
         .as_deref()
@@ -188,7 +223,7 @@ pub(crate) async fn list<R: Repository, T: AuxiliaryResource>(
     };
     let resources = records
         .iter()
-        .map(|record| record.projected(uri.path(), &projection))
+        .map(|record| record.projected(collection, &projection))
         .collect();
     match pagination {
         Some(page) => page.response(total, resources),

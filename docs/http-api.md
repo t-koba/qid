@@ -519,8 +519,10 @@ not include query parameters or an origin inferred from headers.
 | `GET, PUT, PATCH, DELETE` | `<base>/Groups/:id` | Group resource. |
 | `POST` | `<base>/Bulk` | Bulk operation. |
 | `GET, POST` | `<base>/Devices` | SCIM Device resource. |
+| `POST` | `<base>/Devices/.search` | List Devices with a JSON SearchRequest. |
 | `GET, PUT, PATCH, DELETE` | `<base>/Devices/:id` | Device resource. |
 | `GET, POST` | `<base>/EventSubscriptions` | qid-defined SCIM EventSubscriptions. |
+| `POST` | `<base>/EventSubscriptions/.search` | List EventSubscriptions with a JSON SearchRequest. |
 | `GET, PUT, PATCH, DELETE` | `<base>/EventSubscriptions/:id` | EventSubscription resource. |
 
 Cross-resource search is a deliberately documented subset, not full SCIM or any
@@ -586,7 +588,7 @@ Groups accept optional string `externalId` on create, Bulk create, PUT and PATCH
 
 SCIM routes require a bearer token. Reads require `scim` or `scim.read`; writes
 require `scim` or `scim.write`. The `/.search` endpoints (cross-resource and
-Users/Groups) are read-only POST operations and require the read scope. A valid token denied by
+all four collections) are read-only POST operations and require the read scope. A valid token denied by
 these scope checks gets HTTP 403 with `WWW-Authenticate: Bearer realm="qid",
 error="insufficient_scope"`. If the token has only the opposite SCIM scope,
 the challenge adds `scope="scim.read"` or `scope="scim.write"` for the attempted
@@ -1154,10 +1156,23 @@ top-level names and duplicate case-insensitive aliases return HTTP 400. The
 internal `realm` field remains exact, and an authenticated realm takes
 precedence; supplied server-owned `id` and `meta` fields are ignored.
 
-Device and EventSubscription POSTs are create-only and return `201 Created` for a new ID. IDs are unique across realms within each resource type. Reusing an existing ID, even in the authenticated realm, returns a SCIM `409 Conflict` with `scimType: uniqueness` and leaves the existing resource unchanged. The authenticated context, not a supplied body realm, determines ownership.
+POSTs to the Device and EventSubscription collection URLs (without `/.search`) are create-only and return `201 Created` for a new ID. IDs are unique across realms within each resource type. Reusing an existing ID, even in the authenticated realm, returns a SCIM `409 Conflict` with `scimType: uniqueness` and leaves the existing resource unchanged. The authenticated context, not a supplied body realm, determines ownership.
 
 Device and EventSubscription collection GETs accept only `realm`, `startIndex`,
-`count`, `cursor`, `filter`, `attributes`, and `excludedAttributes`. Both accept
+`count`, `cursor`, `filter`, `attributes`, and `excludedAttributes`.
+`POST <base>/Devices/.search` and `POST <base>/EventSubscriptions/.search`
+return the same lists using the SearchRequest schema and realm/cursor rules
+above. Only `realm` and `cursor` may appear in the search URL. Send the other
+parameters in JSON, using arrays of individual paths for `attributes` or
+`excludedAttributes` instead of comma-separated strings. Neither `sortBy`
+nor `sortOrder` is supported. For example, to list active flags and locations:
+
+```json
+{"schemas":["urn:ietf:params:scim:api:messages:2.0:SearchRequest"],"attributes":["active","meta"],"count":10}
+```
+
+Use the returned item location for an ID of `.search` (`%2Esearch`), since
+the literal route is reserved for searches. Both GET and POST searches accept
 one `id eq "value"` filter; Devices also accept `externalId eq "value"`.
 Use a bare attribute or prefix it with the collection’s schema URI and a colon
 (including `https://github.com/t-koba/qid/scim/schemas/EventSubscription:id`).
@@ -1179,7 +1194,8 @@ are omitted. For example,
 location as an unprojected response. Likewise, `GET <base>/Devices/<id>?attributes=displayName`
 omits `meta` but preserves `Content-Location` and the full resource ETag for
 `If-None-Match`. Repeat the same projection parameter on cursor
-continuation; order, surrounding whitespace and path case do not affect scope.
+continuation, even when switching between GET and POST. Order, duplicate
+paths and path case do not affect scope. Only GET trims whitespace around paths.
 
 Results are ordered by ID within the resolved realm; an
 authenticated realm takes precedence over the query parameter. `startIndex` defaults

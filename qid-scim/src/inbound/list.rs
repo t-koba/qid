@@ -173,6 +173,10 @@ pub(super) struct RootSort {
 }
 
 impl SortQuery {
+    pub(super) fn is_requested(&self) -> bool {
+        self.sort_by.is_some() || self.sort_order.is_some()
+    }
+
     pub(super) fn user_sort(&self) -> QidResult<ListSort<ScimUserSort>> {
         self.parse(
             (ScimUserSort::Id, ScimUserSort::IdDescending),

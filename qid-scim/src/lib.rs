@@ -127,6 +127,10 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
             get(inbound::auxiliary::list::<R, ScimDeviceRecord>).post(create_device::<R>),
         )
         .route(
+            &scim_path(&base_path, "/Devices/.search"),
+            post(inbound::auxiliary::search::<R, ScimDeviceRecord>),
+        )
+        .route(
             &scim_path(&base_path, "/Devices/:id"),
             get(inbound::auxiliary::get::<R, ScimDeviceRecord>)
                 .put(inbound::auxiliary::update::<R, ScimDeviceRecord>)
@@ -138,6 +142,10 @@ pub fn scim_routes_at<R: Repository>(base_path: &str) -> Router<Arc<SharedState<
             &scim_path(&base_path, "/EventSubscriptions"),
             get(inbound::auxiliary::list::<R, ScimEventSubscriptionRecord>)
                 .post(create_event_subscription::<R>),
+        )
+        .route(
+            &scim_path(&base_path, "/EventSubscriptions/.search"),
+            post(inbound::auxiliary::search::<R, ScimEventSubscriptionRecord>),
         )
         .route(
             &scim_path(&base_path, "/EventSubscriptions/:id"),

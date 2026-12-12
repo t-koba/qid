@@ -576,12 +576,17 @@ impl Projection {
             }
             *slot = Some(value.into_owned());
         }
-        if projection.attributes.is_some() && projection.excluded.is_some() {
+        projection.validate_exclusive()?;
+        Ok(projection)
+    }
+
+    fn validate_exclusive(&self) -> QidResult<()> {
+        if self.has_inclusion() && self.has_exclusion() {
             return Err(invalid(
                 "attributes and excludedAttributes are mutually exclusive",
             ));
         }
-        Ok(projection)
+        Ok(())
     }
 
     pub(super) fn for_search(
@@ -595,18 +600,21 @@ impl Projection {
         }
     }
 
-    fn matches_selection(&self, excluded: bool, matches: impl FnMut(&str) -> bool) -> bool {
+    fn selection(&self, excluded: bool) -> impl Iterator<Item = &str> {
         let (search, query) = if excluded {
             (&self.search_excluded, &self.excluded)
         } else {
             (&self.search_attributes, &self.attributes)
         };
-        if let Some(paths) = search {
-            return paths.iter().map(String::as_str).any(matches);
-        }
-        query
-            .as_deref()
-            .is_some_and(|list| list.split(',').map(str::trim).any(matches))
+        search
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .chain(query.iter().flat_map(|list| list.split(',').map(str::trim)))
+    }
+
+    fn matches_selection(&self, excluded: bool, matches: impl FnMut(&str) -> bool) -> bool {
+        self.selection(excluded).any(matches)
     }
 
     fn matches_custom_selection(&self, schema: &str, path: &str, excluded: bool) -> bool {
@@ -1053,29 +1061,39 @@ impl Projection {
         allowed: impl Fn(&str) -> bool,
     ) -> QidResult<Self> {
         let projection = Self::parse_query(query, allowed)?;
-        projection.validate_paths(|path| {
+        projection.validate_auxiliary(schema)?;
+        Ok(projection)
+    }
+
+    pub(super) fn validate_auxiliary(&self, schema: &str) -> QidResult<()> {
+        self.validate_exclusive()?;
+        self.validate_paths(|path| {
             if Self::valid_auxiliary_path(path, schema) {
                 Ok(())
             } else {
                 Err(invalid("unsupported SCIM attribute selection path"))
             }
-        })?;
-        Ok(projection)
+        })
     }
 
-    // Only called after validation: empty paths cannot alias an absent parameter.
     pub(super) fn auxiliary_scope(&self) -> Option<[String; 2]> {
         self.has_resource_selection().then(|| {
-            [&self.attributes, &self.excluded].map(|list| {
-                let mut paths: Vec<_> = list
-                    .iter()
-                    .flat_map(|s| s.split(','))
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .collect();
-                paths.sort_unstable();
-                paths.dedup();
+            let excluded = self.has_exclusion();
+            let mut paths: Vec<_> = self
+                .selection(excluded)
+                .map(str::to_ascii_lowercase)
+                .collect();
+            paths.sort_unstable();
+            paths.dedup();
+            let mut scope = [String::new(), String::new()];
+            // A comma alone cannot represent a validated path list. Keep an
+            // explicit empty array distinct from the opposite selection mode.
+            scope[usize::from(excluded)] = if paths.is_empty() {
+                ",".into()
+            } else {
                 paths.join(",")
-            })
+            };
+            scope
         })
     }
 

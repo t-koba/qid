@@ -849,3 +849,76 @@ async fn scim_device_metadata_replace_clears_omitted_fields() {
     drop(repo);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn auxiliary_search_shares_collection_scope_and_locations() {
+    let dir = std::env::temp_dir().join(format!("qid-scim-search-{}", ulid::Ulid::new()));
+    let repo = Arc::new(
+        FileRepository::new(dir.join("store.json").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    repo.migrate().await.unwrap();
+    for (id, realm) in [
+        (".search", "corp"),
+        ("second", "corp"),
+        ("foreign", "other"),
+    ] {
+        repo.upsert_scim_device(&device(id, realm)).await.unwrap();
+        repo.upsert_scim_event_subscription(&subscription(id, realm))
+            .await
+            .unwrap();
+    }
+    let app = test_app(repo);
+    for (collection, field) in [("Devices", "active"), ("EventSubscriptions", "enabled")] {
+        let base = format!("/scim/v2/{collection}");
+        let url = format!("{base}/.search?realm=other");
+        let search = |mut body: Value| {
+            body["schemas"] = json!(["urn:ietf:params:scim:api:messages:2.0:SearchRequest"]);
+            request(&app, Method::POST, &url, "corp", None, body)
+        };
+        let (status, _, first) =
+            search(json!({"cursor":"", "count":1,"attributes":[field,"meta","META"]})).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["totalResults"], 2);
+        let item = format!("{base}/%2Esearch");
+        let resource = &first["Resources"][0];
+        assert_eq!(resource["meta"]["location"], item);
+        assert_eq!(resource[field], true);
+        let (status, _, fetched) =
+            request(&app, Method::GET, &item, "corp", None, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fetched["id"], ".search");
+        let cursor = first["nextCursor"].as_str().unwrap();
+        let (_, _, next) = request(
+            &app,
+            Method::GET,
+            &format!("{base}?cursor={cursor}&count=1&attributes=META,{field}"),
+            "corp",
+            None,
+            Value::Null,
+        )
+        .await;
+        assert_eq!(next["Resources"][0]["id"], "second", "{next}");
+        assert!(next.get("nextCursor").is_none());
+        for invalid in [
+            json!({"cursor":cursor,"count":1,"attributes":[field]}),
+            json!({"sortBy":"id"}),
+            json!({"sortOrder":"ascending"}),
+            json!({"unknown":1}),
+            json!({"attributes":["unknown"]}),
+            json!({"attributes":[field],"excludedAttributes":["meta"]}),
+        ] {
+            assert_eq!(search(invalid).await.0, StatusCode::BAD_REQUEST);
+        }
+        let (_, _, filtered) =
+            search(json!({"filter":"id eq \"second\"", "excludedAttributes":[field]})).await;
+        assert_eq!(filtered["totalResults"], 1);
+        assert_eq!(filtered["Resources"][0]["id"], "second");
+        assert!(filtered["Resources"][0].get(field).is_none());
+        let (status, _, error) = search(json!({"filter":"id pr"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["scimType"], "invalidFilter");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

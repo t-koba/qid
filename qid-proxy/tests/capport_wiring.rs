@@ -158,7 +158,7 @@ impl Drop for CapportBindCleanup {
             remove_binding(&self.realm, src_ip);
         }
         let _ = std::fs::remove_file(&self.path);
-        let _ = std::fs::remove_file(self.path.with_extension("tmp"));
+        let _ = std::fs::remove_file(self.path.with_added_extension("tmp"));
     }
 }
 

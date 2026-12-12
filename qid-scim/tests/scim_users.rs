@@ -4025,7 +4025,7 @@ async fn scim_bulk_stops_after_server_error_at_threshold() {
     assert_eq!(bulk["Operations"].as_array().unwrap().len(), 1);
 
     std::fs::remove_dir(&store_path).unwrap();
-    let _ = std::fs::remove_file(store_path.with_extension("tmp"));
+    let _ = std::fs::remove_file(store_path.with_added_extension("tmp"));
 }
 
 #[tokio::test]
@@ -8271,7 +8271,7 @@ async fn scim_patch_user_name_subattributes_direct_and_bulk() {
         let version = current["meta"]["version"].as_str().unwrap();
         let remove = json!([{"op": "remove", "path": format!("{qualified}:NAME.FORMATTED")}]);
         // Block File persistence so a net-zero PATCH must skip writing.
-        let tmp = store.with_extension("tmp");
+        let tmp = store.with_added_extension("tmp");
         std::fs::create_dir(&tmp).unwrap();
         assert_eq!(
             patch(&app, version, remove.clone(), StatusCode::OK).await,
@@ -9069,7 +9069,7 @@ async fn scim_patch_value_path_adds_group_member_type_direct_and_bulk() {
         }
 
         // Prevent the file repository from saving: a same-value edit must not write.
-        let tmp = store.with_extension("tmp");
+        let tmp = store.with_added_extension("tmp");
         std::fs::create_dir(&tmp).unwrap();
         assert_eq!(
             patch(&app, &updated, json!([replace]), StatusCode::OK).await,
@@ -9195,7 +9195,7 @@ async fn scim_patch_value_path_replaces_group_member_type_direct_and_bulk() {
         }
 
         // An idempotent replacement must succeed even if the repository cannot save.
-        let tmp = store.with_extension("tmp");
+        let tmp = store.with_added_extension("tmp");
         std::fs::create_dir(&tmp).unwrap();
         assert_eq!(
             patch(&app, &updated, json!([edit]), StatusCode::OK).await,
@@ -9279,7 +9279,7 @@ async fn scim_patch_value_path_removes_group_member_type_direct_and_bulk() {
         assert_eq!(get_json(&app, &uri, None).await, updated);
 
         // Successful no-ops must not attempt to save or change the version.
-        let tmp = store.with_extension("tmp");
+        let tmp = store.with_added_extension("tmp");
         std::fs::create_dir(&tmp).unwrap();
         for path in [
             target,
@@ -9325,7 +9325,7 @@ async fn scim_patch_value_path_removes_group_member_type_direct_and_bulk() {
 #[tokio::test]
 async fn file_scim_no_target_patch_skips_save() {
     let (app, repo, path) = setup_with_store().await;
-    assert_no_target_patch(app, Some(path.with_extension("tmp"))).await;
+    assert_no_target_patch(app, Some(path.with_added_extension("tmp"))).await;
     drop(repo);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }

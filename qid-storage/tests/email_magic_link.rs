@@ -571,7 +571,7 @@ fn file_magic_link_interval_mode_persists_and_rolls_back_errors() {
         .await
         .unwrap();
         let c = seed(&repo).await;
-        let tmp = path.with_extension("tmp");
+        let tmp = path.with_added_extension("tmp");
         std::fs::create_dir(&tmp).unwrap();
         assert!(repo.try_issue_email_challenge(&c, 1, 10).await.is_err());
         assert!(

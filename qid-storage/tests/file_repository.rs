@@ -489,7 +489,7 @@ async fn file_interval_flush_retries_after_transient_failure() {
     .await
     .unwrap();
 
-    let tmp_path = path.with_extension("tmp");
+    let tmp_path = path.with_added_extension("tmp");
     // Ensure a clean slate, then block the atomic write by making tmp a directory.
     let _ = tokio::fs::remove_file(&tmp_path).await;
     let _ = tokio::fs::remove_dir(&tmp_path).await;

@@ -457,7 +457,6 @@ impl CiamRepository for FileRepository {
                     store.ciam_identity_links.remove(&link_id);
                 }
                 store.audit_events.truncate(audit_len);
-                let _ = tokio::fs::remove_file(repo.path.with_extension("tmp")).await;
             }
             result
         })

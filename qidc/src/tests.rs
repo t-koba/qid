@@ -1422,7 +1422,7 @@ async fn admin_grant_missing_file_binding_and_audit_persistence_failure_do_not_g
     std::fs::write(&path, &original).unwrap();
     let repo = AnyRepository::connect(url).await.unwrap();
     // Block the existing temp-file write without relying on OS permission behavior.
-    std::fs::create_dir(path.with_extension("tmp")).unwrap();
+    std::fs::create_dir(path.with_added_extension("tmp")).unwrap();
     let error = grant_admin(&repo, &config, &local_grant_args(), "failed-persistence")
         .await
         .unwrap_err();

@@ -382,7 +382,7 @@ async fn file_write_failure_does_not_create_or_consume() {
     let c = record("retry-write");
     // A directory at the temporary-file path produces a bounded, portable write
     // error without permissions tricks or damage to the incumbent store.
-    let tmp = path.with_extension("tmp");
+    let tmp = path.with_added_extension("tmp");
     std::fs::create_dir(&tmp).unwrap();
     assert!(repo.create_oidc_continuation(&c, 100).await.is_err());
     std::fs::remove_dir(&tmp).unwrap();

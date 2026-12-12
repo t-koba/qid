@@ -433,6 +433,16 @@ ops:
 
 `ops.cluster.multi_region_active_active` is a declared topology label, not validated active-active HA or leader election. It records deployment intent alongside `cluster_id`, `region`, and `node_id`; qid does not prove multi-region replication or elect a global leader from this flag.
 
+## File store write recovery
+
+Reserve the sibling path formed by appending `.tmp` to the full store name
+(for example, `store.json.tmp`). Each save creates it exclusively, syncs it,
+then renames it over the live file. Failed saves attempt to remove their own
+stage. A pre-existing file or directory blocks saves rather than being overwritten.
+After an interruption, stop all writers, verify the live store and confirm the
+stage belongs to that store before removing it. Treat it as sensitive: it can
+contain uncommitted records. Never promote it as a backup.
+
 ## Push and Protocol State Cleanup
 
 `qid-worker push-cleanup` is a one-shot, bounded cleanup operation. Configure an

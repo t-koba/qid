@@ -191,7 +191,7 @@ async fn file_and_sqlite_attestation_lifecycle() {
             sqlx::raw_sql("CREATE TRIGGER fail_replace BEFORE UPDATE ON ciam_attestations BEGIN SELECT RAISE(ABORT,'failure'); END; CREATE TRIGGER fail_remove BEFORE DELETE ON ciam_attestations BEGIN SELECT RAISE(ABORT,'failure'); END;").execute(&mut conn).await.unwrap();
             Some(conn)
         } else {
-            std::fs::create_dir(path.with_extension("tmp")).unwrap();
+            std::fs::create_dir(path.with_added_extension("tmp")).unwrap();
             None
         };
         assert!(
@@ -218,7 +218,7 @@ async fn file_and_sqlite_attestation_lifecycle() {
                 .await
                 .unwrap();
         } else {
-            std::fs::remove_dir(path.with_extension("tmp")).unwrap();
+            std::fs::remove_dir(path.with_added_extension("tmp")).unwrap();
         }
         repo.put_ciam_attestation(&replacement, 11, &put)
             .await
@@ -314,4 +314,48 @@ async fn cancelled_attestation_write_completes_rollback() {
             .unwrap(),
         1
     );
+}
+
+#[tokio::test]
+async fn failed_attestation_replacement_discards_staged_claim_and_audit() {
+    use super::persistence_tests::{assert_pending, complete, pause_next_write};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.tmp");
+    let tmp = path.with_added_extension("tmp");
+    let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
+    seed(&repo).await;
+    let before = std::fs::read(&path).unwrap();
+    let replacement = Attestation {
+        claims: [("name".into(), "Uncommitted".into())].into(),
+        ..proof()
+    };
+    let put = audit("replace", "put");
+    let (reached, resume) = pause_next_write(&repo, true);
+    let mut attempt = Box::pin(repo.put_ciam_attestation(&replacement, 11, &put));
+    assert_pending(attempt.as_mut()).await;
+    complete(reached).await.unwrap();
+    let staged: Store = serde_json::from_slice(&std::fs::read(&tmp).unwrap()).unwrap();
+    assert_eq!(staged.ciam_attestations["u"], replacement);
+    assert_eq!(staged.audit_events.len(), 2);
+    resume.send(()).unwrap();
+    assert!(complete(attempt).await.is_err());
+    assert!(!tmp.exists());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(
+        repo.current_ciam_attestation(&"r".into(), "u", 11)
+            .await
+            .unwrap(),
+        Some(proof())
+    );
+    let events = repo.list_audit_events(None, 10).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id, "seed");
+
+    std::fs::write(&tmp, "unrelated").unwrap();
+    assert!(
+        repo.put_ciam_attestation(&replacement, 11, &put)
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "unrelated");
 }

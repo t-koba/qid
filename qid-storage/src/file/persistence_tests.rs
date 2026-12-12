@@ -596,7 +596,7 @@ async fn immediate_password_reset_token_writes_roll_back_failures_and_retry() {
                 .unwrap();
             let committed = reset_store_snapshot(&repo).await;
             assert_ne!(committed, previous);
-            assert!(!file.0.with_extension("tmp").exists());
+            assert!(!file.0.with_added_extension("tmp").exists());
             drop(repo);
             let reopened = file.reopen().await;
             assert_eq!(reset_store_snapshot(&reopened).await, committed);
@@ -624,7 +624,7 @@ async fn cancelled_immediate_password_reset_token_writes_finish_or_roll_back() {
             let tentative_path = if stage == "after-rename" {
                 file.0.clone()
             } else {
-                file.0.with_extension("tmp")
+                file.0.with_added_extension("tmp")
             };
             let tentative: serde_json::Value =
                 serde_json::from_slice(&tokio::fs::read(tentative_path).await.unwrap()).unwrap();
@@ -656,7 +656,7 @@ async fn cancelled_immediate_password_reset_token_writes_finish_or_roll_back() {
                     .unwrap();
             }
             assert_eq!(reset_store_snapshot(&repo).await, expected);
-            assert!(!file.0.with_extension("tmp").exists());
+            assert!(!file.0.with_added_extension("tmp").exists());
             drop(repo);
             let reopened = file.reopen().await;
             assert_eq!(reset_store_snapshot(&reopened).await, expected);
@@ -841,9 +841,12 @@ async fn cancelled_immediate_password_reset_finishes_persistence_or_rollback() {
         complete(reached).await.unwrap();
         // The temp file has been written, but the live store is still isolated
         // and the atomic rename has not happened. Cancel only the caller.
-        let tentative: Store =
-            serde_json::from_slice(&tokio::fs::read(file.0.with_extension("tmp")).await.unwrap())
-                .unwrap();
+        let tentative: Store = serde_json::from_slice(
+            &tokio::fs::read(file.0.with_added_extension("tmp"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(tentative.credentials_password["user"].hash, "new");
         assert_eq!(
             tentative.password_reset_tokens["reset"].consumed_at_epoch_seconds,
@@ -1274,11 +1277,11 @@ async fn admin_elevation_cleanup_failure_rolls_back_rows_and_index() {
     .await
     .unwrap();
     let disk = std::fs::read(&path).unwrap();
-    std::fs::create_dir(path.with_extension("tmp")).unwrap();
+    std::fs::create_dir(path.with_added_extension("tmp")).unwrap();
     assert!(repo.cleanup_expired_admin_elevations(10, 1).await.is_err());
     assert!(repo.get_admin_elevation("expired").await.unwrap().is_some());
     assert_eq!(std::fs::read(&path).unwrap(), disk);
-    std::fs::remove_dir(path.with_extension("tmp")).unwrap();
+    std::fs::remove_dir(path.with_added_extension("tmp")).unwrap();
     assert_eq!(
         repo.cleanup_expired_admin_elevations(10, 1).await.unwrap(),
         1
@@ -1403,7 +1406,7 @@ async fn federated_provisioning_rolls_back_file_write_then_retries() {
     let mut attempt = Box::pin(provisioning.run(&repo));
     assert_pending(attempt.as_mut()).await;
     complete(reached).await.unwrap();
-    let tmp = file.0.with_extension("tmp");
+    let tmp = file.0.with_added_extension("tmp");
     let staged: Store = serde_json::from_slice(&tokio::fs::read(&tmp).await.unwrap()).unwrap();
     assert!(staged.users.contains_key(&provisioning.user.id));
     assert!(
@@ -1689,7 +1692,7 @@ async fn scim_batch_rolls_back_failed_save_even_if_caller_is_cancelled() {
         assert!(complete(reader).await.unwrap().is_none());
         assert!(repo.get_scim_group(&group.id).await.unwrap().is_none());
         assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
-        assert!(!file.0.with_extension("tmp").exists());
+        assert!(!file.0.with_added_extension("tmp").exists());
     }
 
     repo.create_scim_batch(&[ScimCreate::User(&user), ScimCreate::Group(&group)])
@@ -1725,7 +1728,7 @@ async fn scim_batch_restores_the_file_after_post_rename_failure() {
     assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
     assert!(repo.get_scim_user(&user.id).await.unwrap().is_none());
     assert!(repo.get_scim_group(&group.id).await.unwrap().is_none());
-    assert!(!file.0.with_extension("tmp").exists());
+    assert!(!file.0.with_added_extension("tmp").exists());
 }
 
 #[tokio::test]

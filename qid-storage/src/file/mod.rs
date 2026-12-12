@@ -568,40 +568,60 @@ impl FileRepository {
         content: &str,
         cancelled: impl FnOnce() -> bool,
     ) -> QidResult<()> {
-        // Fsync the temporary store before atomic replacement; sync its parent below.
-        let tmp_path = self.path.with_extension("tmp");
-        tokio::fs::write(&tmp_path, content)
-            .await
-            .map_err(|e| QidError::Internal {
-                message: format!("failed to write temp store file: {e}"),
-            })?;
+        // Only clean up a file we created. Keep ownership with blocking I/O so
+        // dropping the future cannot strand a stage or race an in-flight rename.
+        struct Stage {
+            path: PathBuf,
+            renamed: bool,
+        }
+        impl Drop for Stage {
+            fn drop(&mut self) {
+                if !self.renamed {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+
+        let path = self.path.with_added_extension("tmp");
+        let bytes = content.as_bytes().to_owned();
+        let mut stage = tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let mut file = File::create_new(&path)?;
+            let stage = Stage {
+                path,
+                renamed: false,
+            };
+            let result = file.write_all(&bytes).and_then(|()| file.sync_all());
+            drop(file);
+            result.map(|()| stage)
+        })
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(|result| result)
+        .map_err(|e| QidError::Internal {
+            message: format!("failed to stage store file: {e}"),
+        })?;
         #[cfg(test)]
         self.run_write_hook(false).await?;
-        // fsync the file and the directory for durability
-        let file = tokio::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&tmp_path)
-            .await
-            .map_err(|e| QidError::Internal {
-                message: format!("failed to open temp file for fsync: {e}"),
-            })?;
-        file.sync_all().await.map_err(|e| QidError::Internal {
-            message: format!("failed to fsync temp store file: {e}"),
-        })?;
-        std::mem::drop(file);
         // Once rename starts, the writer must finish even if its caller leaves.
         if cancelled() {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
             return Err(QidError::Internal {
                 message: "store write cancelled".into(),
             });
         }
-        tokio::fs::rename(&tmp_path, &self.path)
-            .await
-            .map_err(|e| QidError::Internal {
-                message: format!("failed to rename store file: {e}"),
-            })?;
+        let destination = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            std::fs::rename(&stage.path, destination)?;
+            stage.renamed = true;
+            drop(stage);
+            Ok(())
+        })
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(|result| result)
+        .map_err(|e| QidError::Internal {
+            message: format!("failed to rename store file: {e}"),
+        })?;
         #[cfg(test)]
         self.run_write_hook(true).await?;
         // Best-effort parent fsync: some platforms forbid it, so only file data and

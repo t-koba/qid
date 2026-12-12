@@ -692,8 +692,6 @@ impl ScimRepository for FileRepository {
             };
             if let Err(error) = result {
                 rollback_scim_creates(&mut store, &users, &groups);
-                let tmp = repo.path.with_extension("tmp");
-                let _ = tokio::fs::remove_file(&tmp).await;
                 if let Some(save) = save.as_ref() {
                     let restore = async {
                         let content = serde_json::to_string(&*store).map_err(|e| {
@@ -706,7 +704,6 @@ impl ScimRepository for FileRepository {
                     .await;
                     if let Err(restore_error) = restore {
                         repo.dirty.store(true, Ordering::Release);
-                        let _ = tokio::fs::remove_file(tmp).await;
                         return Err(QidError::Internal {
                             message: format!(
                                 "SCIM batch persistence failed ({error}); restoring prior store failed ({restore_error})"

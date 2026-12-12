@@ -14,6 +14,7 @@ use axum::{
     response::{IntoResponse, Json},
 };
 use qid_core::{config::person_server_host_key, state::SharedState};
+use sha2::Digest as _;
 use std::sync::Arc;
 
 /// Person Server Metadata path (draft §11.2.2 / §15.3 well-known registration).
@@ -229,7 +230,7 @@ pub enum AauthVerifyError {
     InvalidRequest,
     /// The covered-component set is not exactly the required four.
     InvalidInput,
-    /// Stale `created`, bad signature, or replayed `(key, created)` pair.
+    /// Stale `created`, bad signature, or replayed signature.
     InvalidSignature,
     /// No supported algorithm for the presented key or `alg` parameter.
     UnsupportedAlgorithm,
@@ -340,13 +341,20 @@ pub fn extract_signed_request(
     })
 }
 
-/// Bounded replay guard over recently seen `(key thumbprint, created)` pairs.
-/// Entries expire `created + window`; verification after a successful signature
-/// check inserts and rejects duplicates. `std::sync::Mutex` (never held across
+/// Bounded replay guard over recently seen `(key thumbprint, signature)`
+/// pairs, keyed by the SHA-256 digest of the signature bytes. The draft
+/// describes caching `(key thumbprint, created)` pairs, but that key would
+/// reject distinct requests an agent signs within the same second; the
+/// signature covers method, authority, path, and parameters, so distinct
+/// requests have distinct signatures while a replayed capture is
+/// byte-identical (both profile algorithms sign deterministically), which
+/// preserves the replay protection the cache exists for. Entries expire
+/// `created + window`; verification after a successful signature check
+/// inserts and rejects duplicates. `std::sync::Mutex` (never held across
 /// `.await`) keeps clones of the verifier or axum state shareable.
 #[derive(Debug, Default)]
 pub struct AauthReplayCache {
-    entries: std::sync::Mutex<HashMap<(String, u64), u64>>,
+    entries: std::sync::Mutex<HashMap<(String, [u8; 32]), u64>>,
 }
 
 impl AauthReplayCache {
@@ -358,6 +366,7 @@ impl AauthReplayCache {
     fn check_and_insert(
         &self,
         thumbprint: &str,
+        signature_digest: [u8; 32],
         created: u64,
         now: u64,
     ) -> Result<(), AauthVerifyError> {
@@ -366,7 +375,7 @@ impl AauthReplayCache {
             .lock()
             .map_err(|_| AauthVerifyError::InvalidSignature)?;
         entries.retain(|_, expires_at| *expires_at >= now);
-        let seen = (thumbprint.to_owned(), created);
+        let seen = (thumbprint.to_owned(), signature_digest);
         if entries.contains_key(&seen) {
             return Err(AauthVerifyError::InvalidSignature);
         }
@@ -757,7 +766,7 @@ fn signature_base(
 /// `invalid_request` (see [`extract_signed_request`); then missing covered
 /// components (`invalid_input`), stale `created` (`invalid_signature`),
 /// unsupported algorithm, unparsable key (`invalid_key`), unknown key, bad
-/// signature, and replayed `(key, created)`. Retrieval and storage problems
+/// signature, and replayed signatures. Retrieval and storage problems
 /// fail closed as `invalid_key` without detail.
 pub async fn verify_agent_request<R>(
     repo: &R,
@@ -809,7 +818,8 @@ where
     if verified.is_err() {
         return Err(AauthVerifyError::InvalidSignature);
     }
-    replay.check_and_insert(&thumbprint, input.created, now)?;
+    let signature_digest = sha2::Sha256::digest(&raw).into();
+    replay.check_and_insert(&thumbprint, signature_digest, input.created, now)?;
     Ok(enrollment)
 }
 
@@ -1385,6 +1395,22 @@ mod agent_verify_tests {
             verify(&fixture, &request, &replay, NOW).await,
             Err(AauthVerifyError::InvalidSignature)
         );
+        // A distinct request signed in the same second (different path,
+        // hence a different signature) is not a replay.
+        let other_path = signed_request(
+            "GET",
+            "ps.example.com",
+            "/other-resource",
+            &public_jwk,
+            |base| ed_sign(&private, base),
+            "sig1",
+            &components(),
+            NOW,
+            Some("EdDSA"),
+        );
+        verify(&fixture, &other_path, &replay, NOW)
+            .await
+            .expect("distinct same-second request");
         // A new timestamp is a new pair and verifies.
         let again = signed_request(
             "GET",

@@ -162,6 +162,7 @@ pub fn routes_with_password_attempt_limiter<R: Repository>(
         .route(&paths.frontchannel_logout, get(frontchannel_logout))
         .route("/session/check", get(check_session_iframe::<R>))
         .route("/.well-known/webfinger", get(webfinger::<R>))
+        .merge(crate::aauth::routes::<R>())
         .layer(Extension(limiter))
 }
 

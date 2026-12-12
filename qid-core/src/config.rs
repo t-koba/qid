@@ -582,6 +582,7 @@ impl QidConfig {
         self.server.validate()?;
         self.storage.validate()?;
         validate_multi_realm_issuer_routes(self)?;
+        validate_person_server_issuer_uniqueness(self)?;
         self.admin.validate()?;
         self.crypto.validate()?;
         self.ops.validate()?;
@@ -1683,6 +1684,7 @@ impl RealmConfig {
     fn validate(&self) -> QidResult<()> {
         self.client_callback_destinations.validate(&self.id)?;
         self.protocols.workload.validate(&self.id)?;
+        self.protocols.aauth.validate(&self.id)?;
         self.protocols.ciam.attestation.validate(&self.id)?;
         let network_aaa = &self.protocols.network_aaa;
         if network_aaa.radius {
@@ -2340,6 +2342,29 @@ fn is_url_safe_realm_id(realm_id: &str) -> bool {
     realm_id.bytes().all(
         |byte| matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'~' | b'-'),
     ) && !is_dot_segment(realm_id)
+}
+
+fn validate_person_server_issuer_uniqueness(config: &QidConfig) -> QidResult<()> {
+    use crate::config::protocol::person_server_host_key;
+    let mut seen: std::collections::HashMap<(String, u16), &str> = std::collections::HashMap::new();
+    for realm in &config.realms {
+        let Some(issuer) = realm.protocols.aauth.person_server_issuer.as_deref() else {
+            continue;
+        };
+        let Some(key) = person_server_host_key(issuer) else {
+            continue;
+        };
+        if let Some(first) = seen.get(&key) {
+            return Err(QidError::Config {
+                message: format!(
+                    "duplicate protocols.aauth.person_server_issuer {issuer} in realms {first} and {}",
+                    realm.id
+                ),
+            });
+        }
+        seen.insert(key, realm.id.as_str());
+    }
+    Ok(())
 }
 
 fn validate_multi_realm_issuer_routes(config: &QidConfig) -> QidResult<()> {

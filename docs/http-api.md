@@ -1616,6 +1616,27 @@ updates and verification promotion remain supported, but verified links cannot b
 downgraded. External subjects are unique per realm/provider among verified links
 only; a trusted verified mapping can coexist with unverified legacy rows.
 
+## AAuth Person Server
+
+Only discovery exists so far. A realm with `protocols.aauth.person_server_issuer`
+serves Person Server Metadata and its JWKS on that dedicated host only; every
+other host (including the main public host) gets `404` for those paths, and an
+unknown path on the Person Server host is `404` with no realm or key disclosure.
+The request `Host` matches the configured identifier's host case-insensitively
+(an explicit `:443` is accepted at the HTTP layer); the served `issuer` is
+always the configured identifier byte for byte.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| `GET` | `/.well-known/aauth-person.json` | Person Server Metadata for the realm mapped from the request `Host`. Returns `{issuer, jwks_uri}` with `issuer` exactly the configured origin and `jwks_uri` on that origin. No authorization/token endpoints are advertised. `404` on a wrong host or when the realm disables the surface. |
+| `GET` | `/.well-known/jwks.json` | Person Server JWKS for the realm mapped from the request `Host`, served through the existing JWKS machinery. `404` on a wrong host or when the realm disables the surface. |
+
+Pairwise subjects (`qid_core::aauth::pairwise_subject`) are HMAC-SHA256 over a
+domain-separated, length-prefixed message keyed by the Person Server-held
+secret. The secret is independent of signing keys: rotating signing keys does
+not change subjects, while rotating the secret changes every `sub` and requires
+operator action.
+
 ## Device, workload, SPIFFE
 
 | Method | Path | Notes |

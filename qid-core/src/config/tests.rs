@@ -5986,3 +5986,64 @@ fn ciam_attestation_policy_is_exact_and_default_closed() {
         assert!(config.validate().unwrap_err().to_string().contains(field));
     }
 }
+
+#[test]
+fn aauth_person_server_issuer_is_opt_in_and_origin_only() {
+    let mut config = minimal_config();
+    // Default absent disables the Person Server surface.
+    assert!(!config.realms[0].protocols.aauth.person_server_enabled());
+    config.validate().unwrap();
+
+    config.realms[0].protocols.aauth.person_server_issuer =
+        Some("https://ps.example.com".to_string());
+    config.validate().unwrap();
+
+    for invalid in [
+        "http://ps.example.com",
+        "https://ps.example.com/realms/ps",
+        "https://ps.example.com?query=1",
+        "https://ps.example.com#frag",
+        "https://user@ps.example.com",
+        "https://ps.example.com:abc",
+        "https://PS.example.com",
+        "https://ps.example.com:443",
+        "https://ps.example.com:8443",
+        "https://ps.example.com/",
+        "not-a-url",
+        "https://",
+    ] {
+        config.realms[0].protocols.aauth.person_server_issuer = Some(invalid.to_string());
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("protocols.aauth.person_server_issuer"),
+            "expected aauth origin error for {invalid}, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn aauth_person_server_issuer_rejects_duplicates() {
+    let mut config = minimal_config();
+    config.realms.push({
+        let mut realm = config.realms[0].clone();
+        realm.id = "second".to_string();
+        realm.issuer = "https://id.example.com/realms/second".to_string();
+        realm
+    });
+    // Single-realm issuer-route rule requires realm-scoped issuers; keep both
+    // matching so the duplicate-PS-issuer check is the one under test.
+    config.realms[0].protocols.aauth.person_server_issuer =
+        Some("https://ps.example.com".to_string());
+    config.realms[1].protocols.aauth.person_server_issuer =
+        Some("https://ps.example.com".to_string());
+    let err = config.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("duplicate protocols.aauth.person_server_issuer"),
+        "duplicate PS issuer must fail, got: {err}"
+    );
+
+    // A different host is a different Person Server issuer.
+    config.realms[1].protocols.aauth.person_server_issuer =
+        Some("https://ps-second.example.com".to_string());
+    config.validate().unwrap();
+}

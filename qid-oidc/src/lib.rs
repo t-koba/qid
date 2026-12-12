@@ -3,6 +3,7 @@
 //!
 //! Phase 0: Discovery, Authorization Code + PKCE, UserInfo.
 
+pub mod aauth;
 pub mod discovery;
 pub mod provider;
 pub mod rp_metadata;

@@ -713,6 +713,16 @@ Validation rules:
 | `vc` | Dedicated issuer key reference and credential lifetime ceiling; the deployment serves qid-private VC routes plus OID4VCI `jwt_vc_json` for supported asymmetric issuer signers; `dc+sd-jwt` additionally requires a valid HTTPS `server.public_base_url`. |
 | `workload` | SPIFFE, SVID, RATS/EAT, token exchange, CA key reference. |
 | `network_aaa` | RADIUS/TLS/EAP/CAPPORT/CoA/accounting/directory authority. |
+| `aauth` | Opt-in Person Server discovery only (`person_server_issuer`). Disabled unless set. |
+
+`protocols.aauth` carries only `person_server_issuer`: a dedicated Person
+Server identifier (`https` scheme, lowercase ASCII host, and no port, path,
+query, fragment, or userinfo; no trailing slash) that identifies one realm's
+Person Server. It defaults to absent (Person Server surface off). One realm
+per Person Server issuer: configuring the same identifier on two realms fails
+configuration loading. The Person Server is served on its own host only (see
+[AAuth Person Server](http-api.md#aauth-person-server)); the main public host
+never serves its metadata.
 
 `protocols.ciam` carries `consent`, `identity_proofing`, and `attestation` with
 `trusted_admin_ids`, `release_client_ids`, `allowed_frameworks`, and

@@ -29,7 +29,8 @@ pub struct InvalidMetadata;
 /// Match the requested identifier, actual fetch URL and document `client_id`
 /// byte for byte. Supply the original strings, not reserialized URLs.
 /// Omitted grant and response lists use RFC 7591 defaults; omitted token
-/// authentication defaults to `none`. Other metadata is not imported.
+/// authentication defaults to `none`. An optional `jwks_uri` must be HTTPS;
+/// it is never fetched or imported. Inline keys are rejected.
 /// The caller owns retrieval safety, response limits and freshness.
 pub fn validate_public_code_client(
     client_id: &str,
@@ -42,9 +43,12 @@ pub fn validate_public_code_client(
     let doc = parse_strict_json_value(body).map_err(|_| InvalidMetadata)?;
     let fields = doc.as_object().ok_or(InvalidMetadata)?;
     if doc["client_id"].as_str() != Some(client_id)
-        || fields.keys().any(|key| {
-            key.starts_with("client_secret") || matches!(key.as_str(), "jwks" | "jwks_uri" | "jwk")
-        })
+        || fields
+            .get("jwks_uri")
+            .is_some_and(|v| v.as_str().and_then(https_path).is_none())
+        || fields
+            .keys()
+            .any(|key| key.starts_with("client_secret") || matches!(key.as_str(), "jwks" | "jwk"))
     {
         return Err(InvalidMetadata);
     }
@@ -104,33 +108,36 @@ fn strings(value: &Value) -> Result<Vec<&str>, InvalidMetadata> {
 }
 
 fn valid_identifier(id: &str) -> bool {
-    // Inspect the original path before WHATWG parsing can erase dot segments.
-    let before_query = id.split_once('?').map_or(id, |(base, _)| base);
-    let Some((scheme, rest)) = before_query.split_once("://") else {
+    let Some(path) = https_path(id) else {
         return false;
     };
-    let Some((authority, path)) = rest.split_once('/') else {
-        return false;
-    };
-    scheme.eq_ignore_ascii_case("https")
-        && !authority.is_empty()
-        && !authority.contains('@')
-        && !authority.ends_with(':')
-        // RFC 3986 reserves raw brackets for IP literals in the authority.
-        && !id[scheme.len() + 3 + authority.len()..].contains(['[', ']'])
-        && !path.is_empty()
+    !path.is_empty()
         && !path.split('/').any(|s| {
             matches!(
                 s.to_ascii_lowercase().replace("%2e", ".").as_str(),
                 "." | ".."
             )
         })
-        && id.is_ascii()
-        && has_valid_percent_escapes(id)
-        && !id
+}
+
+// Return the original path before WHATWG parsing can erase dot segments.
+fn https_path(uri: &str) -> Option<&str> {
+    let base = uri.split_once('?').map_or(uri, |(base, _)| base);
+    let (scheme, rest) = base.split_once("://")?;
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    (scheme.eq_ignore_ascii_case("https")
+        && !authority.is_empty()
+        && !authority.contains('@')
+        && !authority.ends_with(':')
+        // RFC 3986 reserves raw brackets for IP literals in the authority.
+        && !uri[scheme.len() + 3 + authority.len()..].contains(['[', ']'])
+        && uri.is_ascii()
+        && has_valid_percent_escapes(uri)
+        && !uri
             .bytes()
             .any(|b| !b.is_ascii_graphic() || b"#<>\"{}|\\^`".contains(&b))
-        && url::Url::parse(id).is_ok()
+        && url::Url::parse(uri).is_ok())
+    .then_some(path)
 }
 
 #[cfg(test)]
@@ -190,6 +197,10 @@ mod tests {
         let accepts =
             |doc: &Value| validate_public_code_client(ID, ID, doc.to_string().as_bytes()).is_ok();
         assert!(accepts(&doc));
+        doc["jwks_uri"] = json!("https://client.example.com");
+        assert!(accepts(&doc));
+        doc["jwks_uri"] = json!("https://client.example.com/jwks.json");
+        assert!(accepts(&doc));
         doc["token_endpoint_auth_method"] = json!("none");
         assert!(accepts(&doc));
         for (field, value) in [
@@ -207,7 +218,14 @@ mod tests {
                 json!(["none", "client_secret_basic"]),
             ),
             ("client_secret", json!(null)),
-            ("jwks_uri", json!(null)),
+            (
+                "token_endpoint_auth_methods_supported",
+                json!(["private_key_jwt"]),
+            ),
+            ("jwks_uri", json!("http://client.example.com/keys")),
+            ("jwks_uri", json!("https://user@client.example.com/keys")),
+            ("jwks_uri", json!("https://client.example.com/%zz")),
+            ("jwk", json!({})),
             ("jwks", json!({})),
         ] {
             let mut bad = doc.clone();

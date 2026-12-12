@@ -580,7 +580,7 @@ EventSubscription uses the qid-defined schema URI
 `/Schemas` and `/ResourceTypes`. It is not an RFC 9967 resource schema: RFC 9967
 defines SCIM Security Event Tokens and asynchronous request capabilities.
 
-Groups accept optional string `externalId` on create, Bulk create, PUT and PATCH add/replace/remove, return it when assigned, and include it in ETags. PUT omission clears it. Group lists support realm-scoped [filters](#list-filtering), including `externalId eq`, `displayName eq`, and `members.value eq`. `externalId` is not unique; outbound lookup rejects ambiguous matches rather than falling back to a name. qid-to-qid group sync uses the source group ID as the target externalId, so repeat syncs reconcile the same target group. Legacy groups without it remain valid.
+Groups accept optional string `externalId` on create, Bulk create, PUT and PATCH add/replace/remove, return it when assigned, and include it in ETags. PUT omission clears it. Group lists support realm-scoped [filters](#list-filtering), including `externalId eq`, `displayName eq`, and `members.value` comparisons. `externalId` is not unique; outbound lookup rejects ambiguous matches rather than falling back to a name. qid-to-qid group sync uses the source group ID as the target externalId, so repeat syncs reconcile the same target group. Legacy groups without it remain valid.
 
 SCIM routes require a bearer token. Reads require `scim` or `scim.read`; writes
 require `scim` or `scim.write`. The `/.search` endpoints (cross-resource and
@@ -1012,13 +1012,14 @@ attributes, not `active`:
 | `/Users` | `userName`, `externalId`, `active`, and `enterprise.{department,employeeNumber,costCenter,organization,division}`. The Enterprise fields also accept the `urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:` prefix in place of `enterprise.`. |
 | `/Groups` | `displayName`, `externalId`. |
 
-User lists accept `eq`, `pr`, `co`, `sw`, and `ew` on `emails.value`.
-For example, `emails.value ew "@example.com"` matches a user once if any
-stored string `value` has that suffix, including a non-primary address.
-`emails.value pr` requires at least one non-empty string value. Group lists
-accept only `eq` on `members.value`, for example `members.value eq "member-id"`.
+User lists support `emails.value` and Group lists support `members.value`
+with `eq`, `pr`, `co`, `sw`, and `ew` in both GET and Search. Each resource
+matches once if any stored string `value` matches. For example,
+`emails.value ew "@example.com"` includes non-primary addresses, and
+`members.value sw "team-"` finds groups with a member ID starting with `team-`.
+Use `not (members.value pr)` to find groups without a non-empty member ID.
 Both paths use Unicode canonical caseless matching and can be combined with
-other predicates in GET and Search. Neither supports `ne` or bracket selectors.
+other predicates. Neither supports `ne` or bracket selectors.
 
 With `pr`, a string is present only if it is non-empty; missing and null
 optional strings do not match. The required `userName` and `displayName` are

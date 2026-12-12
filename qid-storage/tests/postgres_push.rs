@@ -1570,7 +1570,11 @@ async fn postgres_scim_filtered_pages_follow_field_comparison_rules() {
             realm_id: owner.0.clone(),
             external_id: name.starts_with("Research-").then(|| external_id.clone()),
             display_name: name.to_owned(),
-            members_json: serde_json::json!([]),
+            members_json: if name.starts_with("Research-") {
+                json!([{"value":"Maße Café\0Tail"}])
+            } else {
+                json!([{"value":""}])
+            },
         })
         .await
         .unwrap();
@@ -1627,7 +1631,7 @@ async fn postgres_scim_filtered_pages_follow_field_comparison_rules() {
         .await
         .unwrap()
         .unwrap();
-    updated_group.members_json = serde_json::json!([{"value": "member"}]);
+    updated_group.members_json = json!([{"value":"member"}, {"value":"Maße Café\0Tail"}]);
     repo.update_scim_group(&updated_group).await.unwrap();
     let stored_group = repo
         .get_scim_group(&updated_group.id)
@@ -1653,6 +1657,11 @@ async fn postgres_scim_filtered_pages_follow_field_comparison_rules() {
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].id, format!("{suffix}-group-a"));
     for filter in [
+        ScimGroupFilter::MemberValue("MASSE CAFE\u{301}\0tail".into()),
+        ScimGroupFilter::Present(ScimGroupAttribute::MemberValue),
+        ScimGroupFilter::Substring(ScimGroupAttribute::MemberValue, Contains, "CAFÉ\0T".into()),
+        ScimGroupFilter::Substring(ScimGroupAttribute::MemberValue, StartsWith, "MASSE".into()),
+        ScimGroupFilter::Substring(ScimGroupAttribute::MemberValue, EndsWith, "\0TAIL".into()),
         ScimGroupFilter::ExternalId(external_id.clone()),
         ScimGroupFilter::Present(ScimGroupAttribute::ExternalId),
         ScimGroupFilter::Substring(ScimGroupAttribute::DisplayName, Contains, "search-".into()),

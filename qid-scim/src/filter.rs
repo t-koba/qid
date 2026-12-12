@@ -621,6 +621,8 @@ fn parse_group_predicate(filter: &str) -> QidResult<Option<ScimGroupFilter>> {
     let group_attribute = |attribute: &str| {
         if attribute.eq_ignore_ascii_case("displayName") {
             Some(DisplayName)
+        } else if attribute.eq_ignore_ascii_case("members.value") {
+            Some(MemberValue)
         } else if attribute.eq_ignore_ascii_case("externalId") {
             Some(ExternalId)
         } else {
@@ -630,28 +632,16 @@ fn parse_group_predicate(filter: &str) -> QidResult<Option<ScimGroupFilter>> {
     if let Some(attribute) = parse_presence(filter, group_attribute)? {
         return Ok(Some(ScimGroupFilter::Present(attribute)));
     }
-    // Membership has only one operator; keep it out of the scalar attribute set.
-    let (field, comparison, literal) = split_comparison_filter(filter, |attribute| {
-        if attribute.eq_ignore_ascii_case("members.value") {
-            Some(None)
-        } else {
-            group_attribute(attribute).map(Some)
-        }
-    })?;
-    let Some(field) = field else {
-        if comparison != Comparison::Eq {
-            return Err(comparison.unsupported());
-        }
-        return Ok(match parse_eq_filter_value(literal)? {
-            EqFilterValue::String(value) => Some(ScimGroupFilter::MemberValue(value)),
-            EqFilterValue::Bool(_) => None,
-        });
-    };
-    if matches!(comparison, Comparison::Range(_)) {
+    let (field, comparison, literal) = split_comparison_filter(filter, group_attribute)?;
+    if matches!(comparison, Comparison::Range(_))
+        || (matches!(field, MemberValue) && comparison == Comparison::Ne)
+    {
         return Err(comparison.unsupported());
     }
-    let value = parse_eq_filter_value(literal)?;
-    Ok(match (field, comparison, value) {
+    Ok(match (field, comparison, parse_eq_filter_value(literal)?) {
+        (MemberValue, Comparison::Eq, EqFilterValue::String(value)) => {
+            Some(ScimGroupFilter::MemberValue(value))
+        }
         (DisplayName, Comparison::Eq, EqFilterValue::String(value)) => {
             Some(ScimGroupFilter::DisplayName(value))
         }

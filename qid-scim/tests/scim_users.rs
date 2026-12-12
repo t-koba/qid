@@ -11465,8 +11465,9 @@ async fn assert_group_member_filters(app: &Router, repo: &impl Repository) {
             "d",
             "corp",
             "Distinct",
-            json!([{"value":"Maße Cafe"}, {"value":""}]),
+            json!([{"value":"Maße Cafe"}, {"value":"%_\0tail"}]),
         ),
+        ("f", "corp", "Blank", json!([{"value":""}])),
         ("e", "other", "Foreign", json!([{"value":"Maße Café"}])),
     ] {
         repo.create_scim_group(&ScimGroup {
@@ -11483,12 +11484,23 @@ async fn assert_group_member_filters(app: &Router, repo: &impl Repository) {
     for (filter, ids) in [
         (r#"members.value eq "Maße Café""#, &["a", "b"][..]),
         (r#"MEMBERS.Value EQ "MASSE CAFE\u0301""#, &["a", "b"][..]),
-        (r#"members.value eq """#, &["d"][..]),
+        (r#"members.value eq """#, &["f"][..]),
+        ("MEMBERS.Value PR", &["a", "b", "d"][..]),
+        ("not (members.value pr)", &["c", "f"][..]),
+        (r#"members.value co """#, &["a", "b", "d"][..]),
+        (r#"members.value co "%_\u0000T""#, &["d"][..]),
+        (r#"members.value sw "MASSE CAFE\u0301""#, &["a", "b"][..]),
+        (r#"members.value ew "CAFÉ""#, &["a", "b"][..]),
+        (
+            r#"members.value pr and not (members.value co "SSE Café")"#,
+            &["d"][..],
+        ),
+        ("members.value co true", &[][..]),
         (r#"members.value eq "Café""#, &[][..]),
         (r#"members.value eq true"#, &[][..]),
         (
             r#"(members.value eq "Maße Café" and not (displayName eq "Zulu")) or not (members.value eq "Maße Café" or members.value eq "")"#,
-            &["b", "c"][..],
+            &["b", "c", "d"][..],
         ),
     ] {
         let get = group_filter_page(app, filter, "").await;
@@ -11502,7 +11514,7 @@ async fn assert_group_member_filters(app: &Router, repo: &impl Repository) {
         assert_eq!(search.status(), StatusCode::OK);
         assert_eq!(response_json(search).await, get, "{filter}");
     }
-    let filter = r#"members.value eq "Maße Café""#;
+    let filter = r#"members.value co "SSE Café""#;
     let get = group_filter_page(
         app,
         filter,
@@ -11517,8 +11529,10 @@ async fn assert_group_member_filters(app: &Router, repo: &impl Repository) {
     assert_eq!(response_json(search).await, get);
     for filter in [
         r#"members.value ne "Maße Café""#,
-        "members.value pr",
-        r#"members.value co "Café""#,
+        "members.value pr true",
+        "members.value co unquoted",
+        "members.type pr",
+        r#"members[value eq "Café"]"#,
     ] {
         let search = post_search(
             app,

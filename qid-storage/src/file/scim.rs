@@ -35,6 +35,14 @@ pub(super) trait IndexedScimRow: InsertIdentity {
     fn realm(&self) -> &str;
     fn index_values(&self) -> (&str, Option<&str>, &serde_json::Value);
 
+    fn complex_present(&self) -> bool {
+        complex_values(self.index_values().2).any(|v| !v.is_empty())
+    }
+
+    fn complex_substring(&self, op: crate::ScimSubstring, value: &str) -> bool {
+        complex_values(self.index_values().2).any(|v| op.matches(Some(v), false, value))
+    }
+
     fn index_keys(&self) -> impl Iterator<Item = (IndexField, IndexKey)> {
         let (name, external_id, values) = self.index_values();
         [
@@ -189,6 +197,9 @@ impl<T: IndexedScimRow> ScimRows<T> {
         let Some(ids) = ids else {
             return (0, Vec::new());
         };
+        if limit == 0 || offset >= ids.len() {
+            return (ids.len(), Vec::new());
+        }
         (
             ids.len(),
             ids.iter()
@@ -197,6 +208,14 @@ impl<T: IndexedScimRow> ScimRows<T> {
                 .map(|id| self.rows[id].clone())
                 .collect(),
         )
+    }
+
+    fn realm_rows(&self, realm: &str) -> impl Iterator<Item = &T> {
+        self.by_realm_ids
+            .get(realm)
+            .into_iter()
+            .flatten()
+            .map(|id| &self.rows[id])
     }
 
     fn sorted(&self, realm: &str, field: IndexField, descending: bool) -> impl Iterator<Item = &T> {
@@ -261,21 +280,7 @@ impl<T: IndexedScimRow> ScimRows<T> {
     where
         T: Clone,
     {
-        let Some(ids) = self.by_realm_ids.get(realm) else {
-            return (0, Vec::new());
-        };
-        let total = ids.len();
-        if limit == 0 || offset >= total {
-            return (total, Vec::new());
-        }
-        (
-            total,
-            ids.iter()
-                .skip(offset)
-                .take(limit)
-                .map(|id| self.rows[id].clone())
-                .collect(),
-        )
+        self.posting_page(self.by_realm_ids.get(realm), offset, limit)
     }
 }
 
@@ -827,9 +832,6 @@ impl ScimRepository for FileRepository {
             _ => None,
         });
         let matches = |u: &&ScimUser| {
-            if u.realm_id != realm_id.0 {
-                return false;
-            }
             let Some(filter) = &filter else {
                 return true;
             };
@@ -859,8 +861,7 @@ impl ScimRepository for FileRepository {
                 ScimUserFilter::EnterpriseNotEqual(attribute, value) => {
                     matches_caseless(enterprise(attribute), value, false)
                 }
-                ScimUserFilter::EmailValueSubstring(op, value) => complex_values(&u.emails_json)
-                    .any(|email| op.matches(Some(email), false, value)),
+                ScimUserFilter::EmailValueSubstring(op, value) => u.complex_substring(*op, value),
                 ScimUserFilter::UserNameSubstring(op, value) => {
                     op.matches(Some(&u.user_name), false, value)
                 }
@@ -871,9 +872,7 @@ impl ScimRepository for FileRepository {
                     op.matches(enterprise(attribute), false, value)
                 }
                 ScimUserFilter::Present(attribute) => match attribute {
-                    ScimUserAttribute::EmailValue => {
-                        complex_values(&u.emails_json).any(|email| !email.is_empty())
-                    }
+                    ScimUserAttribute::EmailValue => u.complex_present(),
                     ScimUserAttribute::UserName => !u.user_name.is_empty(),
                     ScimUserAttribute::ExternalId => {
                         u.external_id.as_ref().is_some_and(|id| !id.is_empty())
@@ -900,12 +899,7 @@ impl ScimRepository for FileRepository {
                 if let Some(ScimListFilter::Atom((ScimUserFilter::EmailValue(_), ids))) = &filter {
                     return Ok(users.posting_page(*ids, offset, limit));
                 }
-                let rows = users
-                    .by_realm_ids
-                    .get(realm_id.as_str())
-                    .into_iter()
-                    .flatten()
-                    .map(|id| &users.rows[id]);
+                let rows = users.realm_rows(realm_id.as_str());
                 return Ok(filtered_page(rows.filter(matches), offset, limit));
             }
             ScimUserSort::UserNameAscending => (IndexField::Name, false),
@@ -984,9 +978,6 @@ impl ScimRepository for FileRepository {
             _ => None,
         });
         let matches = |g: &&ScimGroup| {
-            if g.realm_id != realm_id.0 {
-                return false;
-            }
             let Some(filter) = &filters else {
                 return true;
             };
@@ -1006,6 +997,7 @@ impl ScimRepository for FileRepository {
                     .as_ref()
                     .is_some_and(|id| !id.is_empty() && id != value),
                 ScimGroupFilter::Substring(attribute, op, value) => match attribute {
+                    ScimGroupAttribute::MemberValue => g.complex_substring(*op, value),
                     ScimGroupAttribute::DisplayName => {
                         op.matches(Some(&g.display_name), false, value)
                     }
@@ -1013,6 +1005,7 @@ impl ScimRepository for FileRepository {
                         op.matches(g.external_id.as_deref(), true, value)
                     }
                 },
+                ScimGroupFilter::Present(ScimGroupAttribute::MemberValue) => g.complex_present(),
                 ScimGroupFilter::Present(ScimGroupAttribute::DisplayName) => {
                     !g.display_name.is_empty()
                 }
@@ -1028,7 +1021,7 @@ impl ScimRepository for FileRepository {
                     return Ok(groups.posting_page(*ids, offset, limit));
                 }
                 return Ok(filtered_page(
-                    groups.values().filter(matches),
+                    groups.realm_rows(realm_id.as_str()).filter(matches),
                     offset,
                     limit,
                 ));

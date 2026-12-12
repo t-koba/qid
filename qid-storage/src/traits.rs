@@ -609,6 +609,7 @@ pub enum ScimGroupFilter {
 
 #[derive(Debug, Clone, Copy)]
 pub enum ScimGroupAttribute {
+    MemberValue,
     DisplayName,
     ExternalId,
 }

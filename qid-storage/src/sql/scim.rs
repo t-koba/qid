@@ -322,6 +322,25 @@ impl ComplexValueIndex {
         self.matching_ids(self.matches_key(param))
     }
 
+    fn present(&self) -> String {
+        self.matching_ids(format!("length({}) > 0", self.key))
+    }
+
+    fn substring(
+        &self,
+        repo: &SqlRepository,
+        op: ScimSubstring,
+        value: &str,
+        args: &mut FilterArguments,
+    ) -> String {
+        self.matching_ids(repo.scim_substring_predicate(
+            self.key,
+            op,
+            &string_key(false, value),
+            args,
+        ))
+    }
+
     fn matching_ids(&self, matches: String) -> String {
         let Self { table, id, .. } = self;
         format!("id IN (SELECT {id} FROM {table} WHERE realm_id = $1 AND {matches})")
@@ -1101,13 +1120,7 @@ impl SqlRepository {
                 caseless_predicate(enterprise_key_column(*attribute), value, false, args)
             }
             ScimUserFilter::EmailValueSubstring(op, value) => {
-                let index = ComplexValueIndex::EMAILS;
-                index.matching_ids(self.scim_substring_predicate(
-                    index.key,
-                    *op,
-                    &string_key(false, value),
-                    args,
-                ))
+                ComplexValueIndex::EMAILS.substring(self, *op, value, args)
             }
             ScimUserFilter::UserNameSubstring(op, value) => self.scim_substring_predicate(
                 "user_name_filter_key",
@@ -1129,10 +1142,7 @@ impl SqlRepository {
                     args,
                 ),
             ScimUserFilter::Present(attribute) => match attribute {
-                ScimUserAttribute::EmailValue => {
-                    let index = ComplexValueIndex::EMAILS;
-                    index.matching_ids(format!("length({}) > 0", index.key))
-                }
+                ScimUserAttribute::EmailValue => ComplexValueIndex::EMAILS.present(),
                 ScimUserAttribute::UserName => "octet_length(user_name) > 0".into(),
                 ScimUserAttribute::ExternalId => "octet_length(external_id) > 0".into(),
                 ScimUserAttribute::Active => "active IS NOT NULL".into(),
@@ -1290,6 +1300,9 @@ impl SqlRepository {
                 self.scim_external_id_predicate(value, false, args)
             }
             ScimGroupFilter::Substring(attribute, op, value) => match attribute {
+                ScimGroupAttribute::MemberValue => {
+                    ComplexValueIndex::MEMBERS.substring(self, *op, value, args)
+                }
                 ScimGroupAttribute::DisplayName => self.scim_substring_predicate(
                     "display_name_filter_key",
                     *op,
@@ -1303,6 +1316,9 @@ impl SqlRepository {
                     args,
                 ),
             },
+            ScimGroupFilter::Present(ScimGroupAttribute::MemberValue) => {
+                ComplexValueIndex::MEMBERS.present()
+            }
             ScimGroupFilter::Present(ScimGroupAttribute::DisplayName) => {
                 "octet_length(display_name) > 0".into()
             }

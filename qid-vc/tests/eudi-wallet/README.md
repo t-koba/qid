@@ -1,8 +1,10 @@
 # qid EUDI-wallet interop harness (test-only)
 
-Independent OID4VP wallet coverage for `qid-vc`, driven by the separately
-maintained EUDI JVM libraries. This harness is test-only: it is never a qid
-runtime dependency and ships no credentials, keys, or claims.
+Test-only EUDI wallet harness for exercising qid-vc's bounded OID4VP flow
+with separately maintained EUDI JVM libraries. This describes the harness, not
+proof of interoperability: only a passing exact-head CI test is evidence. The
+harness is never a qid runtime dependency and ships no credentials, keys, or
+claims.
 
 ## Pinned wallet release
 
@@ -34,12 +36,14 @@ the v1.0.0 APIs named in those sources:
 - DCQL paths as `eu.europa.ec.eudi.openid4vp.dcql.ClaimPath`, mapped to the
   EUDI SD-JWT `eu.europa.ec.eudi.sdjwt.vc.ClaimPath` set with exactly the
   `email` path required;
-- SD-JWT holder presentation via `NimbusSdJwtOps.unverifiedIssuanceFrom(...)`,
-  `DefaultSdJwtOps` `issued.present(claimPaths)`, and the v1.0.0 key-binding
-  API `NimbusSdJwtOps.kbJwtIssuer(ECDSASigner(holderKey), JWSAlgorithm.ES256,
+- SD-JWT holder presentation parsed with
+  `DefaultSdJwtOps.unverifiedIssuanceFrom(...)`, then selectively disclosed
+  and serialized in `DefaultSdJwtOps` scope with `issued.present(claimPaths)`
+  and `presentation.serializeWithKeyBinding(kbJwt)`; the holder-binding JWT
+  is built by the v1.0.0 Nimbus adapter
+  `NimbusSdJwtOps.kbJwtIssuer(ECDSASigner(holderKey), JWSAlgorithm.ES256,
   holderKey.toPublicJWK()) { issueTime(...); audience(...);
-  claim(RFC9901.CLAIM_NONCE, nonce) }` followed by
-  `presentation.serializeWithKeyBinding(kbJwt).getOrThrow()`;
+  claim(RFC9901.CLAIM_NONCE, nonce) }`;
 - `Consensus.PositiveConsensus` taking one `VerifiablePresentations` value
   mapping `QueryId` to presentations
   (`VerifiablePresentation.Generic(...)`).

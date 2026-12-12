@@ -417,6 +417,97 @@ fn java_command() -> String {
     std::env::var("JAVA").unwrap_or_else(|_| "java".to_string())
 }
 
+/// Fixed sanitized wallet failure diagnostics safe to surface in assertions.
+///
+/// The pinned JVM harness prints only these fixed `eudi-wallet: ...` lines to
+/// stderr and never logs keys, credentials, claims, URLs, or paths (see
+/// `tests/eudi-wallet/src/main/kotlin/qid/eudiwallet/Main.kt`). Anything else
+/// on stdout/stderr — stack traces, dynamic exceptions, URLs, file paths — is
+/// untrusted and discarded in favor of the generic fallback.
+const EUDI_WALLET_FAILURE_REASONS: &[&str] = &[
+    "eudi-wallet: credential cannot satisfy dcql query",
+    "eudi-wallet: credential is malformed",
+    "eudi-wallet: dcql claims are missing",
+    "eudi-wallet: dcql holder binding is not required",
+    "eudi-wallet: dcql query is unexpected",
+    "eudi-wallet: dcql vct is unexpected",
+    "eudi-wallet: direct_post did not return a posted outcome",
+    "eudi-wallet: direct_post dispatch failed",
+    "eudi-wallet: direct_post was rejected",
+    "eudi-wallet: holder key is malformed",
+    "eudi-wallet: input is malformed",
+    "eudi-wallet: loopback mapping is malformed",
+    "eudi-wallet: pinned root is malformed",
+    "eudi-wallet: presentation binding failed",
+    "eudi-wallet: request is invalid",
+    "eudi-wallet: request is malformed",
+    "eudi-wallet: request resolution failed",
+    "eudi-wallet: response mode is unexpected",
+    "eudi-wallet: usage: eudi-wallet <input-json>",
+    "eudi-wallet: wallet refuses unexpected host or path",
+    "eudi-wallet: wallet refuses unexpected request method",
+    "eudi-wallet: wallet refuses unexpected response method",
+];
+
+const EUDI_WALLET_GENERIC_FAILURE: &str = "eudi-wallet: wallet failed";
+
+/// Extract only a recognized fixed `eudi-wallet: ...` line from captured
+/// stderr, discarding arbitrary output (stack traces, dynamic exceptions,
+/// URLs, file paths, credentials, claims, keys).
+fn eudi_wallet_failure_reason(stderr: &str) -> &'static str {
+    for line in stderr.lines() {
+        let candidate = line.trim();
+        if let Some(reason) = EUDI_WALLET_FAILURE_REASONS
+            .iter()
+            .find(|reason| **reason == candidate)
+        {
+            return reason;
+        }
+    }
+    EUDI_WALLET_GENERIC_FAILURE
+}
+
+#[test]
+fn eudi_wallet_failure_reason_returns_only_fixed_messages() {
+    assert_eq!(
+        eudi_wallet_failure_reason("eudi-wallet: request resolution failed\n"),
+        "eudi-wallet: request resolution failed"
+    );
+    assert_eq!(
+        eudi_wallet_failure_reason("  eudi-wallet: direct_post was rejected  \n"),
+        "eudi-wallet: direct_post was rejected"
+    );
+    // First recognized line wins while surrounding noise is ignored.
+    assert_eq!(
+        eudi_wallet_failure_reason(
+            "some startup noise\neudi-wallet: dcql query is unexpected\nmore noise\n"
+        ),
+        "eudi-wallet: dcql query is unexpected"
+    );
+    // Unrelated output is discarded: stack traces, dynamic exceptions, URLs,
+    // file paths, and credential/claim/key data all fall back.
+    for untrusted in [
+        "",
+        "   \n   ",
+        "eudi-wallet: dispatch accepted",
+        "eudi-wallet: request resolution failed: extra detail",
+        "eudi-wallet:request resolution failed",
+        "request resolution failed",
+        "Exception in thread \"main\" java.lang.IllegalStateException: request resolution failed",
+        "\tat qid.eudiwallet.MainKt.runWallet(Main.kt:42)",
+        "https://id.example.com/vc/v1/verifier/request/abc",
+        "/tmp/wallet-input123.json",
+        "holder key d=AAAAAAAAAAAAAAAA",
+        "email=holder@example.com",
+    ] {
+        assert_eq!(
+            eudi_wallet_failure_reason(untrusted),
+            EUDI_WALLET_GENERIC_FAILURE,
+            "untrusted output must fall back: {untrusted:?}"
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "Linux CI builds the pinned EUDI wallet jar and runs this interop explicitly"]
 async fn eudi_wallet_presentation_round_trip() {
@@ -641,8 +732,9 @@ async fn eudi_wallet_presentation_round_trip() {
         .expect("spawn EUDI wallet");
     assert!(
         output.status.success(),
-        "EUDI wallet exited without completing direct_post ({})",
-        output.status
+        "EUDI wallet exited without completing direct_post ({}: {})",
+        output.status,
+        eudi_wallet_failure_reason(&String::from_utf8_lossy(&output.stderr))
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(

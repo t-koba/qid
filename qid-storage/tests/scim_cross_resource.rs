@@ -460,6 +460,27 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
             .unwrap();
         assert_eq!((ft, fp.len()), (4, 2));
         assert_eq!(fp, page[1..3]);
+        let cursor = resource_cursor(&page[0]);
+        let continued = repo
+            .query_scim_resources_page_after(&realm_a, sort, Some(&tie_filter), &cursor, 2)
+            .await
+            .unwrap();
+        assert_eq!(continued, (ft, fp));
+        for miss in [tie.to_ascii_uppercase(), format!("{tie}\0suffix")] {
+            let filter = ScimResourceFilter::Id(miss);
+            assert_eq!(
+                repo.query_scim_resources_page(&realm_a, sort, Some(&filter), 0, 2)
+                    .await
+                    .unwrap(),
+                (0, vec![])
+            );
+            assert_eq!(
+                repo.query_scim_resources_page_after(&realm_a, sort, Some(&filter), &cursor, 2)
+                    .await
+                    .unwrap(),
+                (0, vec![])
+            );
+        }
         let (ft, fp) = repo
             .query_scim_resources_page(&realm_a, sort, Some(&tie_filter), 4, 5)
             .await
@@ -951,6 +972,19 @@ async fn sqlite_scim_cross_resource_pages_across_types() {
     let prefix = format!("sqlite-{}", ulid::Ulid::new());
     exercise_cross_resource(&repo, &prefix).await;
     exercise_churn(Arc::clone(&repo), &prefix).await;
+    // SQLite text IDs can contain NUL; compare the suffix as well.
+    let realm = RealmId::from(format!("{prefix}-corp").as_str());
+    let id = format!("{prefix}-tie\0device");
+    repo.create_scim_device(&device(&id, realm.as_str()))
+        .await
+        .unwrap();
+    let filter = ScimResourceFilter::Id(id.clone());
+    let (total, page) = repo
+        .query_scim_resources_page(&realm, ScimResourceSort::Id, Some(&filter), 0, 2)
+        .await
+        .unwrap();
+    assert_eq!((total, page.len()), (1, 1));
+    assert_eq!(page[0].id(), id);
     let repo = match Arc::try_unwrap(repo) {
         Ok(repo) => repo,
         Err(_) => panic!("repository tasks remain after race tests"),
@@ -990,6 +1024,19 @@ async fn postgres_scim_cross_resource_pages_across_types() {
         let realm = RealmId::from(format!("{prefix}-{suffix}").as_str());
         repo.delete_realm(&realm, &tenant).await.unwrap();
     }
+    // SQLite text IDs can contain NUL; compare the suffix as well.
+    let realm = RealmId::from(format!("{prefix}-corp").as_str());
+    let id = format!("{prefix}-tie\0device");
+    repo.create_scim_device(&device(&id, realm.as_str()))
+        .await
+        .unwrap();
+    let filter = ScimResourceFilter::Id(id.clone());
+    let (total, page) = repo
+        .query_scim_resources_page(&realm, ScimResourceSort::Id, Some(&filter), 0, 2)
+        .await
+        .unwrap();
+    assert_eq!((total, page.len()), (1, 1));
+    assert_eq!(page[0].id(), id);
     let repo = match Arc::try_unwrap(repo) {
         Ok(repo) => repo,
         Err(_) => panic!("repository tasks remain after PostgreSQL paging tests"),

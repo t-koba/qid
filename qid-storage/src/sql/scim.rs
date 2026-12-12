@@ -162,6 +162,13 @@ async fn scim_resources_for_keys(
         .collect()
 }
 
+const RESOURCE_SOURCES: [(&str, u8); 4] = [
+    ("scim_users", 0),
+    ("scim_groups", 1),
+    ("scim_devices", 2),
+    ("scim_event_subscriptions", 3),
+];
+
 fn resource_condition(
     sort: ScimResourceSort,
     rank: u8,
@@ -849,14 +856,7 @@ impl SqlRepository {
 
     fn scim_resource_type_table(resource_type: &str) -> Option<(&'static str, u8)> {
         let rank = ScimResourceFilter::resource_type_rank_for(resource_type)?;
-        let table = match rank {
-            0 => "scim_users",
-            1 => "scim_groups",
-            2 => "scim_devices",
-            3 => "scim_event_subscriptions",
-            _ => return None,
-        };
-        Some((table, rank))
+        RESOURCE_SOURCES.get(usize::from(rank)).copied()
     }
 
     async fn query_scim_resource_type_page(
@@ -942,6 +942,55 @@ impl SqlRepository {
                 .map_err(storage_to_qid_error)?
         };
         let page = scim_resources_for_keys(&mut tx, realm, keys).await?;
+        tx.commit().await.map_err(storage_to_qid_error)?;
+        Ok((total, page))
+    }
+
+    async fn query_scim_id_page(
+        &self,
+        realm_id: &RealmId,
+        sort: ScimResourceSort,
+        id: &str,
+        offset: usize,
+        after: Option<&ScimResourceCursor>,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimResource>)> {
+        // One primary-key hit at most per type. All sorts break equal IDs by
+        // ascending rank, so these ranks give both the total and the page keys.
+        let mut args = FilterArguments::default();
+        let predicate = self.scim_exact_predicate("id", id, true, &mut args);
+        let selects = RESOURCE_SOURCES.map(|(table, rank)| {
+            format!("SELECT {rank} FROM {table} WHERE realm_id = $1 AND {predicate}")
+        });
+        let mut tx = self
+            .pool
+            .begin_with(match self.database_kind {
+                SqlDatabaseKind::Sqlite => "BEGIN",
+                SqlDatabaseKind::Postgres => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            })
+            .await
+            .map_err(storage_to_qid_error)?;
+        let ranks: Vec<i64> = sqlx::query_scalar_with(
+            AssertSqlSafe(format!("{} ORDER BY 1", selects.join(" UNION ALL "))),
+            args.bind(realm_id)?,
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(storage_to_qid_error)?;
+        let total = ranks.len();
+        let keys = ranks
+            .into_iter()
+            .filter(|&rank| {
+                after.is_none_or(|cursor| {
+                    sort.compare((rank as u8, id), (cursor.type_rank, &cursor.id))
+                        .is_gt()
+                })
+            })
+            .skip(offset)
+            .take(limit)
+            .map(|rank| (id.to_owned(), rank))
+            .collect();
+        let page = scim_resources_for_keys(&mut tx, realm_id.as_str(), keys).await?;
         tx.commit().await.map_err(storage_to_qid_error)?;
         Ok((total, page))
     }
@@ -2084,10 +2133,11 @@ impl ScimRepository for SqlRepository {
                 .query_scim_resource_type_page(realm_id, sort, resource_type, offset, None, limit)
                 .await;
         }
-        let id_filter = match filter {
-            Some(ScimResourceFilter::Id(id)) => Some(id.as_str()),
-            _ => None,
-        };
+        if let Some(ScimResourceFilter::Id(id)) = filter {
+            return self
+                .query_scim_id_page(realm_id, sort, id, offset, None, limit)
+                .await;
+        }
         // One snapshot transaction is the same-view snapshot: the filtered
         // COUNT and the bounded page read the same snapshot, and only the
         // requested page rows are fetched with database-bounded LIMIT/OFFSET.
@@ -2110,24 +2160,7 @@ impl ScimRepository for SqlRepository {
             // (id, resource_type_rank); rows are then loaded only for the
             // returned page, never as complete SQL collections or per-type
             // local pages treated as globally ordered.
-            let total: i64 = if let Some(target) = id_filter {
-                let (count,): (i64,) = sqlx::query_as(
-                    "SELECT COUNT(*) FROM (SELECT id FROM scim_users WHERE realm_id = $1 AND id = $2 UNION ALL SELECT id FROM scim_groups WHERE realm_id = $3 AND id = $4 UNION ALL SELECT id FROM scim_devices WHERE realm_id = $5 AND id = $6 UNION ALL SELECT id FROM scim_event_subscriptions WHERE realm_id = $7 AND id = $8)",
-                )
-                .bind(realm)
-                .bind(target)
-                .bind(realm)
-                .bind(target)
-                .bind(realm)
-                .bind(target)
-                .bind(realm)
-                .bind(target)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?;
-                count
-            } else {
-                let (count,): (i64,) = sqlx::query_as(
+            let (total,): (i64,) = sqlx::query_as(
                     "SELECT COUNT(*) FROM (SELECT id FROM scim_users WHERE realm_id = $1 UNION ALL SELECT id FROM scim_groups WHERE realm_id = $2 UNION ALL SELECT id FROM scim_devices WHERE realm_id = $3 UNION ALL SELECT id FROM scim_event_subscriptions WHERE realm_id = $4)",
                 )
                 .bind(realm)
@@ -2137,32 +2170,12 @@ impl ScimRepository for SqlRepository {
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(storage_to_qid_error)?;
-                count
-            };
             let total = total.max(0) as usize;
             if limit == 0 || offset >= total {
                 tx.commit().await.map_err(storage_to_qid_error)?;
                 return Ok((total, Vec::new()));
             }
-            let keys: Vec<(String, i64)> = if let Some(target) = id_filter {
-                sqlx::query_as(AssertSqlSafe(format!(
-                    "SELECT id, resource_type_rank FROM (SELECT id AS id, 0 AS resource_type_rank FROM scim_users WHERE realm_id = $1 AND id = $2 UNION ALL SELECT id, 1 FROM scim_groups WHERE realm_id = $3 AND id = $4 UNION ALL SELECT id, 2 FROM scim_devices WHERE realm_id = $5 AND id = $6 UNION ALL SELECT id, 3 FROM scim_event_subscriptions WHERE realm_id = $7 AND id = $8) ORDER BY {order_by} LIMIT $9 OFFSET $10",
-                )))
-                .bind(realm)
-                .bind(target)
-                .bind(realm)
-                .bind(target)
-                .bind(realm)
-                .bind(target)
-                .bind(realm)
-                .bind(target)
-                .bind(page_bound(limit))
-                .bind(page_bound(offset))
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?
-            } else {
-                sqlx::query_as(AssertSqlSafe(format!(
+            let keys: Vec<(String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
                     "SELECT id, resource_type_rank FROM (SELECT id AS id, 0 AS resource_type_rank FROM scim_users WHERE realm_id = $1 UNION ALL SELECT id, 1 FROM scim_groups WHERE realm_id = $2 UNION ALL SELECT id, 2 FROM scim_devices WHERE realm_id = $3 UNION ALL SELECT id, 3 FROM scim_event_subscriptions WHERE realm_id = $4) ORDER BY {order_by} LIMIT $5 OFFSET $6",
                 )))
                 .bind(realm)
@@ -2173,73 +2186,36 @@ impl ScimRepository for SqlRepository {
                 .bind(page_bound(offset))
                 .fetch_all(&mut *tx)
                 .await
-                .map_err(storage_to_qid_error)?
-            };
+                .map_err(storage_to_qid_error)?;
             let page = scim_resources_for_keys(&mut tx, realm, keys).await?;
             tx.commit().await.map_err(storage_to_qid_error)?;
             return Ok((total, page));
         }
-        // Default resource-type-then-ID order with optional exact `id eq`
-        // filtering. Every COUNT and every page segment is database-bounded
-        // with LIMIT/OFFSET and reads the same snapshot.
-        let (user_total,): (i64,) = if let Some(target) = id_filter {
-            sqlx::query_as("SELECT COUNT(*) FROM scim_users WHERE realm_id = $1 AND id = $2")
-                .bind(realm)
-                .bind(target)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?
-        } else {
+        // Default order: page through resource types in rank order.
+        let (user_total,): (i64,) =
             sqlx::query_as("SELECT COUNT(*) FROM scim_users WHERE realm_id = $1")
                 .bind(realm)
                 .fetch_one(&mut *tx)
                 .await
-                .map_err(storage_to_qid_error)?
-        };
-        let (group_total,): (i64,) = if let Some(target) = id_filter {
-            sqlx::query_as("SELECT COUNT(*) FROM scim_groups WHERE realm_id = $1 AND id = $2")
-                .bind(realm)
-                .bind(target)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?
-        } else {
+                .map_err(storage_to_qid_error)?;
+        let (group_total,): (i64,) =
             sqlx::query_as("SELECT COUNT(*) FROM scim_groups WHERE realm_id = $1")
                 .bind(realm)
                 .fetch_one(&mut *tx)
                 .await
-                .map_err(storage_to_qid_error)?
-        };
-        let (device_total,): (i64,) = if let Some(target) = id_filter {
-            sqlx::query_as("SELECT COUNT(*) FROM scim_devices WHERE realm_id = $1 AND id = $2")
-                .bind(realm)
-                .bind(target)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?
-        } else {
+                .map_err(storage_to_qid_error)?;
+        let (device_total,): (i64,) =
             sqlx::query_as("SELECT COUNT(*) FROM scim_devices WHERE realm_id = $1")
                 .bind(realm)
                 .fetch_one(&mut *tx)
                 .await
-                .map_err(storage_to_qid_error)?
-        };
-        let (subscription_total,): (i64,) = if let Some(target) = id_filter {
-            sqlx::query_as(
-                "SELECT COUNT(*) FROM scim_event_subscriptions WHERE realm_id = $1 AND id = $2",
-            )
-            .bind(realm)
-            .bind(target)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(storage_to_qid_error)?
-        } else {
+                .map_err(storage_to_qid_error)?;
+        let (subscription_total,): (i64,) =
             sqlx::query_as("SELECT COUNT(*) FROM scim_event_subscriptions WHERE realm_id = $1")
                 .bind(realm)
                 .fetch_one(&mut *tx)
                 .await
-                .map_err(storage_to_qid_error)?
-        };
+                .map_err(storage_to_qid_error)?;
         let user_total = user_total.max(0) as usize;
         let group_total = group_total.max(0) as usize;
         let device_total = device_total.max(0) as usize;
@@ -2262,19 +2238,7 @@ impl ScimRepository for SqlRepository {
                 let local_offset = remaining_offset;
                 remaining_offset = 0;
                 let local_limit = (user_total - local_offset).min(remaining_limit);
-                let rows: Vec<ScimUserRow> = if let Some(target) = id_filter {
-                    sqlx::query_as(AssertSqlSafe(format!(
-                        "SELECT * FROM scim_users WHERE realm_id = $1 AND id = $2 ORDER BY id COLLATE {id_collation} ASC LIMIT $3 OFFSET $4"
-                    )))
-                    .bind(realm)
-                    .bind(target)
-                    .bind(page_bound(local_limit))
-                    .bind(page_bound(local_offset))
-                    .fetch_all(&mut *tx)
-                    .await
-                    .map_err(storage_to_qid_error)?
-                } else {
-                    sqlx::query_as(AssertSqlSafe(format!(
+                let rows: Vec<ScimUserRow> = sqlx::query_as(AssertSqlSafe(format!(
                         "SELECT * FROM scim_users WHERE realm_id = $1 ORDER BY id COLLATE {id_collation} ASC LIMIT $2 OFFSET $3"
                     )))
                     .bind(realm)
@@ -2282,8 +2246,7 @@ impl ScimRepository for SqlRepository {
                     .bind(page_bound(local_offset))
                     .fetch_all(&mut *tx)
                     .await
-                    .map_err(storage_to_qid_error)?
-                };
+                    .map_err(storage_to_qid_error)?;
                 remaining_limit -= local_limit;
                 page.extend(rows.into_iter().map(|row| ScimResource::User(row.into())));
             } else {
@@ -2295,19 +2258,7 @@ impl ScimRepository for SqlRepository {
                 let local_offset = remaining_offset;
                 remaining_offset = 0;
                 let local_limit = (group_total - local_offset).min(remaining_limit);
-                let rows: Vec<ScimGroupRow> = if let Some(target) = id_filter {
-                    sqlx::query_as(AssertSqlSafe(format!(
-                        "SELECT * FROM scim_groups WHERE realm_id = $1 AND id = $2 ORDER BY id COLLATE {id_collation} ASC LIMIT $3 OFFSET $4"
-                    )))
-                    .bind(realm)
-                    .bind(target)
-                    .bind(page_bound(local_limit))
-                    .bind(page_bound(local_offset))
-                    .fetch_all(&mut *tx)
-                    .await
-                    .map_err(storage_to_qid_error)?
-                } else {
-                    sqlx::query_as(AssertSqlSafe(format!(
+                let rows: Vec<ScimGroupRow> = sqlx::query_as(AssertSqlSafe(format!(
                         "SELECT * FROM scim_groups WHERE realm_id = $1 ORDER BY id COLLATE {id_collation} ASC LIMIT $2 OFFSET $3"
                     )))
                     .bind(realm)
@@ -2315,8 +2266,7 @@ impl ScimRepository for SqlRepository {
                     .bind(page_bound(local_offset))
                     .fetch_all(&mut *tx)
                     .await
-                    .map_err(storage_to_qid_error)?
-                };
+                    .map_err(storage_to_qid_error)?;
                 remaining_limit -= local_limit;
                 page.extend(rows.into_iter().map(|row| ScimResource::Group(row.into())));
             } else {
@@ -2328,19 +2278,7 @@ impl ScimRepository for SqlRepository {
                 let local_offset = remaining_offset;
                 remaining_offset = 0;
                 let local_limit = (device_total - local_offset).min(remaining_limit);
-                let rows: Vec<ScimDeviceRow> = if let Some(target) = id_filter {
-                    sqlx::query_as(AssertSqlSafe(format!(
-                        "SELECT * FROM scim_devices WHERE realm_id = $1 AND id = $2 ORDER BY id COLLATE {id_collation} ASC LIMIT $3 OFFSET $4"
-                    )))
-                    .bind(realm)
-                    .bind(target)
-                    .bind(page_bound(local_limit))
-                    .bind(page_bound(local_offset))
-                    .fetch_all(&mut *tx)
-                    .await
-                    .map_err(storage_to_qid_error)?
-                } else {
-                    sqlx::query_as(AssertSqlSafe(format!(
+                let rows: Vec<ScimDeviceRow> = sqlx::query_as(AssertSqlSafe(format!(
                         "SELECT * FROM scim_devices WHERE realm_id = $1 ORDER BY id COLLATE {id_collation} ASC LIMIT $2 OFFSET $3"
                     )))
                     .bind(realm)
@@ -2348,8 +2286,7 @@ impl ScimRepository for SqlRepository {
                     .bind(page_bound(local_offset))
                     .fetch_all(&mut *tx)
                     .await
-                    .map_err(storage_to_qid_error)?
-                };
+                    .map_err(storage_to_qid_error)?;
                 remaining_limit -= local_limit;
                 page.extend(rows.into_iter().map(|row| ScimResource::Device(row.into())));
             } else {
@@ -2359,19 +2296,7 @@ impl ScimRepository for SqlRepository {
         if remaining_limit > 0 && remaining_offset < subscription_total {
             let local_offset = remaining_offset;
             let local_limit = (subscription_total - local_offset).min(remaining_limit);
-            let rows: Vec<ScimEventSubscriptionRow> = if let Some(target) = id_filter {
-                sqlx::query_as(AssertSqlSafe(format!(
-                    "SELECT * FROM scim_event_subscriptions WHERE realm_id = $1 AND id = $2 ORDER BY id COLLATE {id_collation} ASC LIMIT $3 OFFSET $4"
-                )))
-                .bind(realm)
-                .bind(target)
-                .bind(page_bound(local_limit))
-                .bind(page_bound(local_offset))
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?
-            } else {
-                sqlx::query_as(AssertSqlSafe(format!(
+            let rows: Vec<ScimEventSubscriptionRow> = sqlx::query_as(AssertSqlSafe(format!(
                     "SELECT * FROM scim_event_subscriptions WHERE realm_id = $1 ORDER BY id COLLATE {id_collation} ASC LIMIT $2 OFFSET $3"
                 )))
                 .bind(realm)
@@ -2379,8 +2304,7 @@ impl ScimRepository for SqlRepository {
                 .bind(page_bound(local_offset))
                 .fetch_all(&mut *tx)
                 .await
-                .map_err(storage_to_qid_error)?
-            };
+                .map_err(storage_to_qid_error)?;
             page.extend(
                 rows.into_iter()
                     .map(|row| ScimResource::EventSubscription(row.into())),
@@ -2413,18 +2337,10 @@ impl ScimRepository for SqlRepository {
                 .query_scim_resource_type_page(realm_id, sort, resource_type, 0, Some(after), limit)
                 .await;
         }
-        if let Some(ScimResourceFilter::Id(_)) = filter {
-            // Exact ID filters can match no more than four resources; fetch
-            // that fixed-size set and apply the same cursor tuple locally.
-            let (total, resources) = self
-                .query_scim_resources_page(realm_id, sort, filter, 0, 4)
-                .await?;
-            let page = resources
-                .into_iter()
-                .filter(|resource| sort.follows(resource, after))
-                .take(limit)
-                .collect();
-            return Ok((total, page));
+        if let Some(ScimResourceFilter::Id(id)) = filter {
+            return self
+                .query_scim_id_page(realm_id, sort, id, 0, Some(after), limit)
+                .await;
         }
 
         // Count and cursor page share one read snapshot; the seek query loads
@@ -2472,14 +2388,8 @@ impl ScimRepository for SqlRepository {
         }
 
         let id_collation = self.scim_id_collation();
-        let sources = [
-            ("scim_users", 0u8),
-            ("scim_groups", 1),
-            ("scim_devices", 2),
-            ("scim_event_subscriptions", 3),
-        ];
-        let mut selects = Vec::with_capacity(sources.len());
-        for (table, rank) in sources {
+        let mut selects = Vec::with_capacity(RESOURCE_SOURCES.len());
+        for (table, rank) in RESOURCE_SOURCES {
             let Some(condition) = resource_condition(sort, rank, Some(after), id_collation, 2)
             else {
                 continue;

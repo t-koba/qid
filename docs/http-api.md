@@ -443,6 +443,7 @@ require their configured reason and, when enabled, a valid
 | `GET, DELETE` | `/admin/api/v1/realms/:realm` | Get/delete realm. |
 | `GET, POST` | `/admin/api/v1/:realm/users` | List/create users. A user id the deployment already holds is refused, and so is an email the realm already holds for another user. |
 | `GET, PUT, DELETE` | `/admin/api/v1/:realm/users/:user_id` | Get/update/delete user. An update that gives the user an email another user of the realm already holds is refused. |
+| `PUT, DELETE` | `/admin/api/v1/:realm/users/:user_id/attestation` | Replace or revoke a CIAM proofing snapshot. |
 | `GET` | `/admin/api/v1/:realm/sessions` | List sessions. |
 | `POST` | `/admin/api/v1/:realm/sessions/:session_id/revoke` | Revoke session. |
 | `GET` | `/admin/api/v1/:realm/token-families` | List token families. |
@@ -477,6 +478,47 @@ require their configured reason and, when enabled, a valid
 | `GET` | `/admin/api/v1/:realm/audit/retention/plan` | Plan realm retention. |
 | `GET` | `/admin/api/v1/audit` | List global audit events. |
 | `GET` | `/admin/api/v1/:realm/audit` | List realm audit events. |
+
+### CIAM proofing snapshots
+
+The administrator must verify the evidence externally, bind it to the exact
+account in the path realm, and confirm every submitted value together at the
+moment of submission. qid does not check evidence or monitor its revocation.
+Do not copy editable profile fields or put proofed values in the audit reason.
+
+Example realm settings:
+
+```yaml
+protocols:
+  ciam:
+    identity_proofing: true
+    attestation:
+      trusted_admin_ids: [proofing-admin]
+      allowed_frameworks: [local]
+      allowed_claims: [given_name, family_name]
+```
+
+Lists default to empty and match exactly, without wildcards. Entries must be
+unique, nonblank, unpadded and free of control characters; `time` is reserved
+as a claim name. Both methods require an elevated directory administrator in
+scope under the usual mutation policy, with the **admin ID** (not subject)
+explicitly trusted. Neither method can target the elevation's source user.
+
+PUT requires `identity_proofing: true` and an `application/json` object like:
+
+```json
+{"trust_framework":"local","expires_at_epoch_seconds":1893456000,"claims":{"given_name":"Example"}}
+```
+
+All three fields are required; unknown fields and duplicate keys are rejected.
+Use an allowed framework and only allowed string claims, or `"claims": {}` for
+proofing alone. qid stamps verification with server time. Choose an exclusive
+future expiry in Unix seconds within the evidence validity period. PUT replaces
+the entire snapshot; it never merges claims. DELETE without a body revokes it,
+even when proofing is disabled or the snapshot is already absent. Revoke promptly
+if evidence becomes invalid; changing policy does not erase stored snapshots.
+Both operations commit with a user audit event and return `204` without proofed
+values. There is no admin readback or OIDC discovery or release of these snapshots.
 
 ## PEP, AuthZEN, Captive Portal
 

@@ -1683,6 +1683,7 @@ impl RealmConfig {
     fn validate(&self) -> QidResult<()> {
         self.client_callback_destinations.validate(&self.id)?;
         self.protocols.workload.validate(&self.id)?;
+        self.protocols.ciam.attestation.validate(&self.id)?;
         let network_aaa = &self.protocols.network_aaa;
         if network_aaa.radius {
             network_aaa

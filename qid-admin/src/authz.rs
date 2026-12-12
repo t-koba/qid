@@ -52,6 +52,10 @@ where
             delete(delete_user::<R>),
         )
         .route(
+            "/admin/api/v1/:realm/users/:user_id/attestation",
+            put(put_attestation::<R>).delete(revoke_attestation::<R>),
+        )
+        .route(
             "/admin/api/v1/:realm/sessions",
             get(list_sessions_handler::<R>),
         )

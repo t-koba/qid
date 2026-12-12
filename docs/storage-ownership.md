@@ -199,9 +199,9 @@ revoke (even if already absent) commit together with a fresh audit event from
 the trusted administrator caller. It must name a nonblank actor, the exact realm,
 `user` and account ID, and `ciam.attestation.put` or `ciam.attestation.revoke`
 respectively. Duplicate event IDs abort the write. Keep claims out of the audit.
-Scheduled
-`push-cleanup` reclaims expired snapshots in bounded expiry order. This is an
-internal repository contract, not a proofing endpoint or client capability.
+The [admin API](http-api.md#ciam-proofing-snapshots) supplies the snapshot and
+server clock; it does not grant disclosure. Scheduled `push-cleanup` reclaims
+expired snapshots in bounded expiry order.
 
 | write | owner key | identity key | mutable fields | same-owner collision | enforcement (file:line) |
 |---|---|---|---|---|---|

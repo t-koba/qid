@@ -22,11 +22,13 @@ pub struct Attestation {
     pub claims: BTreeMap<String, String>,
 }
 
+pub(crate) fn valid_name(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && !s.chars().any(char::is_control)
+}
+
 impl Attestation {
     /// Structural and temporal validity only; this does not authenticate evidence.
     pub fn validate_current(&self, now: u64) -> QidResult<()> {
-        let valid_name =
-            |s: &str| !s.is_empty() && s.trim() == s && !s.chars().any(char::is_control);
         if !valid_name(&self.realm_id)
             || !valid_name(&self.user_id)
             || !valid_name(&self.trust_framework)

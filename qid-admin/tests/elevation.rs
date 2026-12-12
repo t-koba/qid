@@ -743,3 +743,130 @@ async fn real_webauthn_login_can_obtain_elevation_but_weaker_login_cannot() {
         f.close().await;
     }
 }
+
+#[tokio::test]
+async fn ciam_attestation_requires_trusted_directory_admin_and_exact_account() {
+    for (enabled, trusted) in [(true, "operator"), (false, "admin"), (true, "admin")] {
+        let mut config = test_config();
+        let ciam = &mut config.realms[0].protocols.ciam;
+        ciam.identity_proofing = enabled;
+        ciam.attestation.trusted_admin_ids = vec![trusted.into()];
+        ciam.attestation.allowed_frameworks = vec!["local".into()];
+        ciam.attestation.allowed_claims = vec!["name".into()];
+        let f = Fixture::new(false, config, Some("tenant")).await;
+        let session = body(f.exchange(SOURCE).await).await;
+        let bearer = session["admin_session_id"].as_str().unwrap();
+        let send = |user: &str, data: Option<String>| {
+            let request = Request::builder()
+                .method(if data.is_some() { "PUT" } else { "DELETE" })
+                .uri(format!("/admin/api/v1/test/users/{user}/attestation"))
+                .header("content-type", "application/json")
+                .header("x-qid-admin-session-id", bearer)
+                .header("x-qid-admin-reason", "ticket-42")
+                .body(Body::from(data.unwrap_or_default()))
+                .unwrap();
+            let app = admin_routes(&f.state.paths).with_state(f.state.clone());
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                assert!(!String::from_utf8_lossy(&bytes).contains("private-value"));
+                status
+            }
+        };
+        let now = now_seconds();
+        let payload = json!({"trust_framework":"local", "expires_at_epoch_seconds":now+600,"claims":{"name":"private-value"}}).to_string();
+        let put = |data| send("ordinary", Some(data));
+        assert_eq!(put(payload.clone()).await, StatusCode::UNAUTHORIZED);
+        let mut admin = f.admin.clone();
+        admin.roles.push("directory.admin".into());
+        f.state.repo.upsert_admin(&admin).await.unwrap();
+        if !enabled || trusted != admin.id {
+            assert_eq!(put(payload.clone()).await, StatusCode::FORBIDDEN);
+            assert_eq!(
+                send("ordinary", None).await,
+                if enabled {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::NO_CONTENT
+                }
+            );
+        } else {
+            assert_eq!(
+                send("operator", Some(payload.clone())).await,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                send("foreign", Some(payload.clone())).await,
+                StatusCode::NOT_FOUND
+            );
+            for invalid in [
+                payload.replace("local", "Local"),
+                payload.replace("name", "email"),
+            ] {
+                assert_eq!(put(invalid).await, StatusCode::FORBIDDEN);
+            }
+            for invalid in [
+                payload.replace("\"name\":", "\"name\":\"duplicate\",\"name\":"),
+                payload.replace("\"claims\":", "\"verified_at_epoch_seconds\":1,\"claims\":"),
+                payload.replace(&(now + 600).to_string(), "0"),
+                payload.replace(&(now + 600).to_string(), "\"private-value\""),
+                payload.replace("\"private-value\"", "true"),
+            ] {
+                assert_eq!(put(invalid).await, StatusCode::BAD_REQUEST);
+            }
+            let realm = "test".into();
+            for empty in [false, true] {
+                let data = if empty {
+                    payload.replace("\"name\":\"private-value\"", "")
+                } else {
+                    payload.clone()
+                };
+                assert_eq!(put(data).await, StatusCode::NO_CONTENT);
+                let stored = f
+                    .state
+                    .repo
+                    .current_ciam_attestation(&realm, "ordinary", now_seconds())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(stored.verified_at_epoch_seconds >= now);
+                assert_eq!(stored.claims.is_empty(), empty);
+            }
+            assert_eq!(send("ordinary", None).await, StatusCode::NO_CONTENT);
+            assert!(
+                f.state
+                    .repo
+                    .current_ciam_attestation(&realm, "ordinary", now_seconds())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let events = f
+                .state
+                .repo
+                .list_audit_events(Some(&realm), 20)
+                .await
+                .unwrap();
+            assert!(
+                !serde_json::to_string(&events)
+                    .unwrap()
+                    .contains("private-value")
+            );
+            for (action, count) in [("ciam.attestation.put", 2), ("ciam.attestation.revoke", 1)] {
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| e.action == action
+                            && e.target_type == "user"
+                            && e.target_id == "ordinary")
+                        .count(),
+                    count
+                );
+            }
+        }
+        f.close().await;
+    }
+}

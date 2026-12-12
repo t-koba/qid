@@ -5966,3 +5966,22 @@ fn http_public_base_preserves_vct_and_gates_verifier_and_keeps_vc_formats() {
     let valid = verifier_enabled_config();
     valid.validate().unwrap();
 }
+
+#[test]
+fn ciam_attestation_policy_is_exact_and_default_closed() {
+    let mut config = minimal_config();
+    assert_eq!(
+        config.realms[0].protocols.ciam.attestation,
+        AttestationPolicy::default()
+    );
+    for (field, names) in [
+        ("trusted_admin_ids", vec!["admin", "admin"]),
+        ("allowed_frameworks", vec![" "]),
+        ("allowed_claims", vec!["time"]),
+        ("allowed_claims", vec!["name "]),
+    ] {
+        config.realms[0].protocols.ciam.attestation =
+            serde_json::from_value(serde_json::json!({(field): names})).unwrap();
+        assert!(config.validate().unwrap_err().to_string().contains(field));
+    }
+}

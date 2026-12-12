@@ -4,7 +4,7 @@ use qid_core::web::JsonObject;
 
 /// Core audit function.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn append_admin_audit<R: Repository>(
+pub(crate) fn admin_audit_event<R: Repository>(
     state: &SharedState<R>,
     headers: &HeaderMap,
     admin: &Admin,
@@ -14,8 +14,8 @@ pub(crate) async fn append_admin_audit<R: Repository>(
     target_type: &str,
     target_id: &str,
     metadata_json: serde_json::Value,
-) -> QidResult<()> {
-    let event = AuditEvent {
+) -> QidResult<AuditEvent> {
+    Ok(AuditEvent {
         id: Ulid::new().to_string(),
         realm_id,
         actor: admin.subject.clone(),
@@ -34,7 +34,32 @@ pub(crate) async fn append_admin_audit<R: Repository>(
         created_at: qid_core::util::now_seconds(),
         previous_hash: None,
         event_hash: None,
-    };
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn append_admin_audit<R: Repository>(
+    state: &SharedState<R>,
+    headers: &HeaderMap,
+    admin: &Admin,
+    elevation: &AdminElevation,
+    realm_id: Option<String>,
+    action: &str,
+    target_type: &str,
+    target_id: &str,
+    metadata_json: serde_json::Value,
+) -> QidResult<()> {
+    let event = admin_audit_event(
+        state,
+        headers,
+        admin,
+        elevation,
+        realm_id,
+        action,
+        target_type,
+        target_id,
+        metadata_json,
+    )?;
     match state.repo.append_audit_event(&event).await {
         Ok(()) => Ok(()),
         Err(e) => {

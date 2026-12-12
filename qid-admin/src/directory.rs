@@ -349,6 +349,113 @@ pub(crate) async fn update_user<R: Repository>(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PutAttestation {
+    trust_framework: String,
+    expires_at_epoch_seconds: u64,
+    claims: std::collections::BTreeMap<String, String>,
+}
+
+pub(crate) async fn put_attestation<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+    headers: HeaderMap,
+    Path(target): Path<(String, String)>,
+    body: Result<JsonObject<PutAttestation>, QidError>,
+) -> impl IntoResponse {
+    // Typed deserialization diagnostics can contain submitted values.
+    let Ok(JsonObject(request)) = body else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    mutate_attestation(state, headers, target, Some(request)).await
+}
+
+pub(crate) async fn revoke_attestation<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+    headers: HeaderMap,
+    Path(target): Path<(String, String)>,
+) -> impl IntoResponse {
+    mutate_attestation(state, headers, target, None).await
+}
+
+async fn mutate_attestation<R: Repository>(
+    state: Arc<SharedState<R>>,
+    headers: HeaderMap,
+    (realm, user_id): (String, String),
+    request: Option<PutAttestation>,
+) -> axum::response::Response {
+    let (admin, elevation) = admin_mutation!(state, &headers, Perm::DirectoryAdmin, Some(&realm));
+    let Some(config) = state.config.realms.iter().find(|r| r.id == realm) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let ciam = &config.protocols.ciam;
+    let policy = &ciam.attestation;
+    // Elevation binds subject to the live source session's user, not the admin ID.
+    if admin.subject == user_id
+        || !policy.trusted_admin_ids.contains(&admin.id)
+        || request.as_ref().is_some_and(|req| {
+            !ciam.identity_proofing
+                || !policy.allowed_frameworks.contains(&req.trust_framework)
+                || req
+                    .claims
+                    .keys()
+                    .any(|name| !policy.allowed_claims.contains(name))
+        })
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match state.repo.get_user_by_id(&user_id).await {
+        Ok(Some(user)) if user.realm_id == realm => (),
+        Ok(_) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => return qid_http::error_response(error),
+    }
+    let action = if request.is_some() {
+        "ciam.attestation.put"
+    } else {
+        "ciam.attestation.revoke"
+    };
+    let audit = match admin_audit_event(
+        &state,
+        &headers,
+        &admin,
+        &elevation,
+        Some(realm.clone()),
+        action,
+        "user",
+        &user_id,
+        serde_json::json!({}),
+    ) {
+        Ok(event) => event,
+        Err(error) => return qid_http::error_response(error),
+    };
+    let result = if let Some(req) = request {
+        let snapshot = qid_core::identity_assurance::Attestation {
+            realm_id: realm,
+            user_id,
+            trust_framework: req.trust_framework,
+            verified_at_epoch_seconds: audit.created_at,
+            expires_at_epoch_seconds: req.expires_at_epoch_seconds,
+            claims: req.claims,
+        };
+        state
+            .repo
+            .put_ciam_attestation(&snapshot, audit.created_at, &audit)
+            .await
+    } else {
+        state
+            .repo
+            .revoke_ciam_attestation(&RealmId(realm), &user_id, &audit)
+            .await
+    };
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(error) => {
+            StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+    .into_response()
+}
+
 pub(crate) async fn delete_user<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     Path((realm, user_id)): Path<(String, String)>,

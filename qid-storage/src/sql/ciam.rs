@@ -884,6 +884,7 @@ impl CiamRepository for SqlRepository {
                 "SELECT user_id, agent_id, public_key_jwk, created_at, expires_at, revoked_at FROM aauth_agent_enrollments WHERE realm_id = $1 AND person_server_issuer = $2 AND key_thumbprint IS NULL AND key_thumbprint_checked = 0 ORDER BY agent_id ASC LIMIT 1000",
             )
             .bind(realm.as_str()).bind(issuer).fetch_all(&self.pool).await.map_err(storage_to_qid_error)?;
+            let page_full = legacy.len() == 1000;
             let mut found = None;
             for (
                 legacy_user,
@@ -974,6 +975,21 @@ impl CiamRepository for SqlRepository {
                             });
                         }
                     }
+                }
+            }
+            if found.is_none() && page_full {
+                let more: Option<(i64,)> = sqlx::query_as(
+                    "SELECT 1 FROM aauth_agent_enrollments WHERE realm_id = $1 AND person_server_issuer = $2 AND key_thumbprint IS NULL AND key_thumbprint_checked = 0 LIMIT 1",
+                )
+                .bind(realm.as_str())
+                .bind(issuer)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(storage_to_qid_error)?;
+                if more.is_some() {
+                    return Err(QidError::Storage {
+                        message: "aauth enrollment thumbprint repair incomplete".into(),
+                    });
                 }
             }
             return Ok(found);
@@ -1828,6 +1844,51 @@ impl CiamRepository for SqlRepository {
 }
 
 impl SqlRepository {
+    pub(super) async fn backfill_aauth_enrollment_thumbprints(
+        &self,
+    ) -> Result<(), sqlx::migrate::MigrateError> {
+        loop {
+            let pending: Vec<(String, String, String, String)> = sqlx::query_as(
+                "SELECT realm_id, person_server_issuer, agent_id, public_key_jwk FROM aauth_agent_enrollments WHERE key_thumbprint IS NULL AND key_thumbprint_checked = 0 ORDER BY realm_id ASC, person_server_issuer ASC, agent_id ASC LIMIT 1000",
+            )
+            .fetch_all(&self.pool)
+            .await?;
+            let page_len = pending.len();
+            if page_len == 0 {
+                break;
+            }
+            for (realm_id, issuer, agent_id, public_key) in pending {
+                let computed = serde_json::from_str::<serde_json::Value>(&public_key)
+                    .ok()
+                    .and_then(|jwk| qid_core::aauth::jwk_thumbprint(&jwk));
+                if let Some(thumbprint) = computed {
+                    sqlx::query(
+                        "UPDATE aauth_agent_enrollments SET key_thumbprint = $1, key_thumbprint_checked = 1 WHERE realm_id = $2 AND person_server_issuer = $3 AND agent_id = $4 AND key_thumbprint IS NULL AND key_thumbprint_checked = 0",
+                    )
+                    .bind(thumbprint)
+                    .bind(realm_id)
+                    .bind(issuer)
+                    .bind(agent_id)
+                    .execute(&self.pool)
+                    .await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE aauth_agent_enrollments SET key_thumbprint_checked = 1 WHERE realm_id = $1 AND person_server_issuer = $2 AND agent_id = $3 AND key_thumbprint IS NULL AND key_thumbprint_checked = 0",
+                    )
+                    .bind(realm_id)
+                    .bind(issuer)
+                    .bind(agent_id)
+                    .execute(&self.pool)
+                    .await?;
+                }
+            }
+            if page_len < 1000 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn person_token_interaction_from_row(
         realm_id: String,

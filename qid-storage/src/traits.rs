@@ -1263,10 +1263,14 @@ pub trait CiamRepository: Send + Sync + 'static {
     /// `agent_id` wins so file and SQL backends agree. The caller decides
     /// usability.
     ///
-    /// SQL rows written before the thumbprint column existed carry NULL;
-    /// lookup repairs a bounded page of them (and pages past rows already
-    /// checked) by computing and persisting the thumbprint. The file
-    /// backend derives the same lookup on load.
+    /// SQL rows written before the thumbprint column existed carry NULL.
+    /// Startup migration backfills every pending row across all bindings,
+    /// so steady-state lookup never pages. Lookup still repairs one bounded
+    /// page of 1000 pending rows on a miss; when that page is full and more
+    /// pending rows remain for the binding it returns a transient storage
+    /// error (`aauth enrollment thumbprint repair incomplete`) instead of
+    /// `None`, and the caller retries after the backfill or the next repair
+    /// pass. The file backend derives the same lookup on load.
     async fn aauth_agent_enrollment_by_thumbprint(
         &self,
         realm: &qid_core::tenant::RealmId,

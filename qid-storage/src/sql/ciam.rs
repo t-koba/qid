@@ -1181,6 +1181,34 @@ impl CiamRepository for SqlRepository {
                 resource: "aauth person token interaction owner".into(),
             });
         }
+        // Serialize writers for the same interaction tuple on PostgreSQL: the
+        // READ COMMITTED insert-then-supersede sequence would otherwise let two
+        // concurrent same-tuple transactions both commit pending. The advisory
+        // lock is transaction-scoped, keyed by the length-prefixed tuple, so
+        // the second writer waits and then supersedes the first writer's
+        // committed row. SQLite writers already serialize (`BEGIN IMMEDIATE`).
+        if self.database_kind == SqlDatabaseKind::Postgres {
+            let lock_key = format!(
+                "{}:{}|{}:{}|{}:{}|{}:{}|{}:{}|{}:{}",
+                interaction.realm_id.len(),
+                interaction.realm_id,
+                interaction.person_server_issuer.len(),
+                interaction.person_server_issuer,
+                interaction.agent_id.len(),
+                interaction.agent_id,
+                interaction.agent_key_thumbprint.len(),
+                interaction.agent_key_thumbprint,
+                interaction.user_id.len(),
+                interaction.user_id,
+                interaction.resource.len(),
+                interaction.resource,
+            );
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(lock_key)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage_to_qid_error)?;
+        }
         let status = match interaction.status {
             PersonTokenInteractionStatus::Pending => "pending",
             PersonTokenInteractionStatus::Approved => "approved",

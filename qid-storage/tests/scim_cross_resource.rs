@@ -267,10 +267,28 @@ async fn exercise_cross_resource(repo: &AnyRepository, prefix: &str) {
     let mut other_user = user(&format!("{prefix}-u-x"), b, "user-x");
     other_user.external_id = Some(format!("{prefix}-external-user-x"));
     repo.create_scim_user(&other_user).await.unwrap();
-    repo.create_scim_group(&group(&format!("{prefix}-g-x"), b, "group-x"))
+    repo.create_scim_device(&device(&format!("{prefix}-d-x"), b))
         .await
         .unwrap();
-    repo.create_scim_device(&device(&format!("{prefix}-d-x"), b))
+    // An empty Group index contributes neither rows nor offset.
+    for offset in [0, 1] {
+        let (total, page) = repo
+            .query_scim_resources_page(
+                &realm_b,
+                ScimResourceSort::TypeThenId,
+                None,
+                offset,
+                usize::MAX,
+            )
+            .await
+            .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(
+            page.iter().map(kind_rank).collect::<Vec<_>>(),
+            [0, 2][offset..]
+        );
+    }
+    repo.create_scim_group(&group(&format!("{prefix}-g-x"), b, "group-x"))
         .await
         .unwrap();
     repo.create_scim_event_subscription(&subscription(&format!("{prefix}-s-x"), b))

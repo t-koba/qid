@@ -826,6 +826,21 @@ pub enum ScimResourceSort {
     IdDescending,
 }
 
+/// Intersect a TypeThenId page with each resource type in rank order.
+pub(crate) fn scim_type_windows(
+    counts: [usize; 4],
+    mut offset: usize,
+    mut limit: usize,
+) -> [std::ops::Range<usize>; 4] {
+    counts.map(|count| {
+        let start = count.min(offset);
+        offset -= start;
+        let take = (count - start).min(limit);
+        limit -= take;
+        start..start + take
+    })
+}
+
 impl ScimResourceSort {
     pub(crate) fn compare(
         self,

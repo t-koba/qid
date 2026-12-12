@@ -12,7 +12,7 @@ use crate::{
         caseless_equality_key, caseless_sort_key, complex_values, filter_keys, numeric_bounds,
         string_key, substring_keys, value_shape,
     },
-    traits::AuxScimRow,
+    traits::{AuxScimRow, scim_type_windows},
 };
 
 const SCIM_BACKFILL_BATCH_SIZE: usize = 128;
@@ -2190,89 +2190,34 @@ impl ScimRepository for SqlRepository {
             return Ok((total, page));
         }
         // Default order: page through resource types in rank order.
-        let [user_total, group_total, device_total, subscription_total] = counts;
+        use sqlx::FromRow;
         let id_collation = self.scim_id_collation();
         #[cfg(test)]
         scim_page_after_count_gate().await;
-        let mut remaining_offset = offset;
-        let mut remaining_limit = limit;
         let mut page = Vec::new();
-        if remaining_limit > 0 {
-            if remaining_offset < user_total {
-                let local_offset = remaining_offset;
-                remaining_offset = 0;
-                let local_limit = (user_total - local_offset).min(remaining_limit);
-                let rows: Vec<ScimUserRow> = sqlx::query_as(AssertSqlSafe(format!(
-                        "SELECT * FROM scim_users WHERE realm_id = $1 ORDER BY id COLLATE {id_collation} ASC LIMIT $2 OFFSET $3"
-                    )))
-                    .bind(realm)
-                    .bind(page_bound(local_limit))
-                    .bind(page_bound(local_offset))
-                    .fetch_all(&mut *tx)
-                    .await
-                    .map_err(storage_to_qid_error)?;
-                remaining_limit -= local_limit;
-                page.extend(rows.into_iter().map(|row| ScimResource::User(row.into())));
-            } else {
-                remaining_offset -= user_total;
+        for ((table, rank), window) in RESOURCE_SOURCES
+            .into_iter()
+            .zip(scim_type_windows(counts, offset, limit))
+        {
+            if window.is_empty() {
+                continue;
             }
-        }
-        if remaining_limit > 0 {
-            if remaining_offset < group_total {
-                let local_offset = remaining_offset;
-                remaining_offset = 0;
-                let local_limit = (group_total - local_offset).min(remaining_limit);
-                let rows: Vec<ScimGroupRow> = sqlx::query_as(AssertSqlSafe(format!(
-                        "SELECT * FROM scim_groups WHERE realm_id = $1 ORDER BY id COLLATE {id_collation} ASC LIMIT $2 OFFSET $3"
-                    )))
-                    .bind(realm)
-                    .bind(page_bound(local_limit))
-                    .bind(page_bound(local_offset))
-                    .fetch_all(&mut *tx)
-                    .await
-                    .map_err(storage_to_qid_error)?;
-                remaining_limit -= local_limit;
-                page.extend(rows.into_iter().map(|row| ScimResource::Group(row.into())));
-            } else {
-                remaining_offset -= group_total;
-            }
-        }
-        if remaining_limit > 0 {
-            if remaining_offset < device_total {
-                let local_offset = remaining_offset;
-                remaining_offset = 0;
-                let local_limit = (device_total - local_offset).min(remaining_limit);
-                let rows: Vec<ScimDeviceRow> = sqlx::query_as(AssertSqlSafe(format!(
-                        "SELECT * FROM scim_devices WHERE realm_id = $1 ORDER BY id COLLATE {id_collation} ASC LIMIT $2 OFFSET $3"
-                    )))
-                    .bind(realm)
-                    .bind(page_bound(local_limit))
-                    .bind(page_bound(local_offset))
-                    .fetch_all(&mut *tx)
-                    .await
-                    .map_err(storage_to_qid_error)?;
-                remaining_limit -= local_limit;
-                page.extend(rows.into_iter().map(|row| ScimResource::Device(row.into())));
-            } else {
-                remaining_offset -= device_total;
-            }
-        }
-        if remaining_limit > 0 && remaining_offset < subscription_total {
-            let local_offset = remaining_offset;
-            let local_limit = (subscription_total - local_offset).min(remaining_limit);
-            let rows: Vec<ScimEventSubscriptionRow> = sqlx::query_as(AssertSqlSafe(format!(
-                    "SELECT * FROM scim_event_subscriptions WHERE realm_id = $1 ORDER BY id COLLATE {id_collation} ASC LIMIT $2 OFFSET $3"
-                )))
-                .bind(realm)
-                .bind(page_bound(local_limit))
-                .bind(page_bound(local_offset))
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?;
-            page.extend(
-                rows.into_iter()
-                    .map(|row| ScimResource::EventSubscription(row.into())),
-            );
+            let rows = sqlx::query(AssertSqlSafe(format!(
+                "SELECT * FROM {table} WHERE realm_id = $1 ORDER BY id COLLATE {id_collation} ASC LIMIT $2 OFFSET $3"
+            )))
+            .bind(realm)
+            .bind(page_bound(window.len()))
+            .bind(page_bound(window.start))
+            .try_map(|row| Ok(match rank {
+                0 => ScimResource::User(ScimUserRow::from_row(&row)?.into()),
+                1 => ScimResource::Group(ScimGroupRow::from_row(&row)?.into()),
+                2 => ScimResource::Device(ScimDeviceRow::from_row(&row)?.into()),
+                _ => ScimResource::EventSubscription(ScimEventSubscriptionRow::from_row(&row)?.into()),
+            }))
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(storage_to_qid_error)?;
+            page.extend(rows);
         }
         tx.commit().await.map_err(storage_to_qid_error)?;
         Ok((total, page))

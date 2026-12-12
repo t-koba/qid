@@ -10,7 +10,7 @@ use crate::{
     ScimResourceCursor, ScimResourceFilter, ScimResourceSort, ScimUserAttribute, ScimUserFilter,
     ScimUserSort,
     scim_filter::{caseless_equality_key, caseless_sort_key, complex_values, matches_caseless},
-    traits::AuxScimRow,
+    traits::{AuxScimRow, scim_type_windows},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1236,92 +1236,9 @@ impl ScimRepository for FileRepository {
                 .collect();
             return Ok((total, page));
         }
-        if sort != ScimResourceSort::TypeThenId {
-            return Ok(global_resource_page(
-                &store, realm, sort, offset, None, limit,
-            ));
-        }
-        let user_total = store.scim_users.id_page(realm, 0, 0).0;
-        let group_total = store.scim_groups.id_page(realm, 0, 0).0;
-        let device_total = store.scim_devices.page(realm, 0, 0).0;
-        let subscription_total = store.scim_event_subscriptions.page(realm, 0, 0).0;
-        let total = user_total
-            .saturating_add(group_total)
-            .saturating_add(device_total)
-            .saturating_add(subscription_total);
-        if limit == 0 || offset >= total {
-            return Ok((total, Vec::new()));
-        }
-        let mut remaining_offset = offset;
-        let mut remaining_limit = limit;
-        let mut page = Vec::new();
-        if remaining_limit > 0 {
-            if remaining_offset < user_total {
-                let local_offset = remaining_offset;
-                remaining_offset = 0;
-                let local_limit = (user_total - local_offset).min(remaining_limit);
-                page.extend(
-                    store
-                        .scim_users
-                        .id_page(realm, local_offset, local_limit)
-                        .1
-                        .into_iter()
-                        .map(ScimResource::User),
-                );
-                remaining_limit -= local_limit;
-            } else {
-                remaining_offset -= user_total;
-            }
-        }
-        if remaining_limit > 0 {
-            if remaining_offset < group_total {
-                let local_offset = remaining_offset;
-                remaining_offset = 0;
-                let local_limit = (group_total - local_offset).min(remaining_limit);
-                page.extend(
-                    store
-                        .scim_groups
-                        .id_page(realm, local_offset, local_limit)
-                        .1
-                        .into_iter()
-                        .map(ScimResource::Group),
-                );
-                remaining_limit -= local_limit;
-            } else {
-                remaining_offset -= group_total;
-            }
-        }
-        if remaining_limit > 0 {
-            if remaining_offset < device_total {
-                let local_offset = remaining_offset;
-                remaining_offset = 0;
-                let local_limit = (device_total - local_offset).min(remaining_limit);
-                page.extend(
-                    store
-                        .scim_devices
-                        .page(realm, local_offset, local_limit)
-                        .1
-                        .into_iter()
-                        .map(ScimResource::Device),
-                );
-                remaining_limit -= local_limit;
-            } else {
-                remaining_offset -= device_total;
-            }
-        }
-        if remaining_limit > 0 && remaining_offset < subscription_total {
-            let local_offset = remaining_offset;
-            let local_limit = (subscription_total - local_offset).min(remaining_limit);
-            page.extend(
-                store
-                    .scim_event_subscriptions
-                    .page(realm, local_offset, local_limit)
-                    .1
-                    .into_iter()
-                    .map(ScimResource::EventSubscription),
-            );
-        }
-        Ok((total, page))
+        Ok(global_resource_page(
+            &store, realm, sort, offset, None, limit,
+        ))
     }
 
     async fn query_scim_resources_page_after(
@@ -1413,6 +1330,27 @@ fn global_resource_page(
         store.scim_devices.by_realm.get(realm),
         store.scim_event_subscriptions.by_realm.get(realm),
     ];
+    if sort == ScimResourceSort::TypeThenId && after.is_none() {
+        let counts = ids.map(|set| set.map_or(0, BTreeSet::len));
+        let mut page = Vec::new();
+        for (rank, window) in scim_type_windows(counts, offset, limit)
+            .into_iter()
+            .enumerate()
+        {
+            if window.is_empty() {
+                continue;
+            }
+            page.extend(
+                ids[rank]
+                    .into_iter()
+                    .flatten()
+                    .skip(window.start)
+                    .take(window.len())
+                    .filter_map(|id| resource_from_key(store, rank as u8, id)),
+            );
+        }
+        return (counts.into_iter().fold(0, usize::saturating_add), page);
+    }
     indexed_resource_page(store, ids, sort, offset, after, limit)
 }
 

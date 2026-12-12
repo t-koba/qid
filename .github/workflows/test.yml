@@ -385,7 +385,9 @@ jobs:
           path: ${{ runner.temp }}/qid-gradle-distro
           key: qid-gradle-distro-${{ runner.os }}-${{ env.GRADLE_VERSION }}
       - name: Build the pinned EUDI wallet harness
-        run: "$RUNNER_TEMP/qid-gradle-distro/gradle-${GRADLE_VERSION}/bin/gradle" -p qid-vc/tests/eudi-wallet walletJar --no-daemon
+        run: |
+          "$RUNNER_TEMP/qid-gradle-distro/gradle-${GRADLE_VERSION}/bin/gradle" \
+            -p qid-vc/tests/eudi-wallet walletJar --no-daemon
       - name: Check exact EUDI wallet test selection
         env:
           RUSTFLAGS: "-D warnings"

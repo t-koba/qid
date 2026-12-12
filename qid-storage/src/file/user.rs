@@ -169,12 +169,16 @@ impl Store {
             .map(|session| session.id.clone())
             .collect();
         self.authorization_codes.retain(|_, code| {
-            !users.contains(&code.user_id)
+            let keep = !users.contains(&code.user_id)
                 && !in_realm(&code.realm_id)
                 && !code
                     .session_id
                     .as_ref()
-                    .is_some_and(|sid| sessions.contains(sid))
+                    .is_some_and(|sid| sessions.contains(sid));
+            if !keep {
+                self.selectors.clear_code(code);
+            }
+            keep
         });
         let families: std::collections::HashSet<_> = self
             .token_families
@@ -197,7 +201,11 @@ impl Store {
                     .as_ref()
                     .is_some_and(|fid| families.contains(fid))
         });
-        self.token_families.retain(|fid, _| !families.contains(fid));
+        for fid in families {
+            if let Some(mut family) = self.token_families.remove(&fid) {
+                self.selectors.clear_family(&mut family);
+            }
+        }
         self.sessions.retain(|sid, _| !sessions.contains(sid));
         self.webauthn_credentials
             .retain(|user, _| !users.contains(user));

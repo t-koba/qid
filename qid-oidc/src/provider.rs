@@ -1283,6 +1283,8 @@ async fn issue_authorization_code<R: Repository>(
         .unwrap_or(600);
 
     let auth_code = AuthorizationCode {
+        id_token_verified_claims: None,
+        userinfo_verified_claims: None,
         code_hash,
         client_id: client.client_id.clone(),
         user_id: auth_result.user.id.clone(),

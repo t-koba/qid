@@ -472,6 +472,8 @@ async fn create_user_with_code(
     state
         .repo
         .create_authorization_code(&AuthorizationCode {
+            id_token_verified_claims: None,
+            userinfo_verified_claims: None,
             code_hash: util::sha256_base64url(code),
             client_id: "test-client".to_string(),
             user_id: user_id.to_string(),
@@ -3759,6 +3761,8 @@ async fn revocation_can_revoke_refresh_token_family() {
     let code = "refresh-revoke-code-123";
     let code_verifier = "d1c2b3a4e5f60718293a4b5c6d7e8f9012345678abc";
     let auth_code = AuthorizationCode {
+        id_token_verified_claims: None,
+        userinfo_verified_claims: None,
         code_hash: util::sha256_base64url(code),
         client_id: "test-client".to_string(),
         user_id: "revocation-user".to_string(),
@@ -4069,6 +4073,8 @@ async fn authorization_code_grant_succeeds() {
     let code_challenge = util::sha256_base64url(code_verifier);
 
     let auth_code = AuthorizationCode {
+        id_token_verified_claims: None,
+        userinfo_verified_claims: None,
         code_hash,
         client_id: "test-client".to_string(),
         user_id: "test-user".to_string(),
@@ -4197,6 +4203,8 @@ async fn authorization_code_grant_wrong_verifier_fails() {
     let code_challenge = util::sha256_base64url(correct_verifier);
 
     let auth_code = AuthorizationCode {
+        id_token_verified_claims: None,
+        userinfo_verified_claims: None,
         code_hash: code_hash.clone(),
         client_id: "test-client".to_string(),
         user_id: "test-user-2".to_string(),
@@ -6573,6 +6581,8 @@ async fn authorization_code_used_twice_fails() {
     let challenge = util::sha256_base64url(verifier);
 
     let auth_code = AuthorizationCode {
+        id_token_verified_claims: None,
+        userinfo_verified_claims: None,
         code_hash: code_hash.clone(),
         client_id: "test-client".to_string(),
         user_id: "test-user-replay".to_string(),
@@ -6635,6 +6645,8 @@ async fn authorization_code_expired_fails() {
     let challenge = util::sha256_base64url(verifier);
 
     let auth_code = AuthorizationCode {
+        id_token_verified_claims: None,
+        userinfo_verified_claims: None,
         code_hash,
         client_id: "test-client".to_string(),
         user_id: "user-expired".to_string(),
@@ -9415,6 +9427,8 @@ async fn redeem_pairwise_code(
     state
         .repo
         .create_authorization_code(&AuthorizationCode {
+            id_token_verified_claims: None,
+            userinfo_verified_claims: None,
             code_hash: util::sha256_base64url(&code),
             client_id: client_id.into(),
             user_id: PAIRWISE_USER.into(),

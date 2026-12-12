@@ -162,6 +162,7 @@ delegate!(SessionRepository {
 });
 
 delegate!(TokenRepository {
+    cleanup_expired_verified_claims_selectors(&self, now:u64, limit:u32) -> QidResult<u64>;
     create_authorization_code(&self, code: &qid_core::models::AuthorizationCode) -> QidResult<()>;
     get_authorization_code(&self, code_hash: &str) -> QidResult<Option<qid_core::models::AuthorizationCode>>;
     mark_authorization_code_used(&self, code: &qid_core::models::AuthorizationCode) -> QidResult<()>;

@@ -196,6 +196,8 @@ impl Store {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Store {
+    #[serde(skip)]
+    selectors: token::SelectorExpiry,
     #[serde(default)]
     saml_persistent_name_ids: HashMap<String, SamlPersistentNameIdBinding>,
     #[serde(default)]
@@ -419,6 +421,7 @@ impl FileRepository {
             }
         };
         store.dcr_rebuild_index();
+        store.index_selectors()?;
         // A missing realm remains inaccessible until create_realm purges its
         // orphaned users. Missing users, in contrast, could allow ID reuse.
         for (user, a) in &store.ciam_attestations {

@@ -37,7 +37,7 @@ pub use iga::{
 pub use oauth::{
     AccessToken, AuthorizationCode, BackchannelAuthenticationGrant, Device,
     DeviceAuthorizationGrant, ParRequest, ServiceAccount, Session, TokenFamily, TokenFormat,
-    TotpCredential, VcCredentialStatusRecord, WebAuthnCredential,
+    TotpCredential, VcCredentialStatusRecord, VerifiedClaimsSelector, WebAuthnCredential,
     default_device_poll_interval_seconds,
 };
 pub use oidc_continuation::{OIDC_CONTINUATION_CONTEXT_MAX_BYTES, OidcAuthorizationContinuation};

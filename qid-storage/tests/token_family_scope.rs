@@ -32,6 +32,9 @@ async fn assert_scope(repo: &impl Repository) {
     .await
     .unwrap();
     let mut expected = TokenFamily {
+        userinfo_verified_claims: Some(
+            serde_json::from_str(r#"{"claims":{"private_info":null}}"#).unwrap(),
+        ),
         id: "family-b".into(),
         user_id: "user-b".into(),
         client_id: "client-b".into(),
@@ -51,10 +54,14 @@ async fn assert_scope(repo: &impl Repository) {
         pairwise_subject: Some("pairwise-user-a".into()),
         revoked: false,
     };
+    assert!(!format!("{expected:?}").contains("private_info"));
+    let mut unbounded = expected.clone();
+    unbounded.refresh_expires_at = None;
+    assert!(repo.create_token_family(&unbounded).await.is_err());
     repo.create_token_family(&expected).await.unwrap();
     let mut duplicate = expected.clone();
     duplicate.current_refresh_hash = "other".into();
-    duplicate.revoked = true;
+    duplicate.refresh_expires_at = Some(400);
     assert!(matches!(
         repo.create_token_family(&duplicate).await,
         Err(QidError::Storage { .. })
@@ -75,6 +82,12 @@ async fn assert_scope(repo: &impl Repository) {
         .unwrap();
     expected.current_refresh_hash = "rotated".into();
     expected.refresh_expires_at = Some(300);
+    assert_eq!(
+        repo.cleanup_expired_verified_claims_selectors(200, 1)
+            .await
+            .unwrap(),
+        0
+    );
     assert_row(repo, &expected).await;
     // A valid but wrong realm cannot change any field of the incumbent.
     repo.revoke_token_family(&expected.id, "a").await.unwrap();
@@ -84,7 +97,23 @@ async fn assert_scope(repo: &impl Repository) {
         assert_row(repo, &expected).await;
     }
     repo.revoke_token_family(&expected.id, "b").await.unwrap();
+    let mut expired = expected.clone();
     expected.revoked = true;
+    expected.userinfo_verified_claims = None;
+    for id in ["expired-a", "expired-b"] {
+        expired.id = id.into();
+        repo.create_token_family(&expired).await.unwrap();
+    }
+    for count in [1, 1, 0] {
+        assert_eq!(
+            repo.cleanup_expired_verified_claims_selectors(300, 1)
+                .await
+                .unwrap(),
+            count
+        );
+    }
+    expired.userinfo_verified_claims = None;
+    assert_row(repo, &expired).await;
     assert_rotation_misses(repo, &expected).await;
     assert!(matches!(
         repo.update_token_family_refresh_hash(&expected.id, "b", "rotated", "next", 400)

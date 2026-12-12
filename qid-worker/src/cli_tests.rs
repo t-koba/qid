@@ -78,6 +78,7 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
     let result = run(args).await.unwrap();
     assert_eq!(result["command"], "push_cleanup");
     assert_eq!(result["deleted"], 3);
+    assert_eq!(result["selector_rows_cleared"], 0);
     assert_eq!(result["ciam_attestations_deleted"], 1);
     assert_eq!(result["admin_elevations_deleted"], 1);
     assert_eq!(result["dcr_iat_uses_deleted"], 1);

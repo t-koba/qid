@@ -89,6 +89,8 @@ async fn authorization_code_grant_observes_validated_owner_and_rejects_stale_wri
         let code = "auth-code-value";
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let mut expected = AuthorizationCode {
+id_token_verified_claims: None,
+userinfo_verified_claims: None,
             code_hash: util::sha256_base64url(code),
             client_id: client.client_id.clone(),
             user_id: user.id.clone(),
@@ -187,6 +189,8 @@ async fn failed_verifier_spends_the_authorization_code() {
     let code = "pkce-spend-code";
     let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     let auth_code = AuthorizationCode {
+id_token_verified_claims: None,
+userinfo_verified_claims: None,
         code_hash: util::sha256_base64url(code),
         client_id: client.client_id.clone(),
         user_id: user.id.clone(),
@@ -290,6 +294,8 @@ async fn cimd_rejects_stale_grants_and_registration_transitions() {
     let now = util::now_seconds();
     let code = format!("{}test", client_metadata::CODE_PREFIX);
     let mut grant = AuthorizationCode {
+id_token_verified_claims: None,
+userinfo_verified_claims: None,
         code_hash: util::sha256_base64url(&code),
         client_id: ID.into(),
         user_id: user.id,

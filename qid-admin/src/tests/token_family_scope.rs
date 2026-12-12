@@ -99,6 +99,7 @@ async fn revoke_route_passes_validated_realm_to_storage() {
     }
     for (id, realm) in [("target", "target-realm"), ("foreign", "foreign-realm")] {
         repo.create_token_family(&TokenFamily {
+            userinfo_verified_claims: None,
             id: id.into(),
             realm_id: realm.into(),
             client_id: "client".into(),

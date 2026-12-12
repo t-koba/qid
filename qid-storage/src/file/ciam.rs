@@ -814,7 +814,11 @@ impl CiamRepository for FileRepository {
 }
 
 impl FileRepository {
-    async fn write_locked_store(&self, save_guard: &impl Sync, store: &Store) -> QidResult<()> {
+    pub(super) async fn write_locked_store(
+        &self,
+        save_guard: &impl Sync,
+        store: &Store,
+    ) -> QidResult<()> {
         self.persist_unless_cancelled(save_guard, store, || false)
             .await
     }

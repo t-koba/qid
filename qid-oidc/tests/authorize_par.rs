@@ -3095,6 +3095,8 @@ async fn issue_pairwise_userinfo_tokens(
     state
         .repo
         .create_authorization_code(&AuthorizationCode {
+            id_token_verified_claims: None,
+            userinfo_verified_claims: None,
             code_hash: util::sha256_base64url(&code),
             client_id: client.client_id.clone(),
             user_id: "par-user".to_string(),

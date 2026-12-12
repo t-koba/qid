@@ -3,6 +3,16 @@ use async_trait::async_trait;
 
 use super::*;
 
+fn encode_selector(value: &Option<VerifiedClaimsSelector>) -> QidResult<Option<String>> {
+    value
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| QidError::Storage {
+            message: "invalid verified claims selector".into(),
+        })
+}
+
 async fn owned_code(db: &SqlRepository, code: &AuthorizationCode) -> QidResult<AuthorizationCode> {
     db.get_authorization_code(&code.code_hash)
         .await?
@@ -14,9 +24,33 @@ async fn owned_code(db: &SqlRepository, code: &AuthorizationCode) -> QidResult<A
 
 #[async_trait]
 impl TokenRepository for SqlRepository {
+    async fn cleanup_expired_verified_claims_selectors(
+        &self,
+        now: u64,
+        limit: u32,
+    ) -> QidResult<u64> {
+        crate::oidc_continuation::validate_cleanup(now, limit)?;
+        let mut cleared = 0;
+        for statement in [
+            "UPDATE authorization_codes SET id_token_verified_claims = NULL, userinfo_verified_claims = NULL
+             WHERE code_hash IN (SELECT code_hash FROM authorization_codes
+             WHERE (id_token_verified_claims IS NOT NULL OR userinfo_verified_claims IS NOT NULL)
+             AND expires_at <= $1 ORDER BY expires_at, code_hash LIMIT $2)
+             AND expires_at <= $1 AND (id_token_verified_claims IS NOT NULL OR userinfo_verified_claims IS NOT NULL)",
+            "UPDATE token_families SET userinfo_verified_claims = NULL
+             WHERE id IN (SELECT id FROM token_families WHERE userinfo_verified_claims IS NOT NULL
+             AND refresh_expires_at <= $1 ORDER BY refresh_expires_at, id LIMIT $2)
+             AND refresh_expires_at <= $1 AND userinfo_verified_claims IS NOT NULL",
+        ] {
+            cleared += sqlx::query(statement).bind(now as i64).bind(i64::from(limit)).execute(&self.pool).await.map_err(storage_to_qid_error)?.rows_affected();
+        }
+        Ok(cleared)
+    }
+
     async fn create_authorization_code(&self, code: &AuthorizationCode) -> QidResult<()> {
+        crate::domain::validate_code_selectors(code)?;
         sqlx::query(
-            "INSERT INTO authorization_codes (code_hash, client_id, user_id, realm_id, redirect_uri, state, nonce, auth_time, acr, amr, code_challenge, code_challenge_method, scopes, resource, authorization_details, expires_at, used, created_at, session_id, dpop_jkt) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",
+            "INSERT INTO authorization_codes (code_hash, client_id, user_id, realm_id, redirect_uri, state, nonce, auth_time, acr, amr, code_challenge, code_challenge_method, scopes, resource, authorization_details, expires_at, used, created_at, session_id, dpop_jkt, id_token_verified_claims, userinfo_verified_claims) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)",
         )
         .bind(&code.code_hash)
         .bind(&code.client_id)
@@ -38,6 +72,8 @@ impl TokenRepository for SqlRepository {
         .bind(code.created_at as i64)
         .bind(&code.session_id)
         .bind(&code.dpop_jkt)
+        .bind(encode_selector(&code.id_token_verified_claims)?)
+        .bind(encode_selector(&code.userinfo_verified_claims)?)
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
@@ -54,14 +90,14 @@ impl TokenRepository for SqlRepository {
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(storage_to_qid_error)?;
-        Ok(row.map(Into::into))
+        row.map(TryInto::try_into).transpose()
     }
 
     async fn mark_authorization_code_used(&self, code: &AuthorizationCode) -> QidResult<()> {
         let stored = owned_code(self, code).await?;
         crate::domain::validate_authz_code_reuse(&stored)?;
         let result =
-            sqlx::query("UPDATE authorization_codes SET used = 1 WHERE code_hash = $1 AND realm_id = $2 AND client_id = $3 AND user_id = $4 AND used = 0")
+            sqlx::query("UPDATE authorization_codes SET used = 1, id_token_verified_claims = NULL, userinfo_verified_claims = NULL WHERE code_hash = $1 AND realm_id = $2 AND client_id = $3 AND user_id = $4 AND used = 0")
                 .bind(&code.code_hash).bind(&code.realm_id)
                 .bind(&code.client_id).bind(&code.user_id)
                 .execute(&self.pool)
@@ -77,8 +113,9 @@ impl TokenRepository for SqlRepository {
     }
 
     async fn create_token_family(&self, family: &TokenFamily) -> QidResult<()> {
+        crate::domain::validate_family_selector(family)?;
         sqlx::query(
-            "INSERT INTO token_families (id, user_id, client_id, realm_id, current_refresh_hash, scopes, auth_time, acr, amr, audience, resource, authorization_details, sender_constraint, issued_at, refresh_expires_at, session_id, pairwise_subject, revoked) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+            "INSERT INTO token_families (id, user_id, client_id, realm_id, current_refresh_hash, scopes, auth_time, acr, amr, audience, resource, authorization_details, sender_constraint, issued_at, refresh_expires_at, session_id, pairwise_subject, revoked, userinfo_verified_claims) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
         )
         .bind(&family.id)
         .bind(&family.user_id)
@@ -103,6 +140,7 @@ impl TokenRepository for SqlRepository {
         .bind(&family.session_id)
         .bind(&family.pairwise_subject)
         .bind(family.revoked as i64)
+        .bind(encode_selector(&family.userinfo_verified_claims)?)
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
@@ -116,7 +154,7 @@ impl TokenRepository for SqlRepository {
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(storage_to_qid_error)?;
-        Ok(row.map(Into::into))
+        row.map(TryInto::try_into).transpose()
     }
 
     async fn update_token_family_refresh_hash(
@@ -127,11 +165,12 @@ impl TokenRepository for SqlRepository {
         refresh_hash: &str,
         refresh_expires_at: u64,
     ) -> QidResult<()> {
+        let deadline = crate::domain::refresh_deadline(refresh_expires_at)?;
         let result = sqlx::query(
             "UPDATE token_families SET current_refresh_hash = $1, refresh_expires_at = $2 WHERE id = $3 AND realm_id = $5 AND current_refresh_hash = $4 AND revoked = 0 AND $1 <> $4",
         )
         .bind(refresh_hash)
-        .bind(refresh_expires_at as i64)
+        .bind(deadline)
         .bind(id)
         .bind(expected_refresh_hash)
         .bind(realm_id)
@@ -157,7 +196,7 @@ impl TokenRepository for SqlRepository {
     }
 
     async fn revoke_token_family(&self, id: &str, realm_id: &str) -> QidResult<()> {
-        sqlx::query("UPDATE token_families SET revoked = 1 WHERE id = $1 AND realm_id = $2")
+        sqlx::query("UPDATE token_families SET revoked = 1, userinfo_verified_claims = NULL WHERE id = $1 AND realm_id = $2")
             .bind(id)
             .bind(realm_id)
             .execute(&self.pool)
@@ -198,7 +237,7 @@ impl TokenRepository for SqlRepository {
             .fetch_all(&self.pool)
             .await
             .map_err(storage_to_qid_error)?;
-        Ok(rows.into_iter().map(Into::into).collect())
+        rows.into_iter().map(TryInto::try_into).collect()
     }
 
     async fn create_access_token(&self, token: &AccessToken) -> QidResult<()> {

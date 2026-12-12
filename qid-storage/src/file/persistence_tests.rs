@@ -163,6 +163,7 @@ impl Drop for TestFile {
 
 fn family(id: &str, hash: &str, deadline: Option<u64>) -> TokenFamily {
     TokenFamily {
+        userinfo_verified_claims: None,
         id: id.to_string(),
         user_id: "user".to_string(),
         client_id: "client".to_string(),
@@ -380,6 +381,71 @@ async fn failed_rotation_cannot_leak_into_another_save() {
             .unwrap()
             .unwrap()
             .revoked
+    );
+}
+
+#[tokio::test]
+async fn selector_expiry_survives_reopen_rotation_and_cleanup_failure() {
+    let (file, repo) = TestFile::new().await;
+    let mut grant = family("selected", "old", Some(200));
+    grant.userinfo_verified_claims = Some(serde_json::from_str("{}").unwrap());
+    repo.create_token_family(&grant).await.unwrap();
+    drop(repo);
+    let repo = file.reopen().await;
+    let tmp = file.0.with_added_extension("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    assert!(
+        repo.update_token_family_refresh_hash("selected", "test", "old", "next", 300)
+            .await
+            .is_err()
+    );
+    assert!(
+        repo.cleanup_expired_verified_claims_selectors(200, 1)
+            .await
+            .is_err()
+    );
+    assert!(
+        repo.get_token_family("selected")
+            .await
+            .unwrap()
+            .unwrap()
+            .userinfo_verified_claims
+            .is_some()
+    );
+    std::fs::remove_dir(tmp).unwrap();
+    assert_eq!(
+        repo.cleanup_expired_verified_claims_selectors(200, 1)
+            .await
+            .unwrap(),
+        1
+    );
+    drop(repo);
+    let repo = file.reopen().await;
+    assert!(
+        repo.get_token_family("selected")
+            .await
+            .unwrap()
+            .unwrap()
+            .userinfo_verified_claims
+            .is_none()
+    );
+    // A deleted family must not leave an expiry for a subsequent use of its key.
+    grant.id = "reused".into();
+    repo.create_token_family(&grant).await.unwrap();
+    repo.delete_user(&grant.user_id, None).await.unwrap();
+    grant.refresh_expires_at = Some(300);
+    repo.create_token_family(&grant).await.unwrap();
+    assert_eq!(
+        repo.cleanup_expired_verified_claims_selectors(200, 1)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        repo.cleanup_expired_verified_claims_selectors(300, 1)
+            .await
+            .unwrap(),
+        1
     );
 }
 

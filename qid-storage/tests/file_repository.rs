@@ -120,6 +120,8 @@ async fn file_authorization_code_single_use() {
     let repo = setup().await;
     let now = qid_core::util::now_seconds();
     let code = AuthorizationCode {
+        id_token_verified_claims: None,
+        userinfo_verified_claims: None,
         code_hash: "code-hash-1".to_string(),
         client_id: "client-1".to_string(),
         user_id: "user-1".to_string(),
@@ -155,6 +157,7 @@ async fn file_authorization_code_single_use() {
 
 fn test_family(id: &str, hash: &str, issued_at: u64, deadline: Option<u64>) -> TokenFamily {
     TokenFamily {
+        userinfo_verified_claims: None,
         id: id.to_string(),
         user_id: "user-1".to_string(),
         client_id: "client-1".to_string(),

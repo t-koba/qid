@@ -921,6 +921,7 @@ mod tests {
         deadline: Option<u64>,
     ) -> TokenFamily {
         TokenFamily {
+            userinfo_verified_claims: None,
             id: id.to_string(),
             user_id: user_id.to_string(),
             client_id: client_id.to_string(),
@@ -1049,6 +1050,8 @@ mod tests {
         let code_hash = "concurrent-double-spend-hash";
         let now = util::now_seconds();
         let auth_code = AuthorizationCode {
+            id_token_verified_claims: None,
+            userinfo_verified_claims: None,
             code_hash: code_hash.to_string(),
             client_id: "client-id".to_string(),
             user_id: "user-id".to_string(),
@@ -1825,6 +1828,8 @@ mod tests {
         seed_linked_session(&repo, "code-sess", &user.id, now + 3600).await;
         let code = "code-sess-code-1";
         repo.create_authorization_code(&AuthorizationCode {
+            id_token_verified_claims: None,
+            userinfo_verified_claims: None,
             code_hash: util::sha256_base64url(code),
             client_id: "code-sess-client".to_string(),
             user_id: user.id.clone(),
@@ -1897,6 +1902,8 @@ mod tests {
         repo.create_user(&user).await.unwrap();
         let code = "cap-code-1";
         repo.create_authorization_code(&AuthorizationCode {
+            id_token_verified_claims: None,
+            userinfo_verified_claims: None,
             code_hash: util::sha256_base64url(code),
             client_id: "cap-client".to_string(),
             user_id: user.id.clone(),

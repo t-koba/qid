@@ -132,6 +132,8 @@ impl From<SessionRow> for Session {
 
 #[derive(sqlx::FromRow)]
 pub(in crate::sql) struct AuthCodeRow {
+    id_token_verified_claims: Option<String>,
+    userinfo_verified_claims: Option<String>,
     code_hash: String,
     client_id: String,
     user_id: String,
@@ -154,9 +156,12 @@ pub(in crate::sql) struct AuthCodeRow {
     dpop_jkt: Option<String>,
 }
 
-impl From<AuthCodeRow> for AuthorizationCode {
-    fn from(row: AuthCodeRow) -> Self {
-        Self {
+impl TryFrom<AuthCodeRow> for AuthorizationCode {
+    type Error = QidError;
+    fn try_from(row: AuthCodeRow) -> QidResult<Self> {
+        Ok(Self {
+            id_token_verified_claims: selector(row.id_token_verified_claims)?,
+            userinfo_verified_claims: selector(row.userinfo_verified_claims)?,
             code_hash: row.code_hash,
             client_id: row.client_id,
             user_id: row.user_id,
@@ -179,8 +184,18 @@ impl From<AuthCodeRow> for AuthorizationCode {
             created_at: row.created_at as u64,
             session_id: row.session_id,
             dpop_jkt: row.dpop_jkt,
-        }
+        })
     }
+}
+
+fn selector(value: Option<String>) -> QidResult<Option<VerifiedClaimsSelector>> {
+    value
+        .map(|s| {
+            serde_json::from_str(&s).map_err(|_| QidError::Storage {
+                message: "invalid stored verified claims selector".into(),
+            })
+        })
+        .transpose()
 }
 
 fn json_string_vec(value: Option<String>) -> Vec<String> {
@@ -191,6 +206,7 @@ fn json_string_vec(value: Option<String>) -> Vec<String> {
 
 #[derive(sqlx::FromRow)]
 pub(in crate::sql) struct TokenFamilyRow {
+    userinfo_verified_claims: Option<String>,
     id: String,
     user_id: String,
     client_id: String,
@@ -211,9 +227,11 @@ pub(in crate::sql) struct TokenFamilyRow {
     revoked: i64,
 }
 
-impl From<TokenFamilyRow> for TokenFamily {
-    fn from(row: TokenFamilyRow) -> Self {
-        Self {
+impl TryFrom<TokenFamilyRow> for TokenFamily {
+    type Error = QidError;
+    fn try_from(row: TokenFamilyRow) -> QidResult<Self> {
+        Ok(Self {
+            userinfo_verified_claims: selector(row.userinfo_verified_claims)?,
             id: row.id,
             user_id: row.user_id,
             client_id: row.client_id,
@@ -236,7 +254,7 @@ impl From<TokenFamilyRow> for TokenFamily {
             session_id: row.session_id,
             pairwise_subject: row.pairwise_subject,
             revoked: row.revoked != 0,
-        }
+        })
     }
 }
 

@@ -232,6 +232,7 @@ async fn seed_families(repo: &impl TokenRepository) {
         ("foreign-client", "test", "other-client"),
     ] {
         repo.create_token_family(&TokenFamily {
+            userinfo_verified_claims: None,
             id: id.into(),
             user_id: "user".into(),
             client_id: client_id.into(),

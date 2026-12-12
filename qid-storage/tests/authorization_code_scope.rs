@@ -10,6 +10,8 @@ use qid_storage::prelude::*;
 
 fn auth_code(hash: &str, realm: &str, client: &str, user: &str, now: u64) -> AuthorizationCode {
     AuthorizationCode {
+        id_token_verified_claims: None,
+        userinfo_verified_claims: None,
         code_hash: hash.into(),
         client_id: client.into(),
         user_id: user.into(),
@@ -76,11 +78,16 @@ async fn assert_scope(repo: &impl Repository, sql: bool) {
             .is_none()
     );
     let mut expected = auth_code("code-b", "b", "client-b", "user-b", now);
+    expected.id_token_verified_claims =
+        Some(serde_json::from_str(r#"{"claims":{"private_id":null}}"#).unwrap());
+    expected.userinfo_verified_claims =
+        Some(serde_json::from_str(r#"{"claims":{"private_info":null}}"#).unwrap());
+    assert!(!format!("{expected:?}").contains("private_"));
     repo.create_authorization_code(&expected).await.unwrap();
     // Compare the complete stored code, not just the consumed flag.
     assert_row(repo, &expected).await;
     let mut duplicate = expected.clone();
-    duplicate.used = true;
+    duplicate.nonce = None;
     duplicate.expires_at += 1;
     assert!(matches!(
         repo.create_authorization_code(&duplicate).await,
@@ -112,7 +119,26 @@ async fn assert_scope(repo: &impl Repository, sql: bool) {
     // The validated owner consumes exactly once.
     repo.mark_authorization_code_used(&expected).await.unwrap();
     expected.used = true;
+    expected.id_token_verified_claims = None;
+    expected.userinfo_verified_claims = None;
     assert_row(repo, &expected).await;
+    let mut expiring = auth_code("expired", "b", "client-b", "user-b", now);
+    expiring.id_token_verified_claims = Some(serde_json::from_str("{}").unwrap());
+    repo.create_authorization_code(&expiring).await.unwrap();
+    assert_eq!(
+        repo.cleanup_expired_verified_claims_selectors(expiring.expires_at - 1, 1)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        repo.cleanup_expired_verified_claims_selectors(expiring.expires_at, 1)
+            .await
+            .unwrap(),
+        1
+    );
+    expiring.id_token_verified_claims = None;
+    assert_row(repo, &expiring).await;
     // Sequential reuse keeps the backends' existing difference: File answers
     // Conflict while SQL answers BadRequest from reuse validation.
     let reuse = repo.mark_authorization_code_used(&expected).await;

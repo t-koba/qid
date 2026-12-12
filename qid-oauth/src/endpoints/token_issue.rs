@@ -70,6 +70,7 @@ pub async fn issue_token_pair<R: Repository>(
     };
 
     let family = TokenFamily {
+        userinfo_verified_claims: None,
         id: family_id.clone(),
         user_id: user.id.clone(),
         client_id: client_id.to_string(),

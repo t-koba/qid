@@ -456,6 +456,13 @@ therefore also reclaims up to 100 expired DCR counters inside each successful
 metered registration, within the already-open repository and its single
 serialization; the scheduled command remains for idle cleanup.
 
+The same command clears server-only `verified_claims` request selectors from
+up to `--limit` expired authorization codes and independently up to `--limit`
+expired token families (`refresh_expires_at`). It preserves the grant rows and
+reports `selector_rows_cleared` separately from `deleted`. Spending a code or
+revoking a family clears its selectors immediately. Issuance does not yet
+populate these fields.
+
 Pending push records remain available through the maximum quota-retention
 horizon: login rows are retained
 until immutable expiry is strictly older than 86400 seconds, so resent sends

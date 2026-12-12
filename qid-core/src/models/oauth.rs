@@ -24,9 +24,24 @@ impl Session {
     }
 }
 
+/// Server-only verified_claims request object for one destination, never attestation data.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(transparent)]
+pub struct VerifiedClaimsSelector(pub serde_json::Map<String, serde_json::Value>);
+
+impl std::fmt::Debug for VerifiedClaimsSelector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VerifiedClaimsSelector([redacted])")
+    }
+}
+
 /// An authorization code.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthorizationCode {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_token_verified_claims: Option<VerifiedClaimsSelector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userinfo_verified_claims: Option<VerifiedClaimsSelector>,
     pub code_hash: String,
     pub client_id: String,
     pub user_id: String,
@@ -65,6 +80,8 @@ pub struct AuthorizationCode {
 /// A refresh token family.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenFamily {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userinfo_verified_claims: Option<VerifiedClaimsSelector>,
     pub id: String,
     pub user_id: String,
     pub client_id: String,

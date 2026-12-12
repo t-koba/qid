@@ -215,15 +215,20 @@ impl ClientRepository for FileRepository {
                 // Revocation is monotonic; records stay for audit history and
                 // other realms and clients keep their grants.
                 for family in store.token_families.values_mut() {
-                    family.revoked |=
-                        family.realm_id == realm_id.as_str() && family.client_id == client_id;
+                    if family.realm_id == realm_id.as_str() && family.client_id == client_id {
+                        family.revoked = true;
+                        store.selectors.clear_family(family);
+                    }
                 }
                 for token in store.access_tokens.values_mut() {
                     token.revoked |=
                         token.realm_id == realm_id.as_str() && token.client_id == client_id;
                 }
                 for code in store.authorization_codes.values_mut() {
-                    code.used |= code.realm_id == realm_id.as_str() && code.client_id == client_id;
+                    if code.realm_id == realm_id.as_str() && code.client_id == client_id {
+                        code.used = true;
+                        store.selectors.clear_code(code);
+                    }
                 }
                 for grant in store.device_authorization_grants.values_mut() {
                     grant.consumed |=

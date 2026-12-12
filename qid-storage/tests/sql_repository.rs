@@ -2739,6 +2739,8 @@ async fn test_authorization_code_crud() {
     .await
     .unwrap();
     let code = AuthorizationCode {
+        id_token_verified_claims: None,
+        userinfo_verified_claims: None,
         code_hash: "abc123".to_string(),
         client_id: "client-1".to_string(),
         user_id: "user-1".to_string(),
@@ -3025,6 +3027,7 @@ fn test_family(
     deadline: Option<u64>,
 ) -> qid_core::models::TokenFamily {
     qid_core::models::TokenFamily {
+        userinfo_verified_claims: None,
         id: id.to_string(),
         user_id: user_id.to_string(),
         client_id: "client-1".to_string(),

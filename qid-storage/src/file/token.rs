@@ -2,15 +2,145 @@ use async_trait::async_trait;
 
 use super::*;
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct SelectorExpiry {
+    codes: BTreeSet<(u64, String)>,
+    families: BTreeSet<(u64, String)>,
+}
+
+impl SelectorExpiry {
+    fn add_code(&mut self, code: &AuthorizationCode) {
+        if code.id_token_verified_claims.is_some() || code.userinfo_verified_claims.is_some() {
+            self.codes.insert((code.expires_at, code.code_hash.clone()));
+        }
+    }
+    pub(super) fn clear_code(&mut self, code: &mut AuthorizationCode) {
+        if code.id_token_verified_claims.is_some() || code.userinfo_verified_claims.is_some() {
+            code.id_token_verified_claims = None;
+            code.userinfo_verified_claims = None;
+            self.codes
+                .remove(&(code.expires_at, code.code_hash.clone()));
+        }
+    }
+    fn add_family(&mut self, family: &TokenFamily) {
+        if family.userinfo_verified_claims.is_some()
+            && let Some(t) = family.refresh_expires_at
+        {
+            self.families.insert((t, family.id.clone()));
+        }
+    }
+    fn unindex(&mut self, family: &TokenFamily) {
+        if family.userinfo_verified_claims.is_some()
+            && let Some(t) = family.refresh_expires_at
+        {
+            self.families.remove(&(t, family.id.clone()));
+        }
+    }
+    pub(super) fn clear_family(&mut self, family: &mut TokenFamily) {
+        self.unindex(family);
+        family.userinfo_verified_claims = None;
+    }
+    fn set_deadline(&mut self, family: &mut TokenFamily, deadline: Option<u64>) {
+        self.unindex(family);
+        family.refresh_expires_at = deadline;
+        self.add_family(family);
+    }
+}
+
+impl Store {
+    pub(super) fn index_selectors(&mut self) -> QidResult<()> {
+        for code in self.authorization_codes.values() {
+            crate::domain::validate_code_selectors(code)?;
+            self.selectors.add_code(code);
+        }
+        for family in self.token_families.values() {
+            crate::domain::validate_family_selector(family)?;
+            self.selectors.add_family(family);
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl TokenRepository for FileRepository {
+    async fn cleanup_expired_verified_claims_selectors(
+        &self,
+        now: u64,
+        limit: u32,
+    ) -> QidResult<u64> {
+        crate::oidc_continuation::validate_cleanup(now, limit)?;
+        let repo = self.clone();
+        tokio::spawn(async move {
+            // Wait for rotation rollback; keep both locks until persistence or restoration.
+            let guard = repo.save_lock.lock().await;
+            let mut store = repo.store.write().await;
+            let Store {
+                selectors,
+                authorization_codes,
+                token_families,
+                ..
+            } = &mut *store;
+            let expired = |index: &BTreeSet<(u64, String)>| {
+                index
+                    .iter()
+                    .take_while(|(t, _)| *t <= now)
+                    .take(limit as usize)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            let mut codes = Vec::new();
+            for key in expired(&selectors.codes) {
+                if let Some(code) = authorization_codes.get_mut(&key.1) {
+                    codes.push((
+                        key,
+                        code.id_token_verified_claims.take(),
+                        code.userinfo_verified_claims.take(),
+                    ));
+                }
+            }
+            let mut families = Vec::new();
+            for key in expired(&selectors.families) {
+                if let Some(family) = token_families.get_mut(&key.1) {
+                    families.push((key, family.userinfo_verified_claims.take()));
+                }
+            }
+            let count = (codes.len() + families.len()) as u64;
+            if count == 0 {
+                return Ok(0);
+            }
+            let result = repo.write_locked_store(&guard, &store).await;
+            for (key, id_token, userinfo) in codes {
+                if result.is_ok() {
+                    store.selectors.codes.remove(&key);
+                } else if let Some(code) = store.authorization_codes.get_mut(&key.1) {
+                    code.id_token_verified_claims = id_token;
+                    code.userinfo_verified_claims = userinfo;
+                }
+            }
+            for (key, userinfo) in families {
+                if result.is_ok() {
+                    store.selectors.families.remove(&key);
+                } else if let Some(family) = store.token_families.get_mut(&key.1) {
+                    family.userinfo_verified_claims = userinfo;
+                }
+            }
+            result.map(|()| count)
+        })
+        .await
+        .map_err(|_| QidError::Internal {
+            message: "selector cleanup task failed".into(),
+        })?
+    }
+
     async fn create_authorization_code(&self, code: &AuthorizationCode) -> QidResult<()> {
+        crate::domain::validate_code_selectors(code)?;
         let mut store = self.store.write().await;
         if store.authorization_codes.contains_key(&code.code_hash) {
             return Err(QidError::Storage {
                 message: format!("duplicate code {}", code.code_hash),
             });
         }
+        store.selectors.add_code(code);
         store
             .authorization_codes
             .insert(code.code_hash.clone(), code.clone());
@@ -27,8 +157,12 @@ impl TokenRepository for FileRepository {
 
     async fn mark_authorization_code_used(&self, code: &AuthorizationCode) -> QidResult<()> {
         let mut store = self.store.write().await;
-        let stored = store
-            .authorization_codes
+        let Store {
+            selectors,
+            authorization_codes,
+            ..
+        } = &mut *store;
+        let stored = authorization_codes
             .get_mut(&code.code_hash)
             .filter(|stored| crate::domain::auth_code_owner_matches(stored, code))
             .ok_or_else(|| QidError::NotFound {
@@ -40,11 +174,13 @@ impl TokenRepository for FileRepository {
             });
         }
         stored.used = true;
+        selectors.clear_code(stored);
         drop(store);
         self.save().await
     }
 
     async fn create_token_family(&self, family: &TokenFamily) -> QidResult<()> {
+        crate::domain::validate_family_selector(family)?;
         // Serialize creation with immediate rotations so a pending rollback
         // completes before the duplicate check and no incumbent is replaced.
         let save_guard = if self.flush_mode == FileFlushMode::Immediate {
@@ -58,6 +194,7 @@ impl TokenRepository for FileRepository {
                 message: format!("duplicate family {}", family.id),
             });
         }
+        store.selectors.add_family(family);
         store
             .token_families
             .insert(family.id.clone(), family.clone());
@@ -80,6 +217,7 @@ impl TokenRepository for FileRepository {
         refresh_hash: &str,
         refresh_expires_at: u64,
     ) -> QidResult<()> {
+        crate::domain::refresh_deadline(refresh_expires_at)?;
         // Own persistence before validation/mutation, not just before the write:
         // no other save may snapshot tentative rotation fields before rollback.
         let save_guard = if self.flush_mode == FileFlushMode::Immediate {
@@ -88,8 +226,12 @@ impl TokenRepository for FileRepository {
             None
         };
         let mut store = self.store.write().await;
-        let family = store
-            .token_families
+        let Store {
+            selectors,
+            token_families,
+            ..
+        } = &mut *store;
+        let family = token_families
             .get_mut(id)
             .filter(|family| family.realm_id == realm_id)
             .ok_or_else(|| QidError::NotFound {
@@ -99,7 +241,7 @@ impl TokenRepository for FileRepository {
         let previous_hash = family.current_refresh_hash.clone();
         let previous_deadline = family.refresh_expires_at;
         family.current_refresh_hash = refresh_hash.to_string();
-        family.refresh_expires_at = Some(refresh_expires_at);
+        selectors.set_deadline(family, Some(refresh_expires_at));
         drop(store);
         #[cfg(test)]
         {
@@ -117,10 +259,15 @@ impl TokenRepository for FileRepository {
         // provide cancellation safety or hide tentative fields from readers.
         if let Err(save_err) = self.flush_store_locked(&save_guard).await {
             let mut store = self.store.write().await;
-            if let Some(family) = store.token_families.get_mut(id) {
+            let Store {
+                selectors,
+                token_families,
+                ..
+            } = &mut *store;
+            if let Some(family) = token_families.get_mut(id) {
                 // Preserve concurrent revocation and other unrelated fields.
                 family.current_refresh_hash = previous_hash;
-                family.refresh_expires_at = previous_deadline;
+                selectors.set_deadline(family, previous_deadline);
             }
             return Err(save_err);
         }
@@ -129,9 +276,11 @@ impl TokenRepository for FileRepository {
 
     async fn revoke_token_family(&self, id: &str, realm_id: &str) -> QidResult<()> {
         self.map_write(|store| {
-            if let Some(family) = store.token_families.get_mut(id) {
-                // Revocation is monotonic; foreign realms leave the state unchanged.
-                family.revoked |= family.realm_id == realm_id;
+            if let Some(family) = store.token_families.get_mut(id)
+                && family.realm_id == realm_id
+            {
+                family.revoked = true;
+                store.selectors.clear_family(family);
             }
         })
         .await

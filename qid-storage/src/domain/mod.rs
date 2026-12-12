@@ -294,3 +294,34 @@ pub(crate) fn delivery_token_matches(stored: &str, candidate: &str, purpose: &st
 pub(crate) fn audit_retention_stream_id(realm_id: Option<&str>) -> String {
     realm_id.map_or_else(|| "global".into(), |id| format!("realm:{id}"))
 }
+
+pub(crate) fn validate_code_selectors(code: &AuthorizationCode) -> QidResult<()> {
+    if (code.id_token_verified_claims.is_some() || code.userinfo_verified_claims.is_some())
+        && (code.used || i64::try_from(code.expires_at).is_err())
+    {
+        return Err(QidError::Storage {
+            message: "selectors require an unused code with a finite deadline".into(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_family_selector(family: &TokenFamily) -> QidResult<()> {
+    if family.userinfo_verified_claims.is_some()
+        && (family.revoked
+            || !family
+                .refresh_expires_at
+                .is_some_and(|t| i64::try_from(t).is_ok()))
+    {
+        return Err(QidError::Storage {
+            message: "selector requires an unrevoked family with a finite deadline".into(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn refresh_deadline(t: u64) -> QidResult<i64> {
+    i64::try_from(t).map_err(|_| QidError::Storage {
+        message: "invalid refresh deadline".into(),
+    })
+}

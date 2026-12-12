@@ -6229,6 +6229,7 @@ where
 
     fn family(id: &str, realm: &str, client_id: &str, hash: &str) -> TokenFamily {
         TokenFamily {
+            userinfo_verified_claims: Some(serde_json::from_str("{}").unwrap()),
             id: id.into(),
             user_id: "client-delete-refresh-user".into(),
             client_id: client_id.into(),
@@ -6339,6 +6340,7 @@ where
         .await
         .expect("get deleted client's family failed")
         .expect("deletion must keep the family record for revocation history");
+    assert!(ended.userinfo_verified_claims.is_none());
     assert!(ended.revoked, "deleted client's family must be revoked");
     assert_eq!(
         ended.current_refresh_hash, "old-rotated",
@@ -6635,6 +6637,8 @@ where
 
     fn code(hash: &str, realm_id: &str, client_id: &str, user_id: &str) -> AuthorizationCode {
         AuthorizationCode {
+            id_token_verified_claims: Some(serde_json::from_str("{}").unwrap()),
+            userinfo_verified_claims: Some(serde_json::from_str("{}").unwrap()),
             code_hash: hash.into(),
             client_id: client_id.into(),
             user_id: user_id.into(),
@@ -6888,6 +6892,9 @@ where
         .unwrap();
     assert_eq!(retained.realm_id, realm.as_str());
     assert_eq!(retained.client_id, "reused-pending-app");
+    assert!(
+        retained.id_token_verified_claims.is_none() && retained.userinfo_verified_claims.is_none()
+    );
     assert_eq!(retained.scopes, vec!["openid"]);
     let retained = repo
         .get_device_authorization_grant(&old_grants.1.device_code_hash)

@@ -112,6 +112,8 @@ async fn seed(repo: &impl Repository) {
         ("survivor", "survivor", Some("survivor")),
     ] {
         repo.create_authorization_code(&AuthorizationCode {
+            id_token_verified_claims: None,
+            userinfo_verified_claims: None,
             code_hash: id.into(),
             client_id: "client".into(),
             user_id: owner.into(),
@@ -136,6 +138,7 @@ async fn seed(repo: &impl Repository) {
         .await
         .unwrap();
         repo.create_token_family(&TokenFamily {
+            userinfo_verified_claims: None,
             id: id.into(),
             user_id: owner.into(),
             client_id: "client".into(),
@@ -422,6 +425,8 @@ async fn sql_authentication_ownership_migration_drops_orphans_and_preserves_live
             ('pending', 'client', 'realm', 'hint', NULL, '[]', NULL, 1000, NULL, 0, 100, 120, 10);")
         .execute(&pool).await.unwrap();
     let code = serde_json::to_value(AuthorizationCode {
+        id_token_verified_claims: None,
+        userinfo_verified_claims: None,
         code_hash: "live".into(),
         client_id: "client".into(),
         user_id: "live".into(),

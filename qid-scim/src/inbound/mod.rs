@@ -65,9 +65,18 @@ pub(crate) fn malformed_scim_query_response() -> Response {
 
 /// Keep post-extraction validation failures in the SCIM Error envelope.
 pub(crate) fn scim_validation_error(error: QidError) -> Response {
+    validation_response(error, None)
+}
+
+/// RFC 7644 §3.4.2.2 applies to search expressions, not PATCH selectors.
+fn filter_error(error: QidError) -> Response {
+    validation_response(error, Some("invalidFilter"))
+}
+
+fn validation_response(error: QidError, scim_type: Option<&str>) -> Response {
     match error {
         QidError::BadRequest { message } => {
-            crate::response::scim_error(StatusCode::BAD_REQUEST, &message)
+            crate::response::scim_error_with_type(StatusCode::BAD_REQUEST, &message, scim_type)
         }
         error => scim_backend_error(error),
     }

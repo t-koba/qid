@@ -55,7 +55,7 @@ pub(crate) async fn search_root<R: Repository>(
     };
     let filter = match parse_root_search_filter(query.filter.as_deref()) {
         Ok(filter) => filter,
-        Err(error) => return super::scim_validation_error(error),
+        Err(error) => return super::filter_error(error),
     };
     let continuing = pagination.after.is_some();
     let page_limit = if continuing && pagination.count > 0 {

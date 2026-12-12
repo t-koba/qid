@@ -547,7 +547,7 @@ Supported subset:
   match external ID filters. The type value must
   be one canonical `meta.resourceType` (`User`, `Group`, `Device`, or
   `EventSubscription`, case-sensitive); any other quoted string matches nothing.
-  Every other or malformed filter returns HTTP 400 and is never ignored.
+  Unsupported or malformed filters return HTTP 400 with `scimType: invalidFilter`.
 - `sortBy` is absent (default type-then-ID order: User, Group, Device,
   EventSubscription with ascending ID in each type) or exactly `id`
   (case-insensitive) for global ID order. With `sortBy=id`, `sortOrder` accepts
@@ -1106,7 +1106,8 @@ requires an eligible element that differs.
 
 Every predicate is validated even if it cannot affect the result. Malformed
 expressions or literals, wrong-typed custom literals, unsupported operators,
-unknown attributes, complex attributes, and list value paths return HTTP 400.
+unknown attributes, complex attributes, and list value paths return HTTP 400
+with `scimType: invalidFilter` for both GET and POST `.search` (RFC 7644 §3.4.2.2).
 The grouping syntax applies only to list filters, not PATCH selectors.
 Filtering does not change response projection. SCIM collection responses return
 `totalResults` before paging, with `startIndex` defaulting to 1, `count` defaulting
@@ -1190,7 +1191,8 @@ index request or empty-cursor first page return an empty page with the full
 matching total in the resolved realm. The SCIM ListResponse includes `schemas`, `totalResults`, `startIndex`,
 `itemsPerPage`, and `Resources` (plus `nextCursor` when a cursor is issued).
 Unsupported filters, sorting, malformed values, and unknown query keys return a SCIM
-Error with HTTP `400`; invalid cursors report `invalidCursor`.
+Error with HTTP `400`. Unsupported or malformed filter expressions report
+`scimType: invalidFilter`; invalid cursors report `invalidCursor`.
 
 Device and EventSubscription writes accept only the implemented attribute names;
 any other name is rejected with `400` instead of being dropped.

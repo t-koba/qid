@@ -104,7 +104,7 @@ async fn groups<R: Repository>(
     {
         Ok(Some(qid_storage::ScimListFilter::False)) => return pagination.response(0, Vec::new()),
         Ok(filter) => filter,
-        Err(error) => return super::scim_validation_error(error),
+        Err(error) => return super::filter_error(error),
     };
     let (total, page) = match state
         .repo

@@ -10471,16 +10471,29 @@ async fn exercise_auxiliary_collection_pagination(app: &Router) {
         assert_eq!(response_json(hidden_item).await["status"], "404");
 
         for query in [
+            "filter=displayName%20eq%20%22Other%20device%22",
+            "filter=id+eq+true",
+            "filter=id+ne+%22000%22",
+            "filter=urn:other:id+eq+%22000%22",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("{path}?{query}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_filter_error(response).await;
+        }
+        for query in [
             "realm%5B%5D=other",
             "realm.foo=other",
             "realm%5D=other",
             "realm=corp&realm=other",
             "Realm=other",
-            "filter=displayName%20eq%20%22Other%20device%22",
-            "filter=id+eq+true",
-            "filter=id+ne+%22000%22",
             "filter=id+eq+%22000%22&filter=id+eq+%22001%22",
-            "filter=urn:other:id+eq+%22000%22",
             "filter%5B%5D=id+eq+%22000%22",
             "sortBy=id",
             "cursor=opaque",
@@ -10502,6 +10515,7 @@ async fn exercise_auxiliary_collection_pagination(app: &Router) {
                 error["schemas"],
                 json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
             );
+            assert_ne!(error["scimType"], "invalidFilter", "{uri}");
             assert_eq!(error["status"], "400");
         }
     }
@@ -11495,8 +11509,19 @@ async fn assert_invalid_list_filter(app: &Router, resource: &str, filter: &str) 
         serde_json::json!({"schemas":[SEARCH_SCHEMA], "filter":filter}).to_string(),
     )
     .await;
-    assert_eq!(get.status(), StatusCode::BAD_REQUEST, "{filter}");
-    assert_eq!(search.status(), get.status());
+    assert_filter_error(get).await;
+    assert_filter_error(search).await;
+}
+
+async fn assert_filter_error(response: axum::response::Response) {
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error = response_json(response).await;
+    assert_eq!(
+        error["schemas"],
+        serde_json::json!(["urn:ietf:params:scim:api:messages:2.0:Error"])
+    );
+    assert_eq!(error["status"], "400");
+    assert_eq!(error["scimType"], "invalidFilter", "{error}");
 }
 
 async fn assert_user_email_filters(app: &Router, repo: &impl Repository) {

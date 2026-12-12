@@ -146,7 +146,7 @@ pub(crate) async fn list<R: Repository, T: AuxiliaryResource>(
         .transpose()
     {
         Ok(filter) => filter,
-        Err(error) => return super::scim_validation_error(error),
+        Err(error) => return super::filter_error(error),
     };
     let realm = crate::scoped_realm(context.as_ref().map(|ext| &ext.0), query.realm.clone());
     let pagination = if query.cursor.is_some()

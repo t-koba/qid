@@ -1407,6 +1407,11 @@ async fn assert_resource_type_search<R: Repository>(repo: Arc<R>) {
         let body = search_body(serde_json::json!({"filter":bad}));
         let response = root_post(&app, "", body, Some("corp")).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response_json(response).await["scimType"],
+            "invalidFilter",
+            "{bad}"
+        );
     }
 }
 

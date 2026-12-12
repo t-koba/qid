@@ -136,6 +136,7 @@ async fn assert_keyset_pages(
             .await
             .unwrap();
         assert_eq!(continued_total, total);
+        assert_eq!(page.len(), (total - actual.len()).min(3));
         if page.is_empty() {
             break;
         }
@@ -178,6 +179,10 @@ async fn assert_mutation_safe_keyset(repo: &AnyRepository, realm: &RealmId, pref
     .await
     .unwrap();
 
+    repo.delete_scim_user(&cursor.id, Some(realm.0.as_str()))
+        .await
+        .unwrap()
+        .expect("delete the anchor itself");
     let (after_total, after_page) = repo
         .query_scim_resources_page_after(
             realm,
@@ -188,7 +193,7 @@ async fn assert_mutation_safe_keyset(repo: &AnyRepository, realm: &RealmId, pref
         )
         .await
         .unwrap();
-    assert_eq!(after_total, before_total);
+    assert_eq!(after_total, before_total - 1);
     assert_eq!(after_page, expected);
 }
 

@@ -875,6 +875,102 @@ impl SqlRepository {
         RESOURCE_SOURCES.get(usize::from(rank)).copied()
     }
 
+    async fn scim_root_page(
+        &self,
+        realm_id: &RealmId,
+        sort: ScimResourceSort,
+        filter: Option<&ScimResourceFilter>,
+        offset: usize,
+        after: Option<&ScimResourceCursor>,
+        limit: usize,
+    ) -> QidResult<(usize, Vec<ScimResource>)> {
+        if let Some(external_id) = filter.and_then(ScimResourceFilter::external_lookup) {
+            return self
+                .query_scim_external_id_page(realm_id, sort, external_id, offset, after, limit)
+                .await;
+        }
+        if let Some(ScimResourceFilter::ResourceType(resource_type)) = filter {
+            return self
+                .query_scim_resource_type_page(realm_id, sort, resource_type, offset, after, limit)
+                .await;
+        }
+        if let Some(id) = filter.and_then(ScimResourceFilter::id_lookup) {
+            return self
+                .query_scim_id_page(realm_id, sort, id, offset, after, limit)
+                .await;
+        }
+        // Count and bounded page reads share one snapshot.
+        let mut tx = self
+            .pool
+            .begin_with(match self.database_kind {
+                SqlDatabaseKind::Sqlite => "BEGIN",
+                SqlDatabaseKind::Postgres => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            })
+            .await
+            .map_err(storage_to_qid_error)?;
+        let realm = realm_id.as_str();
+        let (total, counts) = scim_resource_counts(&mut tx, realm).await?;
+        let page = if limit == 0 || offset >= total {
+            Vec::new()
+        } else if sort == ScimResourceSort::TypeThenId {
+            #[cfg(test)]
+            scim_page_after_count_gate().await;
+            // Counts include rows before the cursor. Apply the limit only as
+            // rows arrive, so a short seek can spill into the next type.
+            let mut page = Vec::new();
+            for (source, window) in
+                RESOURCE_SOURCES
+                    .into_iter()
+                    .zip(scim_type_windows(counts, offset, usize::MAX))
+            {
+                if page.len() == limit {
+                    break;
+                }
+                if window.is_empty() {
+                    continue;
+                }
+                let take = window.len().min(limit - page.len());
+                page.extend(
+                    self.scim_type_rows(&mut tx, realm, source, sort, after, (window.start, take))
+                        .await?,
+                );
+            }
+            page
+        } else {
+            // Global ID order needs keys from all types before loading rows.
+            let order_by = self.resource_order(sort);
+            let mut selects = Vec::with_capacity(RESOURCE_SOURCES.len());
+            for (table, rank) in RESOURCE_SOURCES {
+                if let Some(condition) =
+                    resource_condition(sort, rank, after, self.scim_id_collation(), 2)
+                {
+                    selects.push(format!("SELECT id, {rank} AS resource_type_rank FROM {table} WHERE realm_id = $1{condition}"));
+                }
+            }
+            let bounds = if after.is_some() {
+                "LIMIT $3"
+            } else {
+                "LIMIT $2 OFFSET $3"
+            };
+            let query = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT id, resource_type_rank FROM ({}) AS resources ORDER BY {order_by} {bounds}",
+                selects.join(" UNION ALL "),
+            )))
+            .bind(realm);
+            let query = match after {
+                Some(cursor) => query.bind(&cursor.id).bind(page_bound(limit)),
+                None => query.bind(page_bound(limit)).bind(page_bound(offset)),
+            };
+            let keys = query
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(storage_to_qid_error)?;
+            scim_resources_for_keys(&mut tx, realm, keys).await?
+        };
+        tx.commit().await.map_err(storage_to_qid_error)?;
+        Ok((total, page))
+    }
+
     async fn scim_type_rows(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Any>,
@@ -2153,81 +2249,8 @@ impl ScimRepository for SqlRepository {
         offset: usize,
         limit: usize,
     ) -> QidResult<(usize, Vec<ScimResource>)> {
-        if let Some(external_id) = filter.and_then(ScimResourceFilter::external_lookup) {
-            return self
-                .query_scim_external_id_page(realm_id, sort, external_id, offset, None, limit)
-                .await;
-        }
-        if let Some(ScimResourceFilter::ResourceType(resource_type)) = filter {
-            return self
-                .query_scim_resource_type_page(realm_id, sort, resource_type, offset, None, limit)
-                .await;
-        }
-        if let Some(id) = filter.and_then(ScimResourceFilter::id_lookup) {
-            return self
-                .query_scim_id_page(realm_id, sort, id, offset, None, limit)
-                .await;
-        }
-        // Count and bounded page reads share one snapshot.
-        let mut tx = self
-            .pool
-            .begin_with(match self.database_kind {
-                SqlDatabaseKind::Sqlite => "BEGIN",
-                SqlDatabaseKind::Postgres => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
-            })
+        self.scim_root_page(realm_id, sort, filter, offset, None, limit)
             .await
-            .map_err(storage_to_qid_error)?;
-        let realm = realm_id.as_str();
-        let (total, counts) = scim_resource_counts(&mut tx, realm).await?;
-        if limit == 0 || offset >= total {
-            tx.commit().await.map_err(storage_to_qid_error)?;
-            return Ok((total, Vec::new()));
-        }
-        if sort != ScimResourceSort::TypeThenId {
-            let order_by = self.resource_order(sort);
-            // Order globally by ID with type rank as the tie-break before loading rows.
-            let selects = RESOURCE_SOURCES.map(|(table, rank)| {
-                format!("SELECT id, {rank} AS resource_type_rank FROM {table} WHERE realm_id = $1")
-            });
-            let keys: Vec<(String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
-                "SELECT id, resource_type_rank FROM ({}) AS resources ORDER BY {order_by} LIMIT $2 OFFSET $3",
-                selects.join(" UNION ALL "),
-            )))
-                .bind(realm)
-                .bind(page_bound(limit))
-                .bind(page_bound(offset))
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?;
-            let page = scim_resources_for_keys(&mut tx, realm, keys).await?;
-            tx.commit().await.map_err(storage_to_qid_error)?;
-            return Ok((total, page));
-        }
-        // Default order: page through resource types in rank order.
-        #[cfg(test)]
-        scim_page_after_count_gate().await;
-        let mut page = Vec::new();
-        for (source, window) in RESOURCE_SOURCES
-            .into_iter()
-            .zip(scim_type_windows(counts, offset, limit))
-        {
-            if window.is_empty() {
-                continue;
-            }
-            page.extend(
-                self.scim_type_rows(
-                    &mut tx,
-                    realm,
-                    source,
-                    sort,
-                    None,
-                    (window.start, window.len()),
-                )
-                .await?,
-            );
-        }
-        tx.commit().await.map_err(storage_to_qid_error)?;
-        Ok((total, page))
     }
 
     async fn query_scim_resources_page_after(
@@ -2243,64 +2266,8 @@ impl ScimRepository for SqlRepository {
                 message: "invalid cross-resource cursor key".into(),
             });
         }
-        if let Some(external_id) = filter.and_then(ScimResourceFilter::external_lookup) {
-            return self
-                .query_scim_external_id_page(realm_id, sort, external_id, 0, Some(after), limit)
-                .await;
-        }
-        if let Some(ScimResourceFilter::ResourceType(resource_type)) = filter {
-            return self
-                .query_scim_resource_type_page(realm_id, sort, resource_type, 0, Some(after), limit)
-                .await;
-        }
-        if let Some(id) = filter.and_then(ScimResourceFilter::id_lookup) {
-            return self
-                .query_scim_id_page(realm_id, sort, id, 0, Some(after), limit)
-                .await;
-        }
-
-        // Count and cursor page share one read snapshot; the seek query loads
-        // only the requested keys plus the caller's bounded lookahead row.
-        let mut tx = self
-            .pool
-            .begin_with(match self.database_kind {
-                SqlDatabaseKind::Sqlite => "BEGIN",
-                SqlDatabaseKind::Postgres => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
-            })
+        self.scim_root_page(realm_id, sort, filter, 0, Some(after), limit)
             .await
-            .map_err(storage_to_qid_error)?;
-        let realm = realm_id.as_str();
-        let (total, _) = scim_resource_counts(&mut tx, realm).await?;
-        if limit == 0 {
-            tx.commit().await.map_err(storage_to_qid_error)?;
-            return Ok((total, Vec::new()));
-        }
-
-        let id_collation = self.scim_id_collation();
-        let mut selects = Vec::with_capacity(RESOURCE_SOURCES.len());
-        for (table, rank) in RESOURCE_SOURCES {
-            let Some(condition) = resource_condition(sort, rank, Some(after), id_collation, 2)
-            else {
-                continue;
-            };
-            selects.push(format!(
-                "SELECT id, {rank} AS resource_type_rank FROM {table} WHERE realm_id = $1{condition}"
-            ));
-        }
-        let order_by = self.resource_order(sort);
-        let keys: Vec<(String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT id, resource_type_rank FROM ({}) ORDER BY {order_by} LIMIT $3",
-            selects.join(" UNION ALL "),
-        )))
-        .bind(realm)
-        .bind(&after.id)
-        .bind(page_bound(limit))
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(storage_to_qid_error)?;
-        let page = scim_resources_for_keys(&mut tx, realm, keys).await?;
-        tx.commit().await.map_err(storage_to_qid_error)?;
-        Ok((total, page))
     }
 }
 

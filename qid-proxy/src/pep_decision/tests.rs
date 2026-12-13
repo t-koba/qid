@@ -2028,7 +2028,10 @@ async fn authzen_configuration_serves_pdp_metadata_without_auth() {
         [
             "policy_decision_point",
             "access_evaluation_endpoint",
-            "access_evaluations_endpoint"
+            "access_evaluations_endpoint",
+            "search_subject_endpoint",
+            "search_resource_endpoint",
+            "search_action_endpoint"
         ]
         .into_iter()
         .collect::<std::collections::HashSet<_>>(),
@@ -2048,6 +2051,27 @@ async fn authzen_configuration_serves_pdp_metadata_without_auth() {
         serde_json::json!(format!(
             "{base}{}",
             state.config.server.paths.authzen_evaluations
+        ))
+    );
+    assert_eq!(
+        json["search_subject_endpoint"],
+        serde_json::json!(format!(
+            "{base}{}",
+            state.config.server.paths.authzen_search_subject
+        ))
+    );
+    assert_eq!(
+        json["search_resource_endpoint"],
+        serde_json::json!(format!(
+            "{base}{}",
+            state.config.server.paths.authzen_search_resource
+        ))
+    );
+    assert_eq!(
+        json["search_action_endpoint"],
+        serde_json::json!(format!(
+            "{base}{}",
+            state.config.server.paths.authzen_search_action
         ))
     );
 }
@@ -2242,4 +2266,489 @@ async fn authzen_configuration_serves_path_inserted_suffix() {
         assert_eq!(status, StatusCode::OK, "{uri}");
         assert_eq!(json, exact, "{uri}");
     }
+}
+
+/// A realm user for §8 subject-search fixtures.
+fn search_user(id: &str, email: Option<&str>) -> qid_core::models::User {
+    qid_core::models::User {
+        id: id.to_string(),
+        realm_id: "test".to_string(),
+        email: email.map(str::to_string),
+        email_verified: email.is_some(),
+        display_name: None,
+        failed_login_attempts: 0,
+        locked_until: None,
+        org: None,
+    }
+}
+
+/// POST one §8 search body with a fresh adapter credential and return the
+/// status plus the parsed JSON body.
+async fn post_search_body_at(
+    app: axum::Router,
+    state: &SharedState<qid_storage::FileRepository>,
+    uri: &str,
+    body: &serde_json::Value,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    post_authzen_body_at(app, state, uri, body).await
+}
+
+fn search_results(json: &serde_json::Value) -> &Vec<serde_json::Value> {
+    json.get("results")
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or_else(|| panic!("expected results array: {json}"))
+}
+
+/// Subject search: the realm's users (ids plus emails) are the candidate
+/// universe; the policy below permits a subset for the fixed action and
+/// resource, and results carry the requested type with sorted ids.
+#[tokio::test]
+async fn authzen_search_subject_returns_permitted_subjects_sorted() {
+    let fixture = state_with_bundle(
+        authzen_route_config(),
+        serde_json::json!({
+            "version": "1",
+            "default_decision": "deny",
+            "rules": [{
+                "name": "allow-read-reports",
+                "type": "allow",
+                "action": "document.read",
+                "resource_host": "reports.example",
+                "conditions": [{
+                    "field": "subject_id",
+                    "op": "in",
+                    "value": ["alice", "alice@example.com", "carol"]
+                }]
+            }]
+        }),
+    )
+    .await;
+    let state = fixture.state();
+    for (id, email) in [
+        ("alice", Some("alice@example.com")),
+        ("bob", Some("bob@example.com")),
+        ("carol", None),
+    ] {
+        state
+            .repo
+            .create_user(&search_user(id, email))
+            .await
+            .expect("user created");
+    }
+    let app = boxcar_app(&state);
+    let body = serde_json::json!({
+        "subject": {"type": "user"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "document", "id": "reports.example"}
+    });
+    let (status, json) = post_search_body_at(app, &state, "/access/v1/search/subject", &body).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+    let ids: Vec<&str> = search_results(&json)
+        .iter()
+        .map(|entry| {
+            assert_eq!(entry["type"], "user", "{entry}");
+            entry["id"].as_str().expect("string id")
+        })
+        .collect();
+    assert_eq!(ids, vec!["alice", "alice@example.com", "carol"], "{json}");
+}
+
+/// Subject search honors the configured cap: at most `authzen_search_max`
+/// candidates are evaluated, and results stay sorted.
+#[tokio::test]
+async fn authzen_search_subject_respects_search_max() {
+    let mut config = authzen_route_config();
+    config.server.paths.authzen_search_max = 2;
+    let fixture = state_with_bundle(
+        config,
+        serde_json::json!({
+            "version": "1",
+            "default_decision": "allow",
+            "rules": []
+        }),
+    )
+    .await;
+    let state = fixture.state();
+    for (id, email) in [
+        ("alice", Some("alice@example.com")),
+        ("bob", Some("bob@example.com")),
+        ("carol", None),
+    ] {
+        state
+            .repo
+            .create_user(&search_user(id, email))
+            .await
+            .expect("user created");
+    }
+    let app = boxcar_app(&state);
+    let body = serde_json::json!({
+        "subject": {"type": "user"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "document", "id": "reports.example"}
+    });
+    let (status, json) = post_search_body_at(app, &state, "/access/v1/search/subject", &body).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+    let ids: Vec<&str> = search_results(&json)
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("string id"))
+        .collect();
+    assert_eq!(ids, vec!["alice", "alice@example.com"], "{json}");
+}
+
+/// Subject types are opaque to evaluation (only non-emptiness is checked),
+/// so an unknown searched type still enumerates the realm users with the
+/// requested type echoed back.
+#[tokio::test]
+async fn authzen_search_subject_treats_unknown_types_as_opaque() {
+    let fixture = cache_ttl_state(authzen_route_config(), "allow").await;
+    let state = fixture.state();
+    state
+        .repo
+        .create_user(&search_user("alice", Some("alice@example.com")))
+        .await
+        .expect("user created");
+    let app = boxcar_app(&state);
+    let body = serde_json::json!({
+        "subject": {"type": "service-account"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "document", "id": "reports.example"}
+    });
+    let (status, json) = post_search_body_at(app, &state, "/access/v1/search/subject", &body).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+    let entries = search_results(&json);
+    assert_eq!(entries.len(), 2, "{json}");
+    for entry in entries {
+        assert_eq!(entry["type"], "service-account", "{entry}");
+    }
+}
+
+/// Resource search: the realm's OAuth resource servers (audiences plus
+/// resource indicators) are the candidate universe; the policy permits a
+/// subset for the fixed subject and action.
+#[tokio::test]
+async fn authzen_search_resource_returns_permitted_resources_sorted() {
+    use qid_core::config::OAuthResourceServerConfig;
+
+    let mut config = authzen_route_config();
+    config.realms[0].protocols.oauth.resource_servers = vec![
+        OAuthResourceServerConfig {
+            audience: "api://archive".to_string(),
+            resources: vec![],
+            scopes: vec![],
+            introspection_client_ids: vec![],
+            token_exchange_requester_client_ids: vec![],
+            require_sender_constraint: false,
+            high_risk: false,
+        },
+        OAuthResourceServerConfig {
+            audience: "api://docs".to_string(),
+            resources: vec!["https://docs.example/files".to_string()],
+            scopes: vec![],
+            introspection_client_ids: vec![],
+            token_exchange_requester_client_ids: vec![],
+            require_sender_constraint: false,
+            high_risk: false,
+        },
+    ];
+    let fixture = state_with_bundle(
+        config,
+        serde_json::json!({
+            "version": "1",
+            "default_decision": "deny",
+            "rules": [
+                {
+                    "name": "allow-docs",
+                    "type": "allow",
+                    "action": "document.read",
+                    "resource_host": "https://docs.example/files"
+                },
+                {
+                    "name": "allow-archive",
+                    "type": "allow",
+                    "action": "document.read",
+                    "resource_host": "api://archive"
+                }
+            ]
+        }),
+    )
+    .await;
+    let state = fixture.state();
+    let app = boxcar_app(&state);
+    let body = serde_json::json!({
+        "subject": {"type": "user", "id": "alice"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "repository"}
+    });
+    let (status, json) =
+        post_search_body_at(app, &state, "/access/v1/search/resource", &body).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+    let ids: Vec<&str> = search_results(&json)
+        .iter()
+        .map(|entry| {
+            assert_eq!(entry["type"], "repository", "{entry}");
+            entry["id"].as_str().expect("string id")
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["api://archive", "https://docs.example/files"],
+        "{json}"
+    );
+}
+
+/// Action search: the distinct action names in the active bundle (rule
+/// actions plus nested `MatchAction` expression actions) are the candidate
+/// universe; only names that permit for the fixed subject/resource return.
+#[tokio::test]
+async fn authzen_search_action_returns_permitted_action_names() {
+    let fixture = state_with_bundle(
+        authzen_route_config(),
+        serde_json::json!({
+            "version": "1",
+            "default_decision": "deny",
+            "rules": [
+                {"name": "allow-read", "type": "allow", "action": "document.read"},
+                {
+                    "name": "allow-delete",
+                    "type": "allow",
+                    "action": "document.delete",
+                    "conditions": [{
+                        "field": "subject_id",
+                        "op": "equals",
+                        "value": "carol"
+                    }]
+                },
+                {
+                    "name": "allow-approve",
+                    "type": "allow",
+                    "action": "*",
+                    "expression": {"or": [{"in_group": "editors"}, {"action": "document.approve"}]}
+                }
+            ]
+        }),
+    )
+    .await;
+    let state = fixture.state();
+    let app = boxcar_app(&state);
+    let body = serde_json::json!({
+        "subject": {"type": "user", "id": "alice"},
+        "resource": {"type": "document", "id": "reports.example"}
+    });
+    let (status, json) = post_search_body_at(app, &state, "/access/v1/search/action", &body).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+    let names: Vec<&str> = search_results(&json)
+        .iter()
+        .map(|entry| entry["name"].as_str().expect("string name"))
+        .collect();
+    assert_eq!(names, vec!["document.approve", "document.read"], "{json}");
+}
+
+/// A deny-all realm searches to empty results, never an error.
+#[tokio::test]
+async fn authzen_search_empty_universe_or_no_permits_returns_empty_results() {
+    let fixture = cache_ttl_state(authzen_route_config(), "deny").await;
+    let state = fixture.state();
+    let app = boxcar_app(&state);
+    // No users exist, and the bundle names no actions: every dimension is empty.
+    for (uri, body) in [
+        (
+            "/access/v1/search/subject",
+            serde_json::json!({
+                "subject": {"type": "user"},
+                "action": {"name": "document.read"},
+                "resource": {"type": "document", "id": "reports.example"}
+            }),
+        ),
+        (
+            "/access/v1/search/resource",
+            serde_json::json!({
+                "subject": {"type": "user", "id": "alice"},
+                "action": {"name": "document.read"},
+                "resource": {"type": "document"}
+            }),
+        ),
+        (
+            "/access/v1/search/action",
+            serde_json::json!({
+                "subject": {"type": "user", "id": "alice"},
+                "resource": {"type": "document", "id": "reports.example"}
+            }),
+        ),
+    ] {
+        let (status, json) = post_search_body_at(app.clone(), &state, uri, &body).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{uri}: {json}");
+        assert_eq!(search_results(&json).len(), 0, "{uri}: {json}");
+    }
+}
+
+/// Search validation mirrors evaluation transport errors: a searched entity
+/// carrying an id is rejected, a blank type is rejected, a present action is
+/// rejected from action search, and missing entities report the same
+/// missing-entity shape error evaluation uses.
+#[tokio::test]
+async fn authzen_search_validation_errors() {
+    let fixture = cache_ttl_state(authzen_route_config(), "allow").await;
+    let state = fixture.state();
+    let app = boxcar_app(&state);
+
+    let cases = [
+        (
+            "/access/v1/search/subject",
+            serde_json::json!({
+                "subject": {"type": "user", "id": "alice"},
+                "action": {"name": "document.read"},
+                "resource": {"type": "document", "id": "reports.example"}
+            }),
+            "subject.id",
+            "must not be present",
+        ),
+        (
+            "/access/v1/search/subject",
+            serde_json::json!({
+                "subject": {"type": "  "},
+                "action": {"name": "document.read"},
+                "resource": {"type": "document", "id": "reports.example"}
+            }),
+            "blank subject.type",
+            "subject.type",
+        ),
+        (
+            "/access/v1/search/subject",
+            serde_json::json!({
+                "subject": {"type": "user"},
+                "resource": {"type": "document", "id": "reports.example"}
+            }),
+            "missing action",
+            "missing action",
+        ),
+        (
+            "/access/v1/search/subject",
+            serde_json::json!({
+                "action": {"name": "document.read"},
+                "resource": {"type": "document", "id": "reports.example"}
+            }),
+            "missing subject",
+            "missing subject",
+        ),
+        (
+            "/access/v1/search/subject",
+            serde_json::json!({"subject": {"id": "alice"}}),
+            "missing subject.type",
+            "expected shape",
+        ),
+        (
+            "/access/v1/search/resource",
+            serde_json::json!({
+                "subject": {"type": "user", "id": "alice"},
+                "action": {"name": "document.read"},
+                "resource": {"type": "document", "id": "reports.example"}
+            }),
+            "resource.id",
+            "must not be present",
+        ),
+        (
+            "/access/v1/search/resource",
+            serde_json::json!({
+                "subject": {"type": "user", "id": "alice"},
+                "action": {"name": "document.read"},
+                "resource": {"type": "  "}
+            }),
+            "blank resource.type",
+            "resource.type",
+        ),
+        (
+            "/access/v1/search/action",
+            serde_json::json!({
+                "subject": {"type": "user", "id": "alice"},
+                "action": {"name": "document.read"},
+                "resource": {"type": "document", "id": "reports.example"}
+            }),
+            "present action",
+            "must not be present",
+        ),
+        (
+            "/access/v1/search/action",
+            serde_json::json!({
+                "resource": {"type": "document", "id": "reports.example"}
+            }),
+            "missing subject",
+            "missing subject",
+        ),
+        (
+            "/access/v1/search/action",
+            serde_json::json!({
+                "subject": {"type": "user", "id": "  "},
+                "resource": {"type": "document", "id": "reports.example"}
+            }),
+            "blank subject.id",
+            "subject.id",
+        ),
+    ];
+
+    for (uri, body, case, fragment) in cases {
+        let (status, json) = post_search_body_at(app.clone(), &state, uri, &body).await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::BAD_REQUEST,
+            "{case}: {json}"
+        );
+        let body_bytes = json.to_string();
+        assert!(
+            body_bytes.contains(fragment),
+            "{case}: expected {fragment:?} in {json}"
+        );
+    }
+}
+
+/// Search endpoints authenticate the adapter exactly like evaluation: no
+/// credential is 401, and the fixed entities are validated even when the
+/// candidate universe is empty.
+#[tokio::test]
+async fn authzen_search_requires_authentication() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode, header::CONTENT_TYPE},
+    };
+    use tower::ServiceExt;
+
+    let fixture = cache_ttl_state(authzen_route_config(), "allow").await;
+    let state = fixture.state();
+    let app = boxcar_app(&state);
+    let body = serde_json::json!({
+        "subject": {"type": "user"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "document", "id": "reports.example"}
+    })
+    .to_string();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/access/v1/search/subject")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// Custom search paths are honored by the router.
+#[tokio::test]
+async fn authzen_search_custom_paths_are_routed() {
+    let mut config = authzen_route_config();
+    config.server.paths.authzen_search_subject = "/custom/search/subjects".to_string();
+    let fixture = cache_ttl_state(config, "allow").await;
+    let state = fixture.state();
+    let app = boxcar_app(&state);
+    let (status, json) = post_search_body_at(
+        app,
+        &state,
+        "/custom/search/subjects",
+        &serde_json::json!({
+            "subject": {"type": "user"},
+            "action": {"name": "document.read"},
+            "resource": {"type": "document", "id": "reports.example"}
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+    assert!(json.get("results").is_some(), "{json}");
 }

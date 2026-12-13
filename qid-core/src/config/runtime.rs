@@ -738,6 +738,9 @@ fn default_cors_headers() -> Vec<String> {
 
 /// Default maximum number of entries in one Authorization API 1.0 §7 boxcar.
 pub const DEFAULT_AUTHZEN_EVALUATIONS_MAX: usize = 100;
+/// Default maximum number of candidates evaluated (and results returned) by
+/// one Authorization API 1.0 §8 search request.
+pub const DEFAULT_AUTHZEN_SEARCH_MAX: usize = 100;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -786,6 +789,14 @@ pub struct ServerPaths {
     pub authzen_evaluations: String,
     #[serde(default = "default_authzen_evaluations_max")]
     pub authzen_evaluations_max: usize,
+    #[serde(default = "default_authzen_search_subject_path")]
+    pub authzen_search_subject: String,
+    #[serde(default = "default_authzen_search_resource_path")]
+    pub authzen_search_resource: String,
+    #[serde(default = "default_authzen_search_action_path")]
+    pub authzen_search_action: String,
+    #[serde(default = "default_authzen_search_max")]
+    pub authzen_search_max: usize,
     #[serde(default = "default_assertion_path")]
     pub assertion: String,
     #[serde(default = "default_auth_password_path")]
@@ -846,6 +857,10 @@ impl Default for ServerPaths {
             authzen_evaluation: default_authzen_evaluation_path(),
             authzen_evaluations: default_authzen_evaluations_path(),
             authzen_evaluations_max: default_authzen_evaluations_max(),
+            authzen_search_subject: default_authzen_search_subject_path(),
+            authzen_search_resource: default_authzen_search_resource_path(),
+            authzen_search_action: default_authzen_search_action_path(),
+            authzen_search_max: default_authzen_search_max(),
             assertion: default_assertion_path(),
             auth_password: default_auth_password_path(),
             auth_email_magic_link_send: default_auth_email_magic_link_send_path(),
@@ -912,6 +927,15 @@ impl ServerPaths {
             ("pep_decision", self.pep_decision.as_str()),
             ("authzen_evaluation", self.authzen_evaluation.as_str()),
             ("authzen_evaluations", self.authzen_evaluations.as_str()),
+            (
+                "authzen_search_subject",
+                self.authzen_search_subject.as_str(),
+            ),
+            (
+                "authzen_search_resource",
+                self.authzen_search_resource.as_str(),
+            ),
+            ("authzen_search_action", self.authzen_search_action.as_str()),
             ("assertion", self.assertion.as_str()),
             ("auth_password", self.auth_password.as_str()),
             (
@@ -989,6 +1013,11 @@ impl ServerPaths {
         if self.authzen_evaluations_max == 0 {
             return Err(QidError::Config {
                 message: "server.paths.authzen_evaluations_max must be at least 1".to_string(),
+            });
+        }
+        if self.authzen_search_max == 0 {
+            return Err(QidError::Config {
+                message: "server.paths.authzen_search_max must be at least 1".to_string(),
             });
         }
         for path in [
@@ -1098,6 +1127,18 @@ fn default_authzen_evaluations_path() -> String {
 }
 fn default_authzen_evaluations_max() -> usize {
     DEFAULT_AUTHZEN_EVALUATIONS_MAX
+}
+fn default_authzen_search_subject_path() -> String {
+    "/access/v1/search/subject".to_string()
+}
+fn default_authzen_search_resource_path() -> String {
+    "/access/v1/search/resource".to_string()
+}
+fn default_authzen_search_action_path() -> String {
+    "/access/v1/search/action".to_string()
+}
+fn default_authzen_search_max() -> usize {
+    DEFAULT_AUTHZEN_SEARCH_MAX
 }
 fn default_assertion_path() -> String {
     "/pep/:realm/assertion".to_string()

@@ -285,6 +285,52 @@ pub struct PolicyBundle {
     pub default_decision: Decision,
 }
 
+impl PolicyBundle {
+    /// Distinct concrete action names the bundle can match, sorted: every
+    /// rule action except the `*` wildcard, plus actions named by
+    /// `MatchAction` expressions at any nesting depth. Actions referenced
+    /// only inside generic conditions are not enumerated.
+    pub fn named_actions(&self) -> Vec<String> {
+        let mut actions = std::collections::BTreeSet::new();
+        for rule in &self.rules {
+            if rule.action != "*" {
+                actions.insert(rule.action.clone());
+            }
+            if let Some(expression) = rule.expression.as_ref() {
+                collect_expression_actions(expression, &mut actions);
+            }
+        }
+        actions.into_iter().collect()
+    }
+}
+
+/// Collect actions named by `MatchAction` expressions, recursing through
+/// boolean combinators. Other expression shapes name no action.
+fn collect_expression_actions(
+    expression: &Expression,
+    into: &mut std::collections::BTreeSet<String>,
+) {
+    match expression {
+        Expression::MatchAction { action } => {
+            if action != "*" {
+                into.insert(action.clone());
+            }
+        }
+        Expression::And { and } => {
+            for nested in and {
+                collect_expression_actions(nested, into);
+            }
+        }
+        Expression::Or { or } => {
+            for nested in or {
+                collect_expression_actions(nested, into);
+            }
+        }
+        Expression::Not { not } => collect_expression_actions(not, into),
+        Expression::Condition(_) | Expression::InGroup { .. } | Expression::RebacCheck { .. } => {}
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {

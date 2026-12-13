@@ -1328,6 +1328,11 @@ fn server_paths_default_values() {
     assert_eq!(p.authzen_evaluations, "/access/v1/evaluations");
     assert_eq!(p.authzen_evaluations_max, DEFAULT_AUTHZEN_EVALUATIONS_MAX);
     assert_eq!(DEFAULT_AUTHZEN_EVALUATIONS_MAX, 100);
+    assert_eq!(p.authzen_search_subject, "/access/v1/search/subject");
+    assert_eq!(p.authzen_search_resource, "/access/v1/search/resource");
+    assert_eq!(p.authzen_search_action, "/access/v1/search/action");
+    assert_eq!(p.authzen_search_max, DEFAULT_AUTHZEN_SEARCH_MAX);
+    assert_eq!(DEFAULT_AUTHZEN_SEARCH_MAX, 100);
     assert_eq!(p.assertion, "/pep/:realm/assertion");
     assert_eq!(p.auth_password, "/api/v1/:realm/auth/password");
     assert_eq!(
@@ -2487,6 +2492,52 @@ fn server_paths_well_known_authzen_trimmed_collision_rejected() {
         "{err}"
     );
     assert!(err.message().contains("jwks"), "{err}");
+}
+
+#[test]
+fn server_paths_authzen_search_custom_paths_are_honored() {
+    let mut config = minimal_config();
+    config.server.paths.authzen_search_subject = "/custom/search/subjects".to_string();
+    config.server.paths.authzen_search_resource = "/custom/search/resources".to_string();
+    config.server.paths.authzen_search_action = "/custom/search/actions".to_string();
+    config.server.paths.authzen_search_max = 10;
+    config.validate().expect("custom search paths validate");
+    assert_eq!(
+        config.server.paths.authzen_search_subject,
+        "/custom/search/subjects"
+    );
+    assert_eq!(config.server.paths.authzen_search_max, 10);
+}
+
+#[test]
+fn server_paths_authzen_search_duplicate_path_rejected() {
+    for field in [
+        "authzen_search_subject",
+        "authzen_search_resource",
+        "authzen_search_action",
+    ] {
+        let mut config = minimal_config();
+        let health = config.server.paths.health.clone();
+        match field {
+            "authzen_search_subject" => config.server.paths.authzen_search_subject = health,
+            "authzen_search_resource" => config.server.paths.authzen_search_resource = health,
+            _ => config.server.paths.authzen_search_action = health,
+        }
+        let err = config.validate().unwrap_err();
+        assert!(err.message().contains("duplicate"), "{field}: {err}");
+    }
+}
+
+#[test]
+fn server_paths_authzen_search_max_must_be_at_least_one() {
+    let mut config = minimal_config();
+    config.server.paths.authzen_search_max = 0;
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message()
+            .contains("authzen_search_max must be at least 1"),
+        "{err}"
+    );
 }
 
 #[test]

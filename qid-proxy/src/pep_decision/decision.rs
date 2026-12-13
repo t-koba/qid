@@ -113,6 +113,20 @@ pub(crate) fn pep_decision_risk_advisory(req: &PepDecisionRequest) -> PepDecisio
     }
 }
 
+/// Evaluate one AuthZEN triple through a loaded policy engine, returning
+/// the permit bit alongside the full details. This is the single evaluation
+/// core shared by the single/boxcar endpoints and the §8 search endpoints:
+/// search varies one dimension and keeps every triple whose decision permits.
+pub(crate) async fn authzen_permit(
+    policy_engine: &NativePolicyEngine,
+    req: &AuthZenEvaluationRequest,
+) -> QidResult<(bool, DecisionDetails)> {
+    let ctx = authzen_policy_context(req)?;
+    let details = policy_engine.decide(&ctx).await;
+    let allowed = matches!(details.decision, Decision::Allow | Decision::AuditOnly);
+    Ok((allowed, details))
+}
+
 pub(crate) fn authzen_policy_context(req: &AuthZenEvaluationRequest) -> QidResult<PolicyContext> {
     let Some(subject) = req.subject.as_ref() else {
         return Err(QidError::BadRequest {

@@ -44,6 +44,18 @@ pub fn pep_decision_routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<Sha
             &paths.authzen_evaluations,
             post(authzen_evaluate).layer(middleware::from_fn(require_authzen_content_type)),
         )
+        .route(
+            &paths.authzen_search_subject,
+            post(authzen_search_subject).layer(middleware::from_fn(require_authzen_content_type)),
+        )
+        .route(
+            &paths.authzen_search_resource,
+            post(authzen_search_resource).layer(middleware::from_fn(require_authzen_content_type)),
+        )
+        .route(
+            &paths.authzen_search_action,
+            post(authzen_search_action).layer(middleware::from_fn(require_authzen_content_type)),
+        )
         .route(&paths.pep_decision, post(check));
     // Register the trimmed base (never the verbatim configured path), its
     // trailing-slash form, and the path-inserted suffix form exactly once:
@@ -74,14 +86,17 @@ pub fn pep_decision_routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<Sha
 /// https; a deployment serving plain http gets an http value here — qid never
 /// fabricates https).
 ///
-/// The document carries exactly the three endpoint fields. There are no
-/// `search_*` fields (the PDP advertises no search capability), and neither
+/// The document carries the three evaluation endpoint fields plus the
+/// three Authorization API 1.0 §8 search endpoint fields. Neither
 /// `capabilities` nor `signed_metadata` is published.
 #[derive(Debug, Clone, Serialize)]
 pub struct AuthZenPdpMetadata {
     pub policy_decision_point: String,
     pub access_evaluation_endpoint: String,
     pub access_evaluations_endpoint: String,
+    pub search_subject_endpoint: String,
+    pub search_resource_endpoint: String,
+    pub search_action_endpoint: String,
 }
 
 async fn authzen_configuration<R: Repository>(
@@ -100,6 +115,18 @@ async fn authzen_configuration<R: Repository>(
         access_evaluations_endpoint: format!(
             "{base}{}",
             state.config.server.paths.authzen_evaluations
+        ),
+        search_subject_endpoint: format!(
+            "{base}{}",
+            state.config.server.paths.authzen_search_subject
+        ),
+        search_resource_endpoint: format!(
+            "{base}{}",
+            state.config.server.paths.authzen_search_resource
+        ),
+        search_action_endpoint: format!(
+            "{base}{}",
+            state.config.server.paths.authzen_search_action
         ),
     })
 }
@@ -984,6 +1011,461 @@ fn mark_authzen_deny_truncation(response: &mut AuthZenEvaluationResponse) {
     response.context.reason = "deny_on_first_deny".to_string();
 }
 
+// ---------------------------------------------------------------------------
+// Authorization API 1.0 §8 search.
+// ---------------------------------------------------------------------------
+
+/// Authorization API 1.0 §8 subject search request. The searched subject
+/// carries its type only: a present `id` is rejected, while a missing `type`
+/// fails request-shape validation exactly like evaluation. Every other
+/// entity is complete exactly as in evaluation. Unknown fields are ignored
+/// per §10.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuthZenSubjectSearchRequest {
+    #[serde(default)]
+    pub subject: Option<AuthZenSubjectQuery>,
+    #[serde(default)]
+    pub action: Option<AuthZenAction>,
+    #[serde(default)]
+    pub resource: Option<AuthZenEntity>,
+    #[serde(
+        default,
+        deserialize_with = "qid_core::web::deserialize_preserved_string_map"
+    )]
+    pub context: HashMap<String, serde_json::Value>,
+}
+
+/// Authorization API 1.0 §8 resource search request, mirroring the subject
+/// search shape with the searched resource carrying its type only.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuthZenResourceSearchRequest {
+    #[serde(default)]
+    pub subject: Option<AuthZenEntity>,
+    #[serde(default)]
+    pub action: Option<AuthZenAction>,
+    #[serde(default)]
+    pub resource: Option<AuthZenResourceQuery>,
+    #[serde(
+        default,
+        deserialize_with = "qid_core::web::deserialize_preserved_string_map"
+    )]
+    pub context: HashMap<String, serde_json::Value>,
+}
+
+/// Authorization API 1.0 §8 action search request: the action is searched, so
+/// the field is omitted entirely and a present one is rejected. Subject and
+/// resource are complete exactly as in evaluation.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuthZenActionSearchRequest {
+    #[serde(default)]
+    pub subject: Option<AuthZenEntity>,
+    #[serde(default)]
+    pub action: Option<AuthZenAction>,
+    #[serde(default)]
+    pub resource: Option<AuthZenEntity>,
+    #[serde(
+        default,
+        deserialize_with = "qid_core::web::deserialize_preserved_string_map"
+    )]
+    pub context: HashMap<String, serde_json::Value>,
+}
+
+/// The searched subject of a §8 subject search: type only, no identifier.
+/// `properties` ride along on every candidate evaluation exactly as
+/// evaluation consumes them; they filter nothing by themselves.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuthZenSubjectQuery {
+    pub r#type: String,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "qid_core::web::deserialize_preserved_string_map"
+    )]
+    pub properties: HashMap<String, serde_json::Value>,
+}
+
+/// The searched resource of a §8 resource search: type only, no identifier.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuthZenResourceQuery {
+    pub r#type: String,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "qid_core::web::deserialize_preserved_string_map"
+    )]
+    pub properties: HashMap<String, serde_json::Value>,
+}
+
+/// Authorization API 1.0 §8 search response: the permitted members of the
+/// searched dimension, sorted. An empty universe (or no permits) is an empty
+/// array, never an error. Subject/resource entries carry `type` plus `id`;
+/// action entries carry `name`.
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthZenSearchResponse<T: Serialize> {
+    pub results: Vec<T>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthZenSubjectSearchResult {
+    pub r#type: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthZenResourceSearchResult {
+    pub r#type: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthZenActionSearchResult {
+    pub name: String,
+}
+
+async fn authzen_search_subject<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+    headers: HeaderMap,
+    JsonObject(req): JsonObject<AuthZenSubjectSearchRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_authzen_json_content_type(&headers) {
+        return qid_http::error_response(e);
+    }
+    let auth = match authenticate_authzen_adapter(&headers, &state) {
+        Ok(auth) => auth,
+        Err(e) => return qid_http::error_response(e),
+    };
+    match do_authzen_search_subject(&state, &req, &auth).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => qid_http::error_response(e),
+    }
+}
+
+async fn authzen_search_resource<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+    headers: HeaderMap,
+    JsonObject(req): JsonObject<AuthZenResourceSearchRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_authzen_json_content_type(&headers) {
+        return qid_http::error_response(e);
+    }
+    let auth = match authenticate_authzen_adapter(&headers, &state) {
+        Ok(auth) => auth,
+        Err(e) => return qid_http::error_response(e),
+    };
+    match do_authzen_search_resource(&state, &req, &auth).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => qid_http::error_response(e),
+    }
+}
+
+async fn authzen_search_action<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+    headers: HeaderMap,
+    JsonObject(req): JsonObject<AuthZenActionSearchRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_authzen_json_content_type(&headers) {
+        return qid_http::error_response(e);
+    }
+    let auth = match authenticate_authzen_adapter(&headers, &state) {
+        Ok(auth) => auth,
+        Err(e) => return qid_http::error_response(e),
+    };
+    match do_authzen_search_action(&state, &req, &auth).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => qid_http::error_response(e),
+    }
+}
+
+/// Reject a §8 search whose required entities are absent, with the same
+/// missing-entity shape error the single-evaluation endpoint reports.
+fn authzen_search_missing(entities: &[(&str, bool)]) -> QidResult<()> {
+    let missing: Vec<String> = entities
+        .iter()
+        .filter(|(_, present)| !present)
+        .map(|(name, _)| (*name).to_string())
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(QidError::BadRequest {
+        message: format!(
+            "the request body does not match the expected shape: missing {}",
+            missing.join(", ")
+        ),
+    })
+}
+
+/// Borrow an entity whose presence the caller just validated. The missing
+/// case is unreachable; it surfaces as an internal error, never a 400.
+fn search_present<'a, T>(value: Option<&'a T>, entity: &str) -> QidResult<&'a T> {
+    value.ok_or_else(|| QidError::Internal {
+        message: format!("AuthZEN {entity} validated present but missing"),
+    })
+}
+
+async fn do_authzen_search_subject<R: Repository>(
+    state: &SharedState<R>,
+    req: &AuthZenSubjectSearchRequest,
+    auth: &AdapterAuthentication,
+) -> QidResult<AuthZenSearchResponse<AuthZenSubjectSearchResult>> {
+    authzen_search_missing(&[
+        ("subject", req.subject.is_some()),
+        ("action", req.action.is_some()),
+        ("resource", req.resource.is_some()),
+    ])?;
+    let query = search_present(req.subject.as_ref(), "subject")?;
+    if query.id.is_some() {
+        return Err(QidError::BadRequest {
+            message: "AuthZEN subject.id must not be present in a subject search".to_string(),
+        });
+    }
+    if query.r#type.trim().is_empty() {
+        return Err(QidError::BadRequest {
+            message: "AuthZEN subject.type must not be empty".to_string(),
+        });
+    }
+    let action = search_present(req.action.as_ref(), "action")?;
+    let resource = search_present(req.resource.as_ref(), "resource")?;
+    // Validate the fixed entities once with the same mapping evaluation
+    // uses, so a malformed action or resource fails even with no candidates.
+    authzen_policy_context(&AuthZenEvaluationRequest {
+        subject: Some(AuthZenEntity {
+            r#type: query.r#type.clone(),
+            id: "authzen-search-probe".to_string(),
+            properties: HashMap::new(),
+        }),
+        action: Some(action.clone()),
+        resource: Some(resource.clone()),
+        context: req.context.clone(),
+        evaluations: None,
+        options: None,
+    })?;
+    let max = state.config.server.paths.authzen_search_max;
+    let candidates = authzen_subject_candidates(state, &auth.realm_id, max).await?;
+    let policy_engine = load_policy_engine(state, &auth.realm_id).await?;
+    let mut results = Vec::new();
+    for id in candidates {
+        let trial = AuthZenEvaluationRequest {
+            subject: Some(AuthZenEntity {
+                r#type: query.r#type.clone(),
+                id: id.clone(),
+                properties: query.properties.clone(),
+            }),
+            action: Some(action.clone()),
+            resource: Some(resource.clone()),
+            context: req.context.clone(),
+            evaluations: None,
+            options: None,
+        };
+        let (allowed, _) = authzen_permit(&policy_engine, &trial).await?;
+        if allowed {
+            results.push(AuthZenSubjectSearchResult {
+                r#type: query.r#type.clone(),
+                id,
+            });
+        }
+    }
+    Ok(AuthZenSearchResponse { results })
+}
+
+async fn do_authzen_search_resource<R: Repository>(
+    state: &SharedState<R>,
+    req: &AuthZenResourceSearchRequest,
+    auth: &AdapterAuthentication,
+) -> QidResult<AuthZenSearchResponse<AuthZenResourceSearchResult>> {
+    authzen_search_missing(&[
+        ("subject", req.subject.is_some()),
+        ("action", req.action.is_some()),
+        ("resource", req.resource.is_some()),
+    ])?;
+    let query = search_present(req.resource.as_ref(), "resource")?;
+    if query.id.is_some() {
+        return Err(QidError::BadRequest {
+            message: "AuthZEN resource.id must not be present in a resource search".to_string(),
+        });
+    }
+    if query.r#type.trim().is_empty() {
+        return Err(QidError::BadRequest {
+            message: "AuthZEN resource.type must not be empty".to_string(),
+        });
+    }
+    let subject = search_present(req.subject.as_ref(), "subject")?;
+    let action = search_present(req.action.as_ref(), "action")?;
+    // Validate the fixed entities once with the same mapping evaluation
+    // uses, so a malformed subject or action fails even with no candidates.
+    authzen_policy_context(&AuthZenEvaluationRequest {
+        subject: Some(subject.clone()),
+        action: Some(action.clone()),
+        resource: Some(AuthZenEntity {
+            r#type: query.r#type.clone(),
+            id: "authzen-search-probe".to_string(),
+            properties: HashMap::new(),
+        }),
+        context: req.context.clone(),
+        evaluations: None,
+        options: None,
+    })?;
+    let max = state.config.server.paths.authzen_search_max;
+    let candidates = authzen_resource_candidates(&state.config, &auth.realm_id, max);
+    let policy_engine = load_policy_engine(state, &auth.realm_id).await?;
+    let mut results = Vec::new();
+    for id in candidates {
+        let trial = AuthZenEvaluationRequest {
+            subject: Some(subject.clone()),
+            action: Some(action.clone()),
+            resource: Some(AuthZenEntity {
+                r#type: query.r#type.clone(),
+                id: id.clone(),
+                properties: query.properties.clone(),
+            }),
+            context: req.context.clone(),
+            evaluations: None,
+            options: None,
+        };
+        let (allowed, _) = authzen_permit(&policy_engine, &trial).await?;
+        if allowed {
+            results.push(AuthZenResourceSearchResult {
+                r#type: query.r#type.clone(),
+                id,
+            });
+        }
+    }
+    Ok(AuthZenSearchResponse { results })
+}
+
+async fn do_authzen_search_action<R: Repository>(
+    state: &SharedState<R>,
+    req: &AuthZenActionSearchRequest,
+    auth: &AdapterAuthentication,
+) -> QidResult<AuthZenSearchResponse<AuthZenActionSearchResult>> {
+    authzen_search_missing(&[
+        ("subject", req.subject.is_some()),
+        ("resource", req.resource.is_some()),
+    ])?;
+    if req.action.is_some() {
+        return Err(QidError::BadRequest {
+            message: "AuthZEN action must not be present in an action search".to_string(),
+        });
+    }
+    let subject = search_present(req.subject.as_ref(), "subject")?;
+    let resource = search_present(req.resource.as_ref(), "resource")?;
+    // Validate the fixed entities once with the same mapping evaluation
+    // uses, so a malformed subject or resource fails even with no candidates.
+    authzen_policy_context(&AuthZenEvaluationRequest {
+        subject: Some(subject.clone()),
+        action: Some(AuthZenAction {
+            name: "authzen-search-probe".to_string(),
+            properties: HashMap::new(),
+        }),
+        resource: Some(resource.clone()),
+        context: req.context.clone(),
+        evaluations: None,
+        options: None,
+    })?;
+    let max = state.config.server.paths.authzen_search_max;
+    let candidates = authzen_action_candidates(state, &auth.realm_id, max).await?;
+    let policy_engine = load_policy_engine(state, &auth.realm_id).await?;
+    let mut results = Vec::new();
+    for name in candidates {
+        let trial = AuthZenEvaluationRequest {
+            subject: Some(subject.clone()),
+            action: Some(AuthZenAction {
+                name: name.clone(),
+                properties: HashMap::new(),
+            }),
+            resource: Some(resource.clone()),
+            context: req.context.clone(),
+            evaluations: None,
+            options: None,
+        };
+        let (allowed, _) = authzen_permit(&policy_engine, &trial).await?;
+        if allowed {
+            results.push(AuthZenActionSearchResult { name });
+        }
+    }
+    Ok(AuthZenSearchResponse { results })
+}
+
+/// Subject universe for §8 subject search: the realm's users, each as its
+/// record id plus its email when present and distinct, sorted and bounded.
+/// Evaluation never resolves subject ids against the repository — any
+/// non-empty id evaluates — so the subject type is opaque to decisions and
+/// every requested type shares this universe; the requested type is echoed
+/// back on each result.
+async fn authzen_subject_candidates<R: Repository>(
+    state: &SharedState<R>,
+    realm_id: &str,
+    max: usize,
+) -> QidResult<Vec<String>> {
+    let users = state
+        .repo
+        .list_users_page(&realm_id.to_string().into(), 0, max)
+        .await?;
+    let mut candidates = Vec::with_capacity(users.len());
+    for user in &users {
+        if !user.id.trim().is_empty() {
+            candidates.push(user.id.clone());
+        }
+        if let Some(email) = user.email.as_deref()
+            && !email.trim().is_empty()
+            && email != user.id
+        {
+            candidates.push(email.to_string());
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+    candidates.truncate(max);
+    Ok(candidates)
+}
+
+/// Resource universe for §8 resource search: the realm's configured OAuth
+/// resource servers, each as its audience plus every resource indicator,
+/// sorted, deduplicated and bounded. Policy rules discriminate resources
+/// only by host string, so any string evaluates; this inventory is the
+/// deployment's declared resource set.
+fn authzen_resource_candidates(config: &QidConfig, realm_id: &str, max: usize) -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Some(realm) = config.realms.iter().find(|realm| realm.id == realm_id) {
+        for server in &realm.protocols.oauth.resource_servers {
+            candidates.push(server.audience.clone());
+            candidates.extend(server.resources.iter().cloned());
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+    candidates.truncate(max);
+    candidates
+}
+
+/// Action universe for §8 action search: the distinct concrete action names
+/// in the realm's active policy bundle, sorted and bounded. Without a
+/// bundle there is nothing to enumerate, so the universe is empty. Every
+/// candidate is verified through the shared evaluation core, so each
+/// returned name genuinely permits for the given subject and resource.
+async fn authzen_action_candidates<R: Repository>(
+    state: &SharedState<R>,
+    realm_id: &str,
+    max: usize,
+) -> QidResult<Vec<String>> {
+    let active = state
+        .repo
+        .get_active_policy_bundle(&realm_id.to_string().into())
+        .await?;
+    let Some(bundle) = active else {
+        return Ok(Vec::new());
+    };
+    let policy: qid_policy::PolicyBundle = serde_json::from_value(bundle.compiled_json.clone())
+        .map_err(|e| QidError::Config {
+            message: format!("invalid policy bundle: {e}"),
+        })?;
+    let mut actions = policy.named_actions();
+    actions.truncate(max);
+    Ok(actions)
+}
+
 fn authenticate_authzen_adapter<R: Repository>(
     headers: &HeaderMap,
     state: &SharedState<R>,
@@ -1055,9 +1537,7 @@ async fn do_authzen_evaluate<R: Repository>(
 ) -> QidResult<AuthZenEvaluationResponse> {
     let _start = std::time::Instant::now();
     let policy_engine = load_policy_engine(state, &auth.realm_id).await?;
-    let ctx = authzen_policy_context(req)?;
-    let details = policy_engine.decide(&ctx).await;
-    let allowed = matches!(details.decision, Decision::Allow | Decision::AuditOnly);
+    let (allowed, details) = authzen_permit(&policy_engine, req).await?;
     let reason = match details.decision {
         Decision::Allow => "allow",
         Decision::Deny => "deny",
@@ -1075,7 +1555,7 @@ async fn do_authzen_evaluate<R: Repository>(
         time: qid_core::util::now_seconds().to_string(),
         tenant: auth.tenant_id.clone(),
         realm: Some(auth.realm_id.clone()),
-        subject: ctx.subject_id.clone(),
+        subject: req.subject.as_ref().map(|subject| subject.id.clone()),
         decision: Some(reason.to_string()),
         decision_id: Some(details.policy_id.clone()),
         extra: HashMap::new(),

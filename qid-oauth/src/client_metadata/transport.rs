@@ -1,5 +1,6 @@
 use std::{
-    net::IpAddr,
+    future::Future,
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -30,6 +31,7 @@ use super::{
 /// port, defaulting to 443) is resolved with Tokio, every resolved address
 /// must be public unicast, the connection is pinned to the first resolved
 /// address, and TLS uses the URL host exactly as pinned sources do.
+/// Resolution and retrieval share one `timeout` deadline from fetch start.
 pub struct MetadataSource<'a> {
     /// HTTPS domain URL, already in reqwest's serialized form (including path).
     pub client_id: &'a str,
@@ -86,30 +88,33 @@ impl<'a> MetadataSource<'a> {
         if domain.parse::<IpAddr>().is_ok() {
             return Err(Invalid);
         }
-        if self.max_bytes == 0
-            || self.timeout.is_zero()
-            || Instant::now().checked_add(self.timeout).is_none()
-        {
+        if self.max_bytes == 0 || self.timeout.is_zero() {
             return Err(Invalid);
         }
+        // One deadline for resolution plus retrieval, so slow DNS cannot
+        // extend the fetch beyond `timeout` before retrieval gets its share.
+        let deadline = Instant::now().checked_add(self.timeout).ok_or(Invalid)?;
         // Byte-exact round trip, as pinned sources enforce via `source_url`.
         if url.as_str() != requested_id {
             return Err(Invalid);
         }
         let port = url.port_or_known_default().ok_or(Invalid)?;
-        let resolved: Vec<_> = tokio::net::lookup_host((domain.as_str(), port))
-            .await
-            .map_err(|_| Invalid)?
-            .collect();
-        if resolved.is_empty() || resolved.iter().any(|addr| !cimd::public_unicast(addr.ip())) {
-            return Err(Invalid);
-        }
-        let first = resolved[0].ip();
-        let client = pinned_client(&domain, first, self.timeout)
+        let domain_for_lookup = domain.clone();
+        let (host, first, _) = resolve_pinned(&domain, port, deadline, async move {
+            tokio::net::lookup_host((domain_for_lookup.as_str(), port))
+                .await
+                .map(|addrs| addrs.collect::<Vec<_>>())
+        })
+        .await?;
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or(Invalid)?;
+        let client = pinned_client(&host, first, remaining)
             .https_only(true)
             .build()
             .map_err(|_| Invalid)?;
-        let (actual, body) = download(client.get(url), self.max_bytes).await?;
+        let (actual, body) = download(client.get(url).timeout(remaining), self.max_bytes).await?;
         validate_public_code_client(requested_id, actual.as_str(), &body)
     }
 
@@ -162,6 +167,35 @@ impl dns::Resolve for NoDns {
     fn resolve(&self, _: dns::Name) -> dns::Resolving {
         Box::pin(async { Err(Invalid.into()) })
     }
+}
+
+/// Boundary resolve-and-pin decision: wait at most until `deadline` for
+/// `resolver`, require every resolved address to be public unicast, and pin
+/// the first one. Resolution timeouts, DNS errors, empty answers and any
+/// non-public address fail closed with `Invalid`. The returned port is the
+/// URL port the lookup was issued for, so callers pin the request target the
+/// decision was made for.
+async fn resolve_pinned<F>(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    resolver: F,
+) -> Result<(String, IpAddr, u16), MetadataError>
+where
+    F: Future<Output = std::io::Result<Vec<SocketAddr>>>,
+{
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or(Invalid)?;
+    let resolved = tokio::time::timeout(remaining, resolver)
+        .await
+        .map_err(|_| Invalid)?
+        .map_err(|_| Invalid)?;
+    if resolved.is_empty() || resolved.iter().any(|addr| !cimd::public_unicast(addr.ip())) {
+        return Err(Invalid);
+    }
+    Ok((host.to_owned(), resolved[0].ip(), port))
 }
 
 fn pinned_client(domain: &str, address: IpAddr, timeout: Duration) -> reqwest::ClientBuilder {
@@ -320,5 +354,106 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    fn sock(ip: &str, port: u16) -> SocketAddr {
+        SocketAddr::new(ip.parse::<IpAddr>().unwrap(), port)
+    }
+
+    async fn ready(addrs: Vec<SocketAddr>) -> std::io::Result<Vec<SocketAddr>> {
+        Ok(addrs)
+    }
+
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
+    #[tokio::test]
+    async fn boundary_pin_rejects_mixed_answers() {
+        let result = resolve_pinned(
+            "client.example.com",
+            443,
+            deadline(),
+            ready(vec![sock("8.8.8.8", 443), sock("10.0.0.1", 443)]),
+        )
+        .await;
+        assert_eq!(result.err(), Some(Invalid));
+    }
+
+    #[tokio::test]
+    async fn boundary_pin_rejects_all_private() {
+        let result = resolve_pinned(
+            "client.example.com",
+            443,
+            deadline(),
+            ready(vec![sock("10.0.0.1", 443), sock("192.168.0.1", 443)]),
+        )
+        .await;
+        assert_eq!(result.err(), Some(Invalid));
+    }
+
+    #[tokio::test]
+    async fn boundary_pin_rejects_empty_answer() {
+        let result = resolve_pinned("client.example.com", 443, deadline(), ready(vec![])).await;
+        assert_eq!(result.err(), Some(Invalid));
+    }
+
+    #[tokio::test]
+    async fn boundary_pin_pins_first_public() {
+        let (host, ip, port) = resolve_pinned(
+            "client.example.com",
+            443,
+            deadline(),
+            ready(vec![sock("8.8.8.8", 443), sock("1.1.1.1", 443)]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(host, "client.example.com");
+        assert_eq!(ip, "8.8.8.8".parse::<IpAddr>().unwrap());
+        assert_eq!(port, 443);
+    }
+
+    #[tokio::test]
+    async fn boundary_pin_honors_explicit_port() {
+        for (id, expected) in [
+            ("https://client.example.com/doc", 443),
+            ("https://client.example.com:8443/doc", 8443),
+        ] {
+            let url = cimd::identifier(id).unwrap();
+            let port = url.port_or_known_default().unwrap();
+            assert_eq!(port, expected);
+            let (host, ip, decided) = resolve_pinned(
+                url.domain().unwrap(),
+                port,
+                deadline(),
+                ready(vec![sock("8.8.8.8", expected)]),
+            )
+            .await
+            .unwrap();
+            assert_eq!(host, url.domain().unwrap());
+            assert_eq!(ip, "8.8.8.8".parse::<IpAddr>().unwrap());
+            assert_eq!(decided, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn boundary_pin_respects_deadline() {
+        let start = Instant::now();
+        let result = resolve_pinned(
+            "client.example.com",
+            443,
+            start + Duration::from_millis(50),
+            async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok::<Vec<SocketAddr>, std::io::Error>(vec![sock("8.8.8.8", 443)])
+            },
+        )
+        .await;
+        assert_eq!(result.err(), Some(Invalid));
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "elapsed: {:?}",
+            start.elapsed()
+        );
     }
 }

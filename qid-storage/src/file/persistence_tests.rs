@@ -2433,9 +2433,10 @@ async fn stage_versioned_save_preserves_numbered_temps() {
 
 #[tokio::test]
 async fn stage_owner_marker_upgrade_consumes_fixed_temp() {
-    // Legacy upgrade reuses/truncates the single fixed temp: a crash
-    // mid-attempt leaves at most that one file (possibly partial), and the
-    // next attempt completes the upgrade, consuming it via rename.
+    // Legacy upgrade reuses the single fixed temp only for content-proven
+    // own residue (exact marker or strict prefix): a crash mid-attempt
+    // leaves at most that one file (possibly partial), and the next attempt
+    // completes the upgrade, consuming it via rename.
     let (file, repo) = TestFile::new().await;
     repo.create_token_family(&family("fixed-kept", "h", Some(200)))
         .await
@@ -2799,6 +2800,116 @@ async fn stage_marker_upgrade_skips_symlinked_fixed_temp() {
     );
     assert_family(&repo, "symlink-temp-kept", "h", Some(200)).await;
     assert_family(&repo, "symlink-temp-next", "h2", None).await;
+}
+
+#[tokio::test]
+async fn stage_marker_upgrade_skips_foreign_garbage_fixed_temp() {
+    // Content ownership: an unrelated regular file squatting on the fixed
+    // temp name (bytes are neither the exact marker nor a strict prefix)
+    // must never be truncated. The save proceeds, the squatter stays
+    // byte-identical, and the legacy marker stays in place.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("garbage-temp-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+    let fixed = stage_dir.join(stage_owner_upgrade_tmp_name());
+    let _ = std::fs::remove_file(&fixed);
+    let sentinel = b"foreign-squatter-not-a-prefix!!!";
+    std::fs::write(&fixed, sentinel).unwrap();
+    repo.create_token_family(&family("garbage-temp-next", "h2", None))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&fixed).unwrap(),
+        sentinel,
+        "foreign garbage fixed temp must stay byte-identical (never truncated)"
+    );
+    assert_eq!(
+        std::fs::read(&owner_path).unwrap(),
+        basename.as_bytes(),
+        "legacy marker must stay byte-identical when the fixed temp is foreign"
+    );
+    assert_family(&repo, "garbage-temp-kept", "h", Some(200)).await;
+    assert_family(&repo, "garbage-temp-next", "h2", None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stage_marker_upgrade_skips_hardlinked_fixed_temp() {
+    // Hard-link guard: a fixed temp with nlink > 1 shares its bytes with
+    // another name, so truncating it would destroy live bytes elsewhere.
+    // The victim holds exactly the versioned marker bytes (content alone
+    // would pass), but the link count alone must force a skip.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("hardlink-temp-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+    std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+    let victim_path = file.0.parent().unwrap().join("hardlink-victim-outside.tmp");
+    std::fs::write(&victim_path, versioned.as_bytes()).unwrap();
+    let fixed = stage_dir.join(stage_owner_upgrade_tmp_name());
+    let _ = std::fs::remove_file(&fixed);
+    std::fs::hard_link(&victim_path, &fixed).unwrap();
+    repo.create_token_family(&family("hardlink-temp-next", "h2", None))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&victim_path).unwrap(),
+        versioned.as_bytes(),
+        "hardlinked victim must survive byte-identical (never truncated via the fixed temp link)"
+    );
+    assert_eq!(
+        std::fs::read(&fixed).unwrap(),
+        versioned.as_bytes(),
+        "hardlinked fixed temp must stay byte-identical"
+    );
+    assert_eq!(
+        std::fs::read(&owner_path).unwrap(),
+        basename.as_bytes(),
+        "legacy marker must stay byte-identical when the fixed temp is hardlinked"
+    );
+    assert_family(&repo, "hardlink-temp-kept", "h", Some(200)).await;
+    assert_family(&repo, "hardlink-temp-next", "h2", None).await;
+}
+
+#[tokio::test]
+async fn stage_marker_upgrade_renames_exact_fixed_temp_without_rewrite() {
+    // A complete crashed attempt (fixed temp holds exactly the versioned
+    // marker bytes, single link) is renamed over `owner` directly with no
+    // rewrite/truncate, consuming the temp.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("exact-temp-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+    std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+    let fixed = stage_dir.join(stage_owner_upgrade_tmp_name());
+    std::fs::write(&fixed, versioned.as_bytes()).unwrap();
+    repo.create_token_family(&family("exact-temp-next", "h2", None))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&owner_path).unwrap(),
+        versioned.as_bytes(),
+        "exact fixed temp must upgrade the legacy marker to the versioned content"
+    );
+    assert!(
+        !fixed.exists(),
+        "exact fixed temp must be consumed by the rename"
+    );
+    assert_family(&repo, "exact-temp-kept", "h", Some(200)).await;
+    assert_family(&repo, "exact-temp-next", "h2", None).await;
 }
 
 #[cfg(unix)]

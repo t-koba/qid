@@ -519,7 +519,12 @@ the entire snapshot; it never merges claims. DELETE without a body revokes it,
 even when proofing is disabled or the snapshot is already absent. Revoke promptly
 if evidence becomes invalid; changing policy does not erase stored snapshots.
 Both operations commit with a user audit event and return `204` without proofed
-values. There is no admin readback or OIDC discovery or release of these snapshots.
+values. There is no admin readback, and importing a snapshot by itself
+discloses nothing: no OIDC discovery advertises it and no relying party
+receives it. Selected claims from an imported snapshot can reach a relying
+party only under the opt-in release conditions in
+[OIDC verified claims requests](#oidc-verified-claims-requests); import alone
+never satisfies them.
 
 ### OIDC verified claims requests
 
@@ -543,8 +548,12 @@ The authorization code carries separate selectors. Only the UserInfo selector
 can continue to the token family, subject to current policy at redemption.
 This is not consent and does not enable discovery or disclosure of verified data.
 
-The profile releases `verified_claims` in the ID Token and at UserInfo. Each
-release rechecks the current policy, a current attestation, and active exact
+The profile releases `verified_claims` in the ID Token and at UserInfo only
+when every condition in this section holds: the realm profile is opted in and
+configured for release to that client, the client explicitly requested
+`openid` with well-formed selectors, and at release time the attestation,
+policy and consent are all current. Import alone never releases anything.
+Each release rechecks the current policy, a current attestation, and active exact
 consent grants (`verified_claims`, optional `verified_claims.time`, and
 `verified_claims.<name>` per requested claim). Revocation, withdrawal, or expiry
 omits silently from both surfaces. UserInfo uses the refresh family bound to the

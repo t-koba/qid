@@ -259,9 +259,12 @@ async fn postgres_attestation_put_read_revoke_expiry() {
             break;
         }
     }
+    // Read back at 10, when the seeded v/w attestations were valid: at 20
+    // an expired-but-stored row would also read as None, proving nothing
+    // about deletion. None at 10 proves the rows were actually removed.
     for id in ["v", "w"] {
         assert!(
-            repo.current_ciam_attestation(&realm_id, &format!("{user}-{id}"), 20)
+            repo.current_ciam_attestation(&realm_id, &format!("{user}-{id}"), 10)
                 .await
                 .unwrap()
                 .is_none(),

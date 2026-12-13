@@ -2061,6 +2061,10 @@ async fn store_path_inside_stage_namespace_is_refused() {
     let a_stage_file = a_stage_dir.join("current.tmp");
     std::fs::create_dir_all(&a_stage_dir).unwrap();
     std::fs::write(&a_stage_file, &seed_bytes).unwrap();
+    // Simulate predecessor-owned bytes at this slot: no `owner` marker may
+    // name A, otherwise the planted tmp would be misattributed to this store
+    // and deleted. Remove the marker left by A's own earlier save.
+    let _ = std::fs::remove_file(a_stage_dir.join("owner"));
     let before = std::fs::read(&a_stage_file).unwrap();
 
     // Opening the stage artifact itself is refused and preserves the bytes.
@@ -2081,12 +2085,43 @@ async fn store_path_inside_stage_namespace_is_refused() {
         "refused stage-namespace open must preserve the file before any writes"
     );
 
-    // A still opens and reads its own committed record. Recovery reclaiming
-    // A's own stage artifact inside the reserved namespace is expected, so
-    // no assertion is made here about the planted bytes surviving A open.
+    // A still opens and reads its own committed record. The planted bytes are
+    // unattributable (no `owner` marker names A), so recovery must preserve
+    // them aside instead of deleting.
     let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
     assert_family(&repo_a, "a-kept", "h-a", Some(200)).await;
+    assert!(
+        !a_stage_file.exists(),
+        "unattributable stage must be renamed aside, not left in place"
+    );
+    let preserved = a_stage_dir.join("current.tmp.preserved");
+    assert_eq!(
+        std::fs::read(&preserved).unwrap(),
+        seed_bytes,
+        "predecessor bytes must survive byte-for-byte under a preserved sibling"
+    );
+    // A still works: a further save succeeds without touching preserved bytes.
+    repo_a
+        .create_token_family(&family("a-next", "h-a2", None))
+        .await
+        .unwrap();
+    assert_family(&repo_a, "a-next", "h-a2", None).await;
+    assert!(!a_stage_file.exists());
+    assert_eq!(
+        std::fs::read(&preserved).unwrap(),
+        seed_bytes,
+        "preserved predecessor bytes must survive a further save"
+    );
     drop(repo_a);
+    let reopened_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
+    assert_family(&reopened_a, "a-kept", "h-a", Some(200)).await;
+    assert_family(&reopened_a, "a-next", "h-a2", None).await;
+    assert_eq!(
+        std::fs::read(&preserved).unwrap(),
+        seed_bytes,
+        "preserved predecessor bytes must survive reopen"
+    );
+    drop(reopened_a);
 
     // No false positives: a normal nested path and a file literally named
     // `x.stage` in a normal directory (parent has no `*.stage` component)
@@ -2156,6 +2191,8 @@ async fn store_path_symlink_into_stage_namespace_is_refused() {
     std::fs::create_dir_all(&a_stage_dir).unwrap();
     let a_stage_file = a_stage_dir.join("current.tmp");
     std::fs::write(&a_stage_file, &seed_bytes).unwrap();
+    // Simulate predecessor-owned bytes: no `owner` marker may name A.
+    let _ = std::fs::remove_file(a_stage_dir.join("owner"));
     let before = std::fs::read(&a_stage_file).unwrap();
     let alias = dir.path().join("alias");
     std::os::unix::fs::symlink(&a_stage_dir, &alias).unwrap();
@@ -2185,11 +2222,35 @@ async fn store_path_symlink_into_stage_namespace_is_refused() {
         "symlink view must see the same preserved bytes"
     );
 
-    // A still opens and reads its own committed record. Recovery reclaiming
-    // A's own stage artifact inside the reserved namespace is expected, so
-    // no assertion is made here about the planted bytes surviving A open.
+    // A still opens and reads its own committed record. The planted bytes are
+    // unattributable, so recovery must preserve them aside instead of deleting.
     let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
     assert_family(&repo_a, "a-kept", "h-a", Some(200)).await;
+    assert!(
+        !a_stage_file.exists(),
+        "unattributable stage must be renamed aside, not left in place"
+    );
+    let preserved = a_stage_dir.join("current.tmp.preserved");
+    assert_eq!(
+        std::fs::read(&preserved).unwrap(),
+        seed_bytes,
+        "predecessor bytes must survive byte-for-byte under a preserved sibling"
+    );
+    assert_eq!(
+        std::fs::read(alias.join("current.tmp.preserved")).unwrap(),
+        seed_bytes,
+        "symlink view must see the same preserved bytes"
+    );
+    repo_a
+        .create_token_family(&family("a-next", "h-a2", None))
+        .await
+        .unwrap();
+    assert_family(&repo_a, "a-next", "h-a2", None).await;
+    assert_eq!(
+        std::fs::read(&preserved).unwrap(),
+        seed_bytes,
+        "preserved predecessor bytes must survive a further save"
+    );
     drop(repo_a);
     std::fs::remove_file(&alias).unwrap();
 

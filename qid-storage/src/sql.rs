@@ -517,8 +517,9 @@ fn sqlite_percent_decode_strict(input: &str) -> Result<String, std::string::From
 /// decodes to `mo de` and is kept as an unknown parameter the driver will
 /// reject). The `+` step runs before `%XX` decoding so a literal `%2B`
 /// correctly decodes to `+`, not to a space. Undecodable keys (e.g. invalid
-/// UTF-8) cannot equal `mode` and are kept verbatim. Values are never
-/// consulted: any `mode` key is dropped regardless of its value.
+/// UTF-8) cannot equal `mode` and are kept verbatim. Whether the pair is
+/// valid is decided separately by [`sqlite_effective_mode`], which validates
+/// every `mode` value.
 fn sqlite_query_key_is_mode(raw_key: &str) -> bool {
     let plus_to_space = raw_key.replace('+', " ");
     match sqlite_percent_decode_strict(&plus_to_space) {
@@ -540,18 +541,147 @@ fn sqlite_url_mode(url: &str) -> Option<String> {
     })
 }
 
+/// Decode a raw `mode` query value the way the driver does.
+///
+/// Mirrors `url::form_urlencoded::parse` value decoding (verified against
+/// pinned `form_urlencoded 1.2.3` + `sqlx-sqlite 0.9.1::from_db_and_params`):
+/// `+` becomes a space first, then `%XX` pairs decode only when BOTH
+/// trailing bytes are ASCII hexdigits (so `%+1` stays literal), then the
+/// bytes map lossily to UTF-8 (invalid sequences become U+FFFD via
+/// `decode_utf8_lossy`).
+fn sqlite_decoded_mode_value(raw_value: &str) -> String {
+    sqlite_percent_decode_lossy(&raw_value.replace('+', " "))
+}
+
+/// Whether a decoded `mode` value is one the driver accepts.
+///
+/// Verified against pinned `sqlx-sqlite 0.9.1::from_db_and_params`: exactly
+/// `ro`/`rw`/`rwc`/`memory`, compared case-sensitively with no trimming.
+/// Anything else (including the empty value, which the driver's
+/// `splitn`-without-`=` default also produces) is a configuration error.
+fn sqlite_mode_value_is_valid(decoded: &str) -> bool {
+    matches!(decoded, "ro" | "rw" | "rwc" | "memory")
+}
+
+/// Effective SQLite `mode` of a URL under the driver's cumulative flags.
+///
+/// Scans ALL query pairs (reviewer seq 931 + 932, corrected to cumulative
+/// semantics): every pair whose key decodes to `mode` (see
+/// [`sqlite_query_key_is_mode`]) has its value decoded with
+/// [`sqlite_decoded_mode_value`] and must be valid — ANY invalid value (even
+/// behind or ahead of valid ones) is a configuration error, mirroring the
+/// driver's rejection of unknown `mode` values.
+///
+/// The pinned sqlx-sqlite 0.9.1 parser (`options/parse.rs:39-67`) applies
+/// `mode` pairs CUMULATIVELY to flags, never clearing them: `ro` sets
+/// `read_only=true`, `rwc` sets `create_if_missing=true`, `memory` sets
+/// `in_memory=true` (+ `shared_cache=true`), and `rw` is a no-op.
+/// `establish.rs` then opens with `SQLITE_OPEN_READONLY` when `read_only`
+/// is set (dominating `create`) plus `SQLITE_OPEN_MEMORY` when `in_memory`
+/// is set. Precedence is therefore `in_memory > read_only > create`. This
+/// helper mirrors that: a URL is memory-target iff the raw filename segment
+/// (before the first literal `?`, after `sqlite:` scheme stripping exactly
+/// as `sqlite_path_from_url` treats it — literal `:memory:` only, NOT
+/// `%3Amemory%3A`) equals `:memory:`, OR any valid `mode` pair's decoded
+/// value is `memory`. A later `rw`/`ro` pair never clears an earlier
+/// `memory` flag, so `mode=memory&mode=rw` stays in-memory where last-wins
+/// would wrongly redirect onto a same-named DISK file.
+///
+/// Returns `Some("memory")` for a memory-target, `Some("ro")` when any
+/// valid pair is `ro` (sticky `read_only`), `Some("rwc")`/`Some("rw")` for
+/// the remaining creating/non-creating modes, or `None` when no `mode`
+/// pair is present and the filename is not `:memory:`. Non-SQLite URLs
+/// yield `None` without validation.
+///
+/// Returns the error BEFORE any connect/filesystem effect so callers can
+/// refuse configurations (e.g. `mode=typo`) that the driver itself could
+/// never start.
+pub(crate) fn sqlite_effective_mode(url: &str) -> Result<Option<String>, sqlx::Error> {
+    if SqlDatabaseKind::from_url(url) != SqlDatabaseKind::Sqlite {
+        return Ok(None);
+    }
+    // Raw filename check on the same raw segment `sqlite_path_from_url`
+    // uses: after the `sqlite:` scheme, trimmed of leading `//`, up to the
+    // first LITERAL `?` (exactly the driver's `splitn(2, '?')` in sqlx-sqlite
+    // 0.9.1 `FromStr`). Only the literal `:memory:` counts; an encoded
+    // `%3Amemory%3A` stays a filename here too.
+    let after = &url["sqlite:".len()..];
+    let bare = after.trim_start_matches("//");
+    let raw_filename = bare.split_once('?').map(|(path, _)| path).unwrap_or(bare);
+    let filename_is_memory = raw_filename == ":memory:";
+    // Split on the FIRST LITERAL `?`, exactly as the driver's parser does.
+    let query = url.split_once('?').map(|(_, query)| query);
+    let mut has_memory = false;
+    let mut has_ro = false;
+    let mut has_rwc = false;
+    let mut has_rw = false;
+    if let Some(query) = query {
+        for pair in query.split('&') {
+            // Empty sequences are ignored, mirroring the driver's
+            // `form_urlencoded::parse`.
+            if pair.is_empty() {
+                continue;
+            }
+            let (raw_key, raw_value) = match pair.split_once('=') {
+                Some((key, value)) => (key, value),
+                // A bare pair without `=` decodes to an empty value, exactly as
+                // the driver's `unwrap_or(&[][..])` default does.
+                None => (pair, ""),
+            };
+            if !sqlite_query_key_is_mode(raw_key) {
+                continue;
+            }
+            let decoded = sqlite_decoded_mode_value(raw_value);
+            if !sqlite_mode_value_is_valid(&decoded) {
+                return Err(sqlx::Error::Configuration(
+                    format!("unknown value {decoded:?} for `mode`").into(),
+                ));
+            }
+            match decoded.as_str() {
+                "memory" => has_memory = true,
+                "ro" => has_ro = true,
+                "rwc" => has_rwc = true,
+                "rw" => has_rw = true,
+                _ => unreachable!("validated above"),
+            }
+        }
+    }
+    if filename_is_memory || has_memory {
+        Ok(Some("memory".to_string()))
+    } else if has_ro {
+        Ok(Some("ro".to_string()))
+    } else if has_rwc {
+        Ok(Some("rwc".to_string()))
+    } else if has_rw {
+        Ok(Some("rw".to_string()))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Rewrite a SQLite URL onto the read-only access mode (auditor seq 912,
-/// reworked for reviewer seq 926/927).
+/// reworked for reviewer seq 926/927/931/932 with cumulative `mode` flags).
 ///
 /// The rewrite is purely textual: everything up to the first literal `?` is
 /// kept VERBATIM (still-encoded filename and scheme, exactly what the
-/// mutating `connect` was given), then a rebuilt query `mode=ro` is
-/// appended, followed by the original query pairs preserved verbatim EXCEPT
-/// any pair whose key is `mode` (compared with [`sqlite_query_key_is_mode`]).
-/// If no `?` is present, `?mode=ro` is appended; if `?` is present with an
-/// empty query, the result is likewise just `?mode=ro`. Empty `&`-separated
-/// segments are skipped, mirroring the driver's `form_urlencoded::parse`,
-/// which ignores empty sequences.
+/// mutating `connect` was given), then a rebuilt query carrying exactly one
+/// `mode` pair is appended, followed by the original query pairs preserved
+/// verbatim EXCEPT any pair whose key is `mode` (compared with
+/// [`sqlite_query_key_is_mode`]). The single emitted pair is `mode=memory`
+/// when the URL is memory-target (see [`sqlite_effective_mode`]),
+/// otherwise `mode=ro`. If no `?` is present, `?mode=ro` is appended; if `?`
+/// is present with an empty query, the result is likewise just `?mode=ro`.
+/// Empty `&`-separated segments are skipped, mirroring the driver's
+/// `form_urlencoded::parse`, which ignores empty sequences.
+///
+/// Every `mode` value is validated first: an unknown value anywhere in the
+/// query (reviewer seq 932, e.g. `mode=typo`) is a configuration error, so a
+/// dry run never reports success for a configuration the driver itself
+/// could never start. Preserving `memory` (reviewer seq 931) keeps the
+/// configured target: a named shared in-memory database
+/// (`sqlite:/path/store.db?mode=memory&cache=shared`) stays in memory
+/// instead of being redirected onto a same-named DISK file (or failing)
+/// by a forced `mode=ro`.
 ///
 /// Textual rewriting (instead of the earlier
 /// `SqliteConnectOptions::from_str` + `read_only(true)` + `to_url_lossy`
@@ -559,17 +689,24 @@ fn sqlite_url_mode(url: &str) -> Option<String> {
 /// (reviewer seq 926): `to_url_lossy` emits the DECODED filename into a
 /// fresh URL, so `sqlite:/tmp/a%252fb.db` (file `/tmp/a%2fb.db`) would
 /// reparse to `/tmp/a/b.db`. It also removes the `:memory:` panic path
-/// (reviewer seq 927): `sqlite::memory:` becomes `sqlite::memory:?mode=ro`,
-/// which the driver accepts as an in-memory read-only open.
+/// (reviewer seq 927): `sqlite::memory:` becomes `sqlite::memory:?mode=memory`,
+/// which the driver accepts as an in-memory open.
 ///
 /// Read-only enforcement stays at the driver boundary: `mode=ro` in the
 /// rewritten URL makes `establish` open with `SQLITE_OPEN_READONLY`, under
 /// which the engine can neither create the file nor run hot-journal
-/// recovery. Non-SQLite URLs pass through unchanged.
+/// recovery; `mode=memory` opens with `SQLITE_OPEN_MEMORY` and likewise
+/// never touches disk. Non-SQLite URLs pass through unchanged.
 fn sqlite_read_only_url(url: &str) -> Result<String, sqlx::Error> {
     if SqlDatabaseKind::from_url(url) != SqlDatabaseKind::Sqlite {
         return Ok(url.to_string());
     }
+    // Validate every `mode` value BEFORE any connect/filesystem effect; the
+    // effective mode decides which single pair the rewrite emits.
+    let forced_mode = match sqlite_effective_mode(url)?.as_deref() {
+        Some("memory") => "mode=memory",
+        _ => "mode=ro",
+    };
     // Split on the FIRST LITERAL `?`, exactly as the driver's parser does
     // (`splitn(2, '?')` in sqlx-sqlite 0.9.1 `FromStr`): an encoded `%3F` is
     // filename data, not the delimiter, and any `#` fragment after the `?`
@@ -579,7 +716,7 @@ fn sqlite_read_only_url(url: &str) -> Result<String, sqlx::Error> {
         None => (url, None),
     };
     let Some(query) = query else {
-        return Ok(format!("{prefix}?mode=ro"));
+        return Ok(format!("{prefix}?{forced_mode}"));
     };
     let mut kept: Vec<&str> = Vec::new();
     if !query.is_empty() {
@@ -598,9 +735,9 @@ fn sqlite_read_only_url(url: &str) -> Result<String, sqlx::Error> {
         }
     }
     if kept.is_empty() {
-        Ok(format!("{prefix}?mode=ro"))
+        Ok(format!("{prefix}?{forced_mode}"))
     } else {
-        Ok(format!("{prefix}?mode=ro&{}", kept.join("&")))
+        Ok(format!("{prefix}?{forced_mode}&{}", kept.join("&")))
     }
 }
 
@@ -716,8 +853,8 @@ mod read_only_url_tests {
         assert_eq!(rewritten, "sqlite:/tmp/qid-ro.db?mode=ro", "url: {url}");
         assert_read_only(&rewritten, url);
 
-        // A plain `mode` key with a percent-encoded value is likewise
-        // removed (the value is never consulted).
+        // A plain `mode` key with a percent-encoded value is validated
+        // after decoding (`%72wc` is `rwc`) and likewise removed.
         let url = "sqlite:/tmp/qid-ro.db?mode=%72wc";
         let rewritten = sqlite_read_only_url(url).expect("rewrite must succeed");
         assert_eq!(rewritten, "sqlite:/tmp/qid-ro.db?mode=ro", "url: {url}");
@@ -780,21 +917,180 @@ mod read_only_url_tests {
     #[test]
     fn memory_becomes_read_only_without_panic() {
         // Reviewer seq 927: the textual rewrite must not panic on
-        // `:memory:` the way the options round-trip did.
+        // `:memory:` the way the options round-trip did. A bare `:memory:`
+        // filename is itself a memory-target (cumulative rule), so the
+        // rewrite preserves it as `mode=memory`, which the driver accepts
+        // as an in-memory open.
         let rewritten = sqlite_read_only_url("sqlite::memory:").expect("rewrite ok");
-        assert_eq!(rewritten, "sqlite::memory:?mode=ro");
-        assert_read_only(&rewritten, "sqlite::memory:");
+        assert_eq!(rewritten, "sqlite::memory:?mode=memory");
+        assert_single_mode_pair(&rewritten, "sqlite::memory:");
 
         let rewritten =
             sqlite_read_only_url("sqlite::memory:?mode=rwc&cache=shared").expect("rewrite ok");
-        assert_eq!(rewritten, "sqlite::memory:?mode=ro&cache=shared");
-        assert_read_only(&rewritten, "sqlite::memory:?mode=rwc&cache=shared");
+        assert_eq!(rewritten, "sqlite::memory:?mode=memory&cache=shared");
+        assert_single_mode_pair(&rewritten, "sqlite::memory:?mode=rwc&cache=shared");
+
+        // The `:memory:` filename dominates even a later non-memory pair:
+        // `sqlite::memory:?mode=rw` stays in-memory via the filename rule.
+        let rewritten = sqlite_read_only_url("sqlite::memory:?mode=rw").expect("rewrite ok");
+        assert_eq!(rewritten, "sqlite::memory:?mode=memory");
+        assert_single_mode_pair(&rewritten, "sqlite::memory:?mode=rw");
     }
 
     #[test]
     fn non_sqlite_urls_pass_through() {
         let url = "postgres://qid@db.example.com/qid?sslmode=require";
         assert_eq!(sqlite_read_only_url(url).expect("passthrough"), url);
+    }
+
+    fn assert_single_mode_pair(rewritten: &str, url: &str) {
+        // Exactly one `mode=` pair may survive: the originals are all
+        // dropped and the rewrite emits a single replacement.
+        assert_eq!(
+            rewritten.matches("mode=").count(),
+            1,
+            "url: {url} rewrote to {rewritten}"
+        );
+    }
+
+    #[test]
+    fn memory_mode_is_preserved_not_forced_read_only() {
+        // Reviewer seq 931: `mode=memory` addresses a named shared
+        // in-memory database. Forcing `mode=ro` would open a same-named
+        // DISK file (or fail) instead of the configured in-memory target,
+        // so the rewrite preserves the effective memory mode.
+        for (url, expected) in [
+            (
+                "sqlite:/tmp/qid-ro.db?mode=memory&cache=shared",
+                "sqlite:/tmp/qid-ro.db?mode=memory&cache=shared",
+            ),
+            (
+                "sqlite:/tmp/qid-ro.db?cache=shared&mode=memory",
+                "sqlite:/tmp/qid-ro.db?mode=memory&cache=shared",
+            ),
+            (
+                "sqlite:/tmp/qid-ro.db?mode=memory",
+                "sqlite:/tmp/qid-ro.db?mode=memory",
+            ),
+            // Encoded forms decode to `memory` before comparison, matching
+            // the driver's query decoding.
+            (
+                "sqlite:/tmp/qid-ro.db?mode=mem%6Fry&cache=shared",
+                "sqlite:/tmp/qid-ro.db?mode=memory&cache=shared",
+            ),
+            (
+                "sqlite:/tmp/qid-ro.db?%6Dode=memory&cache=shared",
+                "sqlite:/tmp/qid-ro.db?mode=memory&cache=shared",
+            ),
+        ] {
+            let rewritten = sqlite_read_only_url(url).expect("rewrite must succeed");
+            assert_eq!(rewritten, expected, "url: {url}");
+            assert_single_mode_pair(&rewritten, url);
+            assert!(
+                !rewritten.contains("mode=ro"),
+                "memory target must not gain mode=ro: {rewritten}"
+            );
+        }
+    }
+
+    #[test]
+    fn effective_mode_is_cumulative() {
+        // The pinned sqlx-sqlite 0.9.1 parser applies `mode` pairs
+        // CUMULATIVELY (`options/parse.rs:39-67`): `memory`/`ro` flags are
+        // never cleared, so ANY `memory` pair keeps the URL in-memory and
+        // ANY `ro` pair keeps it read-only (`in_memory > read_only >
+        // create` in `establish.rs`).
+        for (url, expected) in [
+            (
+                "sqlite:/tmp/qid-ro.db?mode=rw&mode=memory",
+                "sqlite:/tmp/qid-ro.db?mode=memory",
+            ),
+            (
+                "sqlite:/tmp/qid-ro.db?mode=memory&mode=rw",
+                "sqlite:/tmp/qid-ro.db?mode=memory",
+            ),
+            (
+                "sqlite:/tmp/qid-ro.db?mode=memory&mode=ro",
+                "sqlite:/tmp/qid-ro.db?mode=memory",
+            ),
+            (
+                "sqlite:/tmp/qid-ro.db?mode=memory&mode=rwc&cache=shared",
+                "sqlite:/tmp/qid-ro.db?mode=memory&cache=shared",
+            ),
+            (
+                "sqlite:/tmp/qid-ro.db?mode=ro&mode=rwc",
+                "sqlite:/tmp/qid-ro.db?mode=ro",
+            ),
+            (
+                "sqlite:/tmp/qid-ro.db?mode=rwc&mode=ro",
+                "sqlite:/tmp/qid-ro.db?mode=ro",
+            ),
+            (
+                "sqlite:/tmp/qid-ro.db?mode=ro&mode=ro",
+                "sqlite:/tmp/qid-ro.db?mode=ro",
+            ),
+            (
+                "sqlite:/tmp/qid-ro.db?mode=memory&mode=memory",
+                "sqlite:/tmp/qid-ro.db?mode=memory",
+            ),
+            // The `:memory:` filename alone is a memory-target even with a
+            // non-memory pair appended.
+            ("sqlite::memory:?mode=rw", "sqlite::memory:?mode=memory"),
+        ] {
+            let rewritten = sqlite_read_only_url(url).expect("rewrite must succeed");
+            assert_eq!(rewritten, expected, "url: {url}");
+            assert_single_mode_pair(&rewritten, url);
+        }
+    }
+
+    #[test]
+    fn unknown_mode_values_are_configuration_errors() {
+        // Reviewer seq 932: the driver rejects unknown `mode` values as a
+        // configuration error, so the rewrite must too — ANY invalid value
+        // fails, even alongside valid pairs, and before any
+        // connect/filesystem effect.
+        for url in [
+            "sqlite:/tmp/qid-ro.db?mode=typo",
+            "sqlite:/tmp/qid-ro.db?mode=rw&mode=typo",
+            "sqlite:/tmp/qid-ro.db?mode=typo&mode=ro",
+            "sqlite:/tmp/qid-ro.db?mode=memory&mode=typo",
+            // The empty value is rejected by the driver as well: a bare
+            // `mode` pair and `mode=` both decode to `""`.
+            "sqlite:/tmp/qid-ro.db?mode=",
+            "sqlite:/tmp/qid-ro.db?mode",
+            // Values compare exactly like the driver: case-sensitively with
+            // no trimming.
+            "sqlite:/tmp/qid-ro.db?mode=RO",
+            "sqlite:/tmp/qid-ro.db?mode= ro",
+            // `+` decodes to a space in query values, so these match no
+            // known mode.
+            "sqlite:/tmp/qid-ro.db?mode=ro+",
+            "sqlite:/tmp/qid-ro.db?mode=me+mory",
+            // Invalid UTF-8 decodes lossily to U+FFFD and matches nothing.
+            "sqlite:/tmp/qid-ro.db?mode=%FF",
+            // `%+1` is not a hex pair and stays literal.
+            "sqlite:/tmp/qid-ro.db?mode=%+1",
+        ] {
+            assert!(
+                sqlite_read_only_url(url).is_err(),
+                "url must be rejected: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn encoded_valid_modes_rewrite_successfully() {
+        // Valid values stay valid through query decoding: `%72wc` is `rwc`
+        // and forces `mode=ro`, while an encoded `memory` is preserved.
+        let rewritten =
+            sqlite_read_only_url("sqlite:/tmp/qid-ro.db?mode=%72wc").expect("rewrite ok");
+        assert_eq!(rewritten, "sqlite:/tmp/qid-ro.db?mode=ro");
+        assert_single_mode_pair(&rewritten, "mode=%72wc");
+
+        let rewritten =
+            sqlite_read_only_url("sqlite:/tmp/qid-ro.db?mode=%6Demory").expect("rewrite ok");
+        assert_eq!(rewritten, "sqlite:/tmp/qid-ro.db?mode=memory");
+        assert_single_mode_pair(&rewritten, "mode=%6Demory");
     }
 }
 

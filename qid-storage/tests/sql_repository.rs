@@ -5646,6 +5646,31 @@ async fn mutating_connect_honors_non_creating_sqlite_modes() {
     );
 }
 #[tokio::test]
+async fn read_only_connect_preserves_cumulative_memory_target() {
+    // Cumulative flags: ANY `mode=memory` pair keeps the URL in-memory even
+    // with a later `mode=rw` (the driver never clears `in_memory`), so the
+    // read-only rewrite must emit `mode=memory` (not `mode=ro` onto a
+    // same-named DISK file) and the existence precheck must skip the disk
+    // file. Mirrors the `mode=memory` case above with `&mode=rw` appended.
+    let dir = tempfile::tempdir().unwrap();
+    let memory_path = dir.path().join("memory-rw.db");
+    let url = format!("sqlite:{}?mode=memory&mode=rw", memory_path.display());
+    qid_storage::SqlRepository::connect_read_only(&url)
+        .await
+        .expect("mode=memory&mode=rw read-only connect must succeed in memory");
+    assert!(
+        !memory_path.exists(),
+        "mode=memory&mode=rw must not create a disk file"
+    );
+    qid_storage::AnyRepository::connect_read_only(&url)
+        .await
+        .expect("AnyRepository read-only connect must skip the disk existence check");
+    assert!(
+        !memory_path.exists(),
+        "mode=memory&mode=rw must not create a disk file via AnyRepository"
+    );
+}
+#[tokio::test]
 async fn read_only_connect_never_runs_hot_journal_recovery() {
     use qid_storage::AnyRepository;
 
@@ -6064,4 +6089,130 @@ async fn read_only_connect_accepts_memory_database() {
     AnyRepository::connect_read_only("sqlite::memory:")
         .await
         .expect("read-only :memory: connect must succeed without panic");
+}
+
+#[tokio::test]
+async fn read_only_connect_preserves_named_memory_database() {
+    // Reviewer seq 931: `mode=memory` with a filename addresses a named
+    // shared in-memory database. The read-only connect must keep that
+    // target (not force `mode=ro` onto the same-named disk path): it
+    // succeeds with no file on disk, even when the name resembles a path.
+    use qid_storage::AnyRepository;
+    let dir = tempfile::tempdir().expect("create named-memory fixture dir");
+    let named = dir.path().join("named.db");
+    let url = format!("sqlite:{}?mode=memory&cache=shared", named.display());
+    AnyRepository::connect_read_only(&url)
+        .await
+        .expect("read-only named-memory connect must succeed");
+    assert!(
+        !named.exists(),
+        "read-only named-memory connect must not create {named:?}"
+    );
+
+    // Same shape without `cache=shared`: still in-memory, still no file.
+    let default_cache = dir.path().join("plain.db");
+    let url = format!("sqlite:{}?mode=memory", default_cache.display());
+    AnyRepository::connect_read_only(&url)
+        .await
+        .expect("read-only mode=memory connect must succeed");
+    assert!(
+        !default_cache.exists(),
+        "read-only mode=memory connect must not create {default_cache:?}"
+    );
+}
+
+#[tokio::test]
+async fn read_only_connect_does_not_open_disk_file_for_named_memory() {
+    // Reviewer seq 931: with a same-named disk file pre-seeded with a
+    // marker realm, the read-only `mode=memory` connect must still open the
+    // (empty) in-memory database — the marker table is absent — and must
+    // leave the disk file and its marker readable afterwards.
+    use qid_storage::AnyRepository;
+    let dir = tempfile::tempdir().expect("create memory-disk fixture dir");
+    let named = dir.path().join("named.db");
+
+    // Seed the same-named disk file through the mutating connect.
+    let disk_url = format!("sqlite:{}?mode=rwc", named.display());
+    let seeded = SqlRepository::connect(&disk_url)
+        .await
+        .expect("seed connect failed");
+    seeded.migrate().await.expect("seed migrate failed");
+    seeded
+        .create_realm(
+            &TenantId::from("tenant-memory-disk"),
+            &RealmId::from("realm-memory-disk"),
+            "https://memory-disk.example.com",
+            None,
+        )
+        .await
+        .expect("seed realm failed");
+    seeded.close().await;
+    let disk_snapshot = std::fs::read(&named).expect("snapshot disk file");
+
+    // The read-only memory connect succeeds but sees an empty database:
+    // the seeded marker table is absent, proving the disk file was not
+    // opened.
+    let memory_url = format!("sqlite:{}?mode=memory&cache=shared", named.display());
+    let memory = AnyRepository::connect_read_only(&memory_url)
+        .await
+        .expect("read-only named-memory connect must succeed");
+    let err = match memory.list_realms().await {
+        Ok(_) => panic!("named-memory open must not see the disk marker realm"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("no such table"),
+        "unexpected error, disk file may have been opened: {err}"
+    );
+
+    // The disk file is byte-identical and still serves the marker through
+    // a read-only disk open.
+    assert_eq!(
+        std::fs::read(&named).expect("re-read disk file"),
+        disk_snapshot,
+        "named-memory connect must not mutate the same-named disk file"
+    );
+    let disk_ro = AnyRepository::connect_read_only(&disk_url)
+        .await
+        .expect("read-only disk connect failed");
+    assert_eq!(
+        disk_ro
+            .get_realm_issuer(&RealmId::from("realm-memory-disk"))
+            .await
+            .expect("read marker failed"),
+        Some("https://memory-disk.example.com".to_string())
+    );
+}
+
+#[tokio::test]
+async fn read_only_connect_rejects_unknown_mode_values_as_config() {
+    // Reviewer seq 932: the driver rejects unknown `mode` values, so the
+    // read-only connect must report a configuration error — even when a
+    // valid pair is also present, and even when the disk file exists.
+    use qid_core::error::QidError;
+    use qid_storage::AnyRepository;
+    let dir = tempfile::tempdir().expect("create bad-mode fixture dir");
+    let db_path = dir.path().join("store.db");
+    let seed_url = format!("sqlite:{}?mode=rwc", db_path.display());
+    let seeded = SqlRepository::connect(&seed_url)
+        .await
+        .expect("seed connect failed");
+    seeded.migrate().await.expect("seed migrate failed");
+    seeded.close().await;
+    assert!(db_path.exists(), "seed must create the store file");
+
+    for query in [
+        "mode=typo",
+        "mode=rw&mode=typo",
+        "mode=typo&mode=ro",
+        "mode=",
+        "mode=RO",
+    ] {
+        let url = format!("sqlite:{db_path}?{query}", db_path = db_path.display());
+        match AnyRepository::connect_read_only(&url).await {
+            Ok(_) => panic!("{query} must be rejected as a configuration error"),
+            Err(QidError::Config { .. }) => {}
+            Err(err) => panic!("{query} must be a config error, got: {err:?}"),
+        }
+    }
 }

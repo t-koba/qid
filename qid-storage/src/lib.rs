@@ -95,6 +95,18 @@ impl AnyRepository {
     /// configuration error instead of an empty database created on disk.
     pub async fn connect_read_only(url_or_path: &str) -> QidResult<Self> {
         if url_or_path.starts_with("sqlite:") || url_or_path.starts_with("postgres:") {
+            // Validate every SQLite `mode` value before any filesystem
+            // effect: an unknown value (e.g. `mode=typo`) is a configuration
+            // error even when a valid pair is also present, mirroring the
+            // driver's rejection. A memory-target URL (raw `:memory:`
+            // filename or ANY `mode=memory` pair, mirroring the driver's
+            // cumulative flags where `memory` is never cleared) needs no
+            // on-disk file, so it skips the existence requirement below.
+            let effective_mode =
+                crate::sql::sqlite_effective_mode(url_or_path).map_err(|err| QidError::Config {
+                    message: format!("invalid SQLite storage URL: {err}"),
+                })?;
+            let memory_mode = effective_mode.as_deref() == Some("memory");
             // Strict filename decoding rejects undecodable escapes (e.g.
             // `%FF`) as a configuration error before opening anything, with
             // no filesystem side effect.
@@ -102,7 +114,8 @@ impl AnyRepository {
                 crate::sql::sqlite_path_from_url(url_or_path).map_err(|err| QidError::Config {
                     message: format!("invalid SQLite storage URL: {err}"),
                 })?;
-            if let Some(path) = path_opt
+            if !memory_mode
+                && let Some(path) = path_opt
                 && !std::path::Path::new(&path).exists()
             {
                 return Err(QidError::Config {

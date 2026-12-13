@@ -863,7 +863,7 @@ async fn userinfo<R: Repository>(
     }
     // RFC 9449 section 9: when the token realm requires a DPoP nonce, a
     // DPoP-bound presentation without a usable nonce answers 401 with a DPoP
-    // `use_nonce` challenge and a fresh `DPoP-Nonce` instead of user claims.
+    // `use_dpop_nonce` challenge and a fresh `DPoP-Nonce` instead of user claims.
     // Other validation failures keep the existing `invalid_token` response,
     // and certificate-only presentations are unchanged.
     if realm.protocols.oauth.dpop.nonce && dpop_binding.is_some() {

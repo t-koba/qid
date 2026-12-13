@@ -124,13 +124,13 @@ pub fn oauth_error_response_with_description(
 ///
 /// A DPoP-bound presentation that fails only on its nonce (missing or
 /// unknown/consumed/expired) answers 401 with a `DPoP` `WWW-Authenticate`
-/// challenge carrying `error="use_nonce"` plus a fresh `DPoP-Nonce` header so
+/// challenge carrying `error="use_dpop_nonce"` plus a fresh `DPoP-Nonce` header so
 /// a conforming client can retry with the same key. The JSON body stays an
 /// `invalid_token` error and never carries user claims; other validation
 /// failures keep their existing response and never use this helper.
 pub fn dpop_nonce_challenge_response(description: &str, nonce: Option<&str>) -> Response {
     let safe_description = description.replace('"', "'");
-    let value = format!("DPoP error=\"use_nonce\", error_description=\"{safe_description}\"",);
+    let value = format!("DPoP error=\"use_dpop_nonce\", error_description=\"{safe_description}\"",);
     let mut response = oauth_error_response_with_description(
         StatusCode::UNAUTHORIZED,
         "invalid_token",

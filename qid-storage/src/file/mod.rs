@@ -437,67 +437,44 @@ impl FileRepository {
                 })?;
         }
         let process_lock = acquire_process_lock(&p)?;
-        // Ownership-backed staging: writers stage inside `<store>.stage/` at a
-        // fixed inner name, so recovery attribution comes from the location
-        // writer and recovery share rather than lock timing. Only this store's
-        // own stage directory is ever touched here: its contents are
-        // interrupted saves of this store and are removed without being read
-        // or published. A non-directory at the stage path (e.g. a peer's main
-        // file) is foreign and left completely untouched without failing open.
+        // Ownership-backed staging: writers stage at the fixed inner name
+        // `<store>.stage/current.tmp`. The stage directory alone does not
+        // prove ownership of arbitrary contents — a peer repository may be
+        // configured inside it — so recovery removes only that exact writer
+        // artifact, and only when it is a regular file (never a symlink or
+        // directory, never recursively, never other entries). A
+        // non-directory at the stage path (e.g. a peer's main file) is
+        // foreign and left completely untouched without failing open.
         // Legacy `<store>.tmp` files are unproven and left untouched (bounded
         // single file; never read or published).
-        let stage_dir = p.with_added_extension("stage");
-        match std::fs::symlink_metadata(&stage_dir) {
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
+        let stage_tmp = p.with_added_extension("stage").join("current.tmp");
+        match std::fs::symlink_metadata(&stage_tmp) {
+            // NotADirectory covers a foreign file blocking the stage path
+            // itself: the artifact cannot exist, and open must not fail.
+            Err(e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::NotADirectory => {}
             Err(e) => {
                 return Err(QidError::Internal {
                     message: format!(
-                        "failed to inspect store stage directory '{}': {e}",
-                        stage_dir.display()
+                        "failed to inspect store stage file '{}': {e}",
+                        stage_tmp.display()
                     ),
                 });
             }
-            Ok(meta) if meta.is_dir() => {
-                let entries = std::fs::read_dir(&stage_dir).map_err(|e| QidError::Internal {
-                    message: format!(
-                        "failed to clear store stage directory '{}': {e}",
-                        stage_dir.display()
-                    ),
-                })?;
-                for entry in entries {
-                    let entry = entry.map_err(|e| QidError::Internal {
+            Ok(meta) if meta.file_type().is_file() => {
+                if let Err(e) = std::fs::remove_file(&stage_tmp)
+                    && e.kind() != ErrorKind::NotFound
+                {
+                    return Err(QidError::Internal {
                         message: format!(
-                            "failed to clear store stage directory '{}': {e}",
-                            stage_dir.display()
+                            "failed to remove abandoned store stage file '{}': {e}",
+                            stage_tmp.display()
                         ),
-                    })?;
-                    let entry_path = entry.path();
-                    let file_type = entry.file_type().map_err(|e| QidError::Internal {
-                        message: format!(
-                            "failed to clear store stage directory '{}': {e}",
-                            stage_dir.display()
-                        ),
-                    })?;
-                    let result = if file_type.is_dir() {
-                        std::fs::remove_dir_all(&entry_path)
-                    } else {
-                        std::fs::remove_file(&entry_path)
-                    };
-                    if let Err(e) = result
-                        && e.kind() != ErrorKind::NotFound
-                    {
-                        return Err(QidError::Internal {
-                            message: format!(
-                                "failed to clear store stage directory '{}': {e}",
-                                stage_dir.display()
-                            ),
-                        });
-                    }
+                    });
                 }
             }
             Ok(_) => {
-                // Foreign blocking file (or symlink) at the stage path: never
-                // delete it and never fail open.
+                // Symlink, directory or other non-regular entry at the exact
+                // stage name: unproven, never deleted and never fails open.
             }
         }
         let mut store: Store = match tokio::fs::read_to_string(&p).await {

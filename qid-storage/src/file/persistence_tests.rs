@@ -1860,13 +1860,28 @@ async fn abandoned_stage_file_is_removed_on_open_without_publish() {
     // left untouched, never read or published.
     let legacy = file.0.with_added_extension("tmp");
     std::fs::write(&legacy, b"legacy-garbage").unwrap();
-    // Reopen clears only the owned stage contents without reading them.
+    // A peer repository configured INSIDE the stage directory is foreign:
+    // the directory name proves ownership of nothing but the writer's exact
+    // `current.tmp` artifact. Plant a peer main file and a nested file;
+    // both must survive recovery byte-for-byte.
+    let peer_main = stage_dir.join("peer.json");
+    std::fs::write(&peer_main, b"peer-main-bytes").unwrap();
+    let peer_nested = stage_dir.join("peer-data").join("nested.txt");
+    std::fs::create_dir_all(peer_nested.parent().unwrap()).unwrap();
+    std::fs::write(&peer_nested, b"peer-nested-bytes").unwrap();
+    // Reopen clears only the exact owned stage artifact without reading it.
     let repo = file.reopen().await;
     assert_family(&repo, "kept", "h", Some(200)).await;
     assert!(!stage_file.exists(), "abandoned stage must be gone");
-    assert!(
-        std::fs::read_dir(&stage_dir).unwrap().next().is_none(),
-        "stage dir must be empty after recovery"
+    assert_eq!(
+        std::fs::read(&peer_main).unwrap(),
+        b"peer-main-bytes",
+        "peer main file inside stage dir must be preserved"
+    );
+    assert_eq!(
+        std::fs::read(&peer_nested).unwrap(),
+        b"peer-nested-bytes",
+        "peer nested file inside stage dir must be preserved"
     );
     assert_eq!(
         std::fs::read(&legacy).unwrap(),

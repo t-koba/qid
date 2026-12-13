@@ -237,10 +237,35 @@ async fn postgres_attestation_put_read_revoke_expiry() {
         .unwrap();
     }
     assert!(repo.cleanup_expired_ciam_attestations(20, 0).await.is_err());
-    for expected in [1, 1, 0] {
+    // Cleanup is global across realms, and this disposable database may
+    // already hold expired attestations from other fixtures. With limit 1
+    // each call still deletes exactly one row while our two seeded expired
+    // rows remain, so the first two counts are exact; a third call must not
+    // be asserted to return 0. Drain instead and prove isolation by
+    // read-back: our expired rows are gone, the unexpired replacement stays.
+    for _ in 0..2 {
         assert_eq!(
             repo.cleanup_expired_ciam_attestations(20, 1).await.unwrap(),
-            expected
+            1
+        );
+    }
+    for _ in 0..100 {
+        if repo
+            .cleanup_expired_ciam_attestations(20, 1000)
+            .await
+            .unwrap()
+            == 0
+        {
+            break;
+        }
+    }
+    for id in ["v", "w"] {
+        assert!(
+            repo.current_ciam_attestation(&realm_id, &format!("{user}-{id}"), 20)
+                .await
+                .unwrap()
+                .is_none(),
+            "expired attestation {id} must be gone after cleanup"
         );
     }
     assert_eq!(

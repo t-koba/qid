@@ -869,46 +869,85 @@ impl Default for ServerPaths {
 impl ServerPaths {
     fn validate(&self) -> QidResult<()> {
         let mut seen = std::collections::HashSet::new();
-        let paths: Vec<&str> = vec![
-            &self.health,
-            &self.ready,
-            &self.jwks,
-            &self.well_known_openid_configuration,
-            &self.well_known_oauth_authorization_server,
-            &self.well_known_oauth_protected_resource,
-            &self.well_known_authzen_configuration,
-            &self.authorize,
-            &self.par,
-            &self.device_authorization,
-            &self.device_verification,
-            &self.backchannel_authentication,
-            &self.dynamic_client_registration,
-            &self.dynamic_client_registration_management,
-            &self.userinfo,
-            &self.token,
-            &self.introspect,
-            &self.revoke,
-            &self.pep_decision,
-            &self.authzen_evaluation,
-            &self.authzen_evaluations,
-            &self.assertion,
-            &self.auth_password,
-            &self.auth_email_magic_link_send,
-            &self.auth_email_magic_link_verify,
-            &self.auth_session_refresh,
-            &self.auth_session_revoke,
-            &self.logout,
-            &self.backchannel_logout,
-            &self.frontchannel_logout,
-            &self.auth_webauthn_start,
-            &self.auth_webauthn_finish,
-            &self.auth_webauthn_auth_start,
-            &self.auth_webauthn_auth_finish,
-            &self.auth_webauthn_discoverable_start,
-            &self.auth_webauthn_discoverable_finish,
-            &self.capport_details,
+        let paths: Vec<(&str, &str)> = vec![
+            ("health", self.health.as_str()),
+            ("ready", self.ready.as_str()),
+            ("jwks", self.jwks.as_str()),
+            (
+                "well_known_openid_configuration",
+                self.well_known_openid_configuration.as_str(),
+            ),
+            (
+                "well_known_oauth_authorization_server",
+                self.well_known_oauth_authorization_server.as_str(),
+            ),
+            (
+                "well_known_oauth_protected_resource",
+                self.well_known_oauth_protected_resource.as_str(),
+            ),
+            (
+                "well_known_authzen_configuration",
+                self.well_known_authzen_configuration.as_str(),
+            ),
+            ("authorize", self.authorize.as_str()),
+            ("par", self.par.as_str()),
+            ("device_authorization", self.device_authorization.as_str()),
+            ("device_verification", self.device_verification.as_str()),
+            (
+                "backchannel_authentication",
+                self.backchannel_authentication.as_str(),
+            ),
+            (
+                "dynamic_client_registration",
+                self.dynamic_client_registration.as_str(),
+            ),
+            (
+                "dynamic_client_registration_management",
+                self.dynamic_client_registration_management.as_str(),
+            ),
+            ("userinfo", self.userinfo.as_str()),
+            ("token", self.token.as_str()),
+            ("introspect", self.introspect.as_str()),
+            ("revoke", self.revoke.as_str()),
+            ("pep_decision", self.pep_decision.as_str()),
+            ("authzen_evaluation", self.authzen_evaluation.as_str()),
+            ("authzen_evaluations", self.authzen_evaluations.as_str()),
+            ("assertion", self.assertion.as_str()),
+            ("auth_password", self.auth_password.as_str()),
+            (
+                "auth_email_magic_link_send",
+                self.auth_email_magic_link_send.as_str(),
+            ),
+            (
+                "auth_email_magic_link_verify",
+                self.auth_email_magic_link_verify.as_str(),
+            ),
+            ("auth_session_refresh", self.auth_session_refresh.as_str()),
+            ("auth_session_revoke", self.auth_session_revoke.as_str()),
+            ("logout", self.logout.as_str()),
+            ("backchannel_logout", self.backchannel_logout.as_str()),
+            ("frontchannel_logout", self.frontchannel_logout.as_str()),
+            ("auth_webauthn_start", self.auth_webauthn_start.as_str()),
+            ("auth_webauthn_finish", self.auth_webauthn_finish.as_str()),
+            (
+                "auth_webauthn_auth_start",
+                self.auth_webauthn_auth_start.as_str(),
+            ),
+            (
+                "auth_webauthn_auth_finish",
+                self.auth_webauthn_auth_finish.as_str(),
+            ),
+            (
+                "auth_webauthn_discoverable_start",
+                self.auth_webauthn_discoverable_start.as_str(),
+            ),
+            (
+                "auth_webauthn_discoverable_finish",
+                self.auth_webauthn_discoverable_finish.as_str(),
+            ),
+            ("capport_details", self.capport_details.as_str()),
         ];
-        for p in &paths {
+        for (_, p) in &paths {
             if p.is_empty() {
                 return Err(QidError::Config {
                     message: "server.paths value must not be empty".to_string(),
@@ -934,82 +973,11 @@ impl ServerPaths {
         let effective = self.well_known_authzen_configuration.trim_end_matches('/');
         if !effective.is_empty() {
             let slash_form = format!("{effective}/");
-            let others: Vec<(&str, &str)> = vec![
-                ("health", self.health.as_str()),
-                ("ready", self.ready.as_str()),
-                ("jwks", self.jwks.as_str()),
-                (
-                    "well_known_openid_configuration",
-                    self.well_known_openid_configuration.as_str(),
-                ),
-                (
-                    "well_known_oauth_authorization_server",
-                    self.well_known_oauth_authorization_server.as_str(),
-                ),
-                (
-                    "well_known_oauth_protected_resource",
-                    self.well_known_oauth_protected_resource.as_str(),
-                ),
-                ("authorize", self.authorize.as_str()),
-                ("par", self.par.as_str()),
-                ("device_authorization", self.device_authorization.as_str()),
-                ("device_verification", self.device_verification.as_str()),
-                (
-                    "backchannel_authentication",
-                    self.backchannel_authentication.as_str(),
-                ),
-                (
-                    "dynamic_client_registration",
-                    self.dynamic_client_registration.as_str(),
-                ),
-                (
-                    "dynamic_client_registration_management",
-                    self.dynamic_client_registration_management.as_str(),
-                ),
-                ("userinfo", self.userinfo.as_str()),
-                ("token", self.token.as_str()),
-                ("introspect", self.introspect.as_str()),
-                ("revoke", self.revoke.as_str()),
-                ("pep_decision", self.pep_decision.as_str()),
-                ("authzen_evaluation", self.authzen_evaluation.as_str()),
-                ("authzen_evaluations", self.authzen_evaluations.as_str()),
-                ("assertion", self.assertion.as_str()),
-                ("auth_password", self.auth_password.as_str()),
-                (
-                    "auth_email_magic_link_send",
-                    self.auth_email_magic_link_send.as_str(),
-                ),
-                (
-                    "auth_email_magic_link_verify",
-                    self.auth_email_magic_link_verify.as_str(),
-                ),
-                ("auth_session_refresh", self.auth_session_refresh.as_str()),
-                ("auth_session_revoke", self.auth_session_revoke.as_str()),
-                ("logout", self.logout.as_str()),
-                ("backchannel_logout", self.backchannel_logout.as_str()),
-                ("frontchannel_logout", self.frontchannel_logout.as_str()),
-                ("auth_webauthn_start", self.auth_webauthn_start.as_str()),
-                ("auth_webauthn_finish", self.auth_webauthn_finish.as_str()),
-                (
-                    "auth_webauthn_auth_start",
-                    self.auth_webauthn_auth_start.as_str(),
-                ),
-                (
-                    "auth_webauthn_auth_finish",
-                    self.auth_webauthn_auth_finish.as_str(),
-                ),
-                (
-                    "auth_webauthn_discoverable_start",
-                    self.auth_webauthn_discoverable_start.as_str(),
-                ),
-                (
-                    "auth_webauthn_discoverable_finish",
-                    self.auth_webauthn_discoverable_finish.as_str(),
-                ),
-                ("capport_details", self.capport_details.as_str()),
-            ];
-            for (name, value) in others {
-                if value == effective || value == slash_form {
+            for (name, value) in &paths {
+                if *name == "well_known_authzen_configuration" {
+                    continue;
+                }
+                if *value == effective || *value == slash_form {
                     return Err(QidError::Config {
                         message: format!(
                             "server.paths.{name} collides with server.paths.well_known_authzen_configuration: trimmed route '{effective}' collision with '{value}'"

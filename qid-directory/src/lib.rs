@@ -283,6 +283,10 @@ pub async fn audit_deprovision_sla<R: Repository>(
 /// fails the whole sync before any write, while unrelated ownerless rows do
 /// not block it. Legacy rows need explicit internal migration, never inferred
 /// ownership.
+///
+/// When `options.plan` is true, decisions/validation/conflicts are computed
+/// identically but nothing is written; the returned counts predict a real run,
+/// but a concurrent change can still make that run differ or fail.
 pub async fn sync_ldap_entries<R: Repository>(
     state: &SharedState<R>,
     realm_id: &str,
@@ -350,14 +354,18 @@ pub async fn sync_ldap_entries<R: Repository>(
                 if scim_user_semantic_eq(&before, &user) {
                     result.unchanged_user_ids.push(user.id);
                 } else {
-                    update_directory_user(state, &user).await?;
+                    if !options.plan {
+                        update_directory_user(state, &user).await?;
+                    }
                     result.updated_user_ids.push(user.id);
                 }
             }
             None => {
                 let user =
                     scim_user_from_ldap_entry(realm_id, provider_id, entry, options.synced_at)?;
-                state.repo.create_scim_user(&user).await?;
+                if !options.plan {
+                    state.repo.create_scim_user(&user).await?;
+                }
                 result.created_user_ids.push(user.id);
             }
         }
@@ -371,7 +379,9 @@ pub async fn sync_ldap_entries<R: Repository>(
                 }
                 user.active = false;
                 mark_deprovisioned(&mut user, options.synced_at)?;
-                update_directory_user(state, &user).await?;
+                if !options.plan {
+                    update_directory_user(state, &user).await?;
+                }
                 result.deactivated_user_ids.push(user.id);
             }
         }

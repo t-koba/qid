@@ -239,68 +239,87 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
 }
 
 #[tokio::test]
-async fn directory_sync_dry_run_is_rejected_without_changing_users_or_audit() {
+async fn directory_sync_dry_run_plans_without_changing_users_or_audit() {
     let dir = temp_dir("directory-sync-dry-run");
     std::fs::create_dir_all(&dir).expect("temp dir");
     let (config, store) = write_config(&dir);
-    let initial_user = ScimUser {
-        id: "user-before-dry-run".to_string(),
-        realm_id: "corp".to_string(),
-        external_id: Some("uid=existing,dc=example,dc=com".to_string()),
-        user_name: "before@example.com".to_string(),
-        name_json: serde_json::json!({"givenName": "Before"}),
-        emails_json: serde_json::json!([{"value": "before@example.com"}]),
-        enterprise_json: serde_json::json!({}),
-        custom_attributes: Default::default(),
-        directory_provider_id: None,
-        deprovisioned_at: None,
-        active: true,
-    };
-    let repo = AnyRepository::connect(store.to_str().expect("store path"))
-        .await
-        .expect("repository");
-    repo.create_scim_user(&initial_user)
-        .await
-        .expect("seed user");
-    drop(repo);
+    let csv_path = dir.join("workforce.csv");
+    std::fs::write(
+        &csv_path,
+        "external_id,email,display_name,department,manager_external_id,event\nhr-plan-1,plan@example.com,Plan One,Research,,joiner\n",
+    )
+    .expect("write csv");
+    let store_url =
+        serde_json::to_string(&store.to_string_lossy()).expect("store path should serialize");
+    let csv_url =
+        serde_json::to_string(&csv_path.to_string_lossy()).expect("csv path should serialize");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+server:
+  listen: "127.0.0.1:0"
+  public_base_url: "https://id.example.com"
+storage:
+  primary:
+    url: {store_url}
+realms:
+  - id: corp
+    issuer: "https://id.example.com/realms/corp"
+    protocols:
+      directory:
+        enabled: true
+        providers:
+          - id: hr-csv
+            type: csv
+            enabled: true
+            connection:
+              url: {csv_url}
+            sync:
+              deactivate_missing: false
+"#
+        ),
+    )
+    .expect("config file");
 
     let result = run(Args {
         config,
         command: Command::DirectorySync {
             realm: "corp".to_string(),
-            provider_id: "missing-provider".to_string(),
+            provider_id: "hr-csv".to_string(),
             actor: "qid-worker".to_string(),
-            reason: "dry-run safety regression".to_string(),
+            reason: "dry-run plan regression".to_string(),
             now: Some(100),
             record_audit_event: true,
             dry_run: true,
         },
     })
-    .await;
-    let error = result.expect_err("dry-run must be rejected before directory lookup");
-    assert!(
-        error
-            .to_string()
-            .contains("directory sync dry-run is not supported")
-    );
+    .await
+    .expect("dry-run plans instead of refusing");
+    assert_eq!(result["command"], "directory_sync");
+    assert_eq!(result["report"]["status"], "planned");
+    assert_eq!(result["report"]["dry_run"], true);
+    assert_eq!(result["report"]["created"], 1);
+    assert!(result["report"]["audit_event_id"].is_null());
 
     let refreshed = AnyRepository::connect(store.to_str().expect("store path"))
         .await
         .expect("repository");
-    let users = refreshed
-        .list_scim_users(&RealmId::from("corp".to_string()))
-        .await
-        .expect("SCIM users");
-    assert_eq!(
-        serde_json::to_value(users).expect("serialize SCIM users"),
-        serde_json::to_value(vec![initial_user]).expect("serialize initial user")
+    assert!(
+        refreshed
+            .list_scim_users(&RealmId::from("corp".to_string()))
+            .await
+            .expect("SCIM users")
+            .is_empty(),
+        "a plan must not persist the would-be user"
     );
     assert!(
         refreshed
             .list_audit_events(Some(&RealmId::from("corp".to_string())), 10)
             .await
             .expect("audit events")
-            .is_empty()
+            .is_empty(),
+        "a plan must not record an audit event"
     );
     std::fs::remove_dir_all(&dir).ok();
 }

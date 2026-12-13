@@ -267,7 +267,7 @@ pub(crate) enum Command {
         #[arg(
             long,
             default_value_t = false,
-            help = "Refuse execution; non-mutating directory sync plans are not supported"
+            help = "Fetch and plan only; prints the planned counts without writing users or audit events"
         )]
         dry_run: bool,
     },

@@ -69,10 +69,15 @@ pub struct HrImportResult {
 /// forgeable `enterprise_json`. Storage errors after
 /// preflight may still leave prefix writes; no repository transaction is
 /// claimed.
+///
+/// When `plan` is true, decisions/validation/conflicts are computed
+/// identically but nothing is written; a concurrent change can still make a
+/// real run differ or fail.
 pub async fn import_hr_records<R: Repository>(
     state: &SharedState<R>,
     realm_id: &str,
     records: Vec<HrRecord>,
+    plan: bool,
 ) -> QidResult<Vec<HrImportResult>> {
     let realm = RealmId::from(realm_id.to_string());
     let mut seen = BTreeSet::new();
@@ -102,7 +107,9 @@ pub async fn import_hr_records<R: Repository>(
         let result = match (record.event.clone(), current) {
             (LifecycleEvent::Joiner | LifecycleEvent::Mover, Some(mut user)) => {
                 apply_hr_record(&mut user, &record)?;
-                update_directory_user(state, &user).await?;
+                if !plan {
+                    update_directory_user(state, &user).await?;
+                }
                 HrImportResult {
                     external_id: record.external_id,
                     user_id: user.id,
@@ -111,7 +118,9 @@ pub async fn import_hr_records<R: Repository>(
             }
             (LifecycleEvent::Joiner | LifecycleEvent::Mover, None) => {
                 let user = scim_user_from_hr_record(realm_id, &record)?;
-                state.repo.create_scim_user(&user).await?;
+                if !plan {
+                    state.repo.create_scim_user(&user).await?;
+                }
                 HrImportResult {
                     external_id: record.external_id,
                     user_id: user.id,
@@ -122,7 +131,9 @@ pub async fn import_hr_records<R: Repository>(
                 user.active = false;
                 mark_hr_source(&mut user, &record)?;
                 mark_deprovisioned(&mut user, now_seconds())?;
-                update_directory_user(state, &user).await?;
+                if !plan {
+                    update_directory_user(state, &user).await?;
+                }
                 HrImportResult {
                     external_id: record.external_id,
                     user_id: user.id,
@@ -248,6 +259,9 @@ pub struct LdapDirectoryEntry {
 pub struct LdapSyncOptions {
     pub deactivate_missing: bool,
     pub synced_at: u64,
+    /// When true, decisions/validation/conflicts are computed identically but
+    /// nothing is written; created_user_ids are would-be ids that are not persisted.
+    pub plan: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

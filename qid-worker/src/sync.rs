@@ -27,6 +27,7 @@ pub struct DirectorySyncJobConfig {
 #[serde(rename_all = "snake_case")]
 pub enum DirectorySyncJobStatus {
     Completed,
+    Planned,
     SkippedDisabled,
     Failed,
 }
@@ -119,12 +120,6 @@ pub(crate) async fn run_directory_sync_job_with_connector(
     config: DirectorySyncJobConfig,
     connector_factory: DirectoryConnectorFactory,
 ) -> QidResult<DirectorySyncJobReport> {
-    if config.dry_run {
-        return Err(QidError::BadRequest {
-            message: "directory sync dry-run is not supported; refusing to run because sync can mutate user state".to_string(),
-        });
-    }
-
     let provider = match find_directory_provider(qid_config, &config.realm_id, &config.provider_id)
     {
         Ok(provider) => provider,
@@ -191,6 +186,7 @@ pub(crate) async fn run_directory_sync_job_with_connector(
         qid_directory::LdapSyncOptions {
             deactivate_missing: provider.sync.deactivate_missing.unwrap_or(true),
             synced_at: config.now_epoch,
+            plan: config.dry_run,
         },
     )
     .await?;
@@ -206,8 +202,13 @@ pub(crate) async fn run_directory_sync_job_with_connector(
     )
     .await;
 
+    let status = if config.dry_run {
+        DirectorySyncJobStatus::Planned
+    } else {
+        DirectorySyncJobStatus::Completed
+    };
     Ok(DirectorySyncJobReport {
-        status: DirectorySyncJobStatus::Completed,
+        status,
         provider_id: config.provider_id,
         created: result.created_user_ids.len() as u64,
         updated: result.updated_user_ids.len() as u64,
@@ -246,7 +247,8 @@ async fn run_csv_directory_sync_job(
                 message: format!("failed to initialize state: {e}"),
             })?;
 
-    let results = qid_directory::import_hr_records(&state, &config.realm_id, records).await?;
+    let results =
+        qid_directory::import_hr_records(&state, &config.realm_id, records, config.dry_run).await?;
     let count = |action: qid_directory::HrImportAction| {
         results.iter().filter(|r| r.action == action).count() as u64
     };
@@ -256,8 +258,13 @@ async fn run_csv_directory_sync_job(
     let (audit_event_id, audit_error) =
         record_directory_sync_audit(&state.repo, config, created, updated, 0, deactivated, 0).await;
 
+    let status = if config.dry_run {
+        DirectorySyncJobStatus::Planned
+    } else {
+        DirectorySyncJobStatus::Completed
+    };
     Ok(DirectorySyncJobReport {
-        status: DirectorySyncJobStatus::Completed,
+        status,
         provider_id: config.provider_id.clone(),
         created,
         updated,
@@ -282,7 +289,7 @@ async fn record_directory_sync_audit(
     deactivated: u64,
     skipped_break_glass: u64,
 ) -> (Option<String>, Option<String>) {
-    if !config.record_audit_event {
+    if config.dry_run || !config.record_audit_event {
         return (None, None);
     }
     let event_id = ulid::Ulid::new().to_string();

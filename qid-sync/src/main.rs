@@ -89,7 +89,7 @@ async fn run(args: Args) -> anyhow::Result<serde_json::Value> {
     match args.command {
         Command::HrImport { realm, input } => {
             let records = read_json_file::<Vec<HrRecord>>(&input)?;
-            let results = import_hr_records(&state, &realm, records).await?;
+            let results = import_hr_records(&state, &realm, records, false).await?;
             Ok(serde_json::json!({
                 "command": "hr_import",
                 "realm": realm,
@@ -112,6 +112,7 @@ async fn run(args: Args) -> anyhow::Result<serde_json::Value> {
                 LdapSyncOptions {
                     deactivate_missing,
                     synced_at: synced_at.unwrap_or_else(qid_core::util::now_seconds),
+                    plan: false,
                 },
             )
             .await?;

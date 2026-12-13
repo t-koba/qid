@@ -34,6 +34,7 @@ async fn hr_import_creates_moves_and_deprovisions_scim_user() {
             manager_external_id: Some("hr-manager".to_string()),
             event: LifecycleEvent::Joiner,
         }],
+        false,
     )
     .await
     .unwrap();
@@ -63,6 +64,7 @@ async fn hr_import_creates_moves_and_deprovisions_scim_user() {
             manager_external_id: None,
             event: LifecycleEvent::Mover,
         }],
+        false,
     )
     .await
     .unwrap();
@@ -83,6 +85,7 @@ async fn hr_import_creates_moves_and_deprovisions_scim_user() {
             manager_external_id: None,
             event: LifecycleEvent::Leaver,
         }],
+        false,
     )
     .await
     .unwrap();
@@ -113,6 +116,7 @@ async fn hr_import_creates_moves_and_deprovisions_scim_user() {
             manager_external_id: Some("hr-manager-2".to_string()),
             event: LifecycleEvent::Mover,
         }],
+        false,
     )
     .await
     .unwrap();
@@ -249,6 +253,7 @@ async fn ldap_sync_creates_updates_deactivates_missing_and_tracks_unchanged() {
         LdapSyncOptions {
             deactivate_missing: true,
             synced_at: 10,
+            plan: false,
         },
     )
     .await
@@ -286,6 +291,7 @@ async fn ldap_sync_creates_updates_deactivates_missing_and_tracks_unchanged() {
         LdapSyncOptions {
             deactivate_missing: true,
             synced_at: 20,
+            plan: false,
         },
     )
     .await
@@ -337,6 +343,7 @@ async fn ldap_sync_creates_updates_deactivates_missing_and_tracks_unchanged() {
         LdapSyncOptions {
             deactivate_missing: true,
             synced_at: 20,
+            plan: false,
         },
     )
     .await
@@ -374,6 +381,7 @@ async fn ldap_sync_skips_break_glass_accounts_when_deactivating_missing_users() 
         LdapSyncOptions {
             deactivate_missing: true,
             synced_at: 30,
+            plan: false,
         },
     )
     .await
@@ -436,6 +444,7 @@ async fn manager_chain_resolves_managers_and_reports_cycles() {
         LdapSyncOptions {
             deactivate_missing: false,
             synced_at: 40,
+            plan: false,
         },
     )
     .await
@@ -513,6 +522,7 @@ async fn ldap_sync_rejects_duplicate_dns() {
         LdapSyncOptions {
             deactivate_missing: false,
             synced_at: 10,
+            plan: false,
         },
     )
     .await
@@ -767,6 +777,7 @@ async fn ldap_sync_is_provider_scoped_with_shared_dn() {
         LdapSyncOptions {
             deactivate_missing: false,
             synced_at: 10,
+            plan: false,
         },
     )
     .await
@@ -788,6 +799,7 @@ async fn ldap_sync_is_provider_scoped_with_shared_dn() {
         LdapSyncOptions {
             deactivate_missing: false,
             synced_at: 11,
+            plan: false,
         },
     )
     .await
@@ -823,6 +835,7 @@ async fn ldap_sync_is_provider_scoped_with_shared_dn() {
         LdapSyncOptions {
             deactivate_missing: false,
             synced_at: 20,
+            plan: false,
         },
     )
     .await
@@ -841,6 +854,7 @@ async fn ldap_sync_is_provider_scoped_with_shared_dn() {
         LdapSyncOptions {
             deactivate_missing: true,
             synced_at: 30,
+            plan: false,
         },
     )
     .await
@@ -901,6 +915,7 @@ async fn ldap_manager_chain_resolves_only_within_owning_provider() {
             LdapSyncOptions {
                 deactivate_missing: false,
                 synced_at: 70,
+                plan: false,
             },
         )
         .await
@@ -956,6 +971,7 @@ async fn ldap_sync_ignores_unrelated_ownerless_fake_marker() {
         LdapSyncOptions {
             deactivate_missing: true,
             synced_at: 40,
+            plan: false,
         },
     )
     .await
@@ -1056,6 +1072,7 @@ async fn ldap_sync_rejects_colliding_unowned_dn_before_any_write() {
         LdapSyncOptions {
             deactivate_missing: true,
             synced_at: 41,
+            plan: false,
         },
     )
     .await
@@ -1122,6 +1139,7 @@ async fn ldap_sync_rejects_duplicate_owned_keys() {
         LdapSyncOptions {
             deactivate_missing: false,
             synced_at: 50,
+            plan: false,
         },
     )
     .await
@@ -1144,6 +1162,7 @@ async fn ldap_sync_rejects_blank_provider_id() {
             LdapSyncOptions {
                 deactivate_missing: false,
                 synced_at: 60,
+                plan: false,
             },
         )
         .await
@@ -1182,6 +1201,7 @@ async fn ldap_disabled_snapshot_stamps_preserves_clears_and_restamps() {
         LdapSyncOptions {
             deactivate_missing: false,
             synced_at: 1_000,
+            plan: false,
         },
     )
     .await
@@ -1210,6 +1230,7 @@ async fn ldap_disabled_snapshot_stamps_preserves_clears_and_restamps() {
         LdapSyncOptions {
             deactivate_missing: false,
             synced_at: 1_050,
+            plan: false,
         },
     )
     .await
@@ -1247,6 +1268,7 @@ async fn ldap_disabled_snapshot_stamps_preserves_clears_and_restamps() {
         LdapSyncOptions {
             deactivate_missing: false,
             synced_at: 1_080,
+            plan: false,
         },
     )
     .await
@@ -1264,6 +1286,7 @@ async fn ldap_disabled_snapshot_stamps_preserves_clears_and_restamps() {
         LdapSyncOptions {
             deactivate_missing: false,
             synced_at: 1_100,
+            plan: false,
         },
     )
     .await
@@ -1282,6 +1305,7 @@ async fn ldap_disabled_snapshot_stamps_preserves_clears_and_restamps() {
         LdapSyncOptions {
             deactivate_missing: false,
             synced_at: 1_200,
+            plan: false,
         },
     )
     .await
@@ -1312,6 +1336,7 @@ async fn ldap_first_seen_disabled_user_gets_transition_timestamp() {
         LdapSyncOptions {
             deactivate_missing: false,
             synced_at: 1_050,
+            plan: false,
         },
     )
     .await
@@ -1587,6 +1612,7 @@ async fn hr_import_rejects_duplicate_joiners_before_any_write() {
                 event: LifecycleEvent::Joiner,
             },
         ],
+        false,
     )
     .await
     .expect_err("repeated HR key must conflict");
@@ -1628,6 +1654,7 @@ async fn hr_import_rejects_joiner_leaver_repeated_key_before_any_create() {
                 event: LifecycleEvent::Leaver,
             },
         ],
+        false,
     )
     .await
     .expect_err("repeated key across joiner/leaver must conflict");
@@ -1669,6 +1696,7 @@ async fn hr_import_rejects_joiner_leaver_repeated_key_before_any_create() {
                 event: LifecycleEvent::Leaver,
             },
         ],
+        false,
     )
     .await
     .expect_err("missing leaver target must fail before writes");
@@ -1743,6 +1771,7 @@ async fn hr_import_leaver_conflicts_on_provider_owned_duplicates_without_mutatio
             manager_external_id: None,
             event: LifecycleEvent::Leaver,
         }],
+        false,
     )
     .await
     .expect_err("shared external_id must conflict");
@@ -1780,6 +1809,7 @@ async fn hr_import_leaver_conflicts_on_provider_owned_duplicates_without_mutatio
                 event: LifecycleEvent::Leaver,
             },
         ],
+        false,
     )
     .await
     .expect_err("ambiguous suffix must block prefix writes");
@@ -1900,6 +1930,7 @@ async fn hr_mover_none_clears_department_and_manager_with_group_and_chain_effect
                 event: LifecycleEvent::Joiner,
             },
         ],
+        false,
     )
     .await
     .unwrap();
@@ -1960,6 +1991,7 @@ async fn hr_mover_none_clears_department_and_manager_with_group_and_chain_effect
             manager_external_id: None,
             event: LifecycleEvent::Mover,
         }],
+        false,
     )
     .await
     .unwrap();
@@ -2006,6 +2038,7 @@ async fn hr_mover_none_clears_department_and_manager_with_group_and_chain_effect
             manager_external_id: Some("hr-manager".to_string()),
             event: LifecycleEvent::Mover,
         }],
+        false,
     )
     .await
     .unwrap();
@@ -2026,6 +2059,7 @@ async fn hr_mover_none_clears_department_and_manager_with_group_and_chain_effect
             manager_external_id: None,
             event: LifecycleEvent::Joiner,
         }],
+        false,
     )
     .await
     .unwrap();
@@ -2454,6 +2488,7 @@ async fn hr_import_rejects_joiner_mover_repeated_key_before_any_create() {
                 event: LifecycleEvent::Mover,
             },
         ],
+        false,
     )
     .await
     .expect_err("repeated key across joiner/mover must conflict");
@@ -2758,4 +2793,242 @@ fn csv_hr_records_leavers_for_the_lifecycle_importer() {
     assert_eq!(records.len(), 1);
     assert!(matches!(records[0].event, LifecycleEvent::Leaver));
     assert_eq!(records[0].department, None);
+}
+
+#[tokio::test]
+async fn ldap_sync_plan_predicts_without_writing() {
+    let state = setup().await;
+    let seed = vec![
+        LdapDirectoryEntry {
+            dn: "uid=alice,ou=people,dc=example,dc=com".to_string(),
+            uid: "alice@example.com".to_string(),
+            mail: Some("alice@example.com".to_string()),
+            display_name: Some("Alice Example".to_string()),
+            department: Some("Engineering".to_string()),
+            manager_dn: None,
+            enabled: true,
+        },
+        LdapDirectoryEntry {
+            dn: "uid=bob,ou=people,dc=example,dc=com".to_string(),
+            uid: "bob@example.com".to_string(),
+            mail: Some("bob@example.com".to_string()),
+            display_name: Some("Bob Example".to_string()),
+            department: Some("Sales".to_string()),
+            manager_dn: None,
+            enabled: true,
+        },
+        LdapDirectoryEntry {
+            dn: "uid=dave,ou=people,dc=example,dc=com".to_string(),
+            uid: "dave@example.com".to_string(),
+            mail: Some("dave@example.com".to_string()),
+            display_name: Some("Dave Example".to_string()),
+            department: Some("Support".to_string()),
+            manager_dn: None,
+            enabled: true,
+        },
+    ];
+    sync_ldap_entries(
+        &state,
+        "corp",
+        "provider-a",
+        &seed,
+        LdapSyncOptions {
+            deactivate_missing: true,
+            synced_at: 20,
+            plan: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let planned_entries = vec![
+        LdapDirectoryEntry {
+            dn: "uid=alice,ou=people,dc=example,dc=com".to_string(),
+            uid: "alice@example.com".to_string(),
+            mail: Some("alice@example.com".to_string()),
+            display_name: Some("Alice Example".to_string()),
+            department: Some("Engineering".to_string()),
+            manager_dn: None,
+            enabled: true,
+        },
+        LdapDirectoryEntry {
+            dn: "uid=bob,ou=people,dc=example,dc=com".to_string(),
+            uid: "bob@example.com".to_string(),
+            mail: Some("bob@example.com".to_string()),
+            display_name: Some("Bob Example".to_string()),
+            department: Some("Platform".to_string()),
+            manager_dn: None,
+            enabled: true,
+        },
+        LdapDirectoryEntry {
+            dn: "uid=carol,ou=people,dc=example,dc=com".to_string(),
+            uid: "carol@example.com".to_string(),
+            mail: Some("carol@example.com".to_string()),
+            display_name: Some("Carol Example".to_string()),
+            department: Some("Research".to_string()),
+            manager_dn: None,
+            enabled: true,
+        },
+    ];
+    let before = state
+        .repo
+        .list_scim_users(&RealmId::from("corp".to_string()))
+        .await
+        .unwrap();
+    let before_json = serde_json::to_value(&before).expect("serialize users");
+    let planned = sync_ldap_entries(
+        &state,
+        "corp",
+        "provider-a",
+        &planned_entries,
+        LdapSyncOptions {
+            deactivate_missing: true,
+            synced_at: 20,
+            plan: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(planned.created_user_ids.len(), 1);
+    assert_eq!(planned.updated_user_ids.len(), 1);
+    assert_eq!(planned.unchanged_user_ids.len(), 1);
+    assert_eq!(planned.deactivated_user_ids.len(), 1);
+    let after_plan = state
+        .repo
+        .list_scim_users(&RealmId::from("corp".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&after_plan).expect("serialize users"),
+        before_json,
+        "a plan must leave stored users identical"
+    );
+
+    let applied = sync_ldap_entries(
+        &state,
+        "corp",
+        "provider-a",
+        &planned_entries,
+        LdapSyncOptions {
+            deactivate_missing: true,
+            synced_at: 20,
+            plan: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        applied.created_user_ids.len(),
+        planned.created_user_ids.len()
+    );
+    assert_eq!(
+        applied.updated_user_ids.len(),
+        planned.updated_user_ids.len()
+    );
+    assert_eq!(
+        applied.unchanged_user_ids.len(),
+        planned.unchanged_user_ids.len()
+    );
+    assert_eq!(
+        applied.deactivated_user_ids.len(),
+        planned.deactivated_user_ids.len()
+    );
+}
+
+#[tokio::test]
+async fn hr_import_plan_predicts_without_writing() {
+    let state = setup().await;
+    import_hr_records(
+        &state,
+        "corp",
+        vec![
+            HrRecord {
+                external_id: "hr-keep".to_string(),
+                user_name: "keep@example.com".to_string(),
+                email: Some("keep@example.com".to_string()),
+                display_name: Some("Keep".to_string()),
+                department: Some("Engineering".to_string()),
+                manager_external_id: None,
+                event: LifecycleEvent::Joiner,
+            },
+            HrRecord {
+                external_id: "hr-gone".to_string(),
+                user_name: "gone@example.com".to_string(),
+                email: Some("gone@example.com".to_string()),
+                display_name: Some("Gone".to_string()),
+                department: Some("Sales".to_string()),
+                manager_external_id: None,
+                event: LifecycleEvent::Joiner,
+            },
+        ],
+        false,
+    )
+    .await
+    .unwrap();
+
+    let batch = || {
+        vec![
+            HrRecord {
+                external_id: "hr-keep".to_string(),
+                user_name: "keep@example.com".to_string(),
+                email: Some("keep@example.com".to_string()),
+                display_name: Some("Keep".to_string()),
+                department: Some("Platform".to_string()),
+                manager_external_id: None,
+                event: LifecycleEvent::Mover,
+            },
+            HrRecord {
+                external_id: "hr-new".to_string(),
+                user_name: "new@example.com".to_string(),
+                email: Some("new@example.com".to_string()),
+                display_name: Some("New".to_string()),
+                department: Some("Research".to_string()),
+                manager_external_id: None,
+                event: LifecycleEvent::Joiner,
+            },
+            HrRecord {
+                external_id: "hr-gone".to_string(),
+                user_name: "gone@example.com".to_string(),
+                email: None,
+                display_name: None,
+                department: None,
+                manager_external_id: None,
+                event: LifecycleEvent::Leaver,
+            },
+        ]
+    };
+    let before = state
+        .repo
+        .list_scim_users(&RealmId::from("corp".to_string()))
+        .await
+        .unwrap();
+    let before_json = serde_json::to_value(&before).expect("serialize users");
+    let planned = import_hr_records(&state, "corp", batch(), true)
+        .await
+        .unwrap();
+    let planned_actions: Vec<HrImportAction> = planned.iter().map(|r| r.action.clone()).collect();
+    assert_eq!(
+        planned_actions,
+        vec![
+            HrImportAction::Updated,
+            HrImportAction::Created,
+            HrImportAction::Deprovisioned
+        ]
+    );
+    let after_plan = state
+        .repo
+        .list_scim_users(&RealmId::from("corp".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&after_plan).expect("serialize users"),
+        before_json,
+        "an HR plan must leave stored users identical"
+    );
+
+    let applied = import_hr_records(&state, "corp", batch(), false)
+        .await
+        .unwrap();
+    let applied_actions: Vec<HrImportAction> = applied.iter().map(|r| r.action.clone()).collect();
+    assert_eq!(applied_actions, planned_actions);
 }

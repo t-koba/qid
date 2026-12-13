@@ -5465,6 +5465,7 @@ async fn scim_owned_external_id_is_immutable_and_reconciles_with_directory_sync(
         qid_directory::LdapSyncOptions {
             deactivate_missing: false,
             synced_at: 2_000,
+            plan: false,
         },
     )
     .await

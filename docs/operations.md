@@ -500,20 +500,28 @@ its input; replayed CSV rows can apply lifecycle actions again. Duplicate
 
 For a one-shot sync, use `qid-worker directory-sync` with the configured
 provider. The worker reads provider settings from its `--config` file, so use
-the current QID configuration for the same realm. A non-mutating directory
-sync plan is not supported; `--dry-run` is refused before provider lookup or
-storage writes rather than risking a mutating preview:
+the current QID configuration for the same realm. `--dry-run` fetches and
+plans without writing: it reports status `planned` with the same counters a
+real run would apply, writes no users, and records no audit event.
+Errors and conflicts fail a plan exactly as they fail a run:
 
 ```sh
 cargo run --bin qid-worker -- --config /etc/qid/qid.yaml directory-sync \
   --realm corp \
   --provider-id ad-main
+cargo run --bin qid-worker -- --config /etc/qid/qid.yaml directory-sync \
+  --realm corp \
+  --provider-id ad-main \
+  --dry-run
 ```
 
-A normal JSON report has status `completed`, `skipped_disabled`, or `failed`.
+A normal JSON report has status `completed`, `planned` (for `--dry-run`),
+`skipped_disabled`, or `failed`.
 A `failed` report exits nonzero, and so does any report with a nonempty
 `report.errors` array — including an audit append failure on an otherwise
 `completed` sync, where directory mutations may already have occurred. A
+`planned` report exits zero unless it carries errors; like a `completed`
+report, a nonempty `report.errors` array makes it exit nonzero. A
 disabled provider or directory reports `skipped_disabled` with an empty errors
 array and exits zero. Configuration, connector, or storage errors can abort
 with a nonzero exit before a JSON report exists. The HTTP status route does

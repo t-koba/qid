@@ -690,13 +690,6 @@ impl SqlRepository {
         Ok(count)
     }
 
-    fn scim_id_collation(&self) -> &'static str {
-        match self.database_kind {
-            SqlDatabaseKind::Sqlite => "BINARY",
-            SqlDatabaseKind::Postgres => r#""C""#,
-        }
-    }
-
     fn resource_order(&self, sort: ScimResourceSort) -> String {
         let id = self.scim_id_order(sort == ScimResourceSort::IdDescending);
         if sort == ScimResourceSort::TypeThenId {
@@ -708,7 +701,7 @@ impl SqlRepository {
 
     fn scim_id_order(&self, descending: bool) -> String {
         let direction = if descending { "DESC" } else { "ASC" };
-        format!("id COLLATE {} {direction}", self.scim_id_collation())
+        format!("id COLLATE {} {direction}", self.id_collation())
     }
 
     fn scim_string_order(&self, column: &str, descending: bool, nullable: bool) -> String {
@@ -804,7 +797,7 @@ impl SqlRepository {
         if matches!(self.database_kind, SqlDatabaseKind::Postgres) && value.contains('\0') {
             return if equal { "FALSE".into() } else { present };
         }
-        let collation = self.scim_id_collation();
+        let collation = self.id_collation();
         let param = args.text(value);
         if !equal {
             return format!("{present} AND {column} COLLATE {collation} <> ${param}");
@@ -890,7 +883,7 @@ impl SqlRepository {
             let mut selects = Vec::with_capacity(RESOURCE_SOURCES.len());
             for (table, rank) in RESOURCE_SOURCES {
                 if let Some(condition) =
-                    resource_condition(sort, rank, after, self.scim_id_collation(), 2)
+                    resource_condition(sort, rank, after, self.id_collation(), 2)
                 {
                     selects.push(format!("SELECT id, {rank} AS resource_type_rank FROM {table} WHERE realm_id = $1{condition}"));
                 }
@@ -928,8 +921,7 @@ impl SqlRepository {
         after: Option<&ScimResourceCursor>,
         (offset, limit): (usize, usize),
     ) -> QidResult<Vec<ScimResource>> {
-        let Some(condition) = resource_condition(sort, rank, after, self.scim_id_collation(), 2)
-        else {
+        let Some(condition) = resource_condition(sort, rank, after, self.id_collation(), 2) else {
             return Ok(Vec::new());
         };
         let order_by = self.scim_id_order(sort == ScimResourceSort::IdDescending);
@@ -1077,7 +1069,7 @@ impl SqlRepository {
             })
             .await
             .map_err(storage_to_qid_error)?;
-        let id_collation = self.scim_id_collation();
+        let id_collation = self.id_collation();
 
         let mut count_args = FilterArguments::default();
         let count_predicate =

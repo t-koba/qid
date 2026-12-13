@@ -147,6 +147,7 @@ impl Store {
         self.clients.retain(|_, value| value.realm_id != realm);
         self.service_accounts
             .retain(|_, value| value.realm_id != realm);
+        self.rebuild_service_account_index();
         self.policy_bundles
             .retain(|_, value| value.realm_id != realm);
         self.vc_credential_statuses

@@ -1333,6 +1333,8 @@ fn server_paths_default_values() {
     assert_eq!(p.authzen_search_action, "/access/v1/search/action");
     assert_eq!(p.authzen_search_max, DEFAULT_AUTHZEN_SEARCH_MAX);
     assert_eq!(DEFAULT_AUTHZEN_SEARCH_MAX, 100);
+    assert_eq!(p.authzen_search_scan_max, DEFAULT_AUTHZEN_SEARCH_SCAN_MAX);
+    assert_eq!(DEFAULT_AUTHZEN_SEARCH_SCAN_MAX, 1000);
     assert_eq!(p.assertion, "/pep/:realm/assertion");
     assert_eq!(p.auth_password, "/api/v1/:realm/auth/password");
     assert_eq!(
@@ -2536,6 +2538,23 @@ fn server_paths_authzen_search_max_must_be_at_least_one() {
     assert!(
         err.message()
             .contains("authzen_search_max must be at least 1"),
+        "{err}"
+    );
+}
+
+#[test]
+fn server_paths_authzen_search_scan_max_defaults_and_validates() {
+    let parsed: ServerPaths = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert_eq!(
+        parsed.authzen_search_scan_max,
+        DEFAULT_AUTHZEN_SEARCH_SCAN_MAX
+    );
+    let mut config = minimal_config();
+    config.server.paths.authzen_search_scan_max = 0;
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message()
+            .contains("authzen_search_scan_max must be at least 1"),
         "{err}"
     );
 }

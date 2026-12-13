@@ -2314,7 +2314,7 @@ fn search_page(json: &serde_json::Value) -> Option<&serde_json::Value> {
     json.get("page")
 }
 
-/// Subject search: the realm's users (ids plus emails) are the candidate
+/// Subject search: the realm's users (IDs and emails) are the candidate
 /// universe; the policy below permits a subset for the fixed action and
 /// resource, and results carry the requested type with sorted ids.
 #[tokio::test]
@@ -2396,7 +2396,7 @@ async fn authzen_search_subject_paginates_over_complete_universe() {
     assert_eq!(first["results"][0]["id"], "alice");
     assert_eq!(first["results"][1]["id"], "bob");
     assert_eq!(first["page"]["count"], 2);
-    assert_eq!(first["page"]["total"], 3);
+    assert!(first["page"].get("total").is_none(), "{first}");
     let token = first["page"]["next_token"].as_str().expect("token");
     assert!(!token.is_empty());
     body["page"]["token"] = token.into();
@@ -2406,11 +2406,13 @@ async fn authzen_search_subject_paginates_over_complete_universe() {
     assert_eq!(second["results"][0]["id"], "carol");
     assert_eq!(
         second["page"],
-        serde_json::json!({"count":1,"total":3,"next_token":""})
+        serde_json::json!({"count":1,"next_token":""})
     );
 
-    let mut stale = qid_core::util::base64_url_decode(token).expect("encoded cursor");
-    stale.extend_from_slice(b"-removed");
+    // Corrupting the fingerprint prefix invalidates the token even though the
+    // cursor suffix is untouched.
+    let mut tampered = qid_core::util::base64_url_decode(token).expect("encoded cursor");
+    tampered[0] ^= 0xff;
     for (path, value) in [
         ("/resource/id", "other".into()),
         ("/subject/type", "other".into()),
@@ -2418,7 +2420,7 @@ async fn authzen_search_subject_paginates_over_complete_universe() {
         ("/page/limit", 1.into()),
         (
             "/page/token",
-            qid_core::util::base64_url_encode(&stale).into(),
+            qid_core::util::base64_url_encode(&tampered).into(),
         ),
         ("/context", serde_json::json!({"region":"other"})),
     ] {
@@ -2432,11 +2434,277 @@ async fn authzen_search_subject_paginates_over_complete_universe() {
         );
         assert!(error.to_string().contains("page.token"), "{error}");
     }
+
+    // A cursor naming a candidate that is not a permit resumes positionally
+    // instead of failing: suffixing the cursor (as a directory change could)
+    // still returns the following permits.
+    let mut shifted = qid_core::util::base64_url_decode(token).expect("encoded cursor");
+    shifted.extend_from_slice(b"-removed");
+    let mut resumed = body.clone();
+    *resumed.pointer_mut("/page/token").expect("field") =
+        qid_core::util::base64_url_encode(&shifted).into();
+    let (status, resumed_json) = post_search_body_at(app, &state, uri, &resumed).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{resumed_json}");
+    let ids: Vec<&str> = search_results(&resumed_json)
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("string id"))
+        .collect();
+    assert_eq!(ids, vec!["carol"], "{resumed_json}");
 }
 
-/// A denied-first universe still finds a later permit: pagination slices the
-/// permitted list after complete evaluation, so leading denies never hide a
-/// later allow even when the server max is 1.
+/// Scan budget: with `scan_max` 2 over a five-user universe where only the
+/// 3rd and 5th candidates permit, each page evaluates at most two candidates.
+/// The first page carries no `page` request, so the default limit applies;
+/// the budget cuts the scan after two denies with candidates remaining, and
+/// the §8.2 MAY page is present with an empty result set. Following the
+/// tokens walks the suffix without re-evaluating the prefix: 2+2+1
+/// evaluations cover the whole universe.
+#[tokio::test]
+async fn authzen_search_scan_budget_returns_partial_pages_and_resumes() {
+    let mut config = authzen_route_config();
+    config.server.paths.authzen_search_scan_max = 2;
+    let fixture = state_with_bundle(
+        config,
+        serde_json::json!({
+            "version": "1",
+            "default_decision": "deny",
+            "rules": [{
+                "name": "allow-late",
+                "type": "allow",
+                "action": "document.read",
+                "resource_host": "reports.example",
+                "conditions": [{
+                    "field": "subject_id",
+                    "op": "in",
+                    "value": ["u3", "u5"]
+                }]
+            }]
+        }),
+    )
+    .await;
+    let state = fixture.state();
+    for id in ["u1", "u2", "u3", "u4", "u5"] {
+        state
+            .repo
+            .create_user(&search_user(id, None))
+            .await
+            .expect("user created");
+    }
+    let app = boxcar_app(&state);
+    let uri = "/access/v1/search/subject";
+    let body = serde_json::json!({
+        "subject": {"type": "user"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "document", "id": "reports.example"}
+    });
+
+    SEARCH_FETCH_COUNT.set(0);
+    SEARCH_EVALUATION_COUNT.set(0);
+    let (status, first) = post_search_body_at(app.clone(), &state, uri, &body).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{first}");
+    assert_eq!(search_results(&first).len(), 0, "{first}");
+    let page = search_page(&first).expect("budget cut must carry a continuation");
+    assert_eq!(page["count"], 0, "{first}");
+    let token = page["next_token"]
+        .as_str()
+        .expect("cursor string")
+        .to_string();
+    assert!(!token.is_empty(), "{first}");
+    assert_eq!(SEARCH_FETCH_COUNT.get(), 3);
+    assert_eq!(
+        SEARCH_EVALUATION_COUNT.get(),
+        2,
+        "the scan budget bounds the first page"
+    );
+
+    // The second page resumes after the second candidate: two more
+    // evaluations find the permit at position 3 with candidates remaining.
+    let mut next = body.clone();
+    next["page"] = serde_json::json!({"token": token});
+    let (status, second) = post_search_body_at(app.clone(), &state, uri, &next).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{second}");
+    let ids: Vec<&str> = search_results(&second)
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("string id"))
+        .collect();
+    assert_eq!(ids, vec!["u3"], "{second}");
+    let page = search_page(&second).expect("more candidates remain");
+    assert_eq!(page["count"], 1, "{second}");
+    let token = page["next_token"]
+        .as_str()
+        .expect("cursor string")
+        .to_string();
+    assert!(!token.is_empty(), "{second}");
+    assert_eq!(SEARCH_FETCH_COUNT.get(), 6);
+    assert_eq!(
+        SEARCH_EVALUATION_COUNT.get(),
+        4,
+        "the prefix is not re-evaluated"
+    );
+
+    // The tail page evaluates the last candidate and terminates: five
+    // evaluations walked five candidates exactly once.
+    let mut last = body.clone();
+    last["page"] = serde_json::json!({"token": token});
+    let (status, third) = post_search_body_at(app, &state, uri, &last).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{third}");
+    let ids: Vec<&str> = search_results(&third)
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("string id"))
+        .collect();
+    assert_eq!(ids, vec!["u5"], "{third}");
+    assert_eq!(
+        third["page"],
+        serde_json::json!({"count":1,"next_token":""})
+    );
+    assert_eq!(SEARCH_FETCH_COUNT.get(), 7);
+    assert_eq!(
+        SEARCH_EVALUATION_COUNT.get(),
+        5,
+        "pages advance monotonically without rescanning"
+    );
+}
+
+#[tokio::test]
+async fn authzen_search_dense_permits_exit_early_without_rescanning() {
+    let mut config = authzen_route_config();
+    config.server.paths.authzen_search_scan_max = 2;
+    let fixture = cache_ttl_state(config, "allow").await;
+    let state = fixture.state();
+    let ids: Vec<_> = (0..33).map(|i| format!("u{i:02}")).collect();
+    for group in ids.chunks_exact(3).rev() {
+        state
+            .repo
+            .create_user(&search_user(&group[0], Some(&group[2])))
+            .await
+            .expect("create user");
+        // The client ID also occurs as an email; evaluate the overlap only once.
+        state
+            .repo
+            .create_service_account(&search_service_account(&group[1], &group[2]))
+            .await
+            .expect("create service account");
+    }
+    let app = boxcar_app(&state);
+    let mut body = serde_json::json!({
+        "subject": {"type": "person"}, "action": {"name": "document.read"},
+        "resource": {"type": "document", "id": "reports.example"}, "page": {"limit": 1}
+    });
+    for (i, id) in ids.iter().enumerate() {
+        SEARCH_FETCH_COUNT.set(0);
+        SEARCH_EVALUATION_COUNT.set(0);
+        let (status, page) =
+            post_search_body_at(app.clone(), &state, "/access/v1/search/subject", &body).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{page}");
+        assert_eq!(
+            page["results"],
+            serde_json::json!([{"type":"person", "id":id}])
+        );
+        assert_eq!(SEARCH_FETCH_COUNT.get(), (ids.len() - i).min(3));
+        assert_eq!(SEARCH_EVALUATION_COUNT.get(), 1);
+        let next = page["page"]["next_token"].as_str().expect("token");
+        assert_eq!(next.is_empty(), i + 1 == ids.len());
+        body["page"]["token"] = next.into();
+    }
+}
+
+#[test]
+fn authzen_search_tokens_bind_requested_and_effective_limits_and_budget() {
+    let auth = AdapterAuthentication {
+        realm_id: "test".into(),
+        tenant_id: None,
+        capabilities: Default::default(),
+    };
+    let first = SearchPagination::new(None, 2, 3, &auth, "subject").expect("initial page");
+    let token = first
+        .finish(1, Some("u".into()), false)
+        .expect("close page")
+        .expect("continued page")
+        .next_token;
+    for (limit, max, scan) in [(Some(2), 2, 3), (None, 1, 3), (None, 2, 4)] {
+        let page = AuthZenSearchPageRequest {
+            token: Some(token.clone()),
+            limit,
+        };
+        assert!(SearchPagination::new(Some(&page), max, scan, &auth, "subject").is_err());
+    }
+}
+
+/// A token cursor naming a since-deleted candidate still resumes: deleting
+/// the last evaluated user after page 1 returns the following permits with
+/// 200 rather than failing the token (searches are non-atomic per §8.2).
+#[tokio::test]
+async fn authzen_search_deleted_cursor_resumes_positionally() {
+    let fixture = cache_ttl_state(authzen_route_config(), "allow").await;
+    let state = fixture.state();
+    for id in ["alice", "bob", "carol"] {
+        state
+            .repo
+            .create_user(&search_user(id, None))
+            .await
+            .expect("user created");
+    }
+    let app = boxcar_app(&state);
+    let uri = "/access/v1/search/subject";
+    let mut body = serde_json::json!({
+        "subject": {"type": "user"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "document", "id": "reports.example"},
+        "page": {"limit": 1}
+    });
+
+    let (status, first) = post_search_body_at(app.clone(), &state, uri, &body).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{first}");
+    let ids: Vec<&str> = search_results(&first)
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("string id"))
+        .collect();
+    assert_eq!(ids, vec!["alice"], "{first}");
+    let token = search_page(&first)
+        .expect("more remain")
+        .get("next_token")
+        .and_then(|value| value.as_str())
+        .expect("cursor")
+        .to_string();
+
+    state
+        .repo
+        .delete_user("alice", Some("test"))
+        .await
+        .expect("user deleted");
+
+    body["page"]["token"] = token.into();
+    let (status, second) = post_search_body_at(app.clone(), &state, uri, &body).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{second}");
+    let ids: Vec<&str> = search_results(&second)
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("string id"))
+        .collect();
+    assert_eq!(ids, vec!["bob"], "{second}");
+    let token = search_page(&second)
+        .expect("more remain")
+        .get("next_token")
+        .and_then(|value| value.as_str())
+        .expect("cursor")
+        .to_string();
+
+    body["page"]["token"] = token.into();
+    let (status, third) = post_search_body_at(app, &state, uri, &body).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{third}");
+    let ids: Vec<&str> = search_results(&third)
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("string id"))
+        .collect();
+    assert_eq!(ids, vec!["carol"], "{third}");
+    assert_eq!(
+        third["page"],
+        serde_json::json!({"count":1,"next_token":""})
+    );
+}
+
+/// A denied-first universe still finds a later permit: streaming evaluation
+/// in sorted order skips leading denies, so they never hide a later allow
+/// even when the server max is 1.
 #[tokio::test]
 async fn authzen_search_subject_denied_first_still_finds_later_permit() {
     let mut config = authzen_route_config();
@@ -2484,11 +2752,8 @@ async fn authzen_search_subject_denied_first_still_finds_later_permit() {
     assert!(search_page(&json).is_none(), "single permit fits: {json}");
 }
 
-/// Subject types are intrinsic: `service_account` enumerates service accounts
-/// only (never users), and unknown types return empty instead of echoing the
-/// query type onto users.
 #[tokio::test]
-async fn authzen_search_subject_uses_intrinsic_types() {
+async fn authzen_search_subject_selects_inventory_by_type() {
     let fixture = cache_ttl_state(authzen_route_config(), "allow").await;
     let state = fixture.state();
     state
@@ -2503,57 +2768,31 @@ async fn authzen_search_subject_uses_intrinsic_types() {
         .expect("service account created");
     let app = boxcar_app(&state);
 
-    // service_account returns the account ids, typed intrinsically.
-    let body = serde_json::json!({
-        "subject": {"type": "service_account"},
-        "action": {"name": "document.read"},
-        "resource": {"type": "document", "id": "reports.example"}
-    });
-    let (status, json) =
-        post_search_body_at(app.clone(), &state, "/access/v1/search/subject", &body).await;
-    assert_eq!(status, axum::http::StatusCode::OK, "{json}");
-    let mut ids: Vec<&str> = search_results(&json)
-        .iter()
-        .map(|entry| {
-            assert_eq!(entry["type"], "service_account", "{entry}");
-            entry["id"].as_str().expect("string id")
-        })
-        .collect();
-    ids.sort();
-    assert_eq!(ids, vec!["client-1", "sa-1"], "{json}");
-
-    // The same universe queried as `user` returns only the user, never the
-    // service account relabeled.
-    let body = serde_json::json!({
-        "subject": {"type": "user"},
-        "action": {"name": "document.read"},
-        "resource": {"type": "document", "id": "reports.example"}
-    });
-    let (status, json) =
-        post_search_body_at(app.clone(), &state, "/access/v1/search/subject", &body).await;
-    assert_eq!(status, axum::http::StatusCode::OK, "{json}");
-    let mut ids: Vec<&str> = search_results(&json)
-        .iter()
-        .map(|entry| {
-            assert_eq!(entry["type"], "user", "{entry}");
-            entry["id"].as_str().expect("string id")
-        })
-        .collect();
-    ids.sort();
-    assert_eq!(ids, vec!["alice", "alice@example.com"], "{json}");
-
-    // Unknown types have no members: empty, not fabricated users.
-    for unknown in ["service-account", "invoice", "client"] {
+    for (kind, expected) in [
+        ("service_account", vec!["client-1", "sa-1"]),
+        ("user", vec!["alice", "alice@example.com"]),
+        (
+            "person",
+            vec!["alice", "alice@example.com", "client-1", "sa-1"],
+        ),
+    ] {
         let body = serde_json::json!({
-            "subject": {"type": unknown},
+            "subject": {"type": kind},
             "action": {"name": "document.read"},
             "resource": {"type": "document", "id": "reports.example"}
         });
         let (status, json) =
             post_search_body_at(app.clone(), &state, "/access/v1/search/subject", &body).await;
-        assert_eq!(status, axum::http::StatusCode::OK, "{unknown}: {json}");
-        assert_eq!(search_results(&json).len(), 0, "{unknown}: {json}");
-        assert!(search_page(&json).is_none(), "{unknown}: {json}");
+        assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+        let ids: Vec<_> = search_results(&json)
+            .iter()
+            .map(|entry| {
+                assert_eq!(entry["type"], kind);
+                entry["id"].as_str().expect("id")
+            })
+            .collect();
+        assert_eq!(ids, expected);
+        assert!(search_page(&json).is_none());
     }
 }
 
@@ -2609,41 +2848,32 @@ async fn authzen_search_resource_returns_permitted_resources_sorted() {
     .await;
     let state = fixture.state();
     let app = boxcar_app(&state);
-    let body = serde_json::json!({
-        "subject": {"type": "user", "id": "alice"},
-        "action": {"name": "document.read"},
-        "resource": {"type": "resource_server"}
-    });
-    let (status, json) =
-        post_search_body_at(app.clone(), &state, "/access/v1/search/resource", &body).await;
-    assert_eq!(status, axum::http::StatusCode::OK, "{json}");
-    let ids: Vec<&str> = search_results(&json)
-        .iter()
-        .map(|entry| {
-            assert_eq!(entry["type"], "resource_server", "{entry}");
-            entry["id"].as_str().expect("string id")
-        })
-        .collect();
-    assert_eq!(
-        ids,
-        vec!["api://archive", "https://docs.example/files"],
-        "{json}"
-    );
-    assert!(
-        search_page(&json).is_none(),
-        "complete set omits page: {json}"
-    );
-
-    // A non-canonical resource type has no members.
-    let body = serde_json::json!({
-        "subject": {"type": "user", "id": "alice"},
-        "action": {"name": "document.read"},
-        "resource": {"type": "invoice"}
-    });
-    let (status, json) =
-        post_search_body_at(app, &state, "/access/v1/search/resource", &body).await;
-    assert_eq!(status, axum::http::StatusCode::OK, "{json}");
-    assert_eq!(search_results(&json).len(), 0, "{json}");
+    for kind in ["document", "invoice", "resource_server"] {
+        let body = serde_json::json!({
+            "subject": {"type": "user", "id": "alice"},
+            "action": {"name": "document.read"},
+            "resource": {"type": kind}
+        });
+        let (status, json) =
+            post_search_body_at(app.clone(), &state, "/access/v1/search/resource", &body).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+        let ids: Vec<&str> = search_results(&json)
+            .iter()
+            .map(|entry| {
+                assert_eq!(entry["type"], kind, "{entry}");
+                entry["id"].as_str().expect("string id")
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["api://archive", "https://docs.example/files"],
+            "{json}"
+        );
+        assert!(
+            search_page(&json).is_none(),
+            "complete set omits page: {json}"
+        );
+    }
 }
 
 /// Action search: the distinct action names in the active bundle (rule

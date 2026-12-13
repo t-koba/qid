@@ -5,7 +5,11 @@ use super::*;
 #[async_trait]
 impl UserRepository for FileRepository {
     async fn create_user(&self, user: &User) -> QidResult<()> {
-        self.insert_new(user, |store| &mut store.users).await
+        let mut store = self.store.write().await;
+        insert::validate_new_record(&store.users, user)?;
+        store.put_user(user.clone());
+        drop(store);
+        self.save().await
     }
 
     async fn get_user_by_id(&self, id: &str) -> QidResult<Option<User>> {
@@ -32,6 +36,30 @@ impl UserRepository for FileRepository {
         Ok(unique_match(matches, "ambiguous user realm/email identity")?.cloned())
     }
 
+    async fn list_user_ids_after(
+        &self,
+        realm_id: &RealmId,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> QidResult<Vec<String>> {
+        let store = self.store.read().await;
+        Ok(store
+            .user_index
+            .page(realm_id.as_str(), after_id, limit, false))
+    }
+
+    async fn list_user_emails_after(
+        &self,
+        realm_id: &RealmId,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> QidResult<Vec<String>> {
+        let store = self.store.read().await;
+        Ok(store
+            .user_index
+            .page(realm_id.as_str(), after_id, limit, true))
+    }
+
     async fn list_users_page(
         &self,
         realm_id: &RealmId,
@@ -39,14 +67,14 @@ impl UserRepository for FileRepository {
         limit: usize,
     ) -> QidResult<Vec<User>> {
         let store = self.store.read().await;
-        let mut users: Vec<_> = store
+        Ok(store
             .users
             .values()
-            .filter(|u| u.realm_id == realm_id.0)
+            .filter(|record| record.realm_id == realm_id.0)
+            .skip(offset)
+            .take(limit)
             .cloned()
-            .collect();
-        users.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(users.into_iter().skip(offset).take(limit).collect())
+            .collect())
     }
 
     async fn delete_user(&self, id: &str, realm: Option<&str>) -> QidResult<()> {
@@ -91,7 +119,7 @@ impl UserRepository for FileRepository {
         if let Some(email) = email_held_by_another(&store, &user) {
             return Err(crate::ownership::user_email_conflict(email, &user.realm_id));
         }
-        store.users.insert(user.id.clone(), user);
+        store.put_user(user);
         drop(store);
         self.save().await
     }
@@ -227,10 +255,10 @@ impl Store {
                 .is_some_and(|user| users.contains(user))
                 && !in_realm(&grant.realm_id)
         });
-        self.users.retain(|user, _| !users.contains(user));
         self.credentials_password
             .retain(|user, _| !users.contains(user));
         for user in users {
+            self.remove_user(user);
             self.replace_attestation(user, None);
         }
         self.aauth_agent_enrollments.retain(|_, enrollment| {

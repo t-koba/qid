@@ -115,6 +115,20 @@ pub trait UserRepository: Send + Sync + 'static {
     async fn list_users(&self, realm_id: &RealmId) -> QidResult<Vec<User>> {
         self.list_users_page(realm_id, 0, usize::MAX).await
     }
+    /// Up to `limit` canonical realm IDs in byte order, strictly after `after_id`.
+    async fn list_user_ids_after(
+        &self,
+        realm_id: &RealmId,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> QidResult<Vec<String>>;
+    /// Distinct nonblank aliases in byte order, strictly after `after_id`, up to `limit`.
+    async fn list_user_emails_after(
+        &self,
+        realm_id: &RealmId,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> QidResult<Vec<String>>;
     async fn list_users_page(
         &self,
         realm_id: &RealmId,
@@ -428,7 +442,30 @@ pub trait ServiceAccountRepository: Send + Sync + 'static {
         realm_id: &str,
         client_id: &str,
     ) -> QidResult<Option<ServiceAccount>>;
-    async fn list_service_accounts(&self, realm_id: &str) -> QidResult<Vec<ServiceAccount>>;
+    async fn list_service_accounts(&self, realm_id: &str) -> QidResult<Vec<ServiceAccount>> {
+        self.list_service_accounts_page(realm_id, 0, usize::MAX)
+            .await
+    }
+    /// Up to `limit` canonical realm IDs in byte order, strictly after `after_id`.
+    async fn list_service_account_ids_after(
+        &self,
+        realm_id: &str,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> QidResult<Vec<String>>;
+    /// Distinct nonblank aliases in byte order, strictly after `after_id`, up to `limit`.
+    async fn list_service_account_client_ids_after(
+        &self,
+        realm_id: &str,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> QidResult<Vec<String>>;
+    async fn list_service_accounts_page(
+        &self,
+        realm_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<Vec<ServiceAccount>>;
     async fn delete_service_account(&self, realm: Option<&str>, id: &str) -> QidResult<()>;
 }
 

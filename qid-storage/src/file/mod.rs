@@ -38,6 +38,7 @@ mod credential;
 mod device;
 mod fedcm;
 mod hr;
+mod identity;
 mod iga;
 #[cfg(test)]
 mod iga_tests;
@@ -60,6 +61,7 @@ mod siem;
 mod ssf;
 mod token;
 mod user;
+use identity::IdentityIndex;
 mod vc;
 mod workload;
 
@@ -212,7 +214,9 @@ struct Store {
     realm_issuers: HashMap<String, String>,
     #[serde(default)]
     realm_tenants: HashMap<String, String>,
-    users: HashMap<String, User>,
+    #[serde(skip)]
+    user_index: IdentityIndex,
+    users: BTreeMap<String, User>,
     credentials_password: HashMap<String, PasswordCredential>,
     clients: HashMap<String, Client>,
     // Fingerprint alone is the quota key; expiry is mutable retention metadata
@@ -228,7 +232,9 @@ struct Store {
     token_families: HashMap<String, TokenFamily>,
     access_tokens: HashMap<String, AccessToken>,
     webauthn_credentials: HashMap<String, Vec<WebAuthnCredential>>,
-    service_accounts: HashMap<String, ServiceAccount>,
+    #[serde(skip)]
+    service_account_index: IdentityIndex,
+    service_accounts: BTreeMap<String, ServiceAccount>,
     policy_bundles: HashMap<String, PolicyBundle>,
     totp_credentials: HashMap<String, TotpCredential>,
     #[serde(default)]
@@ -699,6 +705,7 @@ impl FileRepository {
                 .aauth_enrollment_expiries
                 .insert((enrollment.expires_at_epoch_seconds, key.clone()));
         }
+        store.rebuild_identity_indexes();
         store.rebuild_aauth_thumbprint_index();
         for (key, interaction) in &store.aauth_person_token_interactions {
             if key

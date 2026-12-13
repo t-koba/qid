@@ -71,6 +71,41 @@ pub struct SqlRepository {
 }
 
 impl SqlRepository {
+    fn id_collation(&self) -> &'static str {
+        match self.database_kind {
+            SqlDatabaseKind::Sqlite => "BINARY",
+            SqlDatabaseKind::Postgres => r#""C""#,
+        }
+    }
+
+    async fn realm_identifiers_after(
+        &self,
+        table: &'static str,
+        column: &'static str,
+        realm_id: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> QidResult<Vec<String>> {
+        // Empty identifiers are excluded even on the first page. Match str::trim's Unicode whitespace.
+        const WHITESPACE: &str = " \t\n\r\x0b\x0c\u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
+        let trim = match self.database_kind {
+            SqlDatabaseKind::Sqlite => "trim",
+            SqlDatabaseKind::Postgres => "btrim",
+        };
+        let key = format!("{column} COLLATE {}", self.id_collation());
+        sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT DISTINCT {key} FROM {table} WHERE realm_id = $1 AND {key} > $2 \
+             AND {column} IS NOT NULL AND {trim}({column}, $3) <> '' ORDER BY {key} LIMIT $4"
+        )))
+        .bind(realm_id)
+        .bind(after.unwrap_or_default())
+        .bind(WHITESPACE)
+        .bind(page_bound(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_to_qid_error)
+    }
+
     pub async fn connect(url: &str) -> Result<Self, sqlx::Error> {
         sqlx::any::install_default_drivers();
         ensure_sqlite_file_exists(url);

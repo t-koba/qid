@@ -738,9 +738,15 @@ fn default_cors_headers() -> Vec<String> {
 
 /// Default maximum number of entries in one Authorization API 1.0 §7 boxcar.
 pub const DEFAULT_AUTHZEN_EVALUATIONS_MAX: usize = 100;
-/// Default maximum number of candidates evaluated (and results returned) by
-/// one Authorization API 1.0 §8 search request.
+/// Default maximum page size (results returned) for one Authorization API
+/// 1.0 §8 search request. Per-request evaluation work is bounded separately by
+/// `authzen_search_scan_max`.
 pub const DEFAULT_AUTHZEN_SEARCH_MAX: usize = 100;
+/// Default per-request evaluation budget for one Authorization API 1.0 §8
+/// search request: at most this many universe candidates are verified through
+/// the evaluation core before the page closes (possibly partially) with a
+/// continuation token.
+pub const DEFAULT_AUTHZEN_SEARCH_SCAN_MAX: usize = 1000;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -797,6 +803,8 @@ pub struct ServerPaths {
     pub authzen_search_action: String,
     #[serde(default = "default_authzen_search_max")]
     pub authzen_search_max: usize,
+    #[serde(default = "default_authzen_search_scan_max")]
+    pub authzen_search_scan_max: usize,
     #[serde(default = "default_assertion_path")]
     pub assertion: String,
     #[serde(default = "default_auth_password_path")]
@@ -861,6 +869,7 @@ impl Default for ServerPaths {
             authzen_search_resource: default_authzen_search_resource_path(),
             authzen_search_action: default_authzen_search_action_path(),
             authzen_search_max: default_authzen_search_max(),
+            authzen_search_scan_max: default_authzen_search_scan_max(),
             assertion: default_assertion_path(),
             auth_password: default_auth_password_path(),
             auth_email_magic_link_send: default_auth_email_magic_link_send_path(),
@@ -1020,6 +1029,11 @@ impl ServerPaths {
                 message: "server.paths.authzen_search_max must be at least 1".to_string(),
             });
         }
+        if self.authzen_search_scan_max == 0 {
+            return Err(QidError::Config {
+                message: "server.paths.authzen_search_scan_max must be at least 1".to_string(),
+            });
+        }
         for path in [
             &self.auth_email_magic_link_send,
             &self.auth_email_magic_link_verify,
@@ -1139,6 +1153,9 @@ fn default_authzen_search_action_path() -> String {
 }
 fn default_authzen_search_max() -> usize {
     DEFAULT_AUTHZEN_SEARCH_MAX
+}
+fn default_authzen_search_scan_max() -> usize {
+    DEFAULT_AUTHZEN_SEARCH_SCAN_MAX
 }
 fn default_assertion_path() -> String {
     "/pep/:realm/assertion".to_string()

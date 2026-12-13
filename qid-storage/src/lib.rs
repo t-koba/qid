@@ -134,6 +134,8 @@ delegate!(UserRepository {
     get_user_by_id_in_realm(&self, realm_id: &qid_core::tenant::RealmId, id: &str) -> QidResult<Option<qid_core::models::User>>;
     get_user_by_email(&self, realm_id: &qid_core::tenant::RealmId, email: &str) -> QidResult<Option<qid_core::models::User>>;
     list_users(&self, realm_id: &qid_core::tenant::RealmId) -> QidResult<Vec<qid_core::models::User>>;
+    list_user_ids_after(&self, realm_id: &qid_core::tenant::RealmId, after_id: Option<&str>, limit: usize) -> QidResult<Vec<String>>;
+    list_user_emails_after(&self, realm_id: &qid_core::tenant::RealmId, after_id: Option<&str>, limit: usize) -> QidResult<Vec<String>>;
     list_users_page(&self, realm_id: &qid_core::tenant::RealmId, offset: usize, limit: usize) -> QidResult<Vec<qid_core::models::User>>;
     delete_user(&self, id: &str, realm: Option<&str>) -> QidResult<()>;
     update_user(&self, user: &qid_core::models::User, realm: Option<&str>) -> QidResult<()>;
@@ -211,6 +213,9 @@ delegate!(ServiceAccountRepository {
     create_service_account(&self, sa: &qid_core::models::ServiceAccount) -> QidResult<()>;
     get_service_account_by_client_id(&self, realm_id: &str, client_id: &str) -> QidResult<Option<qid_core::models::ServiceAccount>>;
     list_service_accounts(&self, realm_id: &str) -> QidResult<Vec<qid_core::models::ServiceAccount>>;
+    list_service_account_ids_after(&self, realm_id: &str, after_id: Option<&str>, limit: usize) -> QidResult<Vec<String>>;
+    list_service_account_client_ids_after(&self, realm_id: &str, after_id: Option<&str>, limit: usize) -> QidResult<Vec<String>>;
+    list_service_accounts_page(&self, realm_id: &str, offset: usize, limit: usize) -> QidResult<Vec<qid_core::models::ServiceAccount>>;
     delete_service_account(&self, realm: Option<&str>, id: &str) -> QidResult<()>;
 });
 

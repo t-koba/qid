@@ -14,7 +14,7 @@ impl ServiceAccountRepository for FileRepository {
                     .any(|a| a.realm_id == sa.realm_id && a.client_id == sa.client_id),
             || "service account ID or realm/client already exists".into(),
         )?;
-        accounts.insert(sa.id.clone(), sa.clone());
+        store.put_service_account(sa.clone());
         drop(store);
         self.save().await
     }
@@ -36,16 +36,45 @@ impl ServiceAccountRepository for FileRepository {
         .cloned())
     }
 
-    async fn list_service_accounts(&self, realm_id: &str) -> QidResult<Vec<ServiceAccount>> {
+    async fn list_service_account_ids_after(
+        &self,
+        realm_id: &str,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> QidResult<Vec<String>> {
         let store = self.store.read().await;
-        let mut accounts: Vec<_> = store
+        Ok(store
+            .service_account_index
+            .page(realm_id, after_id, limit, false))
+    }
+
+    async fn list_service_account_client_ids_after(
+        &self,
+        realm_id: &str,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> QidResult<Vec<String>> {
+        let store = self.store.read().await;
+        Ok(store
+            .service_account_index
+            .page(realm_id, after_id, limit, true))
+    }
+
+    async fn list_service_accounts_page(
+        &self,
+        realm_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> QidResult<Vec<ServiceAccount>> {
+        let store = self.store.read().await;
+        Ok(store
             .service_accounts
             .values()
-            .filter(|sa| sa.realm_id == realm_id)
+            .filter(|record| record.realm_id == realm_id)
+            .skip(offset)
+            .take(limit)
             .cloned()
-            .collect();
-        accounts.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(accounts)
+            .collect())
     }
 
     async fn delete_service_account(&self, realm: Option<&str>, id: &str) -> QidResult<()> {
@@ -54,7 +83,7 @@ impl ServiceAccountRepository for FileRepository {
         if realm.is_some_and(|r| accounts.get(id).is_none_or(|a| a.realm_id != r)) {
             return crate::ownership::ensure_row_present(0, || format!("service account {id}"));
         }
-        store.service_accounts.remove(id);
+        store.remove_service_account(id);
         drop(store);
         self.save().await
     }

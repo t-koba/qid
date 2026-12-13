@@ -98,6 +98,25 @@ impl UserRepository for SqlRepository {
         }))
     }
 
+    async fn list_user_ids_after(
+        &self,
+        realm_id: &RealmId,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> QidResult<Vec<String>> {
+        self.realm_identifiers_after("users", "id", realm_id.as_str(), after_id, limit)
+            .await
+    }
+    async fn list_user_emails_after(
+        &self,
+        realm_id: &RealmId,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> QidResult<Vec<String>> {
+        self.realm_identifiers_after("users", "email", realm_id.as_str(), after_id, limit)
+            .await
+    }
+
     async fn list_users_page(
         &self,
         realm_id: &RealmId,

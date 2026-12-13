@@ -328,6 +328,22 @@ mod read_and_check_tests {
         async fn get_user_by_email(&self, _: &RealmId, _: &str) -> QidResult<Option<User>> {
             unreachable!()
         }
+        async fn list_user_ids_after(
+            &self,
+            _: &RealmId,
+            _: Option<&str>,
+            _: usize,
+        ) -> QidResult<Vec<String>> {
+            unreachable!()
+        }
+        async fn list_user_emails_after(
+            &self,
+            _: &RealmId,
+            _: Option<&str>,
+            _: usize,
+        ) -> QidResult<Vec<String>> {
+            unreachable!()
+        }
         async fn list_users_page(&self, _: &RealmId, _: usize, _: usize) -> QidResult<Vec<User>> {
             unreachable!()
         }

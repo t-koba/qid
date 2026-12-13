@@ -241,7 +241,7 @@ impl CiamRepository for FileRepository {
                     store
                         .ciam_verification_challenges
                         .insert(id.clone(), challenge.clone());
-                    store.users.insert(user_id.clone(), user.clone());
+                    store.put_user(user.clone());
                     return Err(QidError::Internal {
                         message: "CIAM verification owner disappeared during confirmation".into(),
                     });
@@ -251,7 +251,7 @@ impl CiamRepository for FileRepository {
             let result = repo.write_locked_store(&save_guard, &store).await;
             if let Err(error) = result {
                 store.ciam_verification_challenges.insert(id, challenge);
-                store.users.insert(user_id, user);
+                store.put_user(user);
                 return Err(error);
             }
             Ok(verified)
@@ -457,11 +457,11 @@ impl CiamRepository for FileRepository {
             }
             let user_id = user.id.clone();
             let link_id = link.id.clone();
-            store.users.insert(user_id.clone(), user);
+            store.put_user(user);
             let previous_link = store.ciam_identity_links.insert(link_id.clone(), link);
             let result = repo.write_locked_store(&save_guard, &store).await;
             if result.is_err() {
-                store.users.remove(&user_id);
+                store.remove_user(&user_id);
                 if let Some(previous_link) = previous_link {
                     store.ciam_identity_links.insert(link_id, previous_link);
                 } else {

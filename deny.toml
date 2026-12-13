@@ -10,9 +10,12 @@ ignore = [
     # no Chrono version is patched. qid's Bergshamra 0.12.2 dependency now uses
     # tsp-ltv 0.7.0, which moved to jiff. The only remaining path is production
     # krb5 1.0.0 in qid-federation's SPNEGO acceptor; its published manifest still
-    # requires chrono. Keep upstream krb5 rather than fork or reimplement Kerberos
-    # in qid; recheck for a chrono-free upstream release or a maintained compatible
-    # alternative by 2027-02-18. Remove this waiver once no chrono path remains.
+    # requires chrono. Reassessed 2026-12-13: krb5 1.0.0 is still the newest
+    # release and still requires chrono ^0.4 (non-optional), and the alternatives
+    # checked are pre-1.0 or not drop-in for this acceptor/keytab/replay use, so
+    # keep upstream krb5 rather than fork or reimplement Kerberos in qid. Recheck
+    # for a chrono-free upstream release or a maintained compatible alternative
+    # by 2027-02-18. Remove this waiver once no chrono path remains.
     # No vulnerability advisory is waived here; keep other advisories enforced.
     "RUSTSEC-2026-0543",
 ]

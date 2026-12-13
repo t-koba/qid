@@ -9,10 +9,12 @@ ignore = [
     # RUSTSEC-2026-0543 is an INFO/unmaintained notice, not a known vulnerability;
     # no patched Chrono release exists. Bergshamra 0.12.2 now uses tsp-ltv 0.7.0
     # (jiff). Chrono remains only through production krb5 1.0.0 for qid-federation's
-    # SPNEGO acceptor; its published manifest still requires chrono. Keep upstream
-    # Kerberos rather than a qid fork and review a chrono-free upstream release or
-    # maintained compatible alternative by 2027-02-18; remove this ignore when the
-    # dependency is gone. Kept in sync with deny.toml; no vulnerability advisory
-    # is waived here.
+    # SPNEGO acceptor; its published manifest still requires chrono. Reassessed
+    # 2026-12-13: krb5 1.0.0 is still the newest release and still requires
+    # chrono ^0.4 (non-optional), and the alternatives checked are pre-1.0 or not
+    # drop-in for this acceptor/keytab/replay use, so keep upstream Kerberos
+    # rather than a qid fork. Review a chrono-free upstream release or maintained
+    # compatible alternative by 2027-02-18; remove this ignore when the dependency
+    # is gone. Kept in sync with deny.toml; no vulnerability advisory is waived here.
     "RUSTSEC-2026-0543",
 ]

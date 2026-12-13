@@ -2493,6 +2493,45 @@ async fn stage_marker_upgrade_survives_exhausted_attempt_names() {
 }
 
 #[tokio::test]
+async fn stage_marker_upgrade_survives_max_attempt_name() {
+    // Reviewer seq 908: a preserved u64::MAX attempt name must not
+    // saturate/overflow the retry counter. With attempts 0..99 and
+    // u64::MAX occupied, the first free attempt is 99 and the upgrade
+    // succeeds without panicking (overflow checks on in test builds).
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("maxattempt-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    std::fs::write(&owner_path, &basename).unwrap();
+    let pid = std::process::id();
+    let mut planted = Vec::new();
+    for attempt in 0..99u64 {
+        let path = stage_dir.join(format!("owner.upgrade-{pid}-{attempt}.tmp"));
+        std::fs::write(&path, b"").unwrap();
+        planted.push(path);
+    }
+    let max_path = stage_dir.join(format!("owner.upgrade-{pid}-{}.tmp", u64::MAX));
+    std::fs::write(&max_path, b"").unwrap();
+    planted.push(max_path);
+    repo.create_token_family(&family("maxattempt-next", "h2", None))
+        .await
+        .unwrap();
+    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+    assert_eq!(
+        std::fs::read(&owner_path).unwrap(),
+        versioned.as_bytes(),
+        "save must upgrade past a preserved u64::MAX attempt name"
+    );
+    assert!(
+        planted.iter().all(|path| path.exists()),
+        "preserved temps (including u64::MAX) must survive"
+    );
+}
+
+#[tokio::test]
 async fn stage_owner_marker_leaves_foreign_marker_untouched() {
     // Seq 880 protection: a marker naming another store (or garbage) is
     // never overwritten by a save, and unattributable residue still refuses

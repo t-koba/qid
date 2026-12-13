@@ -558,13 +558,19 @@ fn sweep_stale_owner_upgrade_temps(stage_dir: &std::path::Path, expected_owner: 
     }
 }
 
-/// First free attempt index for this process's upgrade temps: one past
-/// the maximum attempt already present (preserved incomplete temps count —
-/// they are never deleted, seq 904 — and must not exhaust the attempt
-/// space, seq 906). Bounded scan of the stage directory under the store
-/// lock; single-writer, so the starting point cannot collide.
-fn next_owner_upgrade_attempt(stage_dir: &std::path::Path, pid: u32) -> u64 {
-    let mut max_seen: Option<u64> = None;
+/// First free attempt index for this process's upgrade temps: the
+/// smallest non-negative attempt not already present (preserved
+/// incomplete temps count — they are never deleted, seq 904 — and must
+/// not exhaust the attempt space, seq 906). Bounded scan of the stage
+/// directory under the store lock; single-writer, so the starting point
+/// cannot collide.
+fn first_free_owner_upgrade_attempt(stage_dir: &std::path::Path, pid: u32) -> u64 {
+    // First attempt index not present for this pid. The scan collects the
+    // present attempts into a set, then walks upward from 0: the result is
+    // at most the number of present names, so it can neither overflow
+    // (a preserved u64::MAX name is just a set member, seq 908) nor be
+    // exhausted by preserved incomplete temps (seq 906).
+    let mut present: std::collections::HashSet<u64> = std::collections::HashSet::new();
     if let Ok(entries) = std::fs::read_dir(stage_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -586,11 +592,15 @@ fn next_owner_upgrade_attempt(stage_dir: &std::path::Path, pid: u32) -> u64 {
             if pid_part.parse::<u32>().ok() == Some(pid)
                 && let Ok(attempt) = attempt_part.parse::<u64>()
             {
-                max_seen = Some(max_seen.map_or(attempt, |m| m.max(attempt)));
+                present.insert(attempt);
             }
         }
     }
-    max_seen.map_or(0, |m| m.saturating_add(1))
+    let mut candidate = 0u64;
+    while present.contains(&candidate) {
+        candidate += 1;
+    }
+    candidate
 }
 
 fn establish_stage_owner_marker(
@@ -638,10 +648,10 @@ fn establish_stage_owner_marker(
     // the rename is atomic; the pid-suffixed name with an attempt counter
     // never collides with the writer's reserved names and never truncates
     // a peer file (create-new, bounded retries, fail closed). Attempts
-    // start past every same-pid temp already present (seq 906), so
-    // preserved incomplete temps cannot exhaust the retry space.
+    // start at the first free same-pid attempt (seqs 906/908), so
+    // preserved incomplete temps cannot exhaust or overflow retries.
     let pid = std::process::id();
-    let base_attempt = next_owner_upgrade_attempt(stage_dir, pid);
+    let base_attempt = first_free_owner_upgrade_attempt(stage_dir, pid);
     for offset in 0..100u64 {
         let attempt = base_attempt + offset;
         let tmp_path = stage_dir.join(format!("owner.upgrade-{pid}-{attempt}.tmp"));

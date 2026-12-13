@@ -260,8 +260,9 @@ fn file_email_verification_is_durable_even_with_interval_flush_and_rolls_back_fa
             0
         );
         // Force a bounded persistence failure without platform-specific permissions.
-        let tmp = path.with_added_extension("tmp");
-        std::fs::create_dir(&tmp).unwrap();
+        let tmp = path.with_added_extension("stage");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::write(&tmp, b"block").unwrap();
         assert!(
             repo.confirm_ciam_email_verification(
                 &"test".into(),
@@ -296,7 +297,7 @@ fn file_email_verification_is_durable_even_with_interval_flush_and_rolls_back_fa
                 .unwrap()
                 .is_none()
         );
-        std::fs::remove_dir(&tmp).unwrap();
+        std::fs::remove_file(&tmp).unwrap();
         assert!(
             confirm(
                 repo.as_ref(),

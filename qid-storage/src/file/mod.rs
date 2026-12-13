@@ -437,24 +437,68 @@ impl FileRepository {
                 })?;
         }
         let process_lock = acquire_process_lock(&p)?;
-        // The main lock does not cover the stage: `<store>.tmp` may be a
-        // live peer store with its own lock. Only unlink the stage while its
-        // own process lock is held; a busy stage is left untouched so a live
-        // peer keeps its data and later saves keep `AlreadyExists` behavior.
-        // Anything other than absence while we hold the stage lock (e.g. a
-        // directory at the stage path) fails closed naming only the path.
-        let stage_path = p.with_added_extension("tmp");
-        if std::fs::symlink_metadata(&stage_path).is_ok()
-            && let Some(_stage_lock) = try_acquire_process_lock(&stage_path)?
-            && let Err(e) = std::fs::remove_file(&stage_path)
-            && e.kind() != ErrorKind::NotFound
-        {
-            return Err(QidError::Internal {
-                message: format!(
-                    "failed to remove abandoned store stage file '{}': {e}",
-                    stage_path.display()
-                ),
-            });
+        // Ownership-backed staging: writers stage inside `<store>.stage/` at a
+        // fixed inner name, so recovery attribution comes from the location
+        // writer and recovery share rather than lock timing. Only this store's
+        // own stage directory is ever touched here: its contents are
+        // interrupted saves of this store and are removed without being read
+        // or published. A non-directory at the stage path (e.g. a peer's main
+        // file) is foreign and left completely untouched without failing open.
+        // Legacy `<store>.tmp` files are unproven and left untouched (bounded
+        // single file; never read or published).
+        let stage_dir = p.with_added_extension("stage");
+        match std::fs::symlink_metadata(&stage_dir) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(QidError::Internal {
+                    message: format!(
+                        "failed to inspect store stage directory '{}': {e}",
+                        stage_dir.display()
+                    ),
+                });
+            }
+            Ok(meta) if meta.is_dir() => {
+                let entries = std::fs::read_dir(&stage_dir).map_err(|e| QidError::Internal {
+                    message: format!(
+                        "failed to clear store stage directory '{}': {e}",
+                        stage_dir.display()
+                    ),
+                })?;
+                for entry in entries {
+                    let entry = entry.map_err(|e| QidError::Internal {
+                        message: format!(
+                            "failed to clear store stage directory '{}': {e}",
+                            stage_dir.display()
+                        ),
+                    })?;
+                    let entry_path = entry.path();
+                    let file_type = entry.file_type().map_err(|e| QidError::Internal {
+                        message: format!(
+                            "failed to clear store stage directory '{}': {e}",
+                            stage_dir.display()
+                        ),
+                    })?;
+                    let result = if file_type.is_dir() {
+                        std::fs::remove_dir_all(&entry_path)
+                    } else {
+                        std::fs::remove_file(&entry_path)
+                    };
+                    if let Err(e) = result
+                        && e.kind() != ErrorKind::NotFound
+                    {
+                        return Err(QidError::Internal {
+                            message: format!(
+                                "failed to clear store stage directory '{}': {e}",
+                                stage_dir.display()
+                            ),
+                        });
+                    }
+                }
+            }
+            Ok(_) => {
+                // Foreign blocking file (or symlink) at the stage path: never
+                // delete it and never fail open.
+            }
         }
         let mut store: Store = match tokio::fs::read_to_string(&p).await {
             Ok(content) => serde_json::from_str(&content).map_err(|e| QidError::Internal {
@@ -693,13 +737,32 @@ impl FileRepository {
             }
         }
 
-        let path = self.path.with_added_extension("tmp");
+        let stage_dir = self.path.with_added_extension("stage");
+        let stage_path = stage_dir.join("current.tmp");
+        let stage_dir_for_error = stage_dir.clone();
         let bytes = content.as_bytes().to_owned();
         let mut stage = tokio::task::spawn_blocking(move || {
             use std::io::Write;
-            let mut file = File::create_new(&path)?;
+            // Create the owned stage directory first. A foreign file blocking
+            // it is never removed: the failure below names only the path.
+            std::fs::create_dir_all(&stage_dir)?;
+            // Guard against a foreign file/symlink at the stage path:
+            // `create_dir_all` through a symlink is not ours, so fail closed
+            // without touching it. The main lock already serializes writers
+            // of this store.
+            match std::fs::symlink_metadata(&stage_dir) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        "store stage path is blocked",
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+            let mut file = File::create_new(&stage_path)?;
             let stage = Stage {
-                path,
+                path: stage_path,
                 renamed: false,
             };
             let result = file.write_all(&bytes).and_then(|()| file.sync_all());
@@ -710,7 +773,10 @@ impl FileRepository {
         .map_err(std::io::Error::other)
         .and_then(|result| result)
         .map_err(|e| QidError::Internal {
-            message: format!("failed to stage store file: {e}"),
+            message: format!(
+                "failed to stage store file '{}': {e}",
+                stage_dir_for_error.display()
+            ),
         })?;
         #[cfg(test)]
         self.run_write_hook(false).await?;
@@ -832,93 +898,6 @@ fn acquire_process_lock(path: &std::path::Path) -> QidResult<ProcessLock> {
             release_in_process_lock(&lock_path);
             Err(error)
         }
-    }
-}
-
-/// Non-blocking try-acquire for the stage cleanup: `None` when another live
-/// repository (this process or another) holds the same lock path.
-fn try_acquire_process_lock(path: &std::path::Path) -> QidResult<Option<ProcessLock>> {
-    let lock_path = normalized_lock_path(path);
-    {
-        let held = process_lock_registry()
-            .lock()
-            .map_err(|_| QidError::Internal {
-                message: "file storage lock registry poisoned".into(),
-            })?;
-        if held.contains(&lock_path) {
-            return Ok(None);
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .open(&lock_path)
-        {
-            Ok(file) => {
-                if !claim_in_process_lock(&lock_path)? {
-                    drop(file);
-                    return Ok(None);
-                }
-                Ok(Some(ProcessLock {
-                    _file: file,
-                    lock_path,
-                }))
-            }
-            Err(e) => {
-                // `ERROR_SHARING_VIOLATION` (32) / `ERROR_LOCK_VIOLATION` (33):
-                // another process holds the exclusive lock.
-                if e.raw_os_error() == Some(32) || e.raw_os_error() == Some(33) {
-                    return Ok(None);
-                }
-                // Best-effort cleanup must not delete a possibly-live peer, so
-                // an unreadable lock file also leaves the stage untouched.
-                // The main lock is already held, so this is unexpected; keep
-                // the failure visible only when it blocks staging later.
-                if e.kind() == ErrorKind::PermissionDenied {
-                    return Ok(None);
-                }
-                Err(QidError::Internal {
-                    message: format!("failed to open store lock file: {e}"),
-                })
-            }
-        }
-    }
-
-    #[cfg(not(windows))]
-    {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|e| QidError::Internal {
-                message: format!("failed to open store lock file: {e}"),
-            })?;
-        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => {}
-            Err(e) if e == rustix::io::Errno::WOULDBLOCK || e == rustix::io::Errno::AGAIN => {
-                return Ok(None);
-            }
-            Err(e) => {
-                return Err(already_locked_message(e));
-            }
-        }
-        if !claim_in_process_lock(&lock_path)? {
-            drop(file);
-            return Ok(None);
-        }
-        Ok(Some(ProcessLock {
-            _file: file,
-            lock_path,
-        }))
     }
 }
 

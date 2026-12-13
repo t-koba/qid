@@ -492,11 +492,12 @@ async fn file_interval_flush_retries_after_transient_failure() {
     .await
     .unwrap();
 
-    let tmp_path = path.with_added_extension("tmp");
-    // Ensure a clean slate, then block the atomic write by making tmp a directory.
+    let tmp_path = path.with_added_extension("stage");
+    // Ensure a clean slate, then block the atomic write with a foreign file
+    // at the stage directory path (never deleted by save or open).
     let _ = tokio::fs::remove_file(&tmp_path).await;
-    let _ = tokio::fs::remove_dir(&tmp_path).await;
-    tokio::fs::create_dir(&tmp_path).await.unwrap();
+    let _ = tokio::fs::remove_dir_all(&tmp_path).await;
+    tokio::fs::write(&tmp_path, b"block").await.unwrap();
 
     let first = repo.flush().await;
     assert!(
@@ -504,7 +505,7 @@ async fn file_interval_flush_retries_after_transient_failure() {
         "transient storage failure must be reported, got {first:?}"
     );
 
-    tokio::fs::remove_dir(&tmp_path).await.unwrap();
+    tokio::fs::remove_file(&tmp_path).await.unwrap();
 
     // No further mutation: retry must persist the outstanding write.
     repo.flush().await.unwrap();

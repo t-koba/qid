@@ -382,12 +382,14 @@ async fn file_write_failure_does_not_create_or_consume() {
     let c = record("retry-write");
     // A directory at the temporary-file path produces a bounded, portable write
     // error without permissions tricks or damage to the incumbent store.
-    let tmp = path.with_added_extension("tmp");
-    std::fs::create_dir(&tmp).unwrap();
+    let tmp = path.with_added_extension("stage");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::write(&tmp, b"block").unwrap();
     assert!(repo.create_oidc_continuation(&c, 100).await.is_err());
-    std::fs::remove_dir(&tmp).unwrap();
+    std::fs::remove_file(&tmp).unwrap();
     repo.create_oidc_continuation(&c, 100).await.unwrap();
-    std::fs::create_dir(&tmp).unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::write(&tmp, b"block").unwrap();
     assert!(
         repo.consume_oidc_continuation(
             &RealmId(c.realm_id.clone()),
@@ -400,7 +402,7 @@ async fn file_write_failure_does_not_create_or_consume() {
         .await
         .is_err()
     );
-    std::fs::remove_dir(&tmp).unwrap();
+    std::fs::remove_file(&tmp).unwrap();
     assert_eq!(consume(&repo, &c, 150).await, Some(c.clone()));
     close(repo).await;
     let repo = AnyRepository::connect(path.to_str().unwrap())

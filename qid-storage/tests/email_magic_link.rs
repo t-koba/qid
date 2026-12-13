@@ -571,8 +571,9 @@ fn file_magic_link_interval_mode_persists_and_rolls_back_errors() {
         .await
         .unwrap();
         let c = seed(&repo).await;
-        let tmp = path.with_added_extension("tmp");
-        std::fs::create_dir(&tmp).unwrap();
+        let tmp = path.with_added_extension("stage");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::write(&tmp, b"block").unwrap();
         assert!(repo.try_issue_email_challenge(&c, 1, 10).await.is_err());
         assert!(
             repo.get_ciam_verification_challenge(&"test".into(), &c.id)
@@ -580,10 +581,11 @@ fn file_magic_link_interval_mode_persists_and_rolls_back_errors() {
                 .unwrap()
                 .is_none()
         );
-        std::fs::remove_dir(&tmp).unwrap();
+        std::fs::remove_file(&tmp).unwrap();
         assert!(repo.try_issue_email_challenge(&c, 1, 10).await.unwrap());
         let issued = std::fs::read(&path).unwrap();
-        std::fs::create_dir(&tmp).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::write(&tmp, b"block").unwrap();
         for hash in [&proof("a", "c"), &c.code_hash] {
             assert!(
                 repo.redeem_email_magic_link_challenge(&"test".into(), &c.id, hash, 150, 3)
@@ -593,7 +595,7 @@ fn file_magic_link_interval_mode_persists_and_rolls_back_errors() {
             assert_eq!(row(&repo, &c.id).await, c);
             assert_eq!(std::fs::read(&path).unwrap(), issued);
         }
-        std::fs::remove_dir(&tmp).unwrap();
+        std::fs::remove_file(&tmp).unwrap();
         assert!(redeem(&repo, &c, &proof("a", "c"), 150, 3).await.is_none());
         let disk: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

@@ -952,7 +952,7 @@ async fn check_durable(repo: &impl FixtureRepository) {
 fn file_push_immediate_durability_and_failure_rollback_in_interval_mode() {
     let dir = std::env::temp_dir().join(format!("qid-push-{}", ulid::Ulid::new()));
     let path = dir.join("store.json");
-    let tmp = path.with_added_extension("tmp");
+    let tmp = path.with_added_extension("stage").join("current.tmp");
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
         let repo = FileRepository::new_with_flush_mode(
@@ -2261,7 +2261,9 @@ async fn file_cleanup_restores_only_removed_rows_on_write_failure() {
     assert!(repo.login_at(&c, 100, 120).await.unwrap());
     for limit in [1, 2] {
         let disk = std::fs::read(&path).unwrap();
-        std::fs::create_dir(path.with_added_extension("tmp")).unwrap();
+        let stage_block = path.with_added_extension("stage");
+        let _ = std::fs::remove_dir_all(&stage_block);
+        std::fs::write(&stage_block, b"block").unwrap();
         assert!(
             repo.cleanup_expired_push_records(200000, limit)
                 .await
@@ -2275,7 +2277,7 @@ async fn file_cleanup_restores_only_removed_rows_on_write_failure() {
         );
         assert_eq!(stored_login(&repo, &c).await, c);
         assert_eq!(std::fs::read(&path).unwrap(), disk);
-        std::fs::remove_dir(path.with_added_extension("tmp")).unwrap();
+        std::fs::remove_file(path.with_added_extension("stage")).unwrap();
     }
     assert_eq!(
         repo.cleanup_expired_push_records(200000, 2).await.unwrap(),

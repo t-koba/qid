@@ -218,12 +218,14 @@ async fn realm_deletion_immediate_is_atomic_and_survives_reopen_and_recreation()
     let repo = file.reopen().await;
     assert_eq!(snapshot(&repo).await, before);
     // An actual filesystem write failure also restores all memory and disk.
-    tokio::fs::create_dir(file.0.with_added_extension("tmp"))
-        .await
-        .unwrap();
+    {
+        let stage = file.0.with_added_extension("stage");
+        let _ = tokio::fs::remove_dir_all(&stage).await;
+        tokio::fs::write(&stage, b"block").await.unwrap();
+    }
     assert!(repo.delete_realm(&realm, &"tenant".into()).await.is_err());
     assert_eq!(snapshot(&repo).await, before);
-    tokio::fs::remove_dir(file.0.with_added_extension("tmp"))
+    tokio::fs::remove_file(file.0.with_added_extension("stage"))
         .await
         .unwrap();
     drop(repo);
@@ -289,13 +291,15 @@ async fn realm_deletion_interval_keeps_accepted_cleanup_dirty_until_flush_succee
     let expected = serde_json::to_value(seeded_store(true)).unwrap();
     assert_eq!(snapshot(&repo).await, expected);
     assert!(repo.dirty.load(Ordering::Acquire));
-    tokio::fs::create_dir(file.0.with_added_extension("tmp"))
-        .await
-        .unwrap();
+    {
+        let stage = file.0.with_added_extension("stage");
+        let _ = tokio::fs::remove_dir_all(&stage).await;
+        tokio::fs::write(&stage, b"block").await.unwrap();
+    }
     assert!(repo.flush().await.is_err());
     assert!(repo.dirty.load(Ordering::Acquire));
     assert_eq!(snapshot(&repo).await, expected);
-    tokio::fs::remove_dir(file.0.with_added_extension("tmp"))
+    tokio::fs::remove_file(file.0.with_added_extension("stage"))
         .await
         .unwrap();
     repo.flush().await.unwrap();
@@ -469,7 +473,7 @@ async fn cancelled_immediate_realm_deletion_finishes_persist_or_rollback() {
         assert_pending(deletion.as_mut()).await;
         complete(reached).await.unwrap();
         let temp: Store = serde_json::from_slice(
-            &tokio::fs::read(file.0.with_added_extension("tmp"))
+            &tokio::fs::read(file.0.with_added_extension("stage").join("current.tmp"))
                 .await
                 .unwrap(),
         )

@@ -415,7 +415,9 @@ async fn file_and_sqlite_aauth_enrollment_lifecycle() {
             sqlx::raw_sql("CREATE TRIGGER fail_replace BEFORE UPDATE ON aauth_agent_enrollments BEGIN SELECT RAISE(ABORT,'failure'); END; CREATE TRIGGER fail_remove BEFORE DELETE ON aauth_agent_enrollments BEGIN SELECT RAISE(ABORT,'failure'); END;").execute(&mut conn).await.unwrap();
             Some(conn)
         } else {
-            std::fs::create_dir(path.with_added_extension("tmp")).unwrap();
+            let stage_block = path.with_added_extension("stage");
+            let _ = std::fs::remove_dir_all(&stage_block);
+            std::fs::write(&stage_block, b"block").unwrap();
             None
         };
         let failed_put = audit("failed-put", "put");
@@ -478,7 +480,7 @@ async fn file_and_sqlite_aauth_enrollment_lifecycle() {
                 .await
                 .unwrap();
         } else {
-            std::fs::remove_dir(path.with_added_extension("tmp")).unwrap();
+            std::fs::remove_file(path.with_added_extension("stage")).unwrap();
         }
         // Expired rows go in expiry order regardless of revocation; the live
         // bob (expires 30) and peer (expires 25) rows survive.

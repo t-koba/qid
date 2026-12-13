@@ -392,8 +392,9 @@ async fn selector_expiry_survives_reopen_rotation_and_cleanup_failure() {
     repo.create_token_family(&grant).await.unwrap();
     drop(repo);
     let repo = file.reopen().await;
-    let tmp = file.0.with_added_extension("tmp");
-    std::fs::create_dir(&tmp).unwrap();
+    let tmp = file.0.with_added_extension("stage");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::write(&tmp, b"block").unwrap();
     assert!(
         repo.update_token_family_refresh_hash("selected", "test", "old", "next", 300)
             .await
@@ -412,7 +413,7 @@ async fn selector_expiry_survives_reopen_rotation_and_cleanup_failure() {
             .userinfo_verified_claims
             .is_some()
     );
-    std::fs::remove_dir(tmp).unwrap();
+    std::fs::remove_file(tmp).unwrap();
     assert_eq!(
         repo.cleanup_expired_verified_claims_selectors(200, 1)
             .await
@@ -662,7 +663,13 @@ async fn immediate_password_reset_token_writes_roll_back_failures_and_retry() {
                 .unwrap();
             let committed = reset_store_snapshot(&repo).await;
             assert_ne!(committed, previous);
-            assert!(!file.0.with_added_extension("tmp").exists());
+            assert!(
+                !file
+                    .0
+                    .with_added_extension("stage")
+                    .join("current.tmp")
+                    .exists()
+            );
             drop(repo);
             let reopened = file.reopen().await;
             assert_eq!(reset_store_snapshot(&reopened).await, committed);
@@ -690,7 +697,7 @@ async fn cancelled_immediate_password_reset_token_writes_finish_or_roll_back() {
             let tentative_path = if stage == "after-rename" {
                 file.0.clone()
             } else {
-                file.0.with_added_extension("tmp")
+                file.0.with_added_extension("stage").join("current.tmp")
             };
             let tentative: serde_json::Value =
                 serde_json::from_slice(&tokio::fs::read(tentative_path).await.unwrap()).unwrap();
@@ -722,7 +729,13 @@ async fn cancelled_immediate_password_reset_token_writes_finish_or_roll_back() {
                     .unwrap();
             }
             assert_eq!(reset_store_snapshot(&repo).await, expected);
-            assert!(!file.0.with_added_extension("tmp").exists());
+            assert!(
+                !file
+                    .0
+                    .with_added_extension("stage")
+                    .join("current.tmp")
+                    .exists()
+            );
             drop(repo);
             let reopened = file.reopen().await;
             assert_eq!(reset_store_snapshot(&reopened).await, expected);
@@ -908,7 +921,7 @@ async fn cancelled_immediate_password_reset_finishes_persistence_or_rollback() {
         // The temp file has been written, but the live store is still isolated
         // and the atomic rename has not happened. Cancel only the caller.
         let tentative: Store = serde_json::from_slice(
-            &tokio::fs::read(file.0.with_added_extension("tmp"))
+            &tokio::fs::read(file.0.with_added_extension("stage").join("current.tmp"))
                 .await
                 .unwrap(),
         )
@@ -1343,11 +1356,13 @@ async fn admin_elevation_cleanup_failure_rolls_back_rows_and_index() {
     .await
     .unwrap();
     let disk = std::fs::read(&path).unwrap();
-    std::fs::create_dir(path.with_added_extension("tmp")).unwrap();
+    let stage = path.with_added_extension("stage");
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::write(&stage, b"block").unwrap();
     assert!(repo.cleanup_expired_admin_elevations(10, 1).await.is_err());
     assert!(repo.get_admin_elevation("expired").await.unwrap().is_some());
     assert_eq!(std::fs::read(&path).unwrap(), disk);
-    std::fs::remove_dir(path.with_added_extension("tmp")).unwrap();
+    std::fs::remove_file(path.with_added_extension("stage")).unwrap();
     assert_eq!(
         repo.cleanup_expired_admin_elevations(10, 1).await.unwrap(),
         1
@@ -1472,7 +1487,7 @@ async fn federated_provisioning_rolls_back_file_write_then_retries() {
     let mut attempt = Box::pin(provisioning.run(&repo));
     assert_pending(attempt.as_mut()).await;
     complete(reached).await.unwrap();
-    let tmp = file.0.with_added_extension("tmp");
+    let tmp = file.0.with_added_extension("stage").join("current.tmp");
     let staged: Store = serde_json::from_slice(&tokio::fs::read(&tmp).await.unwrap()).unwrap();
     assert!(staged.users.contains_key(&provisioning.user.id));
     assert!(
@@ -1758,7 +1773,13 @@ async fn scim_batch_rolls_back_failed_save_even_if_caller_is_cancelled() {
         assert!(complete(reader).await.unwrap().is_none());
         assert!(repo.get_scim_group(&group.id).await.unwrap().is_none());
         assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
-        assert!(!file.0.with_added_extension("tmp").exists());
+        assert!(
+            !file
+                .0
+                .with_added_extension("stage")
+                .join("current.tmp")
+                .exists()
+        );
     }
 
     repo.create_scim_batch(&[ScimCreate::User(&user), ScimCreate::Group(&group)])
@@ -1794,7 +1815,13 @@ async fn scim_batch_restores_the_file_after_post_rename_failure() {
     assert_eq!(tokio::fs::read(&file.0).await.unwrap(), before);
     assert!(repo.get_scim_user(&user.id).await.unwrap().is_none());
     assert!(repo.get_scim_group(&group.id).await.unwrap().is_none());
-    assert!(!file.0.with_added_extension("tmp").exists());
+    assert!(
+        !file
+            .0
+            .with_added_extension("stage")
+            .join("current.tmp")
+            .exists()
+    );
 }
 
 #[tokio::test]
@@ -1823,28 +1850,56 @@ async fn abandoned_stage_file_is_removed_on_open_without_publish() {
         .await
         .unwrap();
     drop(repo);
-    // Crash residue: garbage bytes at the derived stage path, never valid store JSON.
-    let stage = file.0.with_added_extension("tmp");
-    std::fs::write(&stage, b"garbage-not-json").unwrap();
-    // Reopen holds the exclusive lock first, then unlinks the stage without reading it.
+    // Genuine interrupted save: partial bytes inside the owned stage
+    // directory, never valid store JSON.
+    let stage_dir = file.0.with_added_extension("stage");
+    let stage_file = stage_dir.join("current.tmp");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    std::fs::write(&stage_file, b"garbage-not-json").unwrap();
+    // Legacy `<store>.tmp` residue and unrelated unlocked files are unproven:
+    // left untouched, never read or published.
+    let legacy = file.0.with_added_extension("tmp");
+    std::fs::write(&legacy, b"legacy-garbage").unwrap();
+    // Reopen clears only the owned stage contents without reading them.
     let repo = file.reopen().await;
     assert_family(&repo, "kept", "h", Some(200)).await;
-    assert!(!stage.exists(), "abandoned stage must be gone");
+    assert!(!stage_file.exists(), "abandoned stage must be gone");
+    assert!(
+        std::fs::read_dir(&stage_dir).unwrap().next().is_none(),
+        "stage dir must be empty after recovery"
+    );
+    assert_eq!(
+        std::fs::read(&legacy).unwrap(),
+        b"legacy-garbage",
+        "legacy tmp must be preserved byte-for-byte"
+    );
     // A new save succeeds and persists through another reopen.
     repo.create_token_family(&family("next", "h2", None))
         .await
         .unwrap();
-    assert!(!stage.exists());
+    assert!(!stage_file.exists());
+    assert_eq!(std::fs::read(&legacy).unwrap(), b"legacy-garbage");
     drop(repo);
     let reopened = file.reopen().await;
     assert_family(&reopened, "kept", "h", Some(200)).await;
     assert_family(&reopened, "next", "h2", None).await;
-    assert!(!stage.exists());
+    assert!(!stage_file.exists());
+    assert_eq!(std::fs::read(&legacy).unwrap(), b"legacy-garbage");
     drop(reopened);
-    // A directory at the stage path cannot be unlinked as a file: open fails
-    // naming the path and never touches the committed store.
-    std::fs::create_dir(&stage).unwrap();
-    let error = FileRepository::new(file.0.to_str().unwrap())
+    // A blocking regular file at the stage path is foreign (e.g. a peer's
+    // main file): open succeeds leaving it untouched, save fails closed
+    // naming only the path without deleting it.
+    std::fs::remove_dir_all(&stage_dir).unwrap();
+    std::fs::write(&stage_dir, b"foreign-main").unwrap();
+    let repo = file.reopen().await;
+    assert_eq!(
+        std::fs::read(&stage_dir).unwrap(),
+        b"foreign-main",
+        "blocking file must survive open"
+    );
+    assert_family(&repo, "kept", "h", Some(200)).await;
+    let error = repo
+        .create_token_family(&family("blocked", "h3", None))
         .await
         .unwrap_err();
     assert!(
@@ -1852,50 +1907,85 @@ async fn abandoned_stage_file_is_removed_on_open_without_publish() {
         "expected internal error, got {error:?}"
     );
     assert!(
-        error.to_string().contains(&stage.display().to_string()),
+        error.to_string().contains(&stage_dir.display().to_string()),
         "error must name the stage path: {error}"
     );
-    std::fs::remove_dir(&stage).unwrap();
+    assert_eq!(
+        std::fs::read(&stage_dir).unwrap(),
+        b"foreign-main",
+        "failed save must never delete the blocking file"
+    );
+    drop(repo);
+    std::fs::remove_file(&stage_dir).unwrap();
+    std::fs::remove_file(&legacy).unwrap();
     let repo = file.reopen().await;
     assert_family(&repo, "kept", "h", Some(200)).await;
+    assert_family(&repo, "next", "h2", None).await;
 }
 
 #[tokio::test]
 async fn stage_cleanup_leaves_live_peer_store_alone() {
-    // `<store>.tmp` may be a live peer repository, not crash residue: B's
-    // main file is A's stage path, and B's lock is the stage's own lock.
-    // Opening A must leave B's file (and lock) untouched.
+    // Ownership-backed staging: A's recovery only touches `store.stage/`,
+    // so B whose main file is A's legacy `<store>.tmp` path is structurally
+    // isolated (distinct main path, stage dir and locks).
     let dir = tempfile::tempdir().unwrap();
     let path_a = dir.path().join("store.json");
     let path_b = path_a.with_added_extension("tmp");
-    assert_eq!(
-        path_b.with_extension("lock"),
-        path_a.with_added_extension("tmp").with_extension("lock"),
-        "fixture must align B's lock with A's stage lock"
-    );
-    let repo_b = FileRepository::new(path_b.to_str().unwrap()).await.unwrap();
-    repo_b
-        .create_token_family(&family("b-kept", "h-b", Some(200)))
-        .await
-        .unwrap();
+    // Persist A, then persist peer B at A's old stage path and close it.
+    {
+        let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
+        repo_a
+            .create_token_family(&family("a-kept", "h-a", Some(200)))
+            .await
+            .unwrap();
+    }
+    {
+        let repo_b = FileRepository::new(path_b.to_str().unwrap()).await.unwrap();
+        repo_b
+            .create_token_family(&family("b-kept", "h-b", Some(200)))
+            .await
+            .unwrap();
+    }
     assert!(path_b.exists(), "B's store must exist before A opens");
     let before = std::fs::read(&path_b).unwrap();
+    // Plant genuine interrupted residue for A: cleared on open, never published.
+    let a_stage_dir = path_a.with_added_extension("stage");
+    let a_stage_file = a_stage_dir.join("current.tmp");
+    std::fs::create_dir_all(&a_stage_dir).unwrap();
+    std::fs::write(&a_stage_file, b"partial-a").unwrap();
     // B's own stage path stays distinct; A must not touch it either.
-    let b_stage = path_b.with_added_extension("tmp");
-    assert!(!b_stage.exists());
+    let b_stage_file = path_b.with_added_extension("stage").join("current.tmp");
+    assert!(!b_stage_file.exists());
 
+    // Opening A clears only its own stage and leaves the closed peer intact.
     let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
     assert!(
         path_b.exists(),
-        "opening A must not delete B's live main file"
+        "opening A must not delete B's persisted main file"
     );
     assert_eq!(
         std::fs::read(&path_b).unwrap(),
         before,
-        "B's data must survive A opening"
+        "B's data must survive A opening byte-for-byte"
     );
-    assert!(!b_stage.exists());
-    // B stays usable while A is open; only its own stage comes and goes.
+    assert!(
+        !a_stage_file.exists(),
+        "A's interrupted stage must be cleared on open"
+    );
+    assert!(!b_stage_file.exists());
+    // The persisted peer still opens as peer data.
+    {
+        let repo_b = FileRepository::new(path_b.to_str().unwrap()).await.unwrap();
+        assert_family(&repo_b, "b-kept", "h-b", Some(200)).await;
+    }
+    assert_eq!(
+        std::fs::read(&path_b).unwrap(),
+        before,
+        "reopening B must preserve its data"
+    );
+    // Live peer: B stays usable while A is open; only its own stage comes
+    // and goes, and A's saves no longer collide with B's live file.
+    let repo_b = FileRepository::new(path_b.to_str().unwrap()).await.unwrap();
     repo_b
         .create_token_family(&family("b-next", "h-b2", None))
         .await
@@ -1903,20 +1993,24 @@ async fn stage_cleanup_leaves_live_peer_store_alone() {
     assert_family(&repo_b, "b-kept", "h-b", Some(200)).await;
     assert_family(&repo_b, "b-next", "h-b2", None).await;
     assert!(path_b.exists());
-    assert!(!b_stage.exists());
-    // A's stage path is occupied by B's live file, so A's save keeps the
-    // prior `AlreadyExists` failure instead of silently clobbering B.
-    assert!(
-        repo_a
-            .create_token_family(&family("a-next", "h-a", None))
-            .await
-            .is_err(),
-        "A's save must fail while its stage is B's live file"
-    );
-    assert!(path_b.exists());
-    assert!(!b_stage.exists());
+    assert!(!b_stage_file.exists());
+    repo_a
+        .create_token_family(&family("a-next", "h-a2", None))
+        .await
+        .unwrap();
+    assert_family(&repo_a, "a-kept", "h-a", Some(200)).await;
+    assert_family(&repo_a, "a-next", "h-a2", None).await;
+    assert!(!a_stage_file.exists());
+    assert!(!b_stage_file.exists());
     let persisted: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path_b).unwrap()).unwrap();
     assert!(persisted["token_families"]["b-kept"].is_object());
     assert!(persisted["token_families"]["b-next"].is_object());
+    // Unrelated unlocked file at the legacy path is also preserved: rewrite
+    // B's main file tested above; an extra garbage file never touched.
+    let unrelated = path_a.with_added_extension("tmp-unrelated");
+    std::fs::write(&unrelated, b"unrelated").unwrap();
+    drop(repo_a);
+    let _repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
+    assert_eq!(std::fs::read(&unrelated).unwrap(), b"unrelated");
 }

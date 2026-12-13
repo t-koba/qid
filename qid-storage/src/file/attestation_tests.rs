@@ -191,7 +191,9 @@ async fn file_and_sqlite_attestation_lifecycle() {
             sqlx::raw_sql("CREATE TRIGGER fail_replace BEFORE UPDATE ON ciam_attestations BEGIN SELECT RAISE(ABORT,'failure'); END; CREATE TRIGGER fail_remove BEFORE DELETE ON ciam_attestations BEGIN SELECT RAISE(ABORT,'failure'); END;").execute(&mut conn).await.unwrap();
             Some(conn)
         } else {
-            std::fs::create_dir(path.with_added_extension("tmp")).unwrap();
+            let stage_block = path.with_added_extension("stage");
+            let _ = std::fs::remove_dir_all(&stage_block);
+            std::fs::write(&stage_block, b"block").unwrap();
             None
         };
         assert!(
@@ -218,7 +220,7 @@ async fn file_and_sqlite_attestation_lifecycle() {
                 .await
                 .unwrap();
         } else {
-            std::fs::remove_dir(path.with_added_extension("tmp")).unwrap();
+            std::fs::remove_file(path.with_added_extension("stage")).unwrap();
         }
         repo.put_ciam_attestation(&replacement, 11, &put)
             .await
@@ -321,7 +323,7 @@ async fn failed_attestation_replacement_discards_staged_claim_and_audit() {
     use super::persistence_tests::{assert_pending, complete, pause_next_write};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.tmp");
-    let tmp = path.with_added_extension("tmp");
+    let tmp = path.with_added_extension("stage").join("current.tmp");
     let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
     seed(&repo).await;
     let before = std::fs::read(&path).unwrap();

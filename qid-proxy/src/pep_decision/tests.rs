@@ -2090,6 +2090,44 @@ async fn authzen_configuration_follows_custom_well_known_path() {
 }
 
 #[tokio::test]
+async fn authzen_configuration_custom_trailing_slash_path_does_not_double_register() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let mut config = authzen_route_config();
+    config.server.paths.well_known_authzen_configuration =
+        "/.well-known/custom-authzen/".to_string();
+    let fixture = state_with_bundle(
+        config,
+        serde_json::json!({
+            "version": "1",
+            "default_decision": "allow",
+            "rules": []
+        }),
+    )
+    .await;
+    let state = fixture.state();
+    // Router construction must not panic on the duplicate registration.
+    let app = boxcar_app(&state);
+    for uri in [
+        "/.well-known/custom-authzen",
+        "/.well-known/custom-authzen/",
+        "/.well-known/custom-authzen/tenant",
+    ] {
+        let req = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{uri}");
+    }
+}
+
+#[tokio::test]
 async fn authzen_configuration_returns_identifier_verbatim_with_trailing_slash() {
     use axum::{
         body::Body,

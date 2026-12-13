@@ -35,9 +35,7 @@ pub fn pep_decision_routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<Sha
     // `/.well-known/authzen-configuration/tenant`, so the metadata is served
     // both at the exact configured path and under it (same public handler).
     let authzen_configuration_base = paths.well_known_authzen_configuration.trim_end_matches('/');
-    let authzen_configuration_inserted = format!("{authzen_configuration_base}/*suffix");
-    let authzen_configuration_trailing_slash = format!("{authzen_configuration_base}/");
-    Router::new()
+    let mut router = Router::new()
         .route(
             &paths.authzen_evaluation,
             post(authzen_evaluate).layer(middleware::from_fn(require_authzen_content_type)),
@@ -46,16 +44,25 @@ pub fn pep_decision_routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<Sha
             &paths.authzen_evaluations,
             post(authzen_evaluate).layer(middleware::from_fn(require_authzen_content_type)),
         )
-        .route(
-            &paths.well_known_authzen_configuration,
-            get(authzen_configuration),
-        )
-        .route(&authzen_configuration_inserted, get(authzen_configuration))
-        .route(
-            &authzen_configuration_trailing_slash,
-            get(authzen_configuration),
-        )
-        .route(&paths.pep_decision, post(check))
+        .route(&paths.pep_decision, post(check));
+    // Register the trimmed base (never the verbatim configured path), its
+    // trailing-slash form, and the path-inserted suffix form exactly once:
+    // a configured path already ending in '/' must not duplicate a route.
+    if authzen_configuration_base.is_empty() {
+        router = router.route("/", get(authzen_configuration));
+    } else {
+        router = router
+            .route(authzen_configuration_base, get(authzen_configuration))
+            .route(
+                &format!("{authzen_configuration_base}/"),
+                get(authzen_configuration),
+            )
+            .route(
+                &format!("{authzen_configuration_base}/*suffix"),
+                get(authzen_configuration),
+            );
+    }
+    router
 }
 
 /// Authorization API 1.0 §9 PDP metadata. The document describes the PDP

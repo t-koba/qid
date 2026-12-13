@@ -2348,6 +2348,15 @@ async fn stage_marker_establishment_sweeps_stale_upgrade_temps() {
     std::fs::write(&stale_b, versioned_bytes.as_bytes()).unwrap();
     let foreign = stage_dir.join("owner.upgrade-424242-0.tmp");
     std::fs::write(&foreign, b"not ours").unwrap();
+    // Crash-truncated own temps (seq 899): a partial write leaves a strict
+    // byte-prefix of the marker — still producible only by this writer.
+    let truncated = stage_dir.join("owner.upgrade-5150-1.tmp");
+    std::fs::write(&truncated, &versioned_bytes.as_bytes()[..5]).unwrap();
+    let empty = stage_dir.join("owner.upgrade-5150-2.tmp");
+    std::fs::write(&empty, b"").unwrap();
+    // Padded lookalike (seq 901): trimmed-equal but not producible bytes.
+    let padded = stage_dir.join("owner.upgrade-6006-0.tmp");
+    std::fs::write(&padded, format!("  {versioned_bytes}  ").as_bytes()).unwrap();
     let keep_dir = stage_dir.join("owner.upgrade-7-0.tmp");
     std::fs::create_dir(&keep_dir).unwrap();
     let keep_other = stage_dir.join("unrelated-temp.tmp");
@@ -2362,6 +2371,16 @@ async fn stage_marker_establishment_sweeps_stale_upgrade_temps() {
         std::fs::read(&foreign).unwrap(),
         b"not ours",
         "arbitrary-content pattern file must be preserved under a legacy marker"
+    );
+    assert!(
+        !truncated.exists(),
+        "crash-truncated own temp must be swept"
+    );
+    assert!(!empty.exists(), "empty own temp must be swept");
+    assert_eq!(
+        std::fs::read(&padded).unwrap(),
+        format!("  {versioned_bytes}  ").as_bytes(),
+        "padded lookalike is not producible bytes and must be preserved"
     );
     assert!(keep_dir.is_dir(), "non-regular entries are never swept");
     assert_eq!(

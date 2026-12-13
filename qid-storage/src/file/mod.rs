@@ -506,16 +506,19 @@ fn is_owner_upgrade_temp_name(name: &str) -> bool {
 }
 
 fn sweep_stale_owner_upgrade_temps(stage_dir: &std::path::Path, expected_owner: &std::ffi::OsStr) {
-    // Per-file attribution (reviewer seq 896): neither a matching filename
-    // nor this store's owner marker proves that a given temp file was
-    // created by this writer — the stage namespace was not reserved
-    // before the versioned marker, and a save that creates (or upgrades)
-    // the marker must not make pre-existing same-pattern files deletable
-    // on the next save. This writer's upgrade temps contain exactly this
-    // store's versioned marker bytes, so only strict-named regular files
-    // with that exact content are swept; any other content is
-    // unattributable predecessor data and is preserved.
-    let versioned = stage_owner_marker_content(expected_owner);
+    // Per-file attribution (reviewer seqs 896, 899-901): neither a matching
+    // filename nor this store's owner marker proves that a given temp file
+    // was created by this writer — the stage namespace was not reserved
+    // before the versioned marker, so pre-existing same-pattern files are
+    // predecessor data unless their bytes are producible by this writer.
+    // The upgrade writer creates the temp, then writes the versioned
+    // marker, so everything it can leave behind is an exact byte-prefix
+    // of that marker: empty (crash after create), truncated (crash during
+    // write), or complete. Sweep only strict-named regular files whose
+    // content is such a prefix (exact bytes, no trimming); every other
+    // byte sequence — padded lookalikes included — is preserved.
+    use std::io::Read as _;
+    let versioned = stage_owner_marker_content(expected_owner).into_bytes();
     let Ok(entries) = std::fs::read_dir(stage_dir) else {
         return;
     };
@@ -528,16 +531,25 @@ fn sweep_stale_owner_upgrade_temps(stage_dir: &std::path::Path, expected_owner: 
             continue;
         }
         let path = entry.path();
-        if !std::fs::symlink_metadata(&path)
-            .map(|meta| meta.file_type().is_file())
-            .unwrap_or(false)
-        {
+        // Bounded by construction (seq 900): skip by metadata length
+        // without reading, and cap any read at the marker length + 1.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() > versioned.len() as u64 {
             continue;
         }
-        let attributed = std::fs::read(&path)
-            .map(|bytes| String::from_utf8_lossy(&bytes).trim() == versioned.trim())
+        let owned = std::fs::File::open(&path)
+            .and_then(|mut file| {
+                let mut buf = Vec::with_capacity(versioned.len() + 1);
+                file.by_ref()
+                    .take(versioned.len() as u64 + 1)
+                    .read_to_end(&mut buf)
+                    .map(|_| buf)
+            })
+            .map(|buf| buf.len() <= versioned.len() && versioned[..buf.len()] == buf[..])
             .unwrap_or(false);
-        if attributed {
+        if owned {
             let _ = std::fs::remove_file(&path);
         }
     }

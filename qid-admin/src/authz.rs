@@ -1,5 +1,5 @@
 use super::*;
-use crate::{identity::*, ops::*, policy::*};
+use crate::{aauth_enrollment::*, identity::*, ops::*, policy::*};
 use qid_core::models::{Admin, AdminApproval, AdminElevation};
 use qid_core::tenant::RealmId;
 
@@ -96,6 +96,18 @@ where
         .route(
             "/admin/api/v1/:realm/service-accounts/:sa_id",
             delete(delete_service_account_handler::<R>),
+        )
+        .route(
+            "/admin/api/v1/:realm/aauth/enrollments",
+            get(list_aauth_enrollments_handler::<R>),
+        )
+        .route(
+            "/admin/api/v1/:realm/aauth/enrollments",
+            post(create_aauth_enrollment_handler::<R>),
+        )
+        .route(
+            "/admin/api/v1/:realm/aauth/enrollments/:agent_id/revoke",
+            post(revoke_aauth_enrollment_handler::<R>),
         )
         .route(
             "/admin/api/v1/tenants/:tenant/custom-domains",

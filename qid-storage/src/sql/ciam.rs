@@ -906,6 +906,38 @@ impl CiamRepository for SqlRepository {
             .collect()
     }
 
+    async fn list_aauth_agent_enrollments_by_issuer(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+    ) -> QidResult<Vec<AgentEnrollment>> {
+        let rows: Vec<(String, String, String, i64, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT a.agent_id, a.user_id, a.public_key_jwk, a.created_at, a.expires_at, a.revoked_at FROM aauth_agent_enrollments a \
+             JOIN users u ON u.id = a.user_id AND u.realm_id = a.realm_id WHERE a.realm_id = $1 AND a.person_server_issuer = $2 ORDER BY a.user_id ASC, a.agent_id ASC",
+        )
+        .bind(realm.as_str()).bind(issuer).fetch_all(&self.pool).await.map_err(storage_to_qid_error)?;
+        rows.into_iter()
+            .map(
+                |(agent_id, user_id, public_key, created, expires, revoked)| {
+                    Ok(AgentEnrollment {
+                        realm_id: realm.0.clone(),
+                        person_server_issuer: issuer.into(),
+                        agent_id,
+                        user_id,
+                        public_key_jwk: serde_json::from_str(&public_key).map_err(|_| {
+                            QidError::Internal {
+                                message: "invalid stored aauth enrollment key".into(),
+                            }
+                        })?,
+                        created_at_epoch_seconds: created.try_into().unwrap_or_default(),
+                        expires_at_epoch_seconds: expires.try_into().unwrap_or_default(),
+                        revoked_at_epoch_seconds: revoked.map(|value| value as u64),
+                    })
+                },
+            )
+            .collect()
+    }
+
     async fn revoke_aauth_agent_enrollment(
         &self,
         realm: &RealmId,

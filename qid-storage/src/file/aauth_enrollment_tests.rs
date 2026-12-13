@@ -309,6 +309,37 @@ async fn file_and_sqlite_aauth_enrollment_lifecycle() {
                 .len(),
             1
         );
+        // Issuer-wide listing stays scoped to the exact (realm, issuer)
+        // binding and orders by (user_id, agent_id) on every backend.
+        let issuer_wide = repo
+            .list_aauth_agent_enrollments_by_issuer(&realm, ISSUER)
+            .await
+            .unwrap();
+        assert_eq!(
+            issuer_wide
+                .iter()
+                .map(|enrollment| (enrollment.user_id.clone(), enrollment.agent_id.clone()))
+                .collect::<Vec<_>>(),
+            [
+                ("u".to_string(), "aauth:alice@example.com".to_string()),
+                ("u".to_string(), "aauth:bob@example.com".to_string()),
+                ("v".to_string(), "aauth:v@example.com".to_string()),
+            ]
+        );
+        assert_eq!(
+            repo.list_aauth_agent_enrollments_by_issuer(&realm, OTHER_ISSUER)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            repo.list_aauth_agent_enrollments_by_issuer(&peer, ISSUER)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         // Unknown bindings report false but still record the audit.
         assert!(
             !repo

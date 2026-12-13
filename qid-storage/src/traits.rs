@@ -1290,6 +1290,15 @@ pub trait CiamRepository: Send + Sync + 'static {
         issuer: &str,
         user_id: &str,
     ) -> QidResult<Vec<qid_core::aauth::AgentEnrollment>>;
+    /// List every enrollment under an issuer in deterministic
+    /// `(user_id, agent_id)` order, including revoked rows and legacy rows
+    /// failing current validation (admin-visible; never use this for
+    /// authentication, use the thumbprint lookup instead).
+    async fn list_aauth_agent_enrollments_by_issuer(
+        &self,
+        realm: &qid_core::tenant::RealmId,
+        issuer: &str,
+    ) -> QidResult<Vec<qid_core::aauth::AgentEnrollment>>;
     /// Record revocation for an existing enrollment and return true.
     /// Revoking an already-revoked enrollment keeps the earlier timestamp
     /// and returns true. An unknown binding is a silent `Ok(false)` no-op

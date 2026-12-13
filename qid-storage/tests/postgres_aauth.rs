@@ -223,6 +223,23 @@ async fn aauth_lifecycle(repo_url: String) -> anyhow::Result<()> {
         &enrollment_audit(&realm, &peer_user, &aid("enr-bob"), "put", 100),
     )
     .await?;
+    // Issuer-wide listing matches the file/SQLite contract: exact
+    // (realm, issuer) scope in (user_id, agent_id) order.
+    let mut expected = vec![
+        (user.clone(), AGENT_ALICE.to_string()),
+        (peer_user.clone(), AGENT_BOB.to_string()),
+    ];
+    expected.sort();
+    let issuer_wide = repo
+        .list_aauth_agent_enrollments_by_issuer(&realm_id, ISSUER)
+        .await?;
+    assert_eq!(
+        issuer_wide
+            .iter()
+            .map(|enrollment| (enrollment.user_id.clone(), enrollment.agent_id.clone()))
+            .collect::<Vec<_>>(),
+        expected
+    );
     let thumb = thumbprint();
 
     // Put a pending interaction, then read it back by id and by code hash.

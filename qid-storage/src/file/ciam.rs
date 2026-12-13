@@ -927,6 +927,30 @@ impl CiamRepository for FileRepository {
         Ok(enrollments)
     }
 
+    async fn list_aauth_agent_enrollments_by_issuer(
+        &self,
+        realm: &RealmId,
+        issuer: &str,
+    ) -> QidResult<Vec<AgentEnrollment>> {
+        let store = self.store.read().await;
+        let mut enrollments = store
+            .aauth_agent_enrollments
+            .values()
+            .filter(|enrollment| {
+                enrollment.realm_id == realm.0
+                    && enrollment.person_server_issuer == issuer
+                    && store.aauth_enrollment_user_matches(enrollment)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        enrollments.sort_by(|a, b| {
+            a.user_id
+                .cmp(&b.user_id)
+                .then_with(|| a.agent_id.cmp(&b.agent_id))
+        });
+        Ok(enrollments)
+    }
+
     async fn revoke_aauth_agent_enrollment(
         &self,
         realm: &RealmId,

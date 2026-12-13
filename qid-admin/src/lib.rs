@@ -97,6 +97,7 @@ macro_rules! admin_tenant_mutation {
     };
 }
 
+mod aauth_enrollment;
 mod identity;
 mod ops;
 mod policy;

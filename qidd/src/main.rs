@@ -949,7 +949,10 @@ fn merge_optional_protocol_routes(
     if surfaces.proxy {
         app = app
             .route(&paths.assertion, get(issue_assertion::<AnyRepository>))
-            .merge(pep_decision_routes::<AnyRepository>(paths));
+            .merge(pep_decision_routes::<AnyRepository>(
+                paths,
+                &config.server.public_base_url,
+            ));
     }
     if surfaces.saml {
         app = app.merge(qid_saml::saml_routes::<AnyRepository>());

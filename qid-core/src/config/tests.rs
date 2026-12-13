@@ -2469,9 +2469,10 @@ fn server_paths_capport_details_default_and_validation() {
 
 #[test]
 fn server_paths_well_known_authzen_trimmed_collision_rejected() {
-    // seq839: pep_decision_routes registers the trimmed well-known authzen
-    // configuration as exact GET routes, so a trimmed collision with another
-    // exact path would panic at router construction.
+    // pep_decision_routes registers the trimmed well-known authzen
+    // configuration plus the identifier path as exact GET routes, so a
+    // trimmed collision with another exact path would panic at router
+    // construction.
     let mut config = minimal_config();
     config.server.paths.jwks = "/custom".to_string();
     config.server.paths.well_known_authzen_configuration = "/custom/".to_string();
@@ -2494,6 +2495,19 @@ fn server_paths_well_known_authzen_trimmed_collision_rejected() {
         "{err}"
     );
     assert!(err.message().contains("jwks"), "{err}");
+}
+
+#[test]
+fn server_paths_well_known_authzen_empty_trimmed_rejected() {
+    for well_known in ["/", "//"] {
+        let mut config = minimal_config();
+        config.server.paths.well_known_authzen_configuration = well_known.to_string();
+        let err = config.validate().expect_err("empty trimmed base must fail");
+        assert!(
+            err.message().contains("well_known_authzen_configuration"),
+            "{err}"
+        );
+    }
 }
 
 #[test]

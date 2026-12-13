@@ -29,11 +29,15 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Add the canonical PEP pep_decision route.
-pub fn pep_decision_routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<SharedState<R>>> {
-    // Authorization API 1.0 §9.2 path-inserted discovery: a PDP identified by
+pub fn pep_decision_routes<R: Repository>(
+    paths: &ServerPaths,
+    public_base_url: &str,
+) -> Router<Arc<SharedState<R>>> {
+    // Authorization API 1.0 §9.2 discovery routing: a PDP identified by
     // e.g. `https://example.com/tenant` is discovered at
-    // `/.well-known/authzen-configuration/tenant`, so the metadata is served
-    // both at the exact configured path and under it (same public handler).
+    // `/.well-known/authzen-configuration/tenant` (the identifier path
+    // appended to the configured well-known base). Only that exact discovery
+    // path and its trailing-slash form are served.
     let authzen_configuration_base = paths.well_known_authzen_configuration.trim_end_matches('/');
     let mut router = Router::new()
         .route(
@@ -57,24 +61,38 @@ pub fn pep_decision_routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<Sha
             post(authzen_search_action).layer(middleware::from_fn(require_authzen_content_type)),
         )
         .route(&paths.pep_decision, post(check));
-    // Register the trimmed base (never the verbatim configured path), its
-    // trailing-slash form, and the path-inserted suffix form exactly once:
-    // a configured path already ending in '/' must not duplicate a route.
-    if authzen_configuration_base.is_empty() {
-        router = router.route("/", get(authzen_configuration));
-    } else {
-        router = router
-            .route(authzen_configuration_base, get(authzen_configuration))
-            .route(
-                &format!("{authzen_configuration_base}/"),
-                get(authzen_configuration),
-            )
-            .route(
-                &format!("{authzen_configuration_base}/*suffix"),
-                get(authzen_configuration),
-            );
+    // Register the discovery path (trimmed base plus the identifier path)
+    // and its trailing-slash form exactly once. An empty trimmed base is
+    // rejected by config validation, so nothing is mounted for it here.
+    if !authzen_configuration_base.is_empty() {
+        let discovery = format!(
+            "{authzen_configuration_base}{}",
+            authzen_identifier_path(public_base_url)
+        );
+        let slash_form = format!("{discovery}/");
+        router = router.route(&discovery, get(authzen_configuration));
+        if slash_form != discovery {
+            router = router.route(&slash_form, get(authzen_configuration));
+        }
     }
     router
+}
+
+/// Identifier path for §9.2 discovery routing: the path component of the
+/// configured PDP identifier (`server.public_base_url`). A root identifier
+/// yields `""`; `https://example.com/tenant` yields `"/tenant"`.
+fn authzen_identifier_path(public_base_url: &str) -> String {
+    let after_scheme = match public_base_url.find("://") {
+        Some(idx) => &public_base_url[idx + 3..],
+        None => match public_base_url.find('/') {
+            Some(slash) => return public_base_url[slash..].trim_end_matches('/').to_string(),
+            None => return String::new(),
+        },
+    };
+    match after_scheme.find('/') {
+        Some(slash) => after_scheme[slash..].trim_end_matches('/').to_string(),
+        None => String::new(),
+    }
 }
 
 /// Authorization API 1.0 §9 PDP metadata. The document describes the PDP

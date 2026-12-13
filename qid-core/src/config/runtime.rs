@@ -998,13 +998,18 @@ impl ServerPaths {
             }
         }
         // pep_decision_routes registers the trimmed well-known authzen
-        // configuration as an exact GET route plus its trailing-slash form,
-        // so a trimmed collision with any other exact path would panic at
-        // router construction. The raw duplicate check above stays unchanged;
-        // only the trimmed exact forms are compared here (the /*suffix
-        // wildcard coexists with exact routes in axum and is left as-is).
+        // configuration plus the PDP identifier path as exact GET routes
+        // (plus the trailing-slash form), so a trimmed collision with any
+        // other exact path would panic at router construction. The raw
+        // duplicate check above stays unchanged; only the trimmed exact
+        // forms are compared here.
         let effective = self.well_known_authzen_configuration.trim_end_matches('/');
-        if !effective.is_empty() {
+        if effective.is_empty() {
+            return Err(QidError::Config {
+                message: "server.paths.well_known_authzen_configuration must not be empty: trimmed route is empty"
+                    .to_string(),
+            });
+        } else {
             let slash_form = format!("{effective}/");
             for (name, value) in &paths {
                 if *name == "well_known_authzen_configuration" {

@@ -1447,11 +1447,14 @@ async fn authzen_evaluation_echoes_request_id_on_extractor_rejection() {
 
     let fixture = pep_adapter_state(true).await;
     let state = fixture.state();
-    let app = pep_decision_routes(&state.config.server.paths)
-        .layer(axum::middleware::from_fn(
-            qid_http::middleware::request_id_layer,
-        ))
-        .with_state(state.clone());
+    let app = pep_decision_routes(
+        &state.config.server.paths,
+        &state.config.server.public_base_url,
+    )
+    .layer(axum::middleware::from_fn(
+        qid_http::middleware::request_id_layer,
+    ))
+    .with_state(state.clone());
 
     // Malformed JSON is rejected by JsonObject before the handler runs; the
     // shared request-ID layer still wraps that rejection and echoes §10.1.3's
@@ -1483,11 +1486,14 @@ async fn authzen_evaluation_error_responses() {
 
     let fixture = cache_ttl_state(authzen_route_config(), "allow").await;
     let state = fixture.state();
-    let app = pep_decision_routes(&state.config.server.paths)
-        .layer(axum::middleware::from_fn(
-            qid_http::middleware::request_id_layer,
-        ))
-        .with_state(state.clone());
+    let app = pep_decision_routes(
+        &state.config.server.paths,
+        &state.config.server.public_base_url,
+    )
+    .layer(axum::middleware::from_fn(
+        qid_http::middleware::request_id_layer,
+    ))
+    .with_state(state.clone());
 
     let cases = [
         (
@@ -1629,11 +1635,14 @@ async fn authzen_evaluation_returns_the_same_decision_for_repeated_authenticated
 
     let fixture = cache_ttl_state(authzen_route_config(), "allow").await;
     let state = fixture.state();
-    let app = pep_decision_routes(&state.config.server.paths)
-        .layer(axum::middleware::from_fn(
-            qid_http::middleware::request_id_layer,
-        ))
-        .with_state(state.clone());
+    let app = pep_decision_routes(
+        &state.config.server.paths,
+        &state.config.server.public_base_url,
+    )
+    .layer(axum::middleware::from_fn(
+        qid_http::middleware::request_id_layer,
+    ))
+    .with_state(state.clone());
     let request_id = "req+authzen/success";
     let body = serde_json::json!({
         "subject": {
@@ -1700,11 +1709,14 @@ async fn authzen_evaluation_returns_the_same_decision_for_repeated_authenticated
 /// Build the AuthZEN app for boxcar tests: the shared request-ID layer plus
 /// the PEP decision routes, mirroring the single-evaluation tests.
 fn boxcar_app(state: &Arc<SharedState<qid_storage::FileRepository>>) -> axum::Router {
-    pep_decision_routes(&state.config.server.paths)
-        .layer(axum::middleware::from_fn(
-            qid_http::middleware::request_id_layer,
-        ))
-        .with_state(state.clone())
+    pep_decision_routes(
+        &state.config.server.paths,
+        &state.config.server.public_base_url,
+    )
+    .layer(axum::middleware::from_fn(
+        qid_http::middleware::request_id_layer,
+    ))
+    .with_state(state.clone())
 }
 
 /// POST one AuthZEN body with a fresh adapter credential (registration
@@ -2135,11 +2147,12 @@ async fn authzen_configuration_custom_trailing_slash_path_does_not_double_regist
     .await;
     let state = fixture.state();
     // Router construction must not panic on the duplicate registration.
+    // The default fixture identifier is root-ish, so discovery stays at
+    // the trimmed base plus its slash form; an unrelated suffix is 404.
     let app = boxcar_app(&state);
     for uri in [
         "/.well-known/custom-authzen",
         "/.well-known/custom-authzen/",
-        "/.well-known/custom-authzen/tenant",
     ] {
         let req = Request::builder()
             .method("GET")
@@ -2149,6 +2162,17 @@ async fn authzen_configuration_custom_trailing_slash_path_does_not_double_regist
         let res = app.clone().oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK, "{uri}");
     }
+    let req = Request::builder()
+        .method("GET")
+        .uri("/.well-known/custom-authzen/tenant")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::NOT_FOUND,
+        "unrelated suffix must not resolve for a root identifier"
+    );
 }
 
 #[test]
@@ -2251,20 +2275,42 @@ async fn authzen_configuration_serves_path_inserted_suffix() {
         (status, json)
     }
 
-    let fixture = cache_ttl_state(authzen_route_config(), "allow").await;
+    async fn get_status(app: &axum::Router, uri: &str) -> axum::http::StatusCode {
+        let req = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    // §9.2 discovery routing: the identifier path is inserted after the
+    // well-known base, so `https://example.com/tenant` is discovered at
+    // `/.well-known/authzen-configuration/tenant`.
+    let mut config = authzen_route_config();
+    config.server.public_base_url = "https://example.com/tenant".to_string();
+    let fixture = cache_ttl_state(config, "allow").await;
     let state = fixture.state();
     let app = boxcar_app(&state);
-    let (status, exact) = get_json(&app, "/.well-known/authzen-configuration").await;
+    let (status, exact) = get_json(&app, "/.well-known/authzen-configuration/tenant").await;
     assert_eq!(status, StatusCode::OK, "{exact}");
-    // §9.2 path-inserted discovery (`.../tenant`) and the trailing-slash
-    // form resolve to the same document without auth.
+    assert_eq!(
+        exact["policy_decision_point"],
+        serde_json::json!("https://example.com/tenant"),
+        "{exact}"
+    );
+    let (status, slash) = get_json(&app, "/.well-known/authzen-configuration/tenant/").await;
+    assert_eq!(status, StatusCode::OK, "{slash}");
+    assert_eq!(slash, exact, "slash form serves the same document");
     for uri in [
-        "/.well-known/authzen-configuration/tenant",
-        "/.well-known/authzen-configuration/",
+        "/.well-known/authzen-configuration",
+        "/.well-known/authzen-configuration/other",
     ] {
-        let (status, json) = get_json(&app, uri).await;
-        assert_eq!(status, StatusCode::OK, "{uri}");
-        assert_eq!(json, exact, "{uri}");
+        assert_eq!(
+            get_status(&app, uri).await,
+            StatusCode::NOT_FOUND,
+            "{uri} must not resolve for a tenant identifier"
+        );
     }
 }
 

@@ -466,7 +466,13 @@ pub(crate) fn sqlite_path_from_url(url: &str) -> Option<String> {
     }
     let after = &url["sqlite:".len()..];
     // sqlite:relative, sqlite://relative, sqlite:///absolute
-    let path = after.trim_start_matches("//");
+    // The URL query (`?mode=rwc` etc.) is not part of the filesystem path:
+    // existence checks and file creation must use the bare path.
+    let path = after
+        .trim_start_matches("//")
+        .split('?')
+        .next()
+        .unwrap_or_default();
     if path.is_empty() || path == ":memory:" {
         return None;
     }

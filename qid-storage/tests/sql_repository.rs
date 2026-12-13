@@ -5575,3 +5575,38 @@ async fn test_audit_retention_legacy_stream_identity_migration() {
         repo.close().await;
     }
 }
+
+#[tokio::test]
+async fn read_only_connect_accepts_existing_sqlite_url_with_query_options() {
+    use qid_storage::AnyRepository;
+    let fixture = tempfile::Builder::new()
+        .prefix("qid_read_only_url_")
+        .tempdir()
+        .expect("create fixture dir");
+    let db_path = fixture.path().join("store.db");
+    // Create + migrate the store through the ordinary mutating connect.
+    let url = format!("sqlite:{}?mode=rwc", db_path.display());
+    let repo = SqlRepository::connect(&url).await.expect("connect failed");
+    repo.migrate().await.expect("migrate failed");
+    drop(repo);
+
+    // The same URL form must be accepted by the read-only connect used for
+    // dry runs: the existence check must ignore the query string.
+    let _read_only = AnyRepository::connect_read_only(&url)
+        .await
+        .expect("read-only connect with query options failed");
+
+    // A missing store still errors (with the bare path, not the query form).
+    let missing = format!(
+        "sqlite:{}?mode=rwc",
+        fixture.path().join("missing.db").display()
+    );
+    let err = match AnyRepository::connect_read_only(&missing).await {
+        Ok(_) => panic!("missing store must be rejected"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("missing.db") && !err.to_string().contains("missing.db?mode=rwc"),
+        "{err}"
+    );
+}

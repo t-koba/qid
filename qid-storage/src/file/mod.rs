@@ -506,17 +506,20 @@ fn is_owner_upgrade_temp_name(name: &str) -> bool {
 }
 
 fn sweep_stale_owner_upgrade_temps(stage_dir: &std::path::Path, expected_owner: &std::ffi::OsStr) {
-    // Per-file attribution (reviewer seqs 896, 899-901): neither a matching
-    // filename nor this store's owner marker proves that a given temp file
-    // was created by this writer — the stage namespace was not reserved
-    // before the versioned marker, so pre-existing same-pattern files are
-    // predecessor data unless their bytes are producible by this writer.
-    // The upgrade writer creates the temp, then writes the versioned
-    // marker, so everything it can leave behind is an exact byte-prefix
-    // of that marker: empty (crash after create), truncated (crash during
-    // write), or complete. Sweep only strict-named regular files whose
-    // content is such a prefix (exact bytes, no trimming); every other
-    // byte sequence — padded lookalikes included — is preserved.
+    // Per-file attribution (reviewer seqs 896, 900, 901, 904): neither a
+    // matching filename nor this store's owner marker proves that a given
+    // temp file was created by this writer — the stage namespace was not
+    // reserved before the versioned marker, and even producible bytes do
+    // not establish provenance (an empty or truncated same-pattern file
+    // may be predecessor data). Sweep only strict-named regular files
+    // whose content is exactly the complete versioned marker bytes,
+    // compared as exact bytes with no trimming/lossy decode. Incomplete
+    // temps from crashes during the one-time legacy-to-versioned upgrade
+    // are preserved instead (seq 904 superseding seq 899's prefix rule):
+    // at most one file of at most marker length per crashed attempt, and
+    // the create-new attempt loop advances past them, so they never block
+    // a save — a tiny bounded residue in exchange for never deleting
+    // unattributable predecessor data.
     use std::io::Read as _;
     let versioned = stage_owner_marker_content(expected_owner).into_bytes();
     let Ok(entries) = std::fs::read_dir(stage_dir) else {
@@ -547,7 +550,7 @@ fn sweep_stale_owner_upgrade_temps(stage_dir: &std::path::Path, expected_owner: 
                     .read_to_end(&mut buf)
                     .map(|_| buf)
             })
-            .map(|buf| buf.len() <= versioned.len() && versioned[..buf.len()] == buf[..])
+            .map(|buf| buf == versioned)
             .unwrap_or(false);
         if owned {
             let _ = std::fs::remove_file(&path);

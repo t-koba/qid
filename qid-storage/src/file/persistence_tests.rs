@@ -2348,8 +2348,8 @@ async fn stage_marker_establishment_sweeps_stale_upgrade_temps() {
     std::fs::write(&stale_b, versioned_bytes.as_bytes()).unwrap();
     let foreign = stage_dir.join("owner.upgrade-424242-0.tmp");
     std::fs::write(&foreign, b"not ours").unwrap();
-    // Crash-truncated own temps (seq 899): a partial write leaves a strict
-    // byte-prefix of the marker — still producible only by this writer.
+    // Crash-truncated/empty temps (seqs 899/904): producible bytes do not
+    // establish provenance, so incomplete files are preserved (bounded).
     let truncated = stage_dir.join("owner.upgrade-5150-1.tmp");
     std::fs::write(&truncated, &versioned_bytes.as_bytes()[..5]).unwrap();
     let empty = stage_dir.join("owner.upgrade-5150-2.tmp");
@@ -2373,10 +2373,13 @@ async fn stage_marker_establishment_sweeps_stale_upgrade_temps() {
         "arbitrary-content pattern file must be preserved under a legacy marker"
     );
     assert!(
-        !truncated.exists(),
-        "crash-truncated own temp must be swept"
+        truncated.exists(),
+        "incomplete temps are unattributable and preserved"
     );
-    assert!(!empty.exists(), "empty own temp must be swept");
+    assert!(
+        empty.exists(),
+        "empty same-pattern files are unattributable and preserved"
+    );
     assert_eq!(
         std::fs::read(&padded).unwrap(),
         format!("  {versioned_bytes}  ").as_bytes(),

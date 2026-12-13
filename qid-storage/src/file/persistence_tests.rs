@@ -2367,6 +2367,42 @@ async fn stage_marker_establishment_sweeps_stale_upgrade_temps() {
 }
 
 #[tokio::test]
+async fn stage_marker_sweep_preserves_unattributed_pattern_files() {
+    // Ownership gate (reviewer seq 893): with a foreign marker, files whose
+    // names match the upgrade-temp pattern are unattributable predecessor
+    // data — an ordinary save must preserve them (numeric-looking or not).
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("gate-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    std::fs::write(&owner_path, b"someone-elses-store").unwrap();
+    let important = stage_dir.join("owner.upgrade-important.tmp");
+    let numeric = stage_dir.join("owner.upgrade-123-0.tmp");
+    std::fs::write(&important, b"do not delete").unwrap();
+    std::fs::write(&numeric, b"also not ours to delete").unwrap();
+    repo.create_token_family(&family("gate-next", "h2", None))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&important).unwrap(),
+        b"do not delete",
+        "foreign-marker stage: pattern-named files must be preserved"
+    );
+    assert_eq!(
+        std::fs::read(&numeric).unwrap(),
+        b"also not ours to delete",
+        "foreign-marker stage: numeric pattern files must be preserved"
+    );
+    assert_eq!(
+        std::fs::read(&owner_path).unwrap(),
+        b"someone-elses-store",
+        "foreign marker itself must be untouched"
+    );
+}
+
+#[tokio::test]
 async fn stage_owner_marker_leaves_foreign_marker_untouched() {
     // Seq 880 protection: a marker naming another store (or garbage) is
     // never overwritten by a save, and unattributable residue still refuses

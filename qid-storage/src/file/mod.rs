@@ -482,10 +482,52 @@ fn stage_owner_marker_legacy_content(expected_owner: &std::ffi::OsStr) -> String
 /// Remove this writer's own abandoned marker-upgrade temp files
 /// (`owner.upgrade-<pid>-<attempt>.tmp`, regular files only) left by
 /// interrupted attempts. Runs under the store lock at marker establishment,
-/// so no live peer writer owns them; the exact protocol name pattern keeps
-/// predecessor data outside this sweep. Best-effort: failures leave the
-/// temp for the next establishment instead of failing the save.
-fn sweep_stale_owner_upgrade_temps(stage_dir: &std::path::Path) {
+/// so no live peer writer owns them, and only when the owner marker proves
+/// this writer's protocol for this store (see the ownership gate inside);
+/// otherwise same-pattern files are unattributable and preserved.
+/// Best-effort: failures leave the temp for the next establishment instead
+/// of failing the save.
+/// Strict temp-name pattern `owner.upgrade-<pid>-<attempt>.tmp` with both
+/// numeric parts all ASCII digits (the only shape this writer creates).
+fn is_owner_upgrade_temp_name(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("owner.upgrade-")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let Some((pid, attempt)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !attempt.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && attempt.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn sweep_stale_owner_upgrade_temps(
+    stage_dir: &std::path::Path,
+    owner_path: &std::path::Path,
+    expected_owner: &std::ffi::OsStr,
+) {
+    // Ownership gate (reviewer seq 893): a filename pattern alone does not
+    // establish that this writer created a file — the stage namespace was
+    // not reserved before the versioned marker, so a pre-existing stage
+    // directory may hold foreign files with colliding names. Sweep only
+    // when the existing marker proves this writer's protocol operated on
+    // this store (versioned or legacy content naming this basename);
+    // with a foreign or absent marker every same-pattern file is
+    // unattributable predecessor data and is preserved.
+    let owned = std::fs::read(owner_path)
+        .map(|bytes| {
+            let trimmed = String::from_utf8_lossy(&bytes);
+            trimmed.trim() == stage_owner_marker_content(expected_owner).trim()
+                || trimmed.trim() == stage_owner_marker_legacy_content(expected_owner).trim()
+        })
+        .unwrap_or(false);
+    if !owned {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(stage_dir) else {
         return;
     };
@@ -494,7 +536,7 @@ fn sweep_stale_owner_upgrade_temps(stage_dir: &std::path::Path) {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !name.starts_with("owner.upgrade-") || !name.ends_with(".tmp") {
+        if !is_owner_upgrade_temp_name(name) {
             continue;
         }
         let path = entry.path();
@@ -513,7 +555,7 @@ fn establish_stage_owner_marker(
     expected_owner: &std::ffi::OsStr,
 ) -> std::io::Result<()> {
     use std::io::Write as _;
-    sweep_stale_owner_upgrade_temps(stage_dir);
+    sweep_stale_owner_upgrade_temps(stage_dir, owner_path, expected_owner);
     match File::create_new(owner_path) {
         Ok(mut marker) => {
             if let Err(e) = marker.write_all(stage_owner_marker_content(expected_owner).as_bytes())

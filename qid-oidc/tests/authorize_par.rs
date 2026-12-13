@@ -3951,7 +3951,10 @@ async fn userinfo_dpop_nonce_challenge_and_retry() {
         .unwrap()
         .to_owned();
     assert!(challenge.contains("DPoP"), "challenge: {challenge}");
-    assert!(challenge.contains("use_dpop_nonce"), "challenge: {challenge}");
+    assert!(
+        challenge.contains("use_dpop_nonce"),
+        "challenge: {challenge}"
+    );
     let nonce = response
         .headers()
         .get("DPoP-Nonce")
@@ -4069,7 +4072,10 @@ async fn userinfo_dpop_nonce_replay_and_unknown_are_rejected() {
         .to_str()
         .unwrap()
         .to_owned();
-    assert!(challenge.contains("use_dpop_nonce"), "challenge: {challenge}");
+    assert!(
+        challenge.contains("use_dpop_nonce"),
+        "challenge: {challenge}"
+    );
     let fresh = replay
         .headers()
         .get("DPoP-Nonce")
@@ -4095,7 +4101,10 @@ async fn userinfo_dpop_nonce_replay_and_unknown_are_rejected() {
         .to_str()
         .unwrap()
         .to_owned();
-    assert!(challenge.contains("use_dpop_nonce"), "challenge: {challenge}");
+    assert!(
+        challenge.contains("use_dpop_nonce"),
+        "challenge: {challenge}"
+    );
     assert!(response.headers().get("DPoP-Nonce").is_some());
     assert!(json_body(response).await.get("sub").is_none());
 }

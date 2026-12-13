@@ -549,7 +549,7 @@ impl AuxiliaryResource for ScimDeviceRecord {
         if let Some(field) = patch_path::qualified_attribute(path, QID_DEVICE_METADATA_SCHEMA) {
             return device_field(self, field, value);
         }
-        if path == QID_DEVICE_METADATA_SCHEMA {
+        if path.eq_ignore_ascii_case(QID_DEVICE_METADATA_SCHEMA) {
             match op {
                 Op::Remove => {
                     for field in DEVICE_METADATA_FIELDS {

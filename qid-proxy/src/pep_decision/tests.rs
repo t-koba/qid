@@ -2814,9 +2814,9 @@ async fn authzen_search_subject_selects_inventory_by_type() {
     }
 }
 
-/// Resource search: the realm's OAuth resource servers (audiences plus
-/// resource indicators) are the candidate universe; the policy permits a
-/// subset for the fixed subject and action.
+/// Resource search: the identifiers declared under the requested type in
+/// `protocols.oauth.authzen_resource_types` are the candidate universe; the
+/// policy permits a subset for the fixed subject and action.
 #[tokio::test]
 async fn authzen_search_resource_returns_permitted_resources_sorted() {
     use qid_core::config::OAuthResourceServerConfig;
@@ -2842,6 +2842,19 @@ async fn authzen_search_resource_returns_permitted_resources_sorted() {
             high_risk: false,
         },
     ];
+    for kind in ["document", "invoice", "resource_server"] {
+        config.realms[0]
+            .protocols
+            .oauth
+            .authzen_resource_types
+            .insert(
+                kind.to_string(),
+                vec![
+                    "api://archive".to_string(),
+                    "https://docs.example/files".to_string(),
+                ],
+            );
+    }
     let fixture = state_with_bundle(
         config,
         serde_json::json!({
@@ -2891,6 +2904,85 @@ async fn authzen_search_resource_returns_permitted_resources_sorted() {
             search_page(&json).is_none(),
             "complete set omits page: {json}"
         );
+    }
+}
+
+/// Resource search enumerates only the requested type: each declared type maps
+/// to its own identifiers, and a type with no mapping returns empty with 200.
+#[tokio::test]
+async fn authzen_search_resource_enumerates_only_requested_type() {
+    let mut config = authzen_route_config();
+    config.realms[0]
+        .protocols
+        .oauth
+        .authzen_resource_types
+        .insert(
+            "document".to_string(),
+            vec!["archive.example".to_string(), "reports.example".to_string()],
+        );
+    config.realms[0]
+        .protocols
+        .oauth
+        .authzen_resource_types
+        .insert("invoice".to_string(), vec!["billing.example".to_string()]);
+    let fixture = state_with_bundle(
+        config,
+        serde_json::json!({"version": "1", "default_decision": "allow", "rules": []}),
+    )
+    .await;
+    let state = fixture.state();
+    let app = boxcar_app(&state);
+    let body = serde_json::json!({
+        "subject": {"type": "user", "id": "alice"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "document"}
+    });
+    let (status, json) =
+        post_search_body_at(app.clone(), &state, "/access/v1/search/resource", &body).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+    let ids: Vec<&str> = search_results(&json)
+        .iter()
+        .map(|entry| {
+            assert_eq!(entry["type"], "document", "{entry}");
+            entry["id"].as_str().expect("string id")
+        })
+        .collect();
+    assert_eq!(ids, vec!["archive.example", "reports.example"], "{json}");
+    assert!(
+        search_page(&json).is_none(),
+        "complete set omits page: {json}"
+    );
+    let body = serde_json::json!({
+        "subject": {"type": "user", "id": "alice"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "invoice"}
+    });
+    let (status, json) =
+        post_search_body_at(app.clone(), &state, "/access/v1/search/resource", &body).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+    let ids: Vec<&str> = search_results(&json)
+        .iter()
+        .map(|entry| {
+            assert_eq!(entry["type"], "invoice", "{entry}");
+            entry["id"].as_str().expect("string id")
+        })
+        .collect();
+    assert_eq!(ids, vec!["billing.example"], "{json}");
+    assert!(
+        search_page(&json).is_none(),
+        "complete set omits page: {json}"
+    );
+    for kind in ["contract", "robot"] {
+        let body = serde_json::json!({
+            "subject": {"type": "user", "id": "alice"},
+            "action": {"name": "document.read"},
+            "resource": {"type": kind}
+        });
+        let (status, json) =
+            post_search_body_at(app.clone(), &state, "/access/v1/search/resource", &body).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{kind}: {json}");
+        assert_eq!(search_results(&json).len(), 0, "{kind}: {json}");
+        assert!(search_page(&json).is_none(), "{kind}: {json}");
     }
 }
 
@@ -2974,6 +3066,17 @@ async fn authzen_search_resource_paginates_with_cursor() {
             high_risk: false,
         },
     ];
+    config.realms[0]
+        .protocols
+        .oauth
+        .authzen_resource_types
+        .insert(
+            "resource_server".to_string(),
+            vec![
+                "api://archive".to_string(),
+                "https://docs.example/files".to_string(),
+            ],
+        );
     let fixture = state_with_bundle(
         config,
         serde_json::json!({

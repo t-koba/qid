@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
@@ -235,6 +235,12 @@ pub struct OAuthProtocolConfig {
     pub tokens: TokenTtlConfig,
     #[serde(default)]
     pub resource_servers: Vec<OAuthResourceServerConfig>,
+    /// Declares, per AuthZEN resource type, the resource identifiers belonging
+    /// to that type for Authorization API 1.0 §8 resource search.
+    /// Only the identifiers listed under the requested type are enumerated;
+    /// a requested type with no entry enumerates empty.
+    #[serde(default)]
+    pub authzen_resource_types: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub cimd_clients: Vec<CimdClientConfig>,
     #[serde(default)]
@@ -262,6 +268,7 @@ impl Default for OAuthProtocolConfig {
             default_scope: default_oauth_scope(),
             tokens: TokenTtlConfig::default(),
             resource_servers: Vec::new(),
+            authzen_resource_types: BTreeMap::new(),
             cimd_clients: Vec::new(),
             cimd_boundary: None,
             require_pushed_authorization_requests: false,
@@ -270,6 +277,30 @@ impl Default for OAuthProtocolConfig {
 }
 
 impl OAuthProtocolConfig {
+    pub(crate) fn validate(&self, realm_id: &str) -> crate::error::QidResult<()> {
+        const PATH: &str = "protocols.oauth.authzen_resource_types";
+        for (resource_type, identifiers) in &self.authzen_resource_types {
+            if resource_type.trim().is_empty() {
+                return Err(crate::error::QidError::Config {
+                    message: format!("realm {realm_id} {PATH}: resource type must not be blank"),
+                });
+            }
+            // An empty identifier list declares an empty set and is allowed,
+            // matching the empty-by-default `resources` list on a resource
+            // server. Duplicates are deduplicated at read time, not rejected.
+            for identifier in identifiers {
+                if identifier.trim().is_empty() {
+                    return Err(crate::error::QidError::Config {
+                        message: format!(
+                            "realm {realm_id} {PATH}[{resource_type}]: resource identifier must not be blank"
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Exact lookup in this validated realm. Never normalize the supplied ID.
     pub fn cimd_client(&self, client_id: &str) -> Option<&CimdClientConfig> {
         self.cimd_clients

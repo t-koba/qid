@@ -1582,7 +1582,7 @@ async fn do_authzen_search_resource<R: Repository>(
             &req.context,
         ),
     )?;
-    let candidates = authzen_resource_candidates(&state.config, &auth.realm_id);
+    let candidates = authzen_resource_candidates(&state.config, &auth.realm_id, &query.r#type);
     let start = pagination.start_index(&candidates);
     let policy_engine = load_policy_engine(state, &auth.realm_id).await?;
     let engine = &policy_engine;
@@ -1696,20 +1696,24 @@ async fn do_authzen_search_action<R: Repository>(
     Ok(AuthZenSearchResponse { results, page })
 }
 
-/// Resource universe for §8 resource search: the realm's configured OAuth
-/// resource servers, each as its audience plus every resource indicator,
-/// sorted and deduplicated. Policy rules discriminate
-/// resources only by host string, so any string evaluates; this inventory is
-/// the deployment's declared resource set. The servers carry no intrinsic
-/// per-server type, so callers must query the canonical `resource_server`
-/// type; the candidates below are that kind.
-fn authzen_resource_candidates(config: &QidConfig, realm_id: &str) -> Vec<String> {
+/// Resource universe for §8 resource search: the identifiers declared under
+/// the requested type in the realm's `protocols.oauth.authzen_resource_types`
+/// mapping, sorted and deduplicated. A requested type with no mapping entry
+/// enumerates empty rather than relabeling another type's identifiers.
+fn authzen_resource_candidates(
+    config: &QidConfig,
+    realm_id: &str,
+    requested_type: &str,
+) -> Vec<String> {
     let mut candidates = Vec::new();
-    if let Some(realm) = config.realms.iter().find(|realm| realm.id == realm_id) {
-        for server in &realm.protocols.oauth.resource_servers {
-            candidates.push(server.audience.clone());
-            candidates.extend(server.resources.iter().cloned());
-        }
+    if let Some(realm) = config.realms.iter().find(|realm| realm.id == realm_id)
+        && let Some(identifiers) = realm
+            .protocols
+            .oauth
+            .authzen_resource_types
+            .get(requested_type)
+    {
+        candidates.extend(identifiers.iter().cloned());
     }
     candidates.sort();
     candidates.dedup();

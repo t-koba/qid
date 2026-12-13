@@ -889,6 +889,30 @@ registration fallback or unpinned fetch. Operators still control egress and
 DNS trust for the admitted suffixes. Absent `cimd_boundary` keeps the default
 denial; no implicit scopes are supplied.
 
+### AuthZEN resource search types
+
+`realms[].protocols.oauth.authzen_resource_types` declares, per AuthZEN
+resource type, the resource identifiers belonging to that type for
+Authorization API 1.0 §8 resource search. It defaults to an empty map: with
+no entry for the requested type, resource search returns empty. Each key is
+a resource type (blank keys are rejected); each value lists the identifiers
+enumerated for that type when the policy permits them (blank identifiers are
+rejected, an empty list declares an empty set, and duplicates are
+deduplicated at read time). Identifiers need not repeat
+`protocols.oauth.resource_servers` entries: that list governs OAuth audience
+and indicator issuance, while this mapping governs which identifiers a
+resource-search type enumerates.
+
+```yaml
+realms:
+  - id: corp
+    protocols:
+      oauth:
+        authzen_resource_types:
+          document: [reports.example, archive.example]
+          invoice: [billing.example]
+```
+
 ### OAuth introspection signing
 
 `realms[].protocols.oauth.introspection.jwt_response` enables the existing

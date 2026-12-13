@@ -1807,6 +1807,7 @@ impl RealmConfig {
             });
         }
         self.validate_iga_access_request()?;
+        self.protocols.oauth.validate(&self.id)?;
         let mut seen_resource_server_audiences = std::collections::HashSet::new();
         let mut seen_resource_indicators = std::collections::HashSet::new();
         for resource_server in &self.protocols.oauth.resource_servers {

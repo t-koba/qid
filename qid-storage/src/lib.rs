@@ -98,15 +98,36 @@ impl AnyRepository {
             // Validate every SQLite `mode` value before any filesystem
             // effect: an unknown value (e.g. `mode=typo`) is a configuration
             // error even when a valid pair is also present, mirroring the
-            // driver's rejection. A memory-target URL (raw `:memory:`
-            // filename or ANY `mode=memory` pair, mirroring the driver's
-            // cumulative flags where `memory` is never cleared) needs no
-            // on-disk file, so it skips the existence requirement below.
+            // driver's rejection. Validation runs before the memory-target
+            // check, so `mode=memory&mode=typo` still fails as an unknown
+            // value rather than as an unsupported target.
             let effective_mode =
                 crate::sql::sqlite_effective_mode(url_or_path).map_err(|err| QidError::Config {
                     message: format!("invalid SQLite storage URL: {err}"),
                 })?;
-            let memory_mode = effective_mode.as_deref() == Some("memory");
+            // Fail closed on memory targets (raw `:memory:` filename or ANY
+            // `mode=memory` pair, mirroring the driver's cumulative flags
+            // where `memory` is never cleared): this stack's SQLite accepts
+            // writes on a shared-cache in-memory database despite `mode=ro`
+            // (pinned by
+            // `memory_readonly_flag_does_not_block_writes_on_this_stack`), so
+            // no read-only open can serve them. Reject here — before the
+            // existence precheck, so the user-facing error is the unsupported
+            // target rather than a misleading missing-file error — and
+            // `SqlRepository::connect_read_only` rejects them again at the
+            // rewrite boundary, so no path can bypass this check. The memory
+            // existence skip from seq 931 is moot (memory can no longer reach
+            // the file check) and is intentionally not kept as a separate
+            // branch. Note `sqlite_path_from_url` still decodes `file:`-URI
+            // filenames (e.g. `sqlite:file:name?...`) to a literal
+            // `file:name` path; that quirk is out of scope and unchanged —
+            // memory URLs never reach it now.
+            if effective_mode.as_deref() == Some("memory") {
+                return Err(QidError::Config {
+                    message: "in-memory SQLite targets are unsupported for read-only connect; use a file-backed database"
+                        .to_string(),
+                });
+            }
             // Strict filename decoding rejects undecodable escapes (e.g.
             // `%FF`) as a configuration error before opening anything, with
             // no filesystem side effect.
@@ -114,8 +135,7 @@ impl AnyRepository {
                 crate::sql::sqlite_path_from_url(url_or_path).map_err(|err| QidError::Config {
                     message: format!("invalid SQLite storage URL: {err}"),
                 })?;
-            if !memory_mode
-                && let Some(path) = path_opt
+            if let Some(path) = path_opt
                 && !std::path::Path::new(&path).exists()
             {
                 return Err(QidError::Config {

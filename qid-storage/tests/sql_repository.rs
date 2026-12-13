@@ -5646,25 +5646,34 @@ async fn mutating_connect_honors_non_creating_sqlite_modes() {
     );
 }
 #[tokio::test]
-async fn read_only_connect_preserves_cumulative_memory_target() {
+async fn read_only_connect_rejects_cumulative_memory_target() {
     // Cumulative flags: ANY `mode=memory` pair keeps the URL in-memory even
-    // with a later `mode=rw` (the driver never clears `in_memory`), so the
-    // read-only rewrite must emit `mode=memory` (not `mode=ro` onto a
-    // same-named DISK file) and the existence precheck must skip the disk
-    // file. Mirrors the `mode=memory` case above with `&mode=rw` appended.
+    // with a later `mode=rw` (the driver never clears `in_memory`). Branch A
+    // fails closed on every such target (see
+    // `memory_readonly_flag_does_not_block_writes_on_this_stack`): neither
+    // the `SqlRepository` rewrite boundary nor the `AnyRepository` precheck
+    // opens it, and no disk file is created.
+    use qid_core::error::QidError;
     let dir = tempfile::tempdir().unwrap();
     let memory_path = dir.path().join("memory-rw.db");
     let url = format!("sqlite:{}?mode=memory&mode=rw", memory_path.display());
-    qid_storage::SqlRepository::connect_read_only(&url)
-        .await
-        .expect("mode=memory&mode=rw read-only connect must succeed in memory");
+    let err = match qid_storage::SqlRepository::connect_read_only(&url).await {
+        Ok(_) => panic!("mode=memory&mode=rw read-only connect must fail closed"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("in-memory"),
+        "memory rejection must name the unsupported target, got: {err}"
+    );
     assert!(
         !memory_path.exists(),
         "mode=memory&mode=rw must not create a disk file"
     );
-    qid_storage::AnyRepository::connect_read_only(&url)
-        .await
-        .expect("AnyRepository read-only connect must skip the disk existence check");
+    match qid_storage::AnyRepository::connect_read_only(&url).await {
+        Ok(_) => panic!("AnyRepository read-only connect must fail closed on memory target"),
+        Err(QidError::Config { .. }) => {}
+        Err(err) => panic!("memory target must be a config error, got: {err:?}"),
+    }
     assert!(
         !memory_path.exists(),
         "mode=memory&mode=rw must not create a disk file via AnyRepository"
@@ -6082,39 +6091,70 @@ async fn connects_reject_invalid_utf8_escapes_without_side_effects() {
 }
 
 #[tokio::test]
-async fn read_only_connect_accepts_memory_database() {
-    // Reviewer seq 927: `sqlite::memory:` must not panic the read-only
-    // rewrite; the driver accepts `mode=ro` on an in-memory open.
+async fn read_only_connect_rejects_memory_database() {
+    // Reviewer seq 927/934 (Branch A: fail closed): `sqlite::memory:` must
+    // not panic the read-only rewrite, and must not open either — this
+    // stack's SQLite does not block writes on in-memory databases despite
+    // `mode=ro` (pinned by
+    // `memory_readonly_flag_does_not_block_writes_on_this_stack`), so the
+    // fail-closed configuration error is the read-only promise kept.
+    use qid_core::error::QidError;
     use qid_storage::AnyRepository;
-    AnyRepository::connect_read_only("sqlite::memory:")
-        .await
-        .expect("read-only :memory: connect must succeed without panic");
+    match AnyRepository::connect_read_only("sqlite::memory:").await {
+        Ok(_) => panic!("read-only :memory: connect must fail closed"),
+        Err(QidError::Config { message }) => assert!(
+            message.contains("in-memory"),
+            "memory rejection must name the unsupported target, got: {message}"
+        ),
+        Err(err) => panic!(":memory: must be a config error, got: {err:?}"),
+    }
+    // The direct `SqlRepository` boundary rejects it too, likewise without
+    // panic and before connecting.
+    let err = match qid_storage::SqlRepository::connect_read_only("sqlite::memory:").await {
+        Ok(_) => panic!("SqlRepository read-only :memory: connect must fail closed"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("in-memory"),
+        "memory rejection must name the unsupported target, got: {err}"
+    );
 }
 
 #[tokio::test]
-async fn read_only_connect_preserves_named_memory_database() {
-    // Reviewer seq 931: `mode=memory` with a filename addresses a named
-    // shared in-memory database. The read-only connect must keep that
-    // target (not force `mode=ro` onto the same-named disk path): it
-    // succeeds with no file on disk, even when the name resembles a path.
+async fn read_only_connect_rejects_named_memory_database() {
+    // Reviewer seq 931/934 (Branch A: fail closed): `mode=memory` with a
+    // filename addresses a named shared in-memory database. The read-only
+    // connect must reject it (not force `mode=ro` onto the same-named disk
+    // path and not emit a writable `mode=memory&mode=ro` open): it fails
+    // with a config error and no file on disk, even when the name resembles
+    // a path.
+    use qid_core::error::QidError;
     use qid_storage::AnyRepository;
     let dir = tempfile::tempdir().expect("create named-memory fixture dir");
     let named = dir.path().join("named.db");
     let url = format!("sqlite:{}?mode=memory&cache=shared", named.display());
-    AnyRepository::connect_read_only(&url)
-        .await
-        .expect("read-only named-memory connect must succeed");
+    match AnyRepository::connect_read_only(&url).await {
+        Ok(_) => panic!("read-only named-memory connect must fail closed"),
+        Err(QidError::Config { message }) => assert!(
+            message.contains("in-memory"),
+            "memory rejection must name the unsupported target, got: {message}"
+        ),
+        Err(err) => panic!("named-memory must be a config error, got: {err:?}"),
+    }
     assert!(
         !named.exists(),
         "read-only named-memory connect must not create {named:?}"
     );
 
-    // Same shape without `cache=shared`: still in-memory, still no file.
+    // Same shape without `cache=shared`: still a memory target, still
+    // rejected, still no file.
     let default_cache = dir.path().join("plain.db");
     let url = format!("sqlite:{}?mode=memory", default_cache.display());
-    AnyRepository::connect_read_only(&url)
-        .await
-        .expect("read-only mode=memory connect must succeed");
+    match AnyRepository::connect_read_only(&url).await {
+        Ok(_) => panic!("read-only mode=memory connect must fail closed"),
+        Err(QidError::Config { .. }) => {}
+        Err(err) => panic!("mode=memory must be a config error, got: {err:?}"),
+    }
     assert!(
         !default_cache.exists(),
         "read-only mode=memory connect must not create {default_cache:?}"
@@ -6122,11 +6162,14 @@ async fn read_only_connect_preserves_named_memory_database() {
 }
 
 #[tokio::test]
-async fn read_only_connect_does_not_open_disk_file_for_named_memory() {
-    // Reviewer seq 931: with a same-named disk file pre-seeded with a
-    // marker realm, the read-only `mode=memory` connect must still open the
-    // (empty) in-memory database — the marker table is absent — and must
-    // leave the disk file and its marker readable afterwards.
+async fn read_only_connect_rejects_memory_target_leaving_disk_file_intact() {
+    // Reviewer seq 931/934 (Branch A: fail closed): with a same-named disk
+    // file pre-seeded with a marker realm, the read-only `mode=memory`
+    // connect must fail closed BEFORE opening anything — the disk file stays
+    // byte-identical and still serves the marker through a read-only disk
+    // open afterwards. The rejection happens before connect, so the writer
+    // seeding is untouched by construction.
+    use qid_core::error::QidError;
     use qid_storage::AnyRepository;
     let dir = tempfile::tempdir().expect("create memory-disk fixture dir");
     let named = dir.path().join("named.db");
@@ -6149,20 +6192,24 @@ async fn read_only_connect_does_not_open_disk_file_for_named_memory() {
     seeded.close().await;
     let disk_snapshot = std::fs::read(&named).expect("snapshot disk file");
 
-    // The read-only memory connect succeeds but sees an empty database:
-    // the seeded marker table is absent, proving the disk file was not
-    // opened.
+    // The read-only memory connect fails closed without opening anything.
     let memory_url = format!("sqlite:{}?mode=memory&cache=shared", named.display());
-    let memory = AnyRepository::connect_read_only(&memory_url)
-        .await
-        .expect("read-only named-memory connect must succeed");
-    let err = match memory.list_realms().await {
-        Ok(_) => panic!("named-memory open must not see the disk marker realm"),
+    match AnyRepository::connect_read_only(&memory_url).await {
+        Ok(_) => panic!("read-only named-memory connect must fail closed"),
+        Err(QidError::Config { message }) => assert!(
+            message.contains("in-memory"),
+            "memory rejection must name the unsupported target, got: {message}"
+        ),
+        Err(err) => panic!("named-memory must be a config error, got: {err:?}"),
+    }
+    // So does the direct `SqlRepository` boundary, likewise before connect.
+    let err = match qid_storage::SqlRepository::connect_read_only(&memory_url).await {
+        Ok(_) => panic!("SqlRepository read-only named-memory connect must fail closed"),
         Err(err) => err,
     };
     assert!(
-        err.to_string().contains("no such table"),
-        "unexpected error, disk file may have been opened: {err}"
+        err.to_string().contains("in-memory"),
+        "memory rejection must name the unsupported target, got: {err}"
     );
 
     // The disk file is byte-identical and still serves the marker through
@@ -6170,7 +6217,7 @@ async fn read_only_connect_does_not_open_disk_file_for_named_memory() {
     assert_eq!(
         std::fs::read(&named).expect("re-read disk file"),
         disk_snapshot,
-        "named-memory connect must not mutate the same-named disk file"
+        "rejected memory connect must not mutate the same-named disk file"
     );
     let disk_ro = AnyRepository::connect_read_only(&disk_url)
         .await
@@ -6182,6 +6229,227 @@ async fn read_only_connect_does_not_open_disk_file_for_named_memory() {
             .expect("read marker failed"),
         Some("https://memory-disk.example.com".to_string())
     );
+}
+
+#[tokio::test]
+async fn memory_readonly_flag_does_not_block_writes_on_this_stack() {
+    // Step-1 evidence for reviewer seq 934, kept as the durable regression:
+    // using raw sqlx, open TWO handles to the same shared-cache in-memory
+    // database via the `file:` URI form — the writer as
+    // `sqlite:file:{name}?mode=memory&cache=shared` and a second handle with
+    // `mode=memory&mode=ro` added — and insert via the second handle. On
+    // this stack (sqlx-sqlite 0.9.1 / this SQLite build) the second-handle
+    // write SUCCEEDS: `mode=ro` does not engine-block writes on the shared
+    // in-memory database (unlike disk databases, where the same flag fails
+    // with `attempt to write a readonly database`). That is why the
+    // read-only path fails closed on memory targets instead of emitting
+    // `mode=memory&mode=ro`.
+    //
+    // Only `file:` URIs share a `mode=memory` database across connections:
+    // sqlx hands the post-`sqlite:` database string to SQLite verbatim as
+    // the filename, and with a plain path (`sqlite:{dir}/live.db?...`) every
+    // pooled connection opens a private in-memory database. The `file:` name
+    // is unique per test run so parallel tests never share a database. Both
+    // pools stay open for the whole test so the shared database outlives
+    // each handle.
+    let name = format!(
+        "seq934_pin_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock before epoch")
+            .as_nanos()
+    );
+    let writer_url = format!("sqlite:file:{name}?mode=memory&cache=shared");
+    let ro_url = format!("sqlite:file:{name}?mode=memory&mode=ro&cache=shared");
+    let writer = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&writer_url)
+        .await
+        .expect("shared-memory writer connect failed");
+    sqlx::query("CREATE TABLE t (x TEXT PRIMARY KEY)")
+        .execute(&writer)
+        .await
+        .expect("create table via writer failed");
+    sqlx::query("INSERT INTO t (x) VALUES ('seed')")
+        .execute(&writer)
+        .await
+        .expect("seed via writer failed");
+
+    // The `mode=ro` second handle joins the SAME database: it sees the seed.
+    let read_only = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&ro_url)
+        .await
+        .expect("shared-memory mode=ro connect failed");
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT x FROM t ORDER BY x")
+        .fetch_all(&read_only)
+        .await
+        .expect("read seed via mode=ro handle failed");
+    assert_eq!(rows, vec![("seed".to_string(),)]);
+
+    // ... but the engine does NOT block its writes: the insert succeeds and
+    // is visible to the writer. A read-only path that emitted this URL would
+    // hand back a writable repository, hence the fail-closed rejection.
+    let affected = sqlx::query("INSERT INTO t (x) VALUES ('via_ro')")
+        .execute(&read_only)
+        .await
+        .expect("write via mode=ro handle must succeed on this stack (the engine limitation)")
+        .rows_affected();
+    assert_eq!(affected, 1);
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT x FROM t ORDER BY x")
+        .fetch_all(&writer)
+        .await
+        .expect("re-read via writer failed");
+    assert_eq!(rows, vec![("seed".to_string(),), ("via_ro".to_string(),)]);
+    writer.close().await;
+    read_only.close().await;
+}
+
+#[tokio::test]
+async fn read_only_connect_rejects_shared_memory_leaving_writer_intact() {
+    // Reviewer seq 934 (Branch A: fail closed): with a live writer holding
+    // the shared-cache in-memory database open (seeded with a marker realm),
+    // the read-only connect must fail closed BEFORE opening anything — both
+    // through `SqlRepository` and `AnyRepository` — with a config error
+    // naming the unsupported target. No disk file materializes, and the
+    // writer's marker still reads afterwards (the rejection never touched
+    // the shared database).
+    use qid_core::error::QidError;
+    use qid_storage::AnyRepository;
+    let dir = tempfile::tempdir().expect("create shared-memory fixture dir");
+    let live = dir.path().join("live.db");
+    // `file:` URI form: only `file:` URIs share a `mode=memory` database
+    // across connections (see the regression above); a plain path would give
+    // every pooled connection a private database.
+    let url = format!("sqlite:file:{}?mode=memory&cache=shared", live.display());
+
+    // The writer holds the shared in-memory database open; migration and
+    // seeding run through the ordinary mutating connect.
+    let writer = SqlRepository::connect(&url)
+        .await
+        .expect("writer connect failed");
+    writer.migrate().await.expect("writer migrate failed");
+    writer
+        .create_realm(
+            &TenantId::from("tenant-shared-memory"),
+            &RealmId::from("realm-shared-memory"),
+            "https://shared-memory.example.com",
+            None,
+        )
+        .await
+        .expect("seed realm failed");
+
+    // Both read-only boundaries fail closed before opening anything.
+    let err = match qid_storage::SqlRepository::connect_read_only(&url).await {
+        Ok(_) => panic!("SqlRepository read-only shared-memory connect must fail closed"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("in-memory"),
+        "memory rejection must name the unsupported target, got: {err}"
+    );
+    match AnyRepository::connect_read_only(&url).await {
+        Ok(_) => panic!("AnyRepository read-only shared-memory connect must fail closed"),
+        Err(QidError::Config { message }) => assert!(
+            message.contains("in-memory"),
+            "memory rejection must name the unsupported target, got: {message}"
+        ),
+        Err(err) => panic!("shared-memory must be a config error, got: {err:?}"),
+    }
+
+    // Neither handle materializes the filename on disk, and the writer's
+    // marker is intact (the failed opens never touched the shared database).
+    assert!(
+        !live.exists(),
+        "shared-memory handles must not create {live:?}"
+    );
+    assert_eq!(
+        writer
+            .get_realm_issuer(&RealmId::from("realm-shared-memory"))
+            .await
+            .expect("re-read marker failed"),
+        Some("https://shared-memory.example.com".to_string())
+    );
+    writer.close().await;
+}
+
+#[tokio::test]
+async fn read_only_connect_rejects_engine_writes() {
+    // `connect_read_only` promises no engine writes: a mutating call
+    // through the read-only handle fails with a readonly-class error and
+    // leaves the store unchanged (read back via a fresh writer). This
+    // covers file-backed stores, where the engine enforces `SQLITE_OPEN_
+    // READONLY`. (Shared in-memory databases are not covered here: this
+    // build's SQLite does not block writes there despite `mode=ro` — pinned
+    // by `memory_readonly_flag_does_not_block_writes_on_this_stack` — so
+    // memory targets are rejected as unsupported instead.)
+    use qid_storage::AnyRepository;
+    let dir = tempfile::tempdir().expect("create read-only-write fixture dir");
+    let db_path = dir.path().join("store.db");
+    let url = format!("sqlite:{}?mode=rwc", db_path.display());
+    let seeded = SqlRepository::connect(&url)
+        .await
+        .expect("seed connect failed");
+    seeded.migrate().await.expect("seed migrate failed");
+    seeded
+        .create_realm(
+            &TenantId::from("tenant-read-only-write"),
+            &RealmId::from("realm-read-only-write"),
+            "https://read-only-write.example.com",
+            None,
+        )
+        .await
+        .expect("seed realm failed");
+    seeded.close().await;
+
+    let read_only = AnyRepository::connect_read_only(&url)
+        .await
+        .expect("read-only connect failed");
+    assert_eq!(
+        read_only
+            .get_realm_issuer(&RealmId::from("realm-read-only-write"))
+            .await
+            .expect("read marker failed"),
+        Some("https://read-only-write.example.com".to_string())
+    );
+    let err = match read_only
+        .create_realm(
+            &TenantId::from("tenant-read-only-write"),
+            &RealmId::from("realm-read-only-write-attempt"),
+            "https://read-only-write-attempt.example.com",
+            None,
+        )
+        .await
+    {
+        Ok(()) => panic!("write through the read-only handle must fail"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().to_lowercase().contains("readonly"),
+        "read-only write must fail with a readonly error, got: {err}"
+    );
+
+    // The rejected write left no trace: the marker still reads and the
+    // attempted realm is absent through a fresh writer.
+    let writer = SqlRepository::connect(&url)
+        .await
+        .expect("reconnect failed");
+    assert_eq!(
+        writer
+            .get_realm_issuer(&RealmId::from("realm-read-only-write"))
+            .await
+            .expect("re-read marker failed"),
+        Some("https://read-only-write.example.com".to_string())
+    );
+    assert_eq!(
+        writer
+            .get_realm_issuer(&RealmId::from("realm-read-only-write-attempt"))
+            .await
+            .expect("re-read attempted realm failed"),
+        None
+    );
+    writer.close().await;
 }
 
 #[tokio::test]
@@ -6214,5 +6482,19 @@ async fn read_only_connect_rejects_unknown_mode_values_as_config() {
             Err(QidError::Config { .. }) => {}
             Err(err) => panic!("{query} must be a config error, got: {err:?}"),
         }
+    }
+
+    // Validation still runs first on memory URLs: `mode=memory&mode=typo`
+    // fails as an unknown value (the driver's rejection), not as an
+    // unsupported target — both are config errors, so the message must name
+    // the unknown value.
+    let url = format!("sqlite:{}?mode=memory&mode=typo", db_path.display());
+    match AnyRepository::connect_read_only(&url).await {
+        Ok(_) => panic!("mode=memory&mode=typo must be rejected"),
+        Err(QidError::Config { message }) => assert!(
+            message.contains("unknown value"),
+            "validation must run before the memory-target check, got: {message}"
+        ),
+        Err(err) => panic!("mode=memory&mode=typo must be a config error, got: {err:?}"),
     }
 }

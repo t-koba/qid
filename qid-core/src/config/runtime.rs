@@ -445,7 +445,7 @@ impl ServerConfig {
         })?;
         self.cors.validate()?;
         self.http_message_signatures.validate()?;
-        self.paths.validate()?;
+        self.paths.validate(&self.public_base_url)?;
         self.quic.validate()?;
         if let Some(tls) = &self.tls {
             tls.validate()?;
@@ -890,8 +890,42 @@ impl Default for ServerPaths {
     }
 }
 
+/// Identifier path for Authorization API 1.0 §9.2 discovery routing: the
+/// path component of the configured PDP identifier
+/// (`server.public_base_url`). A root identifier yields `""`;
+/// `https://example.com/tenant` yields `"/tenant"`. Shared with
+/// `qid-proxy::pep_decision::pep_decision_routes`, which mounts the computed
+/// discovery route; keep the derivation identical here so validation rejects
+/// every collision the router would panic on.
+pub fn authzen_identifier_path(public_base_url: &str) -> String {
+    let after_scheme = match public_base_url.find("://") {
+        Some(idx) => &public_base_url[idx + 3..],
+        None => match public_base_url.find('/') {
+            Some(slash) => return public_base_url[slash..].trim_end_matches('/').to_string(),
+            None => return String::new(),
+        },
+    };
+    match after_scheme.find('/') {
+        Some(slash) => after_scheme[slash..].trim_end_matches('/').to_string(),
+        None => String::new(),
+    }
+}
+
 impl ServerPaths {
-    fn validate(&self) -> QidResult<()> {
+    /// Computed AuthZEN discovery route mounted by
+    /// `qid-proxy::pep_decision::pep_decision_routes`: the trimmed
+    /// `well_known_authzen_configuration` base plus
+    /// [`authzen_identifier_path`]. Shares the exact derivation the router
+    /// uses so validation and routing cannot drift.
+    pub fn authzen_discovery_route(&self, public_base_url: &str) -> String {
+        format!(
+            "{}{}",
+            self.well_known_authzen_configuration.trim_end_matches('/'),
+            authzen_identifier_path(public_base_url)
+        )
+    }
+
+    fn validate(&self, public_base_url: &str) -> QidResult<()> {
         let mut seen = std::collections::HashSet::new();
         let paths: Vec<(&str, &str)> = vec![
             ("health", self.health.as_str()),
@@ -1021,6 +1055,33 @@ impl ServerPaths {
                             "server.paths.{name} collides with server.paths.well_known_authzen_configuration: trimmed route '{effective}' collision with '{value}'"
                         ),
                     });
+                }
+            }
+            // The router mounts the computed discovery route (trimmed base
+            // plus the identifier path derived from `public_base_url`) and
+            // its trailing-slash form, using the shared
+            // `authzen_discovery_route` derivation. A non-root identifier
+            // moves the mounted route off the bare base, so collisions there
+            // are invisible to the trimmed-base check above and must be
+            // rejected here with the same exact-match normalization (other
+            // values compare untrimmed against the discovery route and its
+            // slash form). When the identifier is root, discovery equals the
+            // trimmed base already checked above, so there is nothing more
+            // to compare.
+            let discovery = self.authzen_discovery_route(public_base_url);
+            if discovery != effective {
+                let discovery_slash = format!("{discovery}/");
+                for (name, value) in &paths {
+                    if *name == "well_known_authzen_configuration" {
+                        continue;
+                    }
+                    if *value == discovery || *value == discovery_slash {
+                        return Err(QidError::Config {
+                            message: format!(
+                                "server.paths.{name} collides with server.paths.well_known_authzen_configuration: computed discovery route '{discovery}' collision with '{value}'"
+                            ),
+                        });
+                    }
                 }
             }
         }

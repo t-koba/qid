@@ -65,10 +65,9 @@ pub fn pep_decision_routes<R: Repository>(
     // and its trailing-slash form exactly once. An empty trimmed base is
     // rejected by config validation, so nothing is mounted for it here.
     if !authzen_configuration_base.is_empty() {
-        let discovery = format!(
-            "{authzen_configuration_base}{}",
-            authzen_identifier_path(public_base_url)
-        );
+        // Computed discovery route shares the `ServerPaths::authzen_discovery_route`
+        // derivation validated in qid-core, so validation and routing cannot drift.
+        let discovery = paths.authzen_discovery_route(public_base_url);
         let slash_form = format!("{discovery}/");
         router = router.route(&discovery, get(authzen_configuration));
         if slash_form != discovery {
@@ -76,23 +75,6 @@ pub fn pep_decision_routes<R: Repository>(
         }
     }
     router
-}
-
-/// Identifier path for §9.2 discovery routing: the path component of the
-/// configured PDP identifier (`server.public_base_url`). A root identifier
-/// yields `""`; `https://example.com/tenant` yields `"/tenant"`.
-fn authzen_identifier_path(public_base_url: &str) -> String {
-    let after_scheme = match public_base_url.find("://") {
-        Some(idx) => &public_base_url[idx + 3..],
-        None => match public_base_url.find('/') {
-            Some(slash) => return public_base_url[slash..].trim_end_matches('/').to_string(),
-            None => return String::new(),
-        },
-    };
-    match after_scheme.find('/') {
-        Some(slash) => after_scheme[slash..].trim_end_matches('/').to_string(),
-        None => String::new(),
-    }
 }
 
 /// Authorization API 1.0 §9 PDP metadata. The document describes the PDP

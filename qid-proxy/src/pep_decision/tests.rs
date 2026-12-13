@@ -91,7 +91,7 @@ fn request() -> PepDecisionRequest {
 
 fn authzen_request() -> AuthZenEvaluationRequest {
     AuthZenEvaluationRequest {
-        subject: AuthZenEntity {
+        subject: Some(AuthZenEntity {
             r#type: "user".to_string(),
             id: "alice@example.com".to_string(),
             properties: HashMap::from([
@@ -101,20 +101,22 @@ fn authzen_request() -> AuthZenEvaluationRequest {
                 ),
                 ("acr".to_string(), serde_json::json!("phr")),
             ]),
-        },
-        action: AuthZenAction {
+        }),
+        action: Some(AuthZenAction {
             name: "document.read".to_string(),
             properties: HashMap::new(),
-        },
-        resource: AuthZenEntity {
+        }),
+        resource: Some(AuthZenEntity {
             r#type: "document".to_string(),
             id: "finance.example.com".to_string(),
             properties: HashMap::from([(
                 "host".to_string(),
                 serde_json::json!("finance.example.com"),
             )]),
-        },
+        }),
         context: HashMap::from([("risk_score".to_string(), serde_json::json!(10))]),
+        evaluations: None,
+        options: None,
     }
 }
 
@@ -240,7 +242,7 @@ fn authzen_request_ignores_unknown_fields_for_forward_compat() {
     });
     let req: AuthZenEvaluationRequest =
         serde_json::from_value(json).expect("AuthZEN receivers must ignore unknown fields");
-    assert_eq!(req.action.name, "document.read");
+    assert_eq!(req.action.expect("action").name, "document.read");
 }
 
 #[test]
@@ -255,7 +257,7 @@ fn authzen_request_maps_to_policy_context() {
     assert_eq!(ctx.risk_score, Some(10));
 
     let mut invalid = authzen_request();
-    invalid.action.name = " ".to_string();
+    invalid.action.as_mut().expect("action").name = " ".to_string();
     let err = authzen_policy_context(&invalid).unwrap_err();
     assert!(err.message().contains("action.name"));
 }
@@ -804,6 +806,34 @@ fn cache_ttl_test_config(cache: Option<(u64, u64)>) -> QidConfig {
 }
 
 async fn cache_ttl_state(config: QidConfig, default_decision: &str) -> StateFixture {
+    state_with_bundle(
+        config,
+        serde_json::json!({
+            "version": "1",
+            "default_decision": default_decision,
+            "rules": []
+        }),
+    )
+    .await
+}
+
+/// Default-allow bundle with a forbid rule on `document.deny`, so one boxcar
+/// can cover both outcomes without a parallel harness.
+async fn allow_deny_boxcar_state() -> StateFixture {
+    state_with_bundle(
+        authzen_route_config(),
+        serde_json::json!({
+            "version": "1",
+            "default_decision": "allow",
+            "rules": [
+                {"name": "deny-sensitive", "type": "forbid", "action": "document.deny"}
+            ]
+        }),
+    )
+    .await
+}
+
+async fn state_with_bundle(config: QidConfig, compiled_json: serde_json::Value) -> StateFixture {
     let store = temp_file_repository().await;
     store
         .repo
@@ -812,11 +842,7 @@ async fn cache_ttl_state(config: QidConfig, default_decision: &str) -> StateFixt
             realm_id: "test".to_string(),
             name: "bundle-test".to_string(),
             source_hash: "sha256:test".to_string(),
-            compiled_json: serde_json::json!({
-                "version": "1",
-                "default_decision": default_decision,
-                "rules": []
-            }),
+            compiled_json,
             version: 1,
             active: true,
         })
@@ -1381,15 +1407,24 @@ fn authzen_content_type_rejects_duplicate_and_non_utf8_fields() {
 }
 
 #[test]
-fn authzen_request_rejects_missing_or_mistyped_required_fields() {
-    let mut missing = serde_json::json!({
+fn authzen_request_parses_boxcar_defaults_but_rejects_mistyped_fields() {
+    // §7: absent top-level subject/action/resource parse as boxcar defaults
+    // inherited by `evaluations` items; single-mode evaluation rejects them
+    // at the handler instead of the extractor.
+    let missing = serde_json::json!({
         "subject": { "type": "user", "id": "alice@example.com" },
         "action": { "name": "read" }
     });
-    assert!(serde_json::from_value::<AuthZenEvaluationRequest>(missing.clone()).is_err());
+    let req: AuthZenEvaluationRequest =
+        serde_json::from_value(missing).expect("absent resource parses as a boxcar default");
+    assert!(req.resource.is_none());
 
-    missing["resource"] = serde_json::json!("document");
-    assert!(serde_json::from_value::<AuthZenEvaluationRequest>(missing).is_err());
+    let mistyped_resource = serde_json::json!({
+        "subject": { "type": "user", "id": "alice@example.com" },
+        "action": { "name": "read" },
+        "resource": "document"
+    });
+    assert!(serde_json::from_value::<AuthZenEvaluationRequest>(mistyped_resource).is_err());
 
     let mut mistyped = serde_json::json!({
         "subject": { "type": "user", "id": "alice@example.com" },
@@ -1660,4 +1695,259 @@ async fn authzen_evaluation_returns_the_same_decision_for_repeated_authenticated
         decisions.push(json["decision"].clone());
     }
     assert_eq!(decisions[0], decisions[1]);
+}
+
+/// Build the AuthZEN app for boxcar tests: the shared request-ID layer plus
+/// the PEP decision routes, mirroring the single-evaluation tests.
+fn boxcar_app(state: &Arc<SharedState<qid_storage::FileRepository>>) -> axum::Router {
+    pep_decision_routes(&state.config.server.paths)
+        .layer(axum::middleware::from_fn(
+            qid_http::middleware::request_id_layer,
+        ))
+        .with_state(state.clone())
+}
+
+/// POST one AuthZEN body with a fresh adapter credential (registration
+/// tokens carry replay protection, so every request signs a new one) and
+/// return the status plus the parsed JSON body.
+async fn post_authzen_body(
+    app: axum::Router,
+    state: &SharedState<qid_storage::FileRepository>,
+    body: &serde_json::Value,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use axum::{
+        body::Body,
+        http::{Request, header::AUTHORIZATION, header::CONTENT_TYPE},
+    };
+    use tower::ServiceExt;
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/access/v1/evaluation")
+        .header(CONTENT_TYPE, "application/json")
+        .header("x-request-id", "req.authzen-boxcar")
+        .header(
+            AUTHORIZATION,
+            format!("Bearer {}", pep_adapter_token(state)),
+        )
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 65_536).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    (status, json)
+}
+
+fn assert_evaluation_identity(eval: &serde_json::Value) {
+    for field in ["decision_id", "policy_id", "reason"] {
+        let value = eval["context"][field]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected {field} to be a string: {eval}"));
+        assert!(
+            !value.is_empty(),
+            "expected {field} to be non-empty: {eval}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn authzen_boxcar_execute_all_applies_defaults_and_overrides() {
+    use axum::http::StatusCode;
+
+    let fixture = allow_deny_boxcar_state().await;
+    let state = fixture.state();
+    let body = serde_json::json!({
+        "subject": {"type": "user", "id": "alice@example.com"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "document", "id": "doc-1"},
+        "options": {"future_option": true},
+        "evaluations": [
+            {},
+            {"action": {"name": "document.deny"}},
+            {"subject": {"type": "user", "id": "bob@example.com"},
+             "resource": {"type": "document", "id": "doc-2"}}
+        ]
+    });
+    let (status, json) = post_authzen_body(boxcar_app(&state), &state, &body).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(
+        json.get("decision").is_none(),
+        "boxcar omits the top-level single-evaluation decision: {json}"
+    );
+    let evaluations = json["evaluations"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected evaluations array: {json}"));
+    assert_eq!(evaluations.len(), 3, "{json}");
+    assert_eq!(evaluations[0]["decision"], true);
+    assert_eq!(evaluations[1]["decision"], false);
+    assert_eq!(evaluations[2]["decision"], true);
+    assert_eq!(evaluations[1]["context"]["reason"], "deny");
+    for eval in evaluations {
+        assert_evaluation_identity(eval);
+        assert!(eval["context"].get("code").is_none(), "{eval}");
+        assert!(eval["context"].get("error").is_none(), "{eval}");
+    }
+}
+
+#[tokio::test]
+async fn authzen_boxcar_deny_on_first_deny_truncates_with_marker() {
+    use axum::http::StatusCode;
+
+    let fixture = allow_deny_boxcar_state().await;
+    let state = fixture.state();
+    let body = serde_json::json!({
+        "subject": {"type": "user", "id": "alice@example.com"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "document", "id": "doc-1"},
+        "options": {"evaluations_semantic": "deny_on_first_deny"},
+        "evaluations": [
+            {},
+            {"action": {"name": "document.deny"}},
+            {}
+        ]
+    });
+    let (status, json) = post_authzen_body(boxcar_app(&state), &state, &body).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let evaluations = json["evaluations"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected evaluations array: {json}"));
+    assert_eq!(evaluations.len(), 2, "{json}");
+    assert_eq!(evaluations[0]["decision"], true);
+    assert_eq!(evaluations[1]["decision"], false);
+    assert_eq!(evaluations[1]["context"]["code"], "200");
+    assert_eq!(evaluations[1]["context"]["reason"], "deny_on_first_deny");
+}
+
+#[tokio::test]
+async fn authzen_boxcar_permit_on_first_permit_truncates() {
+    use axum::http::StatusCode;
+
+    let fixture = allow_deny_boxcar_state().await;
+    let state = fixture.state();
+    let body = serde_json::json!({
+        "subject": {"type": "user", "id": "alice@example.com"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "document", "id": "doc-1"},
+        "options": {"evaluations_semantic": "permit_on_first_permit"},
+        "evaluations": [
+            {"action": {"name": "document.deny"}},
+            {},
+            {"action": {"name": "document.deny"}}
+        ]
+    });
+    let (status, json) = post_authzen_body(boxcar_app(&state), &state, &body).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let evaluations = json["evaluations"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected evaluations array: {json}"));
+    assert_eq!(evaluations.len(), 2, "{json}");
+    assert_eq!(evaluations[0]["decision"], false);
+    assert_eq!(evaluations[0]["context"]["reason"], "deny");
+    assert!(evaluations[0]["context"].get("code").is_none());
+    assert_eq!(evaluations[1]["decision"], true);
+}
+
+#[tokio::test]
+async fn authzen_boxcar_per_item_error_keeps_siblings_and_returns_200() {
+    use axum::http::StatusCode;
+
+    let fixture = allow_deny_boxcar_state().await;
+    let state = fixture.state();
+    // No top-level subject: the first item inherits nothing and fails
+    // per-item, while the second supplies its own subject and evaluates.
+    let body = serde_json::json!({
+        "action": {"name": "document.read"},
+        "resource": {"type": "document", "id": "doc-1"},
+        "evaluations": [
+            {},
+            {"subject": {"type": "user", "id": "bob@example.com"}}
+        ]
+    });
+    let (status, json) = post_authzen_body(boxcar_app(&state), &state, &body).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let evaluations = json["evaluations"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected evaluations array: {json}"));
+    assert_eq!(evaluations.len(), 2, "{json}");
+    assert_eq!(evaluations[0]["decision"], false);
+    assert_eq!(evaluations[0]["context"]["reason"], "error");
+    assert_eq!(evaluations[0]["context"]["decision_id"], "");
+    assert_eq!(evaluations[0]["context"]["policy_id"], "");
+    assert_eq!(evaluations[0]["context"]["error"]["status"], 400);
+    let message = evaluations[0]["context"]["error"]["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected error message: {json}"));
+    assert!(message.contains("subject"), "{json}");
+    assert_eq!(evaluations[1]["decision"], true);
+    assert_evaluation_identity(&evaluations[1]);
+}
+
+#[tokio::test]
+async fn authzen_boxcar_empty_evaluations_uses_single_shape() {
+    use axum::http::StatusCode;
+
+    let fixture = allow_deny_boxcar_state().await;
+    let state = fixture.state();
+    let body = serde_json::json!({
+        "subject": {"type": "user", "id": "alice@example.com"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "document", "id": "doc-1"},
+        "evaluations": []
+    });
+    let (status, json) = post_authzen_body(boxcar_app(&state), &state, &body).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["decision"], true);
+    assert!(
+        json.get("evaluations").is_none(),
+        "empty boxcar keeps the single-evaluation shape: {json}"
+    );
+    assert_evaluation_identity(&json);
+}
+
+#[tokio::test]
+async fn authzen_boxcar_rejects_unknown_semantic() {
+    use axum::http::StatusCode;
+
+    let fixture = allow_deny_boxcar_state().await;
+    let state = fixture.state();
+    let body = serde_json::json!({
+        "subject": {"type": "user", "id": "alice@example.com"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "document", "id": "doc-1"},
+        "options": {"evaluations_semantic": "stop_at_first_deny"},
+        "evaluations": [{}]
+    });
+    let (status, json) = post_authzen_body(boxcar_app(&state), &state, &body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    let message = json["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected error string: {json}"));
+    assert!(message.contains("evaluations_semantic"), "{json}");
+}
+
+#[tokio::test]
+async fn authzen_boxcar_rejects_more_than_max_evaluations() {
+    use axum::http::StatusCode;
+
+    let fixture = allow_deny_boxcar_state().await;
+    let state = fixture.state();
+    let evaluations: Vec<serde_json::Value> = (0..MAX_AUTHZEN_EVALUATIONS + 1)
+        .map(|_| serde_json::json!({}))
+        .collect();
+    let body = serde_json::json!({
+        "subject": {"type": "user", "id": "alice@example.com"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "document", "id": "doc-1"},
+        "evaluations": evaluations
+    });
+    let (status, json) = post_authzen_body(boxcar_app(&state), &state, &body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    let message = json["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected error string: {json}"));
+    assert!(
+        message.contains(&MAX_AUTHZEN_EVALUATIONS.to_string()),
+        "{json}"
+    );
 }

@@ -114,16 +114,31 @@ pub(crate) fn pep_decision_risk_advisory(req: &PepDecisionRequest) -> PepDecisio
 }
 
 pub(crate) fn authzen_policy_context(req: &AuthZenEvaluationRequest) -> QidResult<PolicyContext> {
-    if req.action.name.trim().is_empty() {
+    let Some(subject) = req.subject.as_ref() else {
+        return Err(QidError::BadRequest {
+            message: "AuthZEN subject must not be missing".to_string(),
+        });
+    };
+    let Some(action) = req.action.as_ref() else {
+        return Err(QidError::BadRequest {
+            message: "AuthZEN action must not be missing".to_string(),
+        });
+    };
+    let Some(resource) = req.resource.as_ref() else {
+        return Err(QidError::BadRequest {
+            message: "AuthZEN resource must not be missing".to_string(),
+        });
+    };
+    if action.name.trim().is_empty() {
         return Err(QidError::BadRequest {
             message: "AuthZEN action.name must not be empty".to_string(),
         });
     }
     for (field, value) in [
-        ("subject.type", req.subject.r#type.trim()),
-        ("subject.id", req.subject.id.trim()),
-        ("resource.type", req.resource.r#type.trim()),
-        ("resource.id", req.resource.id.trim()),
+        ("subject.type", subject.r#type.trim()),
+        ("subject.id", subject.id.trim()),
+        ("resource.type", resource.r#type.trim()),
+        ("resource.id", resource.id.trim()),
     ] {
         if value.is_empty() {
             return Err(QidError::BadRequest {
@@ -131,23 +146,23 @@ pub(crate) fn authzen_policy_context(req: &AuthZenEvaluationRequest) -> QidResul
             });
         }
     }
-    let subject_id = Some(req.subject.id.clone());
-    let resource_host = string_property(&req.resource.properties, "host")
-        .or_else(|| string_property(&req.resource.properties, "hostname"))
-        .or(Some(req.resource.id.clone()));
+    let subject_id = Some(subject.id.clone());
+    let resource_host = string_property(&resource.properties, "host")
+        .or_else(|| string_property(&resource.properties, "hostname"))
+        .or(Some(resource.id.clone()));
 
     Ok(PolicyContext {
         subject_id,
-        groups: string_array_property(&req.subject.properties, "groups"),
-        roles: string_array_property(&req.subject.properties, "roles"),
-        entitlements: string_array_property(&req.subject.properties, "entitlements"),
-        device_id: string_property(&req.subject.properties, "device_id")
+        groups: string_array_property(&subject.properties, "groups"),
+        roles: string_array_property(&subject.properties, "roles"),
+        entitlements: string_array_property(&subject.properties, "entitlements"),
+        device_id: string_property(&subject.properties, "device_id")
             .or_else(|| string_property(&req.context, "device_id")),
-        posture: string_array_property(&req.subject.properties, "posture")
+        posture: string_array_property(&subject.properties, "posture")
             .into_iter()
             .chain(string_array_property(&req.context, "posture"))
             .collect(),
-        acr: string_property(&req.subject.properties, "acr").or_else(|| {
+        acr: string_property(&subject.properties, "acr").or_else(|| {
             req.context
                 .get("auth")
                 .and_then(|auth| auth.get("acr"))
@@ -169,7 +184,7 @@ pub(crate) fn authzen_policy_context(req: &AuthZenEvaluationRequest) -> QidResul
                     .and_then(serde_json::Value::as_u64)
             }),
         resource_host,
-        resource_action: Some(req.action.name.clone()),
+        resource_action: Some(action.name.clone()),
         pep_registration: None,
     })
 }

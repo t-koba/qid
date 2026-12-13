@@ -570,7 +570,7 @@ when the draft settles its consent semantics for predefined results.
 
 ## PEP, AuthZEN, Captive Portal
 
-AuthZEN-style evaluation is the generic subject/resource/action access surface. The PEP decision API is the richer low-latency PDP surface for proxies, gateways, service meshes, resource servers, and qpx-like edges that need decision metadata and qid-owned obligations.
+AuthZEN-style evaluation is the generic subject/resource/action access surface. A request may also carry an `evaluations` array (§7 boxcar): top-level subject/action/resource/context are defaults each item overrides whole, and an absent or empty array keeps the single-evaluation shape. The PEP decision API is the richer low-latency PDP surface for proxies, gateways, service meshes, resource servers, and qpx-like edges that need decision metadata and qid-owned obligations.
 
 qid only authenticates the PEP through credential-bound registration. Request body fields are verified against that registration and policy; they are not trusted identity by themselves. qid response semantics remain qid-owned. A PEP maps the response to its own enforceable effect schema and must validate capabilities fail-closed before enforcement.
 
@@ -578,7 +578,7 @@ Repeating the same evaluation inputs with freshly authenticated requests returns
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| `POST` | configurable `authzen_evaluation`, default `/access/v1/evaluation` | AuthZEN-style evaluation; requires `Content-Type: application/json` and echoes a single header-safe `X-Request-ID` unchanged. |
+| `POST` | configurable `authzen_evaluation`, default `/access/v1/evaluation` | AuthZEN-style evaluation, single or §7 `evaluations` boxcar (`execute_all` default, `deny_on_first_deny`, `permit_on_first_permit`); a boxcar returns `{evaluations:[...]}` with no top-level `decision` and per-item `context.error` on item failures; requires `Content-Type: application/json` and echoes a single header-safe `X-Request-ID` unchanged. |
 | `POST` | configurable `pep_decision`, default `/pep/decision/v1/evaluate` | Generic PEP decision API. |
 | `GET` | configurable `assertion`, default `/pep/:realm/assertion` | Issue short-lived PEP assertion. |
 | `POST` | `/api/v1/:realm/captive-portal/bind` | Bind captive portal session. |

@@ -40,20 +40,58 @@ pub fn pep_decision_routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<Sha
 
 /// AuthZEN evaluation request. Unknown JSON fields are ignored per
 /// Authorization API 1.0 §10 so future revisions may only augment the contract.
-#[derive(Debug, Deserialize)]
+///
+/// Top-level `subject`/`action`/`resource`/`context` are the defaults for an
+/// Authorization API 1.0 §7 boxcar: each entry of `evaluations` overrides
+/// them whole-object, and an absent or empty `evaluations` keeps the §6
+/// single-evaluation shape.
+#[derive(Debug, Clone, Deserialize)]
 pub struct AuthZenEvaluationRequest {
-    pub subject: AuthZenEntity,
-    pub action: AuthZenAction,
-    pub resource: AuthZenEntity,
+    #[serde(default)]
+    pub subject: Option<AuthZenEntity>,
+    #[serde(default)]
+    pub action: Option<AuthZenAction>,
+    #[serde(default)]
+    pub resource: Option<AuthZenEntity>,
     #[serde(
         default,
         deserialize_with = "qid_core::web::deserialize_preserved_string_map"
     )]
     pub context: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub evaluations: Option<Vec<AuthZenEvaluationItem>>,
+    #[serde(default)]
+    pub options: Option<AuthZenEvaluationsOptions>,
+}
+
+/// One evaluation inside an Authorization API 1.0 §7 boxcar. Every present
+/// key overrides the corresponding top-level default whole; absent keys
+/// inherit it. Unknown fields are ignored per §10.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuthZenEvaluationItem {
+    #[serde(default)]
+    pub subject: Option<AuthZenEntity>,
+    #[serde(default)]
+    pub action: Option<AuthZenAction>,
+    #[serde(default)]
+    pub resource: Option<AuthZenEntity>,
+    #[serde(
+        default,
+        deserialize_with = "qid_core::web::deserialize_optional_preserved_string_map"
+    )]
+    pub context: Option<HashMap<String, serde_json::Value>>,
+}
+
+/// Boxcar options. Unknown keys are ignored per §10; an unknown
+/// `evaluations_semantic` value is a whole-payload error.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AuthZenEvaluationsOptions {
+    #[serde(default)]
+    pub evaluations_semantic: Option<String>,
 }
 
 /// AuthZEN subject/resource entity. Unknown fields are ignored per §10.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct AuthZenEntity {
     pub r#type: String,
     pub id: String,
@@ -65,7 +103,7 @@ pub struct AuthZenEntity {
 }
 
 /// AuthZEN action. Unknown fields are ignored per §10.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct AuthZenAction {
     pub name: String,
     #[serde(
@@ -75,17 +113,28 @@ pub struct AuthZenAction {
     pub properties: HashMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct AuthZenEvaluationResponse {
     pub decision: bool,
     pub context: AuthZenDecisionContext,
 }
 
-#[derive(Debug, Serialize)]
+/// Boxcar response: one decision per evaluated item, in request order. The
+/// top-level single-evaluation `decision` is omitted.
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthZenEvaluationsResponse {
+    pub evaluations: Vec<AuthZenEvaluationResponse>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AuthZenDecisionContext {
     pub decision_id: String,
     pub policy_id: String,
     pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<AuthZenDecisionError>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub matched_rules: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -94,7 +143,18 @@ pub struct AuthZenDecisionContext {
     pub obligations: Vec<AuthZenObligation>,
 }
 
-#[derive(Debug, Serialize)]
+/// Per-evaluation failure detail. Whole-payload failures stay HTTP errors;
+/// only per-item failures are reported here.
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthZenDecisionError {
+    pub status: u16,
+    pub message: String,
+}
+
+/// Maximum number of evaluations in one §7 boxcar.
+pub const MAX_AUTHZEN_EVALUATIONS: usize = 100;
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AuthZenObligation {
     pub namespace: String,
     pub version: String,
@@ -707,10 +767,157 @@ async fn authzen_evaluate<R: Repository>(
         Ok(auth) => auth,
         Err(e) => return qid_http::error_response(e),
     };
+    if req
+        .evaluations
+        .as_ref()
+        .is_some_and(|evaluations| !evaluations.is_empty())
+    {
+        return match do_authzen_evaluations(&state, &req, &auth).await {
+            Ok(resp) => Json(resp).into_response(),
+            Err(e) => qid_http::error_response(e),
+        };
+    }
+    let mut missing = Vec::new();
+    if req.subject.is_none() {
+        missing.push("subject");
+    }
+    if req.action.is_none() {
+        missing.push("action");
+    }
+    if req.resource.is_none() {
+        missing.push("resource");
+    }
+    if !missing.is_empty() {
+        return qid_http::error_response(QidError::BadRequest {
+            message: format!(
+                "the request body does not match the expected shape: missing {}",
+                missing.join(", ")
+            ),
+        });
+    }
     match do_authzen_evaluate(&state, &req, &auth).await {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => qid_http::error_response(e),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthZenEvaluationsSemantic {
+    ExecuteAll,
+    DenyOnFirstDeny,
+    PermitOnFirstPermit,
+}
+
+/// Evaluate one Authorization API 1.0 §7 boxcar. Top-level
+/// subject/action/resource/context are the defaults each item overrides
+/// whole; a per-item failure reports `decision: false` with
+/// `context.error` while whole-payload failures stay HTTP errors.
+async fn do_authzen_evaluations<R: Repository>(
+    state: &SharedState<R>,
+    req: &AuthZenEvaluationRequest,
+    auth: &AdapterAuthentication,
+) -> QidResult<AuthZenEvaluationsResponse> {
+    let items = req.evaluations.as_deref().unwrap_or(&[]);
+    if items.len() > MAX_AUTHZEN_EVALUATIONS {
+        return Err(QidError::BadRequest {
+            message: format!("AuthZEN evaluations must not exceed {MAX_AUTHZEN_EVALUATIONS} items"),
+        });
+    }
+    let semantic = match req
+        .options
+        .as_ref()
+        .and_then(|options| options.evaluations_semantic.as_deref())
+    {
+        None | Some("execute_all") => AuthZenEvaluationsSemantic::ExecuteAll,
+        Some("deny_on_first_deny") => AuthZenEvaluationsSemantic::DenyOnFirstDeny,
+        Some("permit_on_first_permit") => AuthZenEvaluationsSemantic::PermitOnFirstPermit,
+        Some(unknown) => {
+            return Err(QidError::BadRequest {
+                message: format!("unknown AuthZEN evaluations_semantic: {unknown}"),
+            });
+        }
+    };
+    let mut evaluations = Vec::with_capacity(items.len());
+    for item in items {
+        let merged = AuthZenEvaluationRequest {
+            subject: item.subject.clone().or_else(|| req.subject.clone()),
+            action: item.action.clone().or_else(|| req.action.clone()),
+            resource: item.resource.clone().or_else(|| req.resource.clone()),
+            context: item.context.clone().unwrap_or_else(|| req.context.clone()),
+            evaluations: None,
+            options: None,
+        };
+        let missing = if merged.subject.is_none() {
+            Some("subject")
+        } else if merged.action.is_none() {
+            Some("action")
+        } else if merged.resource.is_none() {
+            Some("resource")
+        } else {
+            None
+        };
+        if let Some(field) = missing {
+            let mut error =
+                authzen_evaluation_error(400, format!("AuthZEN {field} must not be missing"));
+            if semantic == AuthZenEvaluationsSemantic::DenyOnFirstDeny {
+                mark_authzen_deny_truncation(&mut error);
+                evaluations.push(error);
+                break;
+            }
+            evaluations.push(error);
+            continue;
+        }
+        match do_authzen_evaluate(state, &merged, auth).await {
+            Ok(mut decision) => {
+                let terminal = match semantic {
+                    AuthZenEvaluationsSemantic::ExecuteAll => false,
+                    AuthZenEvaluationsSemantic::DenyOnFirstDeny => !decision.decision,
+                    AuthZenEvaluationsSemantic::PermitOnFirstPermit => decision.decision,
+                };
+                if terminal && semantic == AuthZenEvaluationsSemantic::DenyOnFirstDeny {
+                    mark_authzen_deny_truncation(&mut decision);
+                }
+                evaluations.push(decision);
+                if terminal {
+                    break;
+                }
+            }
+            Err(QidError::BadRequest { message }) => {
+                let mut error = authzen_evaluation_error(400, message);
+                if semantic == AuthZenEvaluationsSemantic::DenyOnFirstDeny {
+                    mark_authzen_deny_truncation(&mut error);
+                    evaluations.push(error);
+                    break;
+                }
+                evaluations.push(error);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(AuthZenEvaluationsResponse { evaluations })
+}
+
+fn authzen_evaluation_error(status: u16, message: String) -> AuthZenEvaluationResponse {
+    AuthZenEvaluationResponse {
+        decision: false,
+        context: AuthZenDecisionContext {
+            decision_id: String::new(),
+            policy_id: String::new(),
+            reason: "error".to_string(),
+            code: None,
+            error: Some(AuthZenDecisionError { status, message }),
+            matched_rules: Vec::new(),
+            policy_tags: Vec::new(),
+            obligations: Vec::new(),
+        },
+    }
+}
+
+/// Mark the item that truncated a `deny_on_first_deny` boxcar, per the §7
+/// example. A per-item `error` detail is preserved alongside the marker.
+fn mark_authzen_deny_truncation(response: &mut AuthZenEvaluationResponse) {
+    response.context.code = Some("200".to_string());
+    response.context.reason = "deny_on_first_deny".to_string();
 }
 
 fn authenticate_authzen_adapter<R: Repository>(
@@ -824,6 +1031,8 @@ async fn do_authzen_evaluate<R: Repository>(
             decision_id: details.policy_id.clone(),
             policy_id: details.policy_id,
             reason: reason.to_string(),
+            code: None,
+            error: None,
             matched_rules: details.matched_rules,
             policy_tags: details.policy_tags,
             obligations,

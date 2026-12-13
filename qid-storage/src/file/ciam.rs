@@ -1556,13 +1556,22 @@ impl CiamRepository for FileRepository {
         if store.aauth_replay_signatures.contains_key(&key) {
             drop(store);
             if pruned {
-                self.save().await?;
+                // Durable even when the matching record itself is unchanged:
+                // expiry pruning must survive a crash the same way a new
+                // record does.
+                self.flush_store().await?;
             }
             return Ok(false);
         }
         store.aauth_replay_signatures.insert(key, expires_at);
         drop(store);
-        self.save().await?;
+        // Replay recording is security-sensitive: it must be durable before
+        // returning `Ok` regardless of `FileFlushMode`. `save()` in
+        // `Interval` mode only marks the store dirty, so a crash before the
+        // background flush would lose the record and admit a replay. Use the
+        // existing immediate persistence path (`flush_store`, stage+rename)
+        // instead of a parallel writer.
+        self.flush_store().await?;
         Ok(true)
     }
 }

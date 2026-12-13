@@ -815,9 +815,11 @@ fn signature_base(
 /// fail closed as `invalid_key` without detail.
 ///
 /// Replay protection is storage-backed: after a successful signature check
-/// the (realm, issuer, key thumbprint, SHA-256 of the raw signature bytes)
-/// tuple is recorded with `created + 60s` expiry, and an already-recorded
-/// tuple (or any storage error) fails closed with `invalid_signature`.
+/// the (realm, issuer, key thumbprint, SHA-256 of the canonical replay-key
+/// material) tuple is recorded with `created + 60s` expiry, and an
+/// already-recorded tuple (or any storage error) fails closed with
+/// `invalid_signature`. ES256 high-S malleations canonicalize to the low-S
+/// form (see `canonical_replay_digest`), so a flipped `s` collides.
 /// Handles sharing one store therefore share replay state across instances.
 pub async fn verify_agent_request<R>(
     repo: &R,
@@ -829,29 +831,69 @@ pub async fn verify_agent_request<R>(
 where
     R: qid_storage::prelude::Repository,
 {
-    verify_inner(repo, realm, issuer, request, now, false).await
+    let (enrollment, pending) = verify_signature(repo, realm, issuer, request, now, false).await?;
+    record_pending(repo, &pending, now).await?;
+    Ok(enrollment)
 }
 
-/// Verify a signed `POST /person-token` agent request against its enrollment.
+/// Pending storage-backed replay record for a verified `POST /person-token`
+/// request.
+///
+/// Produced by [`verify_agent_post_request`] without touching storage; the
+/// caller records it with [`record_verified_post_request`] only after the
+/// presented `Content-Digest` has been compared against the raw body bytes.
+/// A digest failure therefore never consumes the replay entry, while a
+/// recording failure (including a replayed signature) still fails closed as
+/// `invalid_signature`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAauthPostReplay {
+    realm_id: String,
+    issuer: String,
+    thumbprint: String,
+    signature_digest: [u8; 32],
+    expires_at: u64,
+}
+
+/// Verify a signed `POST /person-token` agent request against its enrollment
+/// without recording the replay entry.
 ///
 /// Behaves like [`verify_agent_request`] except the covered-component set must
 /// be exactly `@method`, `@authority`, `@path`, `content-digest`,
 /// `signature-key` (any order) and the `Content-Digest` header must be
 /// present. A missing digest header is `invalid_request`; a wrong component
-/// set is `invalid_input`. The caller still compares the presented digest
-/// against the raw body bytes (see `verify_content_digest`) after this
-/// returns.
+/// set is `invalid_input`. The caller must compare the presented digest
+/// against the raw body bytes (see `verify_content_digest`) and, only on
+/// success, record the returned [`PendingAauthPostReplay`] with
+/// [`record_verified_post_request`]; recording maps any storage error or an
+/// already-recorded tuple to `invalid_signature`.
 pub async fn verify_agent_post_request<R>(
     repo: &R,
     realm: &qid_core::tenant::RealmId,
     issuer: &str,
     request: &AauthSignedRequest,
     now: u64,
-) -> Result<qid_core::aauth::AgentEnrollment, AauthVerifyError>
+) -> Result<(qid_core::aauth::AgentEnrollment, PendingAauthPostReplay), AauthVerifyError>
 where
     R: qid_storage::prelude::Repository,
 {
-    verify_inner(repo, realm, issuer, request, now, true).await
+    verify_signature(repo, realm, issuer, request, now, true).await
+}
+
+/// Record a [`PendingAauthPostReplay`] produced by
+/// [`verify_agent_post_request`].
+///
+/// Call only after the presented `Content-Digest` has been verified against
+/// the raw body bytes. An already-recorded tuple (a replay) or any storage
+/// error fails closed as `invalid_signature`.
+pub async fn record_verified_post_request<R>(
+    repo: &R,
+    pending: &PendingAauthPostReplay,
+    now: u64,
+) -> Result<(), AauthVerifyError>
+where
+    R: qid_storage::prelude::Repository,
+{
+    record_pending(repo, pending, now).await
 }
 
 /// Compare a presented `Content-Digest` header against the raw body bytes.
@@ -878,14 +920,72 @@ fn verify_content_digest(presented: &str, body: &[u8]) -> Result<(), AauthVerify
     Ok(())
 }
 
-async fn verify_inner<R>(
+/// P-256 curve order `n`, big-endian (SEC 2).
+const P256_ORDER: [u8; 32] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84, 0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63, 0x25, 0x51,
+];
+
+/// `n/2` for the P-256 order, big-endian. Signatures with `s` above this are
+/// high-S; replacing `s` with `n - s` yields the canonical low-S form.
+const P256_ORDER_HALF: [u8; 32] = [
+    0x7F, 0xFF, 0xFF, 0xFF, 0x80, 0x00, 0x00, 0x00, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xDE, 0x73, 0x7D, 0x56, 0xD3, 0x8B, 0xCF, 0x42, 0x79, 0xDC, 0xE5, 0x61, 0x7E, 0x31, 0x92, 0xA8,
+];
+
+/// Replay-key material for a verified signature, canonicalized per algorithm.
+///
+/// The file/SQL `record_aauth_replay_signature` keys on the SHA-256 of this
+/// material, so malleated-but-verifying encodings must map to one key. For
+/// ES256 the verifier (`qid_crypto::jwk::verify_es256_signature`, via
+/// `p256` with `NORMALIZE_S = false`) accepts both `(r, s)` and `(r, n - s)`,
+/// which hash differently as raw bytes. Parse the raw 64-byte `r || s`; when
+/// `s > n/2`, hash the canonical `r || (n - s)` instead. Acceptance
+/// semantics are unchanged (both encodings still verify); only the replay
+/// key is canonicalized, and only here (the global `qid_crypto` verify is
+/// untouched).
+///
+/// EdDSA needs no canonicalization: `qid_crypto::jwk::verify_ed25519_signature`
+/// (via `ed25519-dalek` 3.0.0 without `legacy_compatibility`) rejects every
+/// non-canonical encoding before verification --- `InternalSignature::from_bytes`
+/// requires `s` in `[0, L)` via `Scalar::from_canonical_bytes`, and
+/// `RCompute` compares the recomputed compressed `R` byte-for-byte, rejecting
+/// non-canonical `R` --- so no second verifying encoding exists whose hash
+/// could diverge.
+fn canonical_replay_digest(alg: &str, raw: &[u8]) -> [u8; 32] {
+    if alg == "ES256" && raw.len() == 64 {
+        let (r, s) = raw.split_at(32);
+        if s > P256_ORDER_HALF.as_slice() {
+            // `n - s` with borrow, big-endian.
+            let mut low = [0u8; 32];
+            let mut borrow: i16 = 0;
+            for i in (0..32).rev() {
+                let diff = P256_ORDER[i] as i16 - s[i] as i16 - borrow;
+                if diff < 0 {
+                    low[i] = (diff + 256) as u8;
+                    borrow = 1;
+                } else {
+                    low[i] = diff as u8;
+                    borrow = 0;
+                }
+            }
+            let mut canonical = [0u8; 64];
+            canonical[..32].copy_from_slice(r);
+            canonical[32..].copy_from_slice(&low);
+            return sha2::Sha256::digest(canonical).into();
+        }
+    }
+    sha2::Sha256::digest(raw).into()
+}
+
+async fn verify_signature<R>(
     repo: &R,
     realm: &qid_core::tenant::RealmId,
     issuer: &str,
     request: &AauthSignedRequest,
     now: u64,
     require_digest: bool,
-) -> Result<qid_core::aauth::AgentEnrollment, AauthVerifyError>
+) -> Result<(qid_core::aauth::AgentEnrollment, PendingAauthPostReplay), AauthVerifyError>
 where
     R: qid_storage::prelude::Repository,
 {
@@ -941,18 +1041,40 @@ where
     // method, authority, path, and parameters, so distinct requests have
     // distinct signatures while a replayed capture is byte-identical (both
     // profile algorithms sign deterministically), which preserves the replay
-    // protection the record exists for.
-    let signature_digest: [u8; 32] = sha2::Sha256::digest(&raw).into();
+    // protection the record exists for. The digest is over canonical
+    // replay-key material (see `canonical_replay_digest`), so an
+    // ES256 high-S malleation collides with its low-S form.
+    let signature_digest = canonical_replay_digest(alg, &raw);
     let expires_at = input
         .created
         .saturating_add(AAUTH_SIGNATURE_FRESHNESS_WINDOW_SECONDS);
+    Ok((
+        enrollment,
+        PendingAauthPostReplay {
+            realm_id: realm.as_str().to_owned(),
+            issuer: issuer.to_owned(),
+            thumbprint,
+            signature_digest,
+            expires_at,
+        },
+    ))
+}
+
+async fn record_pending<R>(
+    repo: &R,
+    pending: &PendingAauthPostReplay,
+    now: u64,
+) -> Result<(), AauthVerifyError>
+where
+    R: qid_storage::prelude::Repository,
+{
     let fresh = repo
         .record_aauth_replay_signature(
-            realm.as_str(),
-            issuer,
-            &thumbprint,
-            &signature_digest,
-            expires_at,
+            &pending.realm_id,
+            &pending.issuer,
+            &pending.thumbprint,
+            &pending.signature_digest,
+            pending.expires_at,
             now,
         )
         .await
@@ -960,7 +1082,7 @@ where
     if !fresh {
         return Err(AauthVerifyError::InvalidSignature);
     }
-    Ok(enrollment)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1208,7 +1330,7 @@ where
         Ok(signed) => signed,
         Err(error) => return error.denial_response(),
     };
-    let enrollment = match verify_agent_post_request(
+    let (enrollment, pending) = match verify_agent_post_request(
         state.repo.as_ref(),
         &realm_id,
         &issuer,
@@ -1217,14 +1339,19 @@ where
     )
     .await
     {
-        Ok(enrollment) => enrollment,
+        Ok(verified) => verified,
         Err(error) => return error.denial_response(),
     };
     // The signature covers the presented digest; the digest must equal the
-    // raw body bytes before anything is parsed or acted on.
+    // raw body bytes before anything is parsed or acted on, and before the
+    // replay entry is recorded, so a wrong-body capture never consumes the
+    // genuine request's replay slot.
     if let Err(error) =
         verify_content_digest(signed.content_digest.as_deref().unwrap_or_default(), &body)
     {
+        return error.denial_response();
+    }
+    if let Err(error) = record_verified_post_request(state.repo.as_ref(), &pending, now).await {
         return error.denial_response();
     }
     let invalid = |detail: &str| problem(StatusCode::BAD_REQUEST, "invalid_request", Some(detail));
@@ -2235,6 +2362,125 @@ mod agent_verify_tests {
         );
         let enrollment = verify(&fixture, &request, NOW).await.expect("valid es256");
         assert_eq!(enrollment.agent_id, "aauth:bob@example.com");
+    }
+
+    /// P-256 order `n` (mirrors `super::P256_ORDER`) for the malleability test.
+    const TEST_P256_ORDER: [u8; 32] = [
+        0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84, 0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63,
+        0x25, 0x51,
+    ];
+
+    /// Flip an ES256 `r || s` encoding to its `(r, n - s)` malleation.
+    fn flip_es256_s(raw: &[u8]) -> Vec<u8> {
+        assert_eq!(raw.len(), 64);
+        let (r, s) = raw.split_at(32);
+        let mut flipped = [0u8; 32];
+        let mut borrow: i16 = 0;
+        for i in (0..32).rev() {
+            let diff = TEST_P256_ORDER[i] as i16 - s[i] as i16 - borrow;
+            if diff < 0 {
+                flipped[i] = (diff + 256) as u8;
+                borrow = 1;
+            } else {
+                flipped[i] = diff as u8;
+                borrow = 0;
+            }
+        }
+        assert_ne!(&flipped, s, "degenerate s (0 or n) cannot be malleated");
+        let mut out = Vec::with_capacity(64);
+        out.extend_from_slice(r);
+        out.extend_from_slice(&flipped);
+        out
+    }
+
+    /// Recover the raw signature bytes from a `sig1=:<base64>:` header value.
+    fn raw_of(request: &AauthSignedRequest) -> Vec<u8> {
+        use base64::Engine as _;
+        let value = &request.signature;
+        let encoded = value
+            .strip_prefix("sig1=:")
+            .and_then(|rest| rest.strip_suffix(':'))
+            .expect("test sig shape");
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("test sig decodes")
+    }
+
+    #[tokio::test]
+    async fn es256_high_s_malleation_shares_replay_key() {
+        let fixture = fixture().await;
+        let (public_jwk, private) = ec_keys();
+        enroll(
+            &fixture,
+            "aauth:bob@example.com",
+            public_jwk.clone(),
+            NOW - 100,
+            NOW + 3600,
+        )
+        .await;
+        let request = signed_request(
+            "GET",
+            "ps.example.com",
+            "/resource",
+            &public_jwk,
+            |base| ec_sign(&private, base),
+            "sig1",
+            &components(),
+            NOW,
+            Some("ES256"),
+        );
+        // The genuine low-or-high-S request verifies exactly once.
+        verify(&fixture, &request, NOW)
+            .await
+            .expect("original ES256 accepted once");
+        // The `s -> n - s` malleation still verifies cryptographically (the
+        // profile accepts both encodings), so re-encode it as the `Signature`
+        // header and send it through the real verifier: it must be rejected
+        // as a replay, not accepted a second time.
+        let raw = raw_of(&request);
+        let malleated_raw = flip_es256_s(&raw);
+        assert_ne!(raw, malleated_raw);
+        // Prove the acceptance-semantics premise independently of the replay
+        // layer: the malleated encoding verifies against the same base.
+        let params_text =
+            request.signature_input[request.signature_input.find('(').unwrap()..].to_owned();
+        let base = signature_base(&request, &components().map(str::to_owned), &params_text);
+        qid_crypto::jwk::verify_es256_signature(&public_jwk, &base, &malleated_raw)
+            .expect("malleated ES256 still verifies");
+        let mut malleated = request.clone();
+        malleated.signature = sig("sig1", &malleated_raw);
+        assert_eq!(
+            verify(&fixture, &malleated, NOW).await,
+            Err(AauthVerifyError::InvalidSignature),
+            "malleated replay rejected"
+        );
+        // A canonical low-S request on a fresh timestamp still verifies once.
+        let fresh = signed_request(
+            "GET",
+            "ps.example.com",
+            "/resource",
+            &public_jwk,
+            |base| {
+                let raw = ec_sign(&private, base);
+                let (r, s) = raw.split_at(32);
+                if s > super::P256_ORDER_HALF.as_slice() {
+                    flip_es256_s(&raw)
+                } else {
+                    let mut low = Vec::with_capacity(64);
+                    low.extend_from_slice(r);
+                    low.extend_from_slice(s);
+                    low
+                }
+            },
+            "sig1",
+            &components(),
+            NOW + 1,
+            Some("ES256"),
+        );
+        verify(&fixture, &fresh, NOW + 1)
+            .await
+            .expect("low-S ES256 accepted once");
     }
 
     #[tokio::test]
@@ -3602,6 +3848,66 @@ mod person_token_tests {
         assert_ne!(stored.code_hash, code);
         assert_ne!(stored.code_hash, code.replace('-', ""));
         assert_eq!(stored.expires_at - stored.created_at, 600);
+    }
+
+    #[tokio::test]
+    async fn failed_body_digest_does_not_consume_replay() {
+        // Wrong-body capture with valid headers must be rejected on the
+        // digest check without recording the replay entry, so the genuine
+        // request with the same headers still verifies once and only its
+        // immediate repeat is rejected as a replay.
+        let fixture = fixture().await;
+        let now = qid_core::util::now_seconds();
+        let body = serde_json::json!({
+            "resource": RESOURCE,
+            "capabilities": ["interaction"],
+        });
+        let body_bytes = serde_json::to_vec(&body).expect("json body");
+        let headers = signed_post_headers(
+            &fixture.public_jwk,
+            &fixture.private_pem,
+            now,
+            "digest-defer",
+            &body,
+        );
+        let wrong = serde_json::json!({
+            "resource": RESOURCE,
+            "capabilities": ["interaction"],
+            "justification": "wrong-body",
+        });
+        let wrong_bytes = serde_json::to_vec(&wrong).expect("json body");
+        let (status, _, json) = send_raw(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_PATH,
+            headers.clone(),
+            wrong_bytes,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
+        assert_eq!(json["error"], "invalid_signature");
+        // Genuine body with the same captured headers is accepted (a pending
+        // interaction is opened) because the failed attempt consumed nothing.
+        let (status, _, json) = send_raw(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_PATH,
+            headers.clone(),
+            body_bytes.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+        // Immediate repeat of the genuine request replays.
+        let (status, _, json) = send_raw(
+            fixture.app.clone(),
+            Method::POST,
+            PERSON_TOKEN_PATH,
+            headers,
+            body_bytes,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
+        assert_eq!(json["error"], "invalid_signature");
     }
 
     #[tokio::test]

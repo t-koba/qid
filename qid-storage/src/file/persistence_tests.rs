@@ -2353,3 +2353,45 @@ async fn stage_recovery_concurrent_swap_leaves_foreign_file_alone() {
         "foreign current.tmp must survive every swap interleaving"
     );
 }
+
+#[tokio::test]
+async fn interval_aauth_replay_is_durable_without_flush() {
+    // Security-sensitive replay records must survive a crash before the
+    // background interval flush: record in `Interval` mode, drop/reopen the
+    // repository without any `flush()` call (simulating the crash), and the
+    // same tuple must still be present (second record returns `false`).
+    let (file, mut repo) = TestFile::new().await;
+    repo.flush_mode = FileFlushMode::Interval(Duration::from_secs(3600));
+    let digest = [7u8; 32];
+    assert!(
+        repo.record_aauth_replay_signature(
+            "r",
+            "https://ps.example.com",
+            "thumb",
+            &digest,
+            1060,
+            1000
+        )
+        .await
+        .unwrap(),
+        "fresh replay record accepts"
+    );
+    // No `flush()` between the record and the reopen: with the durable
+    // `flush_store` path the bytes are already on disk.
+    drop(repo);
+    let reopened = file.reopen().await;
+    assert!(
+        !reopened
+            .record_aauth_replay_signature(
+                "r",
+                "https://ps.example.com",
+                "thumb",
+                &digest,
+                1060,
+                1000
+            )
+            .await
+            .unwrap(),
+        "replayed tuple survives reopen without an interval flush"
+    );
+}

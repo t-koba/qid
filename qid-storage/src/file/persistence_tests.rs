@@ -2125,6 +2125,100 @@ async fn store_path_inside_stage_namespace_is_refused() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn store_path_symlink_into_stage_namespace_is_refused() {
+    // seq841/843: `alias` is a symlink to `a.json.stage`, so the lexical
+    // parent `alias` hides that `alias/current.tmp` is exactly
+    // `a.json.stage/current.tmp`. Opening through the symlink must be
+    // refused before any lock, recovery or write, preserving the bytes.
+    let dir = tempfile::tempdir().unwrap();
+    let path_a = dir.path().join("a.json");
+    {
+        let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
+        repo_a
+            .create_token_family(&family("a-kept", "h-a", Some(200)))
+            .await
+            .unwrap();
+    }
+    // Committed bytes a second store would hold: persist a real peer store
+    // elsewhere and copy its exact file bytes into A's stage artifact slot
+    // through the real stage path.
+    let seed_path = dir.path().join("seed.json");
+    {
+        let seed = FileRepository::new(seed_path.to_str().unwrap())
+            .await
+            .unwrap();
+        seed.create_token_family(&family("b-kept", "h-b", Some(200)))
+            .await
+            .unwrap();
+    }
+    let seed_bytes = std::fs::read(&seed_path).unwrap();
+    let a_stage_dir = path_a.with_added_extension("stage");
+    std::fs::create_dir_all(&a_stage_dir).unwrap();
+    let a_stage_file = a_stage_dir.join("current.tmp");
+    std::fs::write(&a_stage_file, &seed_bytes).unwrap();
+    let before = std::fs::read(&a_stage_file).unwrap();
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&a_stage_dir, &alias).unwrap();
+    let alias_file = alias.join("current.tmp");
+
+    // Opening the stage artifact through the symlink is refused and
+    // preserves the bytes.
+    let error = FileRepository::new(alias_file.to_str().unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("reserved staging namespace"),
+        "refusal must name the reserved namespace, got {error:?}"
+    );
+    assert!(
+        error.to_string().contains(".stage"),
+        "refusal must name the stage namespace, got {error:?}"
+    );
+    assert_eq!(
+        std::fs::read(&a_stage_file).unwrap(),
+        before,
+        "refused symlink stage-namespace open must preserve the file before any writes"
+    );
+    assert_eq!(
+        std::fs::read(&alias_file).unwrap(),
+        before,
+        "symlink view must see the same preserved bytes"
+    );
+
+    // A still opens and reads its own committed record. Recovery reclaiming
+    // A's own stage artifact inside the reserved namespace is expected, so
+    // no assertion is made here about the planted bytes surviving A open.
+    let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
+    assert_family(&repo_a, "a-kept", "h-a", Some(200)).await;
+    drop(repo_a);
+    std::fs::remove_file(&alias).unwrap();
+
+    // No false positives: a symlink to a normal directory (canonical
+    // components have no `.stage`) still opens and writes fine.
+    let normal_dir = dir.path().join("normal-data");
+    std::fs::create_dir_all(&normal_dir).unwrap();
+    let alias2 = dir.path().join("alias2");
+    std::os::unix::fs::symlink(&normal_dir, &alias2).unwrap();
+    let alias2_path = alias2.join("b.json");
+    let repo_alias = FileRepository::new(alias2_path.to_str().unwrap())
+        .await
+        .unwrap();
+    repo_alias
+        .create_token_family(&family("alias-kept", "h-alias", Some(200)))
+        .await
+        .unwrap();
+    assert_family(&repo_alias, "alias-kept", "h-alias", Some(200)).await;
+    drop(repo_alias);
+    let reopened = FileRepository::new(alias2_path.to_str().unwrap())
+        .await
+        .unwrap();
+    assert_family(&reopened, "alias-kept", "h-alias", Some(200)).await;
+    drop(reopened);
+    std::fs::remove_file(&alias2).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn stage_recovery_leaves_symlinked_stage_dir_foreign_file_alone() {
     let (file, repo) = TestFile::new().await;
     repo.create_token_family(&family("kept", "h", Some(200)))

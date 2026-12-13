@@ -366,16 +366,55 @@ fn rekey_records<T: Clone>(
 /// `.stage` are refused, so a file literally named `x.stage` in a normal
 /// directory stays allowed.
 fn validate_store_path_not_in_stage_namespace(path: &std::path::Path) -> QidResult<()> {
+    let refused = || QidError::Config {
+        message: format!(
+            "store path {path:?} is inside a reserved staging namespace (*.stage); <store>.stage/current.tmp is owned by the file store's writer"
+        ),
+    };
+    let parent_contains_stage = |parent: &std::path::Path| -> bool {
+        parent.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::Normal(part) if part.to_string_lossy().ends_with(".stage")
+            )
+        })
+    };
     if let Some(parent) = path.parent() {
-        for component in parent.components() {
-            if let std::path::Component::Normal(part) = component
-                && part.to_string_lossy().ends_with(".stage")
-            {
-                return Err(QidError::Config {
-                    message: format!(
-                        "store path {path:?} is inside a reserved staging namespace (*.stage); <store>.stage/current.tmp is owned by the file store's writer"
-                    ),
-                });
+        if parent_contains_stage(parent) {
+            return Err(refused());
+        }
+        // Lexical components alone miss `alias/current.tmp` where `alias`
+        // is a symlink to `a.json.stage`. Resolve symlinks for the existing
+        // portion of the parent path: climb to the longest existing
+        // ancestor, canonicalize it, re-append the remaining lexical tail,
+        // and re-check the resolved parent. Missing ancestors contribute
+        // only lexical components, already checked above.
+        let mut ancestor = parent.to_path_buf();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        loop {
+            if ancestor.exists() {
+                break;
+            }
+            match (
+                ancestor.file_name().map(|name| name.to_os_string()),
+                ancestor.parent(),
+            ) {
+                (Some(name), Some(next)) => {
+                    tail.push(name);
+                    ancestor = next.to_path_buf();
+                }
+                _ => break,
+            }
+        }
+        if ancestor.exists()
+            && let Ok(canonical) = std::fs::canonicalize(&ancestor)
+        {
+            let mut resolved = canonical;
+            for part in tail.iter().rev() {
+                resolved.push(part);
+            }
+            if parent_contains_stage(&resolved) {
+                return Err(refused());
             }
         }
     }

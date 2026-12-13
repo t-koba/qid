@@ -83,13 +83,15 @@ pub(crate) async fn create_aauth_enrollment_handler<R: Repository>(
         }
         Err(e) => return qid_http::error_response(e),
     }
-    // Handler-level authenticatability gate on top of core validation:
-    // `AgentEnrollment::validate` (enforced again inside storage) rejects
-    // private JWK material, while `jwk_thumbprint` additionally rejects key
-    // shapes that could never authenticate (unknown `kty`, missing RFC 7638
-    // members), reusing the single public-key gate without reimplementing
-    // thumbprint or key rules.
-    if qid_core::aauth::jwk_thumbprint(&req.public_jwk).is_none() {
+    // Admin-surface authenticatability gate on top of core validation:
+    // `AgentEnrollment::validate` (enforced again inside storage) keeps its
+    // legacy semantics and still accepts synthetic JWKs elsewhere; here the
+    // verifier-grade `validate_aauth_agent_public_jwk` additionally rejects
+    // every key shape that could never authenticate (RSA/other `kty`, other
+    // curves, wrong lengths, off-curve points, private members, `alg`
+    // mismatch). It reuses the verifier's exact key-parsing constructors
+    // and the shared RFC 7638 thumbprint, without forking either formula.
+    if qid_crypto::jwk::validate_aauth_agent_public_jwk(&req.public_jwk).is_err() {
         return qid_http::error_response(QidError::BadRequest {
             message: "invalid aauth agent enrollment public key".to_string(),
         });

@@ -314,6 +314,91 @@ pub fn verify_es256_signature(
     })
 }
 
+/// Validate an AAuth agent public JWK with verifier-grade key parsing.
+///
+/// Accepts exactly the key shapes the Person Server verifier authenticates:
+/// `OKP`/`Ed25519` with a 32-byte `x` that parses as an Ed25519 verifying
+/// key (via `ed25519-dalek::VerifyingKey::from_bytes`, the same constructor
+/// [`verify_ed25519_signature`] uses), or `EC`/`P-256` with 32-byte `x`/`y`
+/// forming a point on the curve (via
+/// `p256::ecdsa::VerifyingKey::from_sec1_bytes` over `0x04 || x || y`, the
+/// same constructor [`verify_es256_signature`] uses). A present `alg` must
+/// agree with the key (`EdDSA` respectively `ES256`), mirroring the
+/// verifier's `key_algorithm` gate; anything else could never authenticate.
+///
+/// Rejects RSA and every other `kty`, other curves (`P-384`, `Ed448`,
+/// `X25519`, ...), wrong-length or undecodable coordinates, points off the
+/// curve, missing members, and private members. The public-key hygiene gate
+/// (`qid_core::aauth::is_enrollment_public_key_jwk`: size cap, blank `kty`,
+/// private material such as `d`, `p`, `q`, `dp`, `dq`, `qi`, `k`, `oth` at
+/// any depth) runs first so storage-level legacy semantics stay untouched:
+/// this strictness applies only to the admin enrollment surface.
+///
+/// Returns the RFC 7638 thumbprint computed by the single shared
+/// implementation (`qid_core::aauth::jwk_thumbprint`) so the stored
+/// thumbprint matches the verifier lookup. Key material never appears in
+/// errors.
+pub fn validate_aauth_agent_public_jwk(jwk: &serde_json::Value) -> QidResult<String> {
+    fn invalid() -> QidError {
+        QidError::Crypto {
+            message: "AAuth agent public JWK is invalid".to_string(),
+        }
+    }
+    let object = jwk.as_object().ok_or_else(invalid)?;
+    if !qid_core::aauth::is_enrollment_public_key_jwk(jwk) {
+        return Err(invalid());
+    }
+    let kty = object
+        .get("kty")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let crv = object.get("crv").and_then(serde_json::Value::as_str);
+    if let Some(alg) = object.get("alg").and_then(serde_json::Value::as_str) {
+        let expected = match (kty, crv) {
+            ("OKP", Some("Ed25519")) => "EdDSA",
+            ("EC", Some("P-256")) => "ES256",
+            _ => return Err(invalid()),
+        };
+        if alg != expected {
+            return Err(invalid());
+        }
+    }
+    match (kty, crv) {
+        ("OKP", Some("Ed25519")) => {
+            let x_encoded = object
+                .get("x")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(invalid)?;
+            let x = URL_SAFE_NO_PAD.decode(x_encoded).map_err(|_| invalid())?;
+            let x: [u8; 32] = x.as_slice().try_into().map_err(|_| invalid())?;
+            let _ = ed25519_dalek::VerifyingKey::from_bytes(&x).map_err(|_| invalid())?;
+        }
+        ("EC", Some("P-256")) => {
+            let x_encoded = object
+                .get("x")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(invalid)?;
+            let y_encoded = object
+                .get("y")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(invalid)?;
+            let x = URL_SAFE_NO_PAD.decode(x_encoded).map_err(|_| invalid())?;
+            let y = URL_SAFE_NO_PAD.decode(y_encoded).map_err(|_| invalid())?;
+            if x.len() != 32 || y.len() != 32 {
+                return Err(invalid());
+            }
+            let mut uncompressed = [0u8; 65];
+            uncompressed[0] = 0x04;
+            uncompressed[1..33].copy_from_slice(&x);
+            uncompressed[33..65].copy_from_slice(&y);
+            let _ =
+                p256::ecdsa::VerifyingKey::from_sec1_bytes(&uncompressed).map_err(|_| invalid())?;
+        }
+        _ => return Err(invalid()),
+    }
+    qid_core::aauth::jwk_thumbprint(jwk).ok_or_else(invalid)
+}
+
 /// Compute a key ID from a JWK thumbprint.
 pub fn compute_kid(jwk: &Jwk) -> String {
     let mut thumbprint = HashMap::new();
@@ -328,7 +413,10 @@ pub fn compute_kid(jwk: &Jwk) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{generate_eddsa, generate_es256, verify_ed25519_signature, verify_es256_signature};
+    use super::{
+        generate_eddsa, generate_es256, validate_aauth_agent_public_jwk, verify_ed25519_signature,
+        verify_es256_signature,
+    };
 
     #[test]
     fn public_jwk_serialization_omits_unset_optional_members() {
@@ -379,5 +467,60 @@ mod tests {
         tampered[0] ^= 1;
         assert!(verify_es256_signature(&public, &tampered, &signature.to_bytes()).is_err());
         assert!(verify_es256_signature(&public, message, b"short").is_err());
+    }
+    #[test]
+    fn aauth_agent_public_jwk_validation_matches_verifier_shapes() {
+        // Real Ed25519 and P-256 keys validate and return the shared thumbprint.
+        let ed = generate_eddsa("test-ed").unwrap();
+        let ed_json = serde_json::to_value(&ed.public_jwk).unwrap();
+        let thumbprint = validate_aauth_agent_public_jwk(&ed_json).unwrap();
+        assert_eq!(
+            thumbprint,
+            qid_core::aauth::jwk_thumbprint(&ed_json).unwrap()
+        );
+        let ec = generate_es256("test-ec").unwrap();
+        let ec_json = serde_json::to_value(&ec.public_jwk).unwrap();
+        let ec_thumbprint = validate_aauth_agent_public_jwk(&ec_json).unwrap();
+        assert_eq!(
+            ec_thumbprint,
+            qid_core::aauth::jwk_thumbprint(&ec_json).unwrap()
+        );
+
+        // RSA, unknown kty, and other curves never authenticate.
+        for bad in [
+            serde_json::json!({"kty": "RSA", "n": "test", "e": "AQAB"}),
+            serde_json::json!({"kty": "oct", "k": "secret"}),
+            serde_json::json!({"kty": "unknown", "x": "y"}),
+            serde_json::json!({
+                "kty": "EC", "crv": "P-384",
+                "x": "axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY",
+                "y": "T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU"
+            }),
+            serde_json::json!({"kty": "OKP", "crv": "X25519", "x": "YWJj"}),
+        ] {
+            assert!(validate_aauth_agent_public_jwk(&bad).is_err(), "{bad}");
+        }
+
+        // Short coordinates, off-curve points, private members, and
+        // mismatched `alg` are rejected without persisting anything.
+        let mut off_curve = ec_json.clone();
+        off_curve["y"] =
+            serde_json::Value::String("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string());
+        let mut short_y = ec_json.clone();
+        short_y["y"] = serde_json::Value::String("YWJj".to_string());
+        let mut private = ed_json.clone();
+        private["d"] = serde_json::Value::String("secret".to_string());
+        let mut wrong_alg = ed_json.clone();
+        wrong_alg["alg"] = serde_json::Value::String("ES256".to_string());
+        for bad in [
+            serde_json::json!({"kty": "OKP", "crv": "Ed25519", "x": "YWJj"}),
+            serde_json::json!({"kty": "OKP", "crv": "Ed25519"}),
+            off_curve,
+            short_y,
+            private,
+            wrong_alg,
+        ] {
+            assert!(validate_aauth_agent_public_jwk(&bad).is_err(), "{bad}");
+        }
     }
 }

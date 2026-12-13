@@ -17,20 +17,25 @@ use crate::auth::PasswordPolicy;
 use crate::browser::SessionManager;
 use crate::password_limit::PasswordAttemptLimiter;
 
-pub async fn password_auth<R: Repository>(
-    State(state): State<Arc<SharedState<R>>>,
-    Extension(limiter): Extension<Arc<PasswordAttemptLimiter>>,
-    Path(realm): Path<String>,
-    headers: HeaderMap,
-    JsonObject(req): JsonObject<PasswordAuthRequest>,
-) -> Response {
-    let realm_config = match state.require_realm(&realm) {
-        Ok(config) => config,
-        Err(error) => return qid_http::error_response(error),
-    };
+/// Shared password-login core behind the JSON password API and the
+/// Person Server no-JS sign-in form.
+///
+/// Admits the login before any credential work, verifies the password with
+/// the realm's credential context, and refunds the admission on success.
+/// Callers keep their own response shape (JSON vs 303 redirect) but share
+/// this authentication and the [`establish_session`] cookie issuance below,
+/// so cookie attributes stay identical by construction.
+pub async fn authenticate_password_login<R: Repository>(
+    state: &Arc<SharedState<R>>,
+    realm: &str,
+    email: &str,
+    password: &str,
+    limiter: &Arc<PasswordAttemptLimiter>,
+) -> Result<crate::auth::AuthResult, QidError> {
+    let realm_config = state.require_realm(realm)?;
 
     if !realm_config.accepts_password_authentication() {
-        return qid_http::error_response(QidError::Unauthorized {
+        return Err(QidError::Unauthorized {
             message: "password authentication is disabled for this realm".to_string(),
         });
     }
@@ -44,22 +49,19 @@ pub async fn password_auth<R: Repository>(
     // count are the counts of the limiter the session routes and the
     // OIDC authorization endpoint share, so both paths refuse the same
     // logins and a refused login costs no Argon2id work.
-    let Some(admission) = limiter.admit(&realm, &req.email, &policy) else {
+    let Some(admission) = limiter.admit(realm, email, &policy) else {
         metrics::counter!("qid_authn_rate_limited_total", "method" => "password").increment(1);
-        return qid_http::error_response(QidError::TooManyRequests {
+        return Err(QidError::TooManyRequests {
             message: "too many login attempts, please wait and try again".to_string(),
         });
     };
-    let credentials = match qid_crypto::realm_password_context(&state, &realm) {
-        Ok(credentials) => credentials,
-        Err(error) => return qid_http::error_response(error),
-    };
+    let credentials = qid_crypto::realm_password_context(state, realm)?;
     let authenticator =
         Authenticator::new(state.repo.clone(), policy, state.failure_budget.clone())
             .with_credentials(credentials);
     metrics::counter!("qid_authn_attempts_total", "method" => "password").increment(1);
-    let auth_result = match authenticator
-        .authenticate_password(&RealmId(realm.clone()), &req.email, &req.password)
+    match authenticator
+        .authenticate_password(&RealmId(realm.to_owned()), email, password)
         .await
     {
         Ok(r) => {
@@ -67,18 +69,39 @@ pub async fn password_auth<R: Repository>(
             // A successful login refunds exactly the admission it spent
             // on its account and on its realm.
             limiter.succeeded(admission);
-            r
+            Ok(r)
         }
         Err(e) => {
             metrics::counter!("qid_authn_failures_total", "method" => "password").increment(1);
             metrics::counter!(
                 "qid_login_failures_total",
-                "realm" => realm.clone(),
+                "realm" => realm.to_owned(),
                 "reason" => e.error_code().as_str()
             )
             .increment(1);
-            return qid_http::error_response(e);
+            Err(e)
         }
+    }
+}
+
+pub async fn password_auth<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+    Extension(limiter): Extension<Arc<PasswordAttemptLimiter>>,
+    Path(realm): Path<String>,
+    headers: HeaderMap,
+    JsonObject(req): JsonObject<PasswordAuthRequest>,
+) -> Response {
+    let auth_result = match authenticate_password_login(
+        &state,
+        &realm,
+        &req.email,
+        &req.password,
+        &limiter,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return qid_http::error_response(e),
     };
 
     let result = match crate::auth::push_factor_satisfied(
@@ -99,7 +122,13 @@ pub async fn password_auth<R: Repository>(
     })
 }
 
-pub(super) async fn establish_session<R: Repository>(
+/// Create a browser session for an authenticated password login and render
+/// the `Set-Cookie` issuance the JSON and form logins share.
+///
+/// The cookie stays host-only (`__Host-` prefix, no `Domain`, `Secure`,
+/// `HttpOnly`, `Path=/`); both login surfaces call this one function so the
+/// attributes cannot drift.
+pub async fn establish_session<R: Repository>(
     state: &Arc<SharedState<R>>,
     realm: &str,
     headers: &HeaderMap,

@@ -170,13 +170,14 @@ pub struct UserResponse {
     email: String,
 }
 
-mod password;
+pub mod password;
 mod push;
 mod push_enrollment;
 mod session;
 mod webauthn;
 
 pub(crate) use password::password_auth;
+pub use password::{authenticate_password_login, establish_session};
 pub(crate) use session::{session_refresh, session_revoke};
 pub(crate) use webauthn::{
     webauthn_auth_finish, webauthn_auth_start, webauthn_discoverable_auth_finish,

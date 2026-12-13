@@ -11,7 +11,7 @@
 //! JWTs on the active-grant path.
 
 use axum::{
-    Router,
+    Extension, Form, Router,
     body::Bytes,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -39,6 +39,21 @@ pub const PERSON_SERVER_JWKS_PATH: &str = "/.well-known/jwks.json";
 pub const PERSON_TOKEN_PATH: &str = "/person-token";
 /// Browser-session interaction decision paths (never CSRF-exempt).
 pub const PERSON_TOKEN_INTERACTION_PATH: &str = "/person-token/interaction";
+/// No-JS sign-in form endpoint (never CSRF-exempt).
+///
+/// Plain `application/x-www-form-urlencoded` `{email, password, return_to}`
+/// posting to the Person Server host. It authenticates through the shared
+/// password-login core (`qid_session::api::password`) so the host-only
+/// session cookie issuance is identical to the JSON password API, then
+/// `303` redirects to the validated same-host `return_to`.
+pub const PERSON_TOKEN_FORM_SIGNIN_PATH: &str = "/person-token/interaction/signin";
+/// No-JS consent decision form endpoint (never CSRF-exempt).
+///
+/// Plain `application/x-www-form-urlencoded` `{code, decision}` posting to
+/// the Person Server host. It invokes the same decide core as the JSON
+/// handler below, then `303` redirects back to the interaction URL, which
+/// renders the decided state for HTML clients.
+pub const PERSON_TOKEN_FORM_DECIDE_PATH: &str = "/person-token/interaction/decide";
 /// Signed agent polling path template (never CSRF-exempt).
 pub const PERSON_TOKEN_PENDING_PATH: &str = "/person-token/pending/:id";
 /// Browser-session consent listing path (never CSRF-exempt).
@@ -72,6 +87,14 @@ pub fn routes<R: qid_storage::prelude::Repository>() -> Router<Arc<SharedState<R
             PERSON_TOKEN_INTERACTION_PATH,
             axum::routing::get(get_person_token_interaction::<R>)
                 .post(post_person_token_interaction::<R>),
+        )
+        .route(
+            PERSON_TOKEN_FORM_SIGNIN_PATH,
+            axum::routing::post(post_person_token_interaction_signin::<R>),
+        )
+        .route(
+            PERSON_TOKEN_FORM_DECIDE_PATH,
+            axum::routing::post(post_person_token_interaction_decide::<R>),
         )
         .route(
             PERSON_TOKEN_PENDING_PATH,
@@ -1555,15 +1578,20 @@ where
 //
 // A real browser redirected to the Person Server host has no session there:
 // the session cookie is host-only, so a main-host session never crosses
-// over. The pages below close that gap without a parallel login stack. The
+// over. The pages below close that gap without JavaScript so they work under
+// the production `script-src 'none'` CSP and with plain form posts. The
 // single Axum router already serves every host (Person Server scope is the
-// per-handler `realm_for_host` match), so the existing password API is
-// reachable on the Person Server host as-is; the sign-in page just calls it
-// there and navigates back. CSRF needs no token: like every other
-// browser-cookie route, the interaction paths stay under the Origin/Referer
-// same-origin CSRF layer, and the pages decide through `fetch` with
-// same-origin credentials and JSON bodies (the device verification page
-// precedent), leaving the JSON decide contract untouched.
+// per-handler `realm_for_host` match). Sign-in posts
+// `application/x-www-form-urlencoded` credentials to a Person Server form
+// endpoint that reuses the shared password-login core
+// (`qid_session::api::password::authenticate_password_login` plus
+// `establish_session`), so the host-only session cookie issuance is
+// identical to the JSON password API. Consent posts approve/deny forms to a
+// form decide endpoint that invokes the same decide core as the JSON
+// handler. CSRF needs no token: like every other browser-cookie route, the
+// interaction and form paths stay under the Origin/Referer same-origin CSRF
+// layer, and the forms are same-origin POSTs. The JSON contracts are
+// unchanged for API clients.
 // ---------------------------------------------------------------------------
 
 /// Whether the client prefers the browser pages: any `Accept` entry naming
@@ -1640,26 +1668,27 @@ fn html_error_page(error: &str, detail: Option<&str>) -> String {
     )
 }
 
-/// Sign-in page for browsers without a session on this host. It signs in
-/// through the existing password API on this same host (whose `Set-Cookie`
-/// stays host-only: no `Domain` is ever set), then navigates back to the
-/// server-validated relative return target. No interaction details are
-/// embedded: validity is checked only after login.
-fn signin_page(login_path: &str, return_to: &str) -> String {
-    // JSON supplies JavaScript string escaping; escaping '<' also prevents an
-    // embedded value from closing the HTML script element.
-    let login = serde_json::json!({"path": login_path, "return_to": return_to})
-        .to_string()
-        .replace('<', "\\u003c");
+/// Sign-in page for browsers without a session on this host: a plain
+/// `POST` form (no JavaScript) to the Person Server form endpoint on this
+/// same host (whose `Set-Cookie` stays host-only: no `Domain` is ever set).
+/// Success `303` redirects to the server-validated relative return target.
+/// No interaction details are embedded: validity is checked only after
+/// login. Credentials travel in the form body only, never in the URL.
+fn signin_page(form_action: &str, return_to: &str, error: Option<&str>) -> String {
+    let message = error
+        .map(|message| format!("<p>{}</p>", html_escape(message)))
+        .unwrap_or_default();
     format!(
-        "<!doctype html><html><body><h1>Sign in to continue</h1><p>This person-token request needs a signed-in user on this host. Sign in below; you will return to your request afterwards.</p><form id=\"signin\"><label>Email <input name=\"email\" type=\"email\" autocomplete=\"username\"/></label> <label>Password <input name=\"password\" type=\"password\" autocomplete=\"current-password\"/></label> <button>Sign in</button></form> <span id=\"result\"></span><script>const login={login};const form=document.getElementById(\"signin\"),result=document.getElementById(\"result\");form.addEventListener(\"submit\",async(e)=>{{e.preventDefault();const data=new FormData(form);const r=await fetch(login.path,{{method:\"POST\",headers:{{\"Content-Type\":\"application/json\"}},body:JSON.stringify({{email:String(data.get(\"email\")??\"\"),password:String(data.get(\"password\")??\"\")}}),credentials:\"same-origin\"}});if(r.ok){{window.location.href=login.return_to;}}else{{result.textContent=\"Sign-in failed: \"+r.status;}}}});</script></body></html>",
+        r#"<!doctype html><html><body><h1>Sign in to continue</h1><p>This person-token request needs a signed-in user on this host. Sign in below; you will return to your request afterwards.</p>{message}<form method="post" action="{}"><label>Email <input name="email" type="email" autocomplete="username"/></label> <label>Password <input name="password" type="password" autocomplete="current-password"/></label> <input type="hidden" name="return_to" value="{}"/><button>Sign in</button></form></body></html>"#,
+        html_escape(form_action),
+        html_escape(return_to),
     )
 }
 
 /// Consent page for the bound user: the same fields the JSON lookup returns
-/// (agent, resource, interaction id, expiry) with approve/deny controls that
-/// decide through the existing JSON endpoint. After the decision the page
-/// says how the token reaches the agent: the agent polls
+/// (agent, resource, interaction id, expiry) with plain approve/deny forms
+/// (no JavaScript) posting to the form decide endpoint. After the decision
+/// the completion view says how the token reaches the agent: the agent polls
 /// `GET /person-token/pending/:id` and then calls `POST /person-token` to be
 /// issued the token. The browser itself never receives a token.
 fn consent_page(
@@ -1669,16 +1698,45 @@ fn consent_page(
     code: &str,
     expires_at: u64,
 ) -> String {
-    let pending_path = format!("/person-token/pending/{interaction_id}");
-    let request = serde_json::json!({"path": PERSON_TOKEN_INTERACTION_PATH, "code": code, "pending": pending_path})
-        .to_string()
-        .replace('<', "\\u003c");
     format!(
-        "<!doctype html><html><body><h1>Approve person-token access?</h1><p>Agent <b>{}</b> requests access to resource <b>{}</b>.</p><p>Interaction <b>{}</b> expires at {}.</p><button id=\"approve\">Approve</button> <button id=\"deny\">Deny</button> <span id=\"result\"></span><script>const request={request};async function decide(decision){{const r=await fetch(request.path,{{method:\"POST\",headers:{{\"Content-Type\":\"application/json\"}},body:JSON.stringify({{code:request.code,decision}}),credentials:\"same-origin\"}});const result=document.getElementById(\"result\");if(r.ok){{const approved=decision===\"approve\";result.textContent=approved?\"Approved. The agent polls GET \"+request.pending+\" and then calls POST /person-token to receive its token.\":\"Denied. The agent sees the denial when it polls GET \"+request.pending+\".\";}}else{{result.textContent=\"Decision failed: \"+r.status;}}}}document.getElementById(\"approve\").onclick=()=>decide(\"approve\");document.getElementById(\"deny\").onclick=()=>decide(\"deny\");</script></body></html>",
+        r#"<!doctype html><html><body><h1>Approve person-token access?</h1><p>Agent <b>{}</b> requests access to resource <b>{}</b>.</p><p>Interaction <b>{}</b> expires at {}.</p><form method="post" action="{}"><input type="hidden" name="code" value="{}"/><input type="hidden" name="decision" value="approve"/><button>Approve</button></form> <form method="post" action="{}"><input type="hidden" name="code" value="{}"/><input type="hidden" name="decision" value="deny"/><button>Deny</button></form></body></html>"#,
         html_escape(agent_id),
         html_escape(resource),
         html_escape(interaction_id),
         expires_at,
+        html_escape(PERSON_TOKEN_FORM_DECIDE_PATH),
+        html_escape(code),
+        html_escape(PERSON_TOKEN_FORM_DECIDE_PATH),
+        html_escape(code),
+    )
+}
+
+/// Decided completion view for HTML clients after the form decide `303`.
+///
+/// The JSON lookup keeps its `410 invalid_code` contract for decided
+/// interactions; only the browser page renders this state. It states how the
+/// agent observes the outcome: the agent polls
+/// `GET /person-token/pending/:id` and then calls `POST /person-token` when
+/// approved, and sees the denial when polling when denied.
+fn decided_page(agent_id: &str, resource: &str, interaction_id: &str, approved: bool) -> String {
+    let pending_path = format!("/person-token/pending/{interaction_id}");
+    let message = if approved {
+        format!(
+            "Approved. The agent polls GET {} and then calls POST /person-token to receive its token.",
+            html_escape(&pending_path)
+        )
+    } else {
+        format!(
+            "Denied. The agent sees the denial when it polls GET {}.",
+            html_escape(&pending_path)
+        )
+    };
+    format!(
+        "<!doctype html><html><body><h1>Person-token request decided</h1><p>Agent <b>{}</b> for resource <b>{}</b>.</p><p>Interaction <b>{}</b>.</p><p>{}</p></body></html>",
+        html_escape(agent_id),
+        html_escape(resource),
+        html_escape(interaction_id),
+        message,
     )
 }
 
@@ -1690,11 +1748,13 @@ fn consent_page(
 /// user, and non-pending interactions. A pending interaction past its expiry
 /// is `408 expired`.
 ///
-/// Browsers asking for HTML (`Accept: text/html`) get pages instead of JSON:
-/// without a session, a sign-in page that logs in on this same host through
-/// the existing password API and returns to the interaction; with a session,
-/// a consent page with approve/deny controls posting to the same decide
-/// endpoint. The JSON contract is unchanged for other clients.
+/// Browsers asking for HTML (`Accept: text/html`) get no-JS pages instead of
+/// JSON (working under `script-src 'none'`): without a session, a `401`
+/// sign-in page with a plain `POST` form to the form sign-in endpoint that
+/// `303` redirects to the interaction; with a session, a `200` consent page
+/// with plain approve/deny forms posting to the form decide endpoint, and
+/// the decided completion state after the redirect. The JSON contract is
+/// unchanged for other clients.
 async fn get_person_token_interaction<R>(
     State(state): State<Arc<SharedState<R>>>,
     headers: HeaderMap,
@@ -1715,10 +1775,13 @@ where
             }
             // No interaction lookup without a session: the sign-in page
             // carries no agent, resource, or validity details.
-            let login_path = state.paths.auth_password.replace(":realm", &realm.id);
             return html_response(
                 StatusCode::UNAUTHORIZED,
-                signin_page(&login_path, &interaction_return_target(&query)),
+                signin_page(
+                    PERSON_TOKEN_FORM_SIGNIN_PATH,
+                    &interaction_return_target(&query),
+                    None,
+                ),
             );
         }
     };
@@ -1763,6 +1826,34 @@ where
         return invalid_code();
     }
     if interaction.status != qid_core::aauth::PersonTokenInteractionStatus::Pending {
+        if html {
+            use qid_core::aauth::PersonTokenInteractionStatus as Status;
+            match interaction.status {
+                Status::Approved => {
+                    return html_response(
+                        StatusCode::OK,
+                        decided_page(
+                            &interaction.agent_id,
+                            &interaction.resource,
+                            &interaction.id,
+                            true,
+                        ),
+                    );
+                }
+                Status::Denied => {
+                    return html_response(
+                        StatusCode::OK,
+                        decided_page(
+                            &interaction.agent_id,
+                            &interaction.resource,
+                            &interaction.id,
+                            false,
+                        ),
+                    );
+                }
+                _ => return invalid_code(),
+            }
+        }
         return invalid_code();
     }
     if now >= interaction.expires_at {
@@ -1805,88 +1896,77 @@ where
         .into_response()
 }
 
-/// Browser-session interaction decision.
+/// Shared decide core behind the JSON and form decision endpoints.
 ///
-/// The session is required first; the body carries `{code, decision}` where
-/// the code normalizes as [`normalize_interaction_code`] (`410
-/// invalid_code` otherwise) and the decision is exactly `approve` or `deny`
-/// (`400 invalid_request` otherwise). Unknown codes are `410`, and a code
-/// bound to another user is `403 invalid_code` without touching storage.
-/// The decision commits atomically with its audit event: approve returns
-/// the interaction and grant expiries, deny returns the denial, a raced or
-/// replayed code is `410 invalid_code`, an unknown code is `410`, a user
-/// mismatch is `403 invalid_code`, and an interaction that can no longer be
-/// decided is `409 interaction_unavailable`.
-async fn post_person_token_interaction<R>(
-    State(state): State<Arc<SharedState<R>>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response
+/// Resolves the code, validates the decision, and commits the decision
+/// atomically with its audit event through the single storage call. Both
+/// surfaces invoke this one function so the decision semantics cannot drift;
+/// only the success rendering differs (JSON body vs `303` redirect). The
+/// error triple mirrors the JSON problem contract (`status`, `error`,
+/// `detail`) so the form handler renders the same statuses as HTML.
+struct DecideSuccess {
+    interaction_id: String,
+    agent_id: String,
+    resource: String,
+    expires_at: u64,
+    grant_expires_at: Option<u64>,
+    approved: bool,
+    code_raw: String,
+}
+
+async fn decide_interaction_core<R>(
+    state: &SharedState<R>,
+    realm: &qid_core::config::RealmConfig,
+    issuer: &str,
+    realm_id: &qid_core::tenant::RealmId,
+    session: &qid_core::models::Session,
+    code_raw: &str,
+    decision_raw: &str,
+) -> Result<DecideSuccess, (StatusCode, &'static str, Option<String>)>
 where
     R: qid_storage::prelude::Repository,
 {
     use qid_core::aauth::{
         PersonTokenConsentDecision, PersonTokenConsentDecisionOutcome, PersonTokenInteractionStatus,
     };
-    let Some((realm, issuer, realm_id)) = person_token_scope(&state, &headers) else {
-        return problem(StatusCode::NOT_FOUND, "not_found", None);
+    let invalid_code = || (StatusCode::GONE, "invalid_code", None::<String>);
+    let Some(normalized) = normalize_interaction_code(code_raw) else {
+        return Err(invalid_code());
     };
-    let session = match active_session(&state, &headers, &realm).await {
-        Ok(session) => session,
-        Err(response) => return response,
+    let decision = match decision_raw {
+        "approve" => PersonTokenConsentDecision::Approve,
+        "deny" => PersonTokenConsentDecision::Deny,
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                Some("decision must be approve or deny".to_string()),
+            ));
+        }
     };
     let now = qid_core::util::now_seconds();
-    let invalid_code = || problem(StatusCode::GONE, "invalid_code", None);
-    let value: serde_json::Value = match serde_json::from_slice(&body) {
-        Ok(value) => value,
-        Err(_) => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                Some("invalid JSON body"),
-            );
-        }
-    };
-    let Some(object) = value.as_object() else {
-        return problem(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            Some("body must be a JSON object"),
-        );
-    };
-    let Some(code_raw) = object.get("code").and_then(|value| value.as_str()) else {
-        return invalid_code();
-    };
-    let Some(normalized) = normalize_interaction_code(code_raw) else {
-        return invalid_code();
-    };
-    let decision = match object.get("decision").and_then(|value| value.as_str()) {
-        Some("approve") => PersonTokenConsentDecision::Approve,
-        Some("deny") => PersonTokenConsentDecision::Deny,
-        _ => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                Some("decision must be approve or deny"),
-            );
-        }
-    };
     let code_hash = interaction_code_hash(&normalized);
     let interaction = match state
         .repo
-        .aauth_person_token_interaction_by_code_hash(&realm_id, &issuer, &code_hash)
+        .aauth_person_token_interaction_by_code_hash(realm_id, issuer, &code_hash)
         .await
     {
         Ok(Some(interaction)) => interaction,
-        Ok(None) => return invalid_code(),
-        Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None),
+        Ok(None) => return Err(invalid_code()),
+        Err(_) => {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                None::<String>,
+            ));
+        }
     };
     if interaction.user_id != session.user_id {
-        return problem(
+        return Err((
             StatusCode::FORBIDDEN,
             "invalid_code",
-            Some("code is not bound to this session"),
-        );
+            Some("code is not bound to this session".to_string()),
+        ));
     }
     let action = match decision {
         PersonTokenConsentDecision::Approve => "aauth.person_token_consent.granted",
@@ -1912,8 +1992,8 @@ where
     match state
         .repo
         .decide_aauth_person_token_interaction(
-            &realm_id,
-            &issuer,
+            realm_id,
+            issuer,
             &code_hash,
             &session.user_id,
             decision,
@@ -1922,22 +2002,331 @@ where
         )
         .await
     {
-        Err(_) => problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None),
+        Err(_) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            None::<String>,
+        )),
         Ok(PersonTokenConsentDecisionOutcome::Decided { interaction, grant }) => {
-            if interaction.status == PersonTokenInteractionStatus::Approved {
-                let grant_expires_at = grant
-                    .map(|grant| grant.expires_at)
-                    .unwrap_or(interaction.expires_at);
+            let approved = interaction.status == PersonTokenInteractionStatus::Approved;
+            Ok(DecideSuccess {
+                interaction_id: interaction.id.clone(),
+                agent_id: interaction.agent_id.clone(),
+                resource: interaction.resource.clone(),
+                expires_at: interaction.expires_at,
+                grant_expires_at: grant.map(|grant| grant.expires_at),
+                approved,
+                code_raw: code_raw.to_owned(),
+            })
+        }
+        Ok(PersonTokenConsentDecisionOutcome::UserMismatch) => Err((
+            StatusCode::FORBIDDEN,
+            "invalid_code",
+            Some("code is not bound to this session".to_string()),
+        )),
+        Ok(PersonTokenConsentDecisionOutcome::NotFound) => Err(invalid_code()),
+        Ok(PersonTokenConsentDecisionOutcome::Unavailable(existing)) => match existing.status {
+            PersonTokenInteractionStatus::Approved
+            | PersonTokenInteractionStatus::Denied
+            | PersonTokenInteractionStatus::Superseded => Err(invalid_code()),
+            _ => Err((
+                StatusCode::CONFLICT,
+                "interaction_unavailable",
+                Some("interaction can no longer be decided".to_string()),
+            )),
+        },
+    }
+}
+
+/// No-JS sign-in form endpoint: plain `POST` with form-encoded credentials.
+///
+/// Reuses the shared password-login core and cookie issuance with the JSON
+/// password API, under the same session and CSRF checks as every other
+/// browser-cookie route (the interaction paths stay under the
+/// Origin/Referer same-origin layer; this form endpoint passes through it
+/// unchanged). Success sets the host-only session cookie and `303`
+/// redirects to the validated same-host `return_to` (never the credentials).
+/// Failures re-render the sign-in page with a generic message at the same
+/// status the password API would answer, without echoing credentials.
+async fn post_person_token_interaction_signin<R>(
+    State(state): State<Arc<SharedState<R>>>,
+    Extension(limiter): Extension<Arc<qid_session::PasswordAttemptLimiter>>,
+    headers: HeaderMap,
+    Form(fields): Form<HashMap<String, String>>,
+) -> Response
+where
+    R: qid_storage::prelude::Repository,
+{
+    let Some((realm, _issuer, _realm_id)) = person_token_scope(&state, &headers) else {
+        return problem(StatusCode::NOT_FOUND, "not_found", None);
+    };
+    let target = fields
+        .get("return_to")
+        .filter(|candidate| is_safe_return_path(candidate))
+        .cloned()
+        .unwrap_or_else(|| PERSON_TOKEN_INTERACTION_PATH.to_owned());
+    let render_failure = |status: StatusCode, message: &str| {
+        html_response(
+            status,
+            signin_page(PERSON_TOKEN_FORM_SIGNIN_PATH, &target, Some(message)),
+        )
+    };
+    let (email, password) = match (fields.get("email"), fields.get("password")) {
+        (Some(email), Some(password)) if !email.is_empty() && !password.is_empty() => {
+            (email.clone(), password.clone())
+        }
+        _ => return render_failure(StatusCode::BAD_REQUEST, "Sign-in failed."),
+    };
+    let auth_result = match qid_session::api::password::authenticate_password_login(
+        &state, &realm.id, &email, &password, &limiter,
+    )
+    .await
+    {
+        Ok(auth_result) => auth_result,
+        Err(error) => {
+            let status =
+                StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::UNAUTHORIZED);
+            // Mirror the password API status without enumerating users or
+            // echoing the submitted credentials.
+            let message = match status {
+                StatusCode::TOO_MANY_REQUESTS => "Too many sign-in attempts; try again later.",
+                StatusCode::UNAUTHORIZED => "Sign-in failed.",
+                _ => "Sign-in failed.",
+            };
+            let status = if status == StatusCode::UNAUTHORIZED
+                || status == StatusCode::TOO_MANY_REQUESTS
+                || status == StatusCode::BAD_REQUEST
+            {
+                status
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            // Server-side failures (storage/config) keep a generic 500 page
+            // rather than the sign-in form so operators can distinguish them.
+            if error.status_code() >= 500 {
+                return html_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    html_error_page("server_error", None),
+                );
+            }
+            return render_failure(status, message);
+        }
+    };
+    // A password login that still needs a push approval cannot finish here;
+    // surface it as a generic sign-in message at the password API's `202`
+    // status rather than creating a session without the second factor.
+    match qid_session::auth::push_factor_satisfied(
+        state.repo.as_ref(),
+        &realm.id.clone().into(),
+        &auth_result.user.id,
+        &auth_result.amr,
+    )
+    .await
+    {
+        Ok(false) => {
+            return render_failure(
+                StatusCode::ACCEPTED,
+                "Additional approval is required to finish sign-in.",
+            );
+        }
+        Ok(true) => {}
+        Err(_) => {
+            return html_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                html_error_page("server_error", None),
+            );
+        }
+    }
+    let established = match qid_session::api::password::establish_session(
+        &state,
+        &realm.id,
+        &headers,
+        auth_result,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => {
+            return html_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                html_error_page("server_error", None),
+            );
+        }
+    };
+    let set_cookie = established.headers().get(header::SET_COOKIE).cloned();
+    let mut headers_out = no_store_headers();
+    if let Some(cookie) = set_cookie {
+        headers_out.insert(header::SET_COOKIE, cookie);
+    }
+    let location = HeaderValue::from_str(&target)
+        .unwrap_or_else(|_| HeaderValue::from_static(PERSON_TOKEN_INTERACTION_PATH));
+    headers_out.insert(header::LOCATION, location);
+    (StatusCode::SEE_OTHER, headers_out).into_response()
+}
+
+/// No-JS consent decision form endpoint: plain `POST` with form-encoded
+/// `{code, decision}`.
+///
+/// Invokes the same [`decide_interaction_core`] as the JSON handler under
+/// the same session and CSRF checks (same-origin form POSTs pass through
+/// the Origin/Referer layer unchanged). Success `303` redirects back to the
+/// interaction URL, which renders the decided completion state for HTML
+/// clients. Failures render the HTML error page at the same status the JSON
+/// handler would answer.
+async fn post_person_token_interaction_decide<R>(
+    State(state): State<Arc<SharedState<R>>>,
+    headers: HeaderMap,
+    Form(fields): Form<HashMap<String, String>>,
+) -> Response
+where
+    R: qid_storage::prelude::Repository,
+{
+    let Some((realm, issuer, realm_id)) = person_token_scope(&state, &headers) else {
+        return problem(StatusCode::NOT_FOUND, "not_found", None);
+    };
+    let session = match active_session(&state, &headers, &realm).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let render_failure = |status: StatusCode, error: &str, detail: Option<String>| {
+        html_response(status, html_error_page(error, detail.as_deref()))
+    };
+    let (code_raw, decision_raw) = match (fields.get("code"), fields.get("decision")) {
+        (Some(code), Some(decision)) => (code.clone(), decision.clone()),
+        (None, _) => {
+            return render_failure(StatusCode::GONE, "invalid_code", None);
+        }
+        (_, None) => {
+            return render_failure(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                Some("decision must be approve or deny".to_string()),
+            );
+        }
+    };
+    match decide_interaction_core(
+        &state,
+        &realm,
+        &issuer,
+        &realm_id,
+        &session,
+        &code_raw,
+        &decision_raw,
+    )
+    .await
+    {
+        Ok(success) => {
+            let location_value = format!(
+                "{PERSON_TOKEN_INTERACTION_PATH}?code={}",
+                urlencoding::encode(&success.code_raw)
+            );
+            let mut headers_out = no_store_headers();
+            match HeaderValue::from_str(&location_value) {
+                Ok(location) => {
+                    headers_out.insert(header::LOCATION, location);
+                }
+                Err(_) => {
+                    return render_failure(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None);
+                }
+            }
+            (StatusCode::SEE_OTHER, headers_out).into_response()
+        }
+        Err((status, error, detail)) => render_failure(status, error, detail),
+    }
+}
+
+/// Browser-session interaction decision.
+///
+/// The session is required first; the body carries `{code, decision}` where
+/// the code normalizes as [`normalize_interaction_code`] (`410
+/// invalid_code` otherwise) and the decision is exactly `approve` or `deny`
+/// (`400 invalid_request` otherwise). Unknown codes are `410`, and a code
+/// bound to another user is `403 invalid_code` without touching storage.
+/// The decision commits atomically with its audit event: approve returns
+/// the interaction and grant expiries, deny returns the denial, a raced or
+/// replayed code is `410 invalid_code`, an unknown code is `410`, a user
+/// mismatch is `403 invalid_code`, and an interaction that can no longer be
+/// decided is `409 interaction_unavailable`.
+async fn post_person_token_interaction<R>(
+    State(state): State<Arc<SharedState<R>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response
+where
+    R: qid_storage::prelude::Repository,
+{
+    let Some((realm, issuer, realm_id)) = person_token_scope(&state, &headers) else {
+        return problem(StatusCode::NOT_FOUND, "not_found", None);
+    };
+    let session = match active_session(&state, &headers, &realm).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let invalid_code = || problem(StatusCode::GONE, "invalid_code", None);
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                Some("invalid JSON body"),
+            );
+        }
+    };
+    let Some(object) = value.as_object() else {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            Some("body must be a JSON object"),
+        );
+    };
+    let Some(code_raw) = object.get("code").and_then(|value| value.as_str()) else {
+        return invalid_code();
+    };
+    let Some(decision_raw) = object.get("decision").and_then(|value| value.as_str()) else {
+        // A missing decision is `400`; a present-but-undecidable code stays
+        // `410`. This matches the shared core: unknown decision strings are
+        // invalid requests, while unknown codes are invalid codes.
+        let decision_value = object.get("decision");
+        if decision_value.is_none() {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                Some("decision must be approve or deny"),
+            );
+        }
+        return match decide_interaction_core(
+            &state, &realm, &issuer, &realm_id, &session, code_raw, "",
+        )
+        .await
+        {
+            Ok(_) => invalid_code(),
+            Err((status, error, detail)) => problem(status, error, detail.as_deref()),
+        };
+    };
+    match decide_interaction_core(
+        &state,
+        &realm,
+        &issuer,
+        &realm_id,
+        &session,
+        code_raw,
+        decision_raw,
+    )
+    .await
+    {
+        Ok(success) => {
+            if success.approved {
                 (
                     StatusCode::OK,
                     no_store_headers(),
                     Json(serde_json::json!({
                         "status": "approved",
-                        "interaction_id": interaction.id,
-                        "agent_id": interaction.agent_id,
-                        "resource": interaction.resource,
-                        "expires_at": interaction.expires_at,
-                        "grant_expires_at": grant_expires_at,
+                        "interaction_id": success.interaction_id,
+                        "agent_id": success.agent_id,
+                        "resource": success.resource,
+                        "expires_at": success.expires_at,
+                        "grant_expires_at": success.grant_expires_at.unwrap_or(success.expires_at),
                     })),
                 )
                     .into_response()
@@ -1947,30 +2336,15 @@ where
                     no_store_headers(),
                     Json(serde_json::json!({
                         "status": "denied",
-                        "interaction_id": interaction.id,
-                        "agent_id": interaction.agent_id,
-                        "resource": interaction.resource,
+                        "interaction_id": success.interaction_id,
+                        "agent_id": success.agent_id,
+                        "resource": success.resource,
                     })),
                 )
                     .into_response()
             }
         }
-        Ok(PersonTokenConsentDecisionOutcome::UserMismatch) => problem(
-            StatusCode::FORBIDDEN,
-            "invalid_code",
-            Some("code is not bound to this session"),
-        ),
-        Ok(PersonTokenConsentDecisionOutcome::NotFound) => invalid_code(),
-        Ok(PersonTokenConsentDecisionOutcome::Unavailable(existing)) => match existing.status {
-            PersonTokenInteractionStatus::Approved
-            | PersonTokenInteractionStatus::Denied
-            | PersonTokenInteractionStatus::Superseded => invalid_code(),
-            _ => problem(
-                StatusCode::CONFLICT,
-                "interaction_unavailable",
-                Some("interaction can no longer be decided"),
-            ),
-        },
+        Err((status, error, detail)) => problem(status, error, detail.as_deref()),
     }
 }
 

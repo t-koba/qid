@@ -130,8 +130,10 @@ async fn setup() -> (
     );
     let paths = ServerPaths::default();
     let limiter = Arc::new(qid_session::PasswordAttemptLimiter::new());
-    // Same composition production serves: OIDC routes (including AAuth) plus
-    // the session password API, behind the same same-origin CSRF layer.
+    // Same composition production serves (see qidd/src/main.rs
+    // `with_http_middleware`): OIDC routes (including AAuth) plus the
+    // session password API, behind the same same-origin CSRF layer and the
+    // production CSP layer (`script-src 'none'`).
     let app = qid_oidc::routes_with_password_attempt_limiter(&paths, Arc::clone(&limiter))
         .merge(qid_session::auth_routes_with_password_attempt_limiter(
             &paths, limiter,
@@ -140,7 +142,8 @@ async fn setup() -> (
         .layer(axum::middleware::from_fn_with_state(
             qid_http::CsrfConfig::new(paths, "https"),
             qid_http::csrf_protection_layer,
-        ));
+        ))
+        .layer(axum::middleware::from_fn(qid_http::csp_headers_layer));
     assert_eq!(cookie_name, "__Host-qid", "host-only cookie prefix");
     (app, state, public_jwk, generated.private_pem, dir)
 }
@@ -292,6 +295,76 @@ async fn send(
     (status, response_headers, bytes)
 }
 
+async fn send_form(
+    app: axum::Router,
+    method: Method,
+    uri: &str,
+    headers: HeaderMap,
+    fields: &[(&str, &str)],
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let body = fields
+        .iter()
+        .map(|(k, v)| format!("{}={}", urlencoding_encode(k), urlencoding_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (name, value) in &headers {
+        builder = builder.header(name, value);
+    }
+    builder = builder.header("content-type", "application/x-www-form-urlencoded");
+    let request = builder.body(Body::from(body)).unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let response_headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap()
+        .to_vec();
+    (status, response_headers, bytes)
+}
+
+fn html_unescape(value: &str) -> String {
+    value
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+}
+
+fn form_action(page: &str) -> String {
+    let marker = "action=\"";
+    let start = page.find(marker).expect("form action missing") + marker.len();
+    let rest = &page[start..];
+    let end = rest.find('"').expect("form action unterminated");
+    html_unescape(&rest[..end])
+}
+
+fn hidden_input(page: &str, name: &str) -> String {
+    let marker = format!("name=\"{name}\"");
+    let start = page
+        .find(&marker)
+        .unwrap_or_else(|| panic!("hidden input {name} missing"));
+    let rest = &page[start..];
+    let value_marker = "value=\"";
+    let value_start = rest.find(value_marker).expect("hidden value missing") + value_marker.len();
+    let value_rest = &rest[value_start..];
+    let end = value_rest.find('"').expect("hidden value unterminated");
+    html_unescape(&value_rest[..end])
+}
+
+fn assert_no_credentials_in_url(url: &str) {
+    assert!(
+        !url.contains(PASSWORD),
+        "credentials must never appear in a URL: {url}"
+    );
+    assert!(
+        !url.contains(OWNER_EMAIL),
+        "credentials must never appear in a URL: {url}"
+    );
+}
+
 fn requirement_code(headers: &HeaderMap) -> String {
     let value = headers
         .get("aauth-requirement")
@@ -356,11 +429,12 @@ async fn browser_consent_on_person_server_host() {
         "/person-token/interaction?code={}",
         urlencoding_encode(&code)
     );
+    assert_no_credentials_in_url(&page_uri);
     let mut no_cookie = HeaderMap::new();
     no_cookie.insert("host", HeaderValue::from_static(PS_HOST));
 
-    // 2a. Browser without a cookie gets the sign-in page on the same host,
-    // with no interaction details leaked.
+    // 2a. Browser without a cookie gets the no-JS sign-in page on the same
+    // host, with no interaction details leaked. Production CSP applies.
     let mut html_headers = no_cookie.clone();
     html_headers.insert("accept", HeaderValue::from_static("text/html"));
     let (status, response_headers, body) = send(
@@ -378,10 +452,30 @@ async fn browser_consent_on_person_server_host() {
             .unwrap()
             .starts_with("text/html")
     );
+    let csp = response_headers
+        .get("content-security-policy")
+        .expect("production CSP must be present")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        csp.contains("script-src 'none'"),
+        "production CSP must disable scripts: {csp}"
+    );
     let page = String::from_utf8(body).unwrap();
     assert!(page.contains("Sign in to continue"), "{page}");
-    assert!(page.contains("/api/v1/test/auth/password"), "{page}");
-    assert!(page.contains(&page_uri), "{page}");
+    assert!(
+        !page.contains("<script"),
+        "no-JS page must not contain scripts: {page}"
+    );
+    assert!(
+        page.contains("method=\"post\""),
+        "sign-in must be a plain POST form: {page}"
+    );
+    let signin_action = form_action(&page);
+    assert_eq!(signin_action, "/person-token/interaction/signin", "{page}");
+    let signin_return_to = hidden_input(&page, "return_to");
+    assert_eq!(signin_return_to, page_uri, "{page}");
     assert!(
         !page.contains(AGENT),
         "sign-in page must not leak the agent"
@@ -398,18 +492,31 @@ async fn browser_consent_on_person_server_host() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["error"], "unauthorized");
 
-    // 3. Login happens on the Person Server host over plain HTTP in this
-    // test (the handler is the same one production serves); the cookie it
-    // sets is host-only.
-    let (status, login_headers, _) = send(
+    // 3. The browser submits the sign-in form exactly as a JS-disabled
+    // browser would: form-encoded credentials in the body, never in the URL.
+    let mut form_headers = no_cookie.clone();
+    form_headers.insert("origin", HeaderValue::from_static(ISSUER));
+    let (status, login_headers, body) = send_form(
         app.clone(),
         Method::POST,
-        "/api/v1/test/auth/password",
-        no_cookie.clone(),
-        Some(serde_json::json!({"email": OWNER_EMAIL, "password": PASSWORD})),
+        &signin_action,
+        form_headers.clone(),
+        &[
+            ("email", OWNER_EMAIL),
+            ("password", PASSWORD),
+            ("return_to", &signin_return_to),
+        ],
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        status,
+        StatusCode::SEE_OTHER,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let location = login_headers["location"].to_str().unwrap().to_owned();
+    assert_eq!(location, page_uri, "{location}");
+    assert_no_credentials_in_url(&location);
     let set_cookie = login_headers["set-cookie"].to_str().unwrap().to_owned();
     assert!(set_cookie.contains("HttpOnly"), "{set_cookie}");
     assert!(
@@ -417,6 +524,24 @@ async fn browser_consent_on_person_server_host() {
         "host-only: {set_cookie}"
     );
     let session = session_cookie_value(&set_cookie);
+
+    // 3b. An evil form return_to falls back instead of redirecting away.
+    let (status, evil_headers, _) = send_form(
+        app.clone(),
+        Method::POST,
+        &signin_action,
+        form_headers.clone(),
+        &[
+            ("email", OWNER_EMAIL),
+            ("password", PASSWORD),
+            ("return_to", "https://evil.example/x"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let evil_location = evil_headers["location"].to_str().unwrap().to_owned();
+    assert!(!evil_location.contains("evil.example"), "{evil_location}");
+    assert_no_credentials_in_url(&evil_location);
 
     let mut cookie_headers = HeaderMap::new();
     cookie_headers.insert("host", HeaderValue::from_static(PS_HOST));
@@ -438,11 +563,12 @@ async fn browser_consent_on_person_server_host() {
     assert_eq!(json["interaction_id"], interaction_id);
     assert_eq!(json["agent_id"], AGENT);
 
-    // 5. Following the return lands on the consent page after login.
+    // 5. Following the sign-in redirect lands on the no-JS consent page.
+    assert_no_credentials_in_url(&location);
     let (status, response_headers, body) = send(
         app.clone(),
         Method::GET,
-        &page_uri,
+        &location,
         cookie_html.clone(),
         None,
     )
@@ -454,19 +580,36 @@ async fn browser_consent_on_person_server_host() {
             .unwrap()
             .starts_with("text/html")
     );
+    let csp = response_headers
+        .get("content-security-policy")
+        .expect("production CSP must be present")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(csp.contains("script-src 'none'"), "{csp}");
     let page = String::from_utf8(body).unwrap();
+    assert!(!page.contains("<script"), "{page}");
     assert!(page.contains(AGENT), "{page}");
     assert!(page.contains(RESOURCE), "{page}");
     assert!(page.contains(&interaction_id), "{page}");
     assert!(page.contains("Approve") && page.contains("Deny"), "{page}");
     assert!(
-        page.contains(&format!("/person-token/pending/{interaction_id}")),
+        page.contains("/person-token/interaction/decide"),
+        "consent forms must post to the form decide endpoint: {page}"
+    );
+    assert!(
+        page.contains(&format!("/person-token/pending/{interaction_id}"))
+            || page.contains(&interaction_id),
         "{page}"
     );
+    let decide_action = form_action(&page);
+    assert_eq!(decide_action, "/person-token/interaction/decide", "{page}");
+    let decide_code = hidden_input(&page, "code");
 
     // 5b. An evil return_to is ignored: the consent page renders with no
     // trace of the attacker host.
     let evil_uri = format!("{page_uri}&return_to=https://evil.example/x");
+    assert_no_credentials_in_url(&evil_uri);
     let (status, _, body) = send(
         app.clone(),
         Method::GET,
@@ -493,20 +636,52 @@ async fn browser_consent_on_person_server_host() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let page = String::from_utf8(body).unwrap();
     assert!(!page.contains("evil.example"), "{page}");
+    assert!(!page.contains("<script"), "{page}");
     assert!(page.contains("/person-token/interaction?code="), "{page}");
+    assert_eq!(hidden_input(&page, "return_to"), page_uri);
 
-    // 6. Approve through the page's decide path (same-origin fetch shape).
+    // 6. Approve through the no-JS consent form (same-origin form POST).
     let mut decide_headers = cookie_headers.clone();
     decide_headers.insert("origin", HeaderValue::from_static(ISSUER));
-    let (status, _, body) = send(
+    let (status, decide_response, body) = send_form(
         app.clone(),
         Method::POST,
-        "/person-token/interaction",
-        decide_headers,
-        Some(serde_json::json!({"code": code, "decision": "approve"})),
+        &decide_action,
+        decide_headers.clone(),
+        &[("code", &decide_code), ("decision", "approve")],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SEE_OTHER,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let decided_location = decide_response["location"].to_str().unwrap().to_owned();
+    assert_no_credentials_in_url(&decided_location);
+    assert!(
+        decided_location.contains("/person-token/interaction?code="),
+        "{decided_location}"
+    );
+
+    // 6b. Following the decide redirect renders the decided completion view:
+    // the agent can now fetch the token.
+    let (status, _, body) = send(
+        app.clone(),
+        Method::GET,
+        &decided_location,
+        cookie_html.clone(),
+        None,
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let page = String::from_utf8(body).unwrap();
+    assert!(!page.contains("<script"), "{page}");
+    assert!(page.contains("Approved"), "{page}");
+    assert!(
+        page.contains(&format!("/person-token/pending/{interaction_id}")),
+        "completion view must point the agent at its pending poll: {page}"
+    );
 
     // 7. The agent now completes issuance through the existing flow.
     let issue_body = serde_json::json!({"resource": RESOURCE});
@@ -532,7 +707,7 @@ async fn browser_consent_on_person_server_host() {
     assert!(json.get("person_token").and_then(|v| v.as_str()).is_some());
 
     // 8. Deny path works too: open a second interaction for a resource
-    // with no active grant yet, and deny it.
+    // with no active grant yet, and deny it through the no-JS form.
     let open_body = serde_json::json!({"resource": "https://other.example.com", "capabilities": ["interaction"]});
     let open_bytes = serde_json::to_vec(&open_body).unwrap();
     let digest = content_digest(&open_bytes);
@@ -554,17 +729,48 @@ async fn browser_consent_on_person_server_host() {
     assert_eq!(status, StatusCode::ACCEPTED);
     let deny_code = requirement_code(&headers);
     let deny_pending = pending_id(&headers);
-    let mut deny_headers = cookie_headers.clone();
-    deny_headers.insert("origin", HeaderValue::from_static(ISSUER));
-    let (status, _, _) = send(
+    let deny_uri = format!(
+        "/person-token/interaction?code={}",
+        urlencoding_encode(&deny_code)
+    );
+    assert_no_credentials_in_url(&deny_uri);
+    let (status, _, body) = send(
         app.clone(),
-        Method::POST,
-        "/person-token/interaction",
-        deny_headers,
-        Some(serde_json::json!({"code": deny_code, "decision": "deny"})),
+        Method::GET,
+        &deny_uri,
+        cookie_html.clone(),
+        None,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    let deny_page = String::from_utf8(body).unwrap();
+    assert!(!deny_page.contains("<script"), "{deny_page}");
+    let deny_action = form_action(&deny_page);
+    let deny_form_code = hidden_input(&deny_page, "code");
+    let mut deny_headers = cookie_headers.clone();
+    deny_headers.insert("origin", HeaderValue::from_static(ISSUER));
+    let (status, deny_response, _) = send_form(
+        app.clone(),
+        Method::POST,
+        &deny_action,
+        deny_headers,
+        &[("code", &deny_form_code), ("decision", "deny")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let deny_location = deny_response["location"].to_str().unwrap().to_owned();
+    assert_no_credentials_in_url(&deny_location);
+    let (status, _, body) = send(
+        app.clone(),
+        Method::GET,
+        &deny_location,
+        cookie_html.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let denied_page = String::from_utf8(body).unwrap();
+    assert!(denied_page.contains("Denied"), "{denied_page}");
     let (status, _, body) = send(
         app.clone(),
         Method::GET,
@@ -587,29 +793,29 @@ async fn browser_consent_on_person_server_host() {
         String::from_utf8_lossy(&body)
     );
 
-    // 9. Negative: approving without the session cookie fails closed.
+    // 9. Negative: deciding without the session cookie fails closed.
     let mut anon = HeaderMap::new();
     anon.insert("host", HeaderValue::from_static(PS_HOST));
     anon.insert("origin", HeaderValue::from_static(ISSUER));
-    let (status, _, _) = send(
+    let (status, _, _) = send_form(
         app.clone(),
         Method::POST,
-        "/person-token/interaction",
+        "/person-token/interaction/decide",
         anon,
-        Some(serde_json::json!({"code": deny_code, "decision": "approve"})),
+        &[("code", &deny_code), ("decision", "approve")],
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    // 10. Negative: a cross-origin decide is rejected by the CSRF layer.
+    // 10. Negative: a cross-origin form decide is rejected by the CSRF layer.
     let mut cross = cookie_headers.clone();
     cross.insert("origin", HeaderValue::from_static("https://evil.example"));
-    let (status, _, _) = send(
+    let (status, _, _) = send_form(
         app.clone(),
         Method::POST,
-        "/person-token/interaction",
+        "/person-token/interaction/decide",
         cross,
-        Some(serde_json::json!({"code": deny_code, "decision": "approve"})),
+        &[("code", &deny_code), ("decision", "approve")],
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);

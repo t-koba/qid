@@ -323,8 +323,9 @@ pub fn verify_es256_signature(
 /// forming a point on the curve (via
 /// `p256::ecdsa::VerifyingKey::from_sec1_bytes` over `0x04 || x || y`, the
 /// same constructor [`verify_es256_signature`] uses). A present `alg` must
-/// agree with the key (`EdDSA` respectively `ES256`), mirroring the
-/// verifier's `key_algorithm` gate; anything else could never authenticate.
+/// be a string agreeing with the key (`EdDSA` respectively `ES256`),
+/// mirroring the verifier's `key_algorithm` gate; a present non-string
+/// `alg` is rejected the same way, and anything else could never authenticate.
 ///
 /// Rejects RSA and every other `kty`, other curves (`P-384`, `Ed448`,
 /// `X25519`, ...), wrong-length or undecodable coordinates, points off the
@@ -353,7 +354,8 @@ pub fn validate_aauth_agent_public_jwk(jwk: &serde_json::Value) -> QidResult<Str
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
     let crv = object.get("crv").and_then(serde_json::Value::as_str);
-    if let Some(alg) = object.get("alg").and_then(serde_json::Value::as_str) {
+    if let Some(alg_value) = object.get("alg") {
+        let alg = alg_value.as_str().ok_or_else(invalid)?;
         let expected = match (kty, crv) {
             ("OKP", Some("Ed25519")) => "EdDSA",
             ("EC", Some("P-256")) => "ES256",
@@ -512,6 +514,23 @@ mod tests {
         private["d"] = serde_json::Value::String("secret".to_string());
         let mut wrong_alg = ed_json.clone();
         wrong_alg["alg"] = serde_json::Value::String("ES256".to_string());
+        // A present `alg` must be a string equal to the key's algorithm:
+        // non-string values are rejected like the verifier's `key_algorithm`
+        // gate, and the correct string passes.
+        let mut non_string_alg_number = ed_json.clone();
+        non_string_alg_number["alg"] = serde_json::json!(42);
+        let mut non_string_alg_bool = ed_json.clone();
+        non_string_alg_bool["alg"] = serde_json::json!(true);
+        let mut non_string_alg_null = ed_json.clone();
+        non_string_alg_null["alg"] = serde_json::Value::Null;
+        let mut non_string_alg_object = ed_json.clone();
+        non_string_alg_object["alg"] = serde_json::json!({"alg": "EdDSA"});
+        let mut correct_alg = ed_json.clone();
+        correct_alg["alg"] = serde_json::Value::String("EdDSA".to_string());
+        assert!(validate_aauth_agent_public_jwk(&correct_alg).is_ok());
+        let mut ec_correct_alg = ec_json.clone();
+        ec_correct_alg["alg"] = serde_json::Value::String("ES256".to_string());
+        assert!(validate_aauth_agent_public_jwk(&ec_correct_alg).is_ok());
         for bad in [
             serde_json::json!({"kty": "OKP", "crv": "Ed25519", "x": "YWJj"}),
             serde_json::json!({"kty": "OKP", "crv": "Ed25519"}),
@@ -519,6 +538,10 @@ mod tests {
             short_y,
             private,
             wrong_alg,
+            non_string_alg_number,
+            non_string_alg_bool,
+            non_string_alg_null,
+            non_string_alg_object,
         ] {
             assert!(validate_aauth_agent_public_jwk(&bad).is_err(), "{bad}");
         }

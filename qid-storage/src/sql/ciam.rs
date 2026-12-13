@@ -1708,6 +1708,39 @@ impl CiamRepository for SqlRepository {
         tx.commit().await.map_err(storage_to_qid_error)?;
         Ok(deleted)
     }
+
+    async fn record_aauth_replay_signature(
+        &self,
+        realm_id: &str,
+        issuer: &str,
+        thumbprint: &str,
+        signature_digest: &[u8; 32],
+        expires_at: u64,
+        now: u64,
+    ) -> QidResult<bool> {
+        if i64::try_from(expires_at).is_err() || i64::try_from(now).is_err() {
+            return Err(QidError::BadRequest {
+                message: "invalid aauth replay signature time".into(),
+            });
+        }
+        sqlx::query("DELETE FROM aauth_replay_signatures WHERE expires_at < $1")
+            .bind(now as i64)
+            .execute(&self.pool)
+            .await
+            .map_err(storage_to_qid_error)?;
+        let result = sqlx::query(
+            "INSERT INTO aauth_replay_signatures (realm_id, person_server_issuer, key_thumbprint, signature_digest, expires_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+        )
+        .bind(realm_id)
+        .bind(issuer)
+        .bind(thumbprint)
+        .bind(hex::encode(signature_digest))
+        .bind(expires_at as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(storage_to_qid_error)?;
+        Ok(result.rows_affected() == 1)
+    }
 }
 
 impl SqlRepository {

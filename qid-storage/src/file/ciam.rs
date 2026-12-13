@@ -10,7 +10,7 @@ use qid_core::{
 
 use super::aauth::{
     enrollment_key, enrollment_thumbprint, person_token_code_key, person_token_grant_key,
-    person_token_interaction_key,
+    person_token_interaction_key, replay_signature_key,
 };
 use super::{audit::push_audit_event, insert::validate_new_record, *};
 
@@ -1529,6 +1529,41 @@ impl CiamRepository for FileRepository {
         .map_err(|_| QidError::Internal {
             message: "aauth person token storage task failed".into(),
         })?
+    }
+
+    async fn record_aauth_replay_signature(
+        &self,
+        realm_id: &str,
+        issuer: &str,
+        thumbprint: &str,
+        signature_digest: &[u8; 32],
+        expires_at: u64,
+        now: u64,
+    ) -> QidResult<bool> {
+        if i64::try_from(expires_at).is_err() || i64::try_from(now).is_err() {
+            return Err(QidError::BadRequest {
+                message: "invalid aauth replay signature time".into(),
+            });
+        }
+        let mut store = self.store.write().await;
+        let retained = store.aauth_replay_signatures.len();
+        store
+            .aauth_replay_signatures
+            .retain(|_, expires| *expires >= now);
+        let pruned = store.aauth_replay_signatures.len() != retained;
+        let key =
+            replay_signature_key(realm_id, issuer, thumbprint, &hex::encode(signature_digest));
+        if store.aauth_replay_signatures.contains_key(&key) {
+            drop(store);
+            if pruned {
+                self.save().await?;
+            }
+            return Ok(false);
+        }
+        store.aauth_replay_signatures.insert(key, expires_at);
+        drop(store);
+        self.save().await?;
+        Ok(true)
     }
 }
 

@@ -305,6 +305,7 @@ delegate!(CiamRepository {
     list_aauth_person_token_consent_grants(&self, realm: &qid_core::tenant::RealmId, issuer: &str, user_id: &str) -> QidResult<Vec<qid_core::aauth::PersonTokenConsentGrant>>;
     revoke_aauth_person_token_consent_grant(&self, realm: &qid_core::tenant::RealmId, issuer: &str, agent_id: &str, agent_key_thumbprint: &str, user_id: &str, resource: &str, revoked_at: u64, audit: &qid_core::models::AuditEvent) -> QidResult<bool>;
     cleanup_expired_aauth_person_token_records(&self, now: u64, limit: u32) -> QidResult<u64>;
+    record_aauth_replay_signature(&self, realm_id: &str, issuer: &str, thumbprint: &str, signature_digest: &[u8; 32], expires_at: u64, now: u64) -> QidResult<bool>;
 
     store_ciam_consent_grant(&self, grant: &qid_core::models::CiamConsentGrant) -> QidResult<()>;
     list_ciam_consent_grants(&self, realm_id: &qid_core::tenant::RealmId, user_id: &str, client_id: Option<&str>) -> QidResult<Vec<qid_core::models::CiamConsentGrant>>;

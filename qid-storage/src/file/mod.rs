@@ -278,6 +278,12 @@ struct Store {
     aauth_person_token_interactions: HashMap<String, qid_core::aauth::PersonTokenInteraction>,
     #[serde(default)]
     aauth_person_token_grants: HashMap<String, qid_core::aauth::PersonTokenConsentGrant>,
+    /// Observed agent signatures for replay protection: length-prefixed
+    /// (realm, issuer, key thumbprint, signature-digest hex) key to
+    /// `created + freshness window`. `serde(default)` keeps old files
+    /// loadable; entries prune opportunistically on each record.
+    #[serde(default)]
+    aauth_replay_signatures: HashMap<String, u64>,
     /// Derived on load and maintained with the rows under the store lock:
     /// code binding key -> interaction key.
     #[serde(skip)]

@@ -1662,7 +1662,10 @@ in any order) for `POST /person-token`, and `Signature` carries the raw Ed25519
 send `Content-Digest: sha-256=:base64(SHA-256(body)):` over the exact raw JSON body
 bytes; the signature covers that header value and the server compares the presented
 digest against the body in constant time before parsing. `created` must be within
-60 seconds of server time, and `(key thumbprint, created)` pairs are replay-guarded.
+60 seconds of server time. Replays are recorded in shared storage keyed by the
+(realm, issuer, key thumbprint, SHA-256 of the raw signature bytes) tuple, expiring
+at `created` plus the 60-second window; replicas sharing the store share replay
+state. A second acceptance of the same signature — on any instance — is rejected.
 Failures are HTTP 401 with an `AAuth-Error` header carrying only the machine code
 (`invalid_request`, `invalid_input`, `invalid_signature`, `unsupported_algorithm`,
 `invalid_key`, `unknown_key`).

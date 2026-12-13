@@ -11,7 +11,7 @@
 //! JWTs on the active-grant path.
 
 use axum::{
-    Extension, Router,
+    Router,
     body::Bytes,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -52,7 +52,8 @@ pub const PERSON_TOKEN_CONSENT_REVOKE_PATH: &str = "/person-token/consents/revok
 /// only when issuance is operational; the 5b consent endpoints exist
 /// internally and are not advertised. Every route is served
 /// on the Person Server host only. Signature verification replays are
-/// guarded by the [`AauthReplayCache`] carried as an [`Extension`].
+/// recorded in shared storage, so replicas sharing the store share replay
+/// state (see [`verify_agent_request`]).
 pub fn routes<R: qid_storage::prelude::Repository>() -> Router<Arc<SharedState<R>>> {
     Router::new()
         .route(
@@ -84,7 +85,6 @@ pub fn routes<R: qid_storage::prelude::Repository>() -> Router<Arc<SharedState<R
             PERSON_TOKEN_CONSENT_REVOKE_PATH,
             axum::routing::post(revoke_person_token_consent::<R>),
         )
-        .layer(Extension(Arc::new(AauthReplayCache::new())))
 }
 
 /// Realm whose configured Person Server issuer matches the request Host.
@@ -269,10 +269,6 @@ use std::collections::HashMap;
 
 /// Seconds a signature `created` timestamp may drift from server time.
 pub const AAUTH_SIGNATURE_FRESHNESS_WINDOW_SECONDS: u64 = 60;
-/// Hard cap on replay-cache entries. At capacity (after pruning) new
-/// verifications fail closed with `invalid_signature` rather than evicting
-/// live entries.
-pub const AAUTH_REPLAY_CACHE_CAPACITY: usize = 10_000;
 
 /// Covered components every agent signature must carry, in any order.
 const AAUTH_REQUIRED_COMPONENTS: [&str; 4] = ["@method", "@authority", "@path", "signature-key"];
@@ -416,55 +412,6 @@ pub fn extract_signed_request(
         signature: single_header(headers, "signature")?,
         content_digest: single_header(headers, "content-digest").ok(),
     })
-}
-
-/// Bounded replay guard over recently seen `(key thumbprint, signature)`
-/// pairs, keyed by the SHA-256 digest of the signature bytes. The draft
-/// describes caching `(key thumbprint, created)` pairs, but that key would
-/// reject distinct requests an agent signs within the same second; the
-/// signature covers method, authority, path, and parameters, so distinct
-/// requests have distinct signatures while a replayed capture is
-/// byte-identical (both profile algorithms sign deterministically), which
-/// preserves the replay protection the cache exists for. Entries expire
-/// `created + window`; verification after a successful signature check
-/// inserts and rejects duplicates. `std::sync::Mutex` (never held across
-/// `.await`) keeps clones of the verifier or axum state shareable.
-#[derive(Debug, Default)]
-pub struct AauthReplayCache {
-    entries: std::sync::Mutex<HashMap<(String, [u8; 32]), u64>>,
-}
-
-impl AauthReplayCache {
-    /// Empty cache.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn check_and_insert(
-        &self,
-        thumbprint: &str,
-        signature_digest: [u8; 32],
-        created: u64,
-        now: u64,
-    ) -> Result<(), AauthVerifyError> {
-        let mut entries = self
-            .entries
-            .lock()
-            .map_err(|_| AauthVerifyError::InvalidSignature)?;
-        entries.retain(|_, expires_at| *expires_at >= now);
-        let seen = (thumbprint.to_owned(), signature_digest);
-        if entries.contains_key(&seen) {
-            return Err(AauthVerifyError::InvalidSignature);
-        }
-        if entries.len() >= AAUTH_REPLAY_CACHE_CAPACITY {
-            return Err(AauthVerifyError::InvalidSignature);
-        }
-        entries.insert(
-            seen,
-            created.saturating_add(AAUTH_SIGNATURE_FRESHNESS_WINDOW_SECONDS),
-        );
-        Ok(())
-    }
 }
 
 /// One parsed `Signature-Input` item: label, covered components in order,
@@ -866,18 +813,23 @@ fn signature_base(
 /// unsupported algorithm, unparsable key (`invalid_key`), unknown key, bad
 /// signature, and replayed signatures. Retrieval and storage problems
 /// fail closed as `invalid_key` without detail.
+///
+/// Replay protection is storage-backed: after a successful signature check
+/// the (realm, issuer, key thumbprint, SHA-256 of the raw signature bytes)
+/// tuple is recorded with `created + 60s` expiry, and an already-recorded
+/// tuple (or any storage error) fails closed with `invalid_signature`.
+/// Handles sharing one store therefore share replay state across instances.
 pub async fn verify_agent_request<R>(
     repo: &R,
     realm: &qid_core::tenant::RealmId,
     issuer: &str,
     request: &AauthSignedRequest,
-    replay: &AauthReplayCache,
     now: u64,
 ) -> Result<qid_core::aauth::AgentEnrollment, AauthVerifyError>
 where
     R: qid_storage::prelude::Repository,
 {
-    verify_inner(repo, realm, issuer, request, replay, now, false).await
+    verify_inner(repo, realm, issuer, request, now, false).await
 }
 
 /// Verify a signed `POST /person-token` agent request against its enrollment.
@@ -894,13 +846,12 @@ pub async fn verify_agent_post_request<R>(
     realm: &qid_core::tenant::RealmId,
     issuer: &str,
     request: &AauthSignedRequest,
-    replay: &AauthReplayCache,
     now: u64,
 ) -> Result<qid_core::aauth::AgentEnrollment, AauthVerifyError>
 where
     R: qid_storage::prelude::Repository,
 {
-    verify_inner(repo, realm, issuer, request, replay, now, true).await
+    verify_inner(repo, realm, issuer, request, now, true).await
 }
 
 /// Compare a presented `Content-Digest` header against the raw body bytes.
@@ -932,7 +883,6 @@ async fn verify_inner<R>(
     realm: &qid_core::tenant::RealmId,
     issuer: &str,
     request: &AauthSignedRequest,
-    replay: &AauthReplayCache,
     now: u64,
     require_digest: bool,
 ) -> Result<qid_core::aauth::AgentEnrollment, AauthVerifyError>
@@ -985,8 +935,31 @@ where
     if verified.is_err() {
         return Err(AauthVerifyError::InvalidSignature);
     }
-    let signature_digest = sha2::Sha256::digest(&raw).into();
-    replay.check_and_insert(&thumbprint, signature_digest, input.created, now)?;
+    // Storage-backed replay guard: the draft describes caching
+    // `(key thumbprint, created)` pairs, but that key would reject distinct
+    // requests an agent signs within the same second; the signature covers
+    // method, authority, path, and parameters, so distinct requests have
+    // distinct signatures while a replayed capture is byte-identical (both
+    // profile algorithms sign deterministically), which preserves the replay
+    // protection the record exists for.
+    let signature_digest: [u8; 32] = sha2::Sha256::digest(&raw).into();
+    let expires_at = input
+        .created
+        .saturating_add(AAUTH_SIGNATURE_FRESHNESS_WINDOW_SECONDS);
+    let fresh = repo
+        .record_aauth_replay_signature(
+            realm.as_str(),
+            issuer,
+            &thumbprint,
+            &signature_digest,
+            expires_at,
+            now,
+        )
+        .await
+        .map_err(|_| AauthVerifyError::InvalidSignature)?;
+    if !fresh {
+        return Err(AauthVerifyError::InvalidSignature);
+    }
     Ok(enrollment)
 }
 
@@ -1221,7 +1194,6 @@ fn escape_header_quoted(value: &str) -> String {
 /// `Retry-After`, and `AAuth-Requirement`).
 async fn post_person_token<R>(
     State(state): State<Arc<SharedState<R>>>,
-    Extension(replay): Extension<Arc<AauthReplayCache>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response
@@ -1241,7 +1213,6 @@ where
         &realm_id,
         &issuer,
         &signed,
-        &replay,
         now,
     )
     .await
@@ -1703,7 +1674,6 @@ where
 /// expired) are `408 expired`.
 async fn poll_person_token<R>(
     State(state): State<Arc<SharedState<R>>>,
-    Extension(replay): Extension<Arc<AauthReplayCache>>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response
@@ -1721,19 +1691,11 @@ where
         Ok(signed) => signed,
         Err(error) => return error.denial_response(),
     };
-    let enrollment = match verify_agent_request(
-        state.repo.as_ref(),
-        &realm_id,
-        &issuer,
-        &signed,
-        &replay,
-        now,
-    )
-    .await
-    {
-        Ok(enrollment) => enrollment,
-        Err(error) => return error.denial_response(),
-    };
+    let enrollment =
+        match verify_agent_request(state.repo.as_ref(), &realm_id, &issuer, &signed, now).await {
+            Ok(enrollment) => enrollment,
+            Err(error) => return error.denial_response(),
+        };
     let interaction = match state
         .repo
         .aauth_person_token_interaction_by_id(&realm_id, &issuer, &id)
@@ -2191,10 +2153,9 @@ mod agent_verify_tests {
     async fn verify(
         fixture: &Fixture,
         request: &AauthSignedRequest,
-        replay: &AauthReplayCache,
         now: u64,
     ) -> Result<qid_core::aauth::AgentEnrollment, AauthVerifyError> {
-        verify_agent_request(&fixture.repo, &fixture.realm, ISSUER, request, replay, now).await
+        verify_agent_request(&fixture.repo, &fixture.realm, ISSUER, request, now).await
     }
 
     #[test]
@@ -2243,7 +2204,7 @@ mod agent_verify_tests {
             NOW,
             Some("EdDSA"),
         );
-        let enrollment = verify(&fixture, &request, &AauthReplayCache::new(), NOW)
+        let enrollment = verify(&fixture, &request, NOW)
             .await
             .expect("valid ed25519");
         assert_eq!(enrollment.agent_id, "aauth:alice@example.com");
@@ -2272,9 +2233,7 @@ mod agent_verify_tests {
             NOW,
             Some("ES256"),
         );
-        let enrollment = verify(&fixture, &request, &AauthReplayCache::new(), NOW)
-            .await
-            .expect("valid es256");
+        let enrollment = verify(&fixture, &request, NOW).await.expect("valid es256");
         assert_eq!(enrollment.agent_id, "aauth:bob@example.com");
     }
 
@@ -2308,19 +2267,19 @@ mod agent_verify_tests {
         ] {
             tampered.path = "/other".into();
             assert_eq!(
-                verify(&fixture, &tampered, &AauthReplayCache::new(), NOW).await,
+                verify(&fixture, &tampered, NOW).await,
                 Err(AauthVerifyError::InvalidSignature)
             );
             tampered = base_request.clone();
             tampered.method = "POST".into();
             assert_eq!(
-                verify(&fixture, &tampered, &AauthReplayCache::new(), NOW).await,
+                verify(&fixture, &tampered, NOW).await,
                 Err(AauthVerifyError::InvalidSignature)
             );
             tampered = base_request.clone();
             tampered.authority = "evil.example.com".into();
             assert_eq!(
-                verify(&fixture, &tampered, &AauthReplayCache::new(), NOW).await,
+                verify(&fixture, &tampered, NOW).await,
                 Err(AauthVerifyError::InvalidSignature)
             );
         }
@@ -2352,7 +2311,7 @@ mod agent_verify_tests {
             Some("EdDSA"),
         );
         assert_eq!(
-            verify(&fixture, &request, &AauthReplayCache::new(), NOW).await,
+            verify(&fixture, &request, NOW).await,
             Err(AauthVerifyError::InvalidSignature)
         );
         // A valid signature from an unenrolled key is unknown_key, not a
@@ -2370,7 +2329,7 @@ mod agent_verify_tests {
             Some("EdDSA"),
         );
         assert_eq!(
-            verify(&fixture, &stranger, &AauthReplayCache::new(), NOW).await,
+            verify(&fixture, &stranger, NOW).await,
             Err(AauthVerifyError::UnknownKey)
         );
     }
@@ -2470,7 +2429,7 @@ mod agent_verify_tests {
             Some("EdDSA"),
         );
         assert_eq!(
-            verify(&fixture, &request, &AauthReplayCache::new(), NOW).await,
+            verify(&fixture, &request, NOW).await,
             Err(AauthVerifyError::InvalidKey)
         );
     }
@@ -2500,7 +2459,7 @@ mod agent_verify_tests {
                 Some("EdDSA"),
             );
             assert_eq!(
-                verify(&fixture, &request, &AauthReplayCache::new(), NOW).await,
+                verify(&fixture, &request, NOW).await,
                 Err(AauthVerifyError::InvalidSignature),
                 "created={created}"
             );
@@ -2517,9 +2476,7 @@ mod agent_verify_tests {
                 created,
                 Some("EdDSA"),
             );
-            verify(&fixture, &request, &AauthReplayCache::new(), NOW)
-                .await
-                .expect("fresh");
+            verify(&fixture, &request, NOW).await.expect("fresh");
         }
     }
 
@@ -2535,7 +2492,6 @@ mod agent_verify_tests {
             NOW + 3600,
         )
         .await;
-        let replay = AauthReplayCache::new();
         let request = signed_request(
             "GET",
             "ps.example.com",
@@ -2547,11 +2503,9 @@ mod agent_verify_tests {
             NOW,
             Some("EdDSA"),
         );
-        verify(&fixture, &request, &replay, NOW)
-            .await
-            .expect("first");
+        verify(&fixture, &request, NOW).await.expect("first");
         assert_eq!(
-            verify(&fixture, &request, &replay, NOW).await,
+            verify(&fixture, &request, NOW).await,
             Err(AauthVerifyError::InvalidSignature)
         );
         // A distinct request signed in the same second (different path,
@@ -2567,7 +2521,7 @@ mod agent_verify_tests {
             NOW,
             Some("EdDSA"),
         );
-        verify(&fixture, &other_path, &replay, NOW)
+        verify(&fixture, &other_path, NOW)
             .await
             .expect("distinct same-second request");
         // A new timestamp is a new pair and verifies.
@@ -2582,9 +2536,96 @@ mod agent_verify_tests {
             NOW + 1,
             Some("EdDSA"),
         );
-        verify(&fixture, &again, &replay, NOW + 1)
+        verify(&fixture, &again, NOW + 1).await.expect("fresh pair");
+    }
+
+    #[tokio::test]
+    async fn replay_state_is_shared_across_repository_handles() {
+        // Two independent repository handles over one shared SQLite file
+        // stand in for two daemon instances on one authority: the replay
+        // record written by the first verify must reject the same signature
+        // on the second handle.
+        let dir = std::env::temp_dir().join(format!("qid_aauth_shared_{}", ulid::Ulid::new()));
+        std::fs::create_dir(&dir).expect("isolated shared-store fixture");
+        let url = format!("sqlite:{}", dir.join("shared.db").display());
+        let first = SqlRepository::connect(&url)
             .await
-            .expect("fresh pair");
+            .expect("connect first handle");
+        first.migrate().await.expect("migrate first handle");
+        let second = SqlRepository::connect(&url)
+            .await
+            .expect("connect second handle");
+        second.migrate().await.expect("migrate second handle");
+        let realm = qid_core::tenant::RealmId::from("r");
+        first
+            .create_realm(&"tenant".into(), &"r".into(), "https://r.example.org", None)
+            .await
+            .expect("realm");
+        first
+            .create_user(&User {
+                id: "owner".into(),
+                realm_id: "r".into(),
+                email: None,
+                email_verified: false,
+                display_name: None,
+                failed_login_attempts: 0,
+                locked_until: None,
+                org: None,
+            })
+            .await
+            .expect("user");
+        let (public_jwk, private) = ed_keys();
+        first
+            .put_aauth_agent_enrollment(
+                &qid_core::aauth::AgentEnrollment {
+                    realm_id: "r".into(),
+                    person_server_issuer: ISSUER.into(),
+                    agent_id: "aauth:alice@example.com".into(),
+                    user_id: "owner".into(),
+                    public_key_jwk: public_jwk.clone(),
+                    created_at_epoch_seconds: NOW - 100,
+                    expires_at_epoch_seconds: NOW + 3600,
+                    revoked_at_epoch_seconds: None,
+                },
+                &audit("put-shared", "put"),
+            )
+            .await
+            .expect("enroll");
+        let request = signed_request(
+            "GET",
+            "ps.example.com",
+            "/resource",
+            &public_jwk,
+            |base| ed_sign(&private, base),
+            "sig1",
+            &components(),
+            NOW,
+            Some("EdDSA"),
+        );
+        verify_agent_request(&first, &realm, ISSUER, &request, NOW)
+            .await
+            .expect("first instance accepts");
+        assert_eq!(
+            verify_agent_request(&second, &realm, ISSUER, &request, NOW).await,
+            Err(AauthVerifyError::InvalidSignature),
+            "replay via the second instance rejects"
+        );
+        // The second handle is functional: a distinct request verifies
+        // through it.
+        let other = signed_request(
+            "GET",
+            "ps.example.com",
+            "/other-resource",
+            &public_jwk,
+            |base| ed_sign(&private, base),
+            "sig1",
+            &components(),
+            NOW,
+            Some("EdDSA"),
+        );
+        verify_agent_request(&second, &realm, ISSUER, &other, NOW)
+            .await
+            .expect("second instance verifies fresh request");
     }
 
     #[tokio::test]
@@ -2621,7 +2662,7 @@ mod agent_verify_tests {
             );
             request.signature_input = input("sig1", &covered, NOW, Some("EdDSA"));
             assert_eq!(
-                verify(&fixture, &request, &AauthReplayCache::new(), NOW).await,
+                verify(&fixture, &request, NOW).await,
                 Err(AauthVerifyError::InvalidInput),
                 "{covered:?}"
             );
@@ -2662,7 +2703,7 @@ mod agent_verify_tests {
         let request = extract_signed_request("GET", "/resource", &headers).expect("parts");
         let fixture = fixture().await;
         assert_eq!(
-            verify(&fixture, &request, &AauthReplayCache::new(), NOW).await,
+            verify(&fixture, &request, NOW).await,
             Err(AauthVerifyError::InvalidRequest)
         );
     }
@@ -2702,7 +2743,7 @@ mod agent_verify_tests {
             ..signed
         };
         assert_eq!(
-            verify(&fixture, &request, &AauthReplayCache::new(), NOW).await,
+            verify(&fixture, &request, NOW).await,
             Err(AauthVerifyError::InvalidKey)
         );
     }
@@ -2737,7 +2778,7 @@ mod agent_verify_tests {
         // Even with a well-formed RSA enrollment behind it, the profile
         // rejects the key type before touching the signature.
         assert_eq!(
-            verify(&fixture, &request, &AauthReplayCache::new(), NOW).await,
+            verify(&fixture, &request, NOW).await,
             Err(AauthVerifyError::UnsupportedAlgorithm)
         );
         assert_eq!(
@@ -2747,7 +2788,7 @@ mod agent_verify_tests {
         // Non-hwk schemes never reach algorithm selection.
         request.signature_key = "keyid=rsa-1".into();
         assert_eq!(
-            verify(&fixture, &request, &AauthReplayCache::new(), NOW).await,
+            verify(&fixture, &request, NOW).await,
             Err(AauthVerifyError::InvalidKey)
         );
     }
@@ -2777,7 +2818,7 @@ mod agent_verify_tests {
             Some("RS256"),
         );
         assert_eq!(
-            verify(&fixture, &request, &AauthReplayCache::new(), NOW).await,
+            verify(&fixture, &request, NOW).await,
             Err(AauthVerifyError::UnsupportedAlgorithm)
         );
         // Supported but wrong `alg` parameter disagrees with the key.
@@ -2793,7 +2834,7 @@ mod agent_verify_tests {
             Some("ES256"),
         );
         assert_eq!(
-            verify(&fixture, &request, &AauthReplayCache::new(), NOW).await,
+            verify(&fixture, &request, NOW).await,
             Err(AauthVerifyError::InvalidKey)
         );
         // A JWK `alg` that disagrees with the key type is an invalid key.
@@ -2818,7 +2859,7 @@ mod agent_verify_tests {
             ..signed
         };
         assert_eq!(
-            verify(&fixture, &request, &AauthReplayCache::new(), NOW).await,
+            verify(&fixture, &request, NOW).await,
             Err(AauthVerifyError::InvalidKey)
         );
     }
@@ -2875,7 +2916,7 @@ mod agent_verify_tests {
                 ..template.clone()
             };
             assert_eq!(
-                verify(&fixture, &request, &AauthReplayCache::new(), NOW).await,
+                verify(&fixture, &request, NOW).await,
                 Err(AauthVerifyError::InvalidRequest),
                 "{request:?}"
             );

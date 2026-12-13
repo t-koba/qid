@@ -1388,6 +1388,26 @@ pub trait CiamRepository: Send + Sync + 'static {
         now: u64,
         limit: u32,
     ) -> QidResult<u64>;
+    /// Atomically record one observed agent signature for replay protection
+    /// and report whether it is fresh. The key is the exact
+    /// (realm, person-server issuer, key thumbprint, SHA-256 of the raw
+    /// signature bytes) tuple; distinct requests carry distinct signatures
+    /// while a replayed capture is byte-identical, so only true replays
+    /// collide. Insert-if-absent is atomic across handles sharing the store:
+    /// `Ok(true)` means newly recorded (accept the request), `Ok(false)`
+    /// means already present (reject the request as a replay). Rows with
+    /// `expires_at < now` are pruned opportunistically in the same call, so
+    /// expired state stays bounded without a separate schedule. Storage
+    /// errors propagate; callers fail closed on any error.
+    async fn record_aauth_replay_signature(
+        &self,
+        realm_id: &str,
+        issuer: &str,
+        thumbprint: &str,
+        signature_digest: &[u8; 32],
+        expires_at: u64,
+        now: u64,
+    ) -> QidResult<bool>;
 
     /// Store a CIAM consent grant.
     ///

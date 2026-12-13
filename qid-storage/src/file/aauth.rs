@@ -23,6 +23,24 @@ pub(super) fn thumbprint_key(realm_id: &str, issuer: &str, thumbprint: &str) -> 
     )
 }
 
+/// Length-prefix each scope so delimiter-bearing components cannot alias.
+/// Keys one observed agent signature for replay protection. The digest is
+/// the lowercase hex of the SHA-256 of the raw signature bytes.
+pub(super) fn replay_signature_key(
+    realm_id: &str,
+    issuer: &str,
+    thumbprint: &str,
+    signature_digest_hex: &str,
+) -> String {
+    format!(
+        "{}:{}:{}:{}:{realm_id}{issuer}{thumbprint}{signature_digest_hex}",
+        realm_id.len(),
+        issuer.len(),
+        thumbprint.len(),
+        signature_digest_hex.len()
+    )
+}
+
 /// RFC 7638 thumbprint of an enrollment's public key, if it has one.
 /// Enrollments without required key members (unknown key types) are stored
 /// but never indexed by thumbprint. Callers combine this with `validate()`

@@ -2063,3 +2063,69 @@ async fn stage_recovery_leaves_symlinked_stage_dir_foreign_file_alone() {
         "stage symlink itself must be untouched"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stage_recovery_concurrent_swap_leaves_foreign_file_alone() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("kept", "h", Some(200)))
+        .await
+        .unwrap();
+    drop(repo);
+    // Foreign directory holding a sentinel `current.tmp`. A background
+    // thread alternates the stage path between a real (owned) directory and
+    // a symlink to this foreign directory while the store is reopened in a
+    // bounded loop; recovery pins whatever the path resolves to at `open`
+    // time, so the foreign sentinel must survive every attempt and the end
+    // state however the rename-swap interleaves.
+    let foreign_dir = file.0.parent().unwrap().join("foreign-stage-swap");
+    std::fs::create_dir_all(&foreign_dir).unwrap();
+    let foreign_tmp = foreign_dir.join("current.tmp");
+    std::fs::write(&foreign_tmp, b"foreign-sentinel").unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owned_tmp = stage_dir.join("current.tmp");
+
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let swap_stop = stop.clone();
+    let swap_stage = stage_dir.clone();
+    let swap_owned = owned_tmp.clone();
+    let swap_foreign = foreign_dir.clone();
+    let swapper = std::thread::spawn(move || {
+        use std::os::unix::fs::symlink;
+        while !swap_stop.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_file(&swap_stage);
+            let _ = std::fs::create_dir_all(&swap_stage);
+            let _ = std::fs::write(&swap_owned, b"abandoned");
+            let _ = std::fs::remove_dir_all(&swap_stage);
+            let _ = std::fs::remove_file(&swap_stage);
+            let _ = symlink(&swap_foreign, &swap_stage);
+            std::thread::yield_now();
+        }
+    });
+
+    for _ in 0..50 {
+        // Replant the owned artifact so each reopen has something to
+        // recover whenever the swapper leaves a real directory behind.
+        let _ = std::fs::remove_file(&stage_dir);
+        let _ = std::fs::create_dir_all(&stage_dir);
+        let _ = std::fs::write(&owned_tmp, b"abandoned");
+        let repo = file.reopen().await;
+        assert_family(&repo, "kept", "h", Some(200)).await;
+        drop(repo);
+        assert_eq!(
+            std::fs::read(&foreign_tmp).unwrap(),
+            b"foreign-sentinel",
+            "foreign current.tmp must survive each reopen under swap"
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    swapper.join().unwrap();
+    assert_eq!(
+        std::fs::read(&foreign_tmp).unwrap(),
+        b"foreign-sentinel",
+        "foreign current.tmp must survive every swap interleaving"
+    );
+}

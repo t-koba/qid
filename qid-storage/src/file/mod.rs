@@ -355,6 +355,128 @@ fn rekey_records<T: Clone>(
     Ok(changed)
 }
 
+/// Remove an abandoned `<stage_dir>/current.tmp` left by an interrupted
+/// save, without ever following a symlinked stage directory.
+///
+/// The stage directory is opened once with
+/// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, which refuses symlinks
+/// (`ELOOP`) and non-directories (`ENOTDIR`): both are foreign and skipped
+/// silently, as is a missing stage directory (`ENOENT`). The artifact is
+/// then inspected (`statat` with `SYMLINK_NOFOLLOW`) and removed (`unlinkat`)
+/// relative to the pinned handle, so renaming the stage pathname afterwards
+/// cannot redirect the removal at a foreign directory. `unlinkat` never
+/// follows a final symlink, so an entry swapped after the `statat` can at
+/// most remove a link inside the already-pinned directory, never foreign
+/// contents. Only a regular file is removed; anything else is unproven and
+/// left alone. Other errors name the stage path.
+#[cfg(unix)]
+fn recover_owned_stage(stage_dir: &std::path::Path) -> QidResult<()> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+
+    let stage_tmp = stage_dir.join("current.tmp");
+    let dirfd = match rustix::fs::open(
+        stage_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(dirfd) => dirfd,
+        Err(e) if e == Errno::NOENT || e == Errno::LOOP || e == Errno::NOTDIR => {
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(QidError::Internal {
+                message: format!(
+                    "failed to inspect store stage directory '{}': {e}",
+                    stage_dir.display()
+                ),
+            });
+        }
+    };
+    let file_type = match rustix::fs::statat(&dirfd, "current.tmp", AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => FileType::from_raw_mode(stat.st_mode),
+        Err(e) if e == Errno::NOENT => return Ok(()),
+        Err(e) => {
+            return Err(QidError::Internal {
+                message: format!(
+                    "failed to inspect store stage file '{}': {e}",
+                    stage_tmp.display()
+                ),
+            });
+        }
+    };
+    if file_type != FileType::RegularFile {
+        // Symlink, directory or other non-regular entry at the exact stage
+        // name: unproven, never deleted, never fails open.
+        return Ok(());
+    }
+    match rustix::fs::unlinkat(&dirfd, "current.tmp", AtFlags::empty()) {
+        Ok(()) => Ok(()),
+        Err(e) if e == Errno::NOENT => Ok(()),
+        Err(e) => Err(QidError::Internal {
+            message: format!(
+                "failed to remove abandoned store stage file '{}': {e}",
+                stage_tmp.display()
+            ),
+        }),
+    }
+}
+
+/// Pathname check-then-use fallback where no dirfd-relative API exists (kept
+/// identical to the previous recovery sequence; the same residual
+/// rename-swap race accepted there is documented at the call site).
+#[cfg(not(unix))]
+fn recover_owned_stage(stage_dir: &std::path::Path) -> QidResult<()> {
+    // A symlinked stage directory is foreign: following it would let
+    // recovery delete a `current.tmp` in someone else's directory. Only
+    // a real directory (lstat says dir, not symlink) at the stage path
+    // is ours to recover from; anything else is left untouched.
+    let owned_stage_dir = match std::fs::symlink_metadata(stage_dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(QidError::Internal {
+                message: format!(
+                    "failed to inspect store stage directory '{}': {e}",
+                    stage_dir.display()
+                ),
+            });
+        }
+        Ok(meta) => meta.file_type().is_dir(),
+    };
+    if owned_stage_dir {
+        let stage_tmp = stage_dir.join("current.tmp");
+        match std::fs::symlink_metadata(&stage_tmp) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(QidError::Internal {
+                    message: format!(
+                        "failed to inspect store stage file '{}': {e}",
+                        stage_tmp.display()
+                    ),
+                });
+            }
+            Ok(meta) if meta.file_type().is_file() => {
+                if let Err(e) = std::fs::remove_file(&stage_tmp)
+                    && e.kind() != ErrorKind::NotFound
+                {
+                    return Err(QidError::Internal {
+                        message: format!(
+                            "failed to remove abandoned store stage file '{}': {e}",
+                            stage_tmp.display()
+                        ),
+                    });
+                }
+            }
+            Ok(_) => {
+                // Symlink, directory or other non-regular entry at the
+                // exact stage name: unproven, never deleted, never
+                // fails open.
+            }
+        }
+    }
+    Ok(())
+}
+
 /// File-backed repository implementation.
 ///
 /// Persists all data as a single JSON file. Suitable for development
@@ -442,59 +564,17 @@ impl FileRepository {
         // prove ownership of arbitrary contents — a peer repository may be
         // configured inside it — so recovery removes only that exact writer
         // artifact, and only when it is a regular file (never a symlink or
-        // directory, never recursively, never other entries). A
-        // non-directory at the stage path (e.g. a peer's main file) is
-        // foreign and left completely untouched without failing open.
+        // directory, never recursively, never other entries). On Unix the
+        // stage directory is pinned with `O_NOFOLLOW | O_DIRECTORY` and the
+        // artifact is removed relative to that handle, so renaming the stage
+        // pathname between the check and the removal cannot redirect
+        // recovery at a foreign directory. A symlinked or non-directory
+        // stage path (e.g. a peer's main file) is foreign and left
+        // completely untouched without failing open.
         // Legacy `<store>.tmp` files are unproven and left untouched (bounded
         // single file; never read or published).
         let stage_dir = p.with_added_extension("stage");
-        // A symlinked stage directory is foreign: following it would let
-        // recovery delete a `current.tmp` in someone else's directory. Only
-        // a real directory (lstat says dir, not symlink) at the stage path
-        // is ours to recover from; anything else is left untouched.
-        let owned_stage_dir = match std::fs::symlink_metadata(&stage_dir) {
-            Err(e) if e.kind() == ErrorKind::NotFound => false,
-            Err(e) => {
-                return Err(QidError::Internal {
-                    message: format!(
-                        "failed to inspect store stage directory '{}': {e}",
-                        stage_dir.display()
-                    ),
-                });
-            }
-            Ok(meta) => meta.file_type().is_dir(),
-        };
-        if owned_stage_dir {
-            let stage_tmp = stage_dir.join("current.tmp");
-            match std::fs::symlink_metadata(&stage_tmp) {
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(QidError::Internal {
-                        message: format!(
-                            "failed to inspect store stage file '{}': {e}",
-                            stage_tmp.display()
-                        ),
-                    });
-                }
-                Ok(meta) if meta.file_type().is_file() => {
-                    if let Err(e) = std::fs::remove_file(&stage_tmp)
-                        && e.kind() != ErrorKind::NotFound
-                    {
-                        return Err(QidError::Internal {
-                            message: format!(
-                                "failed to remove abandoned store stage file '{}': {e}",
-                                stage_tmp.display()
-                            ),
-                        });
-                    }
-                }
-                Ok(_) => {
-                    // Symlink, directory or other non-regular entry at the
-                    // exact stage name: unproven, never deleted, never
-                    // fails open.
-                }
-            }
-        }
+        recover_owned_stage(&stage_dir)?;
         let mut store: Store = match tokio::fs::read_to_string(&p).await {
             Ok(content) => serde_json::from_str(&content).map_err(|e| QidError::Internal {
                 message: format!("failed to parse store file: {e}"),

@@ -2340,8 +2340,14 @@ async fn stage_marker_establishment_sweeps_stale_upgrade_temps() {
     std::fs::write(&owner_path, &basename).unwrap();
     let stale_a = stage_dir.join("owner.upgrade-999999-0.tmp");
     let stale_b = stage_dir.join(format!("owner.upgrade-{}-3.tmp", std::process::id()));
-    std::fs::write(&stale_a, b"abandoned").unwrap();
-    std::fs::write(&stale_b, b"abandoned").unwrap();
+    // Own abandoned temps carry exactly the versioned marker bytes (what
+    // the upgrade writer writes into them); arbitrary-content files are
+    // unattributable and must survive (reviewer seq 896).
+    let versioned_bytes = stage_owner_marker_content(file.0.file_name().unwrap());
+    std::fs::write(&stale_a, versioned_bytes.as_bytes()).unwrap();
+    std::fs::write(&stale_b, versioned_bytes.as_bytes()).unwrap();
+    let foreign = stage_dir.join("owner.upgrade-424242-0.tmp");
+    std::fs::write(&foreign, b"not ours").unwrap();
     let keep_dir = stage_dir.join("owner.upgrade-7-0.tmp");
     std::fs::create_dir(&keep_dir).unwrap();
     let keep_other = stage_dir.join("unrelated-temp.tmp");
@@ -2352,6 +2358,11 @@ async fn stage_marker_establishment_sweeps_stale_upgrade_temps() {
         .unwrap();
     assert!(!stale_a.exists(), "stale upgrade temp must be swept");
     assert!(!stale_b.exists(), "stale upgrade temp must be swept");
+    assert_eq!(
+        std::fs::read(&foreign).unwrap(),
+        b"not ours",
+        "arbitrary-content pattern file must be preserved under a legacy marker"
+    );
     assert!(keep_dir.is_dir(), "non-regular entries are never swept");
     assert_eq!(
         std::fs::read(&keep_other).unwrap(),
@@ -2399,6 +2410,28 @@ async fn stage_marker_sweep_preserves_unattributed_pattern_files() {
         std::fs::read(&owner_path).unwrap(),
         b"someone-elses-store",
         "foreign marker itself must be untouched"
+    );
+    // Reviewer seq 896: the marker transitions above must never make these
+    // files deletable — attribution is per-file content, across any
+    // number of saves. Simulate the absent-marker path too: remove the
+    // foreign marker (the next save creates a versioned one), save twice,
+    // and require both files to survive byte-identical.
+    std::fs::remove_file(&owner_path).unwrap();
+    repo.create_token_family(&family("gate-third", "h3", None))
+        .await
+        .unwrap();
+    repo.create_token_family(&family("gate-fourth", "h4", None))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&important).unwrap(),
+        b"do not delete",
+        "absent->versioned marker transition must preserve foreign files"
+    );
+    assert_eq!(
+        std::fs::read(&numeric).unwrap(),
+        b"also not ours to delete",
+        "absent->versioned marker transition must preserve foreign files"
     );
 }
 

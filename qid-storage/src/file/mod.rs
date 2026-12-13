@@ -480,13 +480,13 @@ fn stage_owner_marker_legacy_content(expected_owner: &std::ffi::OsStr) -> String
 ///   recovery call sites).
 ///
 /// Remove this writer's own abandoned marker-upgrade temp files
-/// (`owner.upgrade-<pid>-<attempt>.tmp`, regular files only) left by
-/// interrupted attempts. Runs under the store lock at marker establishment,
-/// so no live peer writer owns them, and only when the owner marker proves
-/// this writer's protocol for this store (see the ownership gate inside);
-/// otherwise same-pattern files are unattributable and preserved.
-/// Best-effort: failures leave the temp for the next establishment instead
-/// of failing the save.
+/// (`owner.upgrade-<pid>-<attempt>.tmp`, regular files whose content is
+/// exactly this store's versioned marker) left by interrupted attempts.
+/// Runs under the store lock at marker establishment, so no live peer
+/// writer owns them; per-file content attribution (see inside) keeps
+/// predecessor files with colliding names untouched. Best-effort:
+/// failures leave the temp for the next establishment instead of failing
+/// the save.
 /// Strict temp-name pattern `owner.upgrade-<pid>-<attempt>.tmp` with both
 /// numeric parts all ASCII digits (the only shape this writer creates).
 fn is_owner_upgrade_temp_name(name: &str) -> bool {
@@ -505,29 +505,17 @@ fn is_owner_upgrade_temp_name(name: &str) -> bool {
         && attempt.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn sweep_stale_owner_upgrade_temps(
-    stage_dir: &std::path::Path,
-    owner_path: &std::path::Path,
-    expected_owner: &std::ffi::OsStr,
-) {
-    // Ownership gate (reviewer seq 893): a filename pattern alone does not
-    // establish that this writer created a file — the stage namespace was
-    // not reserved before the versioned marker, so a pre-existing stage
-    // directory may hold foreign files with colliding names. Sweep only
-    // when the existing marker proves this writer's protocol operated on
-    // this store (versioned or legacy content naming this basename);
-    // with a foreign or absent marker every same-pattern file is
+fn sweep_stale_owner_upgrade_temps(stage_dir: &std::path::Path, expected_owner: &std::ffi::OsStr) {
+    // Per-file attribution (reviewer seq 896): neither a matching filename
+    // nor this store's owner marker proves that a given temp file was
+    // created by this writer — the stage namespace was not reserved
+    // before the versioned marker, and a save that creates (or upgrades)
+    // the marker must not make pre-existing same-pattern files deletable
+    // on the next save. This writer's upgrade temps contain exactly this
+    // store's versioned marker bytes, so only strict-named regular files
+    // with that exact content are swept; any other content is
     // unattributable predecessor data and is preserved.
-    let owned = std::fs::read(owner_path)
-        .map(|bytes| {
-            let trimmed = String::from_utf8_lossy(&bytes);
-            trimmed.trim() == stage_owner_marker_content(expected_owner).trim()
-                || trimmed.trim() == stage_owner_marker_legacy_content(expected_owner).trim()
-        })
-        .unwrap_or(false);
-    if !owned {
-        return;
-    }
+    let versioned = stage_owner_marker_content(expected_owner);
     let Ok(entries) = std::fs::read_dir(stage_dir) else {
         return;
     };
@@ -540,10 +528,16 @@ fn sweep_stale_owner_upgrade_temps(
             continue;
         }
         let path = entry.path();
-        if std::fs::symlink_metadata(&path)
+        if !std::fs::symlink_metadata(&path)
             .map(|meta| meta.file_type().is_file())
             .unwrap_or(false)
         {
+            continue;
+        }
+        let attributed = std::fs::read(&path)
+            .map(|bytes| String::from_utf8_lossy(&bytes).trim() == versioned.trim())
+            .unwrap_or(false);
+        if attributed {
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -555,7 +549,7 @@ fn establish_stage_owner_marker(
     expected_owner: &std::ffi::OsStr,
 ) -> std::io::Result<()> {
     use std::io::Write as _;
-    sweep_stale_owner_upgrade_temps(stage_dir, owner_path, expected_owner);
+    sweep_stale_owner_upgrade_temps(stage_dir, expected_owner);
     match File::create_new(owner_path) {
         Ok(mut marker) => {
             if let Err(e) = marker.write_all(stage_owner_marker_content(expected_owner).as_bytes())

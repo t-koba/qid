@@ -1326,7 +1326,7 @@ where
             .min(grant.expires_at);
         if exp > now {
             let secret = match state.aauth_subject_secret(&realm.id) {
-                Some(secret) => secret.to_vec(),
+                Some(secret) => secret,
                 None => {
                     return problem(
                         StatusCode::NOT_IMPLEMENTED,
@@ -1343,7 +1343,7 @@ where
                 );
             }
             let Some(sub) = qid_core::aauth::pairwise_subject_for_issuer(
-                &secret,
+                secret,
                 &issuer,
                 &enrollment.user_id,
                 &resource,

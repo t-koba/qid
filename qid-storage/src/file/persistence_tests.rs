@@ -2324,6 +2324,49 @@ async fn stage_owner_marker_upgrades_legacy_bare_basename_before_staging() {
 }
 
 #[tokio::test]
+async fn stage_marker_establishment_sweeps_stale_upgrade_temps() {
+    // Interrupted upgrades (reviewer seq 889): stale
+    // `owner.upgrade-<pid>-<attempt>.tmp` regular files must not accumulate;
+    // the next marker establishment sweeps this writer's own temps while
+    // leaving non-regular entries and unrelated files alone.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("sweep-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    // Simulate an interrupted upgrade: legacy bare marker plus stale temps.
+    std::fs::write(&owner_path, &basename).unwrap();
+    let stale_a = stage_dir.join("owner.upgrade-999999-0.tmp");
+    let stale_b = stage_dir.join(format!("owner.upgrade-{}-3.tmp", std::process::id()));
+    std::fs::write(&stale_a, b"abandoned").unwrap();
+    std::fs::write(&stale_b, b"abandoned").unwrap();
+    let keep_dir = stage_dir.join("owner.upgrade-7-0.tmp");
+    std::fs::create_dir(&keep_dir).unwrap();
+    let keep_other = stage_dir.join("unrelated-temp.tmp");
+    std::fs::write(&keep_other, b"keep me").unwrap();
+    // Ordinary save sweeps stale temps and upgrades the marker.
+    repo.create_token_family(&family("sweep-next", "h2", None))
+        .await
+        .unwrap();
+    assert!(!stale_a.exists(), "stale upgrade temp must be swept");
+    assert!(!stale_b.exists(), "stale upgrade temp must be swept");
+    assert!(keep_dir.is_dir(), "non-regular entries are never swept");
+    assert_eq!(
+        std::fs::read(&keep_other).unwrap(),
+        b"keep me",
+        "unrelated stage files are never swept"
+    );
+    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+    assert_eq!(
+        std::fs::read(&owner_path).unwrap(),
+        versioned.as_bytes(),
+        "save must still upgrade the bare marker"
+    );
+}
+
+#[tokio::test]
 async fn stage_owner_marker_leaves_foreign_marker_untouched() {
     // Seq 880 protection: a marker naming another store (or garbage) is
     // never overwritten by a save, and unattributable residue still refuses

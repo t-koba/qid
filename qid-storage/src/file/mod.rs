@@ -465,8 +465,10 @@ fn stage_owner_marker_legacy_content(expected_owner: &std::ffi::OsStr) -> String
 /// - Marker present as a regular file whose trimmed content is the legacy
 ///   bare basename: upgrade it to the versioned content via a temp file in
 ///   the same stage directory renamed over `owner`, so a crash can leave
-///   the old marker plus an ignored temp file but never an empty or
-///   partial marker alongside a later `current.tmp`.
+///   the old marker plus a temp file but never an empty or partial marker
+///   alongside a later `current.tmp`. Stale upgrade temps from interrupted
+///   attempts are swept at the start of every establishment (this writer,
+///   under the store lock) so they cannot accumulate (seq 889).
 /// - Marker present with this store's versioned content: leave untouched.
 /// - Marker present with any other content (foreign, versioned for another
 ///   store, garbage) or unreadable: leave untouched; the save proceeds and
@@ -476,12 +478,42 @@ fn stage_owner_marker_legacy_content(expected_owner: &std::ffi::OsStr) -> String
 ///   immediately before the rename so a swapped-in symlink or directory is
 ///   not replaced (residual swap races are accepted as documented at the
 ///   recovery call sites).
+///
+/// Remove this writer's own abandoned marker-upgrade temp files
+/// (`owner.upgrade-<pid>-<attempt>.tmp`, regular files only) left by
+/// interrupted attempts. Runs under the store lock at marker establishment,
+/// so no live peer writer owns them; the exact protocol name pattern keeps
+/// predecessor data outside this sweep. Best-effort: failures leave the
+/// temp for the next establishment instead of failing the save.
+fn sweep_stale_owner_upgrade_temps(stage_dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(stage_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("owner.upgrade-") || !name.ends_with(".tmp") {
+            continue;
+        }
+        let path = entry.path();
+        if std::fs::symlink_metadata(&path)
+            .map(|meta| meta.file_type().is_file())
+            .unwrap_or(false)
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 fn establish_stage_owner_marker(
     stage_dir: &std::path::Path,
     owner_path: &std::path::Path,
     expected_owner: &std::ffi::OsStr,
 ) -> std::io::Result<()> {
     use std::io::Write as _;
+    sweep_stale_owner_upgrade_temps(stage_dir);
     match File::create_new(owner_path) {
         Ok(mut marker) => {
             if let Err(e) = marker.write_all(stage_owner_marker_content(expected_owner).as_bytes())

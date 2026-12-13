@@ -1710,9 +1710,10 @@ fn boxcar_app(state: &Arc<SharedState<qid_storage::FileRepository>>) -> axum::Ro
 /// POST one AuthZEN body with a fresh adapter credential (registration
 /// tokens carry replay protection, so every request signs a new one) and
 /// return the status plus the parsed JSON body.
-async fn post_authzen_body(
+async fn post_authzen_body_at(
     app: axum::Router,
     state: &SharedState<qid_storage::FileRepository>,
+    uri: &str,
     body: &serde_json::Value,
 ) -> (axum::http::StatusCode, serde_json::Value) {
     use axum::{
@@ -1723,7 +1724,7 @@ async fn post_authzen_body(
 
     let req = Request::builder()
         .method("POST")
-        .uri("/access/v1/evaluation")
+        .uri(uri)
         .header(CONTENT_TYPE, "application/json")
         .header("x-request-id", "req.authzen-boxcar")
         .header(
@@ -1737,6 +1738,14 @@ async fn post_authzen_body(
     let bytes = axum::body::to_bytes(res.into_body(), 65_536).await.unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     (status, json)
+}
+
+async fn post_authzen_body(
+    app: axum::Router,
+    state: &SharedState<qid_storage::FileRepository>,
+    body: &serde_json::Value,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    post_authzen_body_at(app, state, "/access/v1/evaluation", body).await
 }
 
 fn assert_evaluation_identity(eval: &serde_json::Value) {
@@ -1930,11 +1939,21 @@ async fn authzen_boxcar_rejects_unknown_semantic() {
 async fn authzen_boxcar_rejects_more_than_max_evaluations() {
     use axum::http::StatusCode;
 
-    let fixture = allow_deny_boxcar_state().await;
+    let mut config = authzen_route_config();
+    config.server.paths.authzen_evaluations_max = 2;
+    let fixture = state_with_bundle(
+        config,
+        serde_json::json!({
+            "version": "1",
+            "default_decision": "allow",
+            "rules": [
+                {"name": "deny-sensitive", "type": "forbid", "action": "document.deny"}
+            ]
+        }),
+    )
+    .await;
     let state = fixture.state();
-    let evaluations: Vec<serde_json::Value> = (0..MAX_AUTHZEN_EVALUATIONS + 1)
-        .map(|_| serde_json::json!({}))
-        .collect();
+    let evaluations: Vec<serde_json::Value> = (0..3).map(|_| serde_json::json!({})).collect();
     let body = serde_json::json!({
         "subject": {"type": "user", "id": "alice@example.com"},
         "action": {"name": "document.read"},
@@ -1946,8 +1965,35 @@ async fn authzen_boxcar_rejects_more_than_max_evaluations() {
     let message = json["error"]
         .as_str()
         .unwrap_or_else(|| panic!("expected error string: {json}"));
-    assert!(
-        message.contains(&MAX_AUTHZEN_EVALUATIONS.to_string()),
-        "{json}"
-    );
+    assert!(message.contains('2'), "{json}");
+    assert!(message.contains("must not exceed"), "{json}");
+}
+
+#[tokio::test]
+async fn authzen_boxcar_plural_endpoint_accepts_boxcar() {
+    use axum::http::StatusCode;
+
+    let fixture = allow_deny_boxcar_state().await;
+    let state = fixture.state();
+    let body = serde_json::json!({
+        "subject": {"type": "user", "id": "alice@example.com"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "document", "id": "doc-1"},
+        "evaluations": [
+            {},
+            {"action": {"name": "document.deny"}}
+        ]
+    });
+    let (status, json) =
+        post_authzen_body_at(boxcar_app(&state), &state, "/access/v1/evaluations", &body).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let evaluations = json["evaluations"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected evaluations array: {json}"));
+    assert_eq!(evaluations.len(), 2, "{json}");
+    assert_eq!(evaluations[0]["decision"], true);
+    assert_eq!(evaluations[1]["decision"], false);
+    for eval in evaluations {
+        assert_evaluation_identity(eval);
+    }
 }

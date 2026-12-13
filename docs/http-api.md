@@ -579,6 +579,7 @@ Repeating the same evaluation inputs with freshly authenticated requests returns
 | Method | Path | Notes |
 | --- | --- | --- |
 | `POST` | configurable `authzen_evaluation`, default `/access/v1/evaluation` | AuthZEN-style evaluation, single or §7 `evaluations` boxcar (`execute_all` default, `deny_on_first_deny`, `permit_on_first_permit`); a boxcar returns `{evaluations:[...]}` with no top-level `decision` and per-item `context.error` on item failures; requires `Content-Type: application/json` and echoes a single header-safe `X-Request-ID` unchanged. |
+| `POST` | configurable `authzen_evaluations`, default `/access/v1/evaluations` (boxcar limit `authzen_evaluations_max`, default `100`) | §7 `evaluations` boxcar endpoint per §10.1 Table 1; same handler and semantics as the boxcar on the singular route. |
 | `POST` | configurable `pep_decision`, default `/pep/decision/v1/evaluate` | Generic PEP decision API. |
 | `GET` | configurable `assertion`, default `/pep/:realm/assertion` | Issue short-lived PEP assertion. |
 | `POST` | `/api/v1/:realm/captive-portal/bind` | Bind captive portal session. |

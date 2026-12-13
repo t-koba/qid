@@ -1321,6 +1321,9 @@ fn server_paths_default_values() {
     assert_eq!(p.revoke, "/oauth2/revoke");
     assert_eq!(p.pep_decision, "/pep/decision/v1/evaluate");
     assert_eq!(p.authzen_evaluation, "/access/v1/evaluation");
+    assert_eq!(p.authzen_evaluations, "/access/v1/evaluations");
+    assert_eq!(p.authzen_evaluations_max, DEFAULT_AUTHZEN_EVALUATIONS_MAX);
+    assert_eq!(DEFAULT_AUTHZEN_EVALUATIONS_MAX, 100);
     assert_eq!(p.assertion, "/pep/:realm/assertion");
     assert_eq!(p.auth_password, "/api/v1/:realm/auth/password");
     assert_eq!(

@@ -736,6 +736,9 @@ fn default_cors_headers() -> Vec<String> {
     ]
 }
 
+/// Default maximum number of entries in one Authorization API 1.0 §7 boxcar.
+pub const DEFAULT_AUTHZEN_EVALUATIONS_MAX: usize = 100;
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ServerPaths {
@@ -777,6 +780,10 @@ pub struct ServerPaths {
     pub pep_decision: String,
     #[serde(default = "default_authzen_evaluation_path")]
     pub authzen_evaluation: String,
+    #[serde(default = "default_authzen_evaluations_path")]
+    pub authzen_evaluations: String,
+    #[serde(default = "default_authzen_evaluations_max")]
+    pub authzen_evaluations_max: usize,
     #[serde(default = "default_assertion_path")]
     pub assertion: String,
     #[serde(default = "default_auth_password_path")]
@@ -834,6 +841,8 @@ impl Default for ServerPaths {
             revoke: default_revoke_path(),
             pep_decision: default_pep_decision_path(),
             authzen_evaluation: default_authzen_evaluation_path(),
+            authzen_evaluations: default_authzen_evaluations_path(),
+            authzen_evaluations_max: default_authzen_evaluations_max(),
             assertion: default_assertion_path(),
             auth_password: default_auth_password_path(),
             auth_email_magic_link_send: default_auth_email_magic_link_send_path(),
@@ -877,6 +886,7 @@ impl ServerPaths {
             &self.revoke,
             &self.pep_decision,
             &self.authzen_evaluation,
+            &self.authzen_evaluations,
             &self.assertion,
             &self.auth_password,
             &self.auth_email_magic_link_send,
@@ -910,6 +920,11 @@ impl ServerPaths {
                     message: format!("server.paths contains duplicate value: {p}"),
                 });
             }
+        }
+        if self.authzen_evaluations_max == 0 {
+            return Err(QidError::Config {
+                message: "server.paths.authzen_evaluations_max must be at least 1".to_string(),
+            });
         }
         for path in [
             &self.auth_email_magic_link_send,
@@ -1009,6 +1024,12 @@ fn default_pep_decision_path() -> String {
 }
 fn default_authzen_evaluation_path() -> String {
     "/access/v1/evaluation".to_string()
+}
+fn default_authzen_evaluations_path() -> String {
+    "/access/v1/evaluations".to_string()
+}
+fn default_authzen_evaluations_max() -> usize {
+    DEFAULT_AUTHZEN_EVALUATIONS_MAX
 }
 fn default_assertion_path() -> String {
     "/pep/:realm/assertion".to_string()

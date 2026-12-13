@@ -35,6 +35,10 @@ pub fn pep_decision_routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<Sha
             &paths.authzen_evaluation,
             post(authzen_evaluate).layer(middleware::from_fn(require_authzen_content_type)),
         )
+        .route(
+            &paths.authzen_evaluations,
+            post(authzen_evaluate).layer(middleware::from_fn(require_authzen_content_type)),
+        )
         .route(&paths.pep_decision, post(check))
 }
 
@@ -150,9 +154,6 @@ pub struct AuthZenDecisionError {
     pub status: u16,
     pub message: String,
 }
-
-/// Maximum number of evaluations in one §7 boxcar.
-pub const MAX_AUTHZEN_EVALUATIONS: usize = 100;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AuthZenObligation {
@@ -818,9 +819,10 @@ async fn do_authzen_evaluations<R: Repository>(
     auth: &AdapterAuthentication,
 ) -> QidResult<AuthZenEvaluationsResponse> {
     let items = req.evaluations.as_deref().unwrap_or(&[]);
-    if items.len() > MAX_AUTHZEN_EVALUATIONS {
+    let max = state.config.server.paths.authzen_evaluations_max;
+    if items.len() > max {
         return Err(QidError::BadRequest {
-            message: format!("AuthZEN evaluations must not exceed {MAX_AUTHZEN_EVALUATIONS} items"),
+            message: format!("AuthZEN evaluations must not exceed {max} items"),
         });
     }
     let semantic = match req

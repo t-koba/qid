@@ -71,8 +71,10 @@ pub struct HrImportResult {
 /// claimed.
 ///
 /// When `plan` is true, decisions/validation/conflicts are computed
-/// identically but nothing is written; a concurrent change can still make a
-/// real run differ or fail.
+/// identically but nothing is written; plan mode preflights realm-scoped
+/// `user_name` uniqueness sequentially in record order exactly as a run would
+/// hit it. Other storage failures (races, concurrent changes) can still make
+/// a real run differ or fail.
 pub async fn import_hr_records<R: Repository>(
     state: &SharedState<R>,
     realm_id: &str,
@@ -103,11 +105,14 @@ pub async fn import_hr_records<R: Repository>(
         planned.push((record, current));
     }
     let mut results = Vec::with_capacity(planned.len());
+    let mut planned_names: Vec<(String, String)> = Vec::new();
     for (record, current) in planned {
         let result = match (record.event.clone(), current) {
             (LifecycleEvent::Joiner | LifecycleEvent::Mover, Some(mut user)) => {
                 apply_hr_record(&mut user, &record)?;
-                if !plan {
+                if plan {
+                    planned_names.push((user.id.clone(), user.user_name.clone()));
+                } else {
                     update_directory_user(state, &user).await?;
                 }
                 HrImportResult {
@@ -118,7 +123,9 @@ pub async fn import_hr_records<R: Repository>(
             }
             (LifecycleEvent::Joiner | LifecycleEvent::Mover, None) => {
                 let user = scim_user_from_hr_record(realm_id, &record)?;
-                if !plan {
+                if plan {
+                    planned_names.push((user.id.clone(), user.user_name.clone()));
+                } else {
                     state.repo.create_scim_user(&user).await?;
                 }
                 HrImportResult {
@@ -131,7 +138,9 @@ pub async fn import_hr_records<R: Repository>(
                 user.active = false;
                 mark_hr_source(&mut user, &record)?;
                 mark_deprovisioned(&mut user, now_seconds())?;
-                if !plan {
+                if plan {
+                    planned_names.push((user.id.clone(), user.user_name.clone()));
+                } else {
                     update_directory_user(state, &user).await?;
                 }
                 HrImportResult {
@@ -147,6 +156,9 @@ pub async fn import_hr_records<R: Repository>(
             }
         };
         results.push(result);
+    }
+    if plan {
+        preflight_planned_user_names(&existing, &planned_names)?;
     }
     Ok(results)
 }
@@ -261,6 +273,8 @@ pub struct LdapSyncOptions {
     pub synced_at: u64,
     /// When true, decisions/validation/conflicts are computed identically but
     /// nothing is written; created_user_ids are would-be ids that are not persisted.
+    /// Plan mode also preflights realm-scoped `user_name` uniqueness sequentially
+    /// as a run would hit it.
     pub plan: bool,
 }
 

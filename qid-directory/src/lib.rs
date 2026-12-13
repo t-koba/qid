@@ -285,8 +285,10 @@ pub async fn audit_deprovision_sla<R: Repository>(
 /// ownership.
 ///
 /// When `options.plan` is true, decisions/validation/conflicts are computed
-/// identically but nothing is written; the returned counts predict a real run,
-/// but a concurrent change can still make that run differ or fail.
+/// identically but nothing is written; the returned counts predict a real run.
+/// Plan mode preflights realm-scoped `user_name` uniqueness sequentially in
+/// entry order exactly as a run would hit it; other storage failures (races,
+/// concurrent changes) can still make a real run differ or fail.
 pub async fn sync_ldap_entries<R: Repository>(
     state: &SharedState<R>,
     realm_id: &str,
@@ -345,6 +347,7 @@ pub async fn sync_ldap_entries<R: Repository>(
         deactivated_user_ids: Vec::new(),
         break_glass_skipped_user_ids: Vec::new(),
     };
+    let mut planned_names: Vec<(String, String)> = Vec::new();
     for entry in entries {
         let previous = owned_by_dn.remove(entry.dn.as_str());
         match previous {
@@ -354,7 +357,9 @@ pub async fn sync_ldap_entries<R: Repository>(
                 if scim_user_semantic_eq(&before, &user) {
                     result.unchanged_user_ids.push(user.id);
                 } else {
-                    if !options.plan {
+                    if options.plan {
+                        planned_names.push((user.id.clone(), user.user_name.clone()));
+                    } else {
                         update_directory_user(state, &user).await?;
                     }
                     result.updated_user_ids.push(user.id);
@@ -363,7 +368,9 @@ pub async fn sync_ldap_entries<R: Repository>(
             None => {
                 let user =
                     scim_user_from_ldap_entry(realm_id, provider_id, entry, options.synced_at)?;
-                if !options.plan {
+                if options.plan {
+                    planned_names.push((user.id.clone(), user.user_name.clone()));
+                } else {
                     state.repo.create_scim_user(&user).await?;
                 }
                 result.created_user_ids.push(user.id);
@@ -385,6 +392,9 @@ pub async fn sync_ldap_entries<R: Repository>(
                 result.deactivated_user_ids.push(user.id);
             }
         }
+    }
+    if options.plan {
+        preflight_planned_user_names(&existing, &planned_names)?;
     }
     Ok(result)
 }
@@ -430,6 +440,46 @@ fn preflight_directory_ownership(existing: &[ScimUser]) -> QidResult<()> {
                 message: format!("duplicate LDAP ownership for provider '{owner}' dn {dn}"),
             });
         }
+    }
+    Ok(())
+}
+
+/// Simulate realm-scoped `user_name` uniqueness in write order (plan only).
+///
+/// `existing` holds the realm users and `planned` holds ordered
+/// `(user_id, final_user_name)` pairs exactly as a run would write them.
+/// A name held by a different id fails with `Conflict`; renames free the
+/// previous name for later pairs.
+pub(crate) fn preflight_planned_user_names(
+    existing: &[ScimUser],
+    planned: &[(String, String)],
+) -> QidResult<()> {
+    let mut holder: BTreeMap<String, String> = BTreeMap::new();
+    for user in existing {
+        holder.insert(user.user_name.clone(), user.id.clone());
+    }
+    let mut current: BTreeMap<String, String> = BTreeMap::new();
+    for user in existing {
+        current.insert(user.id.clone(), user.user_name.clone());
+    }
+    for (id, name) in planned {
+        if let Some(owner) = holder.get(name)
+            && owner != id
+        {
+            return Err(QidError::Conflict {
+                message: format!("user_name '{name}' already exists in realm"),
+            });
+        }
+        if current.get(id).is_some_and(|old| old == name) {
+            continue;
+        }
+        if let Some(old) = current.get(id).cloned()
+            && holder.get(&old).is_some_and(|owner| owner == id)
+        {
+            holder.remove(&old);
+        }
+        holder.insert(name.clone(), id.clone());
+        current.insert(id.clone(), name.clone());
     }
     Ok(())
 }

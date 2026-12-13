@@ -3032,3 +3032,182 @@ async fn hr_import_plan_predicts_without_writing() {
     let applied_actions: Vec<HrImportAction> = applied.iter().map(|r| r.action.clone()).collect();
     assert_eq!(applied_actions, planned_actions);
 }
+
+#[tokio::test]
+async fn ldap_sync_plan_conflicts_when_new_name_is_taken() {
+    let state = setup().await;
+    state
+        .repo
+        .create_scim_user(&ScimUser {
+            id: "user-clash".to_string(),
+            realm_id: "corp".to_string(),
+            external_id: Some("other".to_string()),
+            user_name: "clash@example.com".to_string(),
+            name_json: serde_json::json!({}),
+            emails_json: serde_json::json!([]),
+            enterprise_json: serde_json::json!({}),
+            custom_attributes: Default::default(),
+            directory_provider_id: None,
+            deprovisioned_at: None,
+            active: true,
+        })
+        .await
+        .unwrap();
+    let before = state
+        .repo
+        .list_scim_users(&RealmId::from("corp".to_string()))
+        .await
+        .unwrap();
+    let before_json = serde_json::to_value(&before).expect("serialize users");
+    let err = sync_ldap_entries(
+        &state,
+        "corp",
+        "provider-a",
+        &[LdapDirectoryEntry {
+            dn: "uid=new,ou=people,dc=example,dc=com".to_string(),
+            uid: "clash@example.com".to_string(),
+            mail: Some("clash@example.com".to_string()),
+            display_name: Some("New".to_string()),
+            department: None,
+            manager_dn: None,
+            enabled: true,
+        }],
+        LdapSyncOptions {
+            deactivate_missing: false,
+            synced_at: 20,
+            plan: true,
+        },
+    )
+    .await
+    .expect_err("a taken user_name must fail the plan");
+    assert!(
+        matches!(err, QidError::Conflict { .. }),
+        "expected conflict, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("clash@example.com") || err.to_string().contains("already exists"),
+        "conflict must name the user_name: {err}"
+    );
+    let after = state
+        .repo
+        .list_scim_users(&RealmId::from("corp".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&after).expect("serialize users"),
+        before_json,
+        "a conflicting plan must leave stored users identical"
+    );
+}
+
+#[tokio::test]
+async fn ldap_sync_plan_conflicts_when_batch_reuses_a_new_name() {
+    let state = setup().await;
+    let err = sync_ldap_entries(
+        &state,
+        "corp",
+        "provider-a",
+        &[
+            LdapDirectoryEntry {
+                dn: "uid=first,ou=people,dc=example,dc=com".to_string(),
+                uid: "dup@example.com".to_string(),
+                mail: Some("dup@example.com".to_string()),
+                display_name: Some("First".to_string()),
+                department: None,
+                manager_dn: None,
+                enabled: true,
+            },
+            LdapDirectoryEntry {
+                dn: "uid=second,ou=people,dc=example,dc=com".to_string(),
+                uid: "dup@example.com".to_string(),
+                mail: Some("dup@example.com".to_string()),
+                display_name: Some("Second".to_string()),
+                department: None,
+                manager_dn: None,
+                enabled: true,
+            },
+        ],
+        LdapSyncOptions {
+            deactivate_missing: false,
+            synced_at: 20,
+            plan: true,
+        },
+    )
+    .await
+    .expect_err("a batch-internal user_name reuse must fail the plan");
+    assert!(
+        matches!(err, QidError::Conflict { .. }),
+        "expected conflict, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("dup@example.com") || err.to_string().contains("already exists"),
+        "conflict must name the user_name: {err}"
+    );
+    let users = state
+        .repo
+        .list_scim_users(&RealmId::from("corp".to_string()))
+        .await
+        .unwrap();
+    assert!(users.is_empty(), "a conflicting plan must write nothing");
+}
+
+#[tokio::test]
+async fn hr_import_plan_conflicts_when_joiner_name_is_taken() {
+    let state = setup().await;
+    import_hr_records(
+        &state,
+        "corp",
+        vec![HrRecord {
+            external_id: "hr-other".to_string(),
+            user_name: "taken@example.com".to_string(),
+            email: Some("taken@example.com".to_string()),
+            display_name: Some("Other".to_string()),
+            department: None,
+            manager_external_id: None,
+            event: LifecycleEvent::Joiner,
+        }],
+        false,
+    )
+    .await
+    .unwrap();
+    let before = state
+        .repo
+        .list_scim_users(&RealmId::from("corp".to_string()))
+        .await
+        .unwrap();
+    let before_json = serde_json::to_value(&before).expect("serialize users");
+    let err = import_hr_records(
+        &state,
+        "corp",
+        vec![HrRecord {
+            external_id: "hr-new".to_string(),
+            user_name: "taken@example.com".to_string(),
+            email: Some("taken@example.com".to_string()),
+            display_name: Some("New".to_string()),
+            department: None,
+            manager_external_id: None,
+            event: LifecycleEvent::Joiner,
+        }],
+        true,
+    )
+    .await
+    .expect_err("a taken user_name must fail the HR plan");
+    assert!(
+        matches!(err, QidError::Conflict { .. }),
+        "expected conflict, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("taken@example.com") || err.to_string().contains("already exists"),
+        "conflict must name the user_name: {err}"
+    );
+    let after = state
+        .repo
+        .list_scim_users(&RealmId::from("corp".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&after).expect("serialize users"),
+        before_json,
+        "a conflicting HR plan must leave stored users identical"
+    );
+}

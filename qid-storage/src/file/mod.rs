@@ -467,10 +467,9 @@ fn owner_marker_bytes_match(actual: &[u8], expected: &[u8]) -> bool {
 
 /// Fixed temp name for the one-time legacy-to-versioned `owner` marker
 /// upgrade. A single name (not a numbered sequence): a crash mid-attempt
-/// leaves at most this one file (possibly partial), and the next upgrade
-/// attempt reuses it only when its bytes prove it is this protocol's own
-/// residue (exact marker or strict prefix), so residue is bounded by one
-/// file total regardless of attempt count.
+/// leaves at most this one file (possibly partial), and a later upgrade
+/// attempt reuses it only when its bytes are exactly the versioned marker,
+/// so residue is bounded by one file total regardless of attempt count.
 fn stage_owner_upgrade_tmp_name() -> &'static str {
     "owner.upgrade.tmp"
 }
@@ -483,10 +482,10 @@ fn stage_owner_upgrade_tmp_name() -> &'static str {
 /// - Marker present as a regular file whose bytes are exactly the legacy
 ///   bare basename: upgrade it to the versioned content via the single
 ///   fixed temp file in the same stage directory renamed over `owner`
-///   (exclusive create for the absent case, content-classified reuse for
-///   the present case, write, sync, atomic rename), so a crash can
-///   leave the old marker plus at most the one fixed temp file but never
-///   an empty or partial marker alongside a later `current.tmp`.
+///   (exclusive create for the absent temp, rename-promotion for a
+///   byte-exact temp), so a crash can leave the old marker plus at most
+///   the one fixed temp file but never an empty or partial marker
+///   alongside a later `current.tmp`.
 /// - Marker present with this store's versioned content: leave untouched.
 ///   Steady-state saves do no temp work and no directory enumeration.
 /// - Marker present with any other content (foreign, versioned for another
@@ -502,26 +501,28 @@ fn stage_owner_upgrade_tmp_name() -> &'static str {
 /// of a pre-existing file at the fixed temp name. The stage directory
 /// predates the fixed temp name reservation, so an unrelated regular file
 /// (or a hard link to live bytes elsewhere) may already occupy it, and
-/// truncating it would destroy bytes this store never wrote. Ownership is
-/// therefore established from content, never from the lock or the name:
-/// the fixed temp is inspected with `symlink_metadata` and only touched
-/// when its bytes prove it is this protocol's own residue. Absent files
-/// are created exclusively (`create_new`; an `AlreadyExists` race skips
-/// the upgrade this save). Symlinks, directories and other non-regular
-/// entries are never followed or truncated. Regular files with more than
-/// one hard link (unix `nlink() > 1`; no equivalent `nlink` API exists in
-/// `std` on non-unix, so that guard is `cfg(unix)`-gated) are shared and
-/// never truncated. Remaining regular files are bounded-read (at most one
-/// byte past the versioned marker; a metadata length above the marker
-/// length already proves foreign, as elsewhere in this file) and
-/// classified against the versioned marker bytes: exact bytes are a
-/// complete crashed attempt renamed over `owner` with no rewrite;
-/// a strict prefix (including empty) is provably only this protocol's
-/// own partial write and is truncated-rewritten in place, synced, and
-/// renamed; anything else (garbage, padded, longer) is foreign and left
+/// overwriting it would destroy bytes this store never wrote. No
+/// pre-existing file is ever truncated or rewritten here; the only reuse
+/// is rename-promotion of a byte-exact marker file over `owner`. The
+/// fixed temp is inspected with `symlink_metadata`: absent files are
+/// created exclusively (`create_new`; an `AlreadyExists` race skips the
+/// upgrade this save). Symlinks, directories and other non-regular entries
+/// are never followed or touched. Regular files with more than one hard
+/// link (unix `nlink() > 1`; no equivalent `nlink` API exists in `std`
+/// on non-unix, so that guard is `cfg(unix)`-gated) are shared and never
+/// touched. Remaining regular files are bounded-read (at most one byte
+/// past the versioned marker; a metadata length above the marker length
+/// already proves foreign, as elsewhere in this file) and promoted only
+/// when the bytes are exactly the versioned marker (a complete crashed
+/// attempt renamed over `owner` with no rewrite); anything else (empty,
+/// strict prefix, garbage, padded, longer) is unproven and left
 /// byte-identical with the legacy marker in place while the save proceeds.
-/// Old-protocol numbered temps (`owner.upgrade-<pid>-<attempt>.tmp`) and
-/// any other foreign files are never deleted, rewritten, or enumerated
+/// A mid-write crash of this protocol leaves a partial at the fixed name,
+/// which then reads as unproven and defers the upgrade until an operator
+/// removes that single protocol file; saves continue on the legacy marker
+/// meanwhile (the upgrade returns `Ok` and the caller stages `current.tmp`
+/// regardless). Old-protocol numbered temps (`owner.upgrade-<pid>-<attempt>.tmp`)
+/// and any other foreign files are never deleted, rewritten, or enumerated
 /// for deletion here: they are preserved predecessor residue, not this
 /// protocol's file.
 fn establish_stage_owner_marker(
@@ -632,7 +633,7 @@ fn establish_stage_owner_marker(
         }
     }
     // Length shortcut, as elsewhere in this file: longer than the marker
-    // cannot be exact or a strict prefix.
+    // cannot be exact.
     if tmp_meta.len() > versioned_bytes.len() as u64 {
         return Ok(());
     }
@@ -660,36 +661,9 @@ fn establish_stage_owner_marker(
         }
         return Ok(());
     }
-    if tmp_bytes.len() >= versioned_bytes.len() || !versioned_bytes.starts_with(&tmp_bytes) {
-        // Garbage, padded, or longer than the marker: foreign bytes this
-        // store never wrote. Leave byte-identical; the legacy marker stays
-        // and the save proceeds.
-        return Ok(());
-    }
-    // Strict prefix (including empty): provably only this protocol's own
-    // partial marker write, so truncate-rewrite in place on the
-    // just-classified path, sync, and rename over `owner`.
-    let mut tmp = match std::fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(&tmp_path)
-    {
-        Ok(tmp) => tmp,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let written = tmp
-        .write_all(&versioned_bytes)
-        .and_then(|()| tmp.sync_all());
-    drop(tmp);
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp_path, owner_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
+    // Anything else (empty, strict prefix, garbage, padded, longer than
+    // the marker): unproven bytes this store never established. Leave
+    // byte-identical; the legacy marker stays and the save proceeds.
     Ok(())
 }
 

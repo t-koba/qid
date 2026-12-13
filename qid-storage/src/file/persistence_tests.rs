@@ -2432,11 +2432,12 @@ async fn stage_versioned_save_preserves_numbered_temps() {
 }
 
 #[tokio::test]
-async fn stage_owner_marker_upgrade_consumes_fixed_temp() {
-    // Legacy upgrade reuses the single fixed temp only for content-proven
-    // own residue (exact marker or strict prefix): a crash mid-attempt
-    // leaves at most that one file (possibly partial), and the next attempt
-    // completes the upgrade, consuming it via rename.
+async fn stage_owner_marker_upgrade_skips_empty_and_partial_fixed_temp() {
+    // No prefix ownership (reviewer seq 921): an empty file or a strict
+    // prefix at the fixed temp name proves nothing — a pre-existing
+    // unrelated empty file would otherwise be destroyed. The upgrade is
+    // skipped, the temp stays byte-identical, and the legacy marker stays
+    // while the save proceeds.
     let (file, repo) = TestFile::new().await;
     repo.create_token_family(&family("fixed-kept", "h", Some(200)))
         .await
@@ -2451,7 +2452,7 @@ async fn stage_owner_marker_upgrade_consumes_fixed_temp() {
         "owner.upgrade.tmp",
         "fixed temp name is this protocol's own namespace"
     );
-    // Empty residue and partial-bytes residue are separate crash shapes.
+    // Empty residue and partial-bytes residue are both unproven and defer.
     for (label, residue) in [
         ("empty", b"".as_slice()),
         ("partial", &versioned.as_bytes()[..5]),
@@ -2462,22 +2463,38 @@ async fn stage_owner_marker_upgrade_consumes_fixed_temp() {
             .await
             .unwrap();
         assert_eq!(
+            std::fs::read(&fixed).unwrap(),
+            residue,
+            "{label} residue: unproven fixed temp must stay byte-identical (never truncated)"
+        );
+        assert_eq!(
+            std::fs::metadata(&fixed).unwrap().len(),
+            residue.len() as u64,
+            "{label} residue: fixed temp size must be unchanged"
+        );
+        assert_eq!(
+            std::fs::read(&owner_path).unwrap(),
+            basename.as_bytes(),
+            "{label} residue: legacy marker must stay (upgrade deferred)"
+        );
+        assert_ne!(
             std::fs::read(&owner_path).unwrap(),
             versioned.as_bytes(),
-            "{label} residue: save must upgrade the bare marker to exact versioned bytes"
-        );
-        assert!(
-            !fixed.exists(),
-            "{label} residue: fixed temp must be consumed by the rename"
+            "{label} residue: legacy marker must not be upgraded from unproven bytes"
         );
     }
+    assert_family(&repo, "fixed-kept", "h", Some(200)).await;
+    assert_family(&repo, "fixed-next-empty", "h2", None).await;
+    assert_family(&repo, "fixed-next-partial", "h2", None).await;
 }
 
 #[tokio::test]
 async fn stage_owner_upgrade_attempts_do_not_accumulate_temp_names() {
-    // Repeated interrupted attempts never grow the stage dir: each attempt
-    // reuses the same fixed temp name, so no distinct temp names
-    // accumulate. After each successful upgrade only `owner` remains.
+    // Bounded lifecycle with an unproven fixed temp: repeated saves with a
+    // partial at the fixed name never grow the stage dir (at most the one
+    // fixed name alongside `owner`) and the upgrade stays deferred until
+    // an operator removes that single protocol file; saves continue on the
+    // legacy marker meanwhile.
     let (file, repo) = TestFile::new().await;
     repo.create_token_family(&family("bounded-kept", "h", Some(200)))
         .await
@@ -2489,8 +2506,8 @@ async fn stage_owner_upgrade_attempts_do_not_accumulate_temp_names() {
     let fixed = stage_dir.join(stage_owner_upgrade_tmp_name());
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for index in 0..3 {
-        // Simulate an interrupted attempt: legacy marker plus a partial
-        // fixed temp (the only residue a crash may leave).
+        // Simulate a mid-write crash residue: legacy marker plus a partial
+        // fixed temp. The partial is unproven, so every attempt defers.
         std::fs::write(&owner_path, &basename).unwrap();
         std::fs::write(&fixed, &versioned.as_bytes()[..3]).unwrap();
         let during: Vec<String> = std::fs::read_dir(&stage_dir)
@@ -2509,12 +2526,13 @@ async fn stage_owner_upgrade_attempts_do_not_accumulate_temp_names() {
             .unwrap();
         assert_eq!(
             std::fs::read(&owner_path).unwrap(),
-            versioned.as_bytes(),
-            "attempt {index}: marker must be upgraded"
+            basename.as_bytes(),
+            "attempt {index}: unproven temp must defer the upgrade (legacy stays)"
         );
-        assert!(
-            !fixed.exists(),
-            "attempt {index}: fixed temp must be consumed"
+        assert_eq!(
+            std::fs::read(&fixed).unwrap(),
+            &versioned.as_bytes()[..3],
+            "attempt {index}: partial temp must stay byte-identical"
         );
         let after: Vec<String> = std::fs::read_dir(&stage_dir)
             .unwrap()
@@ -2525,12 +2543,15 @@ async fn stage_owner_upgrade_attempts_do_not_accumulate_temp_names() {
             seen.insert(name.clone());
         }
         assert!(
-            after.iter().all(|name| name == "owner"),
-            "attempt {index}: only `owner` may remain after success, got {after:?}"
+            after
+                .iter()
+                .all(|name| name == "owner" || name == stage_owner_upgrade_tmp_name()),
+            "attempt {index}: only `owner` plus the single fixed temp may remain, got {after:?}"
         );
     }
     assert!(
-        seen.iter().all(|name| name == "owner"),
+        seen.iter()
+            .all(|name| name == "owner" || name == stage_owner_upgrade_tmp_name()),
         "no distinct temp names may accumulate across attempts, saw {seen:?}"
     );
 }
@@ -2805,8 +2826,8 @@ async fn stage_marker_upgrade_skips_symlinked_fixed_temp() {
 #[tokio::test]
 async fn stage_marker_upgrade_skips_foreign_garbage_fixed_temp() {
     // Content ownership: an unrelated regular file squatting on the fixed
-    // temp name (bytes are neither the exact marker nor a strict prefix)
-    // must never be truncated. The save proceeds, the squatter stays
+    // temp name (bytes differ from the exact marker) must never be touched.
+    // The save proceeds, the squatter stays
     // byte-identical, and the legacy marker stays in place.
     let (file, repo) = TestFile::new().await;
     repo.create_token_family(&family("garbage-temp-kept", "h", Some(200)))

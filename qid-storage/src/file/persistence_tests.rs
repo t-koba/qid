@@ -2265,6 +2265,121 @@ async fn stage_recovery_rejects_bare_and_stale_owner_markers() {
     );
 }
 
+#[tokio::test]
+async fn stage_owner_marker_upgrades_legacy_bare_basename_before_staging() {
+    // Upgrade sequence (reviewer seq 883): a store last written by the
+    // previous protocol carries a bare-basename marker. An ordinary save
+    // must upgrade it to the versioned marker before staging, so residue
+    // from a later interrupted save is attributable on reopen.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("upgrade-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(
+        stage_owner_marker_legacy_content(file.0.file_name().unwrap()),
+        basename,
+        "legacy helper must be exactly the previous protocol's bare basename"
+    );
+    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+    assert_eq!(
+        std::fs::read(&owner_path).unwrap(),
+        versioned.as_bytes(),
+        "first save must record the versioned marker"
+    );
+    // Simulate the previous protocol by rewriting the bare basename.
+    std::fs::write(&owner_path, &basename).unwrap();
+    // Ordinary save succeeds and upgrades the marker before staging.
+    repo.create_token_family(&family("upgrade-next", "h2", None))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&owner_path).unwrap(),
+        versioned.as_bytes(),
+        "save must upgrade the bare marker to the versioned content"
+    );
+    // A further save leaves the versioned marker byte-identical.
+    repo.create_token_family(&family("upgrade-third", "h3", None))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&owner_path).unwrap(),
+        versioned.as_bytes(),
+        "saves must leave the versioned marker untouched"
+    );
+    drop(repo);
+    // Interrupted save after the upgrade: attributable residue is reclaimed
+    // on reopen without refusal or manual moves.
+    std::fs::write(stage_dir.join("current.tmp"), b"garbage-not-json").unwrap();
+    let reopened = file.reopen().await;
+    assert!(
+        !stage_dir.join("current.tmp").exists(),
+        "attributable residue from this version must be reclaimed"
+    );
+    assert_family(&reopened, "upgrade-kept", "h", Some(200)).await;
+    assert_family(&reopened, "upgrade-next", "h2", None).await;
+    assert_family(&reopened, "upgrade-third", "h3", None).await;
+}
+
+#[tokio::test]
+async fn stage_owner_marker_leaves_foreign_marker_untouched() {
+    // Seq 880 protection: a marker naming another store (or garbage) is
+    // never overwritten by a save, and unattributable residue still refuses
+    // on reopen.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("foreign-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let stage_file = stage_dir.join("current.tmp");
+    for (index, marker) in [
+        "qid-file-store-stage-owner:v1\nother.json\n".to_string(),
+        "garbage".to_string(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        std::fs::write(&owner_path, &marker).unwrap();
+        repo.create_token_family(&family(&format!("foreign-next-{index}"), "h2", None))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&owner_path).unwrap(),
+            marker.as_bytes(),
+            "save must leave a foreign marker byte-identical"
+        );
+        assert!(
+            !stage_file.exists(),
+            "successful save must not strand a stage file"
+        );
+    }
+    drop(repo);
+    // Unattributable residue under a foreign marker still refuses on reopen.
+    std::fs::write(&stage_file, b"foreign-bytes").unwrap();
+    let before = std::fs::read(&stage_file).unwrap();
+    let error = FileRepository::new(file.0.to_str().unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&stage_file.display().to_string()),
+        "refusal must name the ambiguous stage file, got {error:?}"
+    );
+    assert!(
+        error.to_string().contains("move it aside"),
+        "refusal must instruct the operator to move the file aside, got {error:?}"
+    );
+    assert_eq!(
+        std::fs::read(&stage_file).unwrap(),
+        before,
+        "unattributable bytes must survive byte-for-byte"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn store_path_symlink_into_stage_namespace_is_refused() {

@@ -447,6 +447,113 @@ fn stage_owner_marker_content(expected_owner: &std::ffi::OsStr) -> String {
     )
 }
 
+/// Content written by the previous protocol: the bare store main-file
+/// basename with no magic prefix. A marker with exactly this content
+/// predates the stage-namespace reservation and never attributes
+/// `current.tmp` at recovery (see `recover_owned_stage`); only the writer
+/// replaces it with the versioned marker, and only before staging its own
+/// `current.tmp`.
+fn stage_owner_marker_legacy_content(expected_owner: &std::ffi::OsStr) -> String {
+    expected_owner.to_string_lossy().into_owned()
+}
+
+/// Establish the `owner` marker for this write before `current.tmp` is
+/// staged. The caller holds the store save lock with the stage directory
+/// already verified to be a real directory.
+///
+/// - Marker absent: create it with the versioned content.
+/// - Marker present as a regular file whose trimmed content is the legacy
+///   bare basename: upgrade it to the versioned content via a temp file in
+///   the same stage directory renamed over `owner`, so a crash can leave
+///   the old marker plus an ignored temp file but never an empty or
+///   partial marker alongside a later `current.tmp`.
+/// - Marker present with this store's versioned content: leave untouched.
+/// - Marker present with any other content (foreign, versioned for another
+///   store, garbage) or unreadable: leave untouched; the save proceeds and
+///   recovery still refuses unattributable residue by design.
+/// - Marker is a symlink, directory or other non-regular entry: never
+///   overwrite; leave untouched. Regular-file status is rechecked
+///   immediately before the rename so a swapped-in symlink or directory is
+///   not replaced (residual swap races are accepted as documented at the
+///   recovery call sites).
+fn establish_stage_owner_marker(
+    stage_dir: &std::path::Path,
+    owner_path: &std::path::Path,
+    expected_owner: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    match File::create_new(owner_path) {
+        Ok(mut marker) => {
+            if let Err(e) = marker.write_all(stage_owner_marker_content(expected_owner).as_bytes())
+            {
+                let _ = std::fs::remove_file(owner_path);
+                return Err(e);
+            }
+            return Ok(());
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    match std::fs::symlink_metadata(owner_path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        // Symlink, directory, other non-regular entry, or a marker that
+        // vanished underfoot: never overwrite; proceed with the save.
+        _ => return Ok(()),
+    }
+    let bytes = match std::fs::read(owner_path) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(()),
+    };
+    let trimmed = String::from_utf8_lossy(&bytes);
+    if trimmed.trim() == stage_owner_marker_content(expected_owner).trim() {
+        return Ok(());
+    }
+    if trimmed.trim() != stage_owner_marker_legacy_content(expected_owner).trim() {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(owner_path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        _ => return Ok(()),
+    }
+    let versioned = stage_owner_marker_content(expected_owner);
+    // Same-directory temp file keeps the replacement on one filesystem so
+    // the rename is atomic; the pid-suffixed name with an attempt counter
+    // never collides with the writer's reserved names and never truncates
+    // a peer file (create-new, bounded retries, fail closed).
+    for attempt in 0..100u32 {
+        let tmp_path = stage_dir.join(format!(
+            "owner.upgrade-{}-{attempt}.tmp",
+            std::process::id()
+        ));
+        let mut tmp = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let written = tmp
+            .write_all(versioned.as_bytes())
+            .and_then(|()| tmp.sync_all());
+        drop(tmp);
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, owner_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "could not stage owner marker upgrade",
+    ))
+}
+
 /// Reclaim an abandoned `<stage_dir>/current.tmp` left by an interrupted
 /// save, without ever following a symlinked stage directory and without
 /// deleting predecessor-owned bytes.
@@ -1106,25 +1213,14 @@ impl FileRepository {
                 }
                 Err(e) => return Err(e),
             }
-            // Ownership marker: the versioned marker for the store
-            // main-file basename, created once and never overwritten, so
-            // recovery can attribute `current.tmp`. A predecessor version
-            // never wrote it; its absence (or any other content, including a
-            // bare basename) means unattributable bytes that refuse recovery,
-            // never deleted.
+            // Ownership marker for this write, established before
+            // `current.tmp` is staged (see `establish_stage_owner_marker`):
+            // absent markers are created versioned, legacy bare-basename
+            // markers are upgraded via temp file + rename, and any other
+            // content (foreign, garbage) or non-regular entry is left
+            // untouched so recovery still refuses unattributable bytes.
             if let Some(name) = owner_name.as_ref() {
-                match File::create_new(&owner_path) {
-                    Ok(mut marker) => {
-                        if let Err(e) =
-                            marker.write_all(stage_owner_marker_content(name).as_bytes())
-                        {
-                            let _ = std::fs::remove_file(&owner_path);
-                            return Err(e);
-                        }
-                    }
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(e),
-                }
+                establish_stage_owner_marker(&stage_dir, &owner_path, name.as_os_str())?;
             }
             let mut file = File::create_new(&stage_path)?;
             let stage = Stage {

@@ -2074,43 +2074,80 @@ async fn stage_recovery_concurrent_swap_leaves_foreign_file_alone() {
         .await
         .unwrap();
     drop(repo);
-    // Foreign directory holding a sentinel `current.tmp`. A background
-    // thread alternates the stage path between a real (owned) directory and
-    // a symlink to this foreign directory while the store is reopened in a
-    // bounded loop; recovery pins whatever the path resolves to at `open`
-    // time, so the foreign sentinel must survive every attempt and the end
-    // state however the rename-swap interleaves.
-    let foreign_dir = file.0.parent().unwrap().join("foreign-stage-swap");
+    // Foreign directory holding a sentinel `current.tmp`, written ONCE
+    // before any swapping starts and never written again. A background
+    // thread alternates the stage pathname between the owned real
+    // directory and a symlink to the foreign directory using renames only
+    // (no pathname writes through the stage path while it may be a
+    // symlink — that would truncate the sentinel through the link and
+    // make the test fail even with correct recovery). The owned artifact
+    // is replanted through a pinned dirfd to the owned directory inode,
+    // which stays valid across renames. Recovery pins its own dirfd at
+    // open, so the foreign sentinel must survive every interleaving.
+    let parent = file.0.parent().unwrap().to_path_buf();
+    let foreign_dir = parent.join("foreign-stage-swap");
     std::fs::create_dir_all(&foreign_dir).unwrap();
     let foreign_tmp = foreign_dir.join("current.tmp");
     std::fs::write(&foreign_tmp, b"foreign-sentinel").unwrap();
     let stage_dir = file.0.with_added_extension("stage");
-    let owned_tmp = stage_dir.join("current.tmp");
+    let owned_home = parent.join("owned-stage-home");
+    std::fs::create_dir_all(&owned_home).unwrap();
+    let link_tmp = parent.join("stage-link");
+    // Pinned handle to the owned directory inode, held across renames.
+    let owned_fd = rustix::fs::open(
+        &owned_home,
+        rustix::fs::OFlags::RDONLY,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
+    let replant = |fd: &rustix::fd::OwnedFd| {
+        let f = rustix::fs::openat(
+            fd,
+            "current.tmp",
+            rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::CREATE | rustix::fs::OFlags::TRUNC,
+            rustix::fs::Mode::RUSR
+                | rustix::fs::Mode::WUSR
+                | rustix::fs::Mode::RGRP
+                | rustix::fs::Mode::WGRP,
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut std::fs::File::from(f), b"abandoned").unwrap();
+    };
+    replant(&owned_fd);
 
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let swap_stop = stop.clone();
     let swap_stage = stage_dir.clone();
-    let swap_owned = owned_tmp.clone();
+    let swap_owned_home = owned_home.clone();
+    let swap_link_tmp = link_tmp.clone();
     let swap_foreign = foreign_dir.clone();
     let swapper = std::thread::spawn(move || {
         use std::os::unix::fs::symlink;
         while !swap_stop.load(Ordering::Relaxed) {
-            let _ = std::fs::remove_file(&swap_stage);
-            let _ = std::fs::create_dir_all(&swap_stage);
-            let _ = std::fs::write(&swap_owned, b"abandoned");
-            let _ = std::fs::remove_dir_all(&swap_stage);
-            let _ = std::fs::remove_file(&swap_stage);
-            let _ = symlink(&swap_foreign, &swap_stage);
+            // Move whatever is at the stage path aside (rename of the
+            // entry itself; never followed, never written through).
+            match std::fs::symlink_metadata(&swap_stage) {
+                Ok(meta) if meta.file_type().is_dir() => {
+                    let _ = std::fs::rename(&swap_stage, &swap_owned_home);
+                }
+                Ok(_) => {
+                    let _ = std::fs::remove_file(&swap_stage);
+                }
+                Err(_) => {}
+            }
+            // Install a symlink to the foreign directory at the stage path.
+            let _ = symlink(&swap_foreign, &swap_link_tmp);
+            let _ = std::fs::rename(&swap_link_tmp, &swap_stage);
+            std::thread::yield_now();
+            // Move the symlink aside and put the real directory back.
+            let _ = std::fs::rename(&swap_stage, &swap_link_tmp);
+            let _ = std::fs::rename(&swap_owned_home, &swap_stage);
             std::thread::yield_now();
         }
     });
 
     for _ in 0..50 {
-        // Replant the owned artifact so each reopen has something to
-        // recover whenever the swapper leaves a real directory behind.
-        let _ = std::fs::remove_file(&stage_dir);
-        let _ = std::fs::create_dir_all(&stage_dir);
-        let _ = std::fs::write(&owned_tmp, b"abandoned");
+        replant(&owned_fd);
         let repo = file.reopen().await;
         assert_family(&repo, "kept", "h", Some(200)).await;
         drop(repo);

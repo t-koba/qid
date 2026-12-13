@@ -1905,6 +1905,64 @@ async fn authzen_boxcar_per_item_error_keeps_siblings_and_returns_200() {
 }
 
 #[tokio::test]
+async fn authzen_boxcar_malformed_item_shape_is_per_item_error() {
+    use axum::http::StatusCode;
+
+    let fixture = allow_deny_boxcar_state().await;
+    let state = fixture.state();
+    // First item mistypes the action name so item deserialization fails;
+    // the valid sibling (with an ignored unknown member per §10) still
+    // evaluates under the default `execute_all` semantic.
+    let body = serde_json::json!({
+        "subject": {"type": "user", "id": "alice@example.com"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "document", "id": "doc-1"},
+        "evaluations": [
+            {"action": {"name": 42}},
+            {"unknown_future_member": true}
+        ]
+    });
+    let (status, json) =
+        post_authzen_body_at(boxcar_app(&state), &state, "/access/v1/evaluations", &body).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let evaluations = json["evaluations"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected evaluations array: {json}"));
+    assert_eq!(evaluations.len(), 2, "{json}");
+    assert_eq!(evaluations[0]["decision"], false);
+    assert_eq!(evaluations[0]["context"]["reason"], "error");
+    assert_eq!(evaluations[0]["context"]["decision_id"], "");
+    assert_eq!(evaluations[0]["context"]["policy_id"], "");
+    assert_eq!(evaluations[0]["context"]["error"]["status"], 400);
+    let message = evaluations[0]["context"]["error"]["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected error message: {json}"));
+    assert!(message.contains("expected shape"), "{json}");
+    assert_eq!(evaluations[1]["decision"], true);
+    assert_evaluation_identity(&evaluations[1]);
+}
+
+#[tokio::test]
+async fn authzen_boxcar_rejects_non_array_evaluations() {
+    use axum::http::StatusCode;
+
+    let fixture = allow_deny_boxcar_state().await;
+    let state = fixture.state();
+    let body = serde_json::json!({
+        "subject": {"type": "user", "id": "alice@example.com"},
+        "action": {"name": "document.read"},
+        "resource": {"type": "document", "id": "doc-1"},
+        "evaluations": {"action": {"name": "document.read"}}
+    });
+    let (status, json) = post_authzen_body(boxcar_app(&state), &state, &body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    let message = json["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected error string: {json}"));
+    assert!(message.contains("expected shape"), "{json}");
+}
+
+#[tokio::test]
 async fn authzen_boxcar_empty_evaluations_uses_single_shape() {
     use axum::http::StatusCode;
 

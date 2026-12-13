@@ -155,7 +155,10 @@ async fn authzen_configuration<R: Repository>(
 /// Top-level `subject`/`action`/`resource`/`context` are the defaults for an
 /// Authorization API 1.0 §7 boxcar: each entry of `evaluations` overrides
 /// them whole-object, and an absent or empty `evaluations` keeps the §6
-/// single-evaluation shape.
+/// single-evaluation shape. Boxcar entries stay raw `Value`s at extraction
+/// so a malformed item shape is a per-item payload error per §7.2.1, while
+/// envelope failures (non-array `evaluations`, over-limit counts) stay
+/// request errors.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AuthZenEvaluationRequest {
     #[serde(default)]
@@ -170,7 +173,7 @@ pub struct AuthZenEvaluationRequest {
     )]
     pub context: HashMap<String, serde_json::Value>,
     #[serde(default)]
-    pub evaluations: Option<Vec<AuthZenEvaluationItem>>,
+    pub evaluations: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     pub options: Option<AuthZenEvaluationsOptions>,
 }
@@ -919,7 +922,9 @@ enum AuthZenEvaluationsSemantic {
 /// Evaluate one Authorization API 1.0 §7 boxcar. Top-level
 /// subject/action/resource/context are the defaults each item overrides
 /// whole; a per-item failure reports `decision: false` with
-/// `context.error` while whole-payload failures stay HTTP errors.
+/// `context.error` while whole-payload failures stay HTTP errors. A malformed
+/// item shape is such a per-item failure; only envelope and count failures
+/// are whole-payload errors.
 async fn do_authzen_evaluations<R: Repository>(
     state: &SharedState<R>,
     req: &AuthZenEvaluationRequest,
@@ -947,7 +952,23 @@ async fn do_authzen_evaluations<R: Repository>(
         }
     };
     let mut evaluations = Vec::with_capacity(items.len());
-    for item in items {
+    for raw in items {
+        let item: AuthZenEvaluationItem = match serde_json::from_value(raw.clone()) {
+            Ok(item) => item,
+            Err(error) => {
+                let mut malformed = authzen_evaluation_error(
+                    400,
+                    format!("the request body does not match the expected shape: {error}"),
+                );
+                if semantic == AuthZenEvaluationsSemantic::DenyOnFirstDeny {
+                    mark_authzen_deny_truncation(&mut malformed);
+                    evaluations.push(malformed);
+                    break;
+                }
+                evaluations.push(malformed);
+                continue;
+            }
+        };
         let merged = AuthZenEvaluationRequest {
             subject: item.subject.clone().or_else(|| req.subject.clone()),
             action: item.action.clone().or_else(|| req.action.clone()),

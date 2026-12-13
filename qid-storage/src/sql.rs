@@ -124,13 +124,18 @@ impl SqlRepository {
     /// Connect without creating files, running migrations, or backfilling
     /// derived rows. Reads observe the deployed schema as-is; a pending
     /// migration surfaces as a storage error instead of a write.
+    ///
+    /// SQLite opens are forced onto the read-only access mode at the sqlx
+    /// options level (see [`sqlite_read_only_url`]): even a `mode=rwc` URL
+    /// (or the default read/write mode) cannot run hot-journal recovery or
+    /// any other engine write through this path.
     pub async fn connect_read_only(url: &str) -> Result<Self, sqlx::Error> {
         sqlx::any::install_default_drivers();
         let database_kind = SqlDatabaseKind::from_url(url);
         let pool = sqlx::any::AnyPoolOptions::new()
             .max_connections(10)
             .acquire_timeout(std::time::Duration::from_secs(5))
-            .connect(url)
+            .connect(&sqlite_read_only_url(url)?)
             .await?;
         Ok(Self {
             pool,
@@ -474,6 +479,38 @@ fn sqlite_url_mode(url: &str) -> Option<String> {
     })
 }
 
+/// Rewrite a SQLite URL onto the read-only access mode (auditor seq 912).
+///
+/// The URL is parsed with the driver's own parser and rebuilt with
+/// `read_only(true)` plus `create_if_missing(false)`. `establish` then opens
+/// with `SQLITE_OPEN_READONLY`, under which the engine can neither create
+/// the file nor run hot-journal recovery (a write that mutates the database
+/// file and deletes the journal); the cleared create flag is belt-and-braces
+/// so no creating mode survives even if flag precedence ever changed.
+/// Other query parameters (`cache`, `immutable`, `vfs`) round-trip through
+/// the driver's URL builder. Non-SQLite URLs pass through unchanged, and
+/// path handling stays with the driver's parser (the same parsing the
+/// mutating connect already goes through).
+fn sqlite_read_only_url(url: &str) -> Result<String, sqlx::Error> {
+    if SqlDatabaseKind::from_url(url) != SqlDatabaseKind::Sqlite {
+        return Ok(url.to_string());
+    }
+    // The driver's parser only strips a lowercase `sqlite:` prefix, while URL
+    // parsing itself treats the scheme case-insensitively. Normalize just the
+    // scheme so `SQLITE:...` keeps the meaning the mutating connect gives it.
+    let normalized = match url.find(':') {
+        Some(i) if url[..i].eq_ignore_ascii_case("sqlite") => {
+            format!("sqlite:{}", &url[i + 1..])
+        }
+        _ => url.to_string(),
+    };
+    use std::str::FromStr as _;
+    let options = sqlx::sqlite::SqliteConnectOptions::from_str(&normalized)?
+        .read_only(true)
+        .create_if_missing(false);
+    Ok(sqlx::ConnectOptions::to_url_lossy(&options).to_string())
+}
+
 fn ensure_sqlite_file_exists(url: &str) {
     // Honor SQLite's creation mode (reviewer seq 891): `mode=ro`/`rw`
     // require an existing database and `mode=memory` stores in memory, so
@@ -519,4 +556,60 @@ pub(crate) fn sqlite_path_from_url(url: &str) -> Option<String> {
         return None;
     }
     Some(path.to_string())
+}
+
+#[cfg(test)]
+mod read_only_url_tests {
+    use super::sqlite_read_only_url;
+
+    fn assert_read_only(rewritten: &str, url: &str) {
+        // `mode=ro` present and no read/write `mode=rw` (which also covers
+        // `rwc`) may remain: the open can no longer create or recover.
+        assert!(
+            rewritten.contains("mode=ro"),
+            "url: {url} rewrote to {rewritten}"
+        );
+        assert!(
+            !rewritten.contains("mode=rw"),
+            "url: {url} rewrote to {rewritten}"
+        );
+    }
+
+    #[test]
+    fn creating_and_default_modes_become_read_only() {
+        for url in [
+            "sqlite:/tmp/qid-ro.db?mode=rwc",
+            "sqlite:/tmp/qid-ro.db?mode=rw",
+            "sqlite:/tmp/qid-ro.db?mode=ro",
+            "sqlite:/tmp/qid-ro.db",
+        ] {
+            let rewritten = sqlite_read_only_url(url).expect("rewrite must succeed");
+            assert_read_only(&rewritten, url);
+        }
+    }
+
+    #[test]
+    fn encoded_creating_mode_cannot_survive() {
+        // SQLite percent-decodes query values, so `mode=%72wc` is `rwc`.
+        let url = "sqlite:/tmp/qid-ro.db?mode=%72wc";
+        let rewritten = sqlite_read_only_url(url).expect("rewrite must succeed");
+        assert_read_only(&rewritten, url);
+    }
+
+    #[test]
+    fn other_sqlite_options_round_trip() {
+        let url = "sqlite:/tmp/qid-ro.db?mode=rwc&cache=shared";
+        let rewritten = sqlite_read_only_url(url).expect("rewrite must succeed");
+        assert_read_only(&rewritten, url);
+        assert!(
+            rewritten.contains("cache=shared"),
+            "unrelated options must survive: {rewritten}"
+        );
+    }
+
+    #[test]
+    fn non_sqlite_urls_pass_through() {
+        let url = "postgres://qid@db.example.com/qid?sslmode=require";
+        assert_eq!(sqlite_read_only_url(url).expect("passthrough"), url);
+    }
 }

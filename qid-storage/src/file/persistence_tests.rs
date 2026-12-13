@@ -2432,126 +2432,148 @@ async fn stage_versioned_save_preserves_numbered_temps() {
 }
 
 #[tokio::test]
-async fn stage_owner_marker_upgrade_skips_empty_and_partial_fixed_temp() {
-    // No prefix ownership (reviewer seq 921): an empty file or a strict
-    // prefix at the fixed temp name proves nothing — a pre-existing
-    // unrelated empty file would otherwise be destroyed. The upgrade is
-    // skipped, the temp stays byte-identical, and the legacy marker stays
-    // while the save proceeds.
+async fn stage_owner_marker_upgrade_uses_next_free_slot_over_unproven_slot0() {
+    // No prefix ownership (reviewer seq 921) with slot recovery (seq 923):
+    // an empty file or a strict prefix at slot 0 proves nothing, so that
+    // slot is left byte-identical and the upgrade completes via the next
+    // free slot. The legacy marker becomes versioned in the same save.
     let (file, repo) = TestFile::new().await;
-    repo.create_token_family(&family("fixed-kept", "h", Some(200)))
+    repo.create_token_family(&family("slot0-kept", "h", Some(200)))
         .await
         .unwrap();
     let stage_dir = file.0.with_added_extension("stage");
     let owner_path = stage_dir.join("owner");
     let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
     let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
-    let fixed = stage_dir.join(stage_owner_upgrade_tmp_name());
+    let slot0 = stage_dir.join(stage_owner_upgrade_slot_name(0));
     assert_eq!(
-        stage_owner_upgrade_tmp_name(),
-        "owner.upgrade.tmp",
-        "fixed temp name is this protocol's own namespace"
+        stage_owner_upgrade_slot_name(0),
+        "owner.upgrade-slot-0.tmp",
+        "slot name is this protocol's own namespace"
     );
-    // Empty residue and partial-bytes residue are both unproven and defer.
+    assert_eq!(
+        STAGE_OWNER_UPGRADE_SLOT_COUNT, 8,
+        "slot set is a small fixed set"
+    );
+    // Empty residue and partial-bytes residue are both unproven at slot 0;
+    // each save must still upgrade via the next free slot.
     for (label, residue) in [
         ("empty", b"".as_slice()),
         ("partial", &versioned.as_bytes()[..5]),
     ] {
+        // Reset to the legacy marker and a lone unproven slot 0; clear any
+        // later slots so the probe outcome is deterministic.
         std::fs::write(&owner_path, &basename).unwrap();
-        std::fs::write(&fixed, residue).unwrap();
-        repo.create_token_family(&family(&format!("fixed-next-{label}"), "h2", None))
+        std::fs::write(&slot0, residue).unwrap();
+        for slot in 1..STAGE_OWNER_UPGRADE_SLOT_COUNT {
+            let _ = std::fs::remove_file(stage_dir.join(stage_owner_upgrade_slot_name(slot)));
+        }
+        repo.create_token_family(&family(&format!("slot0-next-{label}"), "h2", None))
             .await
             .unwrap();
         assert_eq!(
-            std::fs::read(&fixed).unwrap(),
+            std::fs::read(&slot0).unwrap(),
             residue,
-            "{label} residue: unproven fixed temp must stay byte-identical (never truncated)"
+            "{label} residue: unproven slot 0 must stay byte-identical (never truncated)"
         );
         assert_eq!(
-            std::fs::metadata(&fixed).unwrap().len(),
+            std::fs::metadata(&slot0).unwrap().len(),
             residue.len() as u64,
-            "{label} residue: fixed temp size must be unchanged"
+            "{label} residue: slot 0 size must be unchanged"
         );
         assert_eq!(
-            std::fs::read(&owner_path).unwrap(),
-            basename.as_bytes(),
-            "{label} residue: legacy marker must stay (upgrade deferred)"
-        );
-        assert_ne!(
             std::fs::read(&owner_path).unwrap(),
             versioned.as_bytes(),
-            "{label} residue: legacy marker must not be upgraded from unproven bytes"
+            "{label} residue: legacy marker must still upgrade via the next free slot"
         );
+        assert!(
+            !stage_dir.join(stage_owner_upgrade_slot_name(1)).exists(),
+            "{label} residue: exactly one slot must be consumed by the rename (no slot 1 file remains)"
+        );
+        for slot in 2..STAGE_OWNER_UPGRADE_SLOT_COUNT {
+            assert!(
+                !stage_dir.join(stage_owner_upgrade_slot_name(slot)).exists(),
+                "{label} residue: later slot {slot} must never be created"
+            );
+        }
     }
-    assert_family(&repo, "fixed-kept", "h", Some(200)).await;
-    assert_family(&repo, "fixed-next-empty", "h2", None).await;
-    assert_family(&repo, "fixed-next-partial", "h2", None).await;
+    assert_family(&repo, "slot0-kept", "h", Some(200)).await;
+    assert_family(&repo, "slot0-next-empty", "h2", None).await;
+    assert_family(&repo, "slot0-next-partial", "h2", None).await;
 }
 
 #[tokio::test]
-async fn stage_owner_upgrade_attempts_do_not_accumulate_temp_names() {
-    // Bounded lifecycle with an unproven fixed temp: repeated saves with a
-    // partial at the fixed name never grow the stage dir (at most the one
-    // fixed name alongside `owner`) and the upgrade stays deferred until
-    // an operator removes that single protocol file; saves continue on the
-    // legacy marker meanwhile.
+async fn stage_owner_upgrade_all_slots_blocked_stays_bounded() {
+    // Bounded wedge (reviewer seq 923): when every slot holds an unproven
+    // file the upgrade is skipped honestly. Repeated saves never grow the
+    // stage dir (owner plus the fixed slot set) and never add new names;
+    // removing any one slot file unwedges the next save.
     let (file, repo) = TestFile::new().await;
-    repo.create_token_family(&family("bounded-kept", "h", Some(200)))
+    repo.create_token_family(&family("blocked-kept", "h", Some(200)))
         .await
         .unwrap();
     let stage_dir = file.0.with_added_extension("stage");
     let owner_path = stage_dir.join("owner");
     let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
     let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
-    let fixed = stage_dir.join(stage_owner_upgrade_tmp_name());
+    // Plant a distinct partial/garbage residue at every slot.
+    let mut planted: Vec<(std::path::PathBuf, Vec<u8>)> = Vec::new();
+    for slot in 0..STAGE_OWNER_UPGRADE_SLOT_COUNT {
+        let path = stage_dir.join(stage_owner_upgrade_slot_name(slot));
+        let residue: Vec<u8> = if slot % 2 == 0 {
+            versioned.as_bytes()[..3].to_vec()
+        } else {
+            format!("foreign-squatter-{slot}!!!").into_bytes()
+        };
+        std::fs::write(&path, &residue).unwrap();
+        planted.push((path, residue));
+    }
+    std::fs::write(&owner_path, &basename).unwrap();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for index in 0..3 {
-        // Simulate a mid-write crash residue: legacy marker plus a partial
-        // fixed temp. The partial is unproven, so every attempt defers.
-        std::fs::write(&owner_path, &basename).unwrap();
-        std::fs::write(&fixed, &versioned.as_bytes()[..3]).unwrap();
-        let during: Vec<String> = std::fs::read_dir(&stage_dir)
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert!(
-            during.iter().all(|name| name == "owner"
-                || name == stage_owner_upgrade_tmp_name()
-                || name == "current.tmp"),
-            "interrupted attempt {index}: unexpected stage entries: {during:?}"
-        );
-        repo.create_token_family(&family(&format!("bounded-next-{index}"), "h2", None))
+    for index in 0..2 {
+        repo.create_token_family(&family(&format!("blocked-next-{index}"), "h2", None))
             .await
             .unwrap();
+        for (path, residue) in &planted {
+            assert_eq!(
+                std::fs::read(path).unwrap(),
+                *residue,
+                "attempt {index}: every blocked slot must stay byte-identical"
+            );
+        }
         assert_eq!(
             std::fs::read(&owner_path).unwrap(),
             basename.as_bytes(),
-            "attempt {index}: unproven temp must defer the upgrade (legacy stays)"
+            "attempt {index}: all slots blocked must defer the upgrade (legacy stays)"
         );
-        assert_eq!(
-            std::fs::read(&fixed).unwrap(),
-            &versioned.as_bytes()[..3],
-            "attempt {index}: partial temp must stay byte-identical"
-        );
-        let after: Vec<String> = std::fs::read_dir(&stage_dir)
+        let mut after: Vec<String> = std::fs::read_dir(&stage_dir)
             .unwrap()
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
+        after.sort();
         for name in &after {
             seen.insert(name.clone());
         }
-        assert!(
-            after
-                .iter()
-                .all(|name| name == "owner" || name == stage_owner_upgrade_tmp_name()),
-            "attempt {index}: only `owner` plus the single fixed temp may remain, got {after:?}"
+        assert_eq!(
+            after.len(),
+            1 + STAGE_OWNER_UPGRADE_SLOT_COUNT as usize,
+            "attempt {index}: only `owner` plus the fixed slot set may remain, got {after:?}"
         );
+        assert!(
+            after.contains(&"owner".to_string()),
+            "attempt {index}: `owner` must remain, got {after:?}"
+        );
+        for slot in 0..STAGE_OWNER_UPGRADE_SLOT_COUNT {
+            assert!(
+                after.contains(&stage_owner_upgrade_slot_name(slot)),
+                "attempt {index}: slot {slot} must remain, got {after:?}"
+            );
+        }
     }
-    assert!(
-        seen.iter()
-            .all(|name| name == "owner" || name == stage_owner_upgrade_tmp_name()),
+    assert_eq!(
+        seen.len(),
+        1 + STAGE_OWNER_UPGRADE_SLOT_COUNT as usize,
         "no distinct temp names may accumulate across attempts, saw {seen:?}"
     );
 }
@@ -2579,10 +2601,12 @@ async fn stage_versioned_save_creates_no_temp_files() {
         vec!["owner".to_string()],
         "versioned save must create no temp files"
     );
-    assert!(
-        !stage_dir.join(stage_owner_upgrade_tmp_name()).exists(),
-        "fixed temp must not exist after versioned saves"
-    );
+    for slot in 0..STAGE_OWNER_UPGRADE_SLOT_COUNT {
+        assert!(
+            !stage_dir.join(stage_owner_upgrade_slot_name(slot)).exists(),
+            "slot {slot} must not exist after versioned saves"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2766,11 +2790,10 @@ async fn stage_owner_marker_leaves_padded_legacy_marker_untouched() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn stage_marker_upgrade_skips_symlinked_fixed_temp() {
+async fn stage_marker_upgrade_uses_later_slot_over_symlinked_slot0() {
     // Symlink guard in `establish_stage_owner_marker`: a symlink squatting
-    // on the fixed upgrade temp (`owner.upgrade.tmp`) must never be
-    // followed or truncated. The legacy upgrade is skipped, the `owner`
-    // marker stays exactly the legacy bytes, and the save still succeeds.
+    // at slot 0 must never be followed. The probe moves to the next free
+    // slot, so the legacy upgrade still succeeds in the same save.
     let (file, repo) = TestFile::new().await;
     repo.create_token_family(&family("symlink-temp-kept", "h", Some(200)))
         .await
@@ -2778,6 +2801,7 @@ async fn stage_marker_upgrade_skips_symlinked_fixed_temp() {
     let stage_dir = file.0.with_added_extension("stage");
     let owner_path = stage_dir.join("owner");
     let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
     assert_eq!(
         stage_owner_marker_legacy_content(file.0.file_name().unwrap()),
         basename,
@@ -2789,46 +2813,46 @@ async fn stage_marker_upgrade_skips_symlinked_fixed_temp() {
     let victim_path = file.0.parent().unwrap().join("symlink-victim-outside.tmp");
     let sentinel = b"victim-sentinel-do-not-touch";
     std::fs::write(&victim_path, sentinel).unwrap();
-    // Plant a symlink at the fixed upgrade-temp path pointing at the victim.
-    let fixed = stage_dir.join(stage_owner_upgrade_tmp_name());
+    // Plant a symlink at slot 0 pointing at the victim.
+    let slot0 = stage_dir.join(stage_owner_upgrade_slot_name(0));
     assert_eq!(
-        stage_owner_upgrade_tmp_name(),
-        "owner.upgrade.tmp",
-        "fixed temp name is this protocol's own namespace"
+        stage_owner_upgrade_slot_name(0),
+        "owner.upgrade-slot-0.tmp",
+        "slot name is this protocol's own namespace"
     );
-    let _ = std::fs::remove_file(&fixed);
-    std::os::unix::fs::symlink(&victim_path, &fixed).unwrap();
-    // Ordinary save succeeds (upgrade skipped, save proceeded).
+    let _ = std::fs::remove_file(&slot0);
+    std::os::unix::fs::symlink(&victim_path, &slot0).unwrap();
+    // Ordinary save succeeds via a later slot (upgrade completes).
     repo.create_token_family(&family("symlink-temp-next", "h2", None))
         .await
         .unwrap();
     assert_eq!(
         std::fs::read(&victim_path).unwrap(),
         sentinel,
-        "symlinked fixed temp must never be followed: victim bytes must survive byte-identical"
+        "symlinked slot 0 must never be followed: victim bytes must survive byte-identical"
     );
     assert!(
-        std::fs::symlink_metadata(&fixed)
+        std::fs::symlink_metadata(&slot0)
             .unwrap()
             .file_type()
             .is_symlink(),
-        "fixed temp symlink itself must be untouched"
+        "slot 0 symlink itself must be untouched"
     );
     assert_eq!(
         std::fs::read(&owner_path).unwrap(),
-        basename.as_bytes(),
-        "legacy marker must stay byte-identical when the fixed temp is a symlink (upgrade skipped)"
+        versioned.as_bytes(),
+        "legacy marker must upgrade via a later slot when slot 0 is a symlink"
     );
     assert_family(&repo, "symlink-temp-kept", "h", Some(200)).await;
     assert_family(&repo, "symlink-temp-next", "h2", None).await;
 }
 
 #[tokio::test]
-async fn stage_marker_upgrade_skips_foreign_garbage_fixed_temp() {
-    // Content ownership: an unrelated regular file squatting on the fixed
-    // temp name (bytes differ from the exact marker) must never be touched.
-    // The save proceeds, the squatter stays
-    // byte-identical, and the legacy marker stays in place.
+async fn stage_marker_upgrade_uses_later_slot_over_garbage_slot0() {
+    // Content ownership: an unrelated regular file squatting at slot 0
+    // (bytes differ from the exact marker) must never be touched. The
+    // probe moves on, so the save still upgrades via a later slot while
+    // the squatter stays byte-identical.
     let (file, repo) = TestFile::new().await;
     repo.create_token_family(&family("garbage-temp-kept", "h", Some(200)))
         .await
@@ -2836,23 +2860,24 @@ async fn stage_marker_upgrade_skips_foreign_garbage_fixed_temp() {
     let stage_dir = file.0.with_added_extension("stage");
     let owner_path = stage_dir.join("owner");
     let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
     std::fs::write(&owner_path, basename.as_bytes()).unwrap();
-    let fixed = stage_dir.join(stage_owner_upgrade_tmp_name());
-    let _ = std::fs::remove_file(&fixed);
+    let slot0 = stage_dir.join(stage_owner_upgrade_slot_name(0));
+    let _ = std::fs::remove_file(&slot0);
     let sentinel = b"foreign-squatter-not-a-prefix!!!";
-    std::fs::write(&fixed, sentinel).unwrap();
+    std::fs::write(&slot0, sentinel).unwrap();
     repo.create_token_family(&family("garbage-temp-next", "h2", None))
         .await
         .unwrap();
     assert_eq!(
-        std::fs::read(&fixed).unwrap(),
+        std::fs::read(&slot0).unwrap(),
         sentinel,
-        "foreign garbage fixed temp must stay byte-identical (never truncated)"
+        "foreign garbage slot 0 must stay byte-identical (never truncated)"
     );
     assert_eq!(
         std::fs::read(&owner_path).unwrap(),
-        basename.as_bytes(),
-        "legacy marker must stay byte-identical when the fixed temp is foreign"
+        versioned.as_bytes(),
+        "legacy marker must upgrade via a later slot when slot 0 is foreign"
     );
     assert_family(&repo, "garbage-temp-kept", "h", Some(200)).await;
     assert_family(&repo, "garbage-temp-next", "h2", None).await;
@@ -2860,11 +2885,12 @@ async fn stage_marker_upgrade_skips_foreign_garbage_fixed_temp() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn stage_marker_upgrade_skips_hardlinked_fixed_temp() {
-    // Hard-link guard: a fixed temp with nlink > 1 shares its bytes with
-    // another name, so truncating it would destroy live bytes elsewhere.
-    // The victim holds exactly the versioned marker bytes (content alone
-    // would pass), but the link count alone must force a skip.
+async fn stage_marker_upgrade_uses_later_slot_over_hardlinked_slot0() {
+    // Hard-link guard: a slot 0 with nlink > 1 shares its bytes with
+    // another name, so it must never be touched. The victim holds exactly
+    // the versioned marker bytes (content alone would pass), but the link
+    // count alone forces the probe to the next slot, where the upgrade
+    // still completes.
     let (file, repo) = TestFile::new().await;
     repo.create_token_family(&family("hardlink-temp-kept", "h", Some(200)))
         .await
@@ -2876,36 +2902,36 @@ async fn stage_marker_upgrade_skips_hardlinked_fixed_temp() {
     std::fs::write(&owner_path, basename.as_bytes()).unwrap();
     let victim_path = file.0.parent().unwrap().join("hardlink-victim-outside.tmp");
     std::fs::write(&victim_path, versioned.as_bytes()).unwrap();
-    let fixed = stage_dir.join(stage_owner_upgrade_tmp_name());
-    let _ = std::fs::remove_file(&fixed);
-    std::fs::hard_link(&victim_path, &fixed).unwrap();
+    let slot0 = stage_dir.join(stage_owner_upgrade_slot_name(0));
+    let _ = std::fs::remove_file(&slot0);
+    std::fs::hard_link(&victim_path, &slot0).unwrap();
     repo.create_token_family(&family("hardlink-temp-next", "h2", None))
         .await
         .unwrap();
     assert_eq!(
         std::fs::read(&victim_path).unwrap(),
         versioned.as_bytes(),
-        "hardlinked victim must survive byte-identical (never truncated via the fixed temp link)"
+        "hardlinked victim must survive byte-identical (never touched via the slot 0 link)"
     );
     assert_eq!(
-        std::fs::read(&fixed).unwrap(),
+        std::fs::read(&slot0).unwrap(),
         versioned.as_bytes(),
-        "hardlinked fixed temp must stay byte-identical"
+        "hardlinked slot 0 must stay byte-identical"
     );
     assert_eq!(
         std::fs::read(&owner_path).unwrap(),
-        basename.as_bytes(),
-        "legacy marker must stay byte-identical when the fixed temp is hardlinked"
+        versioned.as_bytes(),
+        "legacy marker must upgrade via a later slot when slot 0 is hardlinked"
     );
     assert_family(&repo, "hardlink-temp-kept", "h", Some(200)).await;
     assert_family(&repo, "hardlink-temp-next", "h2", None).await;
 }
 
 #[tokio::test]
-async fn stage_marker_upgrade_renames_exact_fixed_temp_without_rewrite() {
-    // A complete crashed attempt (fixed temp holds exactly the versioned
+async fn stage_marker_upgrade_renames_exact_slot0_without_rewrite() {
+    // A complete crashed attempt (slot 0 holds exactly the versioned
     // marker bytes, single link) is renamed over `owner` directly with no
-    // rewrite/truncate, consuming the temp.
+    // rewrite/truncate, consuming that slot.
     let (file, repo) = TestFile::new().await;
     repo.create_token_family(&family("exact-temp-kept", "h", Some(200)))
         .await
@@ -2915,19 +2941,19 @@ async fn stage_marker_upgrade_renames_exact_fixed_temp_without_rewrite() {
     let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
     let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
     std::fs::write(&owner_path, basename.as_bytes()).unwrap();
-    let fixed = stage_dir.join(stage_owner_upgrade_tmp_name());
-    std::fs::write(&fixed, versioned.as_bytes()).unwrap();
+    let slot0 = stage_dir.join(stage_owner_upgrade_slot_name(0));
+    std::fs::write(&slot0, versioned.as_bytes()).unwrap();
     repo.create_token_family(&family("exact-temp-next", "h2", None))
         .await
         .unwrap();
     assert_eq!(
         std::fs::read(&owner_path).unwrap(),
         versioned.as_bytes(),
-        "exact fixed temp must upgrade the legacy marker to the versioned content"
+        "exact slot 0 must upgrade the legacy marker to the versioned content"
     );
     assert!(
-        !fixed.exists(),
-        "exact fixed temp must be consumed by the rename"
+        !slot0.exists(),
+        "exact slot 0 must be consumed by the rename"
     );
     assert_family(&repo, "exact-temp-kept", "h", Some(200)).await;
     assert_family(&repo, "exact-temp-next", "h2", None).await;

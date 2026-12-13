@@ -2127,6 +2127,25 @@ async fn authzen_configuration_custom_trailing_slash_path_does_not_double_regist
     }
 }
 
+#[test]
+fn authzen_configuration_trimmed_collision_rejected_by_config_validation() {
+    // seq839: a trimmed collision (jwks=/custom with wk=/custom/ and the
+    // reversed pairing) must fail config load before the assembled router is
+    // built, so pep_decision_routes never sees duplicate exact GET routes.
+    for (jwks, well_known) in [("/custom", "/custom/"), ("/custom/", "/custom")] {
+        let mut config = authzen_route_config();
+        config.server.paths.jwks = jwks.to_string();
+        config.server.paths.well_known_authzen_configuration = well_known.to_string();
+        let err = config.validate().expect_err("trimmed collision must fail");
+        assert!(err.message().contains("collision"), "{err}");
+        assert!(
+            err.message().contains("well_known_authzen_configuration"),
+            "{err}"
+        );
+        assert!(err.message().contains("jwks"), "{err}");
+    }
+}
+
 #[tokio::test]
 async fn authzen_configuration_returns_identifier_verbatim_with_trailing_slash() {
     use axum::{

@@ -2461,6 +2461,35 @@ fn server_paths_capport_details_default_and_validation() {
 }
 
 #[test]
+fn server_paths_well_known_authzen_trimmed_collision_rejected() {
+    // seq839: pep_decision_routes registers the trimmed well-known authzen
+    // configuration as exact GET routes, so a trimmed collision with another
+    // exact path would panic at router construction.
+    let mut config = minimal_config();
+    config.server.paths.jwks = "/custom".to_string();
+    config.server.paths.well_known_authzen_configuration = "/custom/".to_string();
+    let err = config.validate().unwrap_err();
+    assert!(err.message().contains("collision"), "{err}");
+    assert!(
+        err.message().contains("well_known_authzen_configuration"),
+        "{err}"
+    );
+    assert!(err.message().contains("jwks"), "{err}");
+
+    // Reversed pairing trims the other way: the slash form collides too.
+    let mut config = minimal_config();
+    config.server.paths.jwks = "/custom/".to_string();
+    config.server.paths.well_known_authzen_configuration = "/custom".to_string();
+    let err = config.validate().unwrap_err();
+    assert!(err.message().contains("collision"), "{err}");
+    assert!(
+        err.message().contains("well_known_authzen_configuration"),
+        "{err}"
+    );
+    assert!(err.message().contains("jwks"), "{err}");
+}
+
+#[test]
 fn server_quic_defaults_to_disabled() {
     let quic = QuicConfig::default();
     assert!(!quic.enabled);

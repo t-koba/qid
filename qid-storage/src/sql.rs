@@ -443,7 +443,27 @@ async fn load_applied_migrations(
         .collect())
 }
 
+/// SQLite `mode` query parameter (`ro`/`rw`/`rwc`/`memory`), if present.
+fn sqlite_url_mode(url: &str) -> Option<String> {
+    let query = url.split_once('?').map(|(_, query)| query)?;
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == "mode").then(|| value.trim().to_lowercase())
+    })
+}
+
 fn ensure_sqlite_file_exists(url: &str) {
+    // Honor SQLite's creation mode (reviewer seq 891): `mode=ro`/`rw`
+    // require an existing database and `mode=memory` stores in memory, so
+    // the mutating connect must not create the bare-path file for them —
+    // SQLite itself enforces the missing-file failure / in-memory storage.
+    // Only creating modes (the default and `rwc`) may create the file.
+    if matches!(
+        sqlite_url_mode(url).as_deref(),
+        Some("ro" | "rw" | "memory")
+    ) {
+        return;
+    }
     let Some(path) = sqlite_path_from_url(url) else {
         return;
     };

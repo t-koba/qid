@@ -5610,3 +5610,31 @@ async fn read_only_connect_accepts_existing_sqlite_url_with_query_options() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn mutating_connect_honors_non_creating_sqlite_modes() {
+    // Reviewer seq 891: mode=ro/rw require an existing database and
+    // mode=memory is in-memory; the connect path must not create the
+    // bare-path file for them (only default/rwc may create).
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.db");
+    for mode in ["ro", "rw"] {
+        let url = format!("sqlite:{}?mode={mode}", missing.display());
+        let result = qid_storage::SqlRepository::connect(&url).await;
+        assert!(result.is_err(), "mode={mode} on a missing store must fail");
+        assert!(
+            !missing.exists(),
+            "mode={mode} must not create the store file"
+        );
+    }
+    // mode=memory connects (in-memory) and leaves no disk file behind.
+    let memory_path = dir.path().join("memory.db");
+    let url = format!("sqlite:{}?mode=memory", memory_path.display());
+    qid_storage::SqlRepository::connect(&url)
+        .await
+        .expect("mode=memory connect must succeed in memory");
+    assert!(
+        !memory_path.exists(),
+        "mode=memory must not create a disk file"
+    );
+}

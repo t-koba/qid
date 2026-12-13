@@ -99,15 +99,15 @@ async fn postgres_attestation_put_read_revoke_expiry() {
     );
     // Safe by construction: `db_name` is validated above to `qid_att_` +
     // lowercase alphanumeric, never user input.
+    // A configured database (env set, admin connected) must not silently
+    // pass without executing assertions: failure to create the owned
+    // database is a setup failure, so `CI` cannot go green on no evidence.
     if let Err(e) = sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db_name}")))
         .execute(&admin)
         .await
     {
-        eprintln!(
-            "skipping PostgreSQL attestation lifecycle: cannot create owned test database {db_name}: {e}"
-        );
         admin.close().await;
-        return;
+        panic!("configured PostgreSQL attestation test must create owned database {db_name}: {e}");
     }
     let owned_options = options.clone().database(&db_name);
     let repo_url = owned_options.to_url_lossy().to_string();

@@ -1997,3 +1997,94 @@ async fn authzen_boxcar_plural_endpoint_accepts_boxcar() {
         assert_evaluation_identity(eval);
     }
 }
+
+#[tokio::test]
+async fn authzen_configuration_serves_pdp_metadata_without_auth() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let fixture = cache_ttl_state(authzen_route_config(), "allow").await;
+    let state = fixture.state();
+    let app = boxcar_app(&state);
+    // No Authorization header: §9 metadata is public discovery-style, like
+    // OIDC discovery.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/.well-known/authzen-configuration")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK,);
+    let bytes = axum::body::to_bytes(res.into_body(), 16_384).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let obj = json.as_object().expect("metadata must be a JSON object");
+    assert_eq!(
+        obj.keys()
+            .map(String::as_str)
+            .collect::<std::collections::HashSet<_>>(),
+        [
+            "policy_decision_point",
+            "access_evaluation_endpoint",
+            "access_evaluations_endpoint"
+        ]
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>(),
+        "{json}"
+    );
+    let base = state.config.server.public_base_url.clone();
+    assert_eq!(json["policy_decision_point"], serde_json::json!(base));
+    assert_eq!(
+        json["access_evaluation_endpoint"],
+        serde_json::json!(format!(
+            "{base}{}",
+            state.config.server.paths.authzen_evaluation
+        ))
+    );
+    assert_eq!(
+        json["access_evaluations_endpoint"],
+        serde_json::json!(format!(
+            "{base}{}",
+            state.config.server.paths.authzen_evaluations
+        ))
+    );
+}
+
+#[tokio::test]
+async fn authzen_configuration_follows_custom_well_known_path() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let mut config = authzen_route_config();
+    config.server.paths.well_known_authzen_configuration =
+        "/.well-known/custom-authzen".to_string();
+    let fixture = state_with_bundle(
+        config,
+        serde_json::json!({
+            "version": "1",
+            "default_decision": "allow",
+            "rules": []
+        }),
+    )
+    .await;
+    let state = fixture.state();
+    let app = boxcar_app(&state);
+    let req = Request::builder()
+        .method("GET")
+        .uri("/.well-known/custom-authzen")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK,);
+    let bytes = axum::body::to_bytes(res.into_body(), 16_384).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        json["policy_decision_point"],
+        serde_json::json!(state.config.server.public_base_url.clone())
+    );
+}

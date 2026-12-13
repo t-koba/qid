@@ -754,6 +754,8 @@ pub struct ServerPaths {
     pub well_known_oauth_authorization_server: String,
     #[serde(default = "default_well_known_oauth_protected_resource")]
     pub well_known_oauth_protected_resource: String,
+    #[serde(default = "default_well_known_authzen_configuration")]
+    pub well_known_authzen_configuration: String,
     #[serde(default = "default_authorize_path")]
     pub authorize: String,
     #[serde(default = "default_par_path")]
@@ -827,6 +829,7 @@ impl Default for ServerPaths {
             well_known_openid_configuration: default_well_known_openid_configuration(),
             well_known_oauth_authorization_server: default_well_known_oauth_authorization_server(),
             well_known_oauth_protected_resource: default_well_known_oauth_protected_resource(),
+            well_known_authzen_configuration: default_well_known_authzen_configuration(),
             authorize: default_authorize_path(),
             par: default_par_path(),
             device_authorization: default_device_authorization_path(),
@@ -873,6 +876,7 @@ impl ServerPaths {
             &self.well_known_openid_configuration,
             &self.well_known_oauth_authorization_server,
             &self.well_known_oauth_protected_resource,
+            &self.well_known_authzen_configuration,
             &self.authorize,
             &self.par,
             &self.device_authorization,
@@ -984,6 +988,9 @@ fn default_well_known_oauth_authorization_server() -> String {
 }
 fn default_well_known_oauth_protected_resource() -> String {
     "/.well-known/oauth-protected-resource".to_string()
+}
+fn default_well_known_authzen_configuration() -> String {
+    "/.well-known/authzen-configuration".to_string()
 }
 fn default_authorize_path() -> String {
     "/oauth2/authorize".to_string()

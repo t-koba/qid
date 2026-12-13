@@ -6,7 +6,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use qid_core::web::JsonObject;
 use qid_core::{
@@ -39,7 +39,47 @@ pub fn pep_decision_routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<Sha
             &paths.authzen_evaluations,
             post(authzen_evaluate).layer(middleware::from_fn(require_authzen_content_type)),
         )
+        .route(
+            &paths.well_known_authzen_configuration,
+            get(authzen_configuration),
+        )
         .route(&paths.pep_decision, post(check))
+}
+
+/// Authorization API 1.0 §9 PDP metadata. The document describes the PDP
+/// identified by the configured `server.public_base_url`: the deployment must
+/// expose this handler at that base's well-known location (reverse-proxy the
+/// configured well-known path to this route when the public base differs from
+/// the listen address). Per §9.2.3 the `policy_decision_point` is the PDP
+/// identifier, returned verbatim from `public_base_url` (the spec requires
+/// https; a deployment serving plain http gets an http value here — qid never
+/// fabricates https).
+///
+/// The document carries exactly the three endpoint fields. There are no
+/// `search_*` fields (the PDP advertises no search capability), and neither
+/// `capabilities` nor `signed_metadata` is published.
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthZenPdpMetadata {
+    pub policy_decision_point: String,
+    pub access_evaluation_endpoint: String,
+    pub access_evaluations_endpoint: String,
+}
+
+async fn authzen_configuration<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+) -> Json<AuthZenPdpMetadata> {
+    let base = state.config.server.public_base_url.trim_end_matches('/');
+    Json(AuthZenPdpMetadata {
+        policy_decision_point: base.to_string(),
+        access_evaluation_endpoint: format!(
+            "{base}{}",
+            state.config.server.paths.authzen_evaluation
+        ),
+        access_evaluations_endpoint: format!(
+            "{base}{}",
+            state.config.server.paths.authzen_evaluations
+        ),
+    })
 }
 
 /// AuthZEN evaluation request. Unknown JSON fields are ignored per

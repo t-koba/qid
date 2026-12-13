@@ -1302,6 +1302,10 @@ fn server_paths_default_values() {
         p.well_known_oauth_protected_resource,
         "/.well-known/oauth-protected-resource"
     );
+    assert_eq!(
+        p.well_known_authzen_configuration,
+        "/.well-known/authzen-configuration"
+    );
     assert_eq!(p.authorize, "/oauth2/authorize");
     assert_eq!(p.par, "/oauth2/par");
     assert_eq!(p.device_authorization, "/oauth2/device_authorization");

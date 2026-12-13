@@ -511,6 +511,7 @@ Selected default paths:
 | `authzen_evaluation` | `/access/v1/evaluation` |
 | `authzen_evaluations` | `/access/v1/evaluations` |
 | `authzen_evaluations_max` | `100` |
+| `well_known_authzen_configuration` | `/.well-known/authzen-configuration` |
 | `capport_details` | `/api/v1/:realm/captive-portal/api/v1/details` |
 
 The CAPPORT routes are mounted only when at least one realm sets

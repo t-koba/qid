@@ -2088,3 +2088,101 @@ async fn authzen_configuration_follows_custom_well_known_path() {
         serde_json::json!(state.config.server.public_base_url.clone())
     );
 }
+
+#[tokio::test]
+async fn authzen_configuration_returns_identifier_verbatim_with_trailing_slash() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let mut config = authzen_route_config();
+    config.server.public_base_url = "https://example.com/".to_string();
+    let fixture = state_with_bundle(
+        config,
+        serde_json::json!({
+            "version": "1",
+            "default_decision": "allow",
+            "rules": []
+        }),
+    )
+    .await;
+    let state = fixture.state();
+    let app = boxcar_app(&state);
+    let req = Request::builder()
+        .method("GET")
+        .uri("/.well-known/authzen-configuration")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK,);
+    let bytes = axum::body::to_bytes(res.into_body(), 16_384).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    // §9.2.3: the identifier is identical to the configured base, slash kept.
+    assert_eq!(
+        json["policy_decision_point"],
+        serde_json::json!("https://example.com/")
+    );
+    // Endpoint concatenation still trims the slash: no `//`.
+    assert_eq!(
+        json["access_evaluation_endpoint"],
+        serde_json::json!(format!(
+            "https://example.com{}",
+            state.config.server.paths.authzen_evaluation
+        ))
+    );
+    assert_eq!(
+        json["access_evaluations_endpoint"],
+        serde_json::json!(format!(
+            "https://example.com{}",
+            state.config.server.paths.authzen_evaluations
+        ))
+    );
+}
+
+#[tokio::test]
+async fn authzen_configuration_serves_path_inserted_suffix() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    async fn get_json(
+        app: &axum::Router,
+        uri: &str,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 16_384).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            panic!(
+                "GET {uri}: status {status}, body {:?}",
+                String::from_utf8_lossy(&bytes)
+            )
+        });
+        (status, json)
+    }
+
+    let fixture = cache_ttl_state(authzen_route_config(), "allow").await;
+    let state = fixture.state();
+    let app = boxcar_app(&state);
+    let (status, exact) = get_json(&app, "/.well-known/authzen-configuration").await;
+    assert_eq!(status, StatusCode::OK, "{exact}");
+    // §9.2 path-inserted discovery (`.../tenant`) and the trailing-slash
+    // form resolve to the same document without auth.
+    for uri in [
+        "/.well-known/authzen-configuration/tenant",
+        "/.well-known/authzen-configuration/",
+    ] {
+        let (status, json) = get_json(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(json, exact, "{uri}");
+    }
+}

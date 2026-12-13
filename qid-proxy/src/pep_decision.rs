@@ -30,6 +30,13 @@ use std::sync::Arc;
 
 /// Add the canonical PEP pep_decision route.
 pub fn pep_decision_routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<SharedState<R>>> {
+    // Authorization API 1.0 §9.2 path-inserted discovery: a PDP identified by
+    // e.g. `https://example.com/tenant` is discovered at
+    // `/.well-known/authzen-configuration/tenant`, so the metadata is served
+    // both at the exact configured path and under it (same public handler).
+    let authzen_configuration_base = paths.well_known_authzen_configuration.trim_end_matches('/');
+    let authzen_configuration_inserted = format!("{authzen_configuration_base}/*suffix");
+    let authzen_configuration_trailing_slash = format!("{authzen_configuration_base}/");
     Router::new()
         .route(
             &paths.authzen_evaluation,
@@ -41,6 +48,11 @@ pub fn pep_decision_routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<Sha
         )
         .route(
             &paths.well_known_authzen_configuration,
+            get(authzen_configuration),
+        )
+        .route(&authzen_configuration_inserted, get(authzen_configuration))
+        .route(
+            &authzen_configuration_trailing_slash,
             get(authzen_configuration),
         )
         .route(&paths.pep_decision, post(check))
@@ -68,9 +80,12 @@ pub struct AuthZenPdpMetadata {
 async fn authzen_configuration<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
 ) -> Json<AuthZenPdpMetadata> {
-    let base = state.config.server.public_base_url.trim_end_matches('/');
+    // §9.2.3: the identifier is the configured `public_base_url` verbatim.
+    // Only endpoint concatenation trims a trailing `/` to avoid `//`.
+    let identifier = state.config.server.public_base_url.clone();
+    let base = identifier.trim_end_matches('/').to_string();
     Json(AuthZenPdpMetadata {
-        policy_decision_point: base.to_string(),
+        policy_decision_point: identifier,
         access_evaluation_endpoint: format!(
             "{base}{}",
             state.config.server.paths.authzen_evaluation

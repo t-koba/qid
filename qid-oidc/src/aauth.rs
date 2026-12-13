@@ -859,7 +859,7 @@ fn signature_base(
 /// Verify a signed agent request against its enrollment.
 ///
 /// `realm`/`issuer` are the step-1 Host mapping the caller resolved; `now` is
-/// server time in unix seconds. Returns the verified [`AgentEnrollment`] or a
+/// server time in unix seconds. Returns the verified [`qid_core::aauth::AgentEnrollment`] or a
 /// typed failure in §5.4 order: missing headers are the caller's
 /// `invalid_request` (see [`extract_signed_request`); then missing covered
 /// components (`invalid_input`), stale `created` (`invalid_signature`),
@@ -887,7 +887,7 @@ where
 /// `signature-key` (any order) and the `Content-Digest` header must be
 /// present. A missing digest header is `invalid_request`; a wrong component
 /// set is `invalid_input`. The caller still compares the presented digest
-/// against the raw body bytes (see [`verify_content_digest`]) after this
+/// against the raw body bytes (see `verify_content_digest`) after this
 /// returns.
 pub async fn verify_agent_post_request<R>(
     repo: &R,

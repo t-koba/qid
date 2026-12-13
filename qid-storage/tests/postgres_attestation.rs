@@ -1,7 +1,8 @@
 #![cfg(test)]
 
-//! Server-backed attestation lifecycle evidence. CI supplies a disposable
-//! database; local runs skip unless QID_TEST_POSTGRES_URL is set. Never use
+//! Server-backed attestation lifecycle evidence. CI supplies a reachable
+//! PostgreSQL server; this test creates its own owned database and drops it
+//! afterwards. Local runs skip unless QID_TEST_POSTGRES_URL is set. Never use
 //! a production database.
 use qid_core::{
     identity_assurance::Attestation,
@@ -9,6 +10,7 @@ use qid_core::{
     tenant::RealmId,
 };
 use qid_storage::{SqlRepository, prelude::*};
+use sqlx::{ConnectOptions, PgPool, postgres::PgConnectOptions};
 use std::collections::BTreeMap;
 
 fn account(realm: &str, id: &str) -> User {
@@ -65,10 +67,69 @@ async fn postgres_attestation_put_read_revoke_expiry() {
         url.starts_with("postgres://") || url.starts_with("postgresql://"),
         "QID_TEST_POSTGRES_URL must be a PostgreSQL URL"
     );
-    let repo = SqlRepository::connect(&url).await.unwrap();
-    repo.migrate().await.unwrap();
+    let options: PgConnectOptions = url.parse().expect("valid PostgreSQL test URL");
+    // Admin pool on the `postgres` maintenance database: this replaces only
+    // the database-name path segment and preserves every other option
+    // (host, port, credentials, query params) from the configured URL.
+    let admin_options = options.clone().database("postgres");
+    let admin = PgPool::connect_with(admin_options).await.unwrap();
 
-    // Unique realm/user/audit IDs isolate this run on the shared CI database.
+    // Owned database name is the SQL identifier itself: lowercase alnum plus
+    // the fixed `qid_att_` prefix, built from pid/time/randomness (ULID) and
+    // validated by construction before interpolating. Never interpolate user
+    // input into these statements.
+    let ulid = ulid::Ulid::new().to_string().to_lowercase();
+    let mut suffix = format!("{}{}", std::process::id(), ulid);
+    suffix.retain(|c| c.is_ascii_alphanumeric());
+    suffix.make_ascii_lowercase();
+    suffix.truncate(20);
+    assert!(
+        !suffix.is_empty()
+            && suffix
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()),
+        "owned database suffix must be lowercase alphanumeric"
+    );
+    let db_name = format!("qid_att_{suffix}");
+    assert!(
+        db_name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+        "owned database name must be a safe SQL identifier"
+    );
+    // Safe by construction: `db_name` is validated above to `qid_att_` +
+    // lowercase alphanumeric, never user input.
+    if let Err(e) = sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db_name}")))
+        .execute(&admin)
+        .await
+    {
+        eprintln!(
+            "skipping PostgreSQL attestation lifecycle: cannot create owned test database {db_name}: {e}"
+        );
+        admin.close().await;
+        return;
+    }
+    let owned_options = options.clone().database(&db_name);
+    let repo_url = owned_options.to_url_lossy().to_string();
+
+    // Run the lifecycle in a spawned task so a panic still reaches cleanup:
+    // the join handle captures the panic, we drop the owned database, then
+    // re-raise via unwrap. Inner errors surface via the second unwrap.
+    let result = tokio::spawn(attestation_lifecycle(repo_url)).await;
+    let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"
+    )))
+    .execute(&admin)
+    .await;
+    admin.close().await;
+    result.unwrap().unwrap();
+}
+
+async fn attestation_lifecycle(repo_url: String) -> anyhow::Result<()> {
+    let repo = SqlRepository::connect(&repo_url).await?;
+    repo.migrate().await?;
+
+    // Unique realm/user/audit IDs isolate this run; harmless in the owned database.
     let suffix = ulid::Ulid::new().to_string().to_lowercase();
     let tenant = format!("tenant-attest-{suffix}");
     let realm = format!("attest-r-{suffix}");
@@ -85,16 +146,14 @@ async fn postgres_attestation_put_read_revoke_expiry() {
             &format!("https://{name}.example.org"),
             None,
         )
-        .await
-        .unwrap();
+        .await?;
     }
-    repo.create_user(&account(&realm, &user)).await.unwrap();
+    repo.create_user(&account(&realm, &user)).await?;
 
     // Put with audit, then read back the active attestation.
     let seed = proof(&realm, &user);
     repo.put_ciam_attestation(&seed, 10, &audit(&realm, &user, &aid("seed"), "put"))
-        .await
-        .unwrap();
+        .await?;
 
     // Invalid snapshots are rejected, mirroring the file/SQLite contract.
     for change in [
@@ -111,12 +170,12 @@ async fn postgres_attestation_put_read_revoke_expiry() {
         serde_json::json!({"expires_at_epoch_seconds":253402300800u64}),
         serde_json::json!({"expires_at_epoch_seconds":u64::MAX}),
     ] {
-        let mut value = serde_json::to_value(proof(&realm, &user)).unwrap();
+        let mut value = serde_json::to_value(proof(&realm, &user))?;
         value
             .as_object_mut()
             .unwrap()
             .extend(change.as_object().unwrap().clone());
-        let snapshot: Attestation = serde_json::from_value(value).unwrap();
+        let snapshot: Attestation = serde_json::from_value(value)?;
         let event = AuditEvent {
             realm_id: Some(snapshot.realm_id.clone()),
             target_id: snapshot.user_id.clone(),
@@ -139,12 +198,10 @@ async fn postgres_attestation_put_read_revoke_expiry() {
             ..audit(&peer, &user, &aid("peer"), "revoke")
         },
     )
-    .await
-    .unwrap();
+    .await?;
     assert!(
         repo.current_ciam_attestation(&peer_id, &user, 10)
-            .await
-            .unwrap()
+            .await?
             .is_none()
     );
 
@@ -152,15 +209,12 @@ async fn postgres_attestation_put_read_revoke_expiry() {
     for now in [9, 20] {
         assert!(
             repo.current_ciam_attestation(&realm_id, &user, now)
-                .await
-                .unwrap()
+                .await?
                 .is_none()
         );
     }
     assert_eq!(
-        repo.current_ciam_attestation(&realm_id, &user, 10)
-            .await
-            .unwrap(),
+        repo.current_ciam_attestation(&realm_id, &user, 10).await?,
         Some(seed.clone())
     );
 
@@ -206,22 +260,18 @@ async fn postgres_attestation_put_read_revoke_expiry() {
         );
     }
     assert_eq!(
-        repo.current_ciam_attestation(&realm_id, &user, 11)
-            .await
-            .unwrap(),
+        repo.current_ciam_attestation(&realm_id, &user, 11).await?,
         Some(seed.clone()),
         "a failing audit must leave no attestation behind"
     );
 
     // Replacement commits atomically with its audit.
-    repo.put_ciam_attestation(&replacement, 11, &put)
-        .await
-        .unwrap();
+    repo.put_ciam_attestation(&replacement, 11, &put).await?;
 
     // Expiry cleanup removes expired records while the unexpired survives.
     for (id, name) in [("v", "v"), ("w", "w")] {
         let user_id = format!("{user}-{id}");
-        repo.create_user(&account(&realm, &user_id)).await.unwrap();
+        repo.create_user(&account(&realm, &user_id)).await?;
         repo.put_ciam_attestation(
             &Attestation {
                 user_id: user_id.clone(),
@@ -233,64 +283,44 @@ async fn postgres_attestation_put_read_revoke_expiry() {
                 ..audit(&realm, &user_id, &aid(name), "put")
             },
         )
-        .await
-        .unwrap();
+        .await?;
     }
     assert!(repo.cleanup_expired_ciam_attestations(20, 0).await.is_err());
-    // Cleanup is global across realms, and this disposable database may
-    // already hold expired attestations from other fixtures. With limit 1
-    // each call still deletes exactly one row while our two seeded expired
-    // rows remain, so the first two counts are exact; a third call must not
-    // be asserted to return 0. Drain instead and prove isolation by
-    // read-back: our expired rows are gone, the unexpired replacement stays.
-    for _ in 0..2 {
-        assert_eq!(
-            repo.cleanup_expired_ciam_attestations(20, 1).await.unwrap(),
-            1
-        );
-    }
-    for _ in 0..100 {
-        if repo
-            .cleanup_expired_ciam_attestations(20, 1000)
-            .await
-            .unwrap()
-            == 0
-        {
-            break;
-        }
-    }
+    // The owned database starts empty, so limit-1 cleanup is exact: the two
+    // seeded expired rows delete one by one, then a third call deletes nothing.
+    let deleted = repo.cleanup_expired_ciam_attestations(20, 1).await?;
+    assert_eq!(deleted, 1);
+    let deleted = repo.cleanup_expired_ciam_attestations(20, 1).await?;
+    assert_eq!(deleted, 1);
+    let deleted = repo.cleanup_expired_ciam_attestations(20, 1).await?;
+    assert_eq!(deleted, 0);
     // Read back at 10, when the seeded v/w attestations were valid: at 20
     // an expired-but-stored row would also read as None, proving nothing
     // about deletion. None at 10 proves the rows were actually removed.
     for id in ["v", "w"] {
         assert!(
             repo.current_ciam_attestation(&realm_id, &format!("{user}-{id}"), 10)
-                .await
-                .unwrap()
+                .await?
                 .is_none(),
             "expired attestation {id} must be gone after cleanup"
         );
     }
     assert_eq!(
-        repo.current_ciam_attestation(&realm_id, &user, 20)
-            .await
-            .unwrap(),
+        repo.current_ciam_attestation(&realm_id, &user, 20).await?,
         Some(replacement.clone())
     );
 
     // Revoke and read back the revoked (inactive) semantics.
     repo.revoke_ciam_attestation(&realm_id, &user, &revoke)
-        .await
-        .unwrap();
+        .await?;
     assert!(
         repo.current_ciam_attestation(&realm_id, &user, 11)
-            .await
-            .unwrap()
+            .await?
             .is_none()
     );
 
     // The replacement and revocation audits are chained into history.
-    let events = repo.list_audit_events(Some(&realm_id), 10).await.unwrap();
+    let events = repo.list_audit_events(Some(&realm_id), 10).await?;
     assert_eq!(events.len(), 5);
     for expected in [&put, &revoke] {
         let event = events.iter().find(|e| e.id == expected.id).unwrap();
@@ -300,16 +330,15 @@ async fn postgres_attestation_put_read_revoke_expiry() {
 
     // Deleting the user cascades its attestation; a recreated user starts clean.
     repo.put_ciam_attestation(&seed, 11, &audit(&realm, &user, &aid("restore"), "put"))
-        .await
-        .unwrap();
-    repo.delete_user(&user, Some(&realm)).await.unwrap();
-    repo.create_user(&account(&realm, &user)).await.unwrap();
+        .await?;
+    repo.delete_user(&user, Some(&realm)).await?;
+    repo.create_user(&account(&realm, &user)).await?;
     assert!(
         repo.current_ciam_attestation(&realm_id, &user, 11)
-            .await
-            .unwrap()
+            .await?
             .is_none()
     );
 
     repo.close().await;
+    Ok(())
 }

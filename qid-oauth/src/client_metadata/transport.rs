@@ -79,7 +79,9 @@ impl<'a> MetadataSource<'a> {
             return validate_public_code_client(requested_id, actual.as_str(), &body);
         }
         // Resolve mode: resolve after the test fixture path in the resolver,
-        // so tests stay offline. Every step fails closed with `Invalid`.
+        // so tests stay offline. Every step fails closed: `Invalid` for
+        // policy, DNS and address failures, `Transient` when the shared
+        // deadline expires before a conclusion is reached.
         if requested_id != self.client_id {
             return Err(Invalid);
         }
@@ -171,7 +173,8 @@ impl dns::Resolve for NoDns {
 
 /// Boundary resolve-and-pin decision: wait at most until `deadline` for
 /// `resolver`, require every resolved address to be public unicast, and pin
-/// the first one. Resolution timeouts, DNS errors, empty answers and any
+/// the first one. Deadline exhaustion fails with `Transient` (no conclusion
+/// was reached, so callers may retry); DNS errors, empty answers and any
 /// non-public address fail closed with `Invalid`. The returned port is the
 /// URL port the lookup was issued for, so callers pin the request target the
 /// decision was made for.

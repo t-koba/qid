@@ -953,3 +953,150 @@ async fn scim_outbound_cli_defaults_to_dry_run_and_keeps_credentials_out_of_repo
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn directory_sync_dry_run_open_leaves_store_bytes_untouched() {
+    // Entry-point regression: a normal open would rewrite this fixture
+    // (attributable stage reclaim + persisted DCR migration), but the
+    // dry-run path must never invoke that mutating open.
+    let dir = temp_dir("directory-sync-dry-run-read-only");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let config_path = dir.join("qid.yaml");
+    let store = dir.join("qid-store.json");
+    let csv_path = dir.join("workforce.csv");
+    std::fs::write(
+        &csv_path,
+        "external_id,email,display_name,department,manager_external_id,event\nhr-plan-1,plan@example.com,Plan One,Research,,joiner\n",
+    )
+    .expect("write csv");
+    let store_url =
+        serde_json::to_string(&store.to_string_lossy()).expect("store path should serialize");
+    let csv_url =
+        serde_json::to_string(&csv_path.to_string_lossy()).expect("csv path should serialize");
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"
+server:
+  listen: "127.0.0.1:0"
+  public_base_url: "https://id.example.com"
+storage:
+  primary:
+    url: {store_url}
+realms:
+  - id: corp
+    issuer: "https://id.example.com/realms/corp"
+    protocols:
+      directory:
+        enabled: true
+        providers:
+          - id: hr-csv
+            type: csv
+            enabled: true
+            connection:
+              url: {csv_url}
+            sync:
+              deactivate_missing: false
+"#
+        ),
+    )
+    .expect("config file");
+
+    // Materialize an empty store so the writer's owner marker exists, then
+    // pollute it with legacy state a maintaining open would persist.
+    {
+        let seeded = AnyRepository::connect(store.to_str().expect("store path"))
+            .await
+            .expect("seed repository");
+        drop(seeded);
+    }
+    let mut stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&store).expect("store bytes")).expect("store JSON");
+    stored["dcr_iat_uses"] =
+        serde_json::json!({"1000": {"fp-legacy": 1}, "2000": {"fp-legacy": 2, "fp-other": 1}});
+    std::fs::write(&store, serde_json::to_vec(&stored).expect("store JSON"))
+        .expect("pollute store");
+    let stage_dir = PathBuf::from(format!("{}.stage", store.display()));
+    std::fs::create_dir_all(&stage_dir).expect("stage dir");
+    assert!(
+        stage_dir.join("owner").exists(),
+        "writer owner marker must exist after seeding"
+    );
+    let stage_file = stage_dir.join("current.tmp");
+    std::fs::write(&stage_file, b"garbage-not-json").expect("plant stage artifact");
+
+    fn snapshot_stage(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut entries = Vec::new();
+        if let Ok(listing) = std::fs::read_dir(dir) {
+            for entry in listing.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    // Use lossy file names only for the snapshot key; bytes are exact.
+                    entries.push((
+                        path.file_name().unwrap().to_string_lossy().into_owned(),
+                        std::fs::read(&path).unwrap_or_default(),
+                    ));
+                }
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries
+    }
+
+    let before_store = std::fs::read(&store).expect("store snapshot");
+    let before_stage = snapshot_stage(&stage_dir);
+    assert!(
+        before_stage.iter().any(|(name, _)| name == "current.tmp"),
+        "fixture must contain an attributable stage artifact"
+    );
+
+    let result = run(Args {
+        config: config_path.clone(),
+        command: Command::DirectorySync {
+            realm: "corp".to_string(),
+            provider_id: "hr-csv".to_string(),
+            actor: "qid-worker".to_string(),
+            reason: "dry-run read-only regression".to_string(),
+            now: Some(100),
+            record_audit_event: true,
+            dry_run: true,
+        },
+    })
+    .await
+    .expect("dry-run plans instead of refusing");
+    assert_eq!(result["command"], "directory_sync");
+    assert_eq!(result["report"]["status"], "planned");
+    assert_eq!(result["report"]["dry_run"], true);
+
+    assert_eq!(
+        std::fs::read(&store).expect("store bytes after dry-run"),
+        before_store,
+        "dry-run startup must not rewrite the store file"
+    );
+    assert_eq!(
+        snapshot_stage(&stage_dir),
+        before_stage,
+        "dry-run startup must not reclaim the stage artifact"
+    );
+    assert!(
+        stage_file.exists(),
+        "attributable stage artifact must still be present untouched"
+    );
+
+    // Control: the same fixture through the maintaining open still performs
+    // its maintenance, proving the fixture actually triggers writes.
+    let maintained = AnyRepository::connect(store.to_str().expect("store path"))
+        .await
+        .expect("maintaining open");
+    drop(maintained);
+    assert!(
+        !stage_file.exists(),
+        "maintaining open must reclaim the attributable stage artifact"
+    );
+    assert_ne!(
+        std::fs::read(&store).expect("store bytes after maintaining open"),
+        before_store,
+        "maintaining open must persist DCR migration"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

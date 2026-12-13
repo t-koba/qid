@@ -121,6 +121,23 @@ impl SqlRepository {
         })
     }
 
+    /// Connect without creating files, running migrations, or backfilling
+    /// derived rows. Reads observe the deployed schema as-is; a pending
+    /// migration surfaces as a storage error instead of a write.
+    pub async fn connect_read_only(url: &str) -> Result<Self, sqlx::Error> {
+        sqlx::any::install_default_drivers();
+        let database_kind = SqlDatabaseKind::from_url(url);
+        let pool = sqlx::any::AnyPoolOptions::new()
+            .max_connections(10)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect(url)
+            .await?;
+        Ok(Self {
+            pool,
+            database_kind,
+        })
+    }
+
     /// Close the connection pool, wait for active connections, and release this handle.
     pub async fn close(self) {
         self.pool.close().await;
@@ -442,7 +459,7 @@ fn ensure_sqlite_file_exists(url: &str) {
     let _ = std::fs::File::create(&path);
 }
 
-fn sqlite_path_from_url(url: &str) -> Option<String> {
+pub(crate) fn sqlite_path_from_url(url: &str) -> Option<String> {
     let lower = url.to_lowercase();
     if !lower.starts_with("sqlite:") {
         return None;

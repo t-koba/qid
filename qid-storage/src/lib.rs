@@ -87,6 +87,35 @@ impl AnyRepository {
         }
     }
 
+    /// Open storage without any startup maintenance for dry runs.
+    ///
+    /// File stores load bytes in memory only: no stage recovery, no persisted
+    /// rekey/DCR-migration, no lock or directory creation. SQL stores connect
+    /// without running migrations or backfills; a missing SQLite file is a
+    /// configuration error instead of an empty database created on disk.
+    pub async fn connect_read_only(url_or_path: &str) -> QidResult<Self> {
+        if url_or_path.starts_with("sqlite:") || url_or_path.starts_with("postgres:") {
+            if let Some(path) = crate::sql::sqlite_path_from_url(url_or_path)
+                && !std::path::Path::new(&path).exists()
+            {
+                return Err(QidError::Config {
+                    message: format!(
+                        "storage file '{path}' does not exist; dry run requires an existing store"
+                    ),
+                });
+            }
+            let repo = SqlRepository::connect_read_only(url_or_path)
+                .await
+                .map_err(|e| QidError::Internal {
+                    message: format!("database connection failed: {e}"),
+                })?;
+            Ok(AnyRepository::Sql(repo))
+        } else {
+            let repo = FileRepository::open_read_only(url_or_path).await?;
+            Ok(AnyRepository::File(repo))
+        }
+    }
+
     pub async fn migrate(&self) -> QidResult<()> {
         match self {
             AnyRepository::Sql(r) => r.migrate().await.map_err(|e| QidError::Internal {

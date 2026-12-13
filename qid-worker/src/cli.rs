@@ -355,7 +355,14 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<serde_json::Value> {
         command => command,
     };
     let config = open_config(&args.config)?;
-    let repo = open_repo(&config).await?;
+    // A directory-sync dry run must never invoke a mutating open: decide the
+    // repository mode from the already-parsed command before touching storage.
+    let dry_run_preview = matches!(&command, Command::DirectorySync { dry_run: true, .. });
+    let repo = if dry_run_preview {
+        open_repo_read_only(&config).await?
+    } else {
+        open_repo(&config).await?
+    };
     match command {
         Command::WormVerify { .. } => unreachable!("offline command already handled"),
         Command::ScimOutboundSync {
@@ -880,6 +887,19 @@ async fn open_repo(config: &QidConfig) -> anyhow::Result<Arc<AnyRepository>> {
         .context("failed to resolve storage URL")?;
     Ok(Arc::new(
         AnyRepository::connect(&storage_url)
+            .await
+            .context("failed to connect to storage")?,
+    ))
+}
+
+async fn open_repo_read_only(config: &QidConfig) -> anyhow::Result<Arc<AnyRepository>> {
+    let storage_url = config
+        .storage
+        .primary
+        .resolve_url_or("qid-store.json")
+        .context("failed to resolve storage URL")?;
+    Ok(Arc::new(
+        AnyRepository::connect_read_only(&storage_url)
             .await
             .context("failed to connect to storage")?,
     ))

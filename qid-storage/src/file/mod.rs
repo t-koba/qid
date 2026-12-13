@@ -692,15 +692,136 @@ pub struct FileRepository {
     write_hook: Arc<std::sync::Mutex<Option<persistence_tests::FlushHook>>>,
     #[cfg(test)]
     admin_elevation_cleanup_visits: Arc<std::sync::atomic::AtomicUsize>,
-    _process_lock: Arc<ProcessLock>,
+    _process_lock: Option<Arc<ProcessLock>>,
     dirty: Arc<AtomicBool>,
     flush_mode: FileFlushMode,
+    read_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileFlushMode {
     Immediate,
     Interval(Duration),
+}
+
+/// Interpret already-loaded store bytes in memory without persisting.
+///
+/// Shared by the maintaining open (which saves when this reports maintenance)
+/// and the read-only open (which never saves): validation, derived-index
+/// rebuilds and in-memory rekey/DCR-migration interpretation. Returns whether
+/// a maintaining open would persist (rekeyed keys or migrated DCR buckets).
+fn index_loaded_store(store: &mut Store) -> QidResult<bool> {
+    store.dcr_rebuild_index();
+    store.index_selectors()?;
+    // A missing realm remains inaccessible until create_realm purges its
+    // orphaned users. Missing users, in contrast, could allow ID reuse.
+    for (user, a) in &store.ciam_attestations {
+        if user != &a.user_id
+            || !store.attestation_user_matches(a)
+            || a.validate_current(a.verified_at_epoch_seconds).is_err()
+        {
+            return Err(QidError::Internal {
+                message: "invalid stored attestation or owner".into(),
+            });
+        }
+        store
+            .attestation_expiries
+            .insert((a.expires_at_epoch_seconds, user.clone()));
+    }
+    // Owner/key mismatches are structural corruption and fail closed.
+    // Rows failing current `validate()` are legacy enrollments written
+    // under older rules: they stay in `aauth_agent_enrollments` so a
+    // later flush preserves them, keep their expiry for cleanup, but
+    // are excluded from the auth-facing thumbprint index and reads
+    // (they remain listable/revocable via the admin paths).
+    for (key, enrollment) in &store.aauth_agent_enrollments {
+        if key
+            != &aauth::enrollment_key(
+                &enrollment.realm_id,
+                &enrollment.person_server_issuer,
+                &enrollment.agent_id,
+            )
+            || !store.aauth_enrollment_user_matches(enrollment)
+        {
+            return Err(QidError::Internal {
+                message: "invalid stored aauth enrollment or owner".into(),
+            });
+        }
+        store
+            .aauth_enrollment_expiries
+            .insert((enrollment.expires_at_epoch_seconds, key.clone()));
+    }
+    store.rebuild_identity_indexes();
+    store.rebuild_aauth_thumbprint_index();
+    for (key, interaction) in &store.aauth_person_token_interactions {
+        if key
+            != &aauth::person_token_interaction_key(
+                &interaction.realm_id,
+                &interaction.person_server_issuer,
+                &interaction.id,
+            )
+            || !store.aauth_person_token_interaction_matches(interaction)
+            || interaction.validate().is_err()
+        {
+            return Err(QidError::Internal {
+                message: "invalid stored aauth person token interaction or owner".into(),
+            });
+        }
+    }
+    for (key, grant) in &store.aauth_person_token_grants {
+        if key
+            != &aauth::person_token_grant_key(
+                &grant.realm_id,
+                &grant.person_server_issuer,
+                &grant.agent_id,
+                &grant.agent_key_thumbprint,
+                &grant.user_id,
+                &grant.resource,
+            )
+            || !store
+                .users
+                .get(&grant.user_id)
+                .is_some_and(|user| user.id == grant.user_id && user.realm_id == grant.realm_id)
+            || grant.validate().is_err()
+        {
+            return Err(QidError::Internal {
+                message: "invalid stored aauth person token grant or owner".into(),
+            });
+        }
+    }
+    store.rebuild_aauth_person_token_code_index();
+    let migrated_dcr = store.dcr_iat_uses.migrated;
+    for (id, row) in &store.admin_elevations {
+        if row.id != *id {
+            return Err(QidError::Internal {
+                message: "admin elevation index is inconsistent".into(),
+            });
+        }
+        store
+            .admin_elevation_expiries
+            .insert((row.elevation_expires_at, id.clone()));
+    }
+    let mut rekeyed = rekey_records(
+        &mut store.ciam_profiles,
+        |p| scoped_record_key(&p.realm_id, &p.user_id),
+        "CIAM progressive profile owners",
+    )?;
+    rekeyed |= rekey_records(
+        &mut store.audit_retention_configs,
+        |c| crate::domain::audit_retention_stream_id(c.realm_id.as_deref()),
+        "audit retention streams",
+    )?;
+    rekeyed |= rekey_records(
+        &mut store.iga_entitlements,
+        |e| scoped_record_key(&e.tenant_id, &e.id),
+        "IGA entitlement owners",
+    )?;
+    rekeyed |= rekey_records(
+        &mut store.iga_access_packages,
+        |p| scoped_record_key(&p.tenant_id, &p.id),
+        "IGA access package owners",
+    )?;
+    Ok(rekeyed || migrated_dcr)
 }
 
 impl FileRepository {
@@ -789,117 +910,7 @@ impl FileRepository {
                 });
             }
         };
-        store.dcr_rebuild_index();
-        store.index_selectors()?;
-        // A missing realm remains inaccessible until create_realm purges its
-        // orphaned users. Missing users, in contrast, could allow ID reuse.
-        for (user, a) in &store.ciam_attestations {
-            if user != &a.user_id
-                || !store.attestation_user_matches(a)
-                || a.validate_current(a.verified_at_epoch_seconds).is_err()
-            {
-                return Err(QidError::Internal {
-                    message: "invalid stored attestation or owner".into(),
-                });
-            }
-            store
-                .attestation_expiries
-                .insert((a.expires_at_epoch_seconds, user.clone()));
-        }
-        // Owner/key mismatches are structural corruption and fail closed.
-        // Rows failing current `validate()` are legacy enrollments written
-        // under older rules: they stay in `aauth_agent_enrollments` so a
-        // later flush preserves them, keep their expiry for cleanup, but
-        // are excluded from the auth-facing thumbprint index and reads
-        // (they remain listable/revocable via the admin paths).
-        for (key, enrollment) in &store.aauth_agent_enrollments {
-            if key
-                != &aauth::enrollment_key(
-                    &enrollment.realm_id,
-                    &enrollment.person_server_issuer,
-                    &enrollment.agent_id,
-                )
-                || !store.aauth_enrollment_user_matches(enrollment)
-            {
-                return Err(QidError::Internal {
-                    message: "invalid stored aauth enrollment or owner".into(),
-                });
-            }
-            store
-                .aauth_enrollment_expiries
-                .insert((enrollment.expires_at_epoch_seconds, key.clone()));
-        }
-        store.rebuild_identity_indexes();
-        store.rebuild_aauth_thumbprint_index();
-        for (key, interaction) in &store.aauth_person_token_interactions {
-            if key
-                != &aauth::person_token_interaction_key(
-                    &interaction.realm_id,
-                    &interaction.person_server_issuer,
-                    &interaction.id,
-                )
-                || !store.aauth_person_token_interaction_matches(interaction)
-                || interaction.validate().is_err()
-            {
-                return Err(QidError::Internal {
-                    message: "invalid stored aauth person token interaction or owner".into(),
-                });
-            }
-        }
-        for (key, grant) in &store.aauth_person_token_grants {
-            if key
-                != &aauth::person_token_grant_key(
-                    &grant.realm_id,
-                    &grant.person_server_issuer,
-                    &grant.agent_id,
-                    &grant.agent_key_thumbprint,
-                    &grant.user_id,
-                    &grant.resource,
-                )
-                || !store
-                    .users
-                    .get(&grant.user_id)
-                    .is_some_and(|user| user.id == grant.user_id && user.realm_id == grant.realm_id)
-                || grant.validate().is_err()
-            {
-                return Err(QidError::Internal {
-                    message: "invalid stored aauth person token grant or owner".into(),
-                });
-            }
-        }
-        store.rebuild_aauth_person_token_code_index();
-        let migrated_dcr = store.dcr_iat_uses.migrated;
-        for (id, row) in &store.admin_elevations {
-            if row.id != *id {
-                return Err(QidError::Internal {
-                    message: "admin elevation index is inconsistent".into(),
-                });
-            }
-            store
-                .admin_elevation_expiries
-                .insert((row.elevation_expires_at, id.clone()));
-        }
-        let mut rekeyed = rekey_records(
-            &mut store.ciam_profiles,
-            |p| scoped_record_key(&p.realm_id, &p.user_id),
-            "CIAM progressive profile owners",
-        )?;
-        rekeyed |= rekey_records(
-            &mut store.audit_retention_configs,
-            |c| crate::domain::audit_retention_stream_id(c.realm_id.as_deref()),
-            "audit retention streams",
-        )?;
-        rekeyed |= rekey_records(
-            &mut store.iga_entitlements,
-            |e| scoped_record_key(&e.tenant_id, &e.id),
-            "IGA entitlement owners",
-        )?;
-        rekeyed |= rekey_records(
-            &mut store.iga_access_packages,
-            |p| scoped_record_key(&p.tenant_id, &p.id),
-            "IGA access package owners",
-        )?;
-        let needs_save = rekeyed || migrated_dcr;
+        let needs_save = index_loaded_store(&mut store)?;
         let repo = Self {
             store: Arc::new(tokio::sync::RwLock::new(store)),
             path: p,
@@ -912,9 +923,10 @@ impl FileRepository {
             write_hook: Arc::default(),
             #[cfg(test)]
             admin_elevation_cleanup_visits: Arc::default(),
-            _process_lock: Arc::new(process_lock),
+            _process_lock: Some(Arc::new(process_lock)),
             dirty: Arc::new(AtomicBool::new(false)),
             flush_mode,
+            read_only: false,
         };
         if needs_save {
             repo.save().await?;
@@ -933,7 +945,55 @@ impl FileRepository {
         Ok(repo)
     }
 
+    /// Open without acquiring the process lock, without stage recovery and
+    /// without persisting rekey/DCR-migration maintenance.
+    ///
+    /// Bytes are interpreted in memory exactly like the maintaining open
+    /// (same validation and derived-index rebuilds), but the stage directory
+    /// is never inspected or reclaimed, no directories or lock files are
+    /// created, and a missing store file reads as an empty store without
+    /// creating anything on disk. Never spawns the interval flush task.
+    pub async fn open_read_only(path: &str) -> QidResult<Self> {
+        let p = PathBuf::from(path);
+        validate_store_path_not_in_stage_namespace(&p)?;
+        let mut store: Store = match tokio::fs::read_to_string(&p).await {
+            Ok(content) => serde_json::from_str(&content).map_err(|e| QidError::Internal {
+                message: format!("failed to parse store file: {e}"),
+            })?,
+            Err(e) if e.kind() == ErrorKind::NotFound => Store::default(),
+            Err(e) => {
+                return Err(QidError::Internal {
+                    message: format!("failed to read store file: {e}"),
+                });
+            }
+        };
+        // In-memory interpretation only: report maintenance but never save.
+        let _ = index_loaded_store(&mut store)?;
+        Ok(Self {
+            store: Arc::new(tokio::sync::RwLock::new(store)),
+            path: p,
+            save_lock: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            flush_hook: Arc::default(),
+            #[cfg(test)]
+            rotation_hook: Arc::default(),
+            #[cfg(test)]
+            write_hook: Arc::default(),
+            #[cfg(test)]
+            admin_elevation_cleanup_visits: Arc::default(),
+            _process_lock: None,
+            dirty: Arc::new(AtomicBool::new(false)),
+            flush_mode: FileFlushMode::Immediate,
+            read_only: true,
+        })
+    }
+
     async fn save(&self) -> QidResult<()> {
+        if self.read_only {
+            return Err(QidError::Internal {
+                message: "read-only file repository cannot persist".into(),
+            });
+        }
         match self.flush_mode {
             FileFlushMode::Immediate => self.flush_store().await,
             FileFlushMode::Interval(_) => {
@@ -944,6 +1004,11 @@ impl FileRepository {
     }
 
     pub async fn flush(&self) -> QidResult<()> {
+        if self.read_only {
+            return Err(QidError::Internal {
+                message: "read-only file repository cannot persist".into(),
+            });
+        }
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
@@ -1113,6 +1178,9 @@ impl FileRepository {
     }
 
     pub async fn migrate(&self) -> QidResult<()> {
+        if self.read_only {
+            return Ok(());
+        }
         if let Some(parent) = self.path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await

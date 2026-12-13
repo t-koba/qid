@@ -168,6 +168,12 @@ pub fn base64_url_encode(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// Decode unpadded base64url to bytes. Returns `None` on alphabet or
+/// padding errors; UTF-8 validation is the caller's job.
+pub fn base64_url_decode(input: &str) -> Option<Vec<u8>> {
+    URL_SAFE_NO_PAD.decode(input).ok()
+}
+
 /// SHA-256 digest of `input`, encoded as unpadded base64url.
 pub fn sha256_base64url(input: impl AsRef<[u8]>) -> String {
     let hash = Sha256::digest(input.as_ref());

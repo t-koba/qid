@@ -184,7 +184,7 @@ pub struct AuthZenEvaluationsOptions {
 }
 
 /// AuthZEN subject/resource entity. Unknown fields are ignored per §10.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthZenEntity {
     pub r#type: String,
     pub id: String,
@@ -196,7 +196,7 @@ pub struct AuthZenEntity {
 }
 
 /// AuthZEN action. Unknown fields are ignored per §10.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthZenAction {
     pub name: String,
     #[serde(
@@ -1014,6 +1014,51 @@ fn mark_authzen_deny_truncation(response: &mut AuthZenEvaluationResponse) {
 // ---------------------------------------------------------------------------
 // Authorization API 1.0 §8 search.
 // ---------------------------------------------------------------------------
+//
+// Pagination slices the sorted permitted universe, never the candidates.
+
+/// Canonical subject type for realm users, from
+/// `qid_core::models::subject::SubjectKind::User::as_str`
+/// (`qid-core/src/models/subject.rs:107`).
+pub const AUTHZEN_SEARCH_SUBJECT_TYPE_USER: &str = "user";
+/// Canonical subject type for realm service accounts, from
+/// `qid_core::models::subject::SubjectKind::ServiceAccount::as_str`
+/// (`qid-core/src/models/subject.rs:108`). Enumerable via
+/// `Repository::list_service_accounts` (`qid-storage/src/traits.rs:431`);
+/// evaluation accepts any non-empty subject id
+/// (`qid-proxy/src/pep_decision/decision.rs:130-162`), so service-account
+/// ids are sound candidates.
+pub const AUTHZEN_SEARCH_SUBJECT_TYPE_SERVICE_ACCOUNT: &str = "service_account";
+/// Canonical resource type for configured OAuth resource servers. The config
+/// record `OAuthResourceServerConfig`
+/// (`qid-core/src/config/protocol.rs:578-593`) carries `audience`,
+/// `resources`, `scopes` and policy flags but no `type`/`kind` field, so
+/// every configured server shares this one deployment-declared kind. Queries
+/// for any other resource type soundly return empty.
+pub const AUTHZEN_SEARCH_RESOURCE_TYPE_RESOURCE_SERVER: &str = "resource_server";
+
+// Missing pagination fields are optional; explicit null is not a value.
+fn present_page_field<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+/// §8.2.1. Like evaluation, ignore unknown members.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AuthZenSearchPageRequest {
+    #[serde(default, deserialize_with = "present_page_field")]
+    pub token: Option<String>,
+    #[serde(default, deserialize_with = "present_page_field")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthZenSearchPage {
+    pub next_token: String,
+    pub count: usize,
+    pub total: usize,
+}
 
 /// Authorization API 1.0 §8 subject search request. The searched subject
 /// carries its type only: a present `id` is rejected, while a missing `type`
@@ -1033,6 +1078,8 @@ pub struct AuthZenSubjectSearchRequest {
         deserialize_with = "qid_core::web::deserialize_preserved_string_map"
     )]
     pub context: HashMap<String, serde_json::Value>,
+    #[serde(default, deserialize_with = "present_page_field")]
+    pub page: Option<AuthZenSearchPageRequest>,
 }
 
 /// Authorization API 1.0 §8 resource search request, mirroring the subject
@@ -1050,6 +1097,8 @@ pub struct AuthZenResourceSearchRequest {
         deserialize_with = "qid_core::web::deserialize_preserved_string_map"
     )]
     pub context: HashMap<String, serde_json::Value>,
+    #[serde(default, deserialize_with = "present_page_field")]
+    pub page: Option<AuthZenSearchPageRequest>,
 }
 
 /// Authorization API 1.0 §8 action search request: the action is searched, so
@@ -1068,12 +1117,14 @@ pub struct AuthZenActionSearchRequest {
         deserialize_with = "qid_core::web::deserialize_preserved_string_map"
     )]
     pub context: HashMap<String, serde_json::Value>,
+    #[serde(default, deserialize_with = "present_page_field")]
+    pub page: Option<AuthZenSearchPageRequest>,
 }
 
 /// The searched subject of a §8 subject search: type only, no identifier.
 /// `properties` ride along on every candidate evaluation exactly as
 /// evaluation consumes them; they filter nothing by themselves.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthZenSubjectQuery {
     pub r#type: String,
     #[serde(default)]
@@ -1086,7 +1137,7 @@ pub struct AuthZenSubjectQuery {
 }
 
 /// The searched resource of a §8 resource search: type only, no identifier.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthZenResourceQuery {
     pub r#type: String,
     #[serde(default)]
@@ -1099,12 +1150,12 @@ pub struct AuthZenResourceQuery {
 }
 
 /// Authorization API 1.0 §8 search response: the permitted members of the
-/// searched dimension, sorted. An empty universe (or no permits) is an empty
-/// array, never an error. Subject/resource entries carry `type` plus `id`;
-/// action entries carry `name`.
+/// searched dimension, with metadata when requested or truncated.
 #[derive(Debug, Clone, Serialize)]
 pub struct AuthZenSearchResponse<T: Serialize> {
     pub results: Vec<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<AuthZenSearchPage>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1205,6 +1256,91 @@ fn search_present<'a, T>(value: Option<&'a T>, entity: &str) -> QidResult<&'a T>
     })
 }
 
+struct SearchPagination {
+    requested: bool,
+    limit: usize,
+    fingerprint: [u8; 32],
+    cursor: Option<String>,
+}
+
+impl SearchPagination {
+    fn new(
+        page: Option<&AuthZenSearchPageRequest>,
+        max: usize,
+        auth: &AdapterAuthentication,
+        query: impl Serialize,
+    ) -> QidResult<Self> {
+        let limit = page.and_then(|p| p.limit);
+        // Zero cannot advance a continuation with an unchanged limit.
+        if limit == Some(0) {
+            return Err(QidError::BadRequest {
+                message: "AuthZEN page.limit must allow progress".into(),
+            });
+        }
+        let mut capabilities: Vec<_> = auth.capabilities.iter().collect();
+        capabilities.sort_unstable();
+        // Bind the original limit (including omission), not the capped value.
+        let mut binding =
+            serde_json::json!([auth.realm_id, auth.tenant_id, capabilities, query, limit]);
+        binding.sort_all_objects();
+        let fingerprint = qid_core::util::sha256(binding.to_string());
+        let cursor = page
+            .and_then(|p| p.token.as_ref())
+            .map(|token| {
+                qid_core::util::base64_url_decode(token)
+                    .and_then(|bytes| {
+                        String::from_utf8(bytes.strip_prefix(&fingerprint)?.to_vec()).ok()
+                    })
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(Self::invalid_token)
+            })
+            .transpose()?;
+        Ok(Self {
+            requested: page.is_some(),
+            limit: limit.unwrap_or(max).min(max),
+            fingerprint,
+            cursor,
+        })
+    }
+
+    fn invalid_token() -> QidError {
+        QidError::BadRequest {
+            message: "AuthZEN page.token is invalid or stale".into(),
+        }
+    }
+
+    // Tokens carry no authority. Recheck membership rather than guessing a
+    // position when a policy or directory change removes the cursor.
+    fn paginate(self, permits: Vec<String>) -> QidResult<(Vec<String>, Option<AuthZenSearchPage>)> {
+        let total = permits.len();
+        let start = match self.cursor {
+            Some(id) => {
+                permits
+                    .binary_search(&id)
+                    .map_err(|_| Self::invalid_token())?
+                    + 1
+            }
+            None => 0,
+        };
+        let end = start.saturating_add(self.limit).min(total);
+        let page = (self.requested || end < total).then(|| AuthZenSearchPage {
+            next_token: if end < total {
+                qid_core::util::base64_url_encode(
+                    &[self.fingerprint.as_slice(), permits[end - 1].as_bytes()].concat(),
+                )
+            } else {
+                String::new()
+            },
+            count: end - start,
+            total,
+        });
+        Ok((
+            permits.into_iter().skip(start).take(end - start).collect(),
+            page,
+        ))
+    }
+}
+
 async fn do_authzen_search_subject<R: Repository>(
     state: &SharedState<R>,
     req: &AuthZenSubjectSearchRequest,
@@ -1243,13 +1379,47 @@ async fn do_authzen_search_subject<R: Repository>(
         options: None,
     })?;
     let max = state.config.server.paths.authzen_search_max;
-    let candidates = authzen_subject_candidates(state, &auth.realm_id, max).await?;
+    let pagination = SearchPagination::new(
+        req.page.as_ref(),
+        max,
+        auth,
+        (
+            "subject",
+            &req.subject,
+            &req.action,
+            &req.resource,
+            &req.context,
+        ),
+    )?;
+    // Intrinsic types only: realm users are `user`, realm service accounts
+    // are `service_account`. Any other queried type — including unknown
+    // types — has no members in qid's model, so it soundly returns empty
+    // (unknown types are not an error; the spec defines no error for a type
+    // with no members, and evaluation-mirror echo would fabricate members).
+    let intrinsic = match query.r#type.as_str() {
+        AUTHZEN_SEARCH_SUBJECT_TYPE_USER => Some(AUTHZEN_SEARCH_SUBJECT_TYPE_USER),
+        AUTHZEN_SEARCH_SUBJECT_TYPE_SERVICE_ACCOUNT => {
+            Some(AUTHZEN_SEARCH_SUBJECT_TYPE_SERVICE_ACCOUNT)
+        }
+        _ => None,
+    };
+    let Some(intrinsic) = intrinsic else {
+        return Ok(AuthZenSearchResponse {
+            results: Vec::new(),
+            page: pagination.paginate(Vec::new())?.1,
+        });
+    };
+    let candidates = if intrinsic == AUTHZEN_SEARCH_SUBJECT_TYPE_USER {
+        authzen_subject_user_candidates(state, &auth.realm_id).await?
+    } else {
+        authzen_service_account_candidates(state, &auth.realm_id).await?
+    };
     let policy_engine = load_policy_engine(state, &auth.realm_id).await?;
-    let mut results = Vec::new();
+    let mut permits: Vec<String> = Vec::new();
     for id in candidates {
         let trial = AuthZenEvaluationRequest {
             subject: Some(AuthZenEntity {
-                r#type: query.r#type.clone(),
+                r#type: intrinsic.to_string(),
                 id: id.clone(),
                 properties: query.properties.clone(),
             }),
@@ -1261,13 +1431,18 @@ async fn do_authzen_search_subject<R: Repository>(
         };
         let (allowed, _) = authzen_permit(&policy_engine, &trial).await?;
         if allowed {
-            results.push(AuthZenSubjectSearchResult {
-                r#type: query.r#type.clone(),
-                id,
-            });
+            permits.push(id);
         }
     }
-    Ok(AuthZenSearchResponse { results })
+    let (ids, page) = pagination.paginate(permits)?;
+    let results = ids
+        .into_iter()
+        .map(|id| AuthZenSubjectSearchResult {
+            r#type: intrinsic.to_string(),
+            id,
+        })
+        .collect();
+    Ok(AuthZenSearchResponse { results, page })
 }
 
 async fn do_authzen_search_resource<R: Repository>(
@@ -1308,15 +1483,38 @@ async fn do_authzen_search_resource<R: Repository>(
         options: None,
     })?;
     let max = state.config.server.paths.authzen_search_max;
-    let candidates = authzen_resource_candidates(&state.config, &auth.realm_id, max);
+    let pagination = SearchPagination::new(
+        req.page.as_ref(),
+        max,
+        auth,
+        (
+            "resource",
+            &req.subject,
+            &req.action,
+            &req.resource,
+            &req.context,
+        ),
+    )?;
+    // Intrinsic type only: configured OAuth resource servers carry no
+    // per-server `type`/`kind` in `OAuthResourceServerConfig`, so every
+    // server shares the canonical `resource_server` kind. Any other queried
+    // type — e.g. `invoice` — soundly returns empty instead of echoing the
+    // arbitrary query type back on candidates that are not that type.
+    if query.r#type.as_str() != AUTHZEN_SEARCH_RESOURCE_TYPE_RESOURCE_SERVER {
+        return Ok(AuthZenSearchResponse {
+            results: Vec::new(),
+            page: pagination.paginate(Vec::new())?.1,
+        });
+    }
+    let candidates = authzen_resource_candidates(&state.config, &auth.realm_id);
     let policy_engine = load_policy_engine(state, &auth.realm_id).await?;
-    let mut results = Vec::new();
+    let mut permits: Vec<String> = Vec::new();
     for id in candidates {
         let trial = AuthZenEvaluationRequest {
             subject: Some(subject.clone()),
             action: Some(action.clone()),
             resource: Some(AuthZenEntity {
-                r#type: query.r#type.clone(),
+                r#type: AUTHZEN_SEARCH_RESOURCE_TYPE_RESOURCE_SERVER.to_string(),
                 id: id.clone(),
                 properties: query.properties.clone(),
             }),
@@ -1326,13 +1524,18 @@ async fn do_authzen_search_resource<R: Repository>(
         };
         let (allowed, _) = authzen_permit(&policy_engine, &trial).await?;
         if allowed {
-            results.push(AuthZenResourceSearchResult {
-                r#type: query.r#type.clone(),
-                id,
-            });
+            permits.push(id);
         }
     }
-    Ok(AuthZenSearchResponse { results })
+    let (ids, page) = pagination.paginate(permits)?;
+    let results = ids
+        .into_iter()
+        .map(|id| AuthZenResourceSearchResult {
+            r#type: AUTHZEN_SEARCH_RESOURCE_TYPE_RESOURCE_SERVER.to_string(),
+            id,
+        })
+        .collect();
+    Ok(AuthZenSearchResponse { results, page })
 }
 
 async fn do_authzen_search_action<R: Repository>(
@@ -1365,9 +1568,21 @@ async fn do_authzen_search_action<R: Repository>(
         options: None,
     })?;
     let max = state.config.server.paths.authzen_search_max;
-    let candidates = authzen_action_candidates(state, &auth.realm_id, max).await?;
+    let pagination = SearchPagination::new(
+        req.page.as_ref(),
+        max,
+        auth,
+        (
+            "action",
+            &req.subject,
+            &req.action,
+            &req.resource,
+            &req.context,
+        ),
+    )?;
+    let candidates = authzen_action_candidates(state, &auth.realm_id).await?;
     let policy_engine = load_policy_engine(state, &auth.realm_id).await?;
-    let mut results = Vec::new();
+    let mut permits: Vec<String> = Vec::new();
     for name in candidates {
         let trial = AuthZenEvaluationRequest {
             subject: Some(subject.clone()),
@@ -1382,27 +1597,26 @@ async fn do_authzen_search_action<R: Repository>(
         };
         let (allowed, _) = authzen_permit(&policy_engine, &trial).await?;
         if allowed {
-            results.push(AuthZenActionSearchResult { name });
+            permits.push(name);
         }
     }
-    Ok(AuthZenSearchResponse { results })
+    let (names, page) = pagination.paginate(permits)?;
+    let results = names
+        .into_iter()
+        .map(|name| AuthZenActionSearchResult { name })
+        .collect();
+    Ok(AuthZenSearchResponse { results, page })
 }
 
-/// Subject universe for §8 subject search: the realm's users, each as its
-/// record id plus its email when present and distinct, sorted and bounded.
-/// Evaluation never resolves subject ids against the repository — any
-/// non-empty id evaluates — so the subject type is opaque to decisions and
-/// every requested type shares this universe; the requested type is echoed
-/// back on each result.
-async fn authzen_subject_candidates<R: Repository>(
+/// Subject universe for §8 subject search over realm users: each record id
+/// plus its email when present and distinct, sorted and deduplicated with no
+/// silent bound. Pagination slices the permitted list; enumeration here is
+/// always complete.
+async fn authzen_subject_user_candidates<R: Repository>(
     state: &SharedState<R>,
     realm_id: &str,
-    max: usize,
 ) -> QidResult<Vec<String>> {
-    let users = state
-        .repo
-        .list_users_page(&realm_id.to_string().into(), 0, max)
-        .await?;
+    let users = state.repo.list_users(&realm_id.to_string().into()).await?;
     let mut candidates = Vec::with_capacity(users.len());
     for user in &users {
         if !user.id.trim().is_empty() {
@@ -1417,16 +1631,39 @@ async fn authzen_subject_candidates<R: Repository>(
     }
     candidates.sort();
     candidates.dedup();
-    candidates.truncate(max);
+    Ok(candidates)
+}
+
+/// Subject universe for §8 subject search over realm service accounts: each
+/// record id plus its OAuth `client_id` when distinct, sorted and
+/// deduplicated with no silent bound.
+async fn authzen_service_account_candidates<R: Repository>(
+    state: &SharedState<R>,
+    realm_id: &str,
+) -> QidResult<Vec<String>> {
+    let accounts = state.repo.list_service_accounts(realm_id).await?;
+    let mut candidates = Vec::with_capacity(accounts.len());
+    for account in &accounts {
+        if !account.id.trim().is_empty() {
+            candidates.push(account.id.clone());
+        }
+        if !account.client_id.trim().is_empty() && account.client_id != account.id {
+            candidates.push(account.client_id.clone());
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
     Ok(candidates)
 }
 
 /// Resource universe for §8 resource search: the realm's configured OAuth
 /// resource servers, each as its audience plus every resource indicator,
-/// sorted, deduplicated and bounded. Policy rules discriminate resources
-/// only by host string, so any string evaluates; this inventory is the
-/// deployment's declared resource set.
-fn authzen_resource_candidates(config: &QidConfig, realm_id: &str, max: usize) -> Vec<String> {
+/// sorted and deduplicated with no silent bound. Policy rules discriminate
+/// resources only by host string, so any string evaluates; this inventory is
+/// the deployment's declared resource set. The servers carry no intrinsic
+/// per-server type, so callers must query the canonical `resource_server`
+/// type; the candidates below are that kind.
+fn authzen_resource_candidates(config: &QidConfig, realm_id: &str) -> Vec<String> {
     let mut candidates = Vec::new();
     if let Some(realm) = config.realms.iter().find(|realm| realm.id == realm_id) {
         for server in &realm.protocols.oauth.resource_servers {
@@ -1436,19 +1673,17 @@ fn authzen_resource_candidates(config: &QidConfig, realm_id: &str, max: usize) -
     }
     candidates.sort();
     candidates.dedup();
-    candidates.truncate(max);
     candidates
 }
 
 /// Action universe for §8 action search: the distinct concrete action names
-/// in the realm's active policy bundle, sorted and bounded. Without a
-/// bundle there is nothing to enumerate, so the universe is empty. Every
+/// in the realm's active policy bundle, sorted with no silent bound. Without
+/// a bundle there is nothing to enumerate, so the universe is empty. Every
 /// candidate is verified through the shared evaluation core, so each
 /// returned name genuinely permits for the given subject and resource.
 async fn authzen_action_candidates<R: Repository>(
     state: &SharedState<R>,
     realm_id: &str,
-    max: usize,
 ) -> QidResult<Vec<String>> {
     let active = state
         .repo
@@ -1461,9 +1696,7 @@ async fn authzen_action_candidates<R: Repository>(
         .map_err(|e| QidError::Config {
             message: format!("invalid policy bundle: {e}"),
         })?;
-    let mut actions = policy.named_actions();
-    actions.truncate(max);
-    Ok(actions)
+    Ok(policy.named_actions())
 }
 
 fn authenticate_authzen_adapter<R: Repository>(

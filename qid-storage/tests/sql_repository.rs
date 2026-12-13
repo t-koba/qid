@@ -5775,3 +5775,105 @@ async fn read_only_connect_never_runs_hot_journal_recovery() {
             .expect("clean store must serve reads");
     }
 }
+
+#[tokio::test]
+async fn sqlite_percent_encoded_filename_resolves_to_decoded_file() {
+    // Auditor seq 914: the driver percent-decodes the filename before
+    // opening, so `store%3Fone.db` in the URL addresses the file literally
+    // named `store?one.db`. The filesystem helpers must agree: creation must
+    // materialize the decoded name (never a stray `store%3Fone.db`), and the
+    // dry-run existence check must look at the decoded name.
+    use qid_storage::AnyRepository;
+    let fixture = tempfile::Builder::new()
+        .prefix("qid_encoded_filename_")
+        .tempdir()
+        .expect("create encoded-filename fixture dir");
+    let encoded_url = format!(
+        "sqlite:{}/store%3Fone.db?mode=rwc",
+        fixture.path().display()
+    );
+    let decoded = fixture.path().join("store?one.db");
+    let literal = fixture.path().join("store%3Fone.db");
+    assert!(!decoded.exists() && !literal.exists());
+
+    let repo = SqlRepository::connect(&encoded_url)
+        .await
+        .expect("connect with encoded filename failed");
+    repo.migrate().await.expect("migrate failed");
+    assert!(
+        decoded.exists(),
+        "mutating connect must create the decoded `store?one.db`"
+    );
+    assert!(
+        !literal.exists(),
+        "mutating connect must not leave a literal `store%3Fone.db` behind"
+    );
+    repo.create_realm(
+        &TenantId::from("tenant-encoded"),
+        &RealmId::from("realm-encoded"),
+        "https://encoded.example.com",
+        None,
+    )
+    .await
+    .expect("seed realm failed");
+    repo.close().await;
+
+    let read_only = AnyRepository::connect_read_only(&encoded_url)
+        .await
+        .expect("read-only connect with encoded filename failed");
+    assert_eq!(
+        read_only
+            .get_realm_issuer(&RealmId::from("realm-encoded"))
+            .await
+            .expect("read realm failed"),
+        Some("https://encoded.example.com".to_string())
+    );
+}
+
+#[tokio::test]
+async fn read_only_connect_matches_driver_on_percent_encoded_names() {
+    // With `store?one.db` present, the encoded URL opens read-only. A stray
+    // literal `store%3Fone.db` alone must not satisfy the existence check,
+    // since the driver would open the decoded name instead.
+    use qid_storage::AnyRepository;
+    let fixture = tempfile::Builder::new()
+        .prefix("qid_encoded_exists_")
+        .tempdir()
+        .expect("create encoded-exists fixture dir");
+    let encoded_url = format!(
+        "sqlite:{}/store%3Fone.db?mode=rwc",
+        fixture.path().display()
+    );
+    let decoded = fixture.path().join("store?one.db");
+    let literal = fixture.path().join("store%3Fone.db");
+
+    std::fs::write(&literal, b"stray literal file").expect("write stray file");
+    assert!(
+        !decoded.exists(),
+        "fixture must start without the decoded file"
+    );
+    let err = match AnyRepository::connect_read_only(&encoded_url).await {
+        Ok(_) => panic!("stray literal file must not satisfy the existence check"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("store?one.db"),
+        "error must name the decoded file: {err}"
+    );
+    std::fs::remove_file(&literal).expect("remove stray file");
+
+    // Seed a minimal valid store through the mutating connect so the dry-run
+    // open below has a deployed schema to read.
+    let seeded = SqlRepository::connect(&encoded_url)
+        .await
+        .expect("seed connect failed");
+    seeded.migrate().await.expect("seed migrate failed");
+    seeded.close().await;
+    assert!(
+        !literal.exists(),
+        "seeding must not recreate the stray literal file"
+    );
+    AnyRepository::connect_read_only(&encoded_url)
+        .await
+        .expect("read-only connect with decoded file present failed");
+}

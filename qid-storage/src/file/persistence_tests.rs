@@ -2458,6 +2458,41 @@ async fn stage_marker_sweep_preserves_unattributed_pattern_files() {
 }
 
 #[tokio::test]
+async fn stage_marker_upgrade_survives_exhausted_attempt_names() {
+    // Reviewer seq 906: with attempts 0..100 for this pid already occupied
+    // by preserved (empty) temps, the upgrade must start past the maximum
+    // existing attempt instead of failing — and preserve every file.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("exhaust-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    std::fs::write(&owner_path, &basename).unwrap();
+    let pid = std::process::id();
+    let mut planted = Vec::new();
+    for attempt in 0..100u32 {
+        let path = stage_dir.join(format!("owner.upgrade-{pid}-{attempt}.tmp"));
+        std::fs::write(&path, b"").unwrap();
+        planted.push(path);
+    }
+    repo.create_token_family(&family("exhaust-next", "h2", None))
+        .await
+        .unwrap();
+    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+    assert_eq!(
+        std::fs::read(&owner_path).unwrap(),
+        versioned.as_bytes(),
+        "save must upgrade the marker past the occupied attempt names"
+    );
+    assert!(
+        planted.iter().all(|path| path.exists()),
+        "preserved incomplete temps must survive the upgrade"
+    );
+}
+
+#[tokio::test]
 async fn stage_owner_marker_leaves_foreign_marker_untouched() {
     // Seq 880 protection: a marker naming another store (or garbage) is
     // never overwritten by a save, and unattributable residue still refuses

@@ -4813,9 +4813,11 @@ name = "qidd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "axum-server",
  "base64 0.22.1",
+ "ciborium",
  "clap",
  "hex",
  "hmac 0.12.1",
@@ -4830,6 +4832,7 @@ dependencies = [
  "qid-federation",
  "qid-http",
  "qid-iga",
+ "qid-mfa",
  "qid-network",
  "qid-oauth",
  "qid-observability",
@@ -4847,6 +4850,7 @@ dependencies = [
  "qid-worker",
  "rand 0.8.8",
  "rcgen",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "serde",

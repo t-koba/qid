@@ -47,6 +47,18 @@ pub const PERSON_TOKEN_INTERACTION_PATH: &str = "/person-token/interaction";
 /// session cookie issuance is identical to the JSON password API, then
 /// `303` redirects to the validated same-host `return_to`.
 pub const PERSON_TOKEN_FORM_SIGNIN_PATH: &str = "/person-token/interaction/signin";
+/// No-JS push-completion form endpoint (never CSRF-exempt).
+///
+/// Plain `application/x-www-form-urlencoded` `{challenge_id, user_id,
+/// return_to}` posting to the Person Server host. It resumes the
+/// password-push challenge the sign-in form started (same
+/// `qid_session::push` cores as the JSON `push/complete` API), completing
+/// the host-only session cookie issuance identically and `303` redirecting
+/// to the validated same-host `return_to` once the device has approved.
+/// The challenge identifier travels only in the form body (never the URL);
+/// the server-issued binding travels only in the `HttpOnly` push cookie,
+/// so a challenge cannot be swapped across users or browsers.
+pub const PERSON_TOKEN_FORM_PUSH_PATH: &str = "/person-token/interaction/signin/push";
 /// No-JS consent decision form endpoint (never CSRF-exempt).
 ///
 /// Plain `application/x-www-form-urlencoded` `{code, decision}` posting to
@@ -91,6 +103,10 @@ pub fn routes<R: qid_storage::prelude::Repository>() -> Router<Arc<SharedState<R
         .route(
             PERSON_TOKEN_FORM_SIGNIN_PATH,
             axum::routing::post(post_person_token_interaction_signin::<R>),
+        )
+        .route(
+            PERSON_TOKEN_FORM_PUSH_PATH,
+            axum::routing::post(post_person_token_interaction_push::<R>),
         )
         .route(
             PERSON_TOKEN_FORM_DECIDE_PATH,
@@ -1685,6 +1701,56 @@ fn signin_page(form_action: &str, return_to: &str, error: Option<&str>) -> Strin
     )
 }
 
+/// Push-approval pending page for no-JS browsers (Person Server host only).
+///
+/// Rendered as the `202` body of the form sign-in when the password is
+/// valid but a push device is enrolled, and re-rendered by the
+/// push-completion form while the device has not approved yet. It shows the
+/// display-only transaction number the device delivery also carries so the
+/// holder can match the login on the device, plus the expiry, and a plain
+/// `POST` completion form. The challenge identifier travels only as hidden
+/// form fields in the body (never the URL); the server-issued binding
+/// travels only in the `HttpOnly` push cookie set with this page, so the
+/// completion request binds the same browser, user, and challenge the JSON
+/// `push/complete` API binds via its `{user_id, challenge_id}` body plus
+/// binding cookie. No `<script>` is emitted, so the page works under
+/// `script-src 'none'`.
+fn push_pending_page(
+    return_to: &str,
+    challenge_id: &str,
+    user_id: &str,
+    transaction_number: &str,
+    expires_at: u64,
+    status: Option<&str>,
+) -> String {
+    let status = status
+        .map(|message| format!("<p>{}</p>", html_escape(message)))
+        .unwrap_or_default();
+    format!(
+        r#"<!doctype html><html><body><h1>Approve sign-in on your device</h1><p>A push approval was sent to your device. Transaction number <b>{}</b> expires at {}.</p>{}<form method="post" action="{}"><input type="hidden" name="challenge_id" value="{}"/><input type="hidden" name="user_id" value="{}"/><input type="hidden" name="return_to" value="{}"/><button>I have approved</button></form></body></html>"#,
+        html_escape(transaction_number),
+        expires_at,
+        status,
+        html_escape(PERSON_TOKEN_FORM_PUSH_PATH),
+        html_escape(challenge_id),
+        html_escape(user_id),
+        html_escape(return_to),
+    )
+}
+
+/// Terminal push page without a completion form (expired, denied, or
+/// already used): same no-JS envelope as [`push_pending_page`] so holders
+/// see why no session was created, still with no session cookie and no
+/// script. The holder signs in again to start a fresh challenge.
+fn push_terminal_page(transaction_number: &str, expires_at: u64, status: &str) -> String {
+    format!(
+        r#"<!doctype html><html><body><h1>Push approval</h1><p>Transaction number <b>{}</b> expires at {}.</p><p>{}</p><p>Sign in again to start a new approval.</p></body></html>"#,
+        html_escape(transaction_number),
+        expires_at,
+        html_escape(status),
+    )
+}
+
 /// Consent page for the bound user: the same fields the JSON lookup returns
 /// (agent, resource, interaction id, expiry) with plain approve/deny forms
 /// (no JavaScript) posting to the form decide endpoint. After the decision
@@ -2112,10 +2178,13 @@ where
             return render_failure(status, message);
         }
     };
-    // A password login that still needs a push approval cannot finish here;
-    // surface it as a generic sign-in message at the password API's `202`
-    // status rather than creating a session without the second factor.
-    match qid_session::auth::push_factor_satisfied(
+    // A password login that still needs a push approval cannot finish
+    // here. Mirror the JSON password API push branch (`push::start`):
+    // start a challenge with the same `qid_session::push` cores
+    // (`prepare` + `send`), bind it to this browser with the same
+    // `HttpOnly` push cookie, and render a no-JS approval-pending page
+    // instead of a session.
+    let needs_push = match qid_session::auth::push_factor_satisfied(
         state.repo.as_ref(),
         &realm.id.clone().into(),
         &auth_result.user.id,
@@ -2123,19 +2192,93 @@ where
     )
     .await
     {
-        Ok(false) => {
-            return render_failure(
-                StatusCode::ACCEPTED,
-                "Additional approval is required to finish sign-in.",
-            );
-        }
-        Ok(true) => {}
+        Ok(needs) => !needs,
         Err(_) => {
             return html_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 html_error_page("server_error", None),
             );
         }
+    };
+    if needs_push {
+        // Same fail-closed cookie guard as the JSON `push::start`: the
+        // push binding must never collide with a browser-session name.
+        if state
+            .plan
+            .realms
+            .iter()
+            .any(|r| r.browser_session.cookie_name == qid_session::push::PASSWORD_PUSH_COOKIE)
+        {
+            return html_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                html_error_page("server_error", None),
+            );
+        }
+        let binding = qid_session::push::secret();
+        let pending = match qid_session::push::prepare(
+            &state,
+            &realm.id,
+            &auth_result.user.id,
+            qid_session::push::password_push_verifier(&binding),
+        )
+        .await
+        {
+            Ok(pending) => pending,
+            Err(error) => {
+                // Mirror the password API surface generically: provider or
+                // quota failures must not enumerate enrollment or delivery
+                // state beyond the existing generic sign-in message.
+                if error.status_code() >= 500 {
+                    return html_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        html_error_page("server_error", None),
+                    );
+                }
+                return render_failure(StatusCode::UNAUTHORIZED, "Sign-in failed.");
+            }
+        };
+        let challenge = match pending.send(&state).await {
+            Ok(challenge) => challenge,
+            Err(error) => {
+                if error.status_code() >= 500 {
+                    return html_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        html_error_page("server_error", None),
+                    );
+                }
+                return render_failure(StatusCode::UNAUTHORIZED, "Sign-in failed.");
+            }
+        };
+        let ttl = challenge.expires_at.saturating_sub(challenge.created_at);
+        let cookie = match HeaderValue::from_str(&format!(
+            "{}={}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={}",
+            qid_session::push::PASSWORD_PUSH_COOKIE,
+            binding,
+            ttl
+        )) {
+            Ok(cookie) => cookie,
+            Err(_) => {
+                return html_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    html_error_page("server_error", None),
+                );
+            }
+        };
+        let page = push_pending_page(
+            &target,
+            &challenge.id,
+            &challenge.user_id,
+            &qid_session::push::transaction_number(&challenge),
+            challenge.expires_at,
+            Some("Approve on your device, then press the button below."),
+        );
+        let mut headers_out = no_store_headers();
+        headers_out.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        headers_out.insert(header::SET_COOKIE, cookie);
+        return (StatusCode::ACCEPTED, headers_out, page).into_response();
     }
     let established = match qid_session::api::password::establish_session(
         &state,
@@ -2157,6 +2300,210 @@ where
     let mut headers_out = no_store_headers();
     if let Some(cookie) = set_cookie {
         headers_out.insert(header::SET_COOKIE, cookie);
+    }
+    let location = HeaderValue::from_str(&target)
+        .unwrap_or_else(|_| HeaderValue::from_static(PERSON_TOKEN_INTERACTION_PATH));
+    headers_out.insert(header::LOCATION, location);
+    (StatusCode::SEE_OTHER, headers_out).into_response()
+}
+
+/// No-JS push-completion form endpoint: plain `POST` with form-encoded
+/// `{challenge_id, user_id, return_to}` plus the `HttpOnly` push binding
+/// cookie the sign-in form set.
+///
+/// It resumes the challenge the sign-in form started through the same
+/// `qid_session::push` cores as the JSON `push/complete` API
+/// (`complete_password`) and the same `establish_session` cookie issuance
+/// as every password login, under the same session and CSRF checks as
+/// every other browser-cookie route (same-origin form POSTs pass through
+/// the Origin/Referer layer unchanged). When the device has approved, it
+/// sets the host-only session cookie, clears the push binding cookie, and
+/// `303` redirects to the validated same-host `return_to`. While the
+/// device has not approved yet it re-renders the approval-pending page
+/// with a status line at `202` and no session cookie; expired, denied, or
+/// already-used challenges render the terminal page (no completion form,
+/// no session cookie). Failures that cannot name a holder-bound challenge
+/// (missing/invalid binding, unknown challenge, realm or user mismatch)
+/// answer the generic `401` HTML error, exactly as the JSON API answers
+/// `401 invalid` without distinguishing them. Credentials never appear in
+/// the URL: the challenge identifier travels only in the form body.
+/// Challenge binding equivalence with the JSON API: the JSON body carries
+/// `{user_id, challenge_id}` and the binding cookie carries the
+/// server-issued secret whose verifier is stored in the challenge; the
+/// form carries the identical `{user_id, challenge_id}` as server-issued
+/// hidden fields shown only to the credential holder plus the identical
+/// cookie. Swapping either hidden field or the cookie fails the atomic
+/// `redeem_push_login` browser-binding, owner, expiry, decision, and
+/// one-use checks, just as swapping the JSON fields or cookie does.
+async fn post_person_token_interaction_push<R>(
+    State(state): State<Arc<SharedState<R>>>,
+    headers: HeaderMap,
+    Form(fields): Form<HashMap<String, String>>,
+) -> Response
+where
+    R: qid_storage::prelude::Repository,
+{
+    use qid_core::models::PushDecision;
+
+    let Some((realm, _issuer, realm_id)) = person_token_scope(&state, &headers) else {
+        return problem(StatusCode::NOT_FOUND, "not_found", None);
+    };
+    let target = fields
+        .get("return_to")
+        .filter(|candidate| is_safe_return_path(candidate))
+        .cloned()
+        .unwrap_or_else(|| PERSON_TOKEN_INTERACTION_PATH.to_owned());
+    let unauthorized = || {
+        html_response(
+            StatusCode::UNAUTHORIZED,
+            html_error_page("unauthorized", None),
+        )
+    };
+    let server_error = || {
+        html_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            html_error_page("server_error", None),
+        )
+    };
+    let (challenge_id, user_id) = match (fields.get("challenge_id"), fields.get("user_id")) {
+        (Some(challenge_id), Some(user_id)) if !challenge_id.is_empty() && !user_id.is_empty() => {
+            (challenge_id.clone(), user_id.clone())
+        }
+        _ => {
+            return html_response(
+                StatusCode::BAD_REQUEST,
+                html_error_page("invalid_request", None),
+            );
+        }
+    };
+    // Same fail-closed cookie guard as the JSON push completion.
+    if state
+        .plan
+        .realms
+        .iter()
+        .any(|r| r.browser_session.cookie_name == qid_session::push::PASSWORD_PUSH_COOKIE)
+    {
+        return server_error();
+    }
+    let binding = qid_http::extract_cookie(&headers, qid_session::push::PASSWORD_PUSH_COOKIE)
+        .filter(|value| qid_session::push::valid_binding_format(value));
+    let Some(binding) = binding else {
+        return unauthorized();
+    };
+    let challenge = match state
+        .repo
+        .get_push_login(&realm_id, &user_id, &challenge_id)
+        .await
+    {
+        Ok(Some(challenge)) => challenge,
+        Ok(None) => return unauthorized(),
+        Err(_) => return server_error(),
+    };
+    // The storage key already scopes by realm and user, but the loaded
+    // record must still name this realm and user: a swapped hidden field
+    // must not complete another user's challenge.
+    if challenge.realm_id != realm.id || challenge.user_id != user_id {
+        return unauthorized();
+    }
+    let verifier = qid_session::push::password_push_verifier(&binding);
+    if !qid_core::util::constant_time_eq(
+        verifier.as_bytes(),
+        challenge.browser_binding_verifier.as_bytes(),
+    ) {
+        return unauthorized();
+    }
+    let transaction = qid_session::push::transaction_number(&challenge);
+    let now = qid_core::util::now_seconds();
+    if challenge.consumed_at.is_some() {
+        return html_response(
+            StatusCode::GONE,
+            push_terminal_page(
+                &transaction,
+                challenge.expires_at,
+                "This approval has already been used.",
+            ),
+        );
+    }
+    if now >= challenge.expires_at {
+        return html_response(
+            StatusCode::GONE,
+            push_terminal_page(
+                &transaction,
+                challenge.expires_at,
+                "This approval has expired.",
+            ),
+        );
+    }
+    if challenge.decision == Some(PushDecision::Deny) {
+        return html_response(
+            StatusCode::FORBIDDEN,
+            push_terminal_page(
+                &transaction,
+                challenge.expires_at,
+                "The sign-in was denied on your device.",
+            ),
+        );
+    }
+    if challenge.decision != Some(PushDecision::Approve) {
+        // Still pending (no decision yet): no session cookie, keep the
+        // push binding cookie the browser already holds.
+        return html_response(
+            StatusCode::ACCEPTED,
+            push_pending_page(
+                &target,
+                &challenge.id,
+                &challenge.user_id,
+                &transaction,
+                challenge.expires_at,
+                Some(
+                    "Still waiting for your approval. Approve on your device, then press the button again.",
+                ),
+            ),
+        );
+    }
+    // Approved: the same atomic redeem as the JSON API (owner, expiry,
+    // decision, browser binding, and one-use checked in storage). Only
+    // this server-issued challenge plus atomic device approval may
+    // produce pwd+push AMR.
+    let auth_result =
+        match qid_session::push::complete_password(&state, &challenge, &verifier).await {
+            Ok(auth_result) => auth_result,
+            Err(error) => {
+                if error.status_code() >= 500 {
+                    return server_error();
+                }
+                return html_response(
+                    StatusCode::GONE,
+                    push_terminal_page(
+                        &transaction,
+                        challenge.expires_at,
+                        "This approval is no longer valid.",
+                    ),
+                );
+            }
+        };
+    let established = match qid_session::api::password::establish_session(
+        &state,
+        &realm.id,
+        &headers,
+        auth_result,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => return server_error(),
+    };
+    let set_cookie = established.headers().get(header::SET_COOKIE).cloned();
+    let mut headers_out = no_store_headers();
+    if let Some(cookie) = set_cookie {
+        headers_out.insert(header::SET_COOKIE, cookie);
+    }
+    // Clear the one-use push binding, mirroring the JSON completion.
+    if let Ok(clear) = HeaderValue::from_str(&format!(
+        "{}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0",
+        qid_session::push::PASSWORD_PUSH_COOKIE
+    )) {
+        headers_out.append(header::SET_COOKIE, clear);
     }
     let location = HeaderValue::from_str(&target)
         .unwrap_or_else(|_| HeaderValue::from_static(PERSON_TOKEN_INTERACTION_PATH));

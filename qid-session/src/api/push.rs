@@ -5,8 +5,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use qid_core::{error::QidResult, state::SharedState, util::sha256_hex, web::JsonObject};
+use qid_core::{error::QidResult, state::SharedState, web::JsonObject};
 use qid_storage::prelude::*;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -16,7 +15,7 @@ use crate::{
     push::{self as factor, invalid},
 };
 
-const COOKIE: &str = "__Host-qid-password-push";
+const COOKIE: &str = factor::PASSWORD_PUSH_COOKIE;
 
 pub(super) fn protected(mut response: Response) -> Response {
     response
@@ -28,9 +27,10 @@ pub(super) fn protected(mut response: Response) -> Response {
     response
 }
 
-// Separate from OIDC's browser verifier even if a cookie is manually substituted.
+// Single verifier owner is `qid_session::push::password_push_verifier` (separate
+// from OIDC's browser verifier even if a cookie is manually substituted).
 fn verifier(binding: &str) -> String {
-    sha256_hex(format!("qid:session:password-push:v1:{binding}").as_bytes())
+    factor::password_push_verifier(binding)
 }
 
 fn check_cookie<R: Repository>(state: &SharedState<R>) -> QidResult<()> {
@@ -115,7 +115,7 @@ async fn finish<R: Repository>(
     check_cookie(state)?;
     factor::available(state, realm)?;
     let binding = super::extract_cookie(headers, COOKIE)
-        .filter(|v| v.len() == 43 && URL_SAFE_NO_PAD.decode(v).is_ok_and(|b| b.len() == 32))
+        .filter(|v| factor::valid_binding_format(v))
         .ok_or_else(invalid)?;
     let challenge = state
         .repo
@@ -128,9 +128,10 @@ async fn finish<R: Repository>(
     let mut response = super::password::establish_session(state, realm, headers, auth).await?;
     response.headers_mut().append(
         header::SET_COOKIE,
-        HeaderValue::from_static(
-            "__Host-qid-password-push=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0",
-        ),
+        HeaderValue::from_str(&format!(
+            "{COOKIE}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"
+        ))
+        .map_err(|_| invalid())?,
     );
     Ok(response)
 }
@@ -160,7 +161,7 @@ async fn resend_bound<R: Repository>(
 ) -> QidResult<qid_core::models::PushLoginChallenge> {
     check_cookie(state)?;
     let binding = super::extract_cookie(headers, COOKIE)
-        .filter(|v| v.len() == 43 && URL_SAFE_NO_PAD.decode(v).is_ok_and(|b| b.len() == 32))
+        .filter(|v| factor::valid_binding_format(v))
         .ok_or_else(invalid)?;
     factor::resend(
         state,

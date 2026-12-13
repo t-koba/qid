@@ -17,7 +17,28 @@ pub(crate) fn invalid() -> QidError {
         message: "push authentication is not available".into(),
     }
 }
-pub(crate) fn secret() -> String {
+/// Host-only binding cookie shared by the JSON password-push API and the
+/// Person Server no-JS push completion form. The value is a server-issued
+/// random binding held in an `HttpOnly; Secure; SameSite=Strict` cookie;
+/// the challenge stores only its verifier, so the cookie alone authorizes
+/// nothing without the matching challenge record.
+pub const PASSWORD_PUSH_COOKIE: &str = "__Host-qid-password-push";
+/// Browser-binding verifier for password push.
+///
+/// Every password-push caller (JSON `push::start` and the Person Server
+/// no-JS form) must derive the stored verifier through this one function
+/// from the server-issued binding; verifiers are never accepted from the
+/// client. Separate from the OIDC push domain even if a cookie is
+/// manually substituted.
+pub fn password_push_verifier(binding: &str) -> String {
+    sha256_hex(format!("qid:session:password-push:v1:{binding}").as_bytes())
+}
+/// Whether a presented binding has the shape `secret()` emits: 32 random
+/// bytes as 43 unpadded base64url characters.
+pub fn valid_binding_format(binding: &str) -> bool {
+    binding.len() == 43 && URL_SAFE_NO_PAD.decode(binding).is_ok_and(|b| b.len() == 32)
+}
+pub fn secret() -> String {
     let mut bytes = [0; 32];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)

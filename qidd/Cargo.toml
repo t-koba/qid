@@ -69,9 +69,13 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 qid-core = { workspace = true, features = ["test-utils"] }
+async-trait = { workspace = true }
+ciborium = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
 md-5 = "0.10"
+qid-mfa = { workspace = true }
+ring = "0.17"
 tempfile = { workspace = true }
 tokio = { workspace = true }
 

@@ -68,6 +68,7 @@ tracing = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+qid-core = { workspace = true, features = ["test-utils"] }
 hex = { workspace = true }
 hmac = { workspace = true }
 md-5 = "0.10"

@@ -1550,6 +1550,138 @@ where
         .into_response()
 }
 
+// ---------------------------------------------------------------------------
+// Browser consent pages (step 5b user interaction on the Person Server host).
+//
+// A real browser redirected to the Person Server host has no session there:
+// the session cookie is host-only, so a main-host session never crosses
+// over. The pages below close that gap without a parallel login stack. The
+// single Axum router already serves every host (Person Server scope is the
+// per-handler `realm_for_host` match), so the existing password API is
+// reachable on the Person Server host as-is; the sign-in page just calls it
+// there and navigates back. CSRF needs no token: like every other
+// browser-cookie route, the interaction paths stay under the Origin/Referer
+// same-origin CSRF layer, and the pages decide through `fetch` with
+// same-origin credentials and JSON bodies (the device verification page
+// precedent), leaving the JSON decide contract untouched.
+// ---------------------------------------------------------------------------
+
+/// Whether the client prefers the browser pages: any `Accept` entry naming
+/// `text/html`. API clients send no such entry and keep the JSON contract.
+fn wants_html(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| value.to_ascii_lowercase().contains("text/html"))
+}
+
+/// Same-host relative return targets only: reject absolute URLs,
+/// protocol-relative URLs, and anything that could escape the host or break
+/// out of the page. There is no existing `return_to` semantic to reuse (the
+/// password API takes `{email, password}` only), so this check is the whole
+/// rule: safe targets navigate, anything else falls back.
+fn is_safe_return_path(target: &str) -> bool {
+    if target.is_empty() || !target.starts_with('/') || target.starts_with("//") {
+        return false;
+    }
+    if target.contains(['\\', '"', '\'', '<', '>', ':', ' ', '\t']) {
+        return false;
+    }
+    !target.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+}
+
+/// Post-login target for the browser pages: the validated `return_to` query
+/// value, else the interaction URL for the presented `code` (or the bare
+/// interaction path when no code was given). Always a relative path.
+fn interaction_return_target(query: &HashMap<String, String>) -> String {
+    if let Some(candidate) = query.get("return_to")
+        && is_safe_return_path(candidate)
+    {
+        return candidate.clone();
+    }
+    match query.get("code") {
+        Some(code) => format!(
+            "{PERSON_TOKEN_INTERACTION_PATH}?code={}",
+            urlencoding::encode(code)
+        ),
+        None => PERSON_TOKEN_INTERACTION_PATH.to_owned(),
+    }
+}
+
+/// HTML envelope for the browser pages: `text/html` with `no-store`, like
+/// the JSON consent responses.
+fn html_response(status: StatusCode, page: String) -> Response {
+    let mut headers = no_store_headers();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    (status, headers, page).into_response()
+}
+
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Generic error page mirroring the JSON problem body: the machine `error`
+/// and optional human `detail`, nothing else.
+fn html_error_page(error: &str, detail: Option<&str>) -> String {
+    let detail = detail
+        .map(|detail| format!("<p>{}</p>", html_escape(detail)))
+        .unwrap_or_default();
+    format!(
+        "<!doctype html><html><body><h1>Person-token request</h1><p>{}</p>{detail}</body></html>",
+        html_escape(error),
+    )
+}
+
+/// Sign-in page for browsers without a session on this host. It signs in
+/// through the existing password API on this same host (whose `Set-Cookie`
+/// stays host-only: no `Domain` is ever set), then navigates back to the
+/// server-validated relative return target. No interaction details are
+/// embedded: validity is checked only after login.
+fn signin_page(login_path: &str, return_to: &str) -> String {
+    // JSON supplies JavaScript string escaping; escaping '<' also prevents an
+    // embedded value from closing the HTML script element.
+    let login = serde_json::json!({"path": login_path, "return_to": return_to})
+        .to_string()
+        .replace('<', "\\u003c");
+    format!(
+        "<!doctype html><html><body><h1>Sign in to continue</h1><p>This person-token request needs a signed-in user on this host. Sign in below; you will return to your request afterwards.</p><form id=\"signin\"><label>Email <input name=\"email\" type=\"email\" autocomplete=\"username\"/></label> <label>Password <input name=\"password\" type=\"password\" autocomplete=\"current-password\"/></label> <button>Sign in</button></form> <span id=\"result\"></span><script>const login={login};const form=document.getElementById(\"signin\"),result=document.getElementById(\"result\");form.addEventListener(\"submit\",async(e)=>{{e.preventDefault();const data=new FormData(form);const r=await fetch(login.path,{{method:\"POST\",headers:{{\"Content-Type\":\"application/json\"}},body:JSON.stringify({{email:String(data.get(\"email\")??\"\"),password:String(data.get(\"password\")??\"\")}}),credentials:\"same-origin\"}});if(r.ok){{window.location.href=login.return_to;}}else{{result.textContent=\"Sign-in failed: \"+r.status;}}}});</script></body></html>",
+    )
+}
+
+/// Consent page for the bound user: the same fields the JSON lookup returns
+/// (agent, resource, interaction id, expiry) with approve/deny controls that
+/// decide through the existing JSON endpoint. After the decision the page
+/// says how the token reaches the agent: the agent polls
+/// `GET /person-token/pending/:id` and then calls `POST /person-token` to be
+/// issued the token. The browser itself never receives a token.
+fn consent_page(
+    agent_id: &str,
+    resource: &str,
+    interaction_id: &str,
+    code: &str,
+    expires_at: u64,
+) -> String {
+    let pending_path = format!("/person-token/pending/{interaction_id}");
+    let request = serde_json::json!({"path": PERSON_TOKEN_INTERACTION_PATH, "code": code, "pending": pending_path})
+        .to_string()
+        .replace('<', "\\u003c");
+    format!(
+        "<!doctype html><html><body><h1>Approve person-token access?</h1><p>Agent <b>{}</b> requests access to resource <b>{}</b>.</p><p>Interaction <b>{}</b> expires at {}.</p><button id=\"approve\">Approve</button> <button id=\"deny\">Deny</button> <span id=\"result\"></span><script>const request={request};async function decide(decision){{const r=await fetch(request.path,{{method:\"POST\",headers:{{\"Content-Type\":\"application/json\"}},body:JSON.stringify({{code:request.code,decision}}),credentials:\"same-origin\"}});const result=document.getElementById(\"result\");if(r.ok){{const approved=decision===\"approve\";result.textContent=approved?\"Approved. The agent polls GET \"+request.pending+\" and then calls POST /person-token to receive its token.\":\"Denied. The agent sees the denial when it polls GET \"+request.pending+\".\";}}else{{result.textContent=\"Decision failed: \"+r.status;}}}}document.getElementById(\"approve\").onclick=()=>decide(\"approve\");document.getElementById(\"deny\").onclick=()=>decide(\"deny\");</script></body></html>",
+        html_escape(agent_id),
+        html_escape(resource),
+        html_escape(interaction_id),
+        expires_at,
+    )
+}
+
 /// Browser-session interaction lookup by user code.
 ///
 /// Requires an active same-realm session first (401 otherwise). The `code`
@@ -1557,6 +1689,12 @@ where
 /// else is `410 invalid_code`, as are unknown codes, codes bound to another
 /// user, and non-pending interactions. A pending interaction past its expiry
 /// is `408 expired`.
+///
+/// Browsers asking for HTML (`Accept: text/html`) get pages instead of JSON:
+/// without a session, a sign-in page that logs in on this same host through
+/// the existing password API and returns to the interaction; with a session,
+/// a consent page with approve/deny controls posting to the same decide
+/// endpoint. The JSON contract is unchanged for other clients.
 async fn get_person_token_interaction<R>(
     State(state): State<Arc<SharedState<R>>>,
     headers: HeaderMap,
@@ -1568,12 +1706,40 @@ where
     let Some((realm, issuer, realm_id)) = person_token_scope(&state, &headers) else {
         return problem(StatusCode::NOT_FOUND, "not_found", None);
     };
+    let html = wants_html(&headers);
     let session = match active_session(&state, &headers, &realm).await {
         Ok(session) => session,
-        Err(response) => return response,
+        Err(response) => {
+            if !html {
+                return response;
+            }
+            // No interaction lookup without a session: the sign-in page
+            // carries no agent, resource, or validity details.
+            let login_path = state.paths.auth_password.replace(":realm", &realm.id);
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                signin_page(&login_path, &interaction_return_target(&query)),
+            );
+        }
     };
     let now = qid_core::util::now_seconds();
-    let invalid_code = || problem(StatusCode::GONE, "invalid_code", None);
+    let invalid_code = || {
+        if html {
+            html_response(StatusCode::GONE, html_error_page("invalid_code", None))
+        } else {
+            problem(StatusCode::GONE, "invalid_code", None)
+        }
+    };
+    let server_error = || {
+        if html {
+            html_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                html_error_page("server_error", None),
+            )
+        } else {
+            problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None)
+        }
+    };
     let Some(code_raw) = query.get("code") else {
         return invalid_code();
     };
@@ -1591,7 +1757,7 @@ where
     {
         Ok(Some(interaction)) => interaction,
         Ok(None) => return invalid_code(),
-        Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None),
+        Err(_) => return server_error(),
     };
     if interaction.user_id != session.user_id {
         return invalid_code();
@@ -1600,10 +1766,28 @@ where
         return invalid_code();
     }
     if now >= interaction.expires_at {
+        if html {
+            return html_response(
+                StatusCode::REQUEST_TIMEOUT,
+                html_error_page("expired", Some("interaction expired")),
+            );
+        }
         return problem(
             StatusCode::REQUEST_TIMEOUT,
             "expired",
             Some("interaction expired"),
+        );
+    }
+    if html {
+        return html_response(
+            StatusCode::OK,
+            consent_page(
+                &interaction.agent_id,
+                &interaction.resource,
+                &interaction.id,
+                code_raw,
+                interaction.expires_at,
+            ),
         );
     }
     (

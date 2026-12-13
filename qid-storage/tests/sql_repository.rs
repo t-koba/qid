@@ -5627,6 +5627,13 @@ async fn mutating_connect_honors_non_creating_sqlite_modes() {
             "mode={mode} must not create the store file"
         );
     }
+    // Percent-encoded modes must not bypass the guard (reviewer seq 897):
+    // SQLite decodes %72 to 'r', so mode=%72w is rw and requires an
+    // existing database.
+    let encoded = format!("sqlite:{}?mode=%72w", missing.display());
+    let result = qid_storage::SqlRepository::connect(&encoded).await;
+    assert!(result.is_err(), "mode=%72w on a missing store must fail");
+    assert!(!missing.exists(), "encoded rw must not create the file");
     // mode=memory connects (in-memory) and leaves no disk file behind.
     let memory_path = dir.path().join("memory.db");
     let url = format!("sqlite:{}?mode=memory", memory_path.display());

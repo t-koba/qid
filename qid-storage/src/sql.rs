@@ -444,11 +444,33 @@ async fn load_applied_migrations(
 }
 
 /// SQLite `mode` query parameter (`ro`/`rw`/`rwc`/`memory`), if present.
+/// Keys and values are percent-decoded before comparison (reviewer
+/// seq 897): SQLite decodes them too, so `mode=%72w` must not bypass the
+/// non-creating-mode guard.
 fn sqlite_url_mode(url: &str) -> Option<String> {
+    fn percent_decode(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(byte) = u8::from_str_radix(hex, 16)
+            {
+                out.push(byte);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
     let query = url.split_once('?').map(|(_, query)| query)?;
     query.split('&').find_map(|pair| {
         let (key, value) = pair.split_once('=')?;
-        (key == "mode").then(|| value.trim().to_lowercase())
+        (percent_decode(key).trim() == "mode").then(|| percent_decode(value).trim().to_lowercase())
     })
 }
 

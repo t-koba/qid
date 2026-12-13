@@ -1855,6 +1855,13 @@ async fn abandoned_stage_file_is_removed_on_open_without_publish() {
     let stage_dir = file.0.with_added_extension("stage");
     let stage_file = stage_dir.join("current.tmp");
     std::fs::create_dir_all(&stage_dir).unwrap();
+    // Attributable residue: the versioned marker for this store (the same
+    // content the writer records), so recovery may reclaim the slot.
+    std::fs::write(
+        stage_dir.join("owner"),
+        stage_owner_marker_content(file.0.file_name().unwrap()),
+    )
+    .unwrap();
     std::fs::write(&stage_file, b"garbage-not-json").unwrap();
     // Legacy `<store>.tmp` residue and unrelated unlocked files are unproven:
     // left untouched, never read or published.
@@ -2085,22 +2092,39 @@ async fn store_path_inside_stage_namespace_is_refused() {
         "refused stage-namespace open must preserve the file before any writes"
     );
 
-    // A still opens and reads its own committed record. The planted bytes are
-    // unattributable (no `owner` marker names A), so recovery must preserve
-    // them aside instead of deleting.
+    // Opening A with unattributable bytes at the stage slot must fail
+    // closed: the bytes may be a predecessor peer's committed store, and no
+    // marker calling this slot A exists to prove otherwise.
+    let error = FileRepository::new(path_a.to_str().unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&a_stage_file.display().to_string()),
+        "refusal must name the ambiguous stage file, got {error:?}"
+    );
+    assert!(
+        error.to_string().contains("move it aside"),
+        "refusal must instruct the operator to move the file aside, got {error:?}"
+    );
+    assert_eq!(
+        std::fs::read(&a_stage_file).unwrap(),
+        before,
+        "unattributable bytes must survive the refused open byte-for-byte"
+    );
+
+    // The operator moves the ambiguous file aside; the open then succeeds,
+    // the moved bytes stay intact, and further saves work.
+    let moved_aside = a_stage_dir.join("moved-aside.tmp");
+    std::fs::rename(&a_stage_file, &moved_aside).unwrap();
     let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
     assert_family(&repo_a, "a-kept", "h-a", Some(200)).await;
-    assert!(
-        !a_stage_file.exists(),
-        "unattributable stage must be renamed aside, not left in place"
-    );
-    let preserved = a_stage_dir.join("current.tmp.preserved");
     assert_eq!(
-        std::fs::read(&preserved).unwrap(),
+        std::fs::read(&moved_aside).unwrap(),
         seed_bytes,
-        "predecessor bytes must survive byte-for-byte under a preserved sibling"
+        "moved-aside bytes must survive byte-for-byte"
     );
-    // A still works: a further save succeeds without touching preserved bytes.
     repo_a
         .create_token_family(&family("a-next", "h-a2", None))
         .await
@@ -2108,18 +2132,18 @@ async fn store_path_inside_stage_namespace_is_refused() {
     assert_family(&repo_a, "a-next", "h-a2", None).await;
     assert!(!a_stage_file.exists());
     assert_eq!(
-        std::fs::read(&preserved).unwrap(),
+        std::fs::read(&moved_aside).unwrap(),
         seed_bytes,
-        "preserved predecessor bytes must survive a further save"
+        "moved-aside bytes must survive a further save"
     );
     drop(repo_a);
     let reopened_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
     assert_family(&reopened_a, "a-kept", "h-a", Some(200)).await;
     assert_family(&reopened_a, "a-next", "h-a2", None).await;
     assert_eq!(
-        std::fs::read(&preserved).unwrap(),
+        std::fs::read(&moved_aside).unwrap(),
         seed_bytes,
-        "preserved predecessor bytes must survive reopen"
+        "moved-aside bytes must survive reopen"
     );
     drop(reopened_a);
 
@@ -2156,6 +2180,89 @@ async fn store_path_inside_stage_namespace_is_refused() {
         .await
         .unwrap();
     assert_family(&repo_dot_reopen, "x-kept", "h-x", Some(200)).await;
+}
+
+#[tokio::test]
+async fn stage_recovery_rejects_bare_and_stale_owner_markers() {
+    // A bare-basename `owner` file predates any reservation of the stage
+    // namespace and never proves ownership; likewise a stale marker (a wrong
+    // version or another store's basename) must not attribute the slot. All
+    // such cases fail closed with the bytes surviving.
+    let dir = tempfile::tempdir().unwrap();
+    let path_a = dir.path().join("a.json");
+    {
+        let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
+        repo_a
+            .create_token_family(&family("a-kept", "h-a", Some(200)))
+            .await
+            .unwrap();
+    }
+    let seed_path = dir.path().join("seed.json");
+    {
+        let seed = FileRepository::new(seed_path.to_str().unwrap())
+            .await
+            .unwrap();
+        seed.create_token_family(&family("b-kept", "h-b", Some(200)))
+            .await
+            .unwrap();
+    }
+    let seed_bytes = std::fs::read(&seed_path).unwrap();
+    let a_stage_dir = path_a.with_added_extension("stage");
+    let a_stage_file = a_stage_dir.join("current.tmp");
+    let owner_path = a_stage_dir.join("owner");
+    let basename = path_a.file_name().unwrap().to_string_lossy().into_owned();
+    for (label, marker) in [
+        ("bare basename", basename.clone()),
+        (
+            "stale version",
+            format!("qid-file-store-stage-owner:v0\n{basename}\n"),
+        ),
+        (
+            "other store",
+            "qid-file-store-stage-owner:v1\nother.json\n".to_string(),
+        ),
+    ] {
+        std::fs::create_dir_all(&a_stage_dir).unwrap();
+        std::fs::write(&a_stage_file, &seed_bytes).unwrap();
+        std::fs::write(&owner_path, &marker).unwrap();
+        let error = FileRepository::new(path_a.to_str().unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&a_stage_file.display().to_string()),
+            "{label}: refusal must name the ambiguous stage file, got {error:?}"
+        );
+        assert!(
+            error.to_string().contains("move it aside"),
+            "{label}: refusal must instruct the operator to move the file aside, got {error:?}"
+        );
+        assert_eq!(
+            std::fs::read(&a_stage_file).unwrap(),
+            seed_bytes,
+            "{label}: unattributable bytes must survive byte-for-byte"
+        );
+        // Next case starts from a clean slot, as if the operator had moved
+        // the ambiguous file aside.
+        std::fs::remove_file(&a_stage_file).unwrap();
+        std::fs::remove_file(&owner_path).unwrap();
+    }
+
+    // With the versioned marker for this store, recovery reclaims the slot.
+    std::fs::create_dir_all(&a_stage_dir).unwrap();
+    std::fs::write(&a_stage_file, b"garbage-not-json").unwrap();
+    std::fs::write(
+        &owner_path,
+        stage_owner_marker_content(path_a.file_name().unwrap()),
+    )
+    .unwrap();
+    let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
+    assert_family(&repo_a, "a-kept", "h-a", Some(200)).await;
+    assert!(
+        !a_stage_file.exists(),
+        "attributable stage must be reclaimed on open"
+    );
 }
 
 #[cfg(unix)]
@@ -2222,24 +2329,48 @@ async fn store_path_symlink_into_stage_namespace_is_refused() {
         "symlink view must see the same preserved bytes"
     );
 
-    // A still opens and reads its own committed record. The planted bytes are
-    // unattributable, so recovery must preserve them aside instead of deleting.
+    // Opening A must fail closed: the planted bytes are unattributable, and
+    // preservation by rename could hand a peer's just-created sibling name
+    // to the replacing rename.
+    let error = FileRepository::new(path_a.to_str().unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&a_stage_file.display().to_string()),
+        "refusal must name the ambiguous stage file, got {error:?}"
+    );
+    assert!(
+        error.to_string().contains("move it aside"),
+        "refusal must instruct the operator to move the file aside, got {error:?}"
+    );
+    assert_eq!(
+        std::fs::read(&a_stage_file).unwrap(),
+        before,
+        "unattributable bytes must survive the refused open byte-for-byte"
+    );
+    assert_eq!(
+        std::fs::read(&alias_file).unwrap(),
+        before,
+        "symlink view must see the same surviving bytes"
+    );
+
+    // The operator moves the ambiguous file aside; the open then succeeds
+    // and the moved bytes stay intact while further saves work.
+    let moved_aside = a_stage_dir.join("moved-aside.tmp");
+    std::fs::rename(&a_stage_file, &moved_aside).unwrap();
     let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
     assert_family(&repo_a, "a-kept", "h-a", Some(200)).await;
-    assert!(
-        !a_stage_file.exists(),
-        "unattributable stage must be renamed aside, not left in place"
-    );
-    let preserved = a_stage_dir.join("current.tmp.preserved");
     assert_eq!(
-        std::fs::read(&preserved).unwrap(),
+        std::fs::read(&moved_aside).unwrap(),
         seed_bytes,
-        "predecessor bytes must survive byte-for-byte under a preserved sibling"
+        "moved-aside bytes must survive byte-for-byte"
     );
     assert_eq!(
-        std::fs::read(alias.join("current.tmp.preserved")).unwrap(),
+        std::fs::read(alias.join("moved-aside.tmp")).unwrap(),
         seed_bytes,
-        "symlink view must see the same preserved bytes"
+        "symlink view must see the same moved-aside bytes"
     );
     repo_a
         .create_token_family(&family("a-next", "h-a2", None))
@@ -2247,9 +2378,9 @@ async fn store_path_symlink_into_stage_namespace_is_refused() {
         .unwrap();
     assert_family(&repo_a, "a-next", "h-a2", None).await;
     assert_eq!(
-        std::fs::read(&preserved).unwrap(),
+        std::fs::read(&moved_aside).unwrap(),
         seed_bytes,
-        "preserved predecessor bytes must survive a further save"
+        "moved-aside bytes must survive a further save"
     );
     drop(repo_a);
     std::fs::remove_file(&alias).unwrap();

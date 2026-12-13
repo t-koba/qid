@@ -433,6 +433,20 @@ fn validate_store_path_not_in_stage_namespace(path: &std::path::Path) -> QidResu
     Ok(())
 }
 
+/// Versioned ownership marker content for `<store>.stage/owner`.
+///
+/// The magic prefix distinguishes markers written by this protocol from any
+/// predecessor data: before the marker existed neither the stage directory
+/// name nor a bare-basename `owner` file was reserved, so a bare basename
+/// alone never attributes `current.tmp`. The writer and recovery attribution
+/// share this helper so they cannot drift.
+fn stage_owner_marker_content(expected_owner: &std::ffi::OsStr) -> String {
+    format!(
+        "qid-file-store-stage-owner:v1\n{}\n",
+        expected_owner.to_string_lossy()
+    )
+}
+
 /// Reclaim an abandoned `<stage_dir>/current.tmp` left by an interrupted
 /// save, without ever following a symlinked stage directory and without
 /// deleting predecessor-owned bytes.
@@ -443,19 +457,19 @@ fn validate_store_path_not_in_stage_namespace(path: &std::path::Path) -> QidResu
 /// silently, as is a missing stage directory (`ENOENT`). The artifact is
 /// then inspected (`statat` with `SYMLINK_NOFOLLOW`) relative to the pinned
 /// handle, so renaming the stage pathname afterwards cannot redirect
-/// recovery at a foreign directory. `unlinkat`/`renameat` never follow a
+/// recovery at a foreign directory. `unlinkat` never follows a
 /// final symlink, so an entry swapped after the `statat` can at most affect
 /// a link inside the already-pinned directory, never foreign contents.
 /// Only a regular file is considered; anything else is unproven and left
 /// alone. A regular `current.tmp` is removed only when the `owner` marker
 /// inside the stage dir is a regular file (checked with `SYMLINK_NOFOLLOW`,
-/// never followed) whose trimmed content equals `expected_owner` (the opening
-/// store's main-file basename). Otherwise the bytes are unattributable --
-/// possibly committed at this slot by a predecessor version -- and are
-/// preserved by renaming aside to the first free `current.tmp.preserved`,
-/// `current.tmp.preserved-1`, ... inside the same pinned directory instead
-/// of deleting. Preserve failures (other than a vanished source) fail closed
-/// naming the stage path. Other errors name the stage path.
+/// never followed) whose trimmed content equals the versioned marker for the
+/// opening store (see `stage_owner_marker_content`). Otherwise the bytes are
+/// unattributable -- possibly committed at this slot by a predecessor
+/// version -- and recovery refuses to open, naming the ambiguous stage file
+/// and instructing the operator to move it aside (or remove it after
+/// confirming it is not a needed store) and retry. Other errors name the
+/// stage path.
 #[cfg(unix)]
 fn recover_owned_stage(
     stage_dir: &std::path::Path,
@@ -512,15 +526,21 @@ fn recover_owned_stage(
             }),
         }
     } else {
-        preserve_unattributable_stage(&dirfd, &stage_tmp)
+        Err(QidError::Internal {
+            message: format!(
+                "ambiguous store stage file '{}': ownership cannot be proven (missing or mismatched stage owner marker); move it aside (or remove it after confirming it is not a needed store) and retry",
+                stage_tmp.display()
+            ),
+        })
     }
 }
 
 /// Whether `current.tmp` (already known to be a regular file relative to the
 /// pinned `dirfd`) is attributable to the opening store: the `owner` marker
-/// must be a regular file (never followed) whose trimmed content equals
-/// `expected_owner`. Missing, mismatched, non-regular or unreadable markers
-/// mean unattributable.
+/// must be a regular file (never followed) whose trimmed content equals the
+/// versioned marker for the opening store (see
+/// `stage_owner_marker_content`). Missing, mismatched, non-regular or
+/// unreadable markers mean unattributable.
 #[cfg(unix)]
 fn stage_tmp_is_attributable(
     dirfd: &rustix::fd::OwnedFd,
@@ -551,65 +571,18 @@ fn stage_tmp_is_attributable(
         return false;
     }
     let trimmed = String::from_utf8_lossy(&bytes);
-    trimmed.trim() == expected.to_string_lossy()
-}
-
-/// Preserve unattributable `current.tmp` bytes by renaming aside to the first
-/// free `current.tmp.preserved`, `current.tmp.preserved-1`, ... inside the
-/// already-pinned stage directory. Never deletes. A vanished source is
-/// success; any other failure names the stage path.
-#[cfg(unix)]
-fn preserve_unattributable_stage(
-    dirfd: &rustix::fd::OwnedFd,
-    stage_tmp: &std::path::Path,
-) -> QidResult<()> {
-    use rustix::fs::AtFlags;
-    use rustix::io::Errno;
-    let mut suffix = 0u64;
-    loop {
-        let name = if suffix == 0 {
-            "current.tmp.preserved".to_string()
-        } else {
-            format!("current.tmp.preserved-{suffix}")
-        };
-        match rustix::fs::statat(dirfd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(_) => {
-                suffix = suffix.saturating_add(1);
-                continue;
-            }
-            Err(e) if e == Errno::NOENT => {}
-            Err(e) => {
-                return Err(QidError::Internal {
-                    message: format!(
-                        "failed to preserve abandoned store stage file '{}': {e}",
-                        stage_tmp.display()
-                    ),
-                });
-            }
-        }
-        match rustix::fs::renameat(dirfd, "current.tmp", dirfd, name.as_str()) {
-            Ok(()) => return Ok(()),
-            Err(e) if e == Errno::NOENT => return Ok(()),
-            Err(e) => {
-                return Err(QidError::Internal {
-                    message: format!(
-                        "failed to preserve abandoned store stage file '{}': {e}",
-                        stage_tmp.display()
-                    ),
-                });
-            }
-        }
-    }
+    trimmed.trim() == stage_owner_marker_content(expected).trim()
 }
 
 /// Pathname check-then-use fallback where no dirfd-relative API exists (same
 /// residual rename-swap race accepted there is documented at the call site).
 /// A regular `current.tmp` is removed only when the `owner` marker is a
 /// regular file (lstat-checked, never followed) whose trimmed content equals
-/// `expected_owner`; otherwise the bytes are preserved aside under the first
-/// free `current.tmp.preserved`, `current.tmp.preserved-1`, ... instead of
-/// deleting. Non-regular entries are left alone; other errors name the stage
-/// path.
+/// the versioned marker for the opening store (see
+/// `stage_owner_marker_content`); otherwise recovery refuses to open, naming
+/// the ambiguous stage file and instructing the operator to move it aside
+/// (or remove it after confirming it is not a needed store) and retry.
+/// Non-regular entries are left alone; other errors name the stage path.
 #[cfg(not(unix))]
 fn recover_owned_stage(
     stage_dir: &std::path::Path,
@@ -656,7 +629,12 @@ fn recover_owned_stage(
                         });
                     }
                 } else {
-                    preserve_unattributable_stage(stage_dir, &stage_tmp)?;
+                    return Err(QidError::Internal {
+                        message: format!(
+                            "ambiguous store stage file '{}': ownership cannot be proven (missing or mismatched stage owner marker); move it aside (or remove it after confirming it is not a needed store) and retry",
+                            stage_tmp.display()
+                        ),
+                    });
                 }
             }
             Ok(_) => {
@@ -671,8 +649,9 @@ fn recover_owned_stage(
 
 /// Whether `current.tmp` is attributable to the opening store: the `owner`
 /// marker must be a regular file (lstat-checked, never followed) whose
-/// trimmed content equals `expected_owner`. Missing, mismatched, non-regular
-/// or unreadable markers mean unattributable.
+/// trimmed content equals the versioned marker for the opening store (see
+/// `stage_owner_marker_content`). Missing, mismatched, non-regular or
+/// unreadable markers mean unattributable.
 #[cfg(not(unix))]
 fn stage_tmp_is_attributable(
     stage_dir: &std::path::Path,
@@ -689,55 +668,9 @@ fn stage_tmp_is_attributable(
     match std::fs::read(&owner_path) {
         Ok(bytes) => {
             let trimmed = String::from_utf8_lossy(&bytes);
-            trimmed.trim() == expected.to_string_lossy()
+            trimmed.trim() == stage_owner_marker_content(expected).trim()
         }
         Err(_) => false,
-    }
-}
-
-/// Preserve unattributable `current.tmp` bytes by renaming aside to the first
-/// free `current.tmp.preserved`, `current.tmp.preserved-1`, ... inside the
-/// same stage directory. Never deletes. A vanished source is success; any
-/// other failure names the stage path.
-#[cfg(not(unix))]
-fn preserve_unattributable_stage(
-    stage_dir: &std::path::Path,
-    stage_tmp: &std::path::Path,
-) -> QidResult<()> {
-    let mut suffix = 0u64;
-    loop {
-        let candidate = if suffix == 0 {
-            stage_dir.join("current.tmp.preserved")
-        } else {
-            stage_dir.join(format!("current.tmp.preserved-{suffix}"))
-        };
-        match std::fs::symlink_metadata(&candidate) {
-            Ok(_) => {
-                suffix = suffix.saturating_add(1);
-                continue;
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(QidError::Internal {
-                    message: format!(
-                        "failed to preserve abandoned store stage file '{}': {e}",
-                        stage_tmp.display()
-                    ),
-                });
-            }
-        }
-        match std::fs::rename(stage_tmp, &candidate) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(e) => {
-                return Err(QidError::Internal {
-                    message: format!(
-                        "failed to preserve abandoned store stage file '{}': {e}",
-                        stage_tmp.display()
-                    ),
-                });
-            }
-        }
     }
 }
 
@@ -825,22 +758,22 @@ impl FileRepository {
         }
         let process_lock = acquire_process_lock(&p)?;
         // Ownership-backed staging: writers stage at the fixed inner name
-        // `<store>.stage/current.tmp` and record the store main-file basename
+        // `<store>.stage/current.tmp` and record the versioned owner marker
         // in `<store>.stage/owner` (create-new, never overwritten). The stage
         // directory alone does not prove ownership of arbitrary contents — a
         // peer repository may be configured inside it, and a predecessor
         // version may have committed at the same slot without a marker — so
         // recovery removes the exact writer artifact only when it is a regular
-        // file attributed by an `owner` marker naming this store; otherwise it
-        // preserves the bytes aside under `current.tmp.preserved*` instead of
-        // deleting (never a symlink or directory, never recursively, never
-        // other entries). On Unix the stage directory is pinned with
-        // `O_NOFOLLOW | O_DIRECTORY` and the artifact is removed/renamed
-        // relative to that handle, so renaming the stage pathname between the
-        // check and the recovery cannot redirect recovery at a foreign
-        // directory. A symlinked or non-directory stage path (e.g. a peer's
-        // main file) is foreign and left completely untouched without failing
-        // open.
+        // file attributed by the versioned `owner` marker for this store;
+        // otherwise it refuses to open, naming the ambiguous stage file so
+        // the operator can move it aside and retry (never a symlink or
+        // directory, never recursively, never other entries). On Unix the
+        // stage directory is pinned with `O_NOFOLLOW | O_DIRECTORY` and the
+        // artifact is removed relative to that handle, so renaming the stage
+        // pathname between the check and the recovery cannot redirect
+        // recovery at a foreign directory. A symlinked or non-directory stage
+        // path (e.g. a peer's main file) is foreign and left completely
+        // untouched without failing open.
         // Legacy `<store>.tmp` files are unproven and left untouched (bounded
         // single file; never read or published).
         let stage_dir = p.with_added_extension("stage");
@@ -1108,15 +1041,18 @@ impl FileRepository {
                 }
                 Err(e) => return Err(e),
             }
-            // Ownership marker: the store main-file basename, created once
-            // and never overwritten, so recovery can attribute `current.tmp`.
-            // A predecessor version never wrote it; its absence (or a
-            // different name) means unattributable bytes that must be
-            // preserved, never deleted.
+            // Ownership marker: the versioned marker for the store
+            // main-file basename, created once and never overwritten, so
+            // recovery can attribute `current.tmp`. A predecessor version
+            // never wrote it; its absence (or any other content, including a
+            // bare basename) means unattributable bytes that refuse recovery,
+            // never deleted.
             if let Some(name) = owner_name.as_ref() {
                 match File::create_new(&owner_path) {
                     Ok(mut marker) => {
-                        if let Err(e) = marker.write_all(name.as_encoded_bytes()) {
+                        if let Err(e) =
+                            marker.write_all(stage_owner_marker_content(name).as_bytes())
+                        {
                             let _ = std::fs::remove_file(&owner_path);
                             return Err(e);
                         }

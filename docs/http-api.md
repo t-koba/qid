@@ -65,8 +65,9 @@ Registered redirect URIs are validated: no wildcards, fragments or userinfo, HTT
 
 ## OAuth
 
-For [configured CIMD draft 03 clients](configuration.md#oauth-client-id-metadata-document-policy),
-send a direct authorization request with the exact document URL as `client_id`,
+For [configured CIMD draft 03 trust](configuration.md#oauth-client-id-metadata-document-policy)
+(exact clients or a realm boundary),
+send a direct authorization request with the admitted document URL as `client_id`,
 `response_type=code`, an exact document `redirect_uri`, S256 PKCE, one approved
 `resource` and explicit approved `scope`. No `request`, `request_uri` or
 `authorization_details` is supported for these clients. Realm JARM and DPoP

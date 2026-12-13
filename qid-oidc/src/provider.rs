@@ -1179,16 +1179,17 @@ fn validate_authorize_request(
         if !client_metadata::supported(realm)
             || req.authorization_details.is_some()
             || !oauth
-                .cimd_client(&client.client_id)
-                .is_some_and(|policy| policy.allows(req.resource.as_slice(), &scopes))
+                .cimd_admission(&client.client_id)
+                .is_some_and(|admission| admission.allows(req.resource.as_slice(), &scopes))
         {
             return Err(bad_request("invalid client metadata authorization target"));
         }
-    } else if config
-        .realms
-        .iter()
-        .any(|r| r.protocols.oauth.cimd_client(&client.client_id).is_some())
-    {
+    } else if config.realms.iter().any(|r| {
+        r.protocols
+            .oauth
+            .cimd_admission(&client.client_id)
+            .is_some()
+    }) {
         // A stored collision cannot enter through PAR, JAR or a continuation.
         return Err(unauthorized("authorization request is not allowed"));
     }
@@ -1629,6 +1630,98 @@ mod tests {
             invalid[key] = value;
             assert!(validate(invalid).is_err(), "{key}");
         }
+    }
+
+    #[test]
+    fn cimd_boundary_admits_suffix_and_blocks_lookalikes() {
+        use serde_json::json;
+        let mut config = qid_core::test_helpers::test_config();
+        let realm = &mut config.realms[0];
+        realm.protocols.oidc.authorization_code.pkce_required = false;
+        realm.protocols.oauth.resource_servers.push(
+            serde_json::from_value(json!({
+                "audience": "api://profile",
+                "resources": ["https://api.example.com/"],
+                "scopes": ["read"]
+            }))
+            .unwrap(),
+        );
+        realm.protocols.oauth.cimd_boundary = Some(
+            serde_json::from_value(json!({
+                "allowed_host_suffixes": ["example.com"],
+                "timeout_seconds": 1,
+                "max_bytes": 1024,
+                "resource": "https://api.example.com/",
+                "allowed_scopes": ["read"]
+            }))
+            .unwrap(),
+        );
+        assert!(qid_oauth::client_metadata::supported(realm));
+        let realm_id = realm.id.clone();
+        let uri = "https://sub.example.com/cb";
+        let resource = "https://api.example.com/";
+        for id in [
+            "https://example.com/client",
+            "https://sub.example.com/client",
+        ] {
+            let client = serde_json::from_value(json!({
+                "id": id, "client_id": id, "realm_id": realm_id, "client_type": "public",
+                "token_endpoint_auth_method": "none", "redirect_uris": [uri],
+                "grant_types": ["authorization_code"]
+            }))
+            .unwrap();
+            let params = json!({"client_id": id, "cimd": true, "response_type": "code",
+                "redirect_uri": uri, "code_challenge": "a".repeat(43),
+                "code_challenge_method": "S256", "scope": "read", "resource": resource});
+            super::validate_authorize_request(
+                &config,
+                &serde_json::from_value(params).unwrap(),
+                &client,
+            )
+            .unwrap();
+        }
+        for id in [
+            "https://evil-example.com/client",
+            "https://example.com.evil.com/client",
+        ] {
+            let client = serde_json::from_value(json!({
+                "id": id, "client_id": id, "realm_id": realm_id, "client_type": "public",
+                "token_endpoint_auth_method": "none", "redirect_uris": [uri],
+                "grant_types": ["authorization_code"]
+            }))
+            .unwrap();
+            let params = json!({"client_id": id, "cimd": true, "response_type": "code",
+                "redirect_uri": uri, "code_challenge": "a".repeat(43),
+                "code_challenge_method": "S256", "scope": "read", "resource": resource});
+            assert!(
+                super::validate_authorize_request(
+                    &config,
+                    &serde_json::from_value(params).unwrap(),
+                    &client,
+                )
+                .is_err(),
+                "{id}"
+            );
+        }
+        // Stored path is blocked for any admitted ID.
+        let stored: qid_core::models::Client = serde_json::from_value(json!({
+            "id": "stored", "client_id": "https://sub.example.com/client",
+            "realm_id": realm_id, "client_type": "confidential",
+            "token_endpoint_auth_method": "client_secret_basic",
+            "redirect_uris": [uri], "grant_types": ["authorization_code"]
+        }))
+        .unwrap();
+        let params = json!({"client_id": "https://sub.example.com/client", "cimd": false,
+            "response_type": "code", "redirect_uri": uri,
+            "code_challenge": "a".repeat(43), "code_challenge_method": "S256"});
+        assert!(
+            super::validate_authorize_request(
+                &config,
+                &serde_json::from_value(params).unwrap(),
+                &stored,
+            )
+            .is_err()
+        );
     }
 
     #[test]

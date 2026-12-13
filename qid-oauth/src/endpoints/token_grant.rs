@@ -74,18 +74,21 @@ pub(super) async fn redeem_code<R: Repository>(
         .ok_or_else(|| QidError::NotFound {
             resource: format!("realm {}", auth_code.realm_id),
         })?;
-    let policy = realm.protocols.oauth.cimd_client(&client.client_id);
-    if cimd != policy.is_some()
-        || policy.is_some_and(|p| {
+    let admission = realm.protocols.oauth.cimd_admission(&client.client_id);
+    if cimd != admission.is_some()
+        || admission.is_some_and(|admission| {
             !client.redirect_uris.contains(&auth_code.redirect_uri)
-                || !p.allows(&auth_code.resource, &scopes)
+                || !admission.allows(&auth_code.resource, &scopes)
                 || auth_code.authorization_details.is_some()
                 || req.authorization_details.is_some()
                 || auth_code.code_challenge.is_none()
                 || auth_code.code_challenge_method.as_deref() != Some("S256")
                 || req.client_id.as_deref() != Some(client.client_id.as_str())
                 || req.audience.is_some()
-                || req.resource.as_ref().is_some_and(|r| r != &p.resource)
+                || req
+                    .resource
+                    .as_ref()
+                    .is_some_and(|r| r != admission.resource())
                 || req.scope.as_ref().is_some_and(|s| s != &scopes.join(" "))
         })
     {

@@ -54,7 +54,7 @@ pub fn parse_https(uri: &str) -> Option<(Url, &str)> {
 // IANA IPv4/IPv6 Special-Purpose Address Registries (RFC 6890), including
 // globally reachable special assignments. Admit IPv6 only in the currently
 // allocated global unicast space (2000::/3). Revisit on registry changes.
-fn public_unicast(ip: IpAddr) -> bool {
+pub fn public_unicast(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => !matches!(
             ip.octets(),

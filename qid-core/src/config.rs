@@ -538,6 +538,9 @@ impl QidConfig {
                     });
                 }
             }
+            if let Some(boundary) = realm.protocols.oauth.cimd_boundary.as_ref() {
+                boundary.validate(realm)?;
+            }
             if realm.authentication.mfa.sms_recovery.enabled
                 && (!is_secure_https_url(&self.server.public_base_url)
                     || self.server.notification.is_none()

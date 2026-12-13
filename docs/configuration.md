@@ -828,14 +828,18 @@ which is their default. See the [SCIM API](http-api.md#scim) for wire behavior.
 
 ### OAuth Client ID Metadata Document policy
 
-`realms[].protocols.oauth.cimd_clients` defaults to `[]`. Each entry opts one exact
-URL into the [public OAuth code flow](http-api.md#oauth) of CIMD draft 03.
+`realms[].protocols.oauth.cimd_clients` defaults to `[]`, and
+`realms[].protocols.oauth.cimd_boundary` defaults to absent (disabled).
+Each `cimd_clients` entry opts one exact URL into the
+[public OAuth code flow](http-api.md#oauth) of CIMD draft 03; `cimd_boundary`
+opts a whole DNS suffix realm into the same flow without per-client records.
 The realm must enable OIDC and authorization code and allow direct requests
 (no mandatory PAR or signed request object). Only such configured realms
-advertise `client_id_metadata_document_supported: true`. No metadata is
-fetched on startup, cached, or saved as a registration. A stored client of
-the same ID in any configured realm blocks discovery.
-All six fields are required per entry:
+advertise `client_id_metadata_document_supported: true`, including
+boundary-only realms. No metadata is fetched on startup, cached, or saved as
+a registration. A stored client of the same ID in any configured realm blocks
+discovery, including boundary-admitted IDs.
+All six fields are required per `cimd_clients` entry:
 
 - `client_id`: exact HTTPS document URL with a domain and a non-root path.
   Use the serialized spelling (lowercase host, omit default port); no credentials,
@@ -852,6 +856,30 @@ All six fields are required per entry:
   `openid` and `offline_access`. If the server lists scopes, each token must
   appear there. The policy requires the explicit resource and a nonempty
   subset of these scopes; it supplies no implicit scopes.
+
+`cimd_boundary`, when present, requires all five fields:
+
+- `allowed_host_suffixes`: nonempty list of distinct registrable-looking
+  domains (lowercase ASCII `[a-z0-9-]` labels separated by dots, at least two
+  labels, no leading/trailing hyphen or dot, each label at most 63 bytes,
+  total at most 253 bytes, never an IP literal). An identifier is admitted iff
+  its host equals a suffix or is a subdomain of one (`host == suffix` or
+  `host` ends with `.{suffix}`). Lookalikes without a dot boundary
+  (`evil-example.com`, `example.com.evil.com`) and IP-literal hosts never
+  match.
+- `timeout_seconds` and `max_bytes`: same positive limits as exact entries.
+- `resource` and `allowed_scopes`: same target and scope-ceiling rules as
+  exact entries, resolved against the same realm's `resource_servers`.
+
+Exact entries keep their semantics and win over the boundary on an exact ID
+match. Boundary retrieval resolves the URL host (explicit port or 443) at
+fetch time, requires every resolved address to be public unicast, pins the
+connection to the first resolved address, and fetches exactly as pinned
+sources do (TLS name from the URL host, same timeout, size and redirect
+rules). Resolution failure or a non-public address fails closed without
+registration fallback or unpinned fetch. Operators still control egress and
+DNS trust for the admitted suffixes. Absent `cimd_boundary` keeps the default
+denial; no implicit scopes are supplied.
 
 ### OAuth introspection signing
 

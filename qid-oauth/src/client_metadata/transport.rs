@@ -1,6 +1,13 @@
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    net::IpAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use qid_core::{config::CimdClientConfig, oauth::cimd};
+use qid_core::{
+    config::{CimdBoundaryConfig, CimdClientConfig},
+    oauth::cimd,
+};
 use reqwest::{Client, StatusCode, Url, dns, header::ACCEPT};
 
 use super::{
@@ -8,19 +15,27 @@ use super::{
     PublicCodeClient, validate_public_code_client,
 };
 
-/// Operator configuration for one exact metadata document. Never derive these
+/// Operator configuration for one metadata document. Never derive these
 /// settings from an authorization request or from the metadata itself.
 ///
-/// Select the source by exact ID, then call `source.fetch(requested_id).await`
-/// on Tokio. Each call makes at most one unauthenticated GET, with normal TLS
-/// certificate and hostname verification. No DNS, proxies, redirects, retries
-/// or cache. The operator owns pin rotation, egress controls and freshness:
-/// address filtering cannot establish the actual route or detect local NAT.
+/// Select the source by exact ID (pinned address) or by realm boundary
+/// (resolve-and-pin at fetch time), then call
+/// `source.fetch(requested_id).await` on Tokio. Each call makes at most one
+/// unauthenticated GET, with normal TLS certificate and hostname verification.
+/// No proxies, redirects, retries or cache. The operator owns pin rotation,
+/// egress/DNS trust and freshness: address filtering cannot establish the
+/// actual route or detect local NAT.
+///
+/// Boundary sources carry mode `Resolve`: at fetch time the host (and explicit
+/// port, defaulting to 443) is resolved with Tokio, every resolved address
+/// must be public unicast, the connection is pinned to the first resolved
+/// address, and TLS uses the URL host exactly as pinned sources do.
 pub struct MetadataSource<'a> {
     /// HTTPS domain URL, already in reqwest's serialized form (including path).
     pub client_id: &'a str,
-    /// Public unicast destination. The URL determines the port and TLS name.
-    pub address: IpAddr,
+    /// Pinned destination. `Some` pins to the configured address; `None`
+    /// resolves the URL host at fetch time and pins the first public result.
+    pub address: Option<IpAddr>,
     /// Nonzero total request timeout, including reading the response body.
     pub timeout: Duration,
     /// Nonzero maximum response body size in bytes, excluding headers.
@@ -31,18 +46,70 @@ impl<'a> From<&'a CimdClientConfig> for MetadataSource<'a> {
     fn from(policy: &'a CimdClientConfig) -> Self {
         Self {
             client_id: &policy.client_id,
-            address: policy.address,
+            address: Some(policy.address),
             timeout: policy.timeout(),
             max_bytes: policy.max_bytes,
         }
     }
 }
 
-impl MetadataSource<'_> {
+impl<'a> MetadataSource<'a> {
+    /// Boundary source for one admitted identifier: resolve-and-pin at fetch.
+    pub fn boundary(client_id: &'a str, boundary: &'a CimdBoundaryConfig) -> Self {
+        Self {
+            client_id,
+            address: None,
+            timeout: boundary.timeout(),
+            max_bytes: boundary.max_bytes,
+        }
+    }
+
+    /// Whether this source resolves the URL host at fetch time.
+    pub fn is_resolve(&self) -> bool {
+        self.address.is_none()
+    }
+
     /// Return only validated public code metadata. See [`MetadataError`] for
     /// discovery outcomes; errors retain no request or response data.
     pub async fn fetch(&self, requested_id: &str) -> Result<PublicCodeClient, MetadataError> {
-        let (actual, body) = download(self.request(requested_id)?, self.max_bytes).await?;
+        if self.address.is_some() {
+            let (actual, body) = download(self.request(requested_id)?, self.max_bytes).await?;
+            return validate_public_code_client(requested_id, actual.as_str(), &body);
+        }
+        // Resolve mode: resolve after the test fixture path in the resolver,
+        // so tests stay offline. Every step fails closed with `Invalid`.
+        if requested_id != self.client_id {
+            return Err(Invalid);
+        }
+        let url = cimd::identifier(requested_id).ok_or(Invalid)?;
+        let domain = url.domain().ok_or(Invalid)?.to_owned();
+        if domain.parse::<IpAddr>().is_ok() {
+            return Err(Invalid);
+        }
+        if self.max_bytes == 0
+            || self.timeout.is_zero()
+            || Instant::now().checked_add(self.timeout).is_none()
+        {
+            return Err(Invalid);
+        }
+        // Byte-exact round trip, as pinned sources enforce via `source_url`.
+        if url.as_str() != requested_id {
+            return Err(Invalid);
+        }
+        let port = url.port_or_known_default().ok_or(Invalid)?;
+        let resolved: Vec<_> = tokio::net::lookup_host((domain.as_str(), port))
+            .await
+            .map_err(|_| Invalid)?
+            .collect();
+        if resolved.is_empty() || resolved.iter().any(|addr| !cimd::public_unicast(addr.ip())) {
+            return Err(Invalid);
+        }
+        let first = resolved[0].ip();
+        let client = pinned_client(&domain, first, self.timeout)
+            .https_only(true)
+            .build()
+            .map_err(|_| Invalid)?;
+        let (actual, body) = download(client.get(url), self.max_bytes).await?;
         validate_public_code_client(requested_id, actual.as_str(), &body)
     }
 
@@ -50,10 +117,38 @@ impl MetadataSource<'_> {
         if id != self.client_id {
             return Err(Invalid);
         }
-        let url =
-            cimd::source_url(id, self.address, self.timeout, self.max_bytes).ok_or(Invalid)?;
+        if let Some(address) = self.address {
+            let url = cimd::source_url(id, address, self.timeout, self.max_bytes).ok_or(Invalid)?;
+            let domain = url.domain().ok_or(Invalid)?;
+            let client = pinned_client(domain, address, self.timeout)
+                .https_only(true)
+                .build()
+                .map_err(|_| Invalid)?;
+            return Ok(client.get(url));
+        }
+        let url = cimd::identifier(id).ok_or(Invalid)?;
         let domain = url.domain().ok_or(Invalid)?;
-        let client = pinned_client(domain, self.address, self.timeout)
+        if domain.parse::<IpAddr>().is_ok() {
+            return Err(Invalid);
+        }
+        if self.max_bytes == 0
+            || self.timeout.is_zero()
+            || Instant::now().checked_add(self.timeout).is_none()
+        {
+            return Err(Invalid);
+        }
+        if url.as_str() != id {
+            return Err(Invalid);
+        }
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .no_gzip()
+            .no_brotli()
+            .no_zstd()
+            .no_deflate()
+            .timeout(self.timeout)
             .https_only(true)
             .build()
             .map_err(|_| Invalid)?;
@@ -167,9 +262,9 @@ mod tests {
             assert!(source.request(id).is_err(), "{id}");
         }
         source.client_id = "https://rp.example/id";
-        source.address = "::1".parse().unwrap();
+        source.address = Some("::1".parse().unwrap());
         assert!(source.request(source.client_id).is_err());
-        source.address = "2606:4700:4700::1111".parse().unwrap();
+        source.address = Some("2606:4700:4700::1111".parse().unwrap());
         assert!(source.request(source.client_id).is_ok());
         source.timeout = Duration::ZERO;
         assert!(source.request(source.client_id).is_err());

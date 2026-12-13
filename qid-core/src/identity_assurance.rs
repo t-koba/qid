@@ -26,7 +26,7 @@ pub fn release_policy<'a>(
     let policy = &protocols.ciam.attestation;
     (!cimd
         && client.realm_id == realm.id
-        && protocols.oauth.cimd_client(&client.client_id).is_none()
+        && protocols.oauth.cimd_admission(&client.client_id).is_none()
         && protocols.oidc.enabled
         && protocols.oidc.authorization_code.enabled
         && client.grant_types.iter().any(|g| g == "authorization_code")

@@ -447,34 +447,52 @@ impl FileRepository {
         // foreign and left completely untouched without failing open.
         // Legacy `<store>.tmp` files are unproven and left untouched (bounded
         // single file; never read or published).
-        let stage_tmp = p.with_added_extension("stage").join("current.tmp");
-        match std::fs::symlink_metadata(&stage_tmp) {
-            // NotADirectory covers a foreign file blocking the stage path
-            // itself: the artifact cannot exist, and open must not fail.
-            Err(e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::NotADirectory => {}
+        let stage_dir = p.with_added_extension("stage");
+        // A symlinked stage directory is foreign: following it would let
+        // recovery delete a `current.tmp` in someone else's directory. Only
+        // a real directory (lstat says dir, not symlink) at the stage path
+        // is ours to recover from; anything else is left untouched.
+        let owned_stage_dir = match std::fs::symlink_metadata(&stage_dir) {
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
             Err(e) => {
                 return Err(QidError::Internal {
                     message: format!(
-                        "failed to inspect store stage file '{}': {e}",
-                        stage_tmp.display()
+                        "failed to inspect store stage directory '{}': {e}",
+                        stage_dir.display()
                     ),
                 });
             }
-            Ok(meta) if meta.file_type().is_file() => {
-                if let Err(e) = std::fs::remove_file(&stage_tmp)
-                    && e.kind() != ErrorKind::NotFound
-                {
+            Ok(meta) => meta.file_type().is_dir(),
+        };
+        if owned_stage_dir {
+            let stage_tmp = stage_dir.join("current.tmp");
+            match std::fs::symlink_metadata(&stage_tmp) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
                     return Err(QidError::Internal {
                         message: format!(
-                            "failed to remove abandoned store stage file '{}': {e}",
+                            "failed to inspect store stage file '{}': {e}",
                             stage_tmp.display()
                         ),
                     });
                 }
-            }
-            Ok(_) => {
-                // Symlink, directory or other non-regular entry at the exact
-                // stage name: unproven, never deleted and never fails open.
+                Ok(meta) if meta.file_type().is_file() => {
+                    if let Err(e) = std::fs::remove_file(&stage_tmp)
+                        && e.kind() != ErrorKind::NotFound
+                    {
+                        return Err(QidError::Internal {
+                            message: format!(
+                                "failed to remove abandoned store stage file '{}': {e}",
+                                stage_tmp.display()
+                            ),
+                        });
+                    }
+                }
+                Ok(_) => {
+                    // Symlink, directory or other non-regular entry at the
+                    // exact stage name: unproven, never deleted, never
+                    // fails open.
+                }
             }
         }
         let mut store: Store = match tokio::fs::read_to_string(&p).await {

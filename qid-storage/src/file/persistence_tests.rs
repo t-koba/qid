@@ -2029,3 +2029,37 @@ async fn stage_cleanup_leaves_live_peer_store_alone() {
     let _repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
     assert_eq!(std::fs::read(&unrelated).unwrap(), b"unrelated");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stage_recovery_leaves_symlinked_stage_dir_foreign_file_alone() {
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("kept", "h", Some(200)))
+        .await
+        .unwrap();
+    drop(repo);
+    // Foreign directory holding a regular current.tmp, reached through a
+    // symlink at this store's stage path. Recovery must not follow the
+    // symlink and delete the foreign file.
+    let foreign_dir = file.0.parent().unwrap().join("foreign-stage");
+    std::fs::create_dir_all(&foreign_dir).unwrap();
+    let foreign_tmp = foreign_dir.join("current.tmp");
+    std::fs::write(&foreign_tmp, b"foreign-stage-bytes").unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    std::os::unix::fs::symlink(&foreign_dir, &stage_dir).unwrap();
+    let repo = file.reopen().await;
+    assert_family(&repo, "kept", "h", Some(200)).await;
+    assert_eq!(
+        std::fs::read(&foreign_tmp).unwrap(),
+        b"foreign-stage-bytes",
+        "foreign current.tmp behind a symlinked stage dir must survive"
+    );
+    assert!(
+        std::fs::symlink_metadata(&stage_dir)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "stage symlink itself must be untouched"
+    );
+}

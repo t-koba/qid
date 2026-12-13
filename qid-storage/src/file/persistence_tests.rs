@@ -2324,98 +2324,94 @@ async fn stage_owner_marker_upgrades_legacy_bare_basename_before_staging() {
 }
 
 #[tokio::test]
-async fn stage_marker_establishment_sweeps_stale_upgrade_temps() {
-    // Interrupted upgrades (reviewer seq 889): stale
-    // `owner.upgrade-<pid>-<attempt>.tmp` regular files must not accumulate;
-    // the next marker establishment sweeps this writer's own temps while
-    // leaving non-regular entries and unrelated files alone.
+async fn stage_versioned_save_preserves_numbered_temps() {
+    // Bounded lifecycle (auditor seq 916): steady-state saves with an
+    // already-versioned marker do no temp work and no directory sweep, so
+    // old-protocol numbered temps and any other foreign files survive
+    // byte-identical. Also covers the foreign-marker gate: with a foreign
+    // marker the save likewise touches nothing but the store.
     let (file, repo) = TestFile::new().await;
-    repo.create_token_family(&family("sweep-kept", "h", Some(200)))
+    repo.create_token_family(&family("numbered-kept", "h", Some(200)))
         .await
         .unwrap();
     let stage_dir = file.0.with_added_extension("stage");
     let owner_path = stage_dir.join("owner");
-    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
-    // Simulate an interrupted upgrade: legacy bare marker plus stale temps.
-    std::fs::write(&owner_path, &basename).unwrap();
-    let stale_a = stage_dir.join("owner.upgrade-999999-0.tmp");
-    let stale_b = stage_dir.join(format!("owner.upgrade-{}-3.tmp", std::process::id()));
-    // Own abandoned temps carry exactly the versioned marker bytes (what
-    // the upgrade writer writes into them); arbitrary-content files are
-    // unattributable and must survive (reviewer seq 896).
-    let versioned_bytes = stage_owner_marker_content(file.0.file_name().unwrap());
-    std::fs::write(&stale_a, versioned_bytes.as_bytes()).unwrap();
-    std::fs::write(&stale_b, versioned_bytes.as_bytes()).unwrap();
-    let foreign = stage_dir.join("owner.upgrade-424242-0.tmp");
-    std::fs::write(&foreign, b"not ours").unwrap();
-    // Crash-truncated/empty temps (seqs 899/904): producible bytes do not
-    // establish provenance, so incomplete files are preserved (bounded).
-    let truncated = stage_dir.join("owner.upgrade-5150-1.tmp");
-    std::fs::write(&truncated, &versioned_bytes.as_bytes()[..5]).unwrap();
-    let empty = stage_dir.join("owner.upgrade-5150-2.tmp");
-    std::fs::write(&empty, b"").unwrap();
-    // Padded lookalike (seq 901): trimmed-equal but not producible bytes.
-    let padded = stage_dir.join("owner.upgrade-6006-0.tmp");
-    std::fs::write(&padded, format!("  {versioned_bytes}  ").as_bytes()).unwrap();
-    let keep_dir = stage_dir.join("owner.upgrade-7-0.tmp");
-    std::fs::create_dir(&keep_dir).unwrap();
-    let keep_other = stage_dir.join("unrelated-temp.tmp");
-    std::fs::write(&keep_other, b"keep me").unwrap();
-    // Ordinary save sweeps stale temps and upgrades the marker.
-    repo.create_token_family(&family("sweep-next", "h2", None))
-        .await
-        .unwrap();
-    assert!(!stale_a.exists(), "stale upgrade temp must be swept");
-    assert!(!stale_b.exists(), "stale upgrade temp must be swept");
-    assert_eq!(
-        std::fs::read(&foreign).unwrap(),
-        b"not ours",
-        "arbitrary-content pattern file must be preserved under a legacy marker"
-    );
-    assert!(
-        truncated.exists(),
-        "incomplete temps are unattributable and preserved"
-    );
-    assert!(
-        empty.exists(),
-        "empty same-pattern files are unattributable and preserved"
-    );
-    assert_eq!(
-        std::fs::read(&padded).unwrap(),
-        format!("  {versioned_bytes}  ").as_bytes(),
-        "padded lookalike is not producible bytes and must be preserved"
-    );
-    assert!(keep_dir.is_dir(), "non-regular entries are never swept");
-    assert_eq!(
-        std::fs::read(&keep_other).unwrap(),
-        b"keep me",
-        "unrelated stage files are never swept"
-    );
     let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
     assert_eq!(
         std::fs::read(&owner_path).unwrap(),
         versioned.as_bytes(),
-        "save must still upgrade the bare marker"
+        "first save must record the versioned marker"
     );
-}
-
-#[tokio::test]
-async fn stage_marker_sweep_preserves_unattributed_pattern_files() {
-    // Ownership gate (reviewer seq 893): with a foreign marker, files whose
-    // names match the upgrade-temp pattern are unattributable predecessor
-    // data — an ordinary save must preserve them (numeric-looking or not).
-    let (file, repo) = TestFile::new().await;
-    repo.create_token_family(&family("gate-kept", "h", Some(200)))
+    // Old-protocol residue: numbered temps with complete, partial, empty
+    // and padded bytes, a non-regular entry and an unrelated file.
+    let complete_a = stage_dir.join("owner.upgrade-999999-0.tmp");
+    let complete_b = stage_dir.join(format!("owner.upgrade-{}-3.tmp", std::process::id()));
+    let foreign = stage_dir.join("owner.upgrade-424242-0.tmp");
+    let truncated = stage_dir.join("owner.upgrade-5150-1.tmp");
+    let empty = stage_dir.join("owner.upgrade-5150-2.tmp");
+    let padded = stage_dir.join("owner.upgrade-6006-0.tmp");
+    let keep_dir = stage_dir.join("owner.upgrade-7-0.tmp");
+    let keep_other = stage_dir.join("unrelated-temp.tmp");
+    std::fs::write(&complete_a, versioned.as_bytes()).unwrap();
+    std::fs::write(&complete_b, versioned.as_bytes()).unwrap();
+    std::fs::write(&foreign, b"not ours").unwrap();
+    std::fs::write(&truncated, &versioned.as_bytes()[..5]).unwrap();
+    std::fs::write(&empty, b"").unwrap();
+    std::fs::write(&padded, format!("  {versioned}  ").as_bytes()).unwrap();
+    std::fs::create_dir(&keep_dir).unwrap();
+    std::fs::write(&keep_other, b"keep me").unwrap();
+    repo.create_token_family(&family("numbered-next", "h2", None))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
+    assert_eq!(
+        std::fs::read(&complete_a).unwrap(),
+        versioned.as_bytes(),
+        "complete numbered temp must survive versioned saves"
+    );
+    assert_eq!(
+        std::fs::read(&complete_b).unwrap(),
+        versioned.as_bytes(),
+        "complete numbered temp must survive versioned saves"
+    );
+    assert_eq!(
+        std::fs::read(&foreign).unwrap(),
+        b"not ours",
+        "arbitrary-content pattern file must survive versioned saves"
+    );
+    assert_eq!(
+        std::fs::read(&truncated).unwrap(),
+        &versioned.as_bytes()[..5],
+        "partial numbered temp must survive versioned saves"
+    );
+    assert_eq!(
+        std::fs::read(&empty).unwrap(),
+        b"",
+        "empty numbered temp must survive versioned saves"
+    );
+    assert_eq!(
+        std::fs::read(&padded).unwrap(),
+        format!("  {versioned}  ").as_bytes(),
+        "padded lookalike must survive versioned saves"
+    );
+    assert!(keep_dir.is_dir(), "non-regular entries are never touched");
+    assert_eq!(
+        std::fs::read(&keep_other).unwrap(),
+        b"keep me",
+        "unrelated stage files are never touched"
+    );
+    assert_eq!(
+        std::fs::read(&owner_path).unwrap(),
+        versioned.as_bytes(),
+        "versioned marker must stay byte-identical"
+    );
+    // Foreign-marker gate: pattern files are unattributable predecessor
+    // data and must survive saves that leave the foreign marker alone.
     std::fs::write(&owner_path, b"someone-elses-store").unwrap();
     let important = stage_dir.join("owner.upgrade-important.tmp");
     let numeric = stage_dir.join("owner.upgrade-123-0.tmp");
     std::fs::write(&important, b"do not delete").unwrap();
     std::fs::write(&numeric, b"also not ours to delete").unwrap();
-    repo.create_token_family(&family("gate-next", "h2", None))
+    repo.create_token_family(&family("numbered-foreign-next", "h3", None))
         .await
         .unwrap();
     assert_eq!(
@@ -2433,101 +2429,137 @@ async fn stage_marker_sweep_preserves_unattributed_pattern_files() {
         b"someone-elses-store",
         "foreign marker itself must be untouched"
     );
-    // Reviewer seq 896: the marker transitions above must never make these
-    // files deletable — attribution is per-file content, across any
-    // number of saves. Simulate the absent-marker path too: remove the
-    // foreign marker (the next save creates a versioned one), save twice,
-    // and require both files to survive byte-identical.
-    std::fs::remove_file(&owner_path).unwrap();
-    repo.create_token_family(&family("gate-third", "h3", None))
-        .await
-        .unwrap();
-    repo.create_token_family(&family("gate-fourth", "h4", None))
-        .await
-        .unwrap();
-    assert_eq!(
-        std::fs::read(&important).unwrap(),
-        b"do not delete",
-        "absent->versioned marker transition must preserve foreign files"
-    );
-    assert_eq!(
-        std::fs::read(&numeric).unwrap(),
-        b"also not ours to delete",
-        "absent->versioned marker transition must preserve foreign files"
-    );
 }
 
 #[tokio::test]
-async fn stage_marker_upgrade_survives_exhausted_attempt_names() {
-    // Reviewer seq 906: with attempts 0..100 for this pid already occupied
-    // by preserved (empty) temps, the upgrade must start past the maximum
-    // existing attempt instead of failing — and preserve every file.
+async fn stage_owner_marker_upgrade_consumes_fixed_temp() {
+    // Legacy upgrade reuses/truncates the single fixed temp: a crash
+    // mid-attempt leaves at most that one file (possibly partial), and the
+    // next attempt completes the upgrade, consuming it via rename.
     let (file, repo) = TestFile::new().await;
-    repo.create_token_family(&family("exhaust-kept", "h", Some(200)))
+    repo.create_token_family(&family("fixed-kept", "h", Some(200)))
         .await
         .unwrap();
     let stage_dir = file.0.with_added_extension("stage");
     let owner_path = stage_dir.join("owner");
     let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
-    std::fs::write(&owner_path, &basename).unwrap();
-    let pid = std::process::id();
-    let mut planted = Vec::new();
-    for attempt in 0..100u32 {
-        let path = stage_dir.join(format!("owner.upgrade-{pid}-{attempt}.tmp"));
-        std::fs::write(&path, b"").unwrap();
-        planted.push(path);
-    }
-    repo.create_token_family(&family("exhaust-next", "h2", None))
-        .await
-        .unwrap();
     let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+    let fixed = stage_dir.join(stage_owner_upgrade_tmp_name());
     assert_eq!(
-        std::fs::read(&owner_path).unwrap(),
-        versioned.as_bytes(),
-        "save must upgrade the marker past the occupied attempt names"
+        stage_owner_upgrade_tmp_name(),
+        "owner.upgrade.tmp",
+        "fixed temp name is this protocol's own namespace"
     );
-    assert!(
-        planted.iter().all(|path| path.exists()),
-        "preserved incomplete temps must survive the upgrade"
-    );
+    // Empty residue and partial-bytes residue are separate crash shapes.
+    for (label, residue) in [
+        ("empty", b"".as_slice()),
+        ("partial", &versioned.as_bytes()[..5]),
+    ] {
+        std::fs::write(&owner_path, &basename).unwrap();
+        std::fs::write(&fixed, residue).unwrap();
+        repo.create_token_family(&family(&format!("fixed-next-{label}"), "h2", None))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&owner_path).unwrap(),
+            versioned.as_bytes(),
+            "{label} residue: save must upgrade the bare marker to exact versioned bytes"
+        );
+        assert!(
+            !fixed.exists(),
+            "{label} residue: fixed temp must be consumed by the rename"
+        );
+    }
 }
 
 #[tokio::test]
-async fn stage_marker_upgrade_survives_max_attempt_name() {
-    // Reviewer seq 908: a preserved u64::MAX attempt name must not
-    // saturate/overflow the retry counter. With attempts 0..99 and
-    // u64::MAX occupied, the first free attempt is 99 and the upgrade
-    // succeeds without panicking (overflow checks on in test builds).
+async fn stage_owner_upgrade_attempts_do_not_accumulate_temp_names() {
+    // Repeated interrupted attempts never grow the stage dir: each attempt
+    // reuses the same fixed temp name, so no distinct temp names
+    // accumulate. After each successful upgrade only `owner` remains.
     let (file, repo) = TestFile::new().await;
-    repo.create_token_family(&family("maxattempt-kept", "h", Some(200)))
+    repo.create_token_family(&family("bounded-kept", "h", Some(200)))
         .await
         .unwrap();
     let stage_dir = file.0.with_added_extension("stage");
     let owner_path = stage_dir.join("owner");
     let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
-    std::fs::write(&owner_path, &basename).unwrap();
-    let pid = std::process::id();
-    let mut planted = Vec::new();
-    for attempt in 0..99u64 {
-        let path = stage_dir.join(format!("owner.upgrade-{pid}-{attempt}.tmp"));
-        std::fs::write(&path, b"").unwrap();
-        planted.push(path);
+    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+    let fixed = stage_dir.join(stage_owner_upgrade_tmp_name());
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for index in 0..3 {
+        // Simulate an interrupted attempt: legacy marker plus a partial
+        // fixed temp (the only residue a crash may leave).
+        std::fs::write(&owner_path, &basename).unwrap();
+        std::fs::write(&fixed, &versioned.as_bytes()[..3]).unwrap();
+        let during: Vec<String> = std::fs::read_dir(&stage_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            during.iter().all(|name| name == "owner"
+                || name == stage_owner_upgrade_tmp_name()
+                || name == "current.tmp"),
+            "interrupted attempt {index}: unexpected stage entries: {during:?}"
+        );
+        repo.create_token_family(&family(&format!("bounded-next-{index}"), "h2", None))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&owner_path).unwrap(),
+            versioned.as_bytes(),
+            "attempt {index}: marker must be upgraded"
+        );
+        assert!(
+            !fixed.exists(),
+            "attempt {index}: fixed temp must be consumed"
+        );
+        let after: Vec<String> = std::fs::read_dir(&stage_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        for name in &after {
+            seen.insert(name.clone());
+        }
+        assert!(
+            after.iter().all(|name| name == "owner"),
+            "attempt {index}: only `owner` may remain after success, got {after:?}"
+        );
     }
-    let max_path = stage_dir.join(format!("owner.upgrade-{pid}-{}.tmp", u64::MAX));
-    std::fs::write(&max_path, b"").unwrap();
-    planted.push(max_path);
-    repo.create_token_family(&family("maxattempt-next", "h2", None))
+    assert!(
+        seen.iter().all(|name| name == "owner"),
+        "no distinct temp names may accumulate across attempts, saw {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn stage_versioned_save_creates_no_temp_files() {
+    // Steady-state saves with a versioned marker do no temp work: the
+    // stage dir contains only the expected entries after a save.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("steady-kept", "h", Some(200)))
         .await
         .unwrap();
-    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+    repo.create_token_family(&family("steady-next", "h2", None))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let mut names: Vec<String> = std::fs::read_dir(&stage_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
     assert_eq!(
-        std::fs::read(&owner_path).unwrap(),
-        versioned.as_bytes(),
-        "save must upgrade past a preserved u64::MAX attempt name"
+        names,
+        vec!["owner".to_string()],
+        "versioned save must create no temp files"
     );
     assert!(
-        planted.iter().all(|path| path.exists()),
-        "preserved temps (including u64::MAX) must survive"
+        !stage_dir.join(stage_owner_upgrade_tmp_name()).exists(),
+        "fixed temp must not exist after versioned saves"
     );
 }
 
@@ -2708,6 +2740,65 @@ async fn stage_owner_marker_leaves_padded_legacy_marker_untouched() {
             "successful save must not strand a stage file"
         );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stage_marker_upgrade_skips_symlinked_fixed_temp() {
+    // Symlink guard in `establish_stage_owner_marker`: a symlink squatting
+    // on the fixed upgrade temp (`owner.upgrade.tmp`) must never be
+    // followed or truncated. The legacy upgrade is skipped, the `owner`
+    // marker stays exactly the legacy bytes, and the save still succeeds.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("symlink-temp-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(
+        stage_owner_marker_legacy_content(file.0.file_name().unwrap()),
+        basename,
+        "legacy helper must be exactly the previous protocol's bare basename"
+    );
+    // Exact legacy bare marker as the `owner` file.
+    std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+    // Victim file outside the stage dir holding sentinel bytes.
+    let victim_path = file.0.parent().unwrap().join("symlink-victim-outside.tmp");
+    let sentinel = b"victim-sentinel-do-not-touch";
+    std::fs::write(&victim_path, sentinel).unwrap();
+    // Plant a symlink at the fixed upgrade-temp path pointing at the victim.
+    let fixed = stage_dir.join(stage_owner_upgrade_tmp_name());
+    assert_eq!(
+        stage_owner_upgrade_tmp_name(),
+        "owner.upgrade.tmp",
+        "fixed temp name is this protocol's own namespace"
+    );
+    let _ = std::fs::remove_file(&fixed);
+    std::os::unix::fs::symlink(&victim_path, &fixed).unwrap();
+    // Ordinary save succeeds (upgrade skipped, save proceeded).
+    repo.create_token_family(&family("symlink-temp-next", "h2", None))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&victim_path).unwrap(),
+        sentinel,
+        "symlinked fixed temp must never be followed: victim bytes must survive byte-identical"
+    );
+    assert!(
+        std::fs::symlink_metadata(&fixed)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "fixed temp symlink itself must be untouched"
+    );
+    assert_eq!(
+        std::fs::read(&owner_path).unwrap(),
+        basename.as_bytes(),
+        "legacy marker must stay byte-identical when the fixed temp is a symlink (upgrade skipped)"
+    );
+    assert_family(&repo, "symlink-temp-kept", "h", Some(200)).await;
+    assert_family(&repo, "symlink-temp-next", "h2", None).await;
 }
 
 #[cfg(unix)]

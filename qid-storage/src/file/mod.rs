@@ -465,159 +465,56 @@ fn owner_marker_bytes_match(actual: &[u8], expected: &[u8]) -> bool {
     actual == expected
 }
 
+/// Fixed temp name for the one-time legacy-to-versioned `owner` marker
+/// upgrade. A single name (not a numbered sequence): a crash mid-attempt
+/// leaves at most this one file (possibly partial), and the next upgrade
+/// attempt reuses/truncates the same name, so residue is bounded by one
+/// file total regardless of attempt count.
+fn stage_owner_upgrade_tmp_name() -> &'static str {
+    "owner.upgrade.tmp"
+}
+
 /// Establish the `owner` marker for this write before `current.tmp` is
 /// staged. The caller holds the store save lock with the stage directory
 /// already verified to be a real directory.
 ///
 /// - Marker absent: create it with the versioned content.
 /// - Marker present as a regular file whose bytes are exactly the legacy
-///   bare basename: upgrade it to the versioned content via a temp file in
-///   the same stage directory renamed over `owner`, so a crash can leave
-///   the old marker plus a temp file but never an empty or partial marker
-///   alongside a later `current.tmp`. Stale upgrade temps from interrupted
-///   attempts are swept at the start of every establishment (this writer,
-///   under the store lock) so they cannot accumulate (seq 889).
+///   bare basename: upgrade it to the versioned content via the single
+///   fixed temp file in the same stage directory renamed over `owner`
+///   (create-or-truncate, write, sync, atomic rename), so a crash can
+///   leave the old marker plus at most the one fixed temp file but never
+///   an empty or partial marker alongside a later `current.tmp`.
 /// - Marker present with this store's versioned content: leave untouched.
+///   Steady-state saves do no temp work and no directory enumeration.
 /// - Marker present with any other content (foreign, versioned for another
 ///   store, garbage) or unreadable: leave untouched; the save proceeds and
 ///   recovery still refuses unattributable residue by design.
 /// - Marker is a symlink, directory or other non-regular entry: never
 ///   overwrite; leave untouched. Regular-file status is rechecked
-///   immediately before the rename so a swapped-in symlink or directory is
+///   immediately before the upgrade so a swapped-in symlink or directory is
 ///   not replaced (residual swap races are accepted as documented at the
 ///   recovery call sites).
 ///
-/// Remove this writer's own abandoned marker-upgrade temp files
-/// (`owner.upgrade-<pid>-<attempt>.tmp`, regular files whose content is
-/// exactly this store's versioned marker) left by interrupted attempts.
-/// Runs under the store lock at marker establishment, so no live peer
-/// writer owns them; per-file content attribution (see inside) keeps
-/// predecessor files with colliding names untouched. Best-effort:
-/// failures leave the temp for the next establishment instead of failing
-/// the save.
-/// Strict temp-name pattern `owner.upgrade-<pid>-<attempt>.tmp` with both
-/// numeric parts all ASCII digits (the only shape this writer creates).
-fn is_owner_upgrade_temp_name(name: &str) -> bool {
-    let Some(rest) = name
-        .strip_prefix("owner.upgrade-")
-        .and_then(|rest| rest.strip_suffix(".tmp"))
-    else {
-        return false;
-    };
-    let Some((pid, attempt)) = rest.split_once('-') else {
-        return false;
-    };
-    !pid.is_empty()
-        && !attempt.is_empty()
-        && pid.bytes().all(|b| b.is_ascii_digit())
-        && attempt.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn sweep_stale_owner_upgrade_temps(stage_dir: &std::path::Path, expected_owner: &std::ffi::OsStr) {
-    // Per-file attribution (reviewer seqs 896, 900, 901, 904): neither a
-    // matching filename nor this store's owner marker proves that a given
-    // temp file was created by this writer — the stage namespace was not
-    // reserved before the versioned marker, and even producible bytes do
-    // not establish provenance (an empty or truncated same-pattern file
-    // may be predecessor data). Sweep only strict-named regular files
-    // whose content is exactly the complete versioned marker bytes,
-    // compared as exact bytes with no trimming/lossy decode. Incomplete
-    // temps from crashes during the one-time legacy-to-versioned upgrade
-    // are preserved instead (seq 904 superseding seq 899's prefix rule):
-    // at most one file of at most marker length per crashed attempt, and
-    // the create-new attempt loop advances past them, so they never block
-    // a save — a tiny bounded residue in exchange for never deleting
-    // unattributable predecessor data.
-    use std::io::Read as _;
-    let versioned = stage_owner_marker_content(expected_owner).into_bytes();
-    let Ok(entries) = std::fs::read_dir(stage_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !is_owner_upgrade_temp_name(name) {
-            continue;
-        }
-        let path = entry.path();
-        // Bounded by construction (seq 900): skip by metadata length
-        // without reading, and cap any read at the marker length + 1.
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.file_type().is_file() || meta.len() > versioned.len() as u64 {
-            continue;
-        }
-        let owned = std::fs::File::open(&path)
-            .and_then(|mut file| {
-                let mut buf = Vec::with_capacity(versioned.len() + 1);
-                file.by_ref()
-                    .take(versioned.len() as u64 + 1)
-                    .read_to_end(&mut buf)
-                    .map(|_| buf)
-            })
-            .map(|buf| buf == versioned)
-            .unwrap_or(false);
-        if owned {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-}
-
-/// First free attempt index for this process's upgrade temps: the
-/// smallest non-negative attempt not already present (preserved
-/// incomplete temps count — they are never deleted, seq 904 — and must
-/// not exhaust the attempt space, seq 906). Bounded scan of the stage
-/// directory under the store lock; single-writer, so the starting point
-/// cannot collide.
-fn first_free_owner_upgrade_attempt(stage_dir: &std::path::Path, pid: u32) -> u64 {
-    // First attempt index not present for this pid. The scan collects the
-    // present attempts into a set, then walks upward from 0: the result is
-    // at most the number of present names, so it can neither overflow
-    // (a preserved u64::MAX name is just a set member, seq 908) nor be
-    // exhausted by preserved incomplete temps (seq 906).
-    let mut present: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    if let Ok(entries) = std::fs::read_dir(stage_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if !is_owner_upgrade_temp_name(name) {
-                continue;
-            }
-            let Some(rest) = name
-                .strip_prefix("owner.upgrade-")
-                .and_then(|rest| rest.strip_suffix(".tmp"))
-            else {
-                continue;
-            };
-            let Some((pid_part, attempt_part)) = rest.split_once('-') else {
-                continue;
-            };
-            if pid_part.parse::<u32>().ok() == Some(pid)
-                && let Ok(attempt) = attempt_part.parse::<u64>()
-            {
-                present.insert(attempt);
-            }
-        }
-    }
-    let mut candidate = 0u64;
-    while present.contains(&candidate) {
-        candidate += 1;
-    }
-    candidate
-}
-
+/// Fixed-temp safety: the stage directory is per-store (`<store>.stage`)
+/// and establishment runs under the store save lock, so no live peer
+/// writer owns the fixed temp name and a partial fixed temp can only be a
+/// crashed attempt of this same store's protocol. Old-protocol numbered
+/// temps (`owner.upgrade-<pid>-<attempt>.tmp`) and any other foreign files
+/// are never deleted, rewritten, or enumerated for deletion here: they are
+/// preserved predecessor residue, not this protocol's file.
+///
+/// Tradeoff, accepted: a foreign file squatting on the fixed temp name
+/// inside one's own stage dir would be truncated on legacy upgrade. That
+/// is this protocol's own namespace inside the per-store stage dir (same
+/// ownership logic as the fixed `current.tmp` name), and legacy upgrade is
+/// a one-time transition; steady-state versioned saves never touch it.
 fn establish_stage_owner_marker(
     stage_dir: &std::path::Path,
     owner_path: &std::path::Path,
     expected_owner: &std::ffi::OsStr,
 ) -> std::io::Result<()> {
     use std::io::Write as _;
-    sweep_stale_owner_upgrade_temps(stage_dir, expected_owner);
     match File::create_new(owner_path) {
         Ok(mut marker) => {
             if let Err(e) = marker.write_all(stage_owner_marker_content(expected_owner).as_bytes())
@@ -638,8 +535,8 @@ fn establish_stage_owner_marker(
     }
     let versioned_bytes = stage_owner_marker_content(expected_owner).into_bytes();
     let legacy_bytes = stage_owner_marker_legacy_content(expected_owner).into_bytes();
-    // Bounded read (same discipline as the upgrade-temp sweep): at most one
-    // byte past the longer (versioned) marker; a longer file matches neither.
+    // Bounded read: at most one byte past the longer (versioned) marker; a
+    // longer file matches neither.
     let bytes = match std::fs::File::open(owner_path) {
         Ok(mut file) => {
             use std::io::Read as _;
@@ -666,43 +563,35 @@ fn establish_stage_owner_marker(
     }
     let versioned = stage_owner_marker_content(expected_owner);
     // Same-directory temp file keeps the replacement on one filesystem so
-    // the rename is atomic; the pid-suffixed name with an attempt counter
-    // never collides with the writer's reserved names and never truncates
-    // a peer file (create-new, bounded retries, fail closed). Attempts
-    // start at the first free same-pid attempt (seqs 906/908), so
-    // preserved incomplete temps cannot exhaust or overflow retries.
-    let pid = std::process::id();
-    let base_attempt = first_free_owner_upgrade_attempt(stage_dir, pid);
-    for offset in 0..100u64 {
-        let attempt = base_attempt + offset;
-        let tmp_path = stage_dir.join(format!("owner.upgrade-{pid}-{attempt}.tmp"));
-        let mut tmp = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        };
-        let written = tmp
-            .write_all(versioned.as_bytes())
-            .and_then(|()| tmp.sync_all());
-        drop(tmp);
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
+    // the rename is atomic.
+    let tmp_path = stage_dir.join(stage_owner_upgrade_tmp_name());
+    if let Ok(meta) = std::fs::symlink_metadata(&tmp_path) {
+        if !meta.file_type().is_file() {
+            // Symlink or non-regular entry squatting on the fixed temp name:
+            // never follow or truncate it; leave the legacy marker in place
+            // and let the save proceed (recovery still refuses a bare marker
+            // at open until the squatter is removed).
+            return Ok(());
         }
-        if let Err(e) = std::fs::rename(&tmp_path, owner_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-        return Ok(());
     }
-    Err(std::io::Error::new(
-        ErrorKind::AlreadyExists,
-        "could not stage owner marker upgrade",
-    ))
+    let mut tmp = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp_path)?;
+    let written = tmp
+        .write_all(versioned.as_bytes())
+        .and_then(|()| tmp.sync_all());
+    drop(tmp);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, owner_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Reclaim an abandoned `<stage_dir>/current.tmp` left by an interrupted
@@ -824,8 +713,8 @@ fn stage_tmp_is_attributable(
         Ok(fd) => fd.into(),
         Err(_) => return false,
     };
-    // Bounded read (same discipline as the upgrade-temp sweep): at most one
-    // byte past the expected marker; a longer file cannot be exactly equal.
+    // Bounded read: at most one byte past the expected marker; a longer file
+    // cannot be exactly equal.
     let versioned = stage_owner_marker_content(expected).into_bytes();
     {
         use std::io::Read as _;
@@ -934,9 +823,8 @@ fn stage_tmp_is_attributable(
         _ => return false,
     }
     {
-        // Bounded read (same discipline as the upgrade-temp sweep): at most
-        // one byte past the expected marker; a longer file cannot be exactly
-        // equal.
+        // Bounded read: at most one byte past the expected marker; a longer
+        // file cannot be exactly equal.
         let versioned = stage_owner_marker_content(expected).into_bytes();
         let mut file = match std::fs::File::open(&owner_path) {
             Ok(file) => file,

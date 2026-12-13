@@ -95,7 +95,14 @@ impl AnyRepository {
     /// configuration error instead of an empty database created on disk.
     pub async fn connect_read_only(url_or_path: &str) -> QidResult<Self> {
         if url_or_path.starts_with("sqlite:") || url_or_path.starts_with("postgres:") {
-            if let Some(path) = crate::sql::sqlite_path_from_url(url_or_path)
+            // Strict filename decoding rejects undecodable escapes (e.g.
+            // `%FF`) as a configuration error before opening anything, with
+            // no filesystem side effect.
+            let path_opt =
+                crate::sql::sqlite_path_from_url(url_or_path).map_err(|err| QidError::Config {
+                    message: format!("invalid SQLite storage URL: {err}"),
+                })?;
+            if let Some(path) = path_opt
                 && !std::path::Path::new(&path).exists()
             {
                 return Err(QidError::Config {

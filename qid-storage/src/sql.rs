@@ -108,7 +108,7 @@ impl SqlRepository {
 
     pub async fn connect(url: &str) -> Result<Self, sqlx::Error> {
         sqlx::any::install_default_drivers();
-        ensure_sqlite_file_exists(url);
+        ensure_sqlite_file_exists(url)?;
         let database_kind = SqlDatabaseKind::from_url(url);
         let pool = sqlx::any::AnyPoolOptions::new()
             .max_connections(10)
@@ -448,38 +448,83 @@ async fn load_applied_migrations(
         .collect())
 }
 
-/// Percent-decode a SQLite URL component the way the driver does.
+/// Shared percent-decode core for SQLite URL components, mirroring the
+/// driver's `percent_encoding::percent_decode` (verified against pinned
+/// `percent-encoding 2.3.2::after_percent_sign`, which uses
+/// `char::to_digit(16)` and `sqlx-sqlite 0.9.1::from_db_and_params`, which
+/// runs the filename through `percent_decode_str(..).decode_utf8()`).
 ///
-/// Verified against the pinned sqlx-sqlite 0.9.1 (`src/options/parse.rs`):
-/// the filename goes through `percent_decode_str(..).decode_utf8()`, i.e.
-/// every valid `%XX` hex pair (either case) decodes to that byte, while a
-/// `%` not followed by two hex digits — a non-hex pair or a truncated tail —
-/// stays literal, and `+` is left alone (only form-urlencoded query parsing
-/// maps `+` to space; the path never goes through that). One deliberate
-/// approximation: the driver rejects decoded bytes that are not valid UTF-8
-/// (`decode_utf8` fails the connect), while this helper maps lossily so the
-/// filesystem helpers keep a total function. Every valid-UTF-8 filename —
-/// everything that can name an openable store — matches exactly. An encoded
-/// `%2F` decodes to `/`, i.e. the driver's subdirectories too (creation
-/// keeps creating parents as before).
-fn sqlite_percent_decode(input: &str) -> String {
+/// A `%` decodes only when BOTH following bytes are ASCII hexdigits (either
+/// case). A non-hex pair, a truncated tail, or a bare `%` stays literal, and
+/// `+` is left alone here: only form-urlencoded query parsing maps `+` to
+/// space, never the path. The explicit hexdigit gate matters (reviewer seq
+/// 929a): `u8::from_str_radix("+1", 16)` succeeds and would wrongly decode
+/// `%+1` to `0x01`, while the driver and the `percent_encoding` crate leave
+/// `%+1` literal.
+fn sqlite_percent_decode_bytes(input: &str) -> Vec<u8> {
+    fn hex_val(byte: u8) -> u8 {
+        match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            b'A'..=b'F' => byte - b'A' + 10,
+            _ => unreachable!("hexdigit gate must hold"),
+        }
+    }
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(byte) = u8::from_str_radix(hex, 16)
+            && i + 3 <= bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
         {
-            out.push(byte);
+            out.push((hex_val(bytes[i + 1]) << 4) | hex_val(bytes[i + 2]));
             i += 3;
         } else {
             out.push(bytes[i]);
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
+}
+
+/// Tolerant percent-decode for SQLite `mode` query keys/values.
+///
+/// Choice (reviewer seq 929b): keep the lossy mapping for mode values so the
+/// seq 897 guard (`mode=%72w` must count as `rw`) behaves exactly as before;
+/// invalid-UTF-8 mode values (e.g. `%FF`) decode to U+FFFD, match no known
+/// mode, and fall through to the path check below, where the strict filename
+/// decode rejects them before any filesystem side effect. An encoded `%2F`
+/// still decodes to `/` here, matching the driver's query decoding.
+fn sqlite_percent_decode_lossy(input: &str) -> String {
+    String::from_utf8_lossy(&sqlite_percent_decode_bytes(input)).into_owned()
+}
+
+/// Strict percent-decode for SQLite filenames: decoded bytes must be valid
+/// UTF-8 (reviewer seq 929b). The driver rejects such URLs at connect time
+/// (`decode_utf8` fails); returning the error here lets the callers refuse
+/// before creating or opening anything.
+fn sqlite_percent_decode_strict(input: &str) -> Result<String, std::string::FromUtf8Error> {
+    String::from_utf8(sqlite_percent_decode_bytes(input))
+}
+
+/// Whether a raw query key segment names the SQLite `mode` parameter.
+///
+/// Mirrors the driver's `url::form_urlencoded::parse` key decoding for this
+/// comparison only: `+` becomes a space first, then strict percent-decode
+/// (so `%6Dode` decodes to `mode` and must be dropped, while `mo+de`
+/// decodes to `mo de` and is kept as an unknown parameter the driver will
+/// reject). The `+` step runs before `%XX` decoding so a literal `%2B`
+/// correctly decodes to `+`, not to a space. Undecodable keys (e.g. invalid
+/// UTF-8) cannot equal `mode` and are kept verbatim. Values are never
+/// consulted: any `mode` key is dropped regardless of its value.
+fn sqlite_query_key_is_mode(raw_key: &str) -> bool {
+    let plus_to_space = raw_key.replace('+', " ");
+    match sqlite_percent_decode_strict(&plus_to_space) {
+        Ok(decoded) => decoded == "mode",
+        Err(_) => false,
+    }
 }
 
 /// SQLite `mode` query parameter (`ro`/`rw`/`rwc`/`memory`), if present.
@@ -490,44 +535,76 @@ fn sqlite_url_mode(url: &str) -> Option<String> {
     let query = url.split_once('?').map(|(_, query)| query)?;
     query.split('&').find_map(|pair| {
         let (key, value) = pair.split_once('=')?;
-        (sqlite_percent_decode(key).trim() == "mode")
-            .then(|| sqlite_percent_decode(value).trim().to_lowercase())
+        (sqlite_percent_decode_lossy(key).trim() == "mode")
+            .then(|| sqlite_percent_decode_lossy(value).trim().to_lowercase())
     })
 }
 
-/// Rewrite a SQLite URL onto the read-only access mode (auditor seq 912).
+/// Rewrite a SQLite URL onto the read-only access mode (auditor seq 912,
+/// reworked for reviewer seq 926/927).
 ///
-/// The URL is parsed with the driver's own parser and rebuilt with
-/// `read_only(true)` plus `create_if_missing(false)`. `establish` then opens
-/// with `SQLITE_OPEN_READONLY`, under which the engine can neither create
-/// the file nor run hot-journal recovery (a write that mutates the database
-/// file and deletes the journal); the cleared create flag is belt-and-braces
-/// so no creating mode survives even if flag precedence ever changed.
-/// Other query parameters (`cache`, `immutable`, `vfs`) round-trip through
-/// the driver's URL builder. Non-SQLite URLs pass through unchanged, and
-/// path handling stays with the driver's parser (the same parsing the
-/// mutating connect already goes through).
+/// The rewrite is purely textual: everything up to the first literal `?` is
+/// kept VERBATIM (still-encoded filename and scheme, exactly what the
+/// mutating `connect` was given), then a rebuilt query `mode=ro` is
+/// appended, followed by the original query pairs preserved verbatim EXCEPT
+/// any pair whose key is `mode` (compared with [`sqlite_query_key_is_mode`]).
+/// If no `?` is present, `?mode=ro` is appended; if `?` is present with an
+/// empty query, the result is likewise just `?mode=ro`. Empty `&`-separated
+/// segments are skipped, mirroring the driver's `form_urlencoded::parse`,
+/// which ignores empty sequences.
+///
+/// Textual rewriting (instead of the earlier
+/// `SqliteConnectOptions::from_str` + `read_only(true)` + `to_url_lossy`
+/// round-trip from seq 912 work) avoids double-decoding the filename
+/// (reviewer seq 926): `to_url_lossy` emits the DECODED filename into a
+/// fresh URL, so `sqlite:/tmp/a%252fb.db` (file `/tmp/a%2fb.db`) would
+/// reparse to `/tmp/a/b.db`. It also removes the `:memory:` panic path
+/// (reviewer seq 927): `sqlite::memory:` becomes `sqlite::memory:?mode=ro`,
+/// which the driver accepts as an in-memory read-only open.
+///
+/// Read-only enforcement stays at the driver boundary: `mode=ro` in the
+/// rewritten URL makes `establish` open with `SQLITE_OPEN_READONLY`, under
+/// which the engine can neither create the file nor run hot-journal
+/// recovery. Non-SQLite URLs pass through unchanged.
 fn sqlite_read_only_url(url: &str) -> Result<String, sqlx::Error> {
     if SqlDatabaseKind::from_url(url) != SqlDatabaseKind::Sqlite {
         return Ok(url.to_string());
     }
-    // The driver's parser only strips a lowercase `sqlite:` prefix, while URL
-    // parsing itself treats the scheme case-insensitively. Normalize just the
-    // scheme so `SQLITE:...` keeps the meaning the mutating connect gives it.
-    let normalized = match url.find(':') {
-        Some(i) if url[..i].eq_ignore_ascii_case("sqlite") => {
-            format!("sqlite:{}", &url[i + 1..])
-        }
-        _ => url.to_string(),
+    // Split on the FIRST LITERAL `?`, exactly as the driver's parser does
+    // (`splitn(2, '?')` in sqlx-sqlite 0.9.1 `FromStr`): an encoded `%3F` is
+    // filename data, not the delimiter, and any `#` fragment after the `?`
+    // stays inside the query pairs (the driver has no fragment handling).
+    let (prefix, query) = match url.split_once('?') {
+        Some((prefix, query)) => (prefix, Some(query)),
+        None => (url, None),
     };
-    use std::str::FromStr as _;
-    let options = sqlx::sqlite::SqliteConnectOptions::from_str(&normalized)?
-        .read_only(true)
-        .create_if_missing(false);
-    Ok(sqlx::ConnectOptions::to_url_lossy(&options).to_string())
+    let Some(query) = query else {
+        return Ok(format!("{prefix}?mode=ro"));
+    };
+    let mut kept: Vec<&str> = Vec::new();
+    if !query.is_empty() {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let raw_key = match pair.split_once('=') {
+                Some((key, _)) => key,
+                None => pair,
+            };
+            if sqlite_query_key_is_mode(raw_key) {
+                continue;
+            }
+            kept.push(pair);
+        }
+    }
+    if kept.is_empty() {
+        Ok(format!("{prefix}?mode=ro"))
+    } else {
+        Ok(format!("{prefix}?mode=ro&{}", kept.join("&")))
+    }
 }
 
-fn ensure_sqlite_file_exists(url: &str) {
+fn ensure_sqlite_file_exists(url: &str) -> Result<(), sqlx::Error> {
     // Honor SQLite's creation mode (reviewer seq 891): `mode=ro`/`rw`
     // require an existing database and `mode=memory` stores in memory, so
     // the mutating connect must not create the bare-path file for them —
@@ -537,13 +614,15 @@ fn ensure_sqlite_file_exists(url: &str) {
         sqlite_url_mode(url).as_deref(),
         Some("ro" | "rw" | "memory")
     ) {
-        return;
+        return Ok(());
     }
-    let Some(path) = sqlite_path_from_url(url) else {
-        return;
+    // The strict filename decode runs BEFORE any filesystem side effect, so
+    // undecodable names (e.g. `%FF`) error without creating anything.
+    let Some(path) = sqlite_path_from_url(url)? else {
+        return Ok(());
     };
     if std::path::Path::new(&path).exists() {
-        return;
+        return Ok(());
     }
     if let Some(parent) = std::path::Path::new(&path).parent()
         && !parent.as_os_str().is_empty()
@@ -552,12 +631,13 @@ fn ensure_sqlite_file_exists(url: &str) {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::File::create(&path);
+    Ok(())
 }
 
-pub(crate) fn sqlite_path_from_url(url: &str) -> Option<String> {
+pub(crate) fn sqlite_path_from_url(url: &str) -> Result<Option<String>, sqlx::Error> {
     let lower = url.to_lowercase();
     if !lower.starts_with("sqlite:") {
-        return None;
+        return Ok(None);
     }
     let after = &url["sqlite:".len()..];
     // sqlite:relative, sqlite://relative, sqlite:///absolute
@@ -567,16 +647,21 @@ pub(crate) fn sqlite_path_from_url(url: &str) -> Option<String> {
     // (`splitn(2, '?')` in sqlx-sqlite `FromStr`): an encoded `%3F` is
     // filename data, not the delimiter, so `store%3Fone.db` addresses the
     // file literally named `store?one.db`. The bare path is then
-    // percent-decoded like the driver before opening (auditor seq 914).
+    // percent-decoded like the driver before opening (auditor seq 914),
+    // strictly: undecodable bytes (e.g. `%FF`) are a configuration error,
+    // never a lossy stand-in filename.
     let bare = after.trim_start_matches("//");
     let raw = bare.split_once('?').map(|(path, _)| path).unwrap_or(bare);
     // Match the driver's `:memory:`/empty handling on the raw form, as
     // today: the driver compares before decoding, so an encoded
     // `%3Amemory%3A` stays a filename here too.
     if raw.is_empty() || raw == ":memory:" {
-        return None;
+        return Ok(None);
     }
-    Some(sqlite_percent_decode(raw))
+    let decoded = sqlite_percent_decode_strict(raw).map_err(|err| {
+        sqlx::Error::Configuration(format!("invalid percent-encoded SQLite filename: {err}").into())
+    })?;
+    Ok(Some(decoded))
 }
 
 #[cfg(test)]
@@ -598,34 +683,112 @@ mod read_only_url_tests {
 
     #[test]
     fn creating_and_default_modes_become_read_only() {
-        for url in [
-            "sqlite:/tmp/qid-ro.db?mode=rwc",
-            "sqlite:/tmp/qid-ro.db?mode=rw",
-            "sqlite:/tmp/qid-ro.db?mode=ro",
-            "sqlite:/tmp/qid-ro.db",
+        // Textual rewrite: the original mode pair is removed, `mode=ro`
+        // comes first; the default (no query) gains exactly `?mode=ro`.
+        for (url, expected) in [
+            (
+                "sqlite:/tmp/qid-ro.db?mode=rwc",
+                "sqlite:/tmp/qid-ro.db?mode=ro",
+            ),
+            (
+                "sqlite:/tmp/qid-ro.db?mode=rw",
+                "sqlite:/tmp/qid-ro.db?mode=ro",
+            ),
+            (
+                "sqlite:/tmp/qid-ro.db?mode=ro",
+                "sqlite:/tmp/qid-ro.db?mode=ro",
+            ),
+            ("sqlite:/tmp/qid-ro.db", "sqlite:/tmp/qid-ro.db?mode=ro"),
+            ("sqlite:/tmp/qid-ro.db?", "sqlite:/tmp/qid-ro.db?mode=ro"),
         ] {
             let rewritten = sqlite_read_only_url(url).expect("rewrite must succeed");
+            assert_eq!(rewritten, expected, "url: {url}");
             assert_read_only(&rewritten, url);
         }
     }
 
     #[test]
-    fn encoded_creating_mode_cannot_survive() {
-        // SQLite percent-decodes query values, so `mode=%72wc` is `rwc`.
+    fn encoded_creating_mode_key_cannot_survive() {
+        // The key `%6Dode` decodes to `mode`, so it is dropped like a plain
+        // `mode` pair; `mode=ro` is still forced first.
+        let url = "sqlite:/tmp/qid-ro.db?%6Dode=rwc";
+        let rewritten = sqlite_read_only_url(url).expect("rewrite must succeed");
+        assert_eq!(rewritten, "sqlite:/tmp/qid-ro.db?mode=ro", "url: {url}");
+        assert_read_only(&rewritten, url);
+
+        // A plain `mode` key with a percent-encoded value is likewise
+        // removed (the value is never consulted).
         let url = "sqlite:/tmp/qid-ro.db?mode=%72wc";
         let rewritten = sqlite_read_only_url(url).expect("rewrite must succeed");
+        assert_eq!(rewritten, "sqlite:/tmp/qid-ro.db?mode=ro", "url: {url}");
         assert_read_only(&rewritten, url);
     }
 
     #[test]
-    fn other_sqlite_options_round_trip() {
+    fn plus_in_key_is_not_mode() {
+        // The driver decodes `+` to a space in query keys, so `mo+de`
+        // becomes `mo de` and must be preserved verbatim (it stays an
+        // unknown parameter the driver will reject, in both connects).
+        let url = "sqlite:/tmp/qid-ro.db?mo+de=rwc";
+        let rewritten = sqlite_read_only_url(url).expect("rewrite must succeed");
+        assert_eq!(
+            rewritten, "sqlite:/tmp/qid-ro.db?mode=ro&mo+de=rwc",
+            "url: {url}"
+        );
+        assert_read_only(&rewritten, url);
+    }
+
+    #[test]
+    fn other_sqlite_options_survive_verbatim() {
         let url = "sqlite:/tmp/qid-ro.db?mode=rwc&cache=shared";
         let rewritten = sqlite_read_only_url(url).expect("rewrite must succeed");
-        assert_read_only(&rewritten, url);
-        assert!(
-            rewritten.contains("cache=shared"),
-            "unrelated options must survive: {rewritten}"
+        assert_eq!(
+            rewritten, "sqlite:/tmp/qid-ro.db?mode=ro&cache=shared",
+            "url: {url}"
         );
+        assert_read_only(&rewritten, url);
+    }
+
+    #[test]
+    fn encoded_filename_bytes_stay_verbatim() {
+        // Reviewer seq 926: no decode/re-encode round-trip. The still-encoded
+        // `%252f` substring must survive untouched so the driver decodes it
+        // exactly once (to `/tmp/a%2fb.db`, not `/tmp/a/b.db`).
+        for (url, expected) in [
+            (
+                "sqlite:/tmp/a%252fb.db?mode=rwc",
+                "sqlite:/tmp/a%252fb.db?mode=ro",
+            ),
+            (
+                "sqlite:/tmp/x%2523.db?mode=rwc",
+                "sqlite:/tmp/x%2523.db?mode=ro",
+            ),
+            (
+                "sqlite:/tmp/a%252fb.db?mode=rwc&cache=shared",
+                "sqlite:/tmp/a%252fb.db?mode=ro&cache=shared",
+            ),
+        ] {
+            let rewritten = sqlite_read_only_url(url).expect("rewrite must succeed");
+            assert_eq!(rewritten, expected, "url: {url}");
+            assert!(
+                rewritten.contains("%252f") || rewritten.contains("%2523"),
+                "encoded bytes must stay verbatim: {rewritten}"
+            );
+        }
+    }
+
+    #[test]
+    fn memory_becomes_read_only_without_panic() {
+        // Reviewer seq 927: the textual rewrite must not panic on
+        // `:memory:` the way the options round-trip did.
+        let rewritten = sqlite_read_only_url("sqlite::memory:").expect("rewrite ok");
+        assert_eq!(rewritten, "sqlite::memory:?mode=ro");
+        assert_read_only(&rewritten, "sqlite::memory:");
+
+        let rewritten =
+            sqlite_read_only_url("sqlite::memory:?mode=rwc&cache=shared").expect("rewrite ok");
+        assert_eq!(rewritten, "sqlite::memory:?mode=ro&cache=shared");
+        assert_read_only(&rewritten, "sqlite::memory:?mode=rwc&cache=shared");
     }
 
     #[test]
@@ -647,11 +810,16 @@ mod sqlite_path_tests {
             ("sqlite:/tmp/my%20store.db", "/tmp/my store.db"),
             // An encoded slash is a path separator to the driver as well.
             ("sqlite:/tmp/dir%2Fstore.db", "/tmp/dir/store.db"),
+            // `%2B` is a valid hex pair and decodes to `+`.
+            ("sqlite:/tmp/a%2Bb.db", "/tmp/a+b.db"),
             // Invalid `%` sequences stay literal, as `percent_decode_str` leaves them.
             ("sqlite:/tmp/store%zz.db", "/tmp/store%zz.db"),
             ("sqlite:/tmp/store%.db", "/tmp/store%.db"),
             ("sqlite:/tmp/store%2.db", "/tmp/store%2.db"),
             ("sqlite:/tmp/store%.db?mode=rwc", "/tmp/store%.db"),
+            // `%+1` stays literal (reviewer seq 929a): `+` is not a hexdigit.
+            ("sqlite:/tmp/store%+1.db", "/tmp/store%+1.db"),
+            ("sqlite:/tmp/store%+1.db?mode=rwc", "/tmp/store%+1.db"),
             // `+` is literal in the path (only form-urlencoded query parsing maps it to space).
             ("sqlite:/tmp/a+b.db", "/tmp/a+b.db"),
             // Ordinary names and query stripping are unchanged.
@@ -663,9 +831,28 @@ mod sqlite_path_tests {
             ("sqlite:relative.db", "relative.db"),
         ] {
             assert_eq!(
-                sqlite_path_from_url(url).as_deref(),
+                sqlite_path_from_url(url)
+                    .expect("valid-UTF-8 decode must succeed")
+                    .as_deref(),
                 Some(expected),
                 "url: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_percent_escapes_are_an_error() {
+        // Reviewer seq 929b: decoded bytes that are not valid UTF-8 (e.g.
+        // `%FF`) must error so callers refuse before any filesystem side
+        // effect, matching the driver's `decode_utf8` failure.
+        for url in [
+            "sqlite:/tmp/bad%FF.db?mode=rwc",
+            "sqlite:/tmp/bad%FF.db",
+            "sqlite:/tmp/%FF.db?mode=rwc",
+        ] {
+            assert!(
+                sqlite_path_from_url(url).is_err(),
+                "url must be rejected: {url}"
             );
         }
     }
@@ -678,10 +865,14 @@ mod sqlite_path_tests {
             "sqlite:",
             "sqlite://?mode=memory",
         ] {
-            assert_eq!(sqlite_path_from_url(url), None, "url: {url}");
+            assert_eq!(
+                sqlite_path_from_url(url).expect("special name check"),
+                None,
+                "url: {url}"
+            );
         }
         assert_eq!(
-            sqlite_path_from_url("postgres://qid@db.example.com/qid"),
+            sqlite_path_from_url("postgres://qid@db.example.com/qid").expect("non-sqlite"),
             None
         );
     }

@@ -457,12 +457,20 @@ fn stage_owner_marker_legacy_content(expected_owner: &std::ffi::OsStr) -> String
     expected_owner.to_string_lossy().into_owned()
 }
 
+/// Exact-byte marker equality shared by recovery attribution and legacy
+/// promotion: a file is attributable (or legacy) iff its bytes are exactly
+/// the expected marker bytes. No lossy UTF-8 decode, no trim, no
+/// normalization; padded, lookalike or non-UTF8 bytes never match.
+fn owner_marker_bytes_match(actual: &[u8], expected: &[u8]) -> bool {
+    actual == expected
+}
+
 /// Establish the `owner` marker for this write before `current.tmp` is
 /// staged. The caller holds the store save lock with the stage directory
 /// already verified to be a real directory.
 ///
 /// - Marker absent: create it with the versioned content.
-/// - Marker present as a regular file whose trimmed content is the legacy
+/// - Marker present as a regular file whose bytes are exactly the legacy
 ///   bare basename: upgrade it to the versioned content via a temp file in
 ///   the same stage directory renamed over `owner`, so a crash can leave
 ///   the old marker plus a temp file but never an empty or partial marker
@@ -628,15 +636,28 @@ fn establish_stage_owner_marker(
         // vanished underfoot: never overwrite; proceed with the save.
         _ => return Ok(()),
     }
-    let bytes = match std::fs::read(owner_path) {
-        Ok(bytes) => bytes,
+    let versioned_bytes = stage_owner_marker_content(expected_owner).into_bytes();
+    let legacy_bytes = stage_owner_marker_legacy_content(expected_owner).into_bytes();
+    // Bounded read (same discipline as the upgrade-temp sweep): at most one
+    // byte past the longer (versioned) marker; a longer file matches neither.
+    let bytes = match std::fs::File::open(owner_path) {
+        Ok(mut file) => {
+            use std::io::Read as _;
+            let mut buf = Vec::with_capacity(versioned_bytes.len() + 1);
+            match std::io::Read::by_ref(&mut file)
+                .take(versioned_bytes.len() as u64 + 1)
+                .read_to_end(&mut buf)
+            {
+                Ok(_) => buf,
+                Err(_) => return Ok(()),
+            }
+        }
         Err(_) => return Ok(()),
     };
-    let trimmed = String::from_utf8_lossy(&bytes);
-    if trimmed.trim() == stage_owner_marker_content(expected_owner).trim() {
+    if owner_marker_bytes_match(&bytes, &versioned_bytes) {
         return Ok(());
     }
-    if trimmed.trim() != stage_owner_marker_legacy_content(expected_owner).trim() {
+    if !owner_marker_bytes_match(&bytes, &legacy_bytes) {
         return Ok(());
     }
     match std::fs::symlink_metadata(owner_path) {
@@ -700,7 +721,7 @@ fn establish_stage_owner_marker(
 /// Only a regular file is considered; anything else is unproven and left
 /// alone. A regular `current.tmp` is removed only when the `owner` marker
 /// inside the stage dir is a regular file (checked with `SYMLINK_NOFOLLOW`,
-/// never followed) whose trimmed content equals the versioned marker for the
+/// never followed) whose bytes are exactly the versioned marker for the
 /// opening store (see `stage_owner_marker_content`). Otherwise the bytes are
 /// unattributable -- possibly committed at this slot by a predecessor
 /// version -- and recovery refuses to open, naming the ambiguous stage file
@@ -774,7 +795,7 @@ fn recover_owned_stage(
 
 /// Whether `current.tmp` (already known to be a regular file relative to the
 /// pinned `dirfd`) is attributable to the opening store: the `owner` marker
-/// must be a regular file (never followed) whose trimmed content equals the
+/// must be a regular file (never followed) whose bytes are exactly the
 /// versioned marker for the opening store (see
 /// `stage_owner_marker_content`). Missing, mismatched, non-regular or
 /// unreadable markers mean unattributable.
@@ -794,7 +815,7 @@ fn stage_tmp_is_attributable(
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
         return false;
     }
-    let owned: std::fs::File = match rustix::fs::openat(
+    let mut owned: std::fs::File = match rustix::fs::openat(
         dirfd,
         "owner",
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -803,18 +824,28 @@ fn stage_tmp_is_attributable(
         Ok(fd) => fd.into(),
         Err(_) => return false,
     };
-    let mut bytes = Vec::new();
-    if std::io::Read::read_to_end(&mut &owned, &mut bytes).is_err() {
-        return false;
+    // Bounded read (same discipline as the upgrade-temp sweep): at most one
+    // byte past the expected marker; a longer file cannot be exactly equal.
+    let versioned = stage_owner_marker_content(expected).into_bytes();
+    {
+        use std::io::Read as _;
+        let mut bytes = Vec::with_capacity(versioned.len() + 1);
+        if owned
+            .by_ref()
+            .take(versioned.len() as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return false;
+        }
+        owner_marker_bytes_match(&bytes, &versioned)
     }
-    let trimmed = String::from_utf8_lossy(&bytes);
-    trimmed.trim() == stage_owner_marker_content(expected).trim()
 }
 
 /// Pathname check-then-use fallback where no dirfd-relative API exists (same
 /// residual rename-swap race accepted there is documented at the call site).
 /// A regular `current.tmp` is removed only when the `owner` marker is a
-/// regular file (lstat-checked, never followed) whose trimmed content equals
+/// regular file (lstat-checked, never followed) whose bytes are exactly
 /// the versioned marker for the opening store (see
 /// `stage_owner_marker_content`); otherwise recovery refuses to open, naming
 /// the ambiguous stage file and instructing the operator to move it aside
@@ -886,7 +917,7 @@ fn recover_owned_stage(
 
 /// Whether `current.tmp` is attributable to the opening store: the `owner`
 /// marker must be a regular file (lstat-checked, never followed) whose
-/// trimmed content equals the versioned marker for the opening store (see
+/// bytes are exactly the versioned marker for the opening store (see
 /// `stage_owner_marker_content`). Missing, mismatched, non-regular or
 /// unreadable markers mean unattributable.
 #[cfg(not(unix))]
@@ -902,12 +933,25 @@ fn stage_tmp_is_attributable(
         Ok(meta) if meta.file_type().is_file() => {}
         _ => return false,
     }
-    match std::fs::read(&owner_path) {
-        Ok(bytes) => {
-            let trimmed = String::from_utf8_lossy(&bytes);
-            trimmed.trim() == stage_owner_marker_content(expected).trim()
+    {
+        // Bounded read (same discipline as the upgrade-temp sweep): at most
+        // one byte past the expected marker; a longer file cannot be exactly
+        // equal.
+        let versioned = stage_owner_marker_content(expected).into_bytes();
+        let mut file = match std::fs::File::open(&owner_path) {
+            Ok(file) => file,
+            Err(_) => return false,
+        };
+        use std::io::Read as _;
+        let mut bytes = Vec::with_capacity(versioned.len() + 1);
+        match file
+            .by_ref()
+            .take(versioned.len() as u64 + 1)
+            .read_to_end(&mut bytes)
+        {
+            Ok(_) => owner_marker_bytes_match(&bytes, &versioned),
+            Err(_) => false,
         }
-        Err(_) => false,
     }
 }
 

@@ -2588,6 +2588,128 @@ async fn stage_owner_marker_leaves_foreign_marker_untouched() {
     );
 }
 
+#[tokio::test]
+async fn stage_recovery_rejects_padded_versioned_owner_marker() {
+    // Seq 913: attribution is exact bytes; a whitespace-padded copy of the
+    // versioned marker never authorizes deleting a peer store's
+    // `current.tmp`. Each padded variant must refuse exactly like a missing
+    // or mismatched marker, preserving both files byte-for-byte.
+    let dir = tempfile::tempdir().unwrap();
+    let path_a = dir.path().join("a.json");
+    {
+        let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
+        repo_a
+            .create_token_family(&family("a-kept", "h-a", Some(200)))
+            .await
+            .unwrap();
+    }
+    let seed_path = dir.path().join("seed.json");
+    {
+        let seed = FileRepository::new(seed_path.to_str().unwrap())
+            .await
+            .unwrap();
+        seed.create_token_family(&family("b-kept", "h-b", Some(200)))
+            .await
+            .unwrap();
+    }
+    let seed_bytes = std::fs::read(&seed_path).unwrap();
+    let a_stage_dir = path_a.with_added_extension("stage");
+    let a_stage_file = a_stage_dir.join("current.tmp");
+    let owner_path = a_stage_dir.join("owner");
+    let versioned = stage_owner_marker_content(path_a.file_name().unwrap());
+    for (label, marker) in [
+        ("leading space", format!(" {versioned}")),
+        ("trailing newline", format!("{versioned}\n")),
+        ("surrounding whitespace", format!("  {versioned}  \n")),
+    ] {
+        std::fs::create_dir_all(&a_stage_dir).unwrap();
+        std::fs::write(&a_stage_file, &seed_bytes).unwrap();
+        std::fs::write(&owner_path, marker.as_bytes()).unwrap();
+        let before_tmp = std::fs::read(&a_stage_file).unwrap();
+        let before_marker = std::fs::read(&owner_path).unwrap();
+        let error = FileRepository::new(path_a.to_str().unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&a_stage_file.display().to_string()),
+            "{label}: refusal must name the ambiguous stage file, got {error:?}"
+        );
+        assert!(
+            error.to_string().contains("move it aside"),
+            "{label}: refusal must instruct the operator to move the file aside, got {error:?}"
+        );
+        assert_eq!(
+            std::fs::read(&a_stage_file).unwrap(),
+            before_tmp,
+            "{label}: unattributable bytes must survive byte-for-byte"
+        );
+        assert_eq!(
+            std::fs::read(&a_stage_file).unwrap(),
+            seed_bytes,
+            "{label}: peer bytes must survive byte-for-byte"
+        );
+        assert_eq!(
+            std::fs::read(&owner_path).unwrap(),
+            before_marker,
+            "{label}: padded marker must survive byte-for-byte"
+        );
+        assert!(
+            a_stage_file.exists(),
+            "{label}: refused stage file must not be unlinked or renamed aside"
+        );
+        // Next case starts from a clean slot, as if the operator had moved
+        // the ambiguous file aside.
+        std::fs::remove_file(&a_stage_file).unwrap();
+        std::fs::remove_file(&owner_path).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn stage_owner_marker_leaves_padded_legacy_marker_untouched() {
+    // Seq 913: a whitespace-padded bare basename is foreign, never legacy.
+    // A save must leave it byte-identical (never upgrade it) and otherwise
+    // behave exactly like a foreign marker: the save succeeds without
+    // stranding a stage file.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("padded-legacy-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let stage_file = stage_dir.join("current.tmp");
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+    for (index, marker) in [
+        format!(" {basename}"),
+        format!("{basename}\n"),
+        format!("  {basename}  \n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        std::fs::write(&owner_path, marker.as_bytes()).unwrap();
+        repo.create_token_family(&family(&format!("padded-legacy-next-{index}"), "h2", None))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&owner_path).unwrap(),
+            marker.as_bytes(),
+            "save must leave a padded legacy marker byte-identical (never upgrade foreign bytes)"
+        );
+        assert_ne!(
+            std::fs::read(&owner_path).unwrap(),
+            versioned.as_bytes(),
+            "padded legacy marker must never be upgraded to the versioned content"
+        );
+        assert!(
+            !stage_file.exists(),
+            "successful save must not strand a stage file"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn store_path_symlink_into_stage_namespace_is_refused() {

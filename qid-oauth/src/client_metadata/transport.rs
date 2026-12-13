@@ -109,7 +109,7 @@ impl<'a> MetadataSource<'a> {
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .filter(|left| !left.is_zero())
-            .ok_or(Invalid)?;
+            .ok_or(MetadataError::Transient)?;
         let client = pinned_client(&host, first, remaining)
             .https_only(true)
             .build()
@@ -187,10 +187,13 @@ where
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .filter(|left| !left.is_zero())
-        .ok_or(Invalid)?;
+        .ok_or(MetadataError::Transient)?;
+    // Deadline exhaustion reached no conclusion about the metadata, so it
+    // is transient (callers may retry), unlike forbidden resolved addresses
+    // or malformed policy below, which stay Invalid.
     let resolved = tokio::time::timeout(remaining, resolver)
         .await
-        .map_err(|_| Invalid)?
+        .map_err(|_| MetadataError::Transient)?
         .map_err(|_| Invalid)?;
     if resolved.is_empty() || resolved.iter().any(|addr| !cimd::public_unicast(addr.ip())) {
         return Err(Invalid);
@@ -449,7 +452,7 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(result.err(), Some(Invalid));
+        assert_eq!(result.err(), Some(MetadataError::Transient));
         assert!(
             start.elapsed() < Duration::from_millis(500),
             "elapsed: {:?}",

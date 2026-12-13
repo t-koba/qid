@@ -2578,19 +2578,26 @@ async fn authzen_search_dense_permits_exit_early_without_rescanning() {
             .create_user(&search_user(&group[0], Some(&group[2])))
             .await
             .expect("create user");
-        // The client ID also occurs as an email; evaluate the overlap only once.
+        // Interleaved service-account identifiers must not appear in a
+        // `user` search; only user IDs and emails are `user` members.
         state
             .repo
             .create_service_account(&search_service_account(&group[1], &group[2]))
             .await
             .expect("create service account");
     }
+    let expected: Vec<&String> = ids
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i % 3 != 1)
+        .map(|(_, id)| id)
+        .collect();
     let app = boxcar_app(&state);
     let mut body = serde_json::json!({
-        "subject": {"type": "person"}, "action": {"name": "document.read"},
+        "subject": {"type": "user"}, "action": {"name": "document.read"},
         "resource": {"type": "document", "id": "reports.example"}, "page": {"limit": 1}
     });
-    for (i, id) in ids.iter().enumerate() {
+    for (i, id) in expected.iter().enumerate() {
         SEARCH_FETCH_COUNT.set(0);
         SEARCH_EVALUATION_COUNT.set(0);
         let (status, page) =
@@ -2598,12 +2605,12 @@ async fn authzen_search_dense_permits_exit_early_without_rescanning() {
         assert_eq!(status, axum::http::StatusCode::OK, "{page}");
         assert_eq!(
             page["results"],
-            serde_json::json!([{"type":"person", "id":id}])
+            serde_json::json!([{"type":"user", "id":id}])
         );
-        assert_eq!(SEARCH_FETCH_COUNT.get(), (ids.len() - i).min(3));
+        assert_eq!(SEARCH_FETCH_COUNT.get(), (expected.len() - i).min(3));
         assert_eq!(SEARCH_EVALUATION_COUNT.get(), 1);
         let next = page["page"]["next_token"].as_str().expect("token");
-        assert_eq!(next.is_empty(), i + 1 == ids.len());
+        assert_eq!(next.is_empty(), i + 1 == expected.len());
         body["page"]["token"] = next.into();
     }
 }
@@ -2771,10 +2778,6 @@ async fn authzen_search_subject_selects_inventory_by_type() {
     for (kind, expected) in [
         ("service_account", vec!["client-1", "sa-1"]),
         ("user", vec!["alice", "alice@example.com"]),
-        (
-            "person",
-            vec!["alice", "alice@example.com", "client-1", "sa-1"],
-        ),
     ] {
         let body = serde_json::json!({
             "subject": {"type": kind},
@@ -2793,6 +2796,21 @@ async fn authzen_search_subject_selects_inventory_by_type() {
             .collect();
         assert_eq!(ids, expected);
         assert!(search_page(&json).is_none());
+    }
+
+    // Types with no qid subject inventory return empty: permission to
+    // evaluate a synthesized tuple does not establish membership in them.
+    for kind in ["person", "robot"] {
+        let body = serde_json::json!({
+            "subject": {"type": kind},
+            "action": {"name": "document.read"},
+            "resource": {"type": "document", "id": "reports.example"}
+        });
+        let (status, json) =
+            post_search_body_at(app.clone(), &state, "/access/v1/search/subject", &body).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{kind}: {json}");
+        assert_eq!(search_results(&json).len(), 0, "{kind}: {json}");
+        assert!(search_page(&json).is_none(), "{kind}: {json}");
     }
 }
 

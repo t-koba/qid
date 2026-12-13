@@ -1457,32 +1457,38 @@ async fn do_authzen_search_subject<R: Repository>(
         message: "AuthZEN scan budget leaves no room for a continuation probe".into(),
     })?;
     let after = pagination.cursor.as_deref();
-    // Each branch is already distinct, so its first fetch identifiers suffice
-    // for the first fetch distinct identifiers of the union, even with overlap.
+    // Subject types are qid's own kinds: only `user` and `service_account`
+    // name an enumerable inventory, under their canonical type. Any other
+    // requested type has no members in qid's subject model, so it returns
+    // empty rather than relabeling another kind's identifiers. Each branch
+    // is already distinct, so merging the (at most two) branches suffices.
     let mut candidates = Vec::new();
-    if query.r#type != AUTHZEN_SEARCH_SUBJECT_TYPE_SERVICE_ACCOUNT {
-        let realm = auth.realm_id.clone().into();
-        candidates.extend(state.repo.list_user_ids_after(&realm, after, fetch).await?);
-        candidates.extend(
-            state
-                .repo
-                .list_user_emails_after(&realm, after, fetch)
-                .await?,
-        );
-    }
-    if query.r#type != AUTHZEN_SEARCH_SUBJECT_TYPE_USER {
-        candidates.extend(
-            state
-                .repo
-                .list_service_account_ids_after(&auth.realm_id, after, fetch)
-                .await?,
-        );
-        candidates.extend(
-            state
-                .repo
-                .list_service_account_client_ids_after(&auth.realm_id, after, fetch)
-                .await?,
-        );
+    match query.r#type.as_str() {
+        AUTHZEN_SEARCH_SUBJECT_TYPE_USER => {
+            let realm = auth.realm_id.clone().into();
+            candidates.extend(state.repo.list_user_ids_after(&realm, after, fetch).await?);
+            candidates.extend(
+                state
+                    .repo
+                    .list_user_emails_after(&realm, after, fetch)
+                    .await?,
+            );
+        }
+        AUTHZEN_SEARCH_SUBJECT_TYPE_SERVICE_ACCOUNT => {
+            candidates.extend(
+                state
+                    .repo
+                    .list_service_account_ids_after(&auth.realm_id, after, fetch)
+                    .await?,
+            );
+            candidates.extend(
+                state
+                    .repo
+                    .list_service_account_client_ids_after(&auth.realm_id, after, fetch)
+                    .await?,
+            );
+        }
+        _ => {}
     }
     candidates.sort_unstable();
     candidates.dedup();

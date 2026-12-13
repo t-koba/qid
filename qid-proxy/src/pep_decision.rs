@@ -1025,6 +1025,10 @@ fn mark_authzen_deny_truncation(response: &mut AuthZenEvaluationResponse) {
 pub const AUTHZEN_SEARCH_SUBJECT_TYPE_USER: &str = "user";
 /// Realm service accounts by record ID and OAuth client ID.
 pub const AUTHZEN_SEARCH_SUBJECT_TYPE_SERVICE_ACCOUNT: &str = "service_account";
+/// Canonical resource type whose declared inventory is the realm's configured
+/// OAuth resource servers (audiences plus resource indicators), used when
+/// `authzen_resource_types` has no entry for it.
+pub const AUTHZEN_SEARCH_RESOURCE_TYPE_RESOURCE_SERVER: &str = "resource_server";
 // Missing pagination fields are optional; explicit null is not a value.
 fn present_page_field<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     d: D,
@@ -1699,21 +1703,31 @@ async fn do_authzen_search_action<R: Repository>(
 /// Resource universe for §8 resource search: the identifiers declared under
 /// the requested type in the realm's `protocols.oauth.authzen_resource_types`
 /// mapping, sorted and deduplicated. A requested type with no mapping entry
-/// enumerates empty rather than relabeling another type's identifiers.
+/// enumerates empty rather than relabeling another type's identifiers, with
+/// one canonical exception: unmapped `resource_server` falls back to the
+/// realm's configured OAuth resource servers (audiences plus resource
+/// indicators), the inventory existing deployments already have before any
+/// mapping is declared. An explicit `resource_server` mapping entry wins.
 fn authzen_resource_candidates(
     config: &QidConfig,
     realm_id: &str,
     requested_type: &str,
 ) -> Vec<String> {
     let mut candidates = Vec::new();
-    if let Some(realm) = config.realms.iter().find(|realm| realm.id == realm_id)
-        && let Some(identifiers) = realm
+    if let Some(realm) = config.realms.iter().find(|realm| realm.id == realm_id) {
+        if let Some(identifiers) = realm
             .protocols
             .oauth
             .authzen_resource_types
             .get(requested_type)
-    {
-        candidates.extend(identifiers.iter().cloned());
+        {
+            candidates.extend(identifiers.iter().cloned());
+        } else if requested_type == AUTHZEN_SEARCH_RESOURCE_TYPE_RESOURCE_SERVER {
+            for server in &realm.protocols.oauth.resource_servers {
+                candidates.push(server.audience.clone());
+                candidates.extend(server.resources.iter().cloned());
+            }
+        }
     }
     candidates.sort();
     candidates.dedup();

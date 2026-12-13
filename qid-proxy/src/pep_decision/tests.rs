@@ -2986,6 +2986,55 @@ async fn authzen_search_resource_enumerates_only_requested_type() {
     }
 }
 
+/// The canonical `resource_server` type keeps the pre-mapping OAuth
+/// inventory when the realm declares no mapping entry for it, so existing
+/// deployments retain that search without migrating configuration.
+#[tokio::test]
+async fn authzen_search_resource_server_type_uses_oauth_inventory_by_default() {
+    use qid_core::config::OAuthResourceServerConfig;
+    let mut config = authzen_route_config();
+    config.realms[0].protocols.oauth.resource_servers = vec![OAuthResourceServerConfig {
+        audience: "api://archive".to_string(),
+        resources: vec!["https://docs.example/files".to_string()],
+        scopes: vec![],
+        introspection_client_ids: vec![],
+        token_exchange_requester_client_ids: vec![],
+        require_sender_constraint: false,
+        high_risk: false,
+    }];
+    let fixture = state_with_bundle(
+        config,
+        serde_json::json!({"version": "1", "default_decision": "allow", "rules": []}),
+    )
+    .await;
+    let state = fixture.state();
+    let app = boxcar_app(&state);
+    for (kind, expected) in [
+        (
+            "resource_server",
+            vec!["api://archive", "https://docs.example/files"],
+        ),
+        ("document", vec![]),
+    ] {
+        let body = serde_json::json!({
+            "subject": {"type": "user", "id": "alice"},
+            "action": {"name": "document.read"},
+            "resource": {"type": kind}
+        });
+        let (status, json) =
+            post_search_body_at(app.clone(), &state, "/access/v1/search/resource", &body).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{kind}: {json}");
+        let ids: Vec<&str> = search_results(&json)
+            .iter()
+            .map(|entry| {
+                assert_eq!(entry["type"], kind, "{entry}");
+                entry["id"].as_str().expect("string id")
+            })
+            .collect();
+        assert_eq!(ids, expected, "{kind}: {json}");
+    }
+}
+
 /// Action search: the distinct action names in the active bundle (rule
 /// actions plus nested `MatchAction` expression actions) are the candidate
 /// universe; only names that permit for the fixed subject/resource return.

@@ -894,7 +894,12 @@ denial; no implicit scopes are supplied.
 `realms[].protocols.oauth.authzen_resource_types` declares, per AuthZEN
 resource type, the resource identifiers belonging to that type for
 Authorization API 1.0 §8 resource search. It defaults to an empty map: with
-no entry for the requested type, resource search returns empty. Each key is
+no entry for the requested type, resource search returns empty — except the canonical `resource_server`
+type, which with no entry enumerates the realm's configured
+`resource_servers` (audiences plus resource indicators) as it did before
+this mapping existed, so existing deployments keep that search without
+migrating configuration; an explicit `resource_server` entry overrides the
+fallback. Each key is
 a resource type (blank keys are rejected); each value lists the identifiers
 enumerated for that type when the policy permits them (blank identifiers are
 rejected, an empty list declares an empty set, and duplicates are

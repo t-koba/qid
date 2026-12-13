@@ -355,6 +355,33 @@ fn rekey_records<T: Clone>(
     Ok(changed)
 }
 
+/// Refuse store paths inside the reserved staging namespace.
+///
+/// Every file store owns the sibling `<store>.stage/` directory and its
+/// fixed writer artifact `<store>.stage/current.tmp`. A second repository
+/// whose main file is exactly that artifact (or anywhere under a `*.stage`
+/// directory) would lose committed data when the owning store recovers its
+/// stage on open. The namespace is therefore reserved: no store may open
+/// with a main file inside it. Only `Normal` parent components ending in
+/// `.stage` are refused, so a file literally named `x.stage` in a normal
+/// directory stays allowed.
+fn validate_store_path_not_in_stage_namespace(path: &std::path::Path) -> QidResult<()> {
+    if let Some(parent) = path.parent() {
+        for component in parent.components() {
+            if let std::path::Component::Normal(part) = component
+                && part.to_string_lossy().ends_with(".stage")
+            {
+                return Err(QidError::Config {
+                    message: format!(
+                        "store path {path:?} is inside a reserved staging namespace (*.stage); <store>.stage/current.tmp is owned by the file store's writer"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Remove an abandoned `<stage_dir>/current.tmp` left by an interrupted
 /// save, without ever following a symlinked stage directory.
 ///
@@ -551,6 +578,7 @@ impl FileRepository {
 
     pub async fn new_with_flush_mode(path: &str, flush_mode: FileFlushMode) -> QidResult<Self> {
         let p = PathBuf::from(path);
+        validate_store_path_not_in_stage_namespace(&p)?;
         if let Some(parent) = p.parent() {
             tokio::fs::create_dir_all(parent)
                 .await

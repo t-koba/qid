@@ -2030,6 +2030,99 @@ async fn stage_cleanup_leaves_live_peer_store_alone() {
     assert_eq!(std::fs::read(&unrelated).unwrap(), b"unrelated");
 }
 
+#[tokio::test]
+async fn store_path_inside_stage_namespace_is_refused() {
+    // Exact collision (seq833): `<store>.stage/current.tmp` is the owning
+    // store's writer artifact. A second repository whose main file is
+    // exactly that path must be refused before any lock, recovery or write,
+    // so the bytes are preserved byte-for-byte.
+    let dir = tempfile::tempdir().unwrap();
+    let path_a = dir.path().join("a.json");
+    {
+        let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
+        repo_a
+            .create_token_family(&family("a-kept", "h-a", Some(200)))
+            .await
+            .unwrap();
+    }
+    // Committed bytes a second store would hold: persist a real peer store
+    // elsewhere and copy its exact file bytes into A's stage artifact slot.
+    let seed_path = dir.path().join("seed.json");
+    {
+        let seed = FileRepository::new(seed_path.to_str().unwrap())
+            .await
+            .unwrap();
+        seed.create_token_family(&family("b-kept", "h-b", Some(200)))
+            .await
+            .unwrap();
+    }
+    let seed_bytes = std::fs::read(&seed_path).unwrap();
+    let a_stage_dir = path_a.with_added_extension("stage");
+    let a_stage_file = a_stage_dir.join("current.tmp");
+    std::fs::create_dir_all(&a_stage_dir).unwrap();
+    std::fs::write(&a_stage_file, &seed_bytes).unwrap();
+    let before = std::fs::read(&a_stage_file).unwrap();
+
+    // Opening the stage artifact itself is refused and preserves the bytes.
+    let error = FileRepository::new(a_stage_file.to_str().unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("reserved staging namespace"),
+        "refusal must name the reserved namespace, got {error:?}"
+    );
+    assert!(
+        error.to_string().contains(".stage"),
+        "refusal must name the stage namespace, got {error:?}"
+    );
+    assert_eq!(
+        std::fs::read(&a_stage_file).unwrap(),
+        before,
+        "refused stage-namespace open must preserve the file before any writes"
+    );
+
+    // A still opens and reads its own committed record. Recovery reclaiming
+    // A's own stage artifact inside the reserved namespace is expected, so
+    // no assertion is made here about the planted bytes surviving A open.
+    let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
+    assert_family(&repo_a, "a-kept", "h-a", Some(200)).await;
+    drop(repo_a);
+
+    // No false positives: a normal nested path and a file literally named
+    // `x.stage` in a normal directory (parent has no `*.stage` component)
+    // still open fine.
+    let normal_path = dir.path().join("normal").join("b.json");
+    let repo_normal = FileRepository::new(normal_path.to_str().unwrap())
+        .await
+        .unwrap();
+    repo_normal
+        .create_token_family(&family("n-kept", "h-n", Some(200)))
+        .await
+        .unwrap();
+    assert_family(&repo_normal, "n-kept", "h-n", Some(200)).await;
+    drop(repo_normal);
+    let reopened = FileRepository::new(normal_path.to_str().unwrap())
+        .await
+        .unwrap();
+    assert_family(&reopened, "n-kept", "h-n", Some(200)).await;
+    drop(reopened);
+
+    let dot_stage_file = dir.path().join("normal").join("x.stage");
+    let repo_dot = FileRepository::new(dot_stage_file.to_str().unwrap())
+        .await
+        .unwrap();
+    repo_dot
+        .create_token_family(&family("x-kept", "h-x", Some(200)))
+        .await
+        .unwrap();
+    assert_family(&repo_dot, "x-kept", "h-x", Some(200)).await;
+    drop(repo_dot);
+    let repo_dot_reopen = FileRepository::new(dot_stage_file.to_str().unwrap())
+        .await
+        .unwrap();
+    assert_family(&repo_dot_reopen, "x-kept", "h-x", Some(200)).await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn stage_recovery_leaves_symlinked_stage_dir_foreign_file_alone() {

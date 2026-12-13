@@ -441,7 +441,7 @@ then renames it over the live file. Failed saves attempt to remove their own
 stage. A pre-existing file or directory blocks saves rather than being overwritten.
 After an interruption, stop all writers, verify the live store and confirm the
 stage belongs to that store before removing it. Treat it as sensitive: it can
-contain uncommitted records. Never promote it as a backup.
+contain uncommitted records. Never promote it as a backup. The `*.stage` namespace is reserved: `<store>.stage/current.tmp` is owned by the file store's writer, so no store file may live inside a `*.stage` directory; such paths are refused on open.
 
 ## Push and Protocol State Cleanup
 

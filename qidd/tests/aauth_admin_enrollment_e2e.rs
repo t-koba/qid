@@ -276,7 +276,6 @@ fn signed_get(
 #[tokio::test]
 async fn admin_enrollment_workflow_gates_aauth_verification() {
     let (app, state, _dir) = setup().await;
-    let now = qid_core::util::now_seconds();
 
     // Fresh key pair; the public half travels over the admin API.
     let generated = qid_crypto::jwk::generate_es256("e2e").unwrap();
@@ -300,6 +299,14 @@ async fn admin_enrollment_workflow_gates_aauth_verification() {
     let view = response_json(enroll).await;
     assert_eq!(view["agent_id"], AGENT);
     assert_eq!(view["revoked"], false);
+    // Verify at the server-assigned creation second: the enrollment is usable
+    // in `[created_at, expires_at)`, while a client-captured pre-enroll `now`
+    // can be stale by one second when the wall clock ticks between capture
+    // and the admin handler's `audit.created_at` (correctly failing closed as
+    // `InvalidKey` via `is_usable_at`).
+    let now = view["created_at"]
+        .as_u64()
+        .expect("enroll view carries created_at");
 
     // 2. A signed agent request verifies while the enrollment is usable.
     let realm = RealmId::from("r");

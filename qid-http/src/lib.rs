@@ -120,6 +120,33 @@ pub fn oauth_error_response_with_description(
         .into_response()
 }
 
+/// Build a RFC 9449 section 9 resource-server nonce challenge.
+///
+/// A DPoP-bound presentation that fails only on its nonce (missing or
+/// unknown/consumed/expired) answers 401 with a `DPoP` `WWW-Authenticate`
+/// challenge carrying `error="use_nonce"` plus a fresh `DPoP-Nonce` header so
+/// a conforming client can retry with the same key. The JSON body stays an
+/// `invalid_token` error and never carries user claims; other validation
+/// failures keep their existing response and never use this helper.
+pub fn dpop_nonce_challenge_response(description: &str, nonce: Option<&str>) -> Response {
+    let safe_description = description.replace('"', "'");
+    let value = format!("DPoP error=\"use_nonce\", error_description=\"{safe_description}\"",);
+    let mut response = oauth_error_response_with_description(
+        StatusCode::UNAUTHORIZED,
+        "invalid_token",
+        description,
+    );
+    if let Ok(challenge) = HeaderValue::from_str(&value) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("www-authenticate"), challenge);
+    }
+    if let Some(nonce) = nonce.and_then(|nonce| HeaderValue::from_str(nonce).ok()) {
+        response.headers_mut().insert("DPoP-Nonce", nonce);
+    }
+    response
+}
+
 /// Attach a DPoP-Nonce challenge header to an OAuth error response.
 ///
 /// Structured DPoP nonce failures (RFC 9449 section 8) keep HTTP 400 with

@@ -295,7 +295,8 @@ pub use device_flow::{
 };
 pub use introspect::{
     DecodedAccessToken, bearer_token_from_value, decode_access_token,
-    enforce_sender_constrained_access_token, extract_bearer_token, introspect,
+    enforce_sender_constrained_access_token, enforce_sender_constrained_access_token_with_nonce,
+    extract_bearer_token, introspect,
 };
 pub use revoke::revoke;
 pub use token::token;

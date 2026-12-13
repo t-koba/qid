@@ -861,7 +861,83 @@ async fn userinfo<R: Repository>(
     if !eligible {
         return invalid_token("access token is not valid for UserInfo");
     }
-    if let Err(error) = qid_oauth::endpoints::enforce_sender_constrained_access_token(
+    // RFC 9449 section 9: when the token realm requires a DPoP nonce, a
+    // DPoP-bound presentation without a usable nonce answers 401 with a DPoP
+    // `use_nonce` challenge and a fresh `DPoP-Nonce` instead of user claims.
+    // Other validation failures keep the existing `invalid_token` response,
+    // and certificate-only presentations are unchanged.
+    if realm.protocols.oauth.dpop.nonce && dpop_binding.is_some() {
+        let proof_token = match qid_oauth::dpop::extract_dpop_header(&headers) {
+            Ok(header) => match header
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                Some(proof) => match qid_oauth::dpop::extract_dpop_jkt(proof) {
+                    Ok(token) => Some(token),
+                    Err(error) => return invalid_token(&error.to_string()),
+                },
+                None => None,
+            },
+            Err(error) => return invalid_token(&error.to_string()),
+        };
+        match proof_token {
+            None => {
+                if let Err(error) = qid_oauth::endpoints::enforce_sender_constrained_access_token(
+                    &state,
+                    &headers,
+                    &Method::GET,
+                    &htu,
+                    token,
+                    &decoded,
+                ) {
+                    return invalid_token(&error.to_string());
+                }
+            }
+            Some(proof) => {
+                let required_nonce = match qid_oauth::dpop::dpop_nonce_from_proof(&proof) {
+                    Ok(nonce) => nonce,
+                    Err(error) => return invalid_token(&error.to_string()),
+                };
+                match required_nonce {
+                    None => {
+                        let fresh = state
+                            .dpop_state
+                            .issue_nonce(util::now_seconds())
+                            .ok();
+                        return qid_http::dpop_nonce_challenge_response(
+                            "DPoP proof nonce is required",
+                            fresh.as_deref(),
+                        );
+                    }
+                    Some(required) => {
+                        match qid_oauth::endpoints::enforce_sender_constrained_access_token_with_nonce(
+                            &state,
+                            &headers,
+                            &Method::GET,
+                            &htu,
+                            token,
+                            &decoded,
+                            Some(&required),
+                        ) {
+                            Ok(()) => {}
+                            Err(qid_core::error::QidError::DpopNonce { message }) => {
+                                let fresh = state
+                                    .dpop_state
+                                    .issue_nonce(util::now_seconds())
+                                    .ok();
+                                return qid_http::dpop_nonce_challenge_response(
+                                    &message,
+                                    fresh.as_deref(),
+                                );
+                            }
+                            Err(error) => return invalid_token(&error.to_string()),
+                        }
+                    }
+                }
+            }
+        }
+    } else if let Err(error) = qid_oauth::endpoints::enforce_sender_constrained_access_token(
         &state,
         &headers,
         &Method::GET,

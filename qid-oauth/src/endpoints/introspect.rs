@@ -67,6 +67,32 @@ pub fn enforce_sender_constrained_access_token<R: Repository>(
     access_token: &str,
     decoded: &DecodedAccessToken,
 ) -> QidResult<()> {
+    enforce_sender_constrained_access_token_with_nonce(
+        state,
+        headers,
+        method,
+        htu,
+        access_token,
+        decoded,
+        None,
+    )
+}
+
+/// Enforce a sender-constrained access token with an optional DPoP nonce.
+///
+/// `required_nonce` carries the nonce already extracted from the presented
+/// proof when the realm requires one (`oauth.dpop.nonce`); `None` preserves
+/// the historical behavior without nonce consumption. The DPoP branch is the
+/// only nonce consumer here, so certificate-only presentations are unchanged.
+pub fn enforce_sender_constrained_access_token_with_nonce<R: Repository>(
+    state: &SharedState<R>,
+    headers: &HeaderMap,
+    method: &Method,
+    htu: &str,
+    access_token: &str,
+    decoded: &DecodedAccessToken,
+    required_nonce: Option<&str>,
+) -> QidResult<()> {
     let Some(cnf) = decoded.cnf.as_ref() else {
         return Ok(());
     };
@@ -95,7 +121,7 @@ pub fn enforce_sender_constrained_access_token<R: Repository>(
             &proof_token,
             method.as_str(),
             htu,
-            None,
+            required_nonce,
             state.signer.as_ref(),
         )?;
         crate::dpop::validate_dpop_ath(&proof_token, access_token)?;

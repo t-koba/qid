@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Barrier;
 
+pub mod attestation;
+
 #[path = "sqlite_schema.rs"]
 mod sqlite_schema;
 pub use sqlite_schema::{copy_schema_template, remove_sqlite_database_files};

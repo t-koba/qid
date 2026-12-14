@@ -1035,6 +1035,14 @@ fn journal_stage_sidecar_attempt(
         if journal.set_len(complete_len).is_err() {
             return Err(ambiguous_stage_owner_err(stage_dir));
         }
+        if complete_len < bytes.len() as u64 {
+            // Torn-tail truncation shortened the file: sync the truncation
+            // before writing the new record, so a power-loss-resurrected
+            // torn tail cannot overwrite the record region.
+            if journal.sync_all().is_err() {
+                return Err(ambiguous_stage_owner_err(stage_dir));
+            }
+        }
         if journal
             .seek(std::io::SeekFrom::Start(complete_len))
             .is_err()
@@ -1113,6 +1121,14 @@ fn journal_stage_sidecar_attempt(
     if journal.set_len(complete_len).is_err() {
         return Err(ambiguous_stage_owner_err(stage_dir));
     }
+    if complete_len < bytes.len() as u64 {
+        // Torn-tail truncation shortened the file: sync the truncation
+        // before writing the new record, so a power-loss-resurrected torn
+        // tail cannot overwrite the record region.
+        if journal.sync_all().is_err() {
+            return Err(ambiguous_stage_owner_err(stage_dir));
+        }
+    }
     if journal
         .seek(std::io::SeekFrom::Start(complete_len))
         .is_err()
@@ -1136,9 +1152,11 @@ fn journal_stage_sidecar_attempt(
 /// Truncate the attempt journal to zero after enumeration+retirement passed
 /// and before journaling the new attempt (seq957 journal end-of-life).
 ///
-/// Truncation happens only after the bounded enumeration passed fully and
-/// the collected own-residue temps were removed, so no present temp still
-/// needs its record: retired temps are gone, and non-retired journaled
+/// Truncation happens only after the bounded enumeration passed fully, the
+/// collected own-residue temps were removed, and those removals were made
+/// durable by a container-dir sync (seq959 ordering: retirement durable
+/// before the records that authorize it are discarded), so no present temp
+/// still needs its record: retired temps are gone, and non-retired journaled
 /// entries (for example symlink-swapped temps that became
 /// foreign-preserved) need no record either. A crash during or after the
 /// truncate leaves an empty or pre-truncate journal, both of which parse,
@@ -1206,7 +1224,8 @@ fn truncate_stage_sidecar_journal(
 /// Truncate the attempt journal to zero after enumeration+retirement passed
 /// and before journaling the new attempt (seq957 journal end-of-life).
 ///
-/// See the unix branch for the crash-safety contract. The existing occupant
+/// See the unix branch for the crash-safety contract (retirements are
+/// dir-synced before truncation, seq959). The existing occupant
 /// (if any) must be a regular file (`symlink_metadata`, never followed);
 /// absent is a vacuous success. The file `sync_all` stays mandatory; the
 /// container dir sync is best-effort via `sync_sidecar_dir_best_effort`
@@ -1560,15 +1579,42 @@ fn ensure_sidecar_inner_in_existing_dir(
             return Err(ambiguous_stage_owner_err(stage_dir));
         }
     }
-    // Journal end-of-life (seq957): truncate to zero after enumeration and
-    // retirement passed and before journaling the new attempt. Truncation
-    // happens only here, so no present temp still needs its record (retired
-    // ones are gone; non-retired journaled entries such as symlink-swapped
-    // temps became foreign-preserved, which is safe). A crash during or
-    // after truncate leaves an empty or pre-truncate journal, both
-    // parseable, and no temp is created until the new record is
-    // appended+synced. A truncate failure fails closed without creating a
-    // temp.
+    // Crash-ordering (seq959): retirement must be durable before the journal
+    // records that authorize it are discarded. Sync the container directory
+    // after all removals succeed and before truncating the journal; placed
+    // unconditionally (even when nothing was retired) for simplicity. Unix
+    // fsyncs the pinned container dirfd and fails closed before any
+    // truncation, leaving the journal intact so a retry pass re-derives
+    // ownership; non-unix syncs best-effort (seq956 consistency).
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        let sync_fd = match rustix::fs::open(
+            sidecar_path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(_) => return Err(ambiguous_stage_owner_err(stage_dir)),
+        };
+        if rustix::fs::fsync(&sync_fd).is_err() {
+            return Err(ambiguous_stage_owner_err(stage_dir));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        sync_sidecar_dir_best_effort(sidecar_path);
+    }
+    // Journal end-of-life (seq957): truncate to zero after enumeration,
+    // retirement, and the retirement dir-sync above passed, and before
+    // journaling the new attempt. Truncation happens only here, so no
+    // present temp still needs its record (retired ones are gone and that
+    // removal is durable; non-retired journaled entries such as
+    // symlink-swapped temps became foreign-preserved, which is safe). A
+    // crash during or after truncate leaves an empty or pre-truncate
+    // journal, both parseable, and no temp is created until the new record
+    // is appended+synced. A truncate failure fails closed without creating
+    // a temp.
     truncate_stage_sidecar_journal(sidecar_path, stage_dir)?;
     publish_fresh_inner_via_temp(sidecar_path, expected_owner, stage_dir)
 }

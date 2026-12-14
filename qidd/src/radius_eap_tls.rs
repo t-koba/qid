@@ -118,7 +118,9 @@ pub(super) async fn serve_radsec(
                         let response = response.await.map_err(|_| unavailable())?;
                         Ok(response.map(|mut wire| std::mem::take(&mut *wire)))
                     }
-                    None => handle_radius_v11_request(bytes, context, non_eap, eap).await,
+                    None => {
+                        handle_radius_v11_request(bytes, context, non_eap, eap, accounting).await
+                    }
                 }
             }
         },
@@ -132,6 +134,7 @@ async fn handle_radius_v11_request(
     context: RadiusAccessRequestContext,
     non_eap: RadiusAccessAuthorizer,
     eap: Option<mpsc::Sender<RadSecEapRequest>>,
+    accounting_enabled: bool,
 ) -> QidResult<Option<Vec<u8>>> {
     use RadiusV11ErrorCause::{InvalidRequest, ResourcesUnavailable, UnsupportedService};
 
@@ -155,6 +158,16 @@ async fn handle_radius_v11_request(
     };
     match packet.code {
         RadiusCode::AccountingRequest => {
+            if accounting_enabled {
+                let mut attributes = Vec::new();
+                preserve_radius_proxy_state(&packet.attributes, &mut attributes);
+                return encode_radius_v11_response(
+                    packet.token,
+                    RadiusCode::AccountingResponse,
+                    attributes,
+                )
+                .map(Some);
+            }
             return radius_v11_protocol_error(packet.token, UnsupportedService).map(Some);
         }
         RadiusCode::AccessRequest => {}

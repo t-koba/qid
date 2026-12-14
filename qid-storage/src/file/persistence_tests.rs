@@ -4795,36 +4795,28 @@ async fn stage_owner_marker_save_refuses_nonregular_owner() {
         "first save must record the versioned marker"
     );
 
-    // Broken symlink owner.
+    // Broken symlinks can be created portably only on Unix without special
+    // privileges. On other platforms leave `owner` absent and exercise the
+    // directory case below; do not mistake a successful fresh marker create
+    // for a symlink rejection.
     std::fs::remove_file(&owner_path).unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink("definitely-missing-target", &owner_path).unwrap();
-    #[cfg(not(unix))]
-    std::fs::write(&owner_path, b"placeholder").unwrap();
-    #[cfg(not(unix))]
-    std::fs::remove_file(&owner_path).unwrap();
-    let error = repo
-        .create_token_family(&family("nonregular-next-symlink", "h2", None))
-        .await
-        .unwrap_err();
-    assert!(
-        error.to_string().contains("ambiguous store stage file")
-            || error.to_string().contains("failed to stage store file"),
-        "symlink owner save must fail closed, got {error:?}"
-    );
-    assert!(
-        !stage_file.exists(),
-        "refused save must not stage a stage file"
-    );
-    // Restore a regular foreign marker for the directory case below; first
-    // remove the symlink.
-    let _ = std::fs::remove_file(&owner_path);
-    #[cfg(not(unix))]
     {
-        // Non-unix symlink coverage is best-effort; restore a regular owner
-        // so the directory case below runs on a known state.
-        std::fs::write(&owner_path, b"foreign").unwrap();
-        let _ = std::fs::remove_file(&owner_path);
+        std::os::unix::fs::symlink("definitely-missing-target", &owner_path).unwrap();
+        let error = repo
+            .create_token_family(&family("nonregular-next-symlink", "h2", None))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("ambiguous store stage file")
+                || error.to_string().contains("failed to stage store file"),
+            "symlink owner save must fail closed, got {error:?}"
+        );
+        assert!(
+            !stage_file.exists(),
+            "refused save must not stage a stage file"
+        );
+        std::fs::remove_file(&owner_path).unwrap();
     }
 
     // Directory owner.
@@ -5250,6 +5242,7 @@ async fn stage_sidecar_sync_barrier_order_seq961() {
     assert_journal_is_single_valid_record(&after, "seq961 order");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn stage_sidecar_retire_dir_sync_failure_is_fail_closed_seq961() {
     // seq961: failing the post-retirement container dir sync must fail the

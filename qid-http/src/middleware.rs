@@ -12,7 +12,7 @@ use axum::http::{
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
-use qid_core::config::{CorsConfig, HstsConfig, ServerPaths};
+use qid_core::config::{CONTENT_DIGEST_MAX_BODY_BYTES, CorsConfig, HstsConfig, ServerPaths};
 use qid_core::util::has_valid_percent_escapes;
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 use tracing::{Instrument, info, warn};
@@ -784,7 +784,7 @@ async fn verify_content_digest_and_rebuild(
         return Ok(req);
     }
     let (parts, body) = req.into_parts();
-    let body_bytes = to_bytes(body, 16 * 1024 * 1024)
+    let body_bytes = to_bytes(body, CONTENT_DIGEST_MAX_BODY_BYTES)
         .await
         .map_err(|e| format!("failed to read request body for content-digest: {e}"))?;
     verify_content_digest_header(&parts.headers, &body_bytes)?;

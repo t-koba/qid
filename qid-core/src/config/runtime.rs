@@ -311,6 +311,12 @@ fn default_leader_lease_ttl_seconds() -> u64 {
 
 pub const DEFAULT_MAX_DCR_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 
+/// Largest request body the HTTP message signature content-digest verifier
+/// buffers in memory before hashing (qid-http middleware). Configured
+/// per-route body limits above this cannot be honored while content-digest
+/// verification is required, so configuration load rejects that combination.
+pub const CONTENT_DIGEST_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
 fn default_max_dcr_request_bytes() -> usize {
     DEFAULT_MAX_DCR_REQUEST_BYTES
 }
@@ -446,6 +452,16 @@ impl ServerConfig {
         if self.max_dcr_request_bytes == 0 {
             return Err(QidError::Config {
                 message: "server.max_dcr_request_bytes must be positive".to_string(),
+            });
+        }
+        if self.http_message_signatures.require_content_digest
+            && self.max_dcr_request_bytes > CONTENT_DIGEST_MAX_BODY_BYTES
+        {
+            return Err(QidError::Config {
+                message: format!(
+                    "server.max_dcr_request_bytes {} exceeds the {CONTENT_DIGEST_MAX_BODY_BYTES}-byte content-digest buffering limit; lower it to at most {CONTENT_DIGEST_MAX_BODY_BYTES} or disable http_message_signatures.require_content_digest",
+                    self.max_dcr_request_bytes
+                ),
             });
         }
         self.listen

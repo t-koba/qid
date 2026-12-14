@@ -2,7 +2,7 @@
 //!
 //! Phase 0: request id, trace logging, CORS, CSRF protection, CSP headers, security headers.
 
-use axum::body::{Body, to_bytes};
+use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{
     HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri,
@@ -12,6 +12,7 @@ use axum::http::{
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
+use http_body_util::BodyExt;
 use qid_core::config::{CONTENT_DIGEST_MAX_BODY_BYTES, CorsConfig, HstsConfig, ServerPaths};
 use qid_core::util::has_valid_percent_escapes;
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
@@ -480,6 +481,25 @@ pub struct HttpMessageSignatureConfig {
     /// When `true`, the middleware enforces the mandatory covered
     /// components: `@authority`, `@method`, `@path`, `content-digest`.
     pub require_content_digest: bool,
+    /// Global cap applied to the signed-ingress content-digest read+hash.
+    /// Defaults to `CONTENT_DIGEST_MAX_BODY_BYTES`.
+    pub max_body_bytes: usize,
+    /// Per-route body budgets applied before the signed-ingress
+    /// content-digest read+hash. The first entry whose `path_template`
+    /// matches the request path wins; other routes use `max_body_bytes`.
+    pub route_max_body_bytes: Vec<HttpMessageSignatureRouteBodyLimit>,
+}
+
+/// Per-route signed-ingress request-body budget.
+///
+/// `path_template` uses Axum `:param` segments (for example
+/// `/oauth2/register/:client_id`); matching is segment-wise, so each
+/// `:param` matches exactly one non-empty concrete segment, all other
+/// segments must match exactly, and the segment counts must be equal.
+#[derive(Debug, Clone)]
+pub struct HttpMessageSignatureRouteBodyLimit {
+    pub path_template: String,
+    pub max_body_bytes: usize,
 }
 
 impl Default for HttpMessageSignatureConfig {
@@ -492,6 +512,8 @@ impl Default for HttpMessageSignatureConfig {
             keys: Vec::new(),
             max_age_seconds: 300,
             require_content_digest: true,
+            max_body_bytes: CONTENT_DIGEST_MAX_BODY_BYTES,
+            route_max_body_bytes: Vec::new(),
         }
     }
 }
@@ -533,10 +555,13 @@ pub async fn http_message_signatures_layer(
         Ok(headers) => headers,
         Err(message) => return unauthorized(&message),
     };
-    let req = match verify_content_digest_and_rebuild(req, config.require_content_digest).await {
-        Ok(req) => req,
-        Err(message) => return unauthorized(&message),
-    };
+    let budget = effective_body_limit(&config, req.uri().path());
+    let req =
+        match verify_content_digest_and_rebuild(req, config.require_content_digest, budget).await {
+            Ok(req) => req,
+            Err(ContentDigestError::TooLarge(message)) => return payload_too_large(&message),
+            Err(ContentDigestError::Unauthorized(message)) => return unauthorized(&message),
+        };
     if let Err(message) = verify_http_message_signature(&req, &signature_input, &signature, &config)
     {
         return unauthorized(&message);
@@ -552,6 +577,32 @@ fn unauthorized(message: &str) -> Response {
         HeaderValue::from_static("Signature realm=\"qid\", error=\"invalid_signature\""),
     );
     response
+}
+
+fn payload_too_large(message: &str) -> Response {
+    let body = serde_json::json!({ "error": "payload_too_large", "error_description": message });
+    (StatusCode::PAYLOAD_TOO_LARGE, axum::Json(body)).into_response()
+}
+
+/// Effective signed-ingress body budget for a request path: the first
+/// matching route override wins, otherwise the global cap applies. The
+/// result is always clamped to at most `CONTENT_DIGEST_MAX_BODY_BYTES`.
+fn effective_body_limit(config: &HttpMessageSignatureConfig, path: &str) -> usize {
+    let budget = config
+        .route_max_body_bytes
+        .iter()
+        .find(|entry| matches_path_template(&entry.path_template, path))
+        .map(|entry| entry.max_body_bytes)
+        .unwrap_or(config.max_body_bytes);
+    budget.min(CONTENT_DIGEST_MAX_BODY_BYTES)
+}
+
+/// Why a signed-ingress content-digest check did not produce a request.
+/// `TooLarge` must surface as HTTP 413 before signature verification;
+/// every other failure stays `401 invalid_signature`.
+enum ContentDigestError {
+    Unauthorized(String),
+    TooLarge(String),
 }
 
 /// Verify a single HTTP message signature for the proprietary HMAC-only
@@ -779,16 +830,56 @@ fn parse_signature_header(input: &str, expected_label: &str) -> Result<Vec<u8>, 
 async fn verify_content_digest_and_rebuild(
     req: Request,
     require_content_digest: bool,
-) -> Result<Request, String> {
+    max_body_bytes: usize,
+) -> Result<Request, ContentDigestError> {
     if !require_content_digest {
         return Ok(req);
     }
     let (parts, body) = req.into_parts();
-    let body_bytes = to_bytes(body, CONTENT_DIGEST_MAX_BODY_BYTES)
-        .await
-        .map_err(|e| format!("failed to read request body for content-digest: {e}"))?;
-    verify_content_digest_header(&parts.headers, &body_bytes)?;
+    // Fail fast on a declared length without buffering or hashing so a
+    // lower operator route limit bounds the first byte read on production
+    // signed routing.
+    if let Some(declared) = parts
+        .headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        && declared > max_body_bytes
+    {
+        return Err(ContentDigestError::TooLarge(format!(
+            "request body exceeds the {max_body_bytes}-byte signed-ingress limit"
+        )));
+    }
+    let body_bytes = read_body_with_limit(body, max_body_bytes).await?;
+    verify_content_digest_header(&parts.headers, &body_bytes)
+        .map_err(ContentDigestError::Unauthorized)?;
     Ok(Request::from_parts(parts, Body::from(body_bytes)))
+}
+
+/// Buffer a signed-ingress body with a hard byte cap. Counting frames
+/// manually keeps the over-budget outcome deterministic: exceeding the
+/// budget is `TooLarge`, while transport failures stay unauthorized.
+async fn read_body_with_limit(body: Body, limit: usize) -> Result<Bytes, ContentDigestError> {
+    let mut buffered = Vec::new();
+    let mut body = body;
+    while let Some(frame) = body.frame().await.transpose().map_err(|error| {
+        ContentDigestError::Unauthorized(format!(
+            "failed to read request body for content-digest: {error}"
+        ))
+    })? {
+        let data = match frame.into_data() {
+            Ok(data) => data,
+            // Trailer frames carry no bytes and never count toward the budget.
+            Err(_) => continue,
+        };
+        if buffered.len().saturating_add(data.len()) > limit {
+            return Err(ContentDigestError::TooLarge(format!(
+                "request body exceeds the {limit}-byte signed-ingress limit"
+            )));
+        }
+        buffered.extend_from_slice(&data);
+    }
+    Ok(Bytes::from(buffered))
 }
 
 fn verify_content_digest_header(headers: &HeaderMap, body: &[u8]) -> Result<(), String> {
@@ -1997,6 +2088,214 @@ mod tests {
 
         verify_content_digest_header(&headers, body).unwrap();
         assert!(verify_content_digest_header(&headers, br#"{"ok":false}"#).is_err());
+    }
+
+    #[test]
+    fn route_body_limit_selects_first_match_and_clamps_to_global_cap() {
+        let config = HttpMessageSignatureConfig {
+            max_body_bytes: usize::MAX,
+            route_max_body_bytes: vec![
+                HttpMessageSignatureRouteBodyLimit {
+                    path_template: "/thing/:id".to_string(),
+                    max_body_bytes: 64,
+                },
+                HttpMessageSignatureRouteBodyLimit {
+                    path_template: "/thing/:id".to_string(),
+                    max_body_bytes: 4096,
+                },
+                HttpMessageSignatureRouteBodyLimit {
+                    path_template: "/empty".to_string(),
+                    max_body_bytes: 0,
+                },
+            ],
+            ..HttpMessageSignatureConfig::default()
+        };
+        // First matching override wins.
+        assert_eq!(effective_body_limit(&config, "/thing/123"), 64);
+        // Segment counts must match; the override does not leak sideways.
+        assert_eq!(
+            effective_body_limit(&config, "/thing/123/extra"),
+            CONTENT_DIGEST_MAX_BODY_BYTES
+        );
+        // A zero budget fails closed for any non-empty body.
+        assert_eq!(effective_body_limit(&config, "/empty"), 0);
+        // Overrides above the global buffering cap clamp to the cap.
+        let uncapped = HttpMessageSignatureConfig {
+            route_max_body_bytes: vec![HttpMessageSignatureRouteBodyLimit {
+                path_template: "/big".to_string(),
+                max_body_bytes: usize::MAX,
+            }],
+            ..HttpMessageSignatureConfig::default()
+        };
+        assert_eq!(
+            effective_body_limit(&uncapped, "/big"),
+            CONTENT_DIGEST_MAX_BODY_BYTES
+        );
+        assert_eq!(
+            effective_body_limit(&uncapped, "/other"),
+            CONTENT_DIGEST_MAX_BODY_BYTES
+        );
+    }
+
+    fn signing_secret() -> Vec<u8> {
+        b"test-secret-32-bytes-long-for-hmac".to_vec()
+    }
+
+    fn signed_route_config() -> HttpMessageSignatureConfig {
+        HttpMessageSignatureConfig {
+            shared_secret: signing_secret(),
+            max_body_bytes: CONTENT_DIGEST_MAX_BODY_BYTES,
+            route_max_body_bytes: vec![HttpMessageSignatureRouteBodyLimit {
+                path_template: "/thing/:id".to_string(),
+                max_body_bytes: 64,
+            }],
+            ..HttpMessageSignatureConfig::default()
+        }
+    }
+
+    /// Sign a test request exactly the way production edge clients do:
+    /// `content-digest` over the raw bytes plus an HMAC-SHA256 signature
+    /// covering `@method`, `@path` and `content-digest`.
+    fn sign_test_request(req: &mut Request, body: &[u8]) {
+        use hmac::{Hmac, Mac};
+        use sha2::{Digest, Sha256};
+
+        let digest = Sha256::digest(body);
+        let content_digest = format!(
+            "sha-256=:{}:",
+            base64::engine::general_purpose::STANDARD.encode(digest)
+        );
+        req.headers_mut().insert(
+            "content-digest",
+            HeaderValue::from_str(&content_digest).unwrap(),
+        );
+        let created = qid_core::util::now_seconds();
+        let input = format!(
+            "sig1=(\"@method\" \"@path\" \"content-digest\");alg=\"hmac-sha256\";created={created}"
+        );
+        let parsed = parse_signature_input(&input).unwrap();
+        let base = build_signature_base(req, &parsed).unwrap();
+        let mut mac = Hmac::<Sha256>::new_from_slice(&signing_secret()).unwrap();
+        mac.update(base.as_bytes());
+        // The colon-wrapped byte-sequence form decodes as standard base64.
+        let signature =
+            base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+        req.headers_mut()
+            .insert("signature-input", HeaderValue::from_str(&input).unwrap());
+        req.headers_mut().insert(
+            "signature",
+            HeaderValue::from_str(&format!("sig1=:{signature}:")).unwrap(),
+        );
+    }
+
+    fn signed_post(uri: &str, body: Vec<u8>, with_content_length: bool) -> Request {
+        let len = body.len();
+        let mut builder = Request::builder().method("POST").uri(uri);
+        if with_content_length {
+            builder = builder.header("content-length", len.to_string());
+        }
+        let mut req = builder.body(Body::from(body.clone())).unwrap();
+        sign_test_request(&mut req, &body);
+        req
+    }
+
+    #[tokio::test]
+    async fn signed_ingress_route_body_limit_returns_413_before_handler() {
+        use axum::Router;
+        use axum::routing::post;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use tower::ServiceExt;
+
+        let thing_reached = Arc::new(AtomicBool::new(false));
+        let other_reached = Arc::new(AtomicBool::new(false));
+        let thing_flag = thing_reached.clone();
+        let other_flag = other_reached.clone();
+        let app = Router::new()
+            .route(
+                "/thing/:id",
+                post(move || {
+                    let flag = thing_flag.clone();
+                    async move {
+                        flag.store(true, Ordering::SeqCst);
+                        "ok"
+                    }
+                }),
+            )
+            .route(
+                "/other",
+                post(move || {
+                    let flag = other_flag.clone();
+                    async move {
+                        flag.store(true, Ordering::SeqCst);
+                        "ok"
+                    }
+                }),
+            )
+            .route_layer(axum::middleware::from_fn_with_state(
+                signed_route_config(),
+                http_message_signatures_layer,
+            ));
+
+        // Over budget with a declared Content-Length fails fast with 413.
+        let over = vec![b'x'; 128];
+        let response = app
+            .clone()
+            .oneshot(signed_post(
+                "http://example.com/thing/123",
+                over.clone(),
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            !thing_reached.load(Ordering::SeqCst),
+            "over-budget body must not reach the handler"
+        );
+
+        // Over budget without a declared length is capped while streaming.
+        let response = app
+            .clone()
+            .oneshot(signed_post(
+                "http://example.com/thing/123",
+                over.clone(),
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            !thing_reached.load(Ordering::SeqCst),
+            "chunked over-budget body must not reach the handler"
+        );
+
+        // Within budget a correctly signed body still reaches the handler.
+        let within = vec![b'y'; 32];
+        let response = app
+            .clone()
+            .oneshot(signed_post("http://example.com/thing/123", within, true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            thing_reached.load(Ordering::SeqCst),
+            "within-budget body must reach the handler"
+        );
+
+        // The same body size on a route without an override still reaches
+        // its handler, preserving every other endpoint.
+        let response = app
+            .oneshot(signed_post("http://example.com/other", over, true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            other_reached.load(Ordering::SeqCst),
+            "non-override routes keep the previous budget"
+        );
     }
 
     #[test]

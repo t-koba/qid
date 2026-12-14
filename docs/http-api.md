@@ -84,6 +84,8 @@ token. No other grant discovers clients.
 
 Routes below are installed for OAuth. When `server.http_message_signatures.enabled` is true, token/introspection/revocation/DCR routes are placed behind HTTP Message Signature verification; public browser and approval routes remain unsigned.
 
+Registration and management request bodies are capped by `server.max_dcr_request_bytes` (default 2 MiB). On signed routes the same limit bounds the signature layer's first content-digest read+hash: oversized signed bodies are rejected with HTTP 413 before signature verification, so they never reach parsing.
+
 | Method | Path | Notes |
 | --- | --- | --- |
 | `POST` | configurable `token`, default `/oauth2/token` | Token endpoint. |

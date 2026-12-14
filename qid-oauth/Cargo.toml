@@ -41,6 +41,7 @@ ulid = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+hmac = { workspace = true }
 p256 = { workspace = true }
 bergshamra-dsig = { version = "=0.12.2", default-features = false }
 bergshamra-keys = { version = "=0.12.2", default-features = false }

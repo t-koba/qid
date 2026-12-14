@@ -4331,6 +4331,7 @@ dependencies = [
  "base64 0.22.1",
  "bergshamra-dsig",
  "bergshamra-keys",
+ "hmac 0.12.1",
  "http-body-util",
  "metrics",
  "p256",

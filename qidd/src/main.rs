@@ -390,6 +390,17 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
                 .collect(),
             max_age_seconds: config.server.http_message_signatures.max_age_seconds,
             require_content_digest: config.server.http_message_signatures.require_content_digest,
+            max_body_bytes: qid_core::config::CONTENT_DIGEST_MAX_BODY_BYTES,
+            route_max_body_bytes: vec![
+                qid_http::middleware::HttpMessageSignatureRouteBodyLimit {
+                    path_template: paths.dynamic_client_registration.clone(),
+                    max_body_bytes: config.server.max_dcr_request_bytes,
+                },
+                qid_http::middleware::HttpMessageSignatureRouteBodyLimit {
+                    path_template: paths.dynamic_client_registration_management.clone(),
+                    max_body_bytes: config.server.max_dcr_request_bytes,
+                },
+            ],
         };
         signed_oauth_routes::<AnyRepository>(paths, config.server.max_dcr_request_bytes)
             .route_layer(axum::middleware::from_fn_with_state(

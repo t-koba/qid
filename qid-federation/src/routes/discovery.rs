@@ -19,13 +19,24 @@ use super::providers_from_config;
 pub async fn entity_statement<R: Repository>(State(state): State<Arc<SharedState<R>>>) -> Response {
     let issuer = state.plan.public_base_url.trim_end_matches('/').to_string();
     let now = qid_core::util::now_seconds();
+    // Publish the served JWKS as the entity's `jwks` claim: a superior
+    // binds this entity's statement-verification keys from its Entity
+    // Configuration, and the trust-chain validator verifies subordinate
+    // statements with exactly the keys the superior bound. The no-key
+    // fallback carries an empty key set, which binds nothing.
+    let jwks = state
+        .jwks
+        .get("keys")
+        .and_then(|keys| keys.as_array())
+        .filter(|keys| !keys.is_empty())
+        .map(|_| state.jwks.clone());
     let statement = EntityStatement {
         iss: issuer.clone(),
         sub: issuer.clone(),
         iat: now,
         exp: now + 3600,
         authority_hints: Vec::new(),
-        jwks: None,
+        jwks,
         metadata: Some(FederationMetadata {
             openid_provider: Some(OpenIdProviderMetadata {
                 issuer,

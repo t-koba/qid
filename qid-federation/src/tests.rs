@@ -911,7 +911,7 @@ async fn federation_route_returns_signed_entity_statement_jwt() {
             test_helpers::test_config(),
             repo,
             signer.clone(),
-            serde_json::json!({}),
+            route_jwks.clone(),
         )
         .unwrap(),
     );
@@ -933,19 +933,24 @@ async fn federation_route_returns_signed_entity_statement_jwt() {
     let token = std::str::from_utf8(&body).unwrap().to_string();
     let anchors = vec![TrustAnchor {
         entity_id: "https://id.example.com".to_string(),
-        jwks: Some(route_jwks),
+        jwks: Some(route_jwks.clone()),
         required_trust_marks: Vec::new(),
         trusted_trust_mark_issuers: Vec::new(),
         allowed_redirect_hosts: Vec::new(),
     }];
     let validation = validate_signed_trust_chain(
         "https://id.example.com",
-        &[token],
+        std::slice::from_ref(&token),
         &anchors,
         util::now_seconds(),
     )
     .unwrap();
     assert_eq!(validation.trust_anchor, "https://id.example.com");
+    // The Entity Configuration publishes the served JWKS as its `jwks`
+    // claim so a superior can bind this entity's keys from the EC itself.
+    let payload_part = token.split('.').nth(1).unwrap();
+    let claims = qid_core::jwt::decode_jwt_json_part(payload_part).unwrap();
+    assert_eq!(claims["jwks"], route_jwks);
 }
 
 fn signed_trust_chain_validation_request_body(now: u64) -> serde_json::Value {

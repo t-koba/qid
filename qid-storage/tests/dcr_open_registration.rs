@@ -144,3 +144,18 @@ async fn dcr_open_registration_cap_sqlite() {
     open_cap_contract(&repo).await;
     repo.close().await;
 }
+
+#[tokio::test]
+async fn dcr_open_registration_cap_above_i64_max_sqlite() {
+    // A cap above i64::MAX is legal config the file backend accepts; the SQL
+    // comparison must not wrap it negative and refuse every registration.
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("open-cap-big.db").display());
+    let repo = SqlRepository::connect(&url).await.unwrap();
+    repo.migrate().await.unwrap();
+    seed_realms(&repo).await;
+    repo.create_client_with_dcr_admission(&client_in("realm", "big-cap"), None, Some(usize::MAX))
+        .await
+        .unwrap();
+    repo.close().await;
+}

@@ -107,7 +107,13 @@ impl ClientRepository for SqlRepository {
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(storage_to_qid_error)?;
-            if live > cap as i64 {
+            // Compare losslessly in u64: a cap above i64::MAX is legal config
+            // (the file backend takes it), so casting it to i64 would wrap
+            // negative and refuse every registration. A negative count
+            // cannot occur; try_from failure fails closed as exceeding.
+            let live_u64 = u64::try_from(live).unwrap_or(u64::MAX);
+            let cap_u64 = u64::try_from(cap).unwrap_or(u64::MAX);
+            if live_u64 > cap_u64 {
                 tx.rollback().await.map_err(storage_to_qid_error)?;
                 return Err(QidError::Conflict {
                     message: format!(

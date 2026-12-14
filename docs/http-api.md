@@ -341,11 +341,18 @@ now: `min(now + refresh_token_ttl_seconds, family deadline) - now` as signed).
 `authorization_expires_in` is the remaining lifetime of the whole grant in
 seconds (family deadline minus now). The family deadline is fixed at issuance
 to `now + refresh_token_ttl_seconds` and rotation never extends past it, so
-both reported values match enforcement exactly. Near the family deadline
-rotation shortens both values to the remaining lifetime
-(`refresh_token_timeout <= authorization_expires_in`); mid-life rotation
-reports the full `refresh_token_ttl_seconds` idle window with a longer
-authorization lifetime. The OAuth authorization-server metadata unconditionally
+both reported values match enforcement exactly. For a normally issued
+grant the family deadline is issuance plus `refresh_token_ttl_seconds` and
+every replacement is clamped to it, so with an unchanged TTL both fields
+report the same remaining duration (`refresh_token_timeout ==
+authorization_expires_in`), shrinking together toward the deadline. The
+fields diverge only when the applicable idle TTL falls below the remaining
+family lifetime — for example after the realm's `refresh_token_ttl_seconds`
+is reduced mid-life — in which case `refresh_token_timeout` reports the
+shorter idle window while `authorization_expires_in` still reports the
+stored deadline. Both values describe that scheduled deadline; earlier
+invalidation (revocation, linked-session expiry, reuse detection) can end
+the grant before either elapses. The OAuth authorization-server metadata unconditionally
 advertises `refresh_token_expiration_types_supported:
 ["authorization", "token_timeout"]`. Refresh tokens cannot be introspected
 (introspection accepts access tokens only), so these values appear in token

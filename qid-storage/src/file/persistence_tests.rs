@@ -2660,8 +2660,8 @@ async fn stage_legacy_migration_creates_sidecar_and_reclaims() {
     inner_names.sort();
     assert_eq!(
         inner_names,
-        vec!["owner".to_string()],
-        "sidecar container must hold only the inner `owner` marker, got {inner_names:?}"
+        vec!["attempts".to_string(), "owner".to_string()],
+        "sidecar container must hold only the inner `owner` marker and the `attempts` journal, got {inner_names:?}"
     );
     assert!(
         !stage_dir.join("current.tmp").exists(),
@@ -2687,8 +2687,8 @@ async fn stage_legacy_migration_creates_sidecar_and_reclaims() {
     inner_names.sort();
     assert_eq!(
         inner_names,
-        vec!["owner".to_string()],
-        "sidecar container must hold only the inner `owner` marker, got {inner_names:?}"
+        vec!["attempts".to_string(), "owner".to_string()],
+        "sidecar container must hold only the inner `owner` marker and the `attempts` journal, got {inner_names:?}"
     );
     // A further save with legacy + valid inner marker succeeds with no temp work.
     repo.create_token_family(&family("legacy-third", "h3", None))
@@ -2931,24 +2931,19 @@ async fn stage_legacy_save_refuses_when_sidecar_blocked() {
 
 #[tokio::test]
 async fn stage_legacy_save_reclaims_interrupted_inner_publication() {
-    // seq945: a crash between attempt-temp creation and its rename to the
-    // inner `owner` strands only `owner.tmp-<64 hex>` pattern temps, never a
-    // partial inner marker (the inner marker appears only via atomic rename).
-    // seq948: the pattern alone is not provenance — only non-empty prefix or
-    // full-marker bytes in a regular single-link file are our residue and go;
-    // foreign pattern bytes are preserved and ignored (see the seq948 garbage
-    // case below). seq950: an empty pattern-named file is foreign by design
-    // (zero bytes prove nothing) and is preserved byte-identical alongside
-    // the fresh inner marker. The next legacy-migration save removes own
-    // residue and publishes the exact inner marker, leaving no own temp
-    // behind. Recovery afterwards reclaims an interrupted save through the
-    // inner marker.
+    // seq953 (stage sidecar v8): ownership of attempt temps is the synced
+    // `attempts` journal, not content. A crash between the journal append
+    // and the temp's rename to the inner `owner` strands a journaled
+    // `owner.tmp-<64 hex>` temp of ANY content (empty, prefix, full
+    // marker); the next legacy-migration save retires every journaled temp
+    // and publishes the exact inner marker, leaving no temp behind.
+    // Non-journaled pattern files are foreign (see the seq948/seq950 cases).
     let pattern_path = |sidecar: &std::path::Path, fill: char| {
         sidecar.join(format!("owner.tmp-{}", fill.to_string().repeat(64)))
     };
-    // seq950: a sole empty pattern-named file is preserved, not reclaimed.
-    {
-        let label = "empty temp";
+    // Journaled temps of every content class are all reclaimed, including
+    // the empty temp (seq953: journal membership, not content, decides).
+    for label in ["empty temp", "partial temp", "full marker temp"] {
         let (file, repo) = TestFile::new().await;
         repo.create_token_family(&family("reclaim-kept", "h", Some(200)))
             .await
@@ -2958,96 +2953,20 @@ async fn stage_legacy_save_reclaims_interrupted_inner_publication() {
         let stage_file = stage_dir.join("current.tmp");
         let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
         let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
-        let temp_path = pattern_path(&sidecar_path, 'a');
-        let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
-        let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
-        std::fs::write(&owner_path, basename.as_bytes()).unwrap();
-        let _ = std::fs::remove_dir_all(&sidecar_path);
-        std::fs::create_dir_all(&sidecar_path).unwrap();
-        std::fs::write(&temp_path, b"").unwrap();
-        assert!(
-            !inner_path.exists(),
-            "{label}: precondition: no inner marker yet"
-        );
-        repo.create_token_family(&family("reclaim-next", "h2", None))
-            .await
-            .unwrap_or_else(|e| {
-                panic!("{label}: save with empty pattern file must succeed, got {e:?}")
-            });
-        assert_eq!(
-            std::fs::read(&owner_path).unwrap(),
-            basename.as_bytes(),
-            "{label}: legacy owner must stay byte-identical"
-        );
-        assert_eq!(
-            std::fs::read(&inner_path).unwrap(),
-            versioned.as_bytes(),
-            "{label}: inner marker must hold exact versioned bytes"
-        );
-        assert_eq!(
-            std::fs::read(&temp_path).unwrap(),
-            b"",
-            "{label}: empty pattern file must survive byte-identical"
-        );
-        assert_eq!(
-            std::fs::metadata(&temp_path).unwrap().len(),
-            0,
-            "{label}: empty pattern file must stay empty"
-        );
-        let mut inner_names: Vec<String> = std::fs::read_dir(&sidecar_path)
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        inner_names.sort();
-        let mut expected = vec![
-            "owner".to_string(),
-            temp_path
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned(),
-        ];
-        expected.sort();
-        assert_eq!(
-            inner_names, expected,
-            "{label}: empty file must remain alongside inner, got {inner_names:?}"
-        );
-        assert!(
-            !stage_file.exists(),
-            "{label}: successful save must not strand a stage file"
-        );
-        drop(repo);
-        std::fs::write(&stage_file, b"garbage-not-json").unwrap();
-        let reopened = file.reopen().await;
-        assert!(
-            !stage_file.exists(),
-            "{label}: inner-marker-attributed residue must be reclaimed"
-        );
-        assert_family(&reopened, "reclaim-kept", "h", Some(200)).await;
-        assert_family(&reopened, "reclaim-next", "h2", None).await;
-        drop(reopened);
-    }
-    for label in ["partial temp", "full marker temp"] {
-        let (file, repo) = TestFile::new().await;
-        repo.create_token_family(&family("reclaim-kept", "h", Some(200)))
-            .await
-            .unwrap();
-        let stage_dir = file.0.with_added_extension("stage");
-        let owner_path = stage_dir.join("owner");
-        let stage_file = stage_dir.join("current.tmp");
-        let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
-        let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
-        let temp_path = pattern_path(&sidecar_path, 'a');
+        let journal_path = sidecar_path.join("attempts");
+        let suffix = "a".repeat(64);
+        let temp_path = sidecar_path.join(format!("owner.tmp-{suffix}"));
         let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
         let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
         // Simulate the previous protocol plus an interrupted inner
         // publication: exact legacy `owner` with a sidecar container
-        // holding ONLY pattern residue.
+        // holding a journal line for the stranded attempt temp.
         std::fs::write(&owner_path, basename.as_bytes()).unwrap();
         let _ = std::fs::remove_dir_all(&sidecar_path);
         std::fs::create_dir_all(&sidecar_path).unwrap();
+        std::fs::write(&journal_path, format!("{suffix}\n")).unwrap();
         let temp_bytes: Vec<u8> = match label {
+            "empty temp" => Vec::new(),
             "partial temp" => versioned.as_bytes()[..5].to_vec(),
             _ => versioned.as_bytes().to_vec(),
         };
@@ -3077,16 +2996,21 @@ async fn stage_legacy_save_reclaims_interrupted_inner_publication() {
         inner_names.sort();
         assert_eq!(
             inner_names,
-            vec!["owner".to_string()],
+            vec!["attempts".to_string(), "owner".to_string()],
             "{label}: no temp may remain after reclaim, got {inner_names:?}"
+        );
+        // The successful publish journals its own fresh attempt alongside
+        // the crashed attempt's line; the crashed line is still there.
+        let journal = std::fs::read_to_string(&journal_path).unwrap();
+        assert!(
+            journal.contains(&format!("{suffix}\n")),
+            "{label}: crashed attempt line must survive in the journal"
         );
         assert!(
             !stage_file.exists(),
             "{label}: successful save must not strand a stage file"
         );
         drop(repo);
-        // Interrupted save after reclaim: residue is reclaimed through the
-        // inner marker on reopen.
         std::fs::write(&stage_file, b"garbage-not-json").unwrap();
         let reopened = file.reopen().await;
         assert!(
@@ -3097,9 +3021,9 @@ async fn stage_legacy_save_reclaims_interrupted_inner_publication() {
         assert_family(&reopened, "reclaim-next", "h2", None).await;
         drop(reopened);
     }
-    // Multiple pattern temps at once: non-empty prefix and full-marker temps
-    // are our residue and go; the empty pattern file stays byte-identical
-    // alongside the fresh inner marker.
+    // Multiple journaled temps at once: an empty, a non-empty prefix and a
+    // full-marker temp are all our residue and all go, leaving only the
+    // inner marker and the journal.
     {
         let (file, repo) = TestFile::new().await;
         repo.create_token_family(&family("reclaim-kept", "h", Some(200)))
@@ -3110,11 +3034,22 @@ async fn stage_legacy_save_reclaims_interrupted_inner_publication() {
         let stage_file = stage_dir.join("current.tmp");
         let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
         let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
+        let journal_path = sidecar_path.join("attempts");
         let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
         let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
         std::fs::write(&owner_path, basename.as_bytes()).unwrap();
         let _ = std::fs::remove_dir_all(&sidecar_path);
         std::fs::create_dir_all(&sidecar_path).unwrap();
+        std::fs::write(
+            &journal_path,
+            format!(
+                "{}\n{}\n{}\n",
+                "a".repeat(64),
+                "0".repeat(64),
+                "f".repeat(64)
+            ),
+        )
+        .unwrap();
         std::fs::write(pattern_path(&sidecar_path, 'a'), b"").unwrap();
         std::fs::write(pattern_path(&sidecar_path, '0'), &versioned.as_bytes()[..7]).unwrap();
         std::fs::write(pattern_path(&sidecar_path, 'f'), versioned.as_bytes()).unwrap();
@@ -3132,28 +3067,10 @@ async fn stage_legacy_save_reclaims_interrupted_inner_publication() {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
         inner_names.sort();
-        let empty_name = pattern_path(&sidecar_path, 'a')
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        let mut expected = vec!["owner".to_string(), empty_name];
-        expected.sort();
         assert_eq!(
-            inner_names, expected,
-            "multi-temp: only the empty file may remain after reclaim, got {inner_names:?}"
-        );
-        assert_eq!(
-            std::fs::read(pattern_path(&sidecar_path, 'a')).unwrap(),
-            b"",
-            "multi-temp: empty pattern file must survive byte-identical"
-        );
-        assert_eq!(
-            std::fs::metadata(pattern_path(&sidecar_path, 'a'))
-                .unwrap()
-                .len(),
-            0,
-            "multi-temp: empty pattern file must stay empty"
+            inner_names,
+            vec!["attempts".to_string(), "owner".to_string()],
+            "multi-temp: no temp may remain after reclaim, got {inner_names:?}"
         );
         assert!(
             !stage_file.exists(),
@@ -3174,73 +3091,82 @@ async fn stage_legacy_save_reclaims_interrupted_inner_publication() {
 
 #[tokio::test]
 async fn stage_legacy_save_ignores_foreign_pattern_temp_seq948() {
-    // seq948 constructed state: a pattern-named `owner.tmp-<64 hex>` file
-    // holding foreign bytes (`not ours at all`) is NOT our residue — the
-    // pattern alone is not provenance. The save must SUCCEED, leave the
-    // foreign file byte-identical, and publish the exact inner marker
-    // alongside it. (Previously this file was deleted by name alone.)
-    let (file, repo) = TestFile::new().await;
-    repo.create_token_family(&family("foreign948-kept", "h", Some(200)))
-        .await
-        .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
-    let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
-    let temp_path = sidecar_path.join(format!("owner.tmp-{}", "a".repeat(64)));
-    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
-    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
-    std::fs::write(&owner_path, basename.as_bytes()).unwrap();
-    let _ = std::fs::remove_dir_all(&sidecar_path);
-    std::fs::create_dir_all(&sidecar_path).unwrap();
-    std::fs::write(&temp_path, b"not ours at all").unwrap();
-    assert!(
-        !inner_path.exists(),
-        "seq948 precondition: no inner marker yet"
-    );
-    repo.create_token_family(&family("foreign948-next", "h2", None))
-        .await
-        .expect("seq948: foreign pattern file must not block publication");
-    assert_eq!(
-        std::fs::read(&temp_path).unwrap(),
-        b"not ours at all",
-        "seq948: foreign pattern file must survive byte-identical"
-    );
-    assert_eq!(
-        std::fs::read(&inner_path).unwrap(),
-        versioned.as_bytes(),
-        "seq948: inner marker must hold exact versioned bytes"
-    );
-    assert_eq!(
-        std::fs::read(&owner_path).unwrap(),
-        basename.as_bytes(),
-        "seq948: legacy owner must stay byte-identical"
-    );
-    let mut inner_names: Vec<String> = std::fs::read_dir(&sidecar_path)
-        .unwrap()
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
-    inner_names.sort();
-    assert!(
-        inner_names.contains(&"owner".to_string()),
-        "seq948: inner marker must be published, got {inner_names:?}"
-    );
-    assert!(
-        inner_names.contains(
-            &temp_path
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned()
-        ),
-        "seq948: foreign pattern file must remain alongside inner, got {inner_names:?}"
-    );
-    assert!(
-        !stage_file.exists(),
-        "seq948: successful save must not strand a stage file"
-    );
+    // seq948/seq953 constructed state: a pattern-named `owner.tmp-<64 hex>`
+    // file WITHOUT a journal line is NOT our residue — the pattern alone
+    // (and, since seq953, the content alone) is not provenance. The save
+    // must SUCCEED, leave the foreign file byte-identical, and publish the
+    // exact inner marker alongside it. This holds both for garbage bytes and
+    // for a copy of the full marker bytes (a peer could have staged the
+    // same bytes under a colliding pattern name).
+    for label in ["garbage foreign bytes", "full marker copy without journal"] {
+        let (file, repo) = TestFile::new().await;
+        repo.create_token_family(&family("foreign948-kept", "h", Some(200)))
+            .await
+            .unwrap();
+        let stage_dir = file.0.with_added_extension("stage");
+        let owner_path = stage_dir.join("owner");
+        let stage_file = stage_dir.join("current.tmp");
+        let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+        let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
+        let temp_path = sidecar_path.join(format!("owner.tmp-{}", "a".repeat(64)));
+        let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+        let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+        let seed: Vec<u8> = match label {
+            "garbage foreign bytes" => b"not ours at all".to_vec(),
+            _ => versioned.as_bytes().to_vec(),
+        };
+        std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+        let _ = std::fs::remove_dir_all(&sidecar_path);
+        std::fs::create_dir_all(&sidecar_path).unwrap();
+        std::fs::write(&temp_path, &seed).unwrap();
+        assert!(
+            !inner_path.exists(),
+            "{label}: precondition: no inner marker yet"
+        );
+        repo.create_token_family(&family("foreign948-next", "h2", None))
+            .await
+            .unwrap_or_else(|e| {
+                panic!("{label}: foreign pattern file must not block publication, got {e:?}")
+            });
+        assert_eq!(
+            std::fs::read(&temp_path).unwrap(),
+            seed,
+            "{label}: foreign pattern file must survive byte-identical"
+        );
+        assert_eq!(
+            std::fs::read(&inner_path).unwrap(),
+            versioned.as_bytes(),
+            "{label}: inner marker must hold exact versioned bytes"
+        );
+        assert_eq!(
+            std::fs::read(&owner_path).unwrap(),
+            basename.as_bytes(),
+            "{label}: legacy owner must stay byte-identical"
+        );
+        let inner_names: Vec<String> = std::fs::read_dir(&sidecar_path)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            inner_names.contains(&"owner".to_string()),
+            "{label}: inner marker must be published, got {inner_names:?}"
+        );
+        assert!(
+            inner_names.contains(
+                &temp_path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            ),
+            "{label}: foreign pattern file must remain alongside inner, got {inner_names:?}"
+        );
+        assert!(
+            !stage_file.exists(),
+            "{label}: successful save must not strand a stage file"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3693,11 +3619,277 @@ async fn stage_legacy_save_refuses_oversized_container() {
 }
 
 #[tokio::test]
+async fn stage_legacy_save_reclaims_many_journaled_temps_seq953() {
+    // seq953 regression: journaled retirees do not count against the 65
+    // foreign-clutter bound. 70 journaled empty temps (each a simulated
+    // crash-after-create-new) are all retired and the save succeeds, where
+    // the v7 content rule would have preserved all 70 as foreign and failed
+    // closed forever once 66 such interruptions accumulated.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("many953-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let stage_file = stage_dir.join("current.tmp");
+    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
+    let journal_path = sidecar_path.join("attempts");
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+    std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+    let _ = std::fs::remove_dir_all(&sidecar_path);
+    std::fs::create_dir_all(&sidecar_path).unwrap();
+    let mut planted: Vec<std::path::PathBuf> = Vec::new();
+    let mut journal = String::new();
+    for index in 0..70 {
+        let suffix = format!("{index:064}");
+        journal.push_str(&suffix);
+        journal.push('\n');
+        let temp = sidecar_path.join(format!("owner.tmp-{suffix}"));
+        std::fs::write(&temp, b"").unwrap();
+        planted.push(temp);
+    }
+    std::fs::write(&journal_path, &journal).unwrap();
+    assert!(
+        !inner_path.exists(),
+        "seq953 precondition: no inner marker yet"
+    );
+    repo.create_token_family(&family("many953-next", "h2", None))
+        .await
+        .expect("seq953: 70 journaled temps must retire, not exhaust the bound");
+    assert!(
+        !stage_file.exists(),
+        "seq953: successful save must not strand a stage file"
+    );
+    assert_eq!(
+        std::fs::read(&inner_path).unwrap(),
+        versioned.as_bytes(),
+        "seq953: inner marker must hold exact versioned bytes"
+    );
+    for temp in &planted {
+        assert!(
+            !temp.exists(),
+            "seq953: journaled temp must be retired, {} remains",
+            temp.display()
+        );
+    }
+    let mut inner_names: Vec<String> = std::fs::read_dir(&sidecar_path)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    inner_names.sort();
+    assert_eq!(
+        inner_names,
+        vec!["attempts".to_string(), "owner".to_string()],
+        "seq953: only the inner marker and the journal may remain, got {inner_names:?}"
+    );
+    // The successful publish journals its own fresh attempt on top of the 70
+    // crashed lines; every crashed line is still there.
+    let after = std::fs::read_to_string(&journal_path).unwrap();
+    assert_eq!(
+        after.lines().count(),
+        71,
+        "seq953: journal must hold the 70 crashed lines plus the fresh attempt"
+    );
+    for index in 0..70 {
+        assert!(
+            after.contains(&format!("{:064}\n", index)),
+            "seq953: crashed line {index} must survive in the journal"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&owner_path).unwrap(),
+        basename.as_bytes(),
+        "seq953: legacy owner must stay byte-identical"
+    );
+}
+
+#[tokio::test]
+async fn stage_legacy_save_refuses_many_foreign_pattern_temps_seq953() {
+    // seq953/seq946 boundary: 66 NON-journaled pattern temps exceed the 65
+    // foreign-clutter bound, so the save fails closed with every temp
+    // untouched, no inner `owner` and no journal created.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("foreign953-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let stage_file = stage_dir.join("current.tmp");
+    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
+    let journal_path = sidecar_path.join("attempts");
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+    let _ = std::fs::remove_dir_all(&sidecar_path);
+    std::fs::create_dir_all(&sidecar_path).unwrap();
+    let mut planted: Vec<std::path::PathBuf> = Vec::new();
+    for index in 0..66 {
+        let temp = sidecar_path.join(format!("owner.tmp-{index:064}"));
+        std::fs::write(&temp, b"residue").unwrap();
+        planted.push(temp);
+    }
+    let error = repo
+        .create_token_family(&family("foreign953-next", "h2", None))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("ambiguous store stage file"),
+        "seq953: 66 foreign pattern temps must fail closed, got {error:?}"
+    );
+    assert!(
+        !stage_file.exists(),
+        "seq953: refused save must not stage a stage file"
+    );
+    assert!(
+        !inner_path.exists(),
+        "seq953: refused save must not create an inner marker"
+    );
+    assert!(
+        !journal_path.exists(),
+        "seq953: refused save must not create a journal"
+    );
+    for temp in &planted {
+        assert_eq!(
+            std::fs::read(temp).unwrap(),
+            b"residue",
+            "seq953: foreign pattern file must survive byte-identical"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&owner_path).unwrap(),
+        basename.as_bytes(),
+        "seq953: legacy owner must survive byte-identical"
+    );
+}
+
+#[tokio::test]
+async fn stage_legacy_save_refuses_malformed_journal_seq953() {
+    // A complete garbage line in the journal is malformed ownership: the
+    // save fails closed before anything is removed or created, so the
+    // journaled-looking temp (here holding full marker bytes, proving
+    // content alone decides nothing) is untouched and no inner marker
+    // appears.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("malformed953-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let stage_file = stage_dir.join("current.tmp");
+    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
+    let journal_path = sidecar_path.join("attempts");
+    let temp_path = sidecar_path.join(format!("owner.tmp-{}", "a".repeat(64)));
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+    std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+    let _ = std::fs::remove_dir_all(&sidecar_path);
+    std::fs::create_dir_all(&sidecar_path).unwrap();
+    std::fs::write(&journal_path, b"not-hex-at-all\n").unwrap();
+    std::fs::write(&temp_path, versioned.as_bytes()).unwrap();
+    assert!(
+        !inner_path.exists(),
+        "seq953 precondition: no inner marker yet"
+    );
+    let error = repo
+        .create_token_family(&family("malformed953-next", "h2", None))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("ambiguous store stage file"),
+        "seq953: malformed journal must fail closed, got {error:?}"
+    );
+    assert!(
+        !stage_file.exists(),
+        "seq953: refused save must not stage a stage file"
+    );
+    assert!(
+        !inner_path.exists(),
+        "seq953: refused save must not create an inner marker"
+    );
+    assert_eq!(
+        std::fs::read(&temp_path).unwrap(),
+        versioned.as_bytes(),
+        "seq953: journaled-looking temp must survive byte-identical"
+    );
+    assert_eq!(
+        std::fs::read(&journal_path).unwrap(),
+        b"not-hex-at-all\n",
+        "seq953: malformed journal must survive byte-identical"
+    );
+    assert_eq!(
+        std::fs::read(&owner_path).unwrap(),
+        basename.as_bytes(),
+        "seq953: legacy owner must survive byte-identical"
+    );
+}
+
+#[tokio::test]
+async fn stage_legacy_save_tolerates_torn_journal_tail_seq953() {
+    // A trailing partial segment without '\n' is a torn append: its temp was
+    // never created (the journal line is written before the temp), so it is
+    // dropped silently and the complete lines still retire.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("torn953-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let stage_file = stage_dir.join("current.tmp");
+    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
+    let journal_path = sidecar_path.join("attempts");
+    let suffix = "a".repeat(64);
+    let temp_path = sidecar_path.join(format!("owner.tmp-{suffix}"));
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+    std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+    let _ = std::fs::remove_dir_all(&sidecar_path);
+    std::fs::create_dir_all(&sidecar_path).unwrap();
+    std::fs::write(&journal_path, format!("{suffix}\ntorn-append")).unwrap();
+    std::fs::write(&temp_path, b"").unwrap();
+    assert!(
+        !inner_path.exists(),
+        "seq953 precondition: no inner marker yet"
+    );
+    repo.create_token_family(&family("torn953-next", "h2", None))
+        .await
+        .expect("seq953: torn journal tail must be tolerated");
+    assert_eq!(
+        std::fs::read(&inner_path).unwrap(),
+        versioned.as_bytes(),
+        "seq953: inner marker must hold exact versioned bytes"
+    );
+    assert!(
+        !temp_path.exists(),
+        "seq953: journaled temp must be retired despite the torn tail"
+    );
+    let mut inner_names: Vec<String> = std::fs::read_dir(&sidecar_path)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    inner_names.sort();
+    assert_eq!(
+        inner_names,
+        vec!["attempts".to_string(), "owner".to_string()],
+        "seq953: only the inner marker and the journal may remain, got {inner_names:?}"
+    );
+    assert!(
+        !stage_file.exists(),
+        "seq953: successful save must not strand a stage file"
+    );
+}
+
+#[tokio::test]
 async fn stage_legacy_save_refuses_pattern_temp_with_peer_entry() {
-    // A sidecar container holding a peer file plus an otherwise-removable
-    // pattern temp fails closed: predecessor/peer data is never destroyed to
-    // reclaim residue, and the pattern temp itself is not removed when the
-    // enumeration fails on the peer entry.
+    // A sidecar container holding a peer file plus a journaled
+    // (otherwise-removable) pattern temp fails closed: predecessor/peer
+    // data is never destroyed to reclaim residue, and the journaled temp
+    // itself is not removed when the enumeration fails on the peer entry.
     let (file, repo) = TestFile::new().await;
     repo.create_token_family(&family("peer-kept", "h", Some(200)))
         .await
@@ -3715,6 +3907,13 @@ async fn stage_legacy_save_refuses_pattern_temp_with_peer_entry() {
     let _ = std::fs::remove_dir_all(&sidecar_path);
     std::fs::create_dir_all(&sidecar_path).unwrap();
     std::fs::write(&peer_path, b"peer-data").unwrap();
+    // The pattern temp is journaled own residue; the peer file still fails
+    // the enumeration before any removal happens.
+    std::fs::write(
+        sidecar_path.join("attempts"),
+        format!("{}\n", "a".repeat(64)),
+    )
+    .unwrap();
     let prefix = versioned.as_bytes()[..5].to_vec();
     std::fs::write(&temp_path, &prefix).unwrap();
     let error = repo

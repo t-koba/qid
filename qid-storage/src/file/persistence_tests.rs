@@ -3034,6 +3034,8 @@ async fn stage_journal_owner_marker_adopts_interrupted_append() {
     // untouched) instead of refusing the store's own files forever. A
     // record-shaped prefix beside a foreign (unparseable) complete line
     // is not an interrupted append and still refuses without mutation.
+    // An empty marker is not evidence for a first append; a peer may have
+    // created both a valid-looking journal record and matching attempt temp.
     for label in ["interrupted append", "first append", "foreign suffix line"] {
         let (file, repo) = TestFile::new().await;
         repo.create_token_family(&family("reclaim-kept", "h", Some(200)))
@@ -3054,8 +3056,16 @@ async fn stage_journal_owner_marker_adopts_interrupted_append() {
             _ => format!("{first}not-a-record\n"),
         };
         std::fs::write(&journal_path, &journal_bytes).unwrap();
+        let peer_temp_path = sidecar_path.join(format!(
+            "{}{}",
+            stage_owner_sidecar_attempt_temp_prefix(),
+            "a".repeat(64)
+        ));
+        if label == "first append" {
+            std::fs::write(&peer_temp_path, b"peer-owned temp").unwrap();
+        }
         // Marker still authenticates only the first complete record, as
-        // the crash left it.
+        // the later-append crash left it.
         // "first append" carries the initial empty-prefix marker the
         // ensure step publishes before any record exists. It
         // authenticates no records, so it refuses like a foreign
@@ -3123,6 +3133,13 @@ async fn stage_journal_owner_marker_adopts_interrupted_append() {
                 marker_before,
                 "refused save must not rewrite the marker"
             );
+            if label == "first append" {
+                assert_eq!(
+                    std::fs::read(&peer_temp_path).unwrap(),
+                    b"peer-owned temp",
+                    "empty-prefix marker must not authorize retiring a peer temp"
+                );
+            }
         }
         drop(repo);
     }

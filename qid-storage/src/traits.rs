@@ -213,6 +213,21 @@ pub trait ClientRepository: Send + Sync + 'static {
     async fn create_client(&self, client: &Client) -> QidResult<()> {
         self.create_client_with_dcr_iat_use(client, None).await
     }
+    /// Commit a client with tokenless (open) admission control and, when supplied,
+    /// one successful IAT use together.
+    ///
+    /// The cap applies only when `token_use` is `None` and `open_registration_max_clients`
+    /// is `Some`. It bounds live clients in `client.realm_id` (existing client records
+    /// in that realm; deletion frees a slot). The count check and insert are atomic in
+    /// the same unit. On exceed the registration is refused with [`QidError::Conflict`]
+    /// naming the realm and the cap. Client-id conflicts surface as [`QidError::Conflict`]
+    /// too; like the metered path, a client-id conflict takes precedence over the cap.
+    async fn create_client_with_dcr_admission(
+        &self,
+        client: &Client,
+        token_use: Option<DcrInitialAccessTokenUse>,
+        open_registration_max_clients: Option<usize>,
+    ) -> QidResult<()>;
     /// Commit a client and, when supplied, one successful IAT use together.
     /// The fingerprint alone is the quota key; expiry is max-observed retention,
     /// not part of the key. A valid same-`jti` token that is exhausted or
@@ -230,7 +245,10 @@ pub trait ClientRepository: Send + Sync + 'static {
         &self,
         client: &Client,
         token_use: Option<DcrInitialAccessTokenUse>,
-    ) -> QidResult<()>;
+    ) -> QidResult<()> {
+        self.create_client_with_dcr_admission(client, token_use, None)
+            .await
+    }
     /// Remove at most `limit` (1..=1000) usage records with expiry at or before `now`.
     async fn cleanup_expired_dcr_iat_uses(&self, now: u64, limit: u32) -> QidResult<u64>;
     /// Update mutable metadata only when an existing record ID, realm and

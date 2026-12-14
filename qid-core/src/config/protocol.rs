@@ -1,6 +1,6 @@
 use super::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::{Duration, Instant};
 
 /// A configuration that may be written as a bare boolean or as an object with
@@ -707,12 +707,15 @@ pub struct DynamicClientRegistrationConfig {
     pub allow_open_registration: bool,
     /// Maximum successful registrations per initial access token. Absent means unlimited.
     pub initial_access_token_max_registrations: Option<NonZeroU32>,
+    /// Maximum tokenless (open) registrations persisted per realm. Absent means unlimited.
+    pub open_registration_max_clients: Option<NonZeroUsize>,
 }
 
 impl<'de> Deserialize<'de> for DynamicClientRegistrationConfig {
     enabled_or_object!(enabled = "bool::default";
         allow_open_registration: bool = "bool::default",
         initial_access_token_max_registrations: Option<NonZeroU32> = "Option::default",
+        open_registration_max_clients: Option<NonZeroUsize> = "Option::default",
     );
 }
 

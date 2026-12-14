@@ -27,13 +27,50 @@ fn storage_task_failed(error: tokio::task::JoinError) -> QidError {
 
 #[async_trait]
 impl ClientRepository for FileRepository {
-    async fn create_client_with_dcr_iat_use(
+    async fn create_client_with_dcr_admission(
         &self,
         client: &Client,
         token_use: Option<DcrInitialAccessTokenUse>,
+        open_registration_max_clients: Option<usize>,
     ) -> QidResult<()> {
         let Some(token_use) = token_use else {
-            return self.insert_new(client, |store| &mut store.clients).await;
+            let Some(cap) = open_registration_max_clients else {
+                return self.insert_new(client, |store| &mut store.clients).await;
+            };
+            let repo = self.clone();
+            let client = client.clone();
+            // A dropped HTTP request cannot cancel the write or its rollback.
+            // The admission count and the insert share the save lock and the
+            // store write lock, so concurrent registrations cannot both pass.
+            return tokio::spawn(async move {
+                let save_guard = repo.save_lock.lock().await;
+                let mut store = repo.store.write().await;
+                // As with the metered path, a client-id conflict takes
+                // precedence over admission exhaustion.
+                insert::validate_new_record(&store.clients, &client)?;
+                let live = store
+                    .clients
+                    .values()
+                    .filter(|existing| existing.realm_id == client.realm_id)
+                    .count();
+                if live >= cap {
+                    return Err(QidError::Conflict {
+                        message: format!(
+                            "open registration limit of {cap} clients reached in realm {}",
+                            client.realm_id
+                        ),
+                    });
+                }
+                let id = client.id.clone();
+                store.clients.insert(id.clone(), client);
+                if let Err(error) = repo.persist_dcr_store(&save_guard, &store).await {
+                    store.clients.remove(&id);
+                    return Err(error);
+                }
+                Ok(())
+            })
+            .await
+            .map_err(storage_task_failed)?;
         };
         let repo = self.clone();
         let client = client.clone();

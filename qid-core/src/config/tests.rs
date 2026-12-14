@@ -2425,6 +2425,12 @@ fn oauth_protocol_defaults() {
             .initial_access_token_max_registrations,
         None
     );
+    assert_eq!(
+        oauth
+            .dynamic_client_registration
+            .open_registration_max_clients,
+        None
+    );
     assert!(!oauth.private_key_jwt.enabled);
     assert_eq!(oauth.default_scope, "api");
 }
@@ -2443,6 +2449,7 @@ fn dcr_initial_access_token_limit_is_positive_and_dcr_only() {
             yaml.contains("allow_open_registration: true")
         );
         assert_eq!(dcr.initial_access_token_max_registrations, None);
+        assert_eq!(dcr.open_registration_max_clients, None);
     }
     for limit in [1, u32::MAX] {
         let oauth: OAuthProtocolConfig = Yaml::from_str(&format!(
@@ -2471,10 +2478,42 @@ fn dcr_initial_access_token_limit_is_positive_and_dcr_only() {
     for field in [
         "initial_access_token_max_registrations: 1",
         "allow_open_registration: true",
+        "open_registration_max_clients: 2",
     ] {
         assert!(
             Yaml::from_str::<ProtocolFeatureConfig>(&format!("enabled: true\n{field}")).is_err(),
             "DCR field leaked into generic protocol config: {field}"
+        );
+    }
+}
+
+#[test]
+fn dcr_open_registration_max_clients_defaults_to_unlimited_and_parses_positive() {
+    let dcr = DynamicClientRegistrationConfig::default();
+    assert_eq!(dcr.open_registration_max_clients, None);
+
+    let oauth: OAuthProtocolConfig = Yaml::from_str(
+        "dynamic_client_registration: {enabled: true, allow_open_registration: true, open_registration_max_clients: 2}",
+    )
+    .unwrap();
+    assert_eq!(
+        oauth
+            .dynamic_client_registration
+            .open_registration_max_clients
+            .map(|v| v.get()),
+        Some(2)
+    );
+
+    for invalid in ["0", "-1", "1.5", "true", "'2'"] {
+        let yaml = format!(
+            "dynamic_client_registration: {{enabled: true, open_registration_max_clients: {invalid}}}"
+        );
+        assert!(
+            Figment::new()
+                .merge(Yaml::string(&yaml))
+                .extract::<OAuthProtocolConfig>()
+                .is_err(),
+            "accepted {invalid}"
         );
     }
 }

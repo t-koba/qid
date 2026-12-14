@@ -769,6 +769,31 @@ state cleanup](operations.md#push-and-protocol-state-cleanup)).
 authorization code flow, nonempty framework and claim allow-lists, and an explicit
 `release_client_ids` entry for the requesting client.
 
+### Dynamic client registration
+
+`realms[].protocols.oauth.dynamic_client_registration` accepts `enabled` (default
+`false`), `allow_open_registration` (default `false`), and two optional positive
+limits:
+
+- `initial_access_token_max_registrations`: maximum successful registrations per
+  initial access token (IAT). Absent means unlimited reuse until the token expires.
+- `open_registration_max_clients`: maximum tokenless (open) registrations persisted
+  per realm. Absent (the default) means unlimited.
+
+Under `protocols.oauth`:
+
+```yaml
+dynamic_client_registration:
+  enabled: true
+  allow_open_registration: true
+  open_registration_max_clients: 100
+```
+
+See [Dynamic client registration](http-api.md#dynamic-client-registration) for
+the wire behavior: the open cap counts live client records per realm and refuses
+further tokenless registrations with HTTP 409 once reached, without affecting
+protected IAT registrations.
+
 ### SCIM Bulk limits
 
 Set positive integers in `realms[].protocols.scim` to override these defaults:

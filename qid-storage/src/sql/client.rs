@@ -71,14 +71,53 @@ impl SqlRepository {
 
 #[async_trait]
 impl ClientRepository for SqlRepository {
-    async fn create_client_with_dcr_iat_use(
+    async fn create_client_with_dcr_admission(
         &self,
         client: &Client,
         token_use: Option<DcrInitialAccessTokenUse>,
+        open_registration_max_clients: Option<usize>,
     ) -> QidResult<()> {
         let Some(token_use) = token_use else {
-            let mut conn = self.pool.acquire().await.map_err(storage_to_qid_error)?;
-            return Self::insert_client(&mut conn, client).await;
+            let Some(cap) = open_registration_max_clients else {
+                let mut conn = self.pool.acquire().await.map_err(storage_to_qid_error)?;
+                return Self::insert_client(&mut conn, client).await;
+            };
+            // Tokenless admission: bound live clients in this realm. The
+            // count and the insert share one write transaction; on PostgreSQL
+            // a transaction-scoped advisory lock serializes realms, while
+            // SQLite already holds the database write lock via BEGIN IMMEDIATE.
+            let mut tx = self
+                .begin_write("BEGIN ISOLATION LEVEL READ COMMITTED")
+                .await?;
+            if self.database_kind == SqlDatabaseKind::Postgres {
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+                    .bind(&client.realm_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage_to_qid_error)?;
+            }
+            // As with the metered path, a client-id conflict takes precedence
+            // over admission exhaustion: the insert runs before the cap can refuse.
+            if let Err(error) = Self::insert_client(&mut tx, client).await {
+                tx.rollback().await.map_err(storage_to_qid_error)?;
+                return Err(error);
+            }
+            let live: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clients WHERE realm_id = $1")
+                .bind(&client.realm_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(storage_to_qid_error)?;
+            if live > cap as i64 {
+                tx.rollback().await.map_err(storage_to_qid_error)?;
+                return Err(QidError::Conflict {
+                    message: format!(
+                        "open registration limit of {cap} clients reached in realm {}",
+                        client.realm_id
+                    ),
+                });
+            }
+            tx.commit().await.map_err(storage_to_qid_error)?;
+            return Ok(());
         };
         let expires_at = token_use.live_expiry()?;
         let fingerprint = URL_SAFE_NO_PAD.encode(token_use.fingerprint);

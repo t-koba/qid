@@ -189,8 +189,9 @@ pub async fn dynamic_client_registration<R: Repository>(
     headers: HeaderMap,
     JsonObject(req): JsonObject<DynamicClientRegistrationRequest>,
 ) -> Response {
-    let (realm, token_use) = match super::error_response_or_return!(extract_bearer_token(&headers))
-    {
+    let (realm, token_use, open_registration_max_clients) = match super::error_response_or_return!(
+        extract_bearer_token(&headers)
+    ) {
         Some(token) => {
             let data = match state.signer.decode_signature_only(token) {
                 Ok(data) => data,
@@ -279,7 +280,7 @@ pub async fn dynamic_client_registration<R: Repository>(
                     })
                 }
             };
-            (realm, token_use)
+            (realm, token_use, None)
         }
         None => {
             let mut open_realms = state.config.realms.iter().filter(|realm| {
@@ -313,8 +314,14 @@ pub async fn dynamic_client_registration<R: Repository>(
                             .to_string(),
                 });
             }
+            let open_cap = open_realm
+                .protocols
+                .oauth
+                .dynamic_client_registration
+                .open_registration_max_clients
+                .map(|cap| cap.get());
             match state.realm(&open_realm.id) {
-                Some(realm) => (realm, None),
+                Some(realm) => (realm, None, open_cap),
                 None => {
                     return qid_http::error_response(QidError::Config {
                         message: format!("realm {} is not available at runtime", open_realm.id),
@@ -421,7 +428,7 @@ pub async fn dynamic_client_registration<R: Repository>(
     super::error_response_or_return!(
         state
             .repo
-            .create_client_with_dcr_iat_use(&client, token_use)
+            .create_client_with_dcr_admission(&client, token_use, open_registration_max_clients)
             .await
     );
     Json(response).into_response()

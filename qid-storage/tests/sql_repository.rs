@@ -5811,6 +5811,61 @@ async fn read_only_connect_never_runs_hot_journal_recovery() {
 }
 
 #[tokio::test]
+async fn read_only_connect_refuses_wal_without_creating_sidecars() {
+    use qid_storage::AnyRepository;
+
+    let fixture = tempfile::tempdir().expect("create WAL fixture dir");
+    let database = fixture.path().join("wal.db");
+    let url = format!("sqlite:{}?mode=rwc", database.display());
+    let pool = sqlx::SqlitePool::connect(&url)
+        .await
+        .expect("open WAL fixture");
+    sqlx::query("PRAGMA journal_mode=WAL")
+        .fetch_one(&pool)
+        .await
+        .expect("enable WAL mode");
+    sqlx::query("CREATE TABLE wal_fixture (value INTEGER)")
+        .execute(&pool)
+        .await
+        .expect("create WAL fixture table");
+    pool.close().await;
+
+    let database_bytes = std::fs::read(&database).expect("read WAL database");
+    assert_eq!(&database_bytes[..16], b"SQLite format 3\0");
+    assert!(
+        database_bytes[18] == 2 || database_bytes[19] == 2,
+        "fixture must retain the WAL file-format marker"
+    );
+    let sidecars = [
+        PathBuf::from(format!("{}-wal", database.display())),
+        PathBuf::from(format!("{}-shm", database.display())),
+    ];
+    for sidecar in &sidecars {
+        if sidecar.exists() {
+            std::fs::remove_file(sidecar).expect("remove clean WAL sidecar");
+        }
+        assert!(!sidecar.exists(), "precondition: sidecars are absent");
+    }
+
+    let err = match AnyRepository::connect_read_only(&url).await {
+        Ok(_) => panic!("read-only connect must refuse WAL-mode databases"),
+        Err(error) => error,
+    };
+    assert!(
+        err.to_string().contains("WAL databases"),
+        "WAL refusal should explain the unsupported mode, got {err}"
+    );
+    assert_eq!(
+        std::fs::read(&database).unwrap(),
+        database_bytes,
+        "WAL preflight must leave the database byte-identical"
+    );
+    for sidecar in &sidecars {
+        assert!(!sidecar.exists(), "WAL preflight must not create sidecars");
+    }
+}
+
+#[tokio::test]
 async fn sqlite_percent_encoded_filename_resolves_to_decoded_file() {
     // Auditor seq 914: the driver percent-decodes the filename before
     // opening, so `store%20one.db` in the URL addresses the file literally

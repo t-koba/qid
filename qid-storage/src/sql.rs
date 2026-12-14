@@ -126,9 +126,11 @@ impl SqlRepository {
     /// migration surfaces as a storage error instead of a write.
     ///
     /// SQLite disk opens are forced onto the read-only access mode at the
-    /// driver boundary (the URL is rewritten by `sqlite_read_only_url`): even a `mode=rwc`
-    /// URL (or the default read/write mode) cannot run hot-journal recovery
-    /// or any other engine write through this path.
+    /// driver boundary (the URL is rewritten by `sqlite_read_only_url`): even a
+    /// `mode=rwc` URL (or the default read/write mode) cannot run hot-journal
+    /// recovery or any other engine write through this path. WAL-mode files
+    /// are refused before opening because this SQLite stack may create or
+    /// update `-wal`/`-shm` sidecars even on a read-only connection.
     ///
     /// In-memory targets are rejected as a configuration error before
     /// opening anything: this build's SQLite does not engine-block writes
@@ -139,10 +141,12 @@ impl SqlRepository {
     pub async fn connect_read_only(url: &str) -> Result<Self, sqlx::Error> {
         sqlx::any::install_default_drivers();
         let database_kind = SqlDatabaseKind::from_url(url);
+        let read_only_url = sqlite_read_only_url(url)?;
+        reject_read_only_wal_sqlite(url)?;
         let pool = sqlx::any::AnyPoolOptions::new()
             .max_connections(10)
             .acquire_timeout(std::time::Duration::from_secs(5))
-            .connect(&sqlite_read_only_url(url)?)
+            .connect(&read_only_url)
             .await?;
         Ok(Self {
             pool,
@@ -763,6 +767,55 @@ fn sqlite_read_only_url(url: &str) -> Result<String, sqlx::Error> {
     } else {
         Ok(format!("{prefix}?{forced_prefix}&{}", kept.join("&")))
     }
+}
+
+/// Refuse SQLite WAL databases before the driver opens them read-only.
+/// SQLite may still create `-wal` and `-shm` sidecars on this access path;
+/// immutable mode is deliberately not used because it can ignore live WAL
+/// changes. The file-header check is read-only, and existing sidecars also
+/// cause refusal so a WAL transition already in progress is not opened.
+fn reject_read_only_wal_sqlite(url: &str) -> Result<(), sqlx::Error> {
+    let Some(path) = sqlite_path_from_url(url)? else {
+        return Ok(());
+    };
+    let wal_refusal = || {
+        sqlx::Error::Configuration(
+            "read-only SQLite connect refuses WAL databases because the driver may create or update WAL sidecars; use a non-WAL copy"
+                .into(),
+        )
+    };
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = format!("{path}{suffix}");
+        match std::fs::symlink_metadata(sidecar) {
+            Ok(_) => return Err(wal_refusal()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(sqlx::Error::Configuration(
+                    "cannot verify SQLite WAL sidecars before read-only connect".into(),
+                ));
+            }
+        }
+    }
+    let mut file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => {
+            return Err(sqlx::Error::Configuration(
+                "cannot inspect SQLite database before read-only connect".into(),
+            ));
+        }
+    };
+    let mut header = [0_u8; 20];
+    use std::io::Read as _;
+    if file.read_exact(&mut header).is_err() {
+        return Err(sqlx::Error::Configuration(
+            "cannot inspect SQLite database before read-only connect".into(),
+        ));
+    }
+    if &header[..16] == b"SQLite format 3\0" && (header[18] == 2 || header[19] == 2) {
+        return Err(wal_refusal());
+    }
+    Ok(())
 }
 
 fn ensure_sqlite_file_exists(url: &str) -> Result<(), sqlx::Error> {

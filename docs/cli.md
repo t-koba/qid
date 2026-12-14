@@ -419,7 +419,7 @@ cargo run --bin qid-agent -- --config target/qid-dev/qid.yaml device-register \
 | Option | Meaning |
 | --- | --- |
 | `-d, --database-url <url>` | Database URL. Can also come from `QID_DATABASE_URL`. |
-| `--dry-run` | Print migration plan without applying migrations. |
+| `--dry-run` | Print the migration plan without applying it. Refuses SQLite WAL-mode sources and `-wal`/`-shm` sidecars; use a consistent rollback-journal copy. |
 | `--json` | Emit a JSON plan. |
 
 Examples:

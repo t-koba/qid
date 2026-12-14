@@ -72,7 +72,11 @@ custom attributes in resumable batches. It does not change the stored values.
 Stop older SCIM writers before upgrading, and let migration finish before
 serving SCIM requests with the new code. The dry run reports schema migration
 status, not backfill completion. Digits rounded by an older writer cannot be
-recovered from the stored value.
+recovered from the stored value. SQLite read-only dry runs refuse WAL-mode
+files and any source with `-wal` or `-shm` sidecars: this SQLite stack may
+create or update those files despite a read-only open. Run the dry run against
+a consistent rollback-journal copy instead; qid does not use `immutable=1`,
+which could omit live WAL changes.
 
 Storage diagnostics are a startup safety gate. A storage audit error means qid may not have verified realm, tenant, connector, SAML, OIDC, or SaaS object references; daemon preflight treats that as an error.
 

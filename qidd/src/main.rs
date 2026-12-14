@@ -792,6 +792,9 @@ async fn start_network_aaa_listeners(
             shutdown_senders.push(tx);
             let tacacs_realm = realm.id.clone();
             let tacacs_repo = repo.clone();
+            let tacacs_max_priv_lvl = network_aaa.tacacs_plus_max_priv_lvl;
+            let tacacs_password_policy =
+                qid_session::auth::PasswordPolicy::from_config(&realm.authentication.password);
             tokio::spawn(async move {
                 info!(realm = %tacacs_realm, bind = %bind, "starting TACACS+ listener");
                 tacacs::serve_tacacs(
@@ -800,6 +803,8 @@ async fn start_network_aaa_listeners(
                     tacacs_realm,
                     tacacs_repo,
                     password_contexts,
+                    tacacs_max_priv_lvl,
+                    tacacs_password_policy,
                     rx,
                 )
                 .await;

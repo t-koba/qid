@@ -56,7 +56,7 @@ This guide records qid's current standards and protocol support boundaries. A he
 
 ### [RFC 8907 TACACS+](https://www.rfc-editor.org/rfc/rfc8907.html), [RFC 3748 EAP](https://www.rfc-editor.org/rfc/rfc3748.html), [RFC 9000 QUIC](https://www.rfc-editor.org/rfc/rfc9000.html), [RFC 8908 CAPPORT](https://www.rfc-editor.org/rfc/rfc8908.html)
 
-- **Status:** Served TCP subset (RFC 8907): PAP and ASCII authentication against realm users, authorization that passes only after same-connection authentication and echoes `priv-lvl` (otherwise fail), and accounting that is logged before a success reply. Packets with the unencrypted flag are dropped and unknown types close the connection. The listener is gated by `tacacs_plus`/`tacacs_plus_bind`/`shared_secret`. `qid-network` also provides TACACS+ headers with MD5 obfuscation, an EAP frame codec, a feature-gated QUIC listener, and a CAPPORT API helper.
+- **Status:** Served TCP subset (RFC 8907): PAP and ASCII authentication against realm users, authorization bound to the authenticated user that passes only for the same user and clamps `priv-lvl` to `tacacs_plus_max_priv_lvl` (default 1, otherwise fail), and accounting that is logged before a success reply. Any failed authentication clears the connection identity. Password authentication applies the same account lockout as login. Packets with the unencrypted flag are dropped and unknown types close the connection. The listener is gated by `tacacs_plus`/`tacacs_plus_bind`/`shared_secret`. `qid-network` also provides TACACS+ headers with MD5 obfuscation, an EAP frame codec, a feature-gated QUIC listener, and a CAPPORT API helper.
 
 ## Verifiable credentials
 

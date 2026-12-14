@@ -2097,10 +2097,16 @@ pub struct NetworkAaaProtocolConfig {
     pub tacacs_plus: bool,
     #[serde(default)]
     pub tacacs_plus_bind: Option<String>,
+    #[serde(default = "default_tacacs_plus_max_priv_lvl")]
+    pub tacacs_plus_max_priv_lvl: u8,
     #[serde(default)]
     pub directory_authority: bool,
     #[serde(default)]
     pub shared_secret: Option<String>,
+}
+
+fn default_tacacs_plus_max_priv_lvl() -> u8 {
+    1
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -2123,6 +2129,17 @@ pub struct EapTlsMaterialPaths<'a> {
 }
 
 impl NetworkAaaProtocolConfig {
+    pub(super) fn validate_tacacs_plus_max_priv_lvl(&self, realm: &str) -> QidResult<()> {
+        if self.tacacs_plus_max_priv_lvl > 15 {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {realm} protocols.network_aaa.tacacs_plus_max_priv_lvl must not exceed 15"
+                ),
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_eap_tls_session_limits(&self, realm: &str) -> QidResult<()> {
         if !self.eap_tls {
             return Ok(());

@@ -1,15 +1,17 @@
 //! TACACS+ (RFC 8907) TCP listener.
 //!
 //! Served subset: PAP and ASCII authentication against realm users,
-//! authorization gated on prior authentication with a `priv-lvl` echo, and
-//! accounting logged before a success reply. Unencrypted-flag packets are
-//! dropped and unknown packet types close the connection.
+//! authorization bound to the authenticated user with `priv-lvl` clamped to
+//! the configured ceiling, and accounting logged before a success reply.
+//! Unencrypted-flag packets are dropped and unknown packet types close the
+//! connection.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use qid_core::state::PasswordCredentials;
 use qid_core::tenant::RealmId;
+use qid_core::throttle::FailureBudget;
 use qid_network::{
     TacacsAccountingReply, TacacsAuthenticationReply, TacacsAuthorizationReply, TacacsHeader,
     TacacsType, encode_tacacs_accounting_reply, encode_tacacs_authentication_reply,
@@ -17,6 +19,7 @@ use qid_network::{
     parse_tacacs_authentication_continue, parse_tacacs_authentication_start,
     parse_tacacs_authorization_request, tacacs_deobfuscate_body, tacacs_obfuscate_body,
 };
+use qid_session::auth::{Authenticator, PasswordPolicy};
 use qid_storage::AnyRepository;
 use qid_storage::prelude::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,15 +38,21 @@ enum Pending {
 /// Mirrors the `serve_radsec` accept style: a single accept loop that spawns
 /// one task per TCP connection. Each connection serves sequential packets
 /// with per-connection authentication state only.
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_tacacs(
     listener: TcpListener,
     secret: Vec<u8>,
     realm_id: String,
     repo: Arc<AnyRepository>,
     password_contexts: BTreeMap<String, Arc<dyn PasswordCredentials>>,
+    max_priv_lvl: u8,
+    password_policy: PasswordPolicy,
     mut shutdown: oneshot::Receiver<()>,
 ) {
     let secret: Arc<[u8]> = Arc::from(secret);
+    // Per-listener realm budget, separate from the HTTP session limiter.
+    // Persistent per-account lockout is still shared through the user record.
+    let failure_budget = Arc::new(FailureBudget::new());
     loop {
         tokio::select! {
             biased;
@@ -56,20 +65,35 @@ pub async fn serve_tacacs(
                 let realm_id = realm_id.clone();
                 let repo = Arc::clone(&repo);
                 let password_contexts = password_contexts.clone();
+                let failure_budget = Arc::clone(&failure_budget);
                 tokio::spawn(async move {
-                    handle_connection(socket, &secret, &realm_id, &repo, &password_contexts).await;
+                    handle_connection(
+                        socket,
+                        &secret,
+                        &realm_id,
+                        &repo,
+                        &password_contexts,
+                        max_priv_lvl,
+                        password_policy,
+                        &failure_budget,
+                    )
+                    .await;
                 });
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     socket: tokio::net::TcpStream,
     secret: &[u8],
     realm_id: &str,
     repo: &Arc<AnyRepository>,
     password_contexts: &BTreeMap<String, Arc<dyn PasswordCredentials>>,
+    max_priv_lvl: u8,
+    password_policy: PasswordPolicy,
+    failure_budget: &Arc<FailureBudget>,
 ) {
     let (mut reader, mut writer) = socket.into_split();
     let mut pending: Option<Pending> = None;
@@ -144,6 +168,8 @@ async fn handle_connection(
                     repo,
                     password_contexts,
                     realm_id,
+                    password_policy,
+                    failure_budget,
                 )
                 .await;
                 let Some(wire_body) = wire else {
@@ -161,14 +187,26 @@ async fn handle_connection(
                     Ok(request) => request,
                     Err(_) => return,
                 };
-                let (status, arguments) = if authenticated_user.is_some() {
-                    let mut arguments = request.arguments.clone();
-                    if !arguments.iter().any(|a| a.starts_with("priv-lvl=")) {
-                        arguments.push(format!("priv-lvl={}", request.privilege_level));
+                let (status, arguments) = match authenticated_user.as_deref() {
+                    Some(authenticated) if authenticated == request.user => {
+                        let requested = request
+                            .arguments
+                            .iter()
+                            .find_map(|arg| {
+                                arg.strip_prefix("priv-lvl=")
+                                    .and_then(|value| value.parse::<u8>().ok())
+                            })
+                            .unwrap_or(request.privilege_level);
+                        let granted = requested.min(max_priv_lvl);
+                        let mut arguments: Vec<String> = request
+                            .arguments
+                            .into_iter()
+                            .filter(|arg| !arg.starts_with("priv-lvl="))
+                            .collect();
+                        arguments.push(format!("priv-lvl={granted}"));
+                        (qid_network::tacacs::AUTHOR_STATUS_PASS_ADD, arguments)
                     }
-                    (qid_network::tacacs::AUTHOR_STATUS_PASS_ADD, arguments)
-                } else {
-                    (qid_network::tacacs::AUTHOR_STATUS_FAIL, Vec::new())
+                    _ => (qid_network::tacacs::AUTHOR_STATUS_FAIL, Vec::new()),
                 };
                 let clear_body =
                     match encode_tacacs_authorization_reply(&TacacsAuthorizationReply {
@@ -232,6 +270,7 @@ fn decode_request_header(bytes: &[u8; 12]) -> Option<TacacsHeader> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_authentication(
     clear: &[u8],
     pending: &mut Option<Pending>,
@@ -239,6 +278,8 @@ async fn handle_authentication(
     repo: &Arc<AnyRepository>,
     password_contexts: &BTreeMap<String, Arc<dyn PasswordCredentials>>,
     realm_id: &str,
+    password_policy: PasswordPolicy,
+    failure_budget: &Arc<FailureBudget>,
 ) -> Option<Vec<u8>> {
     match pending.take() {
         Some(Pending::AwaitingUser) => match parse_tacacs_authentication_continue(clear) {
@@ -255,6 +296,7 @@ async fn handle_authentication(
             }
             Err(_) => {
                 *pending = None;
+                *authenticated_user = None;
                 encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
                     status: qid_network::tacacs::AUTHEN_STATUS_FAIL,
                     flags: 0,
@@ -268,7 +310,16 @@ async fn handle_authentication(
             Ok(continue_msg) => {
                 *pending = None;
                 let password = continue_msg.user_msg.clone();
-                if verify_tacacs_password(repo, password_contexts, realm_id, &user, &password).await
+                if verify_tacacs_password(
+                    repo,
+                    password_contexts,
+                    realm_id,
+                    &user,
+                    &password,
+                    password_policy,
+                    failure_budget,
+                )
+                .await
                 {
                     *authenticated_user = Some(user);
                     encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
@@ -279,6 +330,7 @@ async fn handle_authentication(
                     })
                     .ok()
                 } else {
+                    *authenticated_user = None;
                     encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
                         status: qid_network::tacacs::AUTHEN_STATUS_FAIL,
                         flags: 0,
@@ -290,6 +342,7 @@ async fn handle_authentication(
             }
             Err(_) => {
                 *pending = None;
+                *authenticated_user = None;
                 encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
                     status: qid_network::tacacs::AUTHEN_STATUS_FAIL,
                     flags: 0,
@@ -302,6 +355,10 @@ async fn handle_authentication(
         None => match parse_tacacs_authentication_start(clear) {
             Ok(start) => match start.authentication_type {
                 t if t == qid_network::tacacs::AUTHEN_TYPE_PAP => {
+                    // A fresh PAP Start begins a new authentication attempt:
+                    // drop any prior identity so a later failure cannot leave
+                    // it behind. A PASS below re-establishes it.
+                    *authenticated_user = None;
                     let password = match String::from_utf8(start.data.clone()) {
                         Ok(password) => password,
                         Err(_) => {
@@ -322,6 +379,8 @@ async fn handle_authentication(
                         realm_id,
                         &start.user,
                         &password,
+                        password_policy,
+                        failure_budget,
                     )
                     .await
                     {
@@ -334,6 +393,7 @@ async fn handle_authentication(
                         })
                         .ok()
                     } else {
+                        *authenticated_user = None;
                         encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
                             status: qid_network::tacacs::AUTHEN_STATUS_FAIL,
                             flags: 0,
@@ -364,21 +424,27 @@ async fn handle_authentication(
                         .ok()
                     }
                 }
-                _ => encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
+                _ => {
+                    *authenticated_user = None;
+                    encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
+                        status: qid_network::tacacs::AUTHEN_STATUS_FAIL,
+                        flags: 0,
+                        msg: String::new(),
+                        data: Vec::new(),
+                    })
+                    .ok()
+                }
+            },
+            Err(_) => {
+                *authenticated_user = None;
+                encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
                     status: qid_network::tacacs::AUTHEN_STATUS_FAIL,
                     flags: 0,
                     msg: String::new(),
                     data: Vec::new(),
                 })
-                .ok(),
-            },
-            Err(_) => encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
-                status: qid_network::tacacs::AUTHEN_STATUS_FAIL,
-                flags: 0,
-                msg: String::new(),
-                data: Vec::new(),
-            })
-            .ok(),
+                .ok()
+            }
         },
     }
 }
@@ -389,6 +455,8 @@ async fn verify_tacacs_password(
     realm_id: &str,
     user_name: &str,
     password: &str,
+    password_policy: PasswordPolicy,
+    failure_budget: &Arc<FailureBudget>,
 ) -> bool {
     let realm = RealmId::from(realm_id);
     let user = match repo.get_user_by_email(&realm, user_name).await {
@@ -405,14 +473,26 @@ async fn verify_tacacs_password(
     let Some(user) = user else {
         return false;
     };
-    let credential = match repo.get_password_credential(&user.id).await {
-        Ok(Some(credential)) => credential,
-        _ => return false,
+    // Password login identifiers are emails: an id-only record cannot
+    // authenticate, and the login below runs under the resolved email.
+    let Some(email) = user.email.clone() else {
+        return false;
     };
     let Some(context) = contexts.get(realm_id) else {
         return false;
     };
-    context.verify(password, &credential).0
+    let authenticator = Authenticator::new(
+        Arc::clone(repo),
+        password_policy,
+        Arc::clone(failure_budget),
+    )
+    .with_credentials(Arc::clone(context));
+    // Fail closed: any authentication error (unknown user, locked account,
+    // spent realm budget, bad password, storage failure) is a TACACS+ FAIL.
+    authenticator
+        .authenticate_password(&realm, &email, password)
+        .await
+        .is_ok()
 }
 
 #[cfg(test)]
@@ -489,7 +569,52 @@ mod tests {
         contexts
     }
 
+    fn test_password_policy() -> PasswordPolicy {
+        PasswordPolicy::from_config(&qid_core::config::PasswordConfig::default())
+    }
+
+    async fn add_user(repo: &Arc<AnyRepository>, user_name: &str, password: &str) {
+        repo.create_user(&User {
+            id: user_name.to_string(),
+            realm_id: "corp".to_string(),
+            email: Some(user_name.to_string()),
+            email_verified: true,
+            display_name: Some(user_name.to_string()),
+            failed_login_attempts: 0,
+            locked_until: None,
+            org: None,
+        })
+        .await
+        .unwrap();
+        repo.store_password_credential(&PasswordCredential {
+            user_id: user_name.to_string(),
+            hash: qid_crypto::hash_password_with_params(
+                password,
+                &qid_crypto::Argon2idParams::new(8, 1, 1),
+            )
+            .unwrap(),
+            algorithm: "argon2id".into(),
+        })
+        .await
+        .unwrap();
+    }
+
     async fn start_tacacs(repo: Arc<AnyRepository>) -> (std::net::SocketAddr, oneshot::Sender<()>) {
+        start_tacacs_with_max(repo, 15).await
+    }
+
+    async fn start_tacacs_with_max(
+        repo: Arc<AnyRepository>,
+        max_priv_lvl: u8,
+    ) -> (std::net::SocketAddr, oneshot::Sender<()>) {
+        start_tacacs_with_policy(repo, max_priv_lvl, test_password_policy()).await
+    }
+
+    async fn start_tacacs_with_policy(
+        repo: Arc<AnyRepository>,
+        max_priv_lvl: u8,
+        policy: PasswordPolicy,
+    ) -> (std::net::SocketAddr, oneshot::Sender<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = oneshot::channel();
@@ -499,6 +624,8 @@ mod tests {
             "corp".to_string(),
             repo,
             test_contexts(),
+            max_priv_lvl,
+            policy,
             rx,
         ));
         (addr, tx)
@@ -661,8 +788,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authorization_requires_prior_authentication() {
+    async fn authorization_bound_to_authenticated_user_within_ceiling() {
         let repo = test_repo_with_user("author-gate", "dave", "dave-pass").await;
+        // Ceiling 15 passes the requested level 7 through unchanged.
         let (addr, _shutdown) = start_tacacs(repo).await;
         // Fresh connection without authentication must fail.
         let mut fresh = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
@@ -694,7 +822,8 @@ mod tests {
         let reply = parse_tacacs_authorization_reply(&clear).unwrap();
         assert_eq!(reply.status, qid_network::tacacs::AUTHOR_STATUS_FAIL);
 
-        // Same connection after PAP authentication must pass with priv-lvl echo.
+        // Same connection after PAP authentication passes with priv-lvl clamped
+        // to the ceiling (15 here, so the requested 7 passes through).
         let mut authed = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
             .await
             .unwrap()
@@ -725,6 +854,236 @@ mod tests {
         assert_eq!(reply.status, qid_network::tacacs::AUTHOR_STATUS_PASS_ADD);
         assert!(reply.arguments.contains(&"service=shell".to_string()));
         assert!(reply.arguments.contains(&"priv-lvl=7".to_string()));
+    }
+
+    #[tokio::test]
+    async fn authorization_rejects_other_user() {
+        let repo = test_repo_with_user("author-user", "alice", "alice-pass").await;
+        add_user(&repo, "bob", "bob-pass").await;
+        let (addr, _shutdown) = start_tacacs(repo).await;
+        let mut stream = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .unwrap()
+            .unwrap();
+        let session_id = 0xaaaa_0001;
+        let (_reply_header, clear) = roundtrip(
+            &mut stream,
+            &authen_header(session_id, 1, 0),
+            pap_start("alice", "alice-pass"),
+        )
+        .await;
+        let reply = parse_tacacs_authentication_reply(&clear).unwrap();
+        assert_eq!(reply.status, qid_network::tacacs::AUTHEN_STATUS_PASS);
+        let author_body = encode_tacacs_authorization_request(&TacacsAuthorizationRequest {
+            authentication_method: qid_network::tacacs::AUTHOR_METH_TACACSPLUS,
+            privilege_level: 1,
+            authentication_type: qid_network::tacacs::AUTHEN_TYPE_PAP,
+            authentication_service: qid_network::tacacs::AUTHEN_SVC_LOGIN,
+            user: "bob".to_string(),
+            port: String::new(),
+            remote_address: String::new(),
+            arguments: vec!["service=shell".to_string()],
+        })
+        .unwrap();
+        let (_reply_header, clear) = roundtrip(
+            &mut stream,
+            &TacacsHeader {
+                version: 0xc1,
+                tacacs_type: TacacsType::Authorization,
+                sequence_number: 3,
+                flags: 0,
+                session_id,
+                length: 0,
+            },
+            author_body,
+        )
+        .await;
+        let reply = parse_tacacs_authorization_reply(&clear).unwrap();
+        assert_eq!(reply.status, qid_network::tacacs::AUTHOR_STATUS_FAIL);
+    }
+
+    #[tokio::test]
+    async fn failed_authentication_clears_prior_identity() {
+        let repo = test_repo_with_user("author-clear", "alice", "alice-pass").await;
+        add_user(&repo, "bob", "bob-pass").await;
+        let (addr, _shutdown) = start_tacacs(repo).await;
+        let mut stream = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .unwrap()
+            .unwrap();
+        let session_id = 0xbbbb_0002;
+        let (_reply_header, clear) = roundtrip(
+            &mut stream,
+            &authen_header(session_id, 1, 0),
+            pap_start("alice", "alice-pass"),
+        )
+        .await;
+        let reply = parse_tacacs_authentication_reply(&clear).unwrap();
+        assert_eq!(reply.status, qid_network::tacacs::AUTHEN_STATUS_PASS);
+        // A later failed login as another user drops the prior identity.
+        let (_reply_header, clear) = roundtrip(
+            &mut stream,
+            &authen_header(session_id, 3, 0),
+            pap_start("bob", "wrong-pass"),
+        )
+        .await;
+        let reply = parse_tacacs_authentication_reply(&clear).unwrap();
+        assert_eq!(reply.status, qid_network::tacacs::AUTHEN_STATUS_FAIL);
+        let author_body = encode_tacacs_authorization_request(&TacacsAuthorizationRequest {
+            authentication_method: qid_network::tacacs::AUTHOR_METH_TACACSPLUS,
+            privilege_level: 1,
+            authentication_type: qid_network::tacacs::AUTHEN_TYPE_PAP,
+            authentication_service: qid_network::tacacs::AUTHEN_SVC_LOGIN,
+            user: "alice".to_string(),
+            port: String::new(),
+            remote_address: String::new(),
+            arguments: vec!["service=shell".to_string()],
+        })
+        .unwrap();
+        let (_reply_header, clear) = roundtrip(
+            &mut stream,
+            &TacacsHeader {
+                version: 0xc1,
+                tacacs_type: TacacsType::Authorization,
+                sequence_number: 5,
+                flags: 0,
+                session_id,
+                length: 0,
+            },
+            author_body,
+        )
+        .await;
+        let reply = parse_tacacs_authorization_reply(&clear).unwrap();
+        assert_eq!(reply.status, qid_network::tacacs::AUTHOR_STATUS_FAIL);
+    }
+
+    #[tokio::test]
+    async fn authorization_clamps_priv_lvl_to_ceiling() {
+        let repo = test_repo_with_user("author-clamp", "dave", "dave-pass").await;
+        let (addr, _shutdown) = start_tacacs_with_max(repo, 1).await;
+        let mut stream = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .unwrap()
+            .unwrap();
+        let session_id = 0xcccc_0003;
+        let (_reply_header, clear) = roundtrip(
+            &mut stream,
+            &authen_header(session_id, 1, 0),
+            pap_start("dave", "dave-pass"),
+        )
+        .await;
+        let reply = parse_tacacs_authentication_reply(&clear).unwrap();
+        assert_eq!(reply.status, qid_network::tacacs::AUTHEN_STATUS_PASS);
+        let author_body = encode_tacacs_authorization_request(&TacacsAuthorizationRequest {
+            authentication_method: qid_network::tacacs::AUTHOR_METH_TACACSPLUS,
+            privilege_level: 15,
+            authentication_type: qid_network::tacacs::AUTHEN_TYPE_PAP,
+            authentication_service: qid_network::tacacs::AUTHEN_SVC_LOGIN,
+            user: "dave".to_string(),
+            port: String::new(),
+            remote_address: String::new(),
+            arguments: vec!["service=shell".to_string(), "priv-lvl=15".to_string()],
+        })
+        .unwrap();
+        let (_reply_header, clear) = roundtrip(
+            &mut stream,
+            &TacacsHeader {
+                version: 0xc1,
+                tacacs_type: TacacsType::Authorization,
+                sequence_number: 3,
+                flags: 0,
+                session_id,
+                length: 0,
+            },
+            author_body,
+        )
+        .await;
+        let reply = parse_tacacs_authorization_reply(&clear).unwrap();
+        assert_eq!(reply.status, qid_network::tacacs::AUTHOR_STATUS_PASS_ADD);
+        assert!(reply.arguments.contains(&"service=shell".to_string()));
+        assert!(reply.arguments.contains(&"priv-lvl=1".to_string()));
+        assert!(!reply.arguments.contains(&"priv-lvl=15".to_string()));
+    }
+
+    #[tokio::test]
+    async fn locked_account_fails_even_with_correct_password() {
+        let repo = test_repo_with_user("locked-user", "alice", "alice-pass").await;
+        let user = repo
+            .get_user_by_id("alice")
+            .await
+            .unwrap()
+            .expect("seeded user exists");
+        let mut locked = user.clone();
+        locked.failed_login_attempts = 1;
+        locked.locked_until = Some(qid_core::util::now_seconds() + 3600);
+        repo.update_user(&locked, Some("corp")).await.unwrap();
+        let (addr, _shutdown) = start_tacacs(repo).await;
+        let mut stream = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .unwrap()
+            .unwrap();
+        let (_reply_header, clear) = roundtrip(
+            &mut stream,
+            &authen_header(0xdddd_0004, 1, 0),
+            pap_start("alice", "alice-pass"),
+        )
+        .await;
+        let reply = parse_tacacs_authentication_reply(&clear).unwrap();
+        assert_eq!(reply.status, qid_network::tacacs::AUTHEN_STATUS_FAIL);
+    }
+
+    #[tokio::test]
+    async fn wrong_password_increments_failed_attempts() {
+        let repo = test_repo_with_user("fail-count", "alice", "alice-pass").await;
+        let (addr, _shutdown) = start_tacacs(Arc::clone(&repo)).await;
+        let mut stream = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .unwrap()
+            .unwrap();
+        let (_reply_header, clear) = roundtrip(
+            &mut stream,
+            &authen_header(0xeeee_0005, 1, 0),
+            pap_start("alice", "wrong-pass"),
+        )
+        .await;
+        let reply = parse_tacacs_authentication_reply(&clear).unwrap();
+        assert_eq!(reply.status, qid_network::tacacs::AUTHEN_STATUS_FAIL);
+        let user = repo
+            .get_user_by_id("alice")
+            .await
+            .unwrap()
+            .expect("seeded user exists");
+        assert_eq!(user.failed_login_attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn repeated_failures_lock_the_account() {
+        let repo = test_repo_with_user("lock-count", "alice", "alice-pass").await;
+        let policy = test_password_policy();
+        let (addr, _shutdown) = start_tacacs_with_policy(repo.clone(), 15, policy).await;
+        let mut stream = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut session_id = 0xf000_0001u32;
+        for _ in 0..policy.max_failed_attempts {
+            let (_reply_header, clear) = roundtrip(
+                &mut stream,
+                &authen_header(session_id, 1, 0),
+                pap_start("alice", "wrong-pass"),
+            )
+            .await;
+            let reply = parse_tacacs_authentication_reply(&clear).unwrap();
+            assert_eq!(reply.status, qid_network::tacacs::AUTHEN_STATUS_FAIL);
+            session_id = session_id.wrapping_add(1);
+        }
+        let user = repo
+            .get_user_by_id("alice")
+            .await
+            .unwrap()
+            .expect("seeded user exists");
+        assert!(user.locked_until.is_some());
+        assert_eq!(user.failed_login_attempts, policy.max_failed_attempts);
     }
 
     #[tokio::test]

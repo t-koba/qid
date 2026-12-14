@@ -126,7 +126,7 @@ impl SqlRepository {
     /// migration surfaces as a storage error instead of a write.
     ///
     /// SQLite disk opens are forced onto the read-only access mode at the
-    /// driver boundary (see [`sqlite_read_only_url`]): even a `mode=rwc`
+    /// driver boundary (the URL is rewritten by `sqlite_read_only_url`): even a `mode=rwc`
     /// URL (or the default read/write mode) cannot run hot-journal recovery
     /// or any other engine write through this path.
     ///

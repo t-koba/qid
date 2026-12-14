@@ -467,11 +467,12 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     env:
-      # SHA-256 pins from Bouncy Castle's official 1.84 checksums.
-      BC_VERSION: "1.84"
-      BC_BCPROV_SHA256: "64d6c5a6121fcd927152dd182cbed39afe0fda641a970d9bcc0c9cb1858b2731"
-      BC_BCUTIL_SHA256: "b374e16963421fb9cfb01cc20d7ad8fd2f8b8188e3eef0ec0a8965e245f7619a"
-      BC_BCTLS_SHA256: "a0591da70ced0f637f1b7e2df431dd91c3cb7c8511e6f75267e7850b2e293ccc"
+      # SHA-256 pins from Bouncy Castle's official 1.83 checksums
+      # (downloads.bouncycastle.org/java/docs/CHECKSUMS-1.83.csv).
+      BC_VERSION: "1.83"
+      BC_BCPROV_SHA256: "82cf3a2af766c3bc874f6d36b9f20a8b99a8f09762dc776e8a227a45d8daaafb"
+      BC_BCUTIL_SHA256: "ee7d0eb4e74de70a735f7fb36b604dd5c6ad35720d50b914604db042114a0185"
+      BC_BCTLS_SHA256: "0d1fd6b6fba6c44d4594d8be3f6888b00e2f1a00a3a6ee64b65b9be1e8291266"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
@@ -553,6 +554,7 @@ jobs:
           bases=(
             "https://repo.maven.apache.org/maven2/org/bouncycastle"
             "https://repo1.maven.org/maven2/org/bouncycastle"
+            "https://maven-central.storage-download.googleapis.com/maven2/org/bouncycastle"
           )
           for artifact in bcprov-jdk18on bcutil-jdk18on bctls-jdk18on; do
             case "$artifact" in

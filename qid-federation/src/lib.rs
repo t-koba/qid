@@ -34,8 +34,21 @@ pub struct TrustAnchor {
     pub required_trust_marks: Vec<String>,
     #[serde(default)]
     pub trusted_trust_mark_issuers: Vec<String>,
+    /// JWKS for trust-mark issuers that are trusted by this anchor but do
+    /// not appear as subjects in the submitted chain. Like `jwks` above,
+    /// this is operator-configured trust basis: keys here are accepted
+    /// only for entity ids also listed in `trusted_trust_mark_issuers`.
+    #[serde(default)]
+    pub trust_mark_issuer_keys: Vec<TrustMarkIssuerKey>,
     #[serde(default)]
     pub allowed_redirect_hosts: Vec<String>,
+}
+
+/// Operator-configured JWKS for one external trust-mark issuer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrustMarkIssuerKey {
+    pub entity_id: String,
+    pub jwks: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -46,7 +59,8 @@ pub struct TrustMark {
     pub trust_mark_type: String,
     /// OpenID Federation 1.0 Final §3.1.2 outer `trust_mark`: the signed
     /// trust-mark JWT. The structural [`validate_trust_chain`] validator
-    /// checks mark types only and never inspects this JWT;
+    /// reads its `iss` claim unverified for issuer-membership policy but
+    /// never verifies the signature;
     /// [`validate_signed_trust_chain`] verifies it against chain-bound
     /// issuer keys.
     pub trust_mark: String,
@@ -228,7 +242,7 @@ pub fn validate_signed_trust_chain(
 /// `trust_mark_invalid` when non-numeric).
 fn verify_signed_trust_marks(
     chain: &[EntityStatement],
-    _anchor: &TrustAnchor,
+    anchor: &TrustAnchor,
     now_epoch_seconds: u64,
 ) -> Result<(), QidError> {
     for statement in chain {
@@ -263,17 +277,40 @@ fn verify_signed_trust_marks(
                         "Trust mark JWT is missing its iss claim",
                     )
                 })?;
-            let Some(issuer) = chain.iter().find(|candidate| candidate.sub == jwt_iss) else {
+            // Issuer policy first: the JWT `iss` must be trusted by the
+            // anchor (anchor entity, configured trusted issuers, or a
+            // chain subject) before any key source is consulted.
+            let issuer_trusted = anchor.entity_id == jwt_iss
+                || anchor
+                    .trusted_trust_mark_issuers
+                    .iter()
+                    .any(|issuer| issuer == jwt_iss)
+                || chain.iter().any(|candidate| candidate.sub == jwt_iss);
+            if !issuer_trusted {
                 return Err(error(
-                    "trust_mark_unverifiable_issuer",
-                    &format!("Trust mark issuer {jwt_iss:?} is not present in the verified chain"),
+                    "untrusted_trust_mark_issuer",
+                    "Trust mark issuer is not trusted by the selected anchor",
                 ));
-            };
-            let Some(issuer_jwks) = issuer.jwks.as_ref() else {
+            }
+            // Key resolution, in trust order: keys bound in the verified
+            // chain (the issuer's own statement, authenticated top-down),
+            // else the anchor operator's configured JWKS for this issuer.
+            let issuer_jwks = chain
+                .iter()
+                .find(|candidate| candidate.sub == jwt_iss)
+                .and_then(|issuer| issuer.jwks.as_ref())
+                .or_else(|| {
+                    anchor
+                        .trust_mark_issuer_keys
+                        .iter()
+                        .find(|key| key.entity_id == jwt_iss)
+                        .map(|key| &key.jwks)
+                });
+            let Some(issuer_jwks) = issuer_jwks else {
                 return Err(error(
                     "trust_mark_unverifiable_issuer",
                     &format!(
-                        "Trust mark issuer {jwt_iss:?} carries no JWKS keys in the verified chain"
+                        "Trust mark issuer {jwt_iss:?} has no JWKS keys bound in the verified chain or configured on the anchor"
                     ),
                 ));
             };
@@ -288,10 +325,10 @@ fn verify_signed_trust_marks(
                     )
                 })?;
             let verified_iss = verified.get("iss").and_then(|value| value.as_str());
-            if verified_iss != Some(issuer.sub.as_str()) {
+            if verified_iss != Some(jwt_iss) {
                 return Err(error(
                     "trust_mark_invalid",
-                    "Trust mark JWT issuer does not match its chain-bound issuer statement",
+                    "Trust mark JWT issuer does not match the resolved issuer",
                 ));
             }
             let subject_matches = verified
@@ -733,6 +770,50 @@ const MAX_TRUST_CHAIN_DEPTH: usize = 5;
 /// decided here; it is enforced on the signed path only, where each
 /// `trust_mark` JWT is verified against chain-bound issuer keys in
 /// [`validate_signed_trust_chain`].
+/// Read the `iss` claim of a trust-mark JWT by strict unverified
+/// decoding (routing/policy input only, never trusted as authentication).
+/// Returns None when the token is not a decodable JWT object or carries
+/// no string `iss`.
+fn trust_mark_jwt_iss(token: &str) -> Option<String> {
+    qid_core::jwt::check_jwt_header(token).ok()?;
+    let payload_part = token.split('.').nth(1)?;
+    let claims = qid_core::jwt::decode_jwt_json_part(payload_part).ok()?;
+    claims.get("iss")?.as_str().map(str::to_string)
+}
+
+/// Issuer-membership policy shared by both validation tiers: every
+/// trust mark's JWT `iss` must be trusted by the selected anchor — the
+/// anchor entity itself, a configured `trusted_trust_mark_issuers`
+/// entry, or a subject in the chain. A mark whose JWT cannot be decoded
+/// establishes no issuer and fails closed. Signatures are verified only
+/// on the signed path; this fn reads the claim unverified by design.
+fn validate_trust_mark_issuers(
+    chain: &[EntityStatement],
+    anchor: &TrustAnchor,
+) -> Result<(), QidError> {
+    let mut trusted = HashSet::from([anchor.entity_id.as_str()]);
+    for issuer in &anchor.trusted_trust_mark_issuers {
+        trusted.insert(issuer.as_str());
+    }
+    for statement in chain {
+        trusted.insert(statement.sub.as_str());
+    }
+    for mark in chain
+        .iter()
+        .flat_map(|statement| statement.trust_marks.iter())
+    {
+        let member =
+            trust_mark_jwt_iss(&mark.trust_mark).is_some_and(|iss| trusted.contains(iss.as_str()));
+        if !member {
+            return Err(error(
+                "untrusted_trust_mark_issuer",
+                "Trust mark issuer is not trusted by the selected anchor",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_trust_chain(
     subject: &str,
     chain: &[EntityStatement],
@@ -818,6 +899,7 @@ pub fn validate_trust_chain(
             ));
         }
     }
+    validate_trust_mark_issuers(chain, anchor)?;
 
     let effective_openid_relying_party = leaf
         .metadata

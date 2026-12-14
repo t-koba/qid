@@ -30,9 +30,11 @@ fn rp_statement() -> EntityStatement {
         }),
         trust_marks: vec![TrustMark {
             trust_mark_type: "https://trust.example/marks/verified".to_string(),
-            // Structural fixtures never verify this JWT; the signed path
-            // overwrites it with a freshly minted mark before signing.
-            trust_mark: "placeholder".to_string(),
+            // Structural fixtures never verify this JWT's signature; the
+            // signed path overwrites it with a freshly minted mark before
+            // signing. It is decodable and names the anchor as issuer so
+            // structural issuer-membership policy passes on fixtures.
+            trust_mark: "eyJhbGciOiJFUzI1NiIsImtpZCI6InN0cnVjdHVyYWwtZml4dHVyZSIsInR5cCI6InRydXN0LW1hcmsrand0In0.eyJpYXQiOjEwMCwiaXNzIjoiaHR0cHM6Ly9hbmNob3IuZXhhbXBsZSIsInN1YiI6Imh0dHBzOi8vcnAuZXhhbXBsZSIsInRydXN0X21hcmtfdHlwZSI6Imh0dHBzOi8vdHJ1c3QuZXhhbXBsZS9tYXJrcy92ZXJpZmllZCJ9.AAAA".to_string(),
         }],
     }
 }
@@ -221,6 +223,7 @@ fn trust_chain_validates_to_anchor_and_enables_client_trust() {
         jwks: None,
         required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
         trusted_trust_mark_issuers: Vec::new(),
+        trust_mark_issuer_keys: Vec::new(),
         allowed_redirect_hosts: vec!["rp.example".to_string()],
     }];
 
@@ -252,6 +255,7 @@ fn trust_chain_rejects_broken_issuer_link() {
         jwks: None,
         required_trust_marks: Vec::new(),
         trusted_trust_mark_issuers: Vec::new(),
+        trust_mark_issuer_keys: Vec::new(),
         allowed_redirect_hosts: Vec::new(),
     }];
 
@@ -379,6 +383,7 @@ fn trust_chain_applies_anchor_redirect_host_policy() {
         jwks: None,
         required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
         trusted_trust_mark_issuers: Vec::new(),
+        trust_mark_issuer_keys: Vec::new(),
         allowed_redirect_hosts: vec!["rp.example".to_string()],
     }];
 
@@ -424,6 +429,7 @@ fn signed_entity_statement_round_trips_with_bound_jwks_and_rejects_tampering() {
         jwks: Some(jwks),
         required_trust_marks: Vec::new(),
         trusted_trust_mark_issuers: Vec::new(),
+        trust_mark_issuer_keys: Vec::new(),
         allowed_redirect_hosts: Vec::new(),
     }];
     let validation = validate_signed_trust_chain(
@@ -478,6 +484,7 @@ fn signed_trust_chain_validates_and_rejects_tampered_statement() {
         jwks: Some(jwks),
         required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
         trusted_trust_mark_issuers: Vec::new(),
+        trust_mark_issuer_keys: Vec::new(),
         allowed_redirect_hosts: vec!["rp.example".to_string()],
     }];
 
@@ -541,6 +548,7 @@ fn signed_trust_chain_verifies_each_statement_with_bound_superior_jwks() {
         jwks: Some(anchor_jwks.clone()),
         required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
         trusted_trust_mark_issuers: Vec::new(),
+        trust_mark_issuer_keys: Vec::new(),
         allowed_redirect_hosts: vec!["rp.example".to_string()],
     }];
 
@@ -608,6 +616,7 @@ fn signed_trust_chain_rejects_anchor_without_configured_jwks() {
         jwks: None,
         required_trust_marks: Vec::new(),
         trusted_trust_mark_issuers: Vec::new(),
+        trust_mark_issuer_keys: Vec::new(),
         allowed_redirect_hosts: Vec::new(),
     }];
     let err =
@@ -628,6 +637,7 @@ fn signed_trust_chain_rejects_hs256_entity_statements() {
         jwks: Some(serde_json::json!({ "keys": [] })),
         required_trust_marks: Vec::new(),
         trusted_trust_mark_issuers: Vec::new(),
+        trust_mark_issuer_keys: Vec::new(),
         allowed_redirect_hosts: Vec::new(),
     }];
     let err =
@@ -644,10 +654,12 @@ fn signed_trust_chain_rejects_hs256_entity_statements() {
 }
 
 #[test]
-fn trust_chain_structural_path_checks_mark_types_only() {
-    // The structural tier requires the mark *type* and never inspects the
-    // JWT: even a garbage `trust_mark` string passes here. Issuer trust is
-    // enforced only on the signed path via chain-bound keys.
+fn trust_chain_structural_path_checks_mark_types_and_issuer_membership() {
+    // The structural tier requires the mark *type* and reads the JWT
+    // `iss` claim unverified for issuer-membership policy: a garbage
+    // `trust_mark` string establishes no issuer and fails closed, while
+    // a decodable mark naming a trusted issuer passes without any
+    // signature check (that is exclusive to the signed path).
     let mut rp = rp_statement();
     rp.trust_marks[0].trust_mark = "not-a-jwt".to_string();
     let chain = vec![rp, intermediate_statement(), anchor_statement()];
@@ -656,15 +668,34 @@ fn trust_chain_structural_path_checks_mark_types_only() {
         jwks: None,
         required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
         trusted_trust_mark_issuers: Vec::new(),
+        trust_mark_issuer_keys: Vec::new(),
         allowed_redirect_hosts: vec!["rp.example".to_string()],
     }];
 
+    let err = validate_trust_chain("https://rp.example", &chain, &anchors, 200).unwrap_err();
+    assert_eq!(federation_error_code(&err), "untrusted_trust_mark_issuer");
+
+    let chain = vec![rp_statement(), intermediate_statement(), anchor_statement()];
     let validation = validate_trust_chain("https://rp.example", &chain, &anchors, 200).unwrap();
     assert!(
         validation
             .trust_marks
             .contains(&"https://trust.example/marks/verified".to_string())
     );
+
+    let mut untrusted = chain.clone();
+    let mut attacker_mark = rp_statement();
+    attacker_mark.trust_marks[0].trust_mark = mint_trust_mark(
+        &es256_issuer("structural-attacker").0,
+        "https://attacker.example",
+        "https://rp.example",
+        "https://trust.example/marks/verified",
+        100,
+        None,
+    );
+    untrusted[0] = attacker_mark;
+    let err = validate_trust_chain("https://rp.example", &untrusted, &anchors, 200).unwrap_err();
+    assert_eq!(federation_error_code(&err), "untrusted_trust_mark_issuer");
 
     let mut missing = chain.clone();
     missing[0].trust_marks[0].trust_mark_type = "https://trust.example/marks/other".to_string();
@@ -727,6 +758,7 @@ fn anchor_requiring_verified_mark(jwks: serde_json::Value) -> Vec<TrustAnchor> {
         jwks: Some(jwks),
         required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
         trusted_trust_mark_issuers: Vec::new(),
+        trust_mark_issuer_keys: Vec::new(),
         allowed_redirect_hosts: vec!["rp.example".to_string()],
     }]
 }
@@ -982,6 +1014,7 @@ fn signed_trust_chain_rejects_mark_issuer_missing_from_chain() {
         jwks: Some(jwks),
         required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
         trusted_trust_mark_issuers: vec!["https://marks.example".to_string()],
+        trust_mark_issuer_keys: Vec::new(),
         allowed_redirect_hosts: vec!["rp.example".to_string()],
     }];
 
@@ -991,6 +1024,102 @@ fn signed_trust_chain_rejects_mark_issuer_missing_from_chain() {
         federation_error_code(&err),
         "trust_mark_unverifiable_issuer"
     );
+}
+
+#[test]
+fn signed_trust_chain_accepts_external_mark_issuer_with_anchor_configured_keys() {
+    let (signer, jwks) = es256_issuer("mark-external-ok");
+    let (issuer_signer, issuer_jwks) = es256_issuer("mark-external-issuer");
+    let now = util::now_seconds();
+    // The mark issuer is not a chain subject; the anchor operator trusts
+    // it explicitly (trusted list) and supplies its JWKS as configured
+    // trust basis on the anchor.
+    let mark = mint_trust_mark(
+        &issuer_signer,
+        "https://marks.example",
+        "https://rp.example",
+        "https://trust.example/marks/verified",
+        now,
+        Some(now + 3600),
+    );
+    let mut rp = rp_statement();
+    let mut intermediate = intermediate_statement();
+    let mut anchor_stmt = anchor_statement();
+    for statement in [&mut rp, &mut intermediate, &mut anchor_stmt] {
+        statement.iat = now;
+        statement.exp = now + 3600;
+        statement.jwks = Some(jwks.clone());
+    }
+    rp.trust_marks[0].trust_mark = mark;
+    let signed_chain = [rp, intermediate, anchor_stmt]
+        .iter()
+        .map(|statement| sign_entity_statement(&signer, statement).unwrap())
+        .collect::<Vec<_>>();
+    let anchors = vec![TrustAnchor {
+        entity_id: "https://anchor.example".to_string(),
+        jwks: Some(jwks),
+        required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
+        trusted_trust_mark_issuers: vec!["https://marks.example".to_string()],
+        trust_mark_issuer_keys: vec![TrustMarkIssuerKey {
+            entity_id: "https://marks.example".to_string(),
+            jwks: issuer_jwks,
+        }],
+        allowed_redirect_hosts: vec!["rp.example".to_string()],
+    }];
+
+    let validation =
+        validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now).unwrap();
+    assert!(
+        validation
+            .trust_marks
+            .contains(&"https://trust.example/marks/verified".to_string())
+    );
+}
+
+#[test]
+fn signed_trust_chain_rejects_external_mark_issuer_without_anchor_trust() {
+    let (signer, jwks) = es256_issuer("mark-external-untrusted");
+    let (issuer_signer, issuer_jwks) = es256_issuer("mark-external-issuer-2");
+    let now = util::now_seconds();
+    // Anchor-configured keys alone do not establish trust: the issuer is
+    // absent from `trusted_trust_mark_issuers`, so membership rejects
+    // before any key is consulted.
+    let mark = mint_trust_mark(
+        &issuer_signer,
+        "https://marks.example",
+        "https://rp.example",
+        "https://trust.example/marks/verified",
+        now,
+        Some(now + 3600),
+    );
+    let mut rp = rp_statement();
+    let mut intermediate = intermediate_statement();
+    let mut anchor_stmt = anchor_statement();
+    for statement in [&mut rp, &mut intermediate, &mut anchor_stmt] {
+        statement.iat = now;
+        statement.exp = now + 3600;
+        statement.jwks = Some(jwks.clone());
+    }
+    rp.trust_marks[0].trust_mark = mark;
+    let signed_chain = [rp, intermediate, anchor_stmt]
+        .iter()
+        .map(|statement| sign_entity_statement(&signer, statement).unwrap())
+        .collect::<Vec<_>>();
+    let anchors = vec![TrustAnchor {
+        entity_id: "https://anchor.example".to_string(),
+        jwks: Some(jwks),
+        required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
+        trusted_trust_mark_issuers: Vec::new(),
+        trust_mark_issuer_keys: vec![TrustMarkIssuerKey {
+            entity_id: "https://marks.example".to_string(),
+            jwks: issuer_jwks,
+        }],
+        allowed_redirect_hosts: vec!["rp.example".to_string()],
+    }];
+
+    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now)
+        .unwrap_err();
+    assert_eq!(federation_error_code(&err), "untrusted_trust_mark_issuer");
 }
 
 #[test]
@@ -1328,6 +1457,7 @@ async fn federation_route_returns_signed_entity_statement_jwt() {
         jwks: Some(route_jwks.clone()),
         required_trust_marks: Vec::new(),
         trusted_trust_mark_issuers: Vec::new(),
+        trust_mark_issuer_keys: Vec::new(),
         allowed_redirect_hosts: Vec::new(),
     }];
     let validation = validate_signed_trust_chain(

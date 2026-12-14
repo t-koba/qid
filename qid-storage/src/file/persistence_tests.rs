@@ -3025,6 +3025,106 @@ async fn stage_journal_owner_marker_binds_exact_journal_bytes() {
 }
 
 #[tokio::test]
+async fn stage_journal_owner_marker_adopts_interrupted_append() {
+    // A writer that appended a complete record, synced the journal, and
+    // crashed before republishing the marker leaves the marker
+    // authenticating the prior complete prefix beside newer complete
+    // records. The next gated save adopts that interrupted publication
+    // (marker republished for the full current prefix, journal bytes
+    // untouched) instead of refusing the store's own files forever. A
+    // record-shaped prefix beside a foreign (unparseable) complete line
+    // is not an interrupted append and still refuses without mutation.
+    for label in ["interrupted append", "foreign suffix line"] {
+        let (file, repo) = TestFile::new().await;
+        repo.create_token_family(&family("reclaim-kept", "h", Some(200)))
+            .await
+            .unwrap();
+        let stage_dir = file.0.with_added_extension("stage");
+        let owner_path = stage_dir.join("owner");
+        let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+        let journal_path = sidecar_path.join("attempts");
+        let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+        std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+        let _ = std::fs::remove_dir_all(&sidecar_path);
+        std::fs::create_dir_all(&sidecar_path).unwrap();
+        let first = format!("{}\n", "a".repeat(64));
+        let journal_bytes = match label {
+            "interrupted append" => format!("{first}{}\n", "b".repeat(64)),
+            _ => format!("{first}not-a-record\n"),
+        };
+        std::fs::write(&journal_path, &journal_bytes).unwrap();
+        // Marker still authenticates only the first complete record, as
+        // the crash left it.
+        seed_stage_journal_owner_marker(
+            &sidecar_path,
+            file.0.file_name().unwrap(),
+            first.as_bytes(),
+        );
+        let marker_before = std::fs::read(
+            sidecar_path.join(stage_owner_sidecar_journal_owner_name()),
+        )
+        .unwrap();
+        if label == "interrupted append" {
+            // Adoption itself: state is the interrupted-publication case,
+            // and adopting republishes the marker without touching the
+            // journal bytes (later save lifecycle may rewrite both).
+            assert!(matches!(
+                stage_sidecar_journal_owner_marker_state(
+                    &sidecar_path,
+                    file.0.file_name().unwrap(),
+                    &stage_dir,
+                ),
+                Ok(StageSidecarJournalMarker::StaleInterrupted)
+            ));
+            adopt_stale_stage_sidecar_journal_marker(
+                &sidecar_path,
+                file.0.file_name().unwrap(),
+                &stage_dir,
+            )
+            .unwrap();
+            assert_eq!(
+                std::fs::read(&journal_path).unwrap(),
+                journal_bytes.as_bytes(),
+                "adoption must not change journal bytes"
+            );
+            assert_eq!(
+                std::fs::read(sidecar_path.join(stage_owner_sidecar_journal_owner_name()))
+                    .unwrap(),
+                stage_owner_sidecar_journal_owner_content(
+                    file.0.file_name().unwrap(),
+                    journal_bytes.as_bytes(),
+                )
+                .as_bytes(),
+                "adoption republishes the marker for the full current prefix"
+            );
+        }
+        let result = repo
+            .create_token_family(&family("adopted-next", "h2", None))
+            .await;
+        if label == "interrupted append" {
+            result.unwrap();
+        } else {
+            assert!(
+                result.is_err(),
+                "foreign suffix: unparseable complete line must refuse, got {result:?}"
+            );
+            assert_eq!(
+                std::fs::read(&journal_path).unwrap(),
+                journal_bytes.as_bytes(),
+                "refused save must preserve the journal byte-identical"
+            );
+            assert_eq!(
+                std::fs::read(sidecar_path.join(stage_owner_sidecar_journal_owner_name()))
+                    .unwrap(),
+                marker_before,
+                "refused save must not rewrite the marker"
+            );
+        }
+        drop(repo);
+    }
+}
+
+#[tokio::test]
 async fn stage_legacy_save_reclaims_interrupted_inner_publication() {
     // seq953 (stage sidecar v8): ownership of attempt temps is the synced
     // `attempts` journal plus its independent owner marker, not content. A crash between the journal append

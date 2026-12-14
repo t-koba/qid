@@ -815,7 +815,7 @@ fn stage_owner_sidecar_journal_owner_name() -> &'static str {
 /// Pre-digest markers cannot authenticate any journal bytes. An existing
 /// legacy marker beside any journal occupant (even an empty file) is
 /// unproven and fails closed without mutation (see
-/// `stage_sidecar_journal_owner_marker_is_valid`); only a legacy marker
+/// `stage_sidecar_journal_owner_marker_state`); only a legacy marker
 /// with no journal occupant at all (absent) still authorizes the empty set
 /// and is left untouched until a later journal mutation upgrades it. This
 /// fail-closed rule prevents silently upgrading (and then truncating) an
@@ -850,10 +850,14 @@ fn stage_owner_sidecar_journal_owner_legacy_content(expected_owner: &std::ffi::O
 /// (create/truncate-to-zero/append) and synced before relying on it. A
 /// torn-tail repair truncation preserves the complete prefix, so its digest
 /// is unchanged and needs no rewrite. A crash between a journal sync and
-/// its marker rewrite leaves a digest mismatch and fails closed
-/// (preserving bytes, requiring operator triage) rather than silently
-/// losing predecessor bytes; a crash mid-append leaves a digest-matching
-/// prefix plus a genuine torn tail and still repairs as today.
+/// its marker rewrite leaves the marker authenticating the prior complete
+/// prefix beside newer complete records (`StaleInterrupted`); the next
+/// gated operation adopts that interrupted publication by rewriting the
+/// marker for the full current prefix — predecessor bytes are never lost
+/// and foreign occupants (no authenticating prefix, unparseable suffix)
+/// still fail closed untouched. A crash mid-append leaves a
+/// digest-matching prefix plus a genuine torn tail and still repairs as
+/// today.
 fn stage_owner_sidecar_journal_owner_content(
     expected_owner: &std::ffi::OsStr,
     journal_complete: &[u8],
@@ -880,12 +884,71 @@ fn stage_sidecar_journal_tail_is_genuine_torn(tail: &[u8]) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Ownership state of the attempts-journal sidecar marker relative to
+/// the journal beside it.
+enum StageSidecarJournalMarker {
+    /// Marker authenticates the journal's complete prefix exactly
+    /// (including the legacy-marker-with-empty-journal case).
+    Valid,
+    /// No marker exists.
+    Absent,
+    /// The marker authenticates a strict record-boundary prefix of the
+    /// journal and every complete line parses as a record: a previous
+    /// writer appended complete record(s) and synced them, then crashed
+    /// before republishing the marker. This is qid-owned interrupted
+    /// publication, adoptable by republishing the marker for the full
+    /// current complete prefix (see
+    /// `adopt_stale_stage_sidecar_journal_marker`).
+    StaleInterrupted,
+}
+
+/// Whether `marker` is a stale-but-ours interrupted publication: it
+/// exactly equals the expected content for some strict record-boundary
+/// prefix of the complete journal, and the whole complete journal parses
+/// as records (so the suffix beyond the authenticated prefix is complete
+/// qid-shaped records, never foreign text). Any other mismatch is a
+/// foreign occupant and stays refused without mutation.
+fn stage_sidecar_journal_marker_is_stale_interrupted(
+    marker_bytes: &[u8],
+    expected_owner: &std::ffi::OsStr,
+    journal_bytes: &[u8],
+    complete_len: usize,
+    stage_dir: &std::path::Path,
+) -> bool {
+    let complete = &journal_bytes[..complete_len];
+    if parse_stage_sidecar_journal_bytes(complete, stage_dir).is_err() {
+        return false;
+    }
+    let mut offset = 0usize;
+    for line in complete.split_inclusive(|byte| *byte == b'\n') {
+        offset += line.len();
+        if offset < complete_len
+            && marker_bytes
+                == stage_owner_sidecar_journal_owner_content(
+                    expected_owner,
+                    &complete[..offset],
+                )
+                .as_bytes()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Validate the journal's independent owner marker without following links.
 ///
 /// The marker authenticates the exact journal bytes (see
 /// `stage_owner_sidecar_journal_owner_content`): a v2 marker must exactly
 /// equal the expected content for the journal's complete prefix, otherwise
 /// the journal is refused WITHOUT mutation (no truncate, no retirement).
+/// One mismatch is recoverable by construction: a marker authenticating a
+/// strict record-boundary prefix while the remaining complete lines parse
+/// as records is an interrupted append (`StaleInterrupted`); gated callers
+/// adopt it by republishing the marker for the full current prefix
+/// (`adopt_stale_stage_sidecar_journal_marker`) instead of refusing the
+/// store's own files forever. The journal bytes are never modified by
+/// adoption.
 /// A complete journal hashes its full bytes; a journal with a genuine torn
 /// hex tail (`stage_sidecar_journal_tail_is_genuine_torn`) hashes only its
 /// complete-line prefix. Any digest mismatch, any non-hex/overlong tail,
@@ -895,11 +958,11 @@ fn stage_sidecar_journal_tail_is_genuine_torn(tail: &[u8]) -> bool {
 /// journal occupant at all still authorizes the empty set (left untouched
 /// until a later mutation upgrades it).
 #[cfg(unix)]
-fn stage_sidecar_journal_owner_marker_is_valid(
+fn stage_sidecar_journal_owner_marker_state(
     sidecar_path: &std::path::Path,
     expected_owner: &std::ffi::OsStr,
     stage_dir: &std::path::Path,
-) -> std::io::Result<bool> {
+) -> std::io::Result<StageSidecarJournalMarker> {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags};
     use rustix::io::Errno;
     let sidecar_fd = rustix::fs::open(
@@ -910,7 +973,7 @@ fn stage_sidecar_journal_owner_marker_is_valid(
     .map_err(|_| ambiguous_stage_owner_err(stage_dir))?;
     let name = stage_owner_sidecar_journal_owner_name();
     match rustix::fs::statat(&sidecar_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Err(error) if error == Errno::NOENT => return Ok(false),
+        Err(error) if error == Errno::NOENT => return Ok(StageSidecarJournalMarker::Absent),
         Err(_) => return Err(ambiguous_stage_owner_err(stage_dir)),
         Ok(stat) if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile => {
             return Err(ambiguous_stage_owner_err(stage_dir));
@@ -942,7 +1005,7 @@ fn stage_sidecar_journal_owner_marker_is_valid(
         // it is unproven and fails closed without mutation. Only a fully
         // absent journal still authorizes the empty set.
         match rustix::fs::statat(&sidecar_fd, "attempts", AtFlags::SYMLINK_NOFOLLOW) {
-            Err(error) if error == Errno::NOENT => return Ok(true),
+            Err(error) if error == Errno::NOENT => return Ok(StageSidecarJournalMarker::Valid),
             _ => return Err(ambiguous_stage_owner_err(stage_dir)),
         }
     }
@@ -985,21 +1048,29 @@ fn stage_sidecar_journal_owner_marker_is_valid(
     let complete = &journal_bytes[..complete_len];
     let expected = stage_owner_sidecar_journal_owner_content(expected_owner, complete);
     if bytes == expected.as_bytes() {
-        Ok(true)
+        Ok(StageSidecarJournalMarker::Valid)
+    } else if stage_sidecar_journal_marker_is_stale_interrupted(
+        &bytes,
+        expected_owner,
+        &journal_bytes,
+        complete_len,
+        stage_dir,
+    ) {
+        Ok(StageSidecarJournalMarker::StaleInterrupted)
     } else {
         Err(ambiguous_stage_owner_err(stage_dir))
     }
 }
 
 #[cfg(not(unix))]
-fn stage_sidecar_journal_owner_marker_is_valid(
+fn stage_sidecar_journal_owner_marker_state(
     sidecar_path: &std::path::Path,
     expected_owner: &std::ffi::OsStr,
     stage_dir: &std::path::Path,
-) -> std::io::Result<bool> {
+) -> std::io::Result<StageSidecarJournalMarker> {
     let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
     match std::fs::symlink_metadata(&marker_path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(StageSidecarJournalMarker::Absent),
         Err(_) => return Err(ambiguous_stage_owner_err(stage_dir)),
         Ok(meta) if !meta.file_type().is_file() => {
             return Err(ambiguous_stage_owner_err(stage_dir));
@@ -1028,7 +1099,7 @@ fn stage_sidecar_journal_owner_marker_is_valid(
         // it is unproven and fails closed. Only absent still authorizes.
         let journal_path = sidecar_path.join(stage_owner_sidecar_journal_name());
         match std::fs::symlink_metadata(&journal_path) {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(StageSidecarJournalMarker::Valid),
             _ => return Err(ambiguous_stage_owner_err(stage_dir)),
         }
     }
@@ -1066,7 +1137,15 @@ fn stage_sidecar_journal_owner_marker_is_valid(
     let complete = &journal_bytes[..complete_len];
     let expected = stage_owner_sidecar_journal_owner_content(expected_owner, complete);
     if bytes == expected.as_bytes() {
-        Ok(true)
+        Ok(StageSidecarJournalMarker::Valid)
+    } else if stage_sidecar_journal_marker_is_stale_interrupted(
+        &bytes,
+        expected_owner,
+        &journal_bytes,
+        complete_len,
+        stage_dir,
+    ) {
+        Ok(StageSidecarJournalMarker::StaleInterrupted)
     } else {
         Err(ambiguous_stage_owner_err(stage_dir))
     }
@@ -1082,10 +1161,14 @@ fn ensure_stage_sidecar_journal_owner_marker(
     expected_owner: &std::ffi::OsStr,
     stage_dir: &std::path::Path,
 ) -> std::io::Result<()> {
-    match stage_sidecar_journal_owner_marker_is_valid(sidecar_path, expected_owner, stage_dir) {
-        Ok(true) => return Ok(()),
+    match stage_sidecar_journal_owner_marker_state(sidecar_path, expected_owner, stage_dir) {
+        Ok(StageSidecarJournalMarker::Valid) => return Ok(()),
+        Ok(StageSidecarJournalMarker::StaleInterrupted) => {
+            adopt_stale_stage_sidecar_journal_marker(sidecar_path, expected_owner, stage_dir)?;
+            return Ok(());
+        }
         Err(error) => return Err(error),
-        Ok(false) => {}
+        Ok(StageSidecarJournalMarker::Absent) => {}
     }
     let journal_path = sidecar_path.join(stage_owner_sidecar_journal_name());
     match std::fs::symlink_metadata(&journal_path) {
@@ -1122,12 +1205,21 @@ fn ensure_stage_sidecar_journal_owner_marker(
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 let _ = std::fs::remove_file(&temp_path);
-                if stage_sidecar_journal_owner_marker_is_valid(
+                match stage_sidecar_journal_owner_marker_state(
                     sidecar_path,
                     expected_owner,
                     stage_dir,
                 )? {
-                    return Ok(());
+                    StageSidecarJournalMarker::Valid => return Ok(()),
+                    StageSidecarJournalMarker::StaleInterrupted => {
+                        adopt_stale_stage_sidecar_journal_marker(
+                            sidecar_path,
+                            expected_owner,
+                            stage_dir,
+                        )?;
+                        return Ok(());
+                    }
+                    StageSidecarJournalMarker::Absent => {}
                 }
                 return Err(ambiguous_stage_owner_err(stage_dir));
             }
@@ -1151,9 +1243,11 @@ fn ensure_stage_sidecar_journal_owner_marker(
 /// unix, best-effort elsewhere, mirroring the journal durability it
 /// follows). A torn-tail repair truncation preserves the complete prefix,
 /// so its digest is unchanged and needs no rewrite. A crash between a
-/// journal sync and this rewrite leaves a digest mismatch and fails closed
-/// (preserving bytes) rather than losing predecessor bytes; only a genuine
-/// torn tail (digest-matching prefix + hex tail) still repairs.
+/// journal sync and this rewrite leaves a stale-but-ours marker
+/// (`StaleInterrupted`), which gated callers adopt by republishing via
+/// this fn for the full current prefix; foreign occupants still fail
+/// closed untouched. A genuine torn tail (digest-matching prefix + hex
+/// tail) repairs as today.
 fn rewrite_stage_sidecar_journal_owner_marker(
     sidecar_path: &std::path::Path,
     expected_owner: &std::ffi::OsStr,
@@ -1265,6 +1359,47 @@ fn parse_stage_sidecar_journal_bytes(
 /// length. Used by the journal append repair (seq955): a crash mid-append
 /// leaves an unterminated torn tail whose temp was never created, so the
 /// next append first truncates to this length before writing its record.
+/// Adopt an interrupted journal publication: republish the owner marker
+/// for the journal's current complete prefix. Only called when the
+/// marker state is `StaleInterrupted` (the marker authenticates a strict
+/// record-boundary prefix and the suffix parses as complete records), so
+/// the rewrite binds exactly the bytes the interrupted writer synced.
+/// The journal itself is never modified here.
+fn adopt_stale_stage_sidecar_journal_marker(
+    sidecar_path: &std::path::Path,
+    expected_owner: &std::ffi::OsStr,
+    stage_dir: &std::path::Path,
+) -> std::io::Result<()> {
+    let journal_path = sidecar_path.join(stage_owner_sidecar_journal_name());
+    match std::fs::symlink_metadata(&journal_path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        _ => return Err(ambiguous_stage_owner_err(stage_dir)),
+    }
+    let mut journal = std::fs::File::open(&journal_path)
+        .map_err(|_| ambiguous_stage_owner_err(stage_dir))?;
+    let mut bytes = Vec::new();
+    use std::io::Read as _;
+    if std::io::Read::by_ref(&mut journal)
+        .take(STAGE_SIDECAR_JOURNAL_READ_CAP + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > STAGE_SIDECAR_JOURNAL_READ_CAP
+    {
+        return Err(ambiguous_stage_owner_err(stage_dir));
+    }
+    let complete_len = stage_sidecar_journal_complete_len(&bytes) as usize;
+    let tail = &bytes[complete_len..];
+    if !tail.is_empty() && !stage_sidecar_journal_tail_is_genuine_torn(tail) {
+        return Err(ambiguous_stage_owner_err(stage_dir));
+    }
+    rewrite_stage_sidecar_journal_owner_marker(
+        sidecar_path,
+        expected_owner,
+        &bytes[..complete_len],
+        stage_dir,
+    )
+}
+
 fn stage_sidecar_journal_complete_len(bytes: &[u8]) -> u64 {
     if bytes.is_empty() || bytes[bytes.len() - 1] == b'\n' {
         return bytes.len() as u64;
@@ -1380,11 +1515,17 @@ fn stage_sidecar_journal_suffixes(
         Ok(fd) => fd,
         Err(_) => return Err(ambiguous_stage_owner_err(stage_dir)),
     };
-    if !stage_sidecar_journal_owner_marker_is_valid(sidecar_path, expected_owner, stage_dir)? {
-        match rustix::fs::statat(&sidecar_fd, "attempts", AtFlags::SYMLINK_NOFOLLOW) {
-            Err(error) if error == Errno::NOENT => return Ok(HashSet::new()),
-            _ => return Err(ambiguous_stage_owner_err(stage_dir)),
+    match stage_sidecar_journal_owner_marker_state(sidecar_path, expected_owner, stage_dir)? {
+        StageSidecarJournalMarker::Absent => {
+            match rustix::fs::statat(&sidecar_fd, "attempts", AtFlags::SYMLINK_NOFOLLOW) {
+                Err(error) if error == Errno::NOENT => return Ok(HashSet::new()),
+                _ => return Err(ambiguous_stage_owner_err(stage_dir)),
+            }
         }
+        StageSidecarJournalMarker::StaleInterrupted => {
+            adopt_stale_stage_sidecar_journal_marker(sidecar_path, expected_owner, stage_dir)?;
+        }
+        StageSidecarJournalMarker::Valid => {}
     }
     match rustix::fs::statat(&sidecar_fd, "attempts", AtFlags::SYMLINK_NOFOLLOW) {
         Err(e) if e == Errno::NOENT => return Ok(HashSet::new()),
@@ -1438,11 +1579,17 @@ fn stage_sidecar_journal_suffixes(
     stage_dir: &std::path::Path,
 ) -> std::io::Result<HashSet<String>> {
     let journal_path = sidecar_path.join(stage_owner_sidecar_journal_name());
-    if !stage_sidecar_journal_owner_marker_is_valid(sidecar_path, expected_owner, stage_dir)? {
-        match std::fs::symlink_metadata(&journal_path) {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashSet::new()),
-            _ => return Err(ambiguous_stage_owner_err(stage_dir)),
+    match stage_sidecar_journal_owner_marker_state(sidecar_path, expected_owner, stage_dir)? {
+        StageSidecarJournalMarker::Absent => {
+            match std::fs::symlink_metadata(&journal_path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashSet::new()),
+                _ => return Err(ambiguous_stage_owner_err(stage_dir)),
+            }
         }
+        StageSidecarJournalMarker::StaleInterrupted => {
+            adopt_stale_stage_sidecar_journal_marker(sidecar_path, expected_owner, stage_dir)?;
+        }
+        StageSidecarJournalMarker::Valid => {}
     }
     match std::fs::symlink_metadata(&journal_path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(HashSet::new()),

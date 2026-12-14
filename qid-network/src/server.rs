@@ -1941,7 +1941,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn accounting_log_rendering_redacts_opaque_attributes() {
         let record = radius_accounting_record(&[
             RadiusAttribute {

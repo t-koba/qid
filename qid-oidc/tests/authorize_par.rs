@@ -6679,16 +6679,16 @@ async fn bff_server_side_contracts_for_confidential_code_flow() {
 }
 
 #[tokio::test]
-async fn mtls_generic_client_round_trip_introspection_and_userinfo_mismatch_reject() {
-    // RFC 8705 sender-constraining chain for a generic (non-browser) client:
+async fn mtls_qid_side_assertion_contract_round_trip_and_mismatch_reject() {
+    // Qid-side RFC 8705 assertion contract for a non-browser client:
     // `tls_client_auth` against the `mtls_certificate_thumbprints` allowlist
     // issues a `cnf.x5t#S256`-bound token; introspection returns the
-    // confirmation value without the certificate; UserInfo keeps Bearer
-    // presentation under the mTLS verifier, accepting the asserted peer
-    // thumbprint on match and rejecting a mismatch for the same token.
-    // The peer thumbprint travels exactly as production reads it — the
-    // PEP-adapter assertion (`x-qid-pep-adapter-authorization`) bound to
-    // `x-qid-mtls-x5t-s256` — hermetic in-process with no TLS handshake.
+    // confirmation value without a certificate; UserInfo accepts the
+    // matching asserted thumbprint and rejects a mismatch for the same token.
+    // This hermetic Axum-oneshot test constructs the PEP-adapter assertion
+    // with qid's own test signer and sends its headers directly. It proves
+    // qid behavior after adapter metadata is supplied, not certificate
+    // extraction at a TLS terminator or external-adapter interoperability.
     const REGISTERED_THUMBPRINT: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
     const OTHER_THUMBPRINT: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA";
 

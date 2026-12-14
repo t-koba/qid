@@ -777,8 +777,11 @@ limits:
 
 - `initial_access_token_max_registrations`: maximum successful registrations per
   initial access token (IAT). Absent means unlimited reuse until the token expires.
-- `open_registration_max_clients`: maximum tokenless (open) registrations persisted
-  per realm. Absent (the default) means unlimited.
+- `open_registration_max_clients`: admission threshold for tokenless (open)
+  registration. While the realm's live client count (however created) is at or
+  above this value, tokenless registrations are refused; protected IAT
+  registrations are not gated and may take the total above it. Absent (the
+  default) means unlimited.
 
 Under `protocols.oauth`:
 

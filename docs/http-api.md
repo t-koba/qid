@@ -202,16 +202,21 @@ single serialization; schedule
 [`qid-worker push-cleanup`](operations.md#push-and-protocol-state-cleanup)
 for idle cleanup of any remainder.
 
-Tokenless (open) registration has its own optional persistent cap,
-`open_registration_max_clients` (absent by default, meaning unlimited). When set
-to a positive value, a realm keeps at most that many live client records:
-once reached, further tokenless `POST` requests are refused with HTTP 409. The count covers live client records in the realm, so
-deleting a client frees a slot and re-registering a deleted public client ID is
-allowed while under the cap. The count is persisted per realm rather than kept
-in process memory, so it holds across replicas sharing the same store. The cap
-does not apply to protected IAT registrations, which succeed even when the open
-cap is reached, and it does not apply to DCR management. It is admission
-control on how many clients a realm holds, not throttling of request rate.
+Tokenless (open) registration has its own optional persistent admission
+threshold, `open_registration_max_clients` (absent by default, meaning
+unlimited). It is an admission threshold, not an inventory invariant: while
+the realm's live client count is at or above the value, further tokenless
+`POST` requests are refused with HTTP 409. The count covers ALL live client
+records in the realm, however created, so deleting a client frees a slot
+and re-registering a deleted public client ID is allowed while under the
+threshold. Protected IAT registrations are never gated by it and may bring
+the total above the value; tokenless registration then stays refused until
+deletions bring the count back below it, so a realm populated by protected
+registrations can refuse its first tokenless registration. The count is
+persisted per realm rather than kept in process memory, so it holds across
+replicas sharing the same store. It does not apply to DCR management. It is
+admission control on tokenless client creation, not throttling of request
+rate.
 
 #### Pairwise client registration
 

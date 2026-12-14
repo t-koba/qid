@@ -2188,8 +2188,8 @@ async fn stage_recovery_rejects_bare_and_stale_owner_markers() {
     // attributes `current.tmp` (pre-reservation it was not reserved and may
     // be pre-existing user data). Stale, foreign, padded and garbage markers
     // likewise never attribute. All such cases fail closed with both files
-    // surviving. Only the exact versioned marker (or the versioned sidecar
-    // directory, tested separately) attributes.
+    // surviving. Only the exact versioned marker (or the versioned inner
+    // marker inside the sidecar container, tested separately) attributes.
     let dir = tempfile::tempdir().unwrap();
     let path_a = dir.path().join("a.json");
     {
@@ -2396,11 +2396,213 @@ async fn stage_recovery_rejects_preexisting_fixed_name_sidecar_directory() {
 }
 
 #[tokio::test]
+async fn stage_recovery_rejects_preexisting_digest_named_directory() {
+    // Seq939/941 exact-name collision: the digest directory alone is NOT
+    // provenance. A peer/user can pre-create the exact-name digest directory
+    // (empty, as a peer repository root, or with a wrong inner `owner`);
+    // recovery must refuse to delete a foreign `current.tmp` in all such
+    // cases, preserving every byte. Only the inner marker file bytes a writer
+    // run created (same standard as the versioned `owner`) authorizes.
+    let dir = tempfile::tempdir().unwrap();
+    let path_a = dir.path().join("a.json");
+    {
+        let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
+        repo_a
+            .create_token_family(&family("a-kept", "h-a", Some(200)))
+            .await
+            .unwrap();
+    }
+    let seed_path = dir.path().join("seed.json");
+    {
+        let seed = FileRepository::new(seed_path.to_str().unwrap())
+            .await
+            .unwrap();
+        seed.create_token_family(&family("b-kept", "h-b", Some(200)))
+            .await
+            .unwrap();
+    }
+    let seed_bytes = std::fs::read(&seed_path).unwrap();
+    let a_stage_dir = path_a.with_added_extension("stage");
+    let a_stage_file = a_stage_dir.join("current.tmp");
+    let owner_path = a_stage_dir.join("owner");
+    let basename = path_a.file_name().unwrap().to_string_lossy().into_owned();
+    let own_digest_path = stage_owner_sidecar_path(&a_stage_dir, path_a.file_name().unwrap());
+    let own_inner_path = stage_owner_sidecar_inner_path(&own_digest_path);
+    std::fs::create_dir_all(&a_stage_dir).unwrap();
+    std::fs::write(&a_stage_file, &seed_bytes).unwrap();
+    std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+    std::fs::create_dir_all(&own_digest_path).unwrap();
+    assert!(
+        std::fs::read_dir(&own_digest_path)
+            .map(|mut r| r.next().is_none())
+            .unwrap_or(false),
+        "case a precondition empty"
+    );
+    let error = FileRepository::new(path_a.to_str().unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&a_stage_file.display().to_string()),
+        "case a refusal must name file, got {error:?}"
+    );
+    assert!(
+        error.to_string().contains("move it aside"),
+        "case a must instruct move aside, got {error:?}"
+    );
+    assert_eq!(
+        std::fs::read(&a_stage_file).unwrap(),
+        seed_bytes,
+        "case a bytes survive"
+    );
+    assert_eq!(
+        std::fs::read(&owner_path).unwrap(),
+        basename.as_bytes(),
+        "case a owner survives"
+    );
+    assert!(own_digest_path.is_dir(), "case a digest survives");
+    assert!(!own_inner_path.exists(), "case a no inner created");
+    std::fs::remove_file(&a_stage_file).unwrap();
+    std::fs::remove_file(&owner_path).unwrap();
+    let _ = std::fs::remove_dir_all(&own_digest_path);
+    std::fs::create_dir_all(&a_stage_dir).unwrap();
+    std::fs::write(&a_stage_file, &seed_bytes).unwrap();
+    assert!(!owner_path.exists(), "case b precondition no owner");
+    std::fs::create_dir_all(&own_digest_path).unwrap();
+    std::fs::write(own_digest_path.join("inner.txt"), b"predecessor-data").unwrap();
+    std::fs::create_dir_all(own_digest_path.join("subdir")).unwrap();
+    std::fs::write(own_digest_path.join("subdir").join("nested.txt"), b"nested").unwrap();
+    let error = FileRepository::new(path_a.to_str().unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&a_stage_file.display().to_string()),
+        "case b refusal must name file, got {error:?}"
+    );
+    assert!(
+        error.to_string().contains("move it aside"),
+        "case b must instruct move aside, got {error:?}"
+    );
+    assert_eq!(
+        std::fs::read(&a_stage_file).unwrap(),
+        seed_bytes,
+        "case b bytes survive"
+    );
+    assert_eq!(
+        std::fs::read(own_digest_path.join("inner.txt")).unwrap(),
+        b"predecessor-data",
+        "case b predecessor survives"
+    );
+    assert!(
+        own_digest_path.join("subdir").is_dir(),
+        "case b subdir survives"
+    );
+    std::fs::remove_file(&a_stage_file).unwrap();
+    let _ = std::fs::remove_dir_all(&own_digest_path);
+    let versioned = stage_owner_marker_content(path_a.file_name().unwrap());
+    let wrong_variants: Vec<(String, Vec<u8>)> = vec![
+        ("wrong bytes".to_string(), b"foreign".to_vec()),
+        (
+            "padded versioned".to_string(),
+            format!(" {versioned}").into_bytes(),
+        ),
+        (
+            "versioned for another store".to_string(),
+            stage_owner_marker_content(std::ffi::OsStr::new("other.json")).into_bytes(),
+        ),
+    ];
+    for (label, wrong) in &wrong_variants {
+        std::fs::create_dir_all(&a_stage_dir).unwrap();
+        std::fs::write(&a_stage_file, &seed_bytes).unwrap();
+        std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+        std::fs::create_dir_all(&own_digest_path).unwrap();
+        std::fs::write(&own_inner_path, wrong).unwrap();
+        let error = FileRepository::new(path_a.to_str().unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&a_stage_file.display().to_string()),
+            "case c:{label} refusal must name file, got {error:?}"
+        );
+        assert!(
+            error.to_string().contains("move it aside"),
+            "case c:{label} must instruct move aside, got {error:?}"
+        );
+        assert_eq!(
+            std::fs::read(&a_stage_file).unwrap(),
+            seed_bytes,
+            "case c:{label} bytes survive"
+        );
+        assert_eq!(
+            std::fs::read(&owner_path).unwrap(),
+            basename.as_bytes(),
+            "case c:{label} owner survives"
+        );
+        assert_eq!(
+            std::fs::read(&own_inner_path).unwrap(),
+            *wrong,
+            "case c:{label} wrong inner survives"
+        );
+        std::fs::remove_file(&a_stage_file).unwrap();
+        std::fs::remove_file(&owner_path).unwrap();
+        let _ = std::fs::remove_dir_all(&own_digest_path);
+    }
+    {
+        let (file, repo) = TestFile::new().await;
+        repo.create_token_family(&family("empty-kept", "h", Some(200)))
+            .await
+            .unwrap();
+        let stage_dir = file.0.with_added_extension("stage");
+        let owner_path = stage_dir.join("owner");
+        let digest_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+        let inner_path = stage_owner_sidecar_inner_path(&digest_path);
+        let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+        let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+        std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+        std::fs::create_dir_all(&digest_path).unwrap();
+        assert!(
+            std::fs::read_dir(&digest_path)
+                .map(|mut r| r.next().is_none())
+                .unwrap_or(false),
+            "case d precondition empty"
+        );
+        repo.create_token_family(&family("empty-next", "h2", None))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&inner_path).unwrap(),
+            versioned.as_bytes(),
+            "case d save must create inner"
+        );
+        assert_eq!(
+            std::fs::read(&owner_path).unwrap(),
+            basename.as_bytes(),
+            "case d legacy untouched"
+        );
+        drop(repo);
+        std::fs::write(stage_dir.join("current.tmp"), b"garbage-not-json").unwrap();
+        let reopened = file.reopen().await;
+        assert!(!stage_dir.join("current.tmp").exists(), "case d reclaimed");
+        assert_family(&reopened, "empty-kept", "h", Some(200)).await;
+        assert_family(&reopened, "empty-next", "h2", None).await;
+        drop(reopened);
+    }
+}
+
+#[tokio::test]
 async fn stage_legacy_migration_creates_sidecar_and_reclaims() {
     // Exact legacy `owner` + no sidecar: the next save atomically publishes
-    // the store-specific reserved sidecar directory (see
-    // `stage_owner_sidecar_name`) with `mkdir` (no temp files, owner left
-    // byte-identical), and recovery afterwards recognizes the sidecar.
+    // the store-specific reserved sidecar container (see
+    // `stage_owner_sidecar_name`) with `mkdir` plus the inner marker file
+    // (see `stage_owner_sidecar_inner_name`) with exact versioned bytes (no
+    // temp files, owner left byte-identical), and recovery afterwards
+    // recognizes the inner marker (directory name/type alone never
+    // authorizes).
     let (file, repo) = TestFile::new().await;
     repo.create_token_family(&family("legacy-kept", "h", Some(200)))
         .await
@@ -2445,6 +2647,22 @@ async fn stage_legacy_migration_creates_sidecar_and_reclaims() {
             .unwrap_or(false),
         "migration save must publish the sidecar as a real directory"
     );
+    assert_eq!(
+        std::fs::read(stage_owner_sidecar_inner_path(&sidecar_path)).unwrap(),
+        versioned.as_bytes(),
+        "migration save must publish the inner marker with exact versioned bytes"
+    );
+    let mut inner_names: Vec<String> = std::fs::read_dir(&sidecar_path)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    inner_names.sort();
+    assert_eq!(
+        inner_names,
+        vec!["owner".to_string()],
+        "sidecar container must hold only the inner `owner` marker, got {inner_names:?}"
+    );
     assert!(
         !stage_dir.join("current.tmp").exists(),
         "successful save must not strand a stage file"
@@ -2459,9 +2677,20 @@ async fn stage_legacy_migration_creates_sidecar_and_reclaims() {
     assert_eq!(
         names,
         vec!["owner".to_string(), sidecar_name.clone()],
-        "legacy migration must create only the sidecar directory, got {names:?}"
+        "legacy migration must create only the sidecar container, got {names:?}"
     );
-    // A further save with legacy + sidecar dir succeeds with no temp work.
+    let mut inner_names: Vec<String> = std::fs::read_dir(&sidecar_path)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    inner_names.sort();
+    assert_eq!(
+        inner_names,
+        vec!["owner".to_string()],
+        "sidecar container must hold only the inner `owner` marker, got {inner_names:?}"
+    );
+    // A further save with legacy + valid inner marker succeeds with no temp work.
     repo.create_token_family(&family("legacy-third", "h3", None))
         .await
         .unwrap();
@@ -2469,6 +2698,11 @@ async fn stage_legacy_migration_creates_sidecar_and_reclaims() {
         std::fs::read(&owner_path).unwrap(),
         basename.as_bytes(),
         "saves must leave the exact legacy marker untouched"
+    );
+    assert_eq!(
+        std::fs::read(stage_owner_sidecar_inner_path(&sidecar_path)).unwrap(),
+        versioned.as_bytes(),
+        "steady saves must leave the inner marker byte-identical"
     );
     let mut names: Vec<String> = std::fs::read_dir(&stage_dir)
         .unwrap()
@@ -2483,12 +2717,12 @@ async fn stage_legacy_migration_creates_sidecar_and_reclaims() {
     );
     drop(repo);
     // Interrupted save after migration: residue is reclaimed through the
-    // sidecar on reopen without refusal or manual moves.
+    // inner marker on reopen without refusal or manual moves.
     std::fs::write(stage_dir.join("current.tmp"), b"garbage-not-json").unwrap();
     let reopened = file.reopen().await;
     assert!(
         !stage_dir.join("current.tmp").exists(),
-        "sidecar-attributed residue must be reclaimed"
+        "inner-marker-attributed residue must be reclaimed"
     );
     assert_eq!(
         std::fs::read(&owner_path).unwrap(),
@@ -2501,11 +2735,16 @@ async fn stage_legacy_migration_creates_sidecar_and_reclaims() {
             .unwrap_or(false),
         "recovery must leave the sidecar directory in place"
     );
+    assert_eq!(
+        std::fs::read(stage_owner_sidecar_inner_path(&sidecar_path)).unwrap(),
+        versioned.as_bytes(),
+        "recovery must leave the inner marker byte-identical"
+    );
     assert_family(&reopened, "legacy-kept", "h", Some(200)).await;
     assert_family(&reopened, "legacy-next", "h2", None).await;
     assert_family(&reopened, "legacy-third", "h3", None).await;
     drop(reopened);
-    // A conflicting foreign `owner` is never ignored even with the sidecar:
+    // A conflicting foreign `owner` is never ignored even with a valid inner marker:
     // both save and recovery fail closed.
     std::fs::write(&owner_path, b"foreign").unwrap();
     let repo2 = file.reopen().await;
@@ -2515,7 +2754,7 @@ async fn stage_legacy_migration_creates_sidecar_and_reclaims() {
         .unwrap_err();
     assert!(
         error.to_string().contains("ambiguous store stage file"),
-        "foreign owner with sidecar must fail closed, got {error:?}"
+        "foreign owner with inner marker must fail closed, got {error:?}"
     );
     assert!(
         !stage_dir.join("current.tmp").exists(),
@@ -2532,7 +2771,7 @@ async fn stage_legacy_migration_creates_sidecar_and_reclaims() {
         error
             .to_string()
             .contains(&stage_dir.join("current.tmp").display().to_string()),
-        "foreign owner with sidecar must refuse recovery, got {error:?}"
+        "foreign owner with inner marker must refuse recovery, got {error:?}"
     );
     assert_eq!(
         std::fs::read(stage_dir.join("current.tmp")).unwrap(),
@@ -2545,15 +2784,15 @@ async fn stage_legacy_migration_creates_sidecar_and_reclaims() {
         "conflicting owner must survive byte-for-byte"
     );
     std::fs::remove_file(stage_dir.join("current.tmp")).unwrap();
-    // Owner-file removal after migration: the sidecar alone still
-    // authorizes both recovery and the next save.
+    // Owner-file removal after migration: the inner marker (not the
+    // directory alone) authorizes both recovery and the next save.
     std::fs::write(&owner_path, basename.as_bytes()).unwrap();
     std::fs::write(stage_dir.join("current.tmp"), b"garbage-not-json").unwrap();
     std::fs::remove_file(&owner_path).unwrap();
     let reopened = file.reopen().await;
     assert!(
         !stage_dir.join("current.tmp").exists(),
-        "sidecar alone must reclaim when the owner file is missing"
+        "inner marker must reclaim when the owner file is missing"
     );
     assert_family(&reopened, "legacy-kept", "h", Some(200)).await;
     drop(reopened);
@@ -2630,8 +2869,50 @@ async fn stage_legacy_save_refuses_when_sidecar_blocked() {
             .unwrap_or(false),
         "symlink blocker must be left untouched"
     );
-    // A valid versioned owner is independently sufficient; an unrelated
-    // sidecar-name collision must not block this store's existing protocol.
+    // Non-empty digest directory without an inner marker (predecessor data)
+    // blocks legacy migration: no `current.tmp` is staged, predecessor
+    // contents stay byte-identical, and no inner marker is created.
+    let _ = std::fs::remove_file(&sidecar_path);
+    let _ = std::fs::remove_dir_all(&sidecar_path);
+    std::fs::create_dir_all(&sidecar_path).unwrap();
+    let predecessor_path = sidecar_path.join("predecessor.txt");
+    std::fs::write(&predecessor_path, b"predecessor-data").unwrap();
+    std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+    assert!(
+        !stage_owner_sidecar_inner_path(&sidecar_path).exists(),
+        "non-empty case precondition: no inner marker yet"
+    );
+    let error = repo
+        .create_token_family(&family("blocked-next-3", "h2", None))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("ambiguous store stage file"),
+        "non-empty digest save must fail with the ambiguous-owner context, got {error:?}"
+    );
+    assert!(
+        !stage_file.exists(),
+        "refused save must not stage a stage file"
+    );
+    assert_eq!(
+        std::fs::read(&predecessor_path).unwrap(),
+        b"predecessor-data",
+        "predecessor contents must stay byte-identical"
+    );
+    assert!(
+        !stage_owner_sidecar_inner_path(&sidecar_path).exists(),
+        "refused save must not create an inner marker"
+    );
+    assert_eq!(
+        std::fs::read(&owner_path).unwrap(),
+        basename.as_bytes(),
+        "legacy owner must survive byte-identical"
+    );
+    let _ = std::fs::remove_dir_all(&sidecar_path);
+    // Re-establish a blocker: a valid versioned owner is independently
+    // sufficient; an unrelated sidecar-name collision must not block this
+    // store's existing protocol.
+    std::fs::write(&sidecar_path, b"blocker3").unwrap();
     let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
     std::fs::write(&owner_path, versioned.as_bytes()).unwrap();
     repo.create_token_family(&family("versioned-with-blocker", "h3", None))
@@ -2736,9 +3017,9 @@ async fn stage_versioned_save_preserves_numbered_temps() {
 #[tokio::test]
 async fn stage_legacy_save_with_full_slot_set_succeeds_via_sidecar() {
     // Eight historical upgrade-slot partials plus an exact legacy owner: the
-    // save succeeds via the atomic sidecar directory (not slots), all eight
-    // files stay byte-identical, and an interrupted save afterwards is
-    // attributable through the sidecar on reopen.
+    // save succeeds via the sidecar container plus its inner marker (not
+    // slots), all eight files stay byte-identical, and an interrupted save
+    // afterwards is attributable through the inner marker on reopen.
     let (file, repo) = TestFile::new().await;
     repo.create_token_family(&family("blocked-kept", "h", Some(200)))
         .await
@@ -2783,6 +3064,11 @@ async fn stage_legacy_save_with_full_slot_set_succeeds_via_sidecar() {
                 .unwrap_or(false),
             "attempt {index}: sidecar must exist as a real directory"
         );
+        assert_eq!(
+            std::fs::read(stage_owner_sidecar_inner_path(&sidecar_path)).unwrap(),
+            versioned.as_bytes(),
+            "attempt {index}: inner marker must hold exact versioned bytes"
+        );
         let mut after: Vec<String> = std::fs::read_dir(&stage_dir)
             .unwrap()
             .flatten()
@@ -2820,12 +3106,12 @@ async fn stage_legacy_save_with_full_slot_set_succeeds_via_sidecar() {
     assert_family(&repo, "blocked-next-1", "h2", None).await;
     drop(repo);
     // Simulate an interrupted save after staging: reopening reclaims through
-    // the sidecar (legacy alone would refuse).
+    // the inner marker (legacy alone or a digest directory alone would refuse).
     std::fs::write(stage_dir.join("current.tmp"), b"garbage-not-json").unwrap();
     let reopened = file.reopen().await;
     assert!(
         !stage_dir.join("current.tmp").exists(),
-        "sidecar-attributed residue must be reclaimed"
+        "inner-marker-attributed residue must be reclaimed"
     );
     for (path, residue) in &planted {
         assert_eq!(

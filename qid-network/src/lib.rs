@@ -1311,12 +1311,17 @@ pub mod radius_attrs {
     pub const OPERATOR_REALM: u8 = 138;
 
     // RFC 2866 (accounting)
+    pub const FRAMED_IP_ADDRESS: u8 = 8;
+    pub const NAS_IDENTIFIER: u8 = 32;
     pub const ACCT_STATUS_TYPE: u8 = 40;
+    pub const ACCT_DELAY_TIME: u8 = 41;
     pub const ACCT_INPUT_OCTETS: u8 = 42;
     pub const ACCT_OUTPUT_OCTETS: u8 = 43;
     pub const ACCT_SESSION_ID: u8 = 44;
+    pub const ACCT_SESSION_TIME: u8 = 46;
     pub const ACCT_INPUT_PACKETS: u8 = 47;
     pub const ACCT_OUTPUT_PACKETS: u8 = 48;
+    pub const ACCT_MULTI_SESSION_ID: u8 = 50;
     pub const NAS_PORT_ID: u8 = 87;
 
     /// Look up a human-readable name for a RADIUS attribute type.

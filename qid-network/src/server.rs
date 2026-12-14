@@ -335,6 +335,49 @@ pub fn radius_accounting_record(attributes: &[RadiusAttribute<'_>]) -> RadiusAcc
     }
 }
 
+/// Render record attributes for the log line. Known accounting fields
+/// render as values (decimal for counters/timers, text for identifiers);
+/// every other kind -- opaque Proxy-State/Class/vendor-specific data
+/// included -- renders only as a redaction marker carrying its length, so
+/// potentially sensitive bytes never reach routine logs. The record
+/// itself keeps the verbatim attributes in-process.
+fn rendered_accounting_attributes(record: &RadiusAccountingRecord) -> Vec<(u8, String)> {
+    use crate::radius_attrs as ra;
+    record
+        .attributes
+        .iter()
+        .map(|(kind, value)| {
+            let rendered = match *kind {
+                ra::ACCT_STATUS_TYPE
+                | ra::ACCT_DELAY_TIME
+                | ra::ACCT_INPUT_OCTETS
+                | ra::ACCT_OUTPUT_OCTETS
+                | ra::ACCT_SESSION_TIME
+                | ra::ACCT_INPUT_PACKETS
+                | ra::ACCT_OUTPUT_PACKETS
+                | ra::NAS_PORT
+                | ra::NAS_PORT_TYPE => match value.as_slice() {
+                    [b0, b1, b2, b3] => u32::from_be_bytes([*b0, *b1, *b2, *b3]).to_string(),
+                    _ => format!("<redacted {} bytes>", value.len()),
+                },
+                ra::NAS_IP_ADDRESS | ra::FRAMED_IP_ADDRESS => match value.as_slice() {
+                    [b0, b1, b2, b3] => format!("{b0}.{b1}.{b2}.{b3}"),
+                    _ => format!("<redacted {} bytes>", value.len()),
+                },
+                attrs::USER_NAME
+                | attrs::CALLED_STATION_ID
+                | attrs::CALLING_STATION_ID
+                | ra::NAS_IDENTIFIER
+                | ra::ACCT_SESSION_ID
+                | ra::ACCT_MULTI_SESSION_ID
+                | ra::NAS_PORT_ID => String::from_utf8_lossy(value).into_owned(),
+                _ => format!("<redacted {} bytes>", value.len()),
+            };
+            (*kind, rendered)
+        })
+        .collect()
+}
+
 /// Emit the shared structured accounting log for a verified request.
 pub fn log_radius_accounting_record(record: &RadiusAccountingRecord) {
     tracing::info!(
@@ -343,7 +386,7 @@ pub fn log_radius_accounting_record(record: &RadiusAccountingRecord) {
         acct_session_id = ?record.acct_session_id,
         proxy_state_count = record.proxy_state_count,
         attribute_count = record.attribute_count,
-        attributes = ?record.attributes,
+        attributes = ?rendered_accounting_attributes(record),
         "received RADIUS accounting request",
     );
 }
@@ -1895,6 +1938,67 @@ mod tests {
         let record = radius_accounting_record(&duplicates);
         assert_eq!(record.user_name.as_deref(), Some("alice"));
         assert_eq!(record.acct_status_type, Some(2));
+    }
+
+    #[test]
+    #[test]
+    fn accounting_log_rendering_redacts_opaque_attributes() {
+        let record = radius_accounting_record(&[
+            RadiusAttribute {
+                kind: attrs::USER_NAME,
+                value: b"alice",
+            },
+            RadiusAttribute {
+                kind: crate::radius_attrs::ACCT_SESSION_TIME,
+                value: &[0, 0, 0, 90],
+            },
+            RadiusAttribute {
+                kind: crate::radius_attrs::ACCT_INPUT_OCTETS,
+                value: &[0, 0, 16, 0],
+            },
+            // Class (25) carrying a bearer-style token, a vendor-specific
+            // attribute (26), and Proxy-State (33): opaque bytes must not
+            // reach the rendered log form.
+            RadiusAttribute {
+                kind: 25,
+                value: b"secret-token",
+            },
+            RadiusAttribute {
+                kind: 26,
+                value: b"vendor-bytes",
+            },
+            RadiusAttribute {
+                kind: attrs::PROXY_STATE,
+                value: b"proxysecret",
+            },
+        ]);
+        let rendered = rendered_accounting_attributes(&record);
+        let joined = format!("{rendered:?}");
+        assert!(
+            !joined.contains("secret"),
+            "Class bytes must be redacted: {joined}"
+        );
+        assert!(
+            !joined.contains("vendor"),
+            "VSA bytes must be redacted: {joined}"
+        );
+        assert!(
+            !joined.contains("proxysecret"),
+            "Proxy-State bytes must be redacted: {joined}"
+        );
+        assert!(
+            rendered.contains(&(46, "90".to_string())),
+            "session time renders decimal: {rendered:?}"
+        );
+        assert!(
+            rendered.contains(&(42, "4096".to_string())),
+            "octet counter renders decimal: {rendered:?}"
+        );
+        assert!(rendered.contains(&(1, "alice".to_string())));
+        assert!(rendered.contains(&(25, "<redacted 12 bytes>".to_string())));
+        assert!(rendered.contains(&(33, "<redacted 11 bytes>".to_string())));
+        // The record itself still retains the verbatim bytes in-process.
+        assert_eq!(record.attributes[3].1, b"secret-token");
     }
 
     #[test]

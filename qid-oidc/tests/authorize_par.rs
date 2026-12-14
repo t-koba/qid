@@ -797,10 +797,13 @@ async fn discovery_metadata_only_advertises_implemented_bearer_grants() {
             .is_none()
     );
     let grant_types = metadata["grant_types_supported"].as_array().unwrap();
-    assert!(!grant_types.contains(&serde_json::json!(
+    assert!(grant_types.contains(&serde_json::json!(
+        "urn:ietf:params:oauth:grant-type:token-exchange"
+    )));
+    assert!(grant_types.contains(&serde_json::json!(
         "urn:ietf:params:oauth:grant-type:jwt-bearer"
     )));
-    assert!(!grant_types.contains(&serde_json::json!(
+    assert!(grant_types.contains(&serde_json::json!(
         "urn:ietf:params:oauth:grant-type:saml2-bearer"
     )));
     let subject_token_types = metadata["subject_token_types_supported"]

@@ -546,7 +546,17 @@ fn grant_types_supported(
     oauth: Option<&OAuthProtocolConfig>,
     oidc: Option<&OidcProtocolConfig>,
 ) -> Vec<&'static str> {
-    let mut grant_types = vec!["client_credentials", "refresh_token"];
+    // The token endpoint implements the three advanced subject grants
+    // whenever a client lists them in its grant_types allowlist; like
+    // client_credentials they are realm-level supported grants (RFC 8414),
+    // while per-client authorization stays enforced at the token endpoint.
+    let mut grant_types = vec![
+        "client_credentials",
+        "refresh_token",
+        "urn:ietf:params:oauth:grant-type:token-exchange",
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        "urn:ietf:params:oauth:grant-type:saml2-bearer",
+    ];
     if oidc.is_some_and(|o| o.enabled && o.authorization_code.enabled) {
         grant_types.push("authorization_code");
     }

@@ -130,7 +130,14 @@ impl SqlRepository {
     /// `mode=rwc` URL (or the default read/write mode) cannot run hot-journal
     /// recovery or any other engine write through this path. WAL-mode files
     /// are refused before opening because this SQLite stack may create or
-    /// update `-wal`/`-shm` sidecars even on a read-only connection.
+    /// update `-wal`/`-shm` sidecars even on a read-only connection. The
+    /// SQLite pool uses one connection in exclusive locking mode for the
+    /// life of the repository: the engine validates the journal mode under
+    /// that lock at open and holds it afterwards, so a concurrent writer
+    /// cannot switch the database to WAL in the gap between the file check
+    /// and the open (or replace the path — the open file is already pinned).
+    /// Consequently writers must stay stopped while a read-only SQLite
+    /// repository is open.
     ///
     /// In-memory targets are rejected as a configuration error before
     /// opening anything: this build's SQLite does not engine-block writes
@@ -142,12 +149,51 @@ impl SqlRepository {
         sqlx::any::install_default_drivers();
         let database_kind = SqlDatabaseKind::from_url(url);
         let read_only_url = sqlite_read_only_url(url)?;
-        reject_read_only_wal_sqlite(url)?;
-        let pool = sqlx::any::AnyPoolOptions::new()
-            .max_connections(10)
-            .acquire_timeout(std::time::Duration::from_secs(5))
-            .connect(&read_only_url)
-            .await?;
+        let is_sqlite = database_kind == SqlDatabaseKind::Sqlite;
+        if is_sqlite {
+            reject_read_only_wal_sqlite(url)?;
+        }
+        let mut options = sqlx::any::AnyPoolOptions::new()
+            .max_connections(if is_sqlite { 1 } else { 10 })
+            .acquire_timeout(std::time::Duration::from_secs(5));
+        if is_sqlite {
+            // Every SQLite connection this pool ever establishes (including
+            // a replacement after a dropped connection) starts in exclusive
+            // locking mode. Setting the pragma does not touch the database
+            // file; the first real access under it either takes the
+            // exclusive lock on a rollback-journal database or fails on a
+            // WAL database before any `-wal`/`-shm` sidecar is created.
+            options = options.after_connect(|conn, _meta| {
+                Box::pin(async move {
+                    sqlx::query("PRAGMA locking_mode=EXCLUSIVE")
+                        .execute(&mut *conn)
+                        .await?;
+                    Ok(())
+                })
+            });
+        }
+        let pool = options.connect(&read_only_url).await?;
+        if is_sqlite {
+            // Establish the sole connection now and validate its journal
+            // mode under the exclusive lock, rather than deferring both to
+            // the first query. This closes the check-to-open race: a WAL
+            // transition that wins the race against the file preflight
+            // fails here without sidecars, and a transition attempted after
+            // validation blocks on the lock this connection now holds.
+            let mut conn = match pool.acquire().await {
+                Ok(conn) => conn,
+                Err(error) => {
+                    pool.close().await;
+                    return Err(error);
+                }
+            };
+            if let Err(error) = validate_read_only_sqlite_journal(&mut conn).await {
+                drop(conn);
+                pool.close().await;
+                return Err(error);
+            }
+            drop(conn);
+        }
         Ok(Self {
             pool,
             database_kind,
@@ -769,6 +815,30 @@ fn sqlite_read_only_url(url: &str) -> Result<String, sqlx::Error> {
     }
 }
 
+/// Validate the journal mode on the single read-only SQLite connection
+/// while it holds exclusive locking mode (see `connect_read_only`). The
+/// journal-mode read is the first database access on that connection, so it
+/// is where the exclusive lock is taken on a rollback-journal database; on
+/// a WAL database the read fails in this mode before SQLite creates any
+/// sidecar, and that failure is reported as a refusal rather than opened.
+async fn validate_read_only_sqlite_journal(conn: &mut AnyConnection) -> Result<(), sqlx::Error> {
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|error| {
+            sqlx::Error::Configuration(
+                format!("cannot verify SQLite journal mode for read-only connect: {error}").into(),
+            )
+        })?;
+    if mode.eq_ignore_ascii_case("wal") {
+        return Err(sqlx::Error::Configuration(
+            "read-only SQLite connect refuses WAL databases because the driver may create or update WAL sidecars; use a non-WAL copy"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse SQLite WAL databases before the driver opens them read-only.
 /// SQLite may still create `-wal` and `-shm` sidecars on this access path;
 /// immutable mode is deliberately not used because it can ignore live WAL
@@ -805,6 +875,13 @@ fn reject_read_only_wal_sqlite(url: &str) -> Result<(), sqlx::Error> {
             ));
         }
     };
+    // A zero-byte file is a valid empty SQLite database: the driver opens
+    // it read-only and reports an empty schema, which a migration dry run
+    // must be able to plan against. Only a non-empty file whose header
+    // cannot be read is uninspectable.
+    if file.metadata().is_ok_and(|meta| meta.len() == 0) {
+        return Ok(());
+    }
     let mut header = [0_u8; 20];
     use std::io::Read as _;
     if file.read_exact(&mut header).is_err() {

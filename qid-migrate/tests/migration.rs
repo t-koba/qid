@@ -27,6 +27,29 @@ async fn migration_plan_is_not_empty() {
 }
 
 #[tokio::test]
+async fn read_only_empty_store_reports_pending_migrations() {
+    // The dry-run path (`connect_read_only` + `migration_plan`) on a
+    // zero-byte store reports every migration as pending and leaves the
+    // file untouched.
+    let (url, file) = sqlite_url();
+    let repo = SqlRepository::connect_read_only(&url)
+        .await
+        .expect("read-only connect on empty store failed");
+    let plan = repo.migration_plan().await.unwrap();
+    assert!(
+        !plan.pending.is_empty(),
+        "empty store must report pending migrations"
+    );
+    assert_eq!(plan.current_version, None);
+    repo.close().await;
+    assert_eq!(
+        std::fs::metadata(file.path()).unwrap().len(),
+        0,
+        "dry-run inspection must not write the empty store"
+    );
+}
+
+#[tokio::test]
 async fn migrations_apply_and_reduce_pending_count() {
     let (repo, _file) = fresh_repo().await;
     let plan_before = repo.migration_plan().await.unwrap();

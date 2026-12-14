@@ -5811,6 +5811,134 @@ async fn read_only_connect_never_runs_hot_journal_recovery() {
 }
 
 #[tokio::test]
+async fn read_only_connect_accepts_zero_byte_empty_database() {
+    // A zero-byte file is a valid empty SQLite database: the read-only
+    // open must succeed and report an empty schema (so a migration dry
+    // run against a newly provisioned store reports every migration as
+    // pending), and it must leave the file byte-identical with no
+    // sidecars behind.
+    use qid_storage::AnyRepository;
+
+    let fixture = tempfile::tempdir().expect("create empty-db fixture dir");
+    let database = fixture.path().join("empty.db");
+    std::fs::write(&database, b"").expect("create zero-byte database");
+
+    let repo = SqlRepository::connect_read_only(&format!("sqlite:{}", database.display()))
+        .await
+        .expect("read-only connect on a zero-byte database must succeed");
+    let plan = repo
+        .migration_plan()
+        .await
+        .expect("migration plan must succeed");
+    assert!(plan.ready, "empty database plan must be ready: {plan:?}");
+    assert_eq!(plan.current_version, None);
+    assert!(
+        !plan.pending.is_empty(),
+        "empty database must report pending migrations"
+    );
+    assert!(plan.applied.is_empty() && plan.divergent.is_empty());
+    repo.close().await;
+
+    assert_eq!(
+        std::fs::metadata(&database).expect("stat empty db").len(),
+        0,
+        "read-only inspection must leave the zero-byte file empty"
+    );
+    for suffix in ["-wal", "-shm", "-journal"] {
+        assert!(
+            !PathBuf::from(format!("{}{suffix}", database.display())).exists(),
+            "read-only inspection must not create a {suffix} sidecar"
+        );
+    }
+
+    // The AnyRepository boundary accepts it too.
+    let any_repo = AnyRepository::connect_read_only(&format!("sqlite:{}", database.display()))
+        .await
+        .expect("AnyRepository read-only connect on zero-byte database must succeed");
+    drop(any_repo);
+}
+
+#[tokio::test]
+async fn read_only_sqlite_lock_blocks_concurrent_wal_transition() {
+    // The read-only SQLite connection validates its journal mode under an
+    // exclusive lock and holds that lock while open, so a concurrent
+    // writer cannot switch the database to WAL between the file preflight
+    // and the open (or afterwards): the transition fails locked and no
+    // sidecars appear. Dropping the read-only repository releases the
+    // lock and the same transition then succeeds.
+    use qid_storage::AnyRepository;
+    use std::str::FromStr;
+
+    let fixture = tempfile::tempdir().expect("create lock fixture dir");
+    let database = fixture.path().join("lock.db");
+    let url = format!("sqlite:{}?mode=rwc", database.display());
+    let seeded = SqlRepository::connect(&url)
+        .await
+        .expect("seed connect failed");
+    seeded.migrate().await.expect("seed migrate failed");
+    seeded.close().await;
+    let rollback_bytes = std::fs::read(&database).expect("read rollback db");
+    assert_eq!(
+        rollback_bytes[18], 1,
+        "fixture must be rollback-journal mode"
+    );
+    assert_eq!(
+        rollback_bytes[19], 1,
+        "fixture must be rollback-journal mode"
+    );
+
+    let read_only = AnyRepository::connect_read_only(&url)
+        .await
+        .expect("read-only connect failed");
+
+    let contender_options = sqlx::sqlite::SqliteConnectOptions::from_str(&url)
+        .expect("parse contender url")
+        .busy_timeout(std::time::Duration::from_millis(200));
+    let contender = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(contender_options)
+        .await
+        .expect("contender pool failed");
+    let transition = sqlx::query_scalar::<_, String>("PRAGMA journal_mode=WAL")
+        .fetch_one(&contender)
+        .await;
+    assert!(
+        transition.is_err(),
+        "WAL transition must block on the read-only exclusive lock, got {transition:?}"
+    );
+    contender.close().await;
+    for suffix in ["-wal", "-shm"] {
+        assert!(
+            !PathBuf::from(format!("{}{suffix}", database.display())).exists(),
+            "blocked transition must not create a {suffix} sidecar"
+        );
+    }
+    let after_bytes = std::fs::read(&database).expect("re-read db");
+    assert_eq!(
+        &after_bytes[..20],
+        &rollback_bytes[..20],
+        "blocked transition must not rewrite the database header"
+    );
+
+    // Dropping the read-only repository releases the lock.
+    drop(read_only);
+    let successor_options = sqlx::sqlite::SqliteConnectOptions::from_str(&url)
+        .expect("parse successor url")
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let successor = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(successor_options)
+        .await
+        .expect("successor pool failed");
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode=WAL")
+        .fetch_one(&successor)
+        .await
+        .expect("WAL transition must succeed after the read-only lock is released");
+    assert_eq!(mode, "wal");
+    successor.close().await;
+}
+
+#[tokio::test]
 async fn read_only_connect_refuses_wal_without_creating_sidecars() {
     use qid_storage::AnyRepository;
 
@@ -6486,7 +6614,10 @@ async fn read_only_connect_rejects_engine_writes() {
     );
 
     // The rejected write left no trace: the marker still reads and the
-    // attempted realm is absent through a fresh writer.
+    // attempted realm is absent through a fresh writer. The read-only
+    // handle is dropped first because it holds an exclusive SQLite lock
+    // while open (see `connect_read_only`).
+    drop(read_only);
     let writer = SqlRepository::connect(&url)
         .await
         .expect("reconnect failed");

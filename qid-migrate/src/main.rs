@@ -21,7 +21,13 @@ struct Args {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    let repo = SqlRepository::connect(&args.database_url).await?;
+    // A dry run never uses the mutating connect: it must not create a
+    // missing store, recover a hot journal, or touch WAL sidecars.
+    let repo = if args.dry_run {
+        SqlRepository::connect_read_only(&args.database_url).await?
+    } else {
+        SqlRepository::connect(&args.database_url).await?
+    };
     if args.dry_run {
         let plan = repo.migration_plan().await?;
         if args.json {

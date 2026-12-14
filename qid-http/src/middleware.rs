@@ -16,6 +16,7 @@ use qid_core::config::{CorsConfig, HstsConfig, ServerPaths};
 use qid_core::util::has_valid_percent_escapes;
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 use tracing::{Instrument, info, warn};
+use url::{Origin, Url};
 
 use crate::security_headers::apply_security_headers;
 use crate::sole_header_value;
@@ -258,34 +259,47 @@ fn is_cross_site_request(headers: &HeaderMap, uri: &Uri, public_scheme: &str) ->
 }
 
 /// The origin of an absolute URL: the only part used for CSRF comparison.
-#[derive(Debug)]
-struct ParsedOrigin<'a> {
-    scheme: &'a str,
-    authority: Authority,
-}
+type ParsedOrigin = Origin;
 
-/// `Origin` is a serialized origin: no path, query, fragment or userinfo.
-fn parse_origin(value: &str) -> Option<ParsedOrigin<'_>> {
-    let (scheme, authority, remainder) = split_absolute_url(value)?;
-    remainder
-        .is_none()
-        .then_some(ParsedOrigin { scheme, authority })
+/// `Origin` is a serialized origin: no path, query, fragment, userinfo or
+/// browser-special backslash normalization.
+fn parse_origin(value: &str) -> Option<ParsedOrigin> {
+    if value.contains('\\') {
+        return None;
+    }
+    let (_, _, remainder) = split_absolute_url(value)?;
+    if remainder.is_some() {
+        return None;
+    }
+    let url = Url::parse(value).ok()?;
+    parsed_web_origin(&url)
 }
 
 /// `Referer` is an absolute URL whose path, query and fragment are ignored.
-/// Userinfo, controls, spaces, raw quotes/angle brackets and malformed percent
-/// escapes are rejected; other browser-tolerated suffix bytes are accepted.
-fn parse_referer(value: &str) -> Option<ParsedOrigin<'_>> {
-    let (scheme, authority, remainder) = split_absolute_url(value)?;
-    if remainder.is_some_and(|suffix| !valid_url_suffix(suffix)) {
+/// Parse it with the WHATWG-compatible URL implementation so browser URL
+/// normalization, rather than an HTTP URI scanner, determines its origin.
+fn parse_referer(value: &str) -> Option<ParsedOrigin> {
+    if !valid_referer_bytes(value) {
         return None;
     }
-    Some(ParsedOrigin { scheme, authority })
+    let url = Url::parse(value).ok()?;
+    parsed_web_origin(&url)
+}
+
+fn parsed_web_origin(url: &Url) -> Option<ParsedOrigin> {
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    Some(url.origin())
 }
 
 fn split_absolute_url(value: &str) -> Option<(&str, Authority, Option<&str>)> {
-    // Require an absolute URL with a valid scheme. `Uri` is not used as a
-    // gate here because its scanner rejects browser-tolerated path bytes.
+    // Require an absolute URL with a serialized authority. `Url` handles
+    // origin normalization; this check keeps the Origin header pathless.
     let (scheme, after_scheme) = value.split_once("://")?;
     let mut scheme_bytes = scheme.bytes();
     if !scheme_bytes
@@ -309,51 +323,23 @@ fn split_absolute_url(value: &str) -> Option<(&str, Authority, Option<&str>)> {
     Some((scheme, authority, remainder))
 }
 
+/// Reject bytes browsers would not serialize in a Referer, while leaving URL
+/// normalization of the remaining path, query and fragment to `Url`.
+fn valid_referer_bytes(value: &str) -> bool {
+    if !has_valid_percent_escapes(value) {
+        return false;
+    }
+    !value.bytes().any(|byte| {
+        byte < 0x20 || byte == 0x7f || byte == b' ' || matches!(byte, b'\"' | b'<' | b'>')
+    })
+}
+
 fn valid_authority(authority: &Authority) -> bool {
     // `Authority` accepts userinfo and silently drops an invalid port, so
     // require the entire serialized form to be host (optionally bracketed)
     // plus a numeric port.
     !authority.as_str().contains('@')
         && (authority.port_u16().is_some() || authority.as_str() == authority.host())
-}
-
-/// Validates the Referer path/query/fragment suffix with URL-compatible rules.
-///
-/// `Uri` stops at `#` and tolerates bytes outside strict URL grammar, so the
-/// suffix is checked here for only clearly invalid bytes: ASCII controls,
-/// ASCII space, raw `"`, `<`, `>`, and malformed percent escapes. Everything
-/// else browsers send and WHATWG URL preserves (including `[ ] { } | \ ^`
-/// backtick, `#`, `?`, and non-ASCII bytes) is accepted.
-fn valid_url_suffix(suffix: &str) -> bool {
-    if !has_valid_percent_escapes(suffix) {
-        return false;
-    }
-    let bytes = suffix.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte < 0x20
-            || byte == 0x7f
-            || byte == b' '
-            || byte == b'"'
-            || byte == b'<'
-            || byte == b'>'
-        {
-            return false;
-        }
-        index += 1;
-    }
-    true
-}
-
-fn scheme_default_port(scheme: &str) -> Option<u16> {
-    if scheme.eq_ignore_ascii_case("http") {
-        Some(80)
-    } else if scheme.eq_ignore_ascii_case("https") {
-        Some(443)
-    } else {
-        None
-    }
 }
 
 /// Resolve the authority qid compares Origin/Referer against: the literal
@@ -395,7 +381,7 @@ fn parse_target_authority(value: &str) -> Option<Authority> {
 }
 
 fn same_origin(
-    candidate: &ParsedOrigin<'_>,
+    candidate: &ParsedOrigin,
     headers: &HeaderMap,
     uri: &Uri,
     public_scheme: &str,
@@ -403,21 +389,14 @@ fn same_origin(
     let Some(expected_authority) = target_authority(headers, uri) else {
         return false;
     };
-    if !candidate.scheme.eq_ignore_ascii_case(public_scheme) {
-        return false;
-    }
-    if !candidate
-        .authority
-        .host()
-        .eq_ignore_ascii_case(expected_authority.host())
-    {
-        return false;
-    }
-    let Some(default_port) = scheme_default_port(public_scheme) else {
+    let expected_url = format!("{public_scheme}://{expected_authority}");
+    let Some(expected_origin) = Url::parse(&expected_url)
+        .ok()
+        .and_then(|url| parsed_web_origin(&url))
+    else {
         return false;
     };
-    candidate.authority.port_u16().unwrap_or(default_port)
-        == expected_authority.port_u16().unwrap_or(default_port)
+    candidate == &expected_origin
 }
 
 /// Supply a strict default CSP, preserving a handler's explicit policy.
@@ -1255,6 +1234,7 @@ mod tests {
             "https://id.example.com#section",
             "https://user@id.example.com",
             "https://user:pass@id.example.com",
+            r"https://id.example.com\admin",
         ] {
             let headers = headers(&[("host", "id.example.com"), ("origin", origin)]);
             assert!(

@@ -404,7 +404,6 @@ impl TacacsType {
 }
 
 const TACACS_HEADER_LEN: usize = 12;
-const TACACS_VERSION: u8 = 0xc1;
 
 pub fn parse_tacacs_header(bytes: &[u8]) -> QidResult<TacacsHeader> {
     if bytes.len() < TACACS_HEADER_LEN {
@@ -412,7 +411,7 @@ pub fn parse_tacacs_header(bytes: &[u8]) -> QidResult<TacacsHeader> {
             message: "TACACS+ header is shorter than 12 bytes".to_string(),
         });
     }
-    if bytes[0] != TACACS_VERSION {
+    if bytes[0] & 0xf0 != 0xc0 || bytes[0] & 0x0f > 1 {
         return Err(QidError::BadRequest {
             message: format!("unsupported TACACS+ version byte 0x{:02x}", bytes[0]),
         });
@@ -439,7 +438,7 @@ pub fn parse_tacacs_header(bytes: &[u8]) -> QidResult<TacacsHeader> {
 
 pub fn encode_tacacs_header(header: &TacacsHeader) -> Vec<u8> {
     let mut buf = Vec::with_capacity(TACACS_HEADER_LEN);
-    buf.push(TACACS_VERSION);
+    buf.push(header.version);
     buf.push(header.tacacs_type.as_byte());
     buf.push(header.sequence_number);
     buf.push(header.flags);
@@ -448,112 +447,733 @@ pub fn encode_tacacs_header(header: &TacacsHeader) -> Vec<u8> {
     buf
 }
 
-/// TACACS+ Authentication start packet (RFC 8907 §4.5.1).
-#[derive(Debug, Clone)]
+/// TACACS+ protocol constants (RFC 8907).
+///
+/// Values are the on-the-wire octets used by the authentication,
+/// authorization and accounting bodies below.
+pub mod tacacs {
+    /// Authentication types (`authen_type` in the START body, §4.5.1).
+    pub const AUTHEN_TYPE_NOT_SET: u8 = 0x00;
+    pub const AUTHEN_TYPE_ASCII: u8 = 0x01;
+    pub const AUTHEN_TYPE_PAP: u8 = 0x02;
+    pub const AUTHEN_TYPE_CHAP: u8 = 0x03;
+    pub const AUTHEN_TYPE_ARAP: u8 = 0x04;
+    pub const AUTHEN_TYPE_MSCHAP: u8 = 0x05;
+    pub const AUTHEN_TYPE_MSCHAPV2: u8 = 0x06;
+
+    /// Authentication actions (`action` in the START body, §4.5.1).
+    pub const AUTHEN_ACTION_LOGIN: u8 = 0x01;
+    pub const AUTHEN_ACTION_CHPASS: u8 = 0x02;
+    pub const AUTHEN_ACTION_SENDPASS: u8 = 0x03;
+    pub const AUTHEN_ACTION_SENDAUTH: u8 = 0x04;
+
+    /// Authentication services (`authen_service` in the AUTHORIZATION and
+    /// ACCOUNTING request bodies, §§4.5.3, 4.6.1).
+    pub const AUTHEN_SVC_NONE: u8 = 0x00;
+    pub const AUTHEN_SVC_LOGIN: u8 = 0x01;
+    pub const AUTHEN_SVC_ENABLE: u8 = 0x02;
+    pub const AUTHEN_SVC_PPP: u8 = 0x03;
+    pub const AUTHEN_SVC_ARAP: u8 = 0x04;
+    pub const AUTHEN_SVC_PT: u8 = 0x05;
+    pub const AUTHEN_SVC_RCMD: u8 = 0x06;
+    pub const AUTHEN_SVC_X25: u8 = 0x07;
+    pub const AUTHEN_SVC_NASI: u8 = 0x08;
+    pub const AUTHEN_SVC_FWPROXY: u8 = 0x09;
+
+    /// Authentication reply statuses (`status` in the REPLY body, §4.5.4).
+    pub const AUTHEN_STATUS_PASS: u8 = 0x01;
+    pub const AUTHEN_STATUS_FAIL: u8 = 0x02;
+    pub const AUTHEN_STATUS_GETDATA: u8 = 0x03;
+    pub const AUTHEN_STATUS_GETUSER: u8 = 0x04;
+    pub const AUTHEN_STATUS_GETPASS: u8 = 0x05;
+    pub const AUTHEN_STATUS_RESTART: u8 = 0x06;
+    pub const AUTHEN_STATUS_ERROR: u8 = 0x07;
+    pub const AUTHEN_STATUS_FOLLOW: u8 = 0x21;
+
+    /// Authentication reply flags (`flags` in the REPLY body, §4.5.4).
+    pub const AUTHEN_FLAG_NOECHO: u8 = 0x01;
+
+    /// Authentication continue flags (`flags` in the CONTINUE body, §4.5.2).
+    pub const CONTINUE_FLAG_ABORT: u8 = 0x01;
+
+    /// Authorization methods (`authen_method` in the REQUEST body, §4.5.3).
+    pub const AUTHOR_METH_NOT_SET: u8 = 0x00;
+    pub const AUTHOR_METH_NONE: u8 = 0x01;
+    pub const AUTHOR_METH_KRB5: u8 = 0x02;
+    pub const AUTHOR_METH_LINE: u8 = 0x03;
+    pub const AUTHOR_METH_ENABLE: u8 = 0x04;
+    pub const AUTHOR_METH_LOCAL: u8 = 0x05;
+    pub const AUTHOR_METH_TACACSPLUS: u8 = 0x06;
+    pub const AUTHOR_METH_GUEST: u8 = 0x08;
+    pub const AUTHOR_METH_RADIUS: u8 = 0x10;
+    pub const AUTHOR_METH_KRB4: u8 = 0x11;
+    pub const AUTHOR_METH_RCMD: u8 = 0x20;
+
+    /// Authorization response statuses (`status` in the RESPONSE body, §4.5.5).
+    pub const AUTHOR_STATUS_PASS_ADD: u8 = 0x01;
+    pub const AUTHOR_STATUS_PASS_REPL: u8 = 0x02;
+    pub const AUTHOR_STATUS_FAIL: u8 = 0x10;
+    pub const AUTHOR_STATUS_ERROR: u8 = 0x11;
+    pub const AUTHOR_STATUS_FOLLOW: u8 = 0x21;
+
+    /// Accounting flags (`flags` in the REQUEST body, §4.6.1).
+    pub const ACCT_FLAG_MORE: u8 = 0x01;
+    pub const ACCT_FLAG_START: u8 = 0x02;
+    pub const ACCT_FLAG_STOP: u8 = 0x04;
+    pub const ACCT_FLAG_WATCHDOG: u8 = 0x08;
+
+    /// Accounting reply statuses (`status` in the REPLY body, §7.2).
+    pub const ACCT_STATUS_SUCCESS: u8 = 0x01;
+    pub const ACCT_STATUS_ERROR: u8 = 0x02;
+    pub const ACCT_STATUS_FOLLOW: u8 = 0x21;
+
+    /// Privilege levels shared by the request bodies.
+    pub const PRIV_LVL_MIN: u8 = 0x00;
+    pub const PRIV_LVL_USER: u8 = 0x01;
+    pub const PRIV_LVL_ROOT: u8 = 0x0f;
+    pub const PRIV_LVL_MAX: u8 = 0x0f;
+
+    /// Header flags (see [`TacacsHeader::flags`]).
+    pub const FLAG_UNENCRYPTED: u8 = 0x01;
+    pub const FLAG_SINGLE_CONNECT: u8 = 0x04;
+}
+
+/// Take exactly `len` bytes at `offset`, or a `BadRequest` naming `what`.
+fn tacacs_take<'b>(body: &'b [u8], offset: usize, len: usize, what: &str) -> QidResult<&'b [u8]> {
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| QidError::BadRequest {
+            message: format!("TACACS+ {what} overruns body of {} bytes", body.len()),
+        })?;
+    if end > body.len() {
+        return Err(QidError::BadRequest {
+            message: format!("TACACS+ {what} overruns body of {} bytes", body.len()),
+        });
+    }
+    Ok(&body[offset..end])
+}
+
+/// Decode a wire string. String fields may carry non-UTF8 bytes, so they
+/// decode with `String::from_utf8_lossy`. Password-bearing blobs (`data`
+/// in CONTINUE and REPLY bodies) stay `Vec<u8>` instead.
+fn tacacs_string(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Check a string length against a one-octet length field.
+fn tacacs_u8_len(len: usize, what: &str) -> QidResult<u8> {
+    u8::try_from(len).map_err(|_| QidError::BadRequest {
+        message: format!("TACACS+ {what} length {len} exceeds 255 bytes"),
+    })
+}
+
+/// Check a string length against a two-octet (u16 BE) length field.
+fn tacacs_u16_len(len: usize, what: &str) -> QidResult<u16> {
+    u16::try_from(len).map_err(|_| QidError::BadRequest {
+        message: format!("TACACS+ {what} length {len} exceeds 65535 bytes"),
+    })
+}
+
+/// Reject trailing bytes left over after the declared fields.
+fn tacacs_no_trailing(body_len: usize, offset: usize, what: &str) -> QidResult<()> {
+    if offset != body_len {
+        return Err(QidError::BadRequest {
+            message: format!(
+                "TACACS+ {what} has {} trailing bytes after declared fields",
+                body_len - offset
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// TACACS+ Authentication START body (RFC 8907 §5.1).
+///
+/// Wire order: `action`, `priv_lvl`, `authen_type`, `authen_service`, four
+/// one-octet lengths, then the `user`, `port`, `rem_addr` and `data`
+/// strings in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TacacsAuthenticationStart {
     pub action: u8,
     pub privilege_level: u8,
     pub authentication_type: u8,
-    pub service: String,
+    pub authentication_service: u8,
+    pub user: String,
     pub port: String,
     pub remote_address: String,
-    pub user: String,
+    pub data: String,
 }
 
-pub fn encode_tacacs_authentication_start(
-    header: &TacacsHeader,
-    start: &TacacsAuthenticationStart,
-) -> Vec<u8> {
-    let mut body = Vec::new();
+/// Encode an Authentication START body (without the 12-byte header).
+pub fn encode_tacacs_authentication_start(start: &TacacsAuthenticationStart) -> QidResult<Vec<u8>> {
+    let user = start.user.as_bytes();
+    let port = start.port.as_bytes();
+    let remote_address = start.remote_address.as_bytes();
+    let data = start.data.as_bytes();
+    let mut body =
+        Vec::with_capacity(8 + user.len() + port.len() + remote_address.len() + data.len());
     body.push(start.action);
     body.push(start.privilege_level);
     body.push(start.authentication_type);
-    push_tacacs_string(&mut body, &start.service);
-    push_tacacs_string(&mut body, &start.port);
-    push_tacacs_string(&mut body, &start.remote_address);
-    push_tacacs_string(&mut body, &start.user);
-    let mut out = encode_tacacs_header(header);
-    out.extend_from_slice(&body);
-    out
+    body.push(start.authentication_service);
+    body.push(tacacs_u8_len(user.len(), "authentication start user")?);
+    body.push(tacacs_u8_len(port.len(), "authentication start port")?);
+    body.push(tacacs_u8_len(
+        remote_address.len(),
+        "authentication start rem_addr",
+    )?);
+    body.push(tacacs_u8_len(data.len(), "authentication start data")?);
+    body.extend_from_slice(user);
+    body.extend_from_slice(port);
+    body.extend_from_slice(remote_address);
+    body.extend_from_slice(data);
+    Ok(body)
 }
 
-fn push_tacacs_string(buf: &mut Vec<u8>, value: &str) {
-    let bytes = value.as_bytes();
-    buf.push(bytes.len() as u8);
-    buf.extend_from_slice(bytes);
+/// Parse an Authentication START body (RFC 8907 §5.1).
+pub fn parse_tacacs_authentication_start(body: &[u8]) -> QidResult<TacacsAuthenticationStart> {
+    if body.len() < 8 {
+        return Err(QidError::BadRequest {
+            message: format!(
+                "TACACS+ authentication start body of {} bytes is shorter than 8-byte fixed part",
+                body.len()
+            ),
+        });
+    }
+    let user_len = body[4] as usize;
+    let port_len = body[5] as usize;
+    let rem_addr_len = body[6] as usize;
+    let data_len = body[7] as usize;
+    let mut offset = 8;
+    let user = tacacs_take(body, offset, user_len, "authentication start user")?;
+    offset += user_len;
+    let port = tacacs_take(body, offset, port_len, "authentication start port")?;
+    offset += port_len;
+    let remote_address = tacacs_take(body, offset, rem_addr_len, "authentication start rem_addr")?;
+    offset += rem_addr_len;
+    let data = tacacs_take(body, offset, data_len, "authentication start data")?;
+    offset += data_len;
+    tacacs_no_trailing(body.len(), offset, "authentication start body")?;
+    Ok(TacacsAuthenticationStart {
+        action: body[0],
+        privilege_level: body[1],
+        authentication_type: body[2],
+        authentication_service: body[3],
+        user: tacacs_string(user),
+        port: tacacs_string(port),
+        remote_address: tacacs_string(remote_address),
+        data: tacacs_string(data),
+    })
 }
 
-/// TACACS+ Accounting request packet (RFC 8907 §4.6.1).
-#[derive(Debug, Clone)]
+/// TACACS+ Authentication CONTINUE body (RFC 8907 §5.3).
+///
+/// Wire order: `user_msg_len` and `data_len` (u16 BE), `flags`, then
+/// `user_msg` and `data`. `data` stays raw bytes: it may carry a password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TacacsAuthenticationContinue {
+    pub user_msg: String,
+    pub data: Vec<u8>,
+    pub flags: u8,
+}
+
+/// Encode an Authentication CONTINUE body (without the 12-byte header).
+pub fn encode_tacacs_authentication_continue(
+    msg: &TacacsAuthenticationContinue,
+) -> QidResult<Vec<u8>> {
+    let user_msg = msg.user_msg.as_bytes();
+    let user_msg_len = tacacs_u16_len(user_msg.len(), "authentication continue user_msg")?;
+    let data_len = tacacs_u16_len(msg.data.len(), "authentication continue data")?;
+    let mut body = Vec::with_capacity(5 + user_msg.len() + msg.data.len());
+    body.extend_from_slice(&user_msg_len.to_be_bytes());
+    body.extend_from_slice(&data_len.to_be_bytes());
+    body.push(msg.flags);
+    body.extend_from_slice(user_msg);
+    body.extend_from_slice(&msg.data);
+    Ok(body)
+}
+
+/// Parse an Authentication CONTINUE body (RFC 8907 §5.3).
+pub fn parse_tacacs_authentication_continue(
+    body: &[u8],
+) -> QidResult<TacacsAuthenticationContinue> {
+    if body.len() < 5 {
+        return Err(QidError::BadRequest {
+            message: format!(
+                "TACACS+ authentication continue body of {} bytes is shorter than 5-byte fixed part",
+                body.len()
+            ),
+        });
+    }
+    let user_msg_len = u16::from_be_bytes([body[0], body[1]]) as usize;
+    let data_len = u16::from_be_bytes([body[2], body[3]]) as usize;
+    let flags = body[4];
+    let user_msg = tacacs_take(body, 5, user_msg_len, "authentication continue user_msg")?;
+    let data = tacacs_take(
+        body,
+        5 + user_msg_len,
+        data_len,
+        "authentication continue data",
+    )?;
+    tacacs_no_trailing(
+        body.len(),
+        5 + user_msg_len + data_len,
+        "authentication continue body",
+    )?;
+    Ok(TacacsAuthenticationContinue {
+        user_msg: tacacs_string(user_msg),
+        data: data.to_vec(),
+        flags,
+    })
+}
+
+/// TACACS+ Authentication REPLY body (RFC 8907 §5.2).
+///
+/// Wire order: `status`, `flags`, `server_msg_len` and `data_len` (u16 BE),
+/// then `server_msg` and `data`. `data` stays raw bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TacacsAuthenticationReply {
+    pub status: u8,
+    pub flags: u8,
+    pub msg: String,
+    pub data: Vec<u8>,
+}
+
+/// Encode an Authentication REPLY body (without the 12-byte header).
+pub fn encode_tacacs_authentication_reply(reply: &TacacsAuthenticationReply) -> QidResult<Vec<u8>> {
+    let msg = reply.msg.as_bytes();
+    let msg_len = tacacs_u16_len(msg.len(), "authentication reply server_msg")?;
+    let data_len = tacacs_u16_len(reply.data.len(), "authentication reply data")?;
+    let mut body = Vec::with_capacity(6 + msg.len() + reply.data.len());
+    body.push(reply.status);
+    body.push(reply.flags);
+    body.extend_from_slice(&msg_len.to_be_bytes());
+    body.extend_from_slice(&data_len.to_be_bytes());
+    body.extend_from_slice(msg);
+    body.extend_from_slice(&reply.data);
+    Ok(body)
+}
+
+/// Parse an Authentication REPLY body (RFC 8907 §5.2).
+pub fn parse_tacacs_authentication_reply(body: &[u8]) -> QidResult<TacacsAuthenticationReply> {
+    if body.len() < 6 {
+        return Err(QidError::BadRequest {
+            message: format!(
+                "TACACS+ authentication reply body of {} bytes is shorter than 6-byte fixed part",
+                body.len()
+            ),
+        });
+    }
+    let status = body[0];
+    let flags = body[1];
+    let msg_len = u16::from_be_bytes([body[2], body[3]]) as usize;
+    let data_len = u16::from_be_bytes([body[4], body[5]]) as usize;
+    let msg = tacacs_take(body, 6, msg_len, "authentication reply server_msg")?;
+    let data = tacacs_take(body, 6 + msg_len, data_len, "authentication reply data")?;
+    tacacs_no_trailing(
+        body.len(),
+        6 + msg_len + data_len,
+        "authentication reply body",
+    )?;
+    Ok(TacacsAuthenticationReply {
+        status,
+        flags,
+        msg: tacacs_string(msg),
+        data: data.to_vec(),
+    })
+}
+
+/// TACACS+ Authorization REQUEST body (RFC 8907 §6.1).
+///
+/// Wire order: `authen_method`, `priv_lvl`, `authen_type`,
+/// `authen_service`, one-octet `user`/`port`/`rem_addr` lengths plus
+/// `arg_cnt`, one one-octet length per argument, then the strings and the
+/// `arg_cnt` arguments in order. Arguments are plain strings: each is
+/// carried as one length octet followed by its bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TacacsAuthorizationRequest {
+    pub authentication_method: u8,
+    pub privilege_level: u8,
+    pub authentication_type: u8,
+    pub authentication_service: u8,
+    pub user: String,
+    pub port: String,
+    pub remote_address: String,
+    pub arguments: Vec<String>,
+}
+
+/// Encode an Authorization REQUEST body (without the 12-byte header).
+pub fn encode_tacacs_authorization_request(
+    request: &TacacsAuthorizationRequest,
+) -> QidResult<Vec<u8>> {
+    let user = request.user.as_bytes();
+    let port = request.port.as_bytes();
+    let remote_address = request.remote_address.as_bytes();
+    let arguments: Vec<&[u8]> = request.arguments.iter().map(|arg| arg.as_bytes()).collect();
+    let arg_cnt = tacacs_u8_len(arguments.len(), "authorization request arg_cnt")?;
+    for (i, arg) in arguments.iter().enumerate() {
+        tacacs_u8_len(arg.len(), &format!("authorization request argument {i}"))?;
+    }
+    let mut body = Vec::with_capacity(
+        8 + arguments.len()
+            + user.len()
+            + port.len()
+            + remote_address.len()
+            + arguments.iter().map(|arg| arg.len()).sum::<usize>(),
+    );
+    body.push(request.authentication_method);
+    body.push(request.privilege_level);
+    body.push(request.authentication_type);
+    body.push(request.authentication_service);
+    body.push(tacacs_u8_len(user.len(), "authorization request user")?);
+    body.push(tacacs_u8_len(port.len(), "authorization request port")?);
+    body.push(tacacs_u8_len(
+        remote_address.len(),
+        "authorization request rem_addr",
+    )?);
+    body.push(arg_cnt);
+    for arg in &arguments {
+        body.push(arg.len() as u8);
+    }
+    body.extend_from_slice(user);
+    body.extend_from_slice(port);
+    body.extend_from_slice(remote_address);
+    for arg in &arguments {
+        body.extend_from_slice(arg);
+    }
+    Ok(body)
+}
+
+/// Parse an Authorization REQUEST body (RFC 8907 §6.1).
+pub fn parse_tacacs_authorization_request(body: &[u8]) -> QidResult<TacacsAuthorizationRequest> {
+    if body.len() < 8 {
+        return Err(QidError::BadRequest {
+            message: format!(
+                "TACACS+ authorization request body of {} bytes is shorter than 8-byte fixed part",
+                body.len()
+            ),
+        });
+    }
+    let user_len = body[4] as usize;
+    let port_len = body[5] as usize;
+    let rem_addr_len = body[6] as usize;
+    let arg_cnt = body[7] as usize;
+    let arg_lens = tacacs_take(body, 8, arg_cnt, "authorization request argument lengths")?;
+    let mut offset = 8 + arg_cnt;
+    let user = tacacs_take(body, offset, user_len, "authorization request user")?;
+    offset += user_len;
+    let port = tacacs_take(body, offset, port_len, "authorization request port")?;
+    offset += port_len;
+    let remote_address = tacacs_take(body, offset, rem_addr_len, "authorization request rem_addr")?;
+    offset += rem_addr_len;
+    let mut arguments = Vec::with_capacity(arg_cnt);
+    for (i, &len) in arg_lens.iter().enumerate() {
+        let what = format!("authorization request argument {i}");
+        let arg = tacacs_take(body, offset, len as usize, &what)?;
+        offset += len as usize;
+        arguments.push(tacacs_string(arg));
+    }
+    tacacs_no_trailing(body.len(), offset, "authorization request body")?;
+    Ok(TacacsAuthorizationRequest {
+        authentication_method: body[0],
+        privilege_level: body[1],
+        authentication_type: body[2],
+        authentication_service: body[3],
+        user: tacacs_string(user),
+        port: tacacs_string(port),
+        remote_address: tacacs_string(remote_address),
+        arguments,
+    })
+}
+
+/// TACACS+ Authorization REPLY body (RFC 8907 §6.2).
+///
+/// Wire order: `status`, `arg_cnt`, `server_msg_len` and `data_len`
+/// (u16 BE), one one-octet length per argument, then `server_msg`, `data`
+/// and the `arg_cnt` arguments. `data` stays raw bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TacacsAuthorizationReply {
+    pub status: u8,
+    pub server_msg: String,
+    pub data: Vec<u8>,
+    pub arguments: Vec<String>,
+}
+
+/// Encode an Authorization REPLY body (without the 12-byte header).
+pub fn encode_tacacs_authorization_reply(reply: &TacacsAuthorizationReply) -> QidResult<Vec<u8>> {
+    let server_msg = reply.server_msg.as_bytes();
+    let msg_len = tacacs_u16_len(server_msg.len(), "authorization reply server_msg")?;
+    let data_len = tacacs_u16_len(reply.data.len(), "authorization reply data")?;
+    let arguments: Vec<&[u8]> = reply.arguments.iter().map(|arg| arg.as_bytes()).collect();
+    let arg_cnt = tacacs_u8_len(arguments.len(), "authorization reply arg_cnt")?;
+    for (i, arg) in arguments.iter().enumerate() {
+        tacacs_u8_len(arg.len(), &format!("authorization reply argument {i}"))?;
+    }
+    let mut body = Vec::with_capacity(
+        6 + arguments.len()
+            + server_msg.len()
+            + reply.data.len()
+            + arguments.iter().map(|arg| arg.len()).sum::<usize>(),
+    );
+    body.push(reply.status);
+    body.push(arg_cnt);
+    body.extend_from_slice(&msg_len.to_be_bytes());
+    body.extend_from_slice(&data_len.to_be_bytes());
+    for arg in &arguments {
+        body.push(arg.len() as u8);
+    }
+    body.extend_from_slice(server_msg);
+    body.extend_from_slice(&reply.data);
+    for arg in &arguments {
+        body.extend_from_slice(arg);
+    }
+    Ok(body)
+}
+
+/// Parse an Authorization REPLY body (RFC 8907 §6.2).
+pub fn parse_tacacs_authorization_reply(body: &[u8]) -> QidResult<TacacsAuthorizationReply> {
+    if body.len() < 6 {
+        return Err(QidError::BadRequest {
+            message: format!(
+                "TACACS+ authorization reply body of {} bytes is shorter than 6-byte fixed part",
+                body.len()
+            ),
+        });
+    }
+    let status = body[0];
+    let arg_cnt = body[1] as usize;
+    let server_msg_len = u16::from_be_bytes([body[2], body[3]]) as usize;
+    let data_len = u16::from_be_bytes([body[4], body[5]]) as usize;
+    let arg_lens = tacacs_take(body, 6, arg_cnt, "authorization reply argument lengths")?;
+    let mut offset = 6 + arg_cnt;
+    let server_msg = tacacs_take(
+        body,
+        offset,
+        server_msg_len,
+        "authorization reply server_msg",
+    )?;
+    offset += server_msg_len;
+    let data = tacacs_take(body, offset, data_len, "authorization reply data")?;
+    offset += data_len;
+    let mut arguments = Vec::with_capacity(arg_cnt);
+    for (i, &len) in arg_lens.iter().enumerate() {
+        let what = format!("authorization reply argument {i}");
+        let arg = tacacs_take(body, offset, len as usize, &what)?;
+        offset += len as usize;
+        arguments.push(tacacs_string(arg));
+    }
+    tacacs_no_trailing(body.len(), offset, "authorization reply body")?;
+    Ok(TacacsAuthorizationReply {
+        status,
+        server_msg: tacacs_string(server_msg),
+        data: data.to_vec(),
+        arguments,
+    })
+}
+
+/// TACACS+ Accounting REQUEST body (RFC 8907 §7.1).
+///
+/// Wire order: `flags`, `authen_method`, `priv_lvl`, `authen_type`,
+/// `authen_service`, one-octet `user`/`port`/`rem_addr` lengths plus
+/// `arg_cnt`, one one-octet length per argument, then the strings and the
+/// `arg_cnt` arguments in order. Use [`split_tacacs_argument`] to split
+/// one argument into its name, value and mandatory flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TacacsAccountingRequest {
     pub flags: u8,
+    pub authentication_method: u8,
     pub privilege_level: u8,
     pub authentication_type: u8,
-    pub service: String,
+    pub authentication_service: u8,
+    pub user: String,
     pub port: String,
     pub remote_address: String,
-    pub user: String,
-    pub attributes: Vec<(u8, String)>,
+    pub arguments: Vec<String>,
 }
 
-pub fn encode_tacacs_accounting_request(
-    header: &TacacsHeader,
-    request: &TacacsAccountingRequest,
-) -> Vec<u8> {
-    let mut body = Vec::new();
+/// Encode an Accounting REQUEST body (without the 12-byte header).
+pub fn encode_tacacs_accounting_request(request: &TacacsAccountingRequest) -> QidResult<Vec<u8>> {
+    let user = request.user.as_bytes();
+    let port = request.port.as_bytes();
+    let remote_address = request.remote_address.as_bytes();
+    let arguments: Vec<&[u8]> = request.arguments.iter().map(|arg| arg.as_bytes()).collect();
+    let arg_cnt = tacacs_u8_len(arguments.len(), "accounting request arg_cnt")?;
+    for (i, arg) in arguments.iter().enumerate() {
+        tacacs_u8_len(arg.len(), &format!("accounting request argument {i}"))?;
+    }
+    let mut body = Vec::with_capacity(
+        9 + arguments.len()
+            + user.len()
+            + port.len()
+            + remote_address.len()
+            + arguments.iter().map(|arg| arg.len()).sum::<usize>(),
+    );
     body.push(request.flags);
+    body.push(request.authentication_method);
     body.push(request.privilege_level);
     body.push(request.authentication_type);
-    push_tacacs_string(&mut body, &request.service);
-    push_tacacs_string(&mut body, &request.port);
-    push_tacacs_string(&mut body, &request.remote_address);
-    push_tacacs_string(&mut body, &request.user);
-    for (key, value) in &request.attributes {
-        body.push(*key);
-        push_tacacs_string(&mut body, value);
+    body.push(request.authentication_service);
+    body.push(tacacs_u8_len(user.len(), "accounting request user")?);
+    body.push(tacacs_u8_len(port.len(), "accounting request port")?);
+    body.push(tacacs_u8_len(
+        remote_address.len(),
+        "accounting request rem_addr",
+    )?);
+    body.push(arg_cnt);
+    for arg in &arguments {
+        body.push(arg.len() as u8);
     }
-    let mut out = encode_tacacs_header(header);
-    out.extend_from_slice(&body);
-    out
-}
-
-/// TACACS+ Authorization request packet (RFC 8907 §4.5.3).
-#[derive(Debug, Clone)]
-pub struct TacacsAuthorizationRequest {
-    pub authentication_action: u8,
-    pub privilege_level: u8,
-    pub authentication_type: u8,
-    pub service: String,
-    pub port: String,
-    pub remote_address: String,
-    pub user: String,
-    pub arguments: Vec<(u8, String)>,
-}
-
-pub fn encode_tacacs_authorization_request(
-    header: &TacacsHeader,
-    request: &TacacsAuthorizationRequest,
-) -> Vec<u8> {
-    let mut body = Vec::new();
-    body.push(request.authentication_action);
-    body.push(request.privilege_level);
-    body.push(request.authentication_type);
-    push_tacacs_string(&mut body, &request.service);
-    push_tacacs_string(&mut body, &request.port);
-    push_tacacs_string(&mut body, &request.remote_address);
-    push_tacacs_string(&mut body, &request.user);
-    for (key, value) in &request.arguments {
-        body.push(*key);
-        push_tacacs_string(&mut body, value);
+    body.extend_from_slice(user);
+    body.extend_from_slice(port);
+    body.extend_from_slice(remote_address);
+    for arg in &arguments {
+        body.extend_from_slice(arg);
     }
-    let mut out = encode_tacacs_header(header);
-    out.extend_from_slice(&body);
-    out
+    Ok(body)
 }
 
-/// TACACS+ session_id obfuscation per RFC 8907 §4.4: the body is XORed
-/// against a pseudo-random pad derived from the shared secret, the
-/// session id, the version, and the sequence number.
+/// Parse an Accounting REQUEST body (RFC 8907 §7.1).
+pub fn parse_tacacs_accounting_request(body: &[u8]) -> QidResult<TacacsAccountingRequest> {
+    if body.len() < 9 {
+        return Err(QidError::BadRequest {
+            message: format!(
+                "TACACS+ accounting request body of {} bytes is shorter than 9-byte fixed part",
+                body.len()
+            ),
+        });
+    }
+    let user_len = body[5] as usize;
+    let port_len = body[6] as usize;
+    let rem_addr_len = body[7] as usize;
+    let arg_cnt = body[8] as usize;
+    let arg_lens = tacacs_take(body, 9, arg_cnt, "accounting request argument lengths")?;
+    let mut offset = 9 + arg_cnt;
+    let user = tacacs_take(body, offset, user_len, "accounting request user")?;
+    offset += user_len;
+    let port = tacacs_take(body, offset, port_len, "accounting request port")?;
+    offset += port_len;
+    let remote_address = tacacs_take(body, offset, rem_addr_len, "accounting request rem_addr")?;
+    offset += rem_addr_len;
+    let mut arguments = Vec::with_capacity(arg_cnt);
+    for (i, &len) in arg_lens.iter().enumerate() {
+        let what = format!("accounting request argument {i}");
+        let arg = tacacs_take(body, offset, len as usize, &what)?;
+        offset += len as usize;
+        arguments.push(tacacs_string(arg));
+    }
+    tacacs_no_trailing(body.len(), offset, "accounting request body")?;
+    Ok(TacacsAccountingRequest {
+        flags: body[0],
+        authentication_method: body[1],
+        privilege_level: body[2],
+        authentication_type: body[3],
+        authentication_service: body[4],
+        user: tacacs_string(user),
+        port: tacacs_string(port),
+        remote_address: tacacs_string(remote_address),
+        arguments,
+    })
+}
+
+/// Split one authorization/accounting argument (RFC 8907 §§6.1, 8) at its
+/// first `=` (mandatory) or `*` (optional) separator into `(name, value,
+/// mandatory)`. The value may be empty. Returns `None` when the argument
+/// carries no separator or its name is empty.
+pub fn split_tacacs_argument(arg: &str) -> Option<(String, String, bool)> {
+    let eq = arg.find('=');
+    let star = arg.find('*');
+    let (pos, mandatory) = match (eq, star) {
+        (None, None) => return None,
+        (Some(e), None) => (e, true),
+        (None, Some(s)) => (s, false),
+        (Some(e), Some(s)) => {
+            if s < e {
+                (s, false)
+            } else {
+                (e, true)
+            }
+        }
+    };
+    let name = &arg[..pos];
+    if name.is_empty() {
+        return None;
+    }
+    let value = &arg[pos + 1..];
+    Some((name.to_string(), value.to_string(), mandatory))
+}
+
+/// TACACS+ Accounting REPLY body (RFC 8907 §7.2).
+///
+/// Wire order: `server_msg_len` and `data_len` (u16 BE), `status`, then
+/// `server_msg` and `data`. `data` stays raw bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TacacsAccountingReply {
+    pub status: u8,
+    pub server_msg: String,
+    pub data: Vec<u8>,
+}
+
+/// Encode an Accounting REPLY body (without the 12-byte header).
+pub fn encode_tacacs_accounting_reply(reply: &TacacsAccountingReply) -> QidResult<Vec<u8>> {
+    let server_msg = reply.server_msg.as_bytes();
+    let msg_len = tacacs_u16_len(server_msg.len(), "accounting reply server_msg")?;
+    let data_len = tacacs_u16_len(reply.data.len(), "accounting reply data")?;
+    let mut body = Vec::with_capacity(5 + server_msg.len() + reply.data.len());
+    body.extend_from_slice(&msg_len.to_be_bytes());
+    body.extend_from_slice(&data_len.to_be_bytes());
+    body.push(reply.status);
+    body.extend_from_slice(server_msg);
+    body.extend_from_slice(&reply.data);
+    Ok(body)
+}
+
+/// Parse an Accounting REPLY body (RFC 8907 §7.2).
+pub fn parse_tacacs_accounting_reply(body: &[u8]) -> QidResult<TacacsAccountingReply> {
+    if body.len() < 5 {
+        return Err(QidError::BadRequest {
+            message: format!(
+                "TACACS+ accounting reply body of {} bytes is shorter than 5-byte fixed part",
+                body.len()
+            ),
+        });
+    }
+    let server_msg_len = u16::from_be_bytes([body[0], body[1]]) as usize;
+    let data_len = u16::from_be_bytes([body[2], body[3]]) as usize;
+    let status = body[4];
+    let server_msg = tacacs_take(body, 5, server_msg_len, "accounting reply server_msg")?;
+    let data = tacacs_take(body, 5 + server_msg_len, data_len, "accounting reply data")?;
+    tacacs_no_trailing(
+        body.len(),
+        5 + server_msg_len + data_len,
+        "accounting reply body",
+    )?;
+    Ok(TacacsAccountingReply {
+        status,
+        server_msg: tacacs_string(server_msg),
+        data: data.to_vec(),
+    })
+}
+
+/// Build the header for a reply to `request`: same version, type, flags and
+/// session, sequence number incremented by one, `length` set to the reply
+/// body length. Body obfuscation still uses the reply's own sequence number.
+pub fn tacacs_reply_header(request: &TacacsHeader, body_len: u32) -> TacacsHeader {
+    TacacsHeader {
+        version: request.version,
+        tacacs_type: request.tacacs_type,
+        sequence_number: request.sequence_number.wrapping_add(1),
+        flags: request.flags,
+        session_id: request.session_id,
+        length: body_len,
+    }
+}
+
+/// TACACS+ body obfuscation (RFC 8907 §4.4): the body is XORed against a
+/// pseudo-random pad derived from the shared secret, the session id, the
+/// version and the sequence number. `pad_1 = MD5(session_id || key ||
+/// version || seq_no)` and each further 16-octet block chains the previous
+/// digest back in: `pad_n = MD5(session_id || key || version || seq_no ||
+/// pad_{n-1})`.
 pub fn tacacs_obfuscate_body(
     body: &[u8],
     key: &[u8],
@@ -566,26 +1186,23 @@ pub fn tacacs_obfuscate_body(
             message: format!("TACACS+ body length {} exceeds maximum 65535", body.len()),
         });
     }
-    let mut pad_source = Vec::with_capacity(19 + key.len());
-    pad_source.extend_from_slice(&session_id.to_be_bytes());
-    pad_source.push(version);
-    pad_source.push(sequence_number);
-    pad_source.extend_from_slice(key);
-    let mut hasher = Md5::new();
-    hasher.update(&pad_source);
-    let mut pad = hasher.finalize().to_vec();
+    let mut prefix = Vec::with_capacity(6 + key.len());
+    prefix.extend_from_slice(&session_id.to_be_bytes());
+    prefix.extend_from_slice(key);
+    prefix.push(version);
+    prefix.push(sequence_number);
+    let mut pad = Vec::with_capacity(body.len());
+    let mut previous = Md5::digest(&prefix);
+    pad.extend_from_slice(&previous);
     while pad.len() < body.len() {
-        let mut next = Md5::new();
-        next.update(&pad);
-        let digest = next.finalize();
-        pad.extend_from_slice(&digest);
+        let mut next_input = Vec::with_capacity(prefix.len() + previous.len());
+        next_input.extend_from_slice(&prefix);
+        next_input.extend_from_slice(&previous);
+        previous = Md5::digest(&next_input);
+        pad.extend_from_slice(&previous);
     }
     pad.truncate(body.len());
-    let mut out = Vec::with_capacity(body.len());
-    for (a, b) in body.iter().zip(pad.iter()) {
-        out.push(a ^ b);
-    }
-    Ok(out)
+    Ok(body.iter().zip(pad.iter()).map(|(a, b)| a ^ b).collect())
 }
 
 /// Reverse of [`tacacs_obfuscate_body`].
@@ -755,12 +1372,452 @@ mod tests {
     }
 
     #[test]
+    fn tacacs_header_version_round_trip() {
+        for version in [0xc0u8, 0xc1u8] {
+            let header = TacacsHeader {
+                version,
+                tacacs_type: TacacsType::Authentication,
+                sequence_number: 1,
+                flags: 0,
+                session_id: 7,
+                length: 0,
+            };
+            let encoded = encode_tacacs_header(&header);
+            assert_eq!(encoded[0], version);
+            assert_eq!(parse_tacacs_header(&encoded).unwrap(), header);
+        }
+    }
+
+    #[test]
+    fn tacacs_header_rejects_bad_versions() {
+        for version in [0xb1u8, 0xc2u8, 0xd0u8, 0x00u8] {
+            let bytes = vec![version, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            assert!(parse_tacacs_header(&bytes).is_err());
+        }
+        // Too short still fails even with a good version.
+        assert!(parse_tacacs_header(&[0xc0, 1, 1]).is_err());
+    }
+
+    #[test]
+    fn tacacs_authentication_start_exact_bytes() {
+        // Fixed part is action/priv/type/service plus four lengths (RFC 8907 §5.1);
+        // this pins the layout instead of only round-tripping it.
+        let start = TacacsAuthenticationStart {
+            action: tacacs::AUTHEN_ACTION_LOGIN,
+            privilege_level: 1,
+            authentication_type: tacacs::AUTHEN_TYPE_ASCII,
+            authentication_service: tacacs::AUTHEN_SVC_LOGIN,
+            user: "alice".to_string(),
+            port: "tty0".to_string(),
+            remote_address: "host".to_string(),
+            data: "extra".to_string(),
+        };
+        let body = encode_tacacs_authentication_start(&start).unwrap();
+        let expected: Vec<u8> = vec![
+            0x01, 0x01, 0x01, 0x01, 0x05, 0x04, 0x04, 0x05, b'a', b'l', b'i', b'c', b'e', b't',
+            b't', b'y', b'0', b'h', b'o', b's', b't', b'e', b'x', b't', b'r', b'a',
+        ];
+        assert_eq!(body, expected);
+        assert_eq!(parse_tacacs_authentication_start(&body).unwrap(), start);
+    }
+
+    #[test]
+    fn tacacs_authentication_start_round_trip() {
+        let start = TacacsAuthenticationStart {
+            action: tacacs::AUTHEN_ACTION_CHPASS,
+            privilege_level: tacacs::PRIV_LVL_ROOT,
+            authentication_type: tacacs::AUTHEN_TYPE_CHAP,
+            authentication_service: tacacs::AUTHEN_SVC_PPP,
+            user: String::new(),
+            port: "console".to_string(),
+            remote_address: "198.51.100.7".to_string(),
+            data: "challenge".to_string(),
+        };
+        let body = encode_tacacs_authentication_start(&start).unwrap();
+        assert_eq!(parse_tacacs_authentication_start(&body).unwrap(), start);
+    }
+
+    #[test]
+    fn tacacs_authentication_continue_round_trip() {
+        let msg = TacacsAuthenticationContinue {
+            user_msg: "Password: ".to_string(),
+            data: vec![0xff, 0x00, b'p', b'w'],
+            flags: 0,
+        };
+        let body = encode_tacacs_authentication_continue(&msg).unwrap();
+        // Lengths come first, flags after them (RFC 8907 §5.3).
+        assert_eq!(body[0..2], [0x00, 0x0a]);
+        assert_eq!(body[2..4], [0x00, 0x04]);
+        assert_eq!(body[4], 0);
+        assert_eq!(parse_tacacs_authentication_continue(&body).unwrap(), msg);
+        // Flags byte round-trips in position 4.
+        let aborted = TacacsAuthenticationContinue {
+            flags: tacacs::CONTINUE_FLAG_ABORT,
+            ..msg.clone()
+        };
+        let aborted_body = encode_tacacs_authentication_continue(&aborted).unwrap();
+        assert_eq!(aborted_body[4], tacacs::CONTINUE_FLAG_ABORT);
+        assert_eq!(
+            parse_tacacs_authentication_continue(&aborted_body).unwrap(),
+            aborted
+        );
+    }
+
+    #[test]
+    fn tacacs_authentication_reply_round_trip() {
+        let reply = TacacsAuthenticationReply {
+            status: tacacs::AUTHEN_STATUS_GETPASS,
+            flags: tacacs::AUTHEN_FLAG_NOECHO,
+            msg: "enter password".to_string(),
+            data: vec![1, 2, 3],
+        };
+        let body = encode_tacacs_authentication_reply(&reply).unwrap();
+        assert_eq!(parse_tacacs_authentication_reply(&body).unwrap(), reply);
+    }
+
+    #[test]
+    fn tacacs_authorization_round_trip() {
+        let request = TacacsAuthorizationRequest {
+            authentication_method: tacacs::AUTHOR_METH_TACACSPLUS,
+            privilege_level: tacacs::PRIV_LVL_USER,
+            authentication_type: tacacs::AUTHEN_TYPE_ASCII,
+            authentication_service: tacacs::AUTHEN_SVC_LOGIN,
+            user: "shell".to_string(),
+            port: "tty0".to_string(),
+            remote_address: "203.0.113.9".to_string(),
+            arguments: vec![
+                "service=shell".to_string(),
+                "cmd=show running-config".to_string(),
+            ],
+        };
+        let body = encode_tacacs_authorization_request(&request).unwrap();
+        // Fixed part is 4 method bytes + 3 string lengths + arg_cnt + 2 arg lengths.
+        assert_eq!(body[0..8], [0x06, 0x01, 0x01, 0x01, 0x05, 0x04, 0x0b, 0x02]);
+        assert_eq!(body[8..10], [13, 23]);
+        assert_eq!(parse_tacacs_authorization_request(&body).unwrap(), request);
+        let empty = TacacsAuthorizationRequest {
+            arguments: Vec::new(),
+            ..request.clone()
+        };
+        let empty_body = encode_tacacs_authorization_request(&empty).unwrap();
+        assert_eq!(empty_body[7], 0);
+        assert_eq!(
+            parse_tacacs_authorization_request(&empty_body).unwrap(),
+            empty
+        );
+    }
+
+    #[test]
+    fn tacacs_authorization_reply_round_trip() {
+        let reply = TacacsAuthorizationReply {
+            status: tacacs::AUTHOR_STATUS_PASS_ADD,
+            server_msg: "welcome".to_string(),
+            data: vec![1, 2],
+            arguments: vec!["service=shell".to_string(), "priv-lvl=15".to_string()],
+        };
+        let body = encode_tacacs_authorization_reply(&reply).unwrap();
+        // status, arg_cnt, server_msg_len=7, data_len=2, arg lengths, then payloads.
+        assert_eq!(
+            &body[0..6],
+            &[tacacs::AUTHOR_STATUS_PASS_ADD, 0x02, 0, 7, 0, 2]
+        );
+        assert_eq!(&body[6..8], &[13, 11]);
+        assert_eq!(parse_tacacs_authorization_reply(&body).unwrap(), reply);
+        // Empty server_msg/data still round-trips.
+        let empty = TacacsAuthorizationReply {
+            status: tacacs::AUTHOR_STATUS_PASS_REPL,
+            server_msg: String::new(),
+            data: Vec::new(),
+            arguments: vec!["a=bcd".to_string()],
+        };
+        let empty_body = encode_tacacs_authorization_reply(&empty).unwrap();
+        assert_eq!(
+            &empty_body[0..6],
+            &[tacacs::AUTHOR_STATUS_PASS_REPL, 0x01, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            parse_tacacs_authorization_reply(&empty_body).unwrap(),
+            empty
+        );
+    }
+
+    #[test]
+    fn tacacs_authorization_reply_rejects_trailing_bytes() {
+        let reply = TacacsAuthorizationReply {
+            status: tacacs::AUTHOR_STATUS_PASS_REPL,
+            server_msg: "ok".to_string(),
+            data: vec![0xAA, 0xBB, 0xCC],
+            arguments: vec!["a=bcd".to_string()],
+        };
+        let mut body = encode_tacacs_authorization_reply(&reply).unwrap();
+        assert_eq!(parse_tacacs_authorization_reply(&body).unwrap(), reply);
+        body.push(0x00);
+        assert!(parse_tacacs_authorization_reply(&body).is_err());
+    }
+
+    #[test]
+    fn tacacs_accounting_round_trip() {
+        let request = TacacsAccountingRequest {
+            flags: tacacs::ACCT_FLAG_START,
+            authentication_method: tacacs::AUTHOR_METH_TACACSPLUS,
+            privilege_level: tacacs::PRIV_LVL_USER,
+            authentication_type: tacacs::AUTHEN_TYPE_ASCII,
+            authentication_service: tacacs::AUTHEN_SVC_LOGIN,
+            user: "shell".to_string(),
+            port: "tty0".to_string(),
+            remote_address: "203.0.113.9".to_string(),
+            arguments: vec!["task=login".to_string(), "priv-lvl=1".to_string()],
+        };
+        let body = encode_tacacs_accounting_request(&request).unwrap();
+        assert_eq!(
+            body[0..9],
+            [
+                tacacs::ACCT_FLAG_START,
+                tacacs::AUTHOR_METH_TACACSPLUS,
+                0x01,
+                0x01,
+                0x01,
+                0x05,
+                0x04,
+                0x0b,
+                0x02
+            ]
+        );
+        assert_eq!(body[9..11], [10, 10]);
+        assert_eq!(parse_tacacs_accounting_request(&body).unwrap(), request);
+    }
+
+    #[test]
+    fn tacacs_accounting_reply_exact_bytes() {
+        // Layout pins the status byte right after the two lengths (RFC 8907 §7.2).
+        let reply = TacacsAccountingReply {
+            status: tacacs::ACCT_STATUS_SUCCESS,
+            server_msg: "ok".to_string(),
+            data: vec![0xAA, 0xBB],
+        };
+        let body = encode_tacacs_accounting_reply(&reply).unwrap();
+        assert_eq!(
+            body,
+            vec![0x00, 0x02, 0x00, 0x02, 0x01, b'o', b'k', 0xAA, 0xBB]
+        );
+        assert_eq!(parse_tacacs_accounting_reply(&body).unwrap(), reply);
+        // Empty data still carries the status octet.
+        let nodata = TacacsAccountingReply {
+            status: tacacs::ACCT_STATUS_ERROR,
+            server_msg: String::new(),
+            data: Vec::new(),
+        };
+        let nodata_body = encode_tacacs_accounting_reply(&nodata).unwrap();
+        assert_eq!(nodata_body, vec![0x00, 0x00, 0x00, 0x00, 0x02]);
+        assert_eq!(parse_tacacs_accounting_reply(&nodata_body).unwrap(), nodata);
+    }
+
+    #[test]
+    fn tacacs_split_argument_cases() {
+        assert_eq!(
+            split_tacacs_argument("a=b"),
+            Some(("a".to_string(), "b".to_string(), true))
+        );
+        assert_eq!(
+            split_tacacs_argument("a*b"),
+            Some(("a".to_string(), "b".to_string(), false))
+        );
+        assert_eq!(
+            split_tacacs_argument("a="),
+            Some(("a".to_string(), String::new(), true))
+        );
+        assert_eq!(
+            split_tacacs_argument("a*b=c"),
+            Some(("a".to_string(), "b=c".to_string(), false))
+        );
+        assert_eq!(
+            split_tacacs_argument("a=b*c"),
+            Some(("a".to_string(), "b*c".to_string(), true))
+        );
+        assert_eq!(split_tacacs_argument("noseparator"), None);
+        assert_eq!(split_tacacs_argument("=x"), None);
+        assert_eq!(split_tacacs_argument(""), None);
+    }
+
+    #[test]
+    fn tacacs_strings_decode_lossy_but_data_stays_bytes() {
+        // Non-UTF8 user bytes decode with replacement, without an error.
+        let mut body = vec![0x01, 0x01, 0x01, 0x01, 0x02, 0x00, 0x00, 0x00, 0xff, b'a'];
+        let parsed = parse_tacacs_authentication_start(&body).unwrap();
+        assert_eq!(parsed.user, "\u{fffd}a");
+        // Password-bearing continue data keeps its raw bytes.
+        let mut cont = vec![0x00, 0x00, 0x00, 0x02, 0x00, 0xff, 0xfe];
+        let parsed_cont = parse_tacacs_authentication_continue(&cont).unwrap();
+        assert_eq!(parsed_cont.data, vec![0xff, 0xfe]);
+        body.push(0x00);
+        assert!(parse_tacacs_authentication_start(&body).is_err());
+        cont.push(0x00);
+        assert!(parse_tacacs_authentication_continue(&cont).is_err());
+    }
+
+    #[test]
+    fn tacacs_rejects_truncated_and_malformed_bodies() {
+        assert!(parse_tacacs_authentication_start(&[]).is_err());
+        assert!(parse_tacacs_authentication_start(&[1, 2, 3]).is_err());
+        // Declared user length exceeds the body.
+        assert!(parse_tacacs_authentication_start(&[1, 1, 1, 1, 5, 0, 0, 0, b'a', b'b']).is_err());
+        // Trailing bytes after the declared strings.
+        let mut start = encode_tacacs_authentication_start(&TacacsAuthenticationStart {
+            action: 1,
+            privilege_level: 1,
+            authentication_type: 1,
+            authentication_service: 1,
+            user: "s".to_string(),
+            port: String::new(),
+            remote_address: String::new(),
+            data: String::new(),
+        })
+        .unwrap();
+        start.push(0x00);
+        assert!(parse_tacacs_authentication_start(&start).is_err());
+
+        assert!(parse_tacacs_authentication_continue(&[]).is_err());
+        assert!(parse_tacacs_authentication_continue(&[0, 1, 0, 0]).is_err());
+        assert!(parse_tacacs_authentication_continue(&[0, 5, 0, 0, 0, b'a']).is_err());
+
+        assert!(parse_tacacs_authentication_reply(&[]).is_err());
+        assert!(parse_tacacs_authentication_reply(&[1, 0, 0, 2, 0, 0, b'a']).is_err());
+
+        assert!(parse_tacacs_authorization_request(&[]).is_err());
+        // arg_cnt says 2 but only one length octet follows.
+        assert!(parse_tacacs_authorization_request(&[6, 1, 1, 1, 0, 0, 0, 2, 3]).is_err());
+        // Declared argument bytes are missing.
+        assert!(parse_tacacs_authorization_request(&[6, 1, 1, 1, 0, 0, 0, 1, 9, b'a']).is_err());
+
+        assert!(parse_tacacs_authorization_reply(&[]).is_err());
+        assert!(parse_tacacs_authorization_reply(&[1, 1, 0, 0, 0, 0, 3]).is_err());
+
+        assert!(parse_tacacs_accounting_request(&[]).is_err());
+        assert!(parse_tacacs_accounting_request(&[2, 6, 1, 1, 1, 9, 0, 0, 0]).is_err());
+
+        assert!(parse_tacacs_accounting_reply(&[]).is_err());
+        assert!(parse_tacacs_accounting_reply(&[0, 0, 0, 0]).is_err());
+
+        // Encoders reject strings that do not fit their length fields.
+        let too_long = "x".repeat(256);
+        assert!(
+            encode_tacacs_authentication_start(&TacacsAuthenticationStart {
+                action: 1,
+                privilege_level: 1,
+                authentication_type: 1,
+                authentication_service: 1,
+                user: too_long.clone(),
+                port: String::new(),
+                remote_address: String::new(),
+                data: String::new(),
+            })
+            .is_err()
+        );
+        assert!(
+            encode_tacacs_authorization_request(&TacacsAuthorizationRequest {
+                authentication_method: 6,
+                privilege_level: 1,
+                authentication_type: 1,
+                authentication_service: 1,
+                user: String::new(),
+                port: String::new(),
+                remote_address: String::new(),
+                arguments: vec![too_long.clone()],
+            })
+            .is_err()
+        );
+        assert!(
+            encode_tacacs_accounting_request(&TacacsAccountingRequest {
+                flags: 2,
+                authentication_method: 6,
+                privilege_level: 1,
+                authentication_type: 1,
+                authentication_service: 1,
+                user: String::new(),
+                port: String::new(),
+                remote_address: String::new(),
+                arguments: vec![too_long],
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
     fn tacacs_obfuscation_round_trip() {
-        let body = b"hello world";
+        let body: Vec<u8> = (0u8..48).collect();
         let key = b"secret";
-        let obfuscated = tacacs_obfuscate_body(body, key, 1, 0xc1, 1).unwrap();
+        let obfuscated = tacacs_obfuscate_body(&body, key, 1, 0xc1, 1).unwrap();
+        assert_ne!(obfuscated, body);
         let deobfuscated = tacacs_deobfuscate_body(&obfuscated, key, 1, 0xc1, 1).unwrap();
         assert_eq!(deobfuscated, body);
+    }
+
+    #[test]
+    fn tacacs_obfuscation_known_answer() {
+        // 40-byte body spans three 16-byte pad blocks, so this exercises
+        // the §4.4 chaining. Pads are hand-computed with one-shot MD5
+        // digests, independent of the chaining loop under test.
+        let key = b"shared-secret";
+        let session_id = 0x01020304u32;
+        let version = 0xc1u8;
+        let sequence_number = 0x03u8;
+        let body: Vec<u8> = (0u8..40).collect();
+        let mut prefix = Vec::new();
+        prefix.extend_from_slice(&session_id.to_be_bytes());
+        prefix.extend_from_slice(key);
+        prefix.push(version);
+        prefix.push(sequence_number);
+        let pad1 = Md5::digest(&prefix);
+        let mut second = prefix.clone();
+        second.extend_from_slice(&pad1);
+        let pad2 = Md5::digest(&second);
+        let mut third = prefix.clone();
+        third.extend_from_slice(&pad2);
+        let pad3 = Md5::digest(&third);
+        let mut pad = Vec::new();
+        pad.extend_from_slice(&pad1);
+        pad.extend_from_slice(&pad2);
+        pad.extend_from_slice(&pad3);
+        pad.truncate(body.len());
+        let expected: Vec<u8> = body.iter().zip(pad.iter()).map(|(a, b)| a ^ b).collect();
+        assert_eq!(
+            tacacs_obfuscate_body(&body, key, session_id, version, sequence_number).unwrap(),
+            expected
+        );
+        // The old chaining (MD5 over the previous pad alone) must differ,
+        // proving this test catches that ordering bug.
+        let buggy_pad2 = Md5::digest(pad1);
+        assert_ne!(pad2.as_slice(), buggy_pad2.as_slice());
+    }
+
+    #[test]
+    fn tacacs_reply_header_echoes_request() {
+        let request = TacacsHeader {
+            version: 0xc1,
+            tacacs_type: TacacsType::Authentication,
+            sequence_number: 1,
+            flags: tacacs::FLAG_SINGLE_CONNECT,
+            session_id: 42,
+            length: 10,
+        };
+        let reply = tacacs_reply_header(&request, 20);
+        assert_eq!(reply.version, 0xc1);
+        assert_eq!(reply.tacacs_type, TacacsType::Authentication);
+        assert_eq!(reply.sequence_number, 2);
+        assert_eq!(reply.flags, tacacs::FLAG_SINGLE_CONNECT);
+        assert_eq!(reply.session_id, 42);
+        assert_eq!(reply.length, 20);
+        let wrapping = TacacsHeader {
+            sequence_number: 0xff,
+            ..request
+        };
+        assert_eq!(tacacs_reply_header(&wrapping, 0).sequence_number, 0x00);
+        // The ASCII minor version echoes too.
+        let ascii = TacacsHeader {
+            version: 0xc0,
+            ..request
+        };
+        assert_eq!(tacacs_reply_header(&ascii, 5).version, 0xc0);
     }
 
     #[test]

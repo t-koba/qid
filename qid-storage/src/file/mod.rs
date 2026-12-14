@@ -577,17 +577,22 @@ fn ambiguous_stage_owner_message(stage_dir: &std::path::Path) -> String {
 ///   published ONLY after one bounded enumeration of the sidecar container
 ///   on this legacy-migration path only (not steady state). The enumeration
 ///   streams `read_dir` without collecting all entries (seq946: at most 65
-///   examined, at most 64 pattern temps collected). Empty reclaims an
-///   interrupted `mkdir` where the container was published but the inner
-///   marker was not (destroys no bytes) and proceeds to temp publication.
-///   Only `owner.tmp-<64 hex>` pattern entries are ever removed, and only
-///   after the enumeration passes fully. Any non-pattern entry (a fixed
+///   examined, at most 64 own-residue temps collected; seq948: pattern alone
+///   is not provenance). Empty (or all-foreign) reclaims an interrupted
+///   `mkdir` where the container was published but the inner marker was not
+///   (destroys no bytes) and proceeds to temp publication. Only pattern
+///   entries passing `sidecar_pattern_temp_is_own_residue` (regular
+///   single-link file with exact-or-prefix marker bytes) are ever removed,
+///   and only after the enumeration passes fully; foreign pattern data is
+///   preserved byte-identical and ignored. Any non-pattern entry (a fixed
 ///   `owner.tmp` file of any content (seq945: indistinguishable from a peer
 ///   directory's file), predecessor/peer data, subdirs, symlinks, or an
-///   `owner` entry that raced in), an oversized container (a 66th entry, or
-///   more than 64 pattern temps), a `read_dir`/entry error, or a temp-removal
-///   failure fails closed with the directory and its contents untouched
-///   (pattern temps collected so far are not deleted on failure paths),
+///   `owner` entry that raced in), an oversized container (a 66th examined
+///   entry, or more than 64 own-residue temps), a `read_dir`/iterator error,
+///   or a temp-removal failure fails closed with the directory and its
+///   non-own contents untouched (own-residue temps collected so far are not
+///   deleted on failure paths; per-entry metadata/read failures on pattern
+///   entries are foreign-ignore, not fail-closed),
 ///   without staging `current.tmp`.
 /// - Inner publication is always atomic temp+rename with unpredictable
 ///   attempt names: `File::create_new` an `owner.tmp-<fresh 64-hex>` temp
@@ -614,10 +619,13 @@ fn ambiguous_stage_owner_message(stage_dir: &std::path::Path) -> String {
 /// atomic rename of a fully-written-and-synced temp, so a crash can never
 /// leave a partial inner marker: any partial/empty inner file is foreign by
 /// construction and fails closed. A crash-interrupted inner publication
-/// instead strands only `owner.tmp-<hex>` attempt temps, which the next save
-/// on this publish path removes (after the bounded enumeration passes fully)
-/// and replaces with a fresh publication; oversized or foreign container
-/// states fail closed byte-identical, leaving residue for the operator. Any
+/// instead strands only `owner.tmp-<hex>` attempt temps (exact-or-prefix
+/// marker bytes in regular single-link files), which the next save on this
+/// publish path removes (after the bounded enumeration passes fully) and
+/// replaces with a fresh publication; oversized or foreign-container states
+/// fail closed byte-identical, leaving residue for the operator, while
+/// foreign pattern data is ignored and left byte-identical alongside the
+/// fresh inner. Any
 /// `current.tmp` staged by this writer is preceded by a valid inner marker
 /// or a versioned `owner`. The sidecar container plus its inner marker file
 /// is long-lived authorization metadata for the stage-dir lifecycle, not
@@ -629,9 +637,11 @@ fn ambiguous_stage_owner_message(stage_dir: &std::path::Path) -> String {
 /// content, and any other foreign files are unowned predecessor/peer data:
 /// never deleted, rewritten, enumerated for deletion, or otherwise touched
 /// here. The only temps this protocol owns are `<sidecar>/owner.tmp-<64 hex>`
-/// pattern entries, and the single bounded `read_dir` enumeration above
-/// touches only the sidecar container on the legacy-migration publish path
-/// (when the inner marker is absent), never the stage directory.
+/// pattern entries that also pass `sidecar_pattern_temp_is_own_residue`
+/// (regular single-link, exact-or-prefix marker bytes), and the single
+/// bounded `read_dir` enumeration above touches only the sidecar container on
+/// the legacy-migration publish path (when the inner marker is absent), never
+/// the stage directory.
 /// Check the inner marker file inside a sidecar container.
 ///
 /// Returns `Ok(true)` when the inner file exists as a regular file
@@ -713,11 +723,18 @@ fn stage_sidecar_inner_is_valid(
 ///
 /// Temps take the form `owner.tmp-<64 lowercase hex>` where the suffix is a
 /// fresh unpredictable value per publish attempt (see
-/// `stage_sidecar_attempt_suffix_hex`). Unpredictability is provenance
-/// (seq945): a deterministic `owner.tmp` name is indistinguishable from a
-/// peer directory's sole empty/prefix file, so a fixed name can never be
-/// reclaimed or promoted. With unpredictable names, an innocent peer cannot
-/// match a fresh suffix, so an entry matching the pattern is our own residue
+/// `stage_sidecar_attempt_suffix_hex`). Unpredictability is necessary but not
+/// sufficient (seq945, seq948): a deterministic `owner.tmp` name is
+/// indistinguishable from a peer directory's sole empty/prefix file, so a
+/// fixed name can never be reclaimed or promoted, and even a
+/// pattern-matching name alone proves nothing because an innocent
+/// predecessor/peer can pre-create a same-pattern file with foreign bytes.
+/// Provenance is the content this writer exclusively writes (exact versioned
+/// marker or a strict prefix left by an interrupted write) in a regular
+/// single-link file (see `sidecar_pattern_temp_is_own_residue`); anything
+/// else pattern-named is foreign, preserved byte-identical and ignored.
+/// Threat model is innocent predecessor/peer data (seq880 magic-bytes
+/// standard), not adversarial local forgers.
 /// from an interrupted publish.
 fn stage_owner_sidecar_attempt_temp_prefix() -> &'static str {
     "owner.tmp-"
@@ -729,7 +746,9 @@ fn stage_owner_sidecar_attempt_temp_prefix() -> &'static str {
 /// Portable on purpose: convert via `to_str` (`None` for non-UTF8 names is
 /// not the pattern) and then check prefix, length and charset. Non-UTF8
 /// names never match, so they fail closed as peer data instead of being
-/// classified. No lossy conversion is used for classification.
+/// classified. No lossy conversion is used for classification. A name match
+/// is only a screen, never provenance: pattern entries are further
+/// classified by `sidecar_pattern_temp_is_own_residue`.
 fn is_sidecar_attempt_temp_name(name: &std::ffi::OsStr) -> bool {
     const HEX_SUFFIX_LEN: usize = 64;
     let Some(text) = name.to_str() else {
@@ -742,6 +761,65 @@ fn is_sidecar_attempt_temp_name(name: &std::ffi::OsStr) -> bool {
         && suffix
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether a pattern-named entry is our own residue eligible for removal.
+///
+/// The pattern is necessary, not sufficient (seq948): a pre-existing foreign
+/// file can carry a matching name, so provenance is the content this writer
+/// exclusively writes plus the file kind, not the name.
+///
+/// All must hold: `symlink_metadata` succeeds with `file_type().is_file()`
+/// (regular file; symlink/dir/other is foreign, never followed); on unix
+/// metadata `nlink == 1` (other platforms skip this check); a bounded read
+/// (`take(marker_len + 1)`) yields exactly the full versioned marker or a
+/// strict prefix of it (empty qualifies).
+///
+/// Longer-than-marker, padded, garbage, unreadable, non-regular, nlink > 1,
+/// or metadata error is foreign pattern data: preserved byte-identical and
+/// ignored (it does not block publication). Threat model is innocent
+/// predecessor/peer data (seq880 magic-bytes standard), not adversarial
+/// local forgers.
+fn sidecar_pattern_temp_is_own_residue(
+    temp_path: &std::path::Path,
+    versioned_marker: &[u8],
+) -> bool {
+    let meta = match std::fs::symlink_metadata(temp_path) {
+        Ok(meta) => meta,
+        Err(_) => return false,
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.nlink() != 1 {
+            return false;
+        }
+    }
+    let bound = versioned_marker.len() + 1;
+    let bytes = match std::fs::File::open(temp_path) {
+        Ok(mut file) => {
+            use std::io::Read as _;
+            let mut buf = Vec::with_capacity(bound);
+            match std::io::Read::by_ref(&mut file)
+                .take(bound as u64)
+                .read_to_end(&mut buf)
+            {
+                Ok(_) => buf,
+                Err(_) => return false,
+            }
+        }
+        Err(_) => return false,
+    };
+    if bytes.len() > versioned_marker.len() {
+        return false;
+    }
+    if bytes == versioned_marker {
+        return true;
+    }
+    bytes.len() < versioned_marker.len() && versioned_marker.starts_with(&bytes)
 }
 
 /// Per-attempt temp suffix entropy (seq945).
@@ -849,18 +927,24 @@ fn publish_fresh_inner_via_temp(
 /// 2. For a pre-existing container, enumerate its entries ONCE (this publish
 ///    path only, never steady state) with a hard bound (seq946): entries are
 ///    streamed from `read_dir` without ever collecting them all, at most 65
-///    entry names are examined, and only `owner.tmp-<64 hex>` pattern-temp
-///    paths (at most 64) are collected. The inner marker is already
-///    established absent, so an `owner` entry here either raced in after the
-///    validity check or was missed underfoot: either way it fails closed as
-///    a non-pattern entry. Empty proceeds to fresh temp publication. A 66th
-///    entry, a 65th pattern temp, any non-pattern entry (a fixed `owner.tmp`
-///    of any content, peer files, subdirs, symlinks), a `read_dir` error, or
-///    an entry error underfoot all fail closed touching nothing (pattern
-///    temps collected so far are NOT deleted on these failure paths).
-/// 3. After the enumeration passes fully, remove the collected pattern temps
-///    (a removal failure fails closed; already-removed pattern temps stay
-///    removed: they matched our pattern), then fresh-publish.
+///    entries are examined. Each entry is classified: a non-pattern entry
+///    (a fixed `owner.tmp` of any content, peer files, subdirs, symlinks, or
+///    an `owner` entry that raced in after the validity check or was missed
+///    underfoot) fails closed touching nothing (own residue collected so far
+///    is NOT deleted on failure paths); a pattern entry (`owner.tmp-<64 hex>`)
+///    is screened by `sidecar_pattern_temp_is_own_residue` and only own
+///    residue (at most 64 paths) is collected, while foreign pattern data is
+///    preserved byte-identical and ignored (it does not block publication).
+///    Empty (or all-foreign) proceeds to fresh temp publication. A 66th
+///    examined entry, a 65th own-residue temp, any non-pattern entry, a
+///    `read_dir` open failure, or a `read_dir` iterator error all fail closed
+///    touching nothing. A per-entry `symlink_metadata`/read failure on a
+///    pattern entry (e.g. vanished underfoot) is foreign-ignore, not
+///    fail-closed; only iterator-level errors fail closed.
+/// 3. After the enumeration passes fully, remove the collected own-residue
+///    temps (`remove_file`; a removal failure fails closed ambiguous;
+///    already-removed own temps stay removed -- they met the full predicate),
+///    then fresh-publish.
 /// 4. Fresh temp publication with unpredictable attempt names (see
 ///    `publish_fresh_inner_via_temp`).
 ///
@@ -914,10 +998,13 @@ fn publish_stage_sidecar_inner(
 /// published via the atomic temp+rename protocol after one bounded
 /// enumeration of the sidecar container on this legacy-migration path only.
 /// The enumeration streams `read_dir` without ever collecting all entries
-/// (seq946: at most 65 examined, at most 64 pattern temps collected); only
-/// `owner.tmp-<64 hex>` pattern entries are ever removed, and only after the
-/// enumeration passes fully. Any other container state fails closed with the
-/// directory and its contents untouched.
+/// (seq946: at most 65 examined, at most 64 own-residue temps collected);
+/// only pattern entries passing `sidecar_pattern_temp_is_own_residue` are
+/// ever removed, and only after the enumeration passes fully. Foreign pattern
+/// data is preserved byte-identical and ignored. Any other container state
+/// (non-pattern entry, oversized, iterator error, removal failure) fails
+/// closed with the directory and its non-own contents untouched (own temps
+/// already removed stay removed: they met the full predicate).
 fn ensure_sidecar_inner_in_existing_dir(
     sidecar_path: &std::path::Path,
     expected_owner: &std::ffi::OsStr,
@@ -934,19 +1021,26 @@ fn ensure_sidecar_inner_in_existing_dir(
         Ok(false) => {}
     }
     // Bounded enumeration: stream entries, never `collect` them all (seq946
-    // unbounded allocation on a peer directory). At most 65 entry names are
-    // examined; only pattern-temp paths (at most 64) are collected.
+    // unbounded allocation on a peer directory). At most 65 entries are
+    // examined; only own-residue temps (at most 64) are collected. Pattern
+    // alone is not provenance (seq948): each pattern entry is classified by
+    // `sidecar_pattern_temp_is_own_residue`; foreign pattern data is
+    // preserved byte-identical and ignored.
     const MAX_EXAMINED_ENTRIES: usize = 65;
-    const MAX_PATTERN_TEMPS: usize = 64;
-    let mut pattern_temps: Vec<std::path::PathBuf> = Vec::new();
+    const MAX_OWN_RESIDUE_TEMPS: usize = 64;
+    let versioned = stage_owner_marker_content(expected_owner).into_bytes();
+    let mut own_temps: Vec<std::path::PathBuf> = Vec::new();
     let mut examined: usize = 0;
     let entries = match std::fs::read_dir(sidecar_path) {
         Ok(entries) => entries,
+        // Cannot enumerate reliably: fail closed touching nothing.
         Err(_) => return Err(ambiguous_stage_owner_err(stage_dir)),
     };
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
+            // Iterator-level error: cannot enumerate reliably, fail closed
+            // touching nothing (including own residue collected so far).
             Err(_) => return Err(ambiguous_stage_owner_err(stage_dir)),
         };
         examined += 1;
@@ -961,21 +1055,29 @@ fn ensure_sidecar_inner_in_existing_dir(
             // indistinguishable from a peer directory's file), peer/user
             // data, a subdir, a symlink, or an `owner` entry that raced in
             // after the validity check. Fail closed touching nothing,
-            // including the pattern temps collected so far.
+            // including the own residue collected so far.
             return Err(ambiguous_stage_owner_err(stage_dir));
         }
-        if pattern_temps.len() >= MAX_PATTERN_TEMPS {
-            // More than 64 pattern temps: refuse rather than reclaim an
+        // Pattern entry: classify by content/kind, not by name alone. Foreign
+        // pattern data (foreign/garbage/padded/longer content, non-regular,
+        // nlink > 1, unreadable, or a per-entry metadata error such as a file
+        // that vanished underfoot) is preserved byte-identical and ignored:
+        // it neither blocks publication nor is collected for removal.
+        if !sidecar_pattern_temp_is_own_residue(&entry.path(), &versioned) {
+            continue;
+        }
+        if own_temps.len() >= MAX_OWN_RESIDUE_TEMPS {
+            // More than 64 own-residue temps: refuse rather than reclaim an
             // unbounded residue set.
             return Err(ambiguous_stage_owner_err(stage_dir));
         }
-        pattern_temps.push(entry.path());
+        own_temps.push(entry.path());
     }
-    // Enumeration passed fully: every entry is our pattern, within bound.
-    // Remove our residue, then publish fresh. A removal failure fails closed
-    // (temps already removed stay removed: they matched our pattern, and the
-    // residue lifecycle ends at the next publish).
-    for temp_path in &pattern_temps {
+    // Enumeration passed fully: every non-foreign entry is own residue, within
+    // bound. Remove our residue, then publish fresh. A removal failure fails
+    // closed ambiguous (temps already removed stay removed: they met the full
+    // predicate, and the residue lifecycle ends at the next publish).
+    for temp_path in &own_temps {
         if std::fs::remove_file(temp_path).is_err() {
             return Err(ambiguous_stage_owner_err(stage_dir));
         }

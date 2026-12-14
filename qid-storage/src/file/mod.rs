@@ -789,11 +789,16 @@ fn stage_sidecar_attempt_suffix(name: &std::ffi::OsStr) -> Option<String> {
 ///
 /// Ownership of attempt temps is established here, not in their content:
 /// before creating each `owner.tmp-<64 hex>` attempt temp, the publisher
-/// appends the temp's suffix plus `'\n'` to this file in one write and
-/// syncs it (see `journal_stage_sidecar_attempt`). Only pattern entries
-/// whose suffix is recorded here are ever removed (see
-/// `ensure_sidecar_inner_in_existing_dir`). The journal is append-only; it
-/// is never deleted, rewritten, or consulted by recovery.
+/// repairs any torn tail, appends the temp's suffix plus `'\n'` in one
+/// write and syncs it (see `journal_stage_sidecar_attempt`). Only pattern
+/// entries whose suffix is recorded here are ever removed (see
+/// `ensure_sidecar_inner_in_existing_dir`). The journal is never consulted
+/// by recovery. Lifecycle invariant (seq957): every ensure-dir pass
+/// truncates the journal to zero after enumeration+retirement passes and
+/// before journaling the new attempt, and appends happen nowhere else, so
+/// journal content is always at most one complete record (plus a torn tail
+/// under 65 bytes) after any sequence of writer crashes; the 128 KiB read
+/// cap therefore only ever rejects foreign/oversized journals.
 fn stage_owner_sidecar_journal_name() -> &'static str {
     "attempts"
 }
@@ -842,6 +847,22 @@ fn parse_stage_sidecar_journal_bytes(
         }
     }
     Ok(suffixes)
+}
+
+/// Length of the complete-line prefix of journal bytes: bytes up to and
+/// including the final `'\n'`, or 0 when there is no `'\n'`. Empty or
+/// newline-terminated content is already complete, so the result is the full
+/// length. Used by the journal append repair (seq955): a crash mid-append
+/// leaves an unterminated torn tail whose temp was never created, so the
+/// next append first truncates to this length before writing its record.
+fn stage_sidecar_journal_complete_len(bytes: &[u8]) -> u64 {
+    if bytes.is_empty() || bytes[bytes.len() - 1] == b'\n' {
+        return bytes.len() as u64;
+    }
+    match bytes.iter().rposition(|byte| *byte == b'\n') {
+        Some(index) => (index + 1) as u64,
+        None => 0,
+    }
 }
 
 /// Read the attempt journal into the set of journaled attempt suffixes.
@@ -955,16 +976,23 @@ fn stage_sidecar_journal_suffixes(
 /// Append one attempt suffix to the journal, establishing ownership BEFORE
 /// the temp is created. The caller must not create the temp when this fails.
 ///
-/// The suffix plus `'\n'` is written in ONE `write_all`, then the file is
-/// synced and the container dir is synced, so a synced journal line means
-/// its temp may exist. Any error fails closed with the ambiguous-owner
-/// error.
+/// The append first repairs a torn tail (seq955): the existing content is
+/// read bounded (`STAGE_SIDECAR_JOURNAL_READ_CAP + 1`, over-cap fails
+/// closed as today) and the file is truncated to the end of the last
+/// complete line before the new record is written at that offset and synced.
+/// A crash mid-append leaves an unterminated tail; concatenating the next
+/// record onto it would create a malformed over-long line that wedges the
+/// NEXT pass, so the repair must happen before every append. The suffix plus
+/// `'\n'` is then written in ONE `write_all`, the file is synced and the
+/// container dir is synced, so a synced journal line means its temp may
+/// exist. Any error fails closed with the ambiguous-owner error.
 ///
-/// Unix opens `attempts` with `O_APPEND | O_CREAT | O_WRONLY | O_NOFOLLOW |
-/// O_CLOEXEC` relative to the pinned container dirfd: an existing symlink
+/// Unix opens `attempts` with `O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC`
+/// relative to the pinned container dirfd (read+write so the current
+/// content/length can be repaired, not append-only): an existing symlink
 /// journal fails closed (never followed). Other platforms check with
 /// `symlink_metadata` that an existing occupant (if any) is a regular file
-/// before opening append+create (best effort; unix never follows).
+/// before opening read+write+create (best effort; unix never follows).
 #[cfg(unix)]
 fn journal_stage_sidecar_attempt(
     sidecar_path: &std::path::Path,
@@ -972,6 +1000,7 @@ fn journal_stage_sidecar_attempt(
     stage_dir: &std::path::Path,
 ) -> std::io::Result<()> {
     use rustix::fs::{Mode, OFlags};
+    use std::io::{Read as _, Seek as _, Write as _};
     let sidecar_fd: rustix::fd::OwnedFd = match rustix::fs::open(
         sidecar_path,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -983,15 +1012,35 @@ fn journal_stage_sidecar_attempt(
     let journal_fd: rustix::fd::OwnedFd = match rustix::fs::openat(
         &sidecar_fd,
         "attempts",
-        OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH,
     ) {
         Ok(fd) => fd,
         Err(_) => return Err(ambiguous_stage_owner_err(stage_dir)),
     };
     {
-        use std::io::Write as _;
         let mut journal: std::fs::File = journal_fd.into();
+        let mut bytes = Vec::new();
+        if std::io::Read::by_ref(&mut journal)
+            .take(STAGE_SIDECAR_JOURNAL_READ_CAP + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return Err(ambiguous_stage_owner_err(stage_dir));
+        }
+        if bytes.len() as u64 > STAGE_SIDECAR_JOURNAL_READ_CAP {
+            return Err(ambiguous_stage_owner_err(stage_dir));
+        }
+        let complete_len = stage_sidecar_journal_complete_len(&bytes);
+        if journal.set_len(complete_len).is_err() {
+            return Err(ambiguous_stage_owner_err(stage_dir));
+        }
+        if journal
+            .seek(std::io::SeekFrom::Start(complete_len))
+            .is_err()
+        {
+            return Err(ambiguous_stage_owner_err(stage_dir));
+        }
         if journal
             .write_all(format!("{suffix_hex}\n").as_bytes())
             .is_err()
@@ -1011,17 +1060,26 @@ fn journal_stage_sidecar_attempt(
 /// Append one attempt suffix to the journal, establishing ownership BEFORE
 /// the temp is created. The caller must not create the temp when this fails.
 ///
-/// The suffix plus `'\n'` is written in ONE `write_all`, then the file is
-/// synced and the container dir is synced, so a synced journal line means
-/// its temp may exist. Any error fails closed with the ambiguous-owner
-/// error.
+/// The append first repairs a torn tail (seq955): the existing content is
+/// read bounded (`STAGE_SIDECAR_JOURNAL_READ_CAP + 1`, over-cap fails
+/// closed as today) and the file is truncated to the end of the last
+/// complete line before the new record is written at that offset and synced.
+/// A crash mid-append leaves an unterminated tail; concatenating the next
+/// record onto it would create a malformed over-long line that wedges the
+/// NEXT pass, so the repair must happen before every append. The suffix plus
+/// `'\n'` is then written in ONE `write_all` and the file is synced, so a
+/// synced journal line means its temp may exist. The container dir sync is
+/// best-effort via `sync_sidecar_dir_best_effort` (seq956: Windows cannot
+/// open a directory with `File::open(path).sync_all()`). The journal FILE
+/// `sync_all` stays mandatory on all platforms. Any other error fails closed
+/// with the ambiguous-owner error.
 #[cfg(not(unix))]
 fn journal_stage_sidecar_attempt(
     sidecar_path: &std::path::Path,
     suffix_hex: &str,
     stage_dir: &std::path::Path,
 ) -> std::io::Result<()> {
-    use std::io::Write as _;
+    use std::io::{Read as _, Seek as _, Write as _};
     let journal_path = sidecar_path.join(stage_owner_sidecar_journal_name());
     match std::fs::symlink_metadata(&journal_path) {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -1032,14 +1090,35 @@ fn journal_stage_sidecar_attempt(
         Ok(_) => {}
     }
     let mut journal = match std::fs::OpenOptions::new()
+        .read(true)
         .write(true)
-        .append(true)
         .create(true)
         .open(&journal_path)
     {
         Ok(journal) => journal,
         Err(_) => return Err(ambiguous_stage_owner_err(stage_dir)),
     };
+    let mut bytes = Vec::new();
+    if std::io::Read::by_ref(&mut journal)
+        .take(STAGE_SIDECAR_JOURNAL_READ_CAP + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Err(ambiguous_stage_owner_err(stage_dir));
+    }
+    if bytes.len() as u64 > STAGE_SIDECAR_JOURNAL_READ_CAP {
+        return Err(ambiguous_stage_owner_err(stage_dir));
+    }
+    let complete_len = stage_sidecar_journal_complete_len(&bytes);
+    if journal.set_len(complete_len).is_err() {
+        return Err(ambiguous_stage_owner_err(stage_dir));
+    }
+    if journal
+        .seek(std::io::SeekFrom::Start(complete_len))
+        .is_err()
+    {
+        return Err(ambiguous_stage_owner_err(stage_dir));
+    }
     if journal
         .write_all(format!("{suffix_hex}\n").as_bytes())
         .is_err()
@@ -1049,14 +1128,121 @@ fn journal_stage_sidecar_attempt(
     if journal.sync_all().is_err() {
         return Err(ambiguous_stage_owner_err(stage_dir));
     }
-    match std::fs::File::open(sidecar_path) {
-        Ok(dir) => {
-            if dir.sync_all().is_err() {
-                return Err(ambiguous_stage_owner_err(stage_dir));
-            }
-        }
+    drop(journal);
+    sync_sidecar_dir_best_effort(sidecar_path);
+    Ok(())
+}
+
+/// Truncate the attempt journal to zero after enumeration+retirement passed
+/// and before journaling the new attempt (seq957 journal end-of-life).
+///
+/// Truncation happens only after the bounded enumeration passed fully and
+/// the collected own-residue temps were removed, so no present temp still
+/// needs its record: retired temps are gone, and non-retired journaled
+/// entries (for example symlink-swapped temps that became
+/// foreign-preserved) need no record either. A crash during or after the
+/// truncate leaves an empty or pre-truncate journal, both of which parse,
+/// and no temp is created until the new record is appended+synced. Every
+/// ensure-dir pass therefore truncates before it appends exactly one record,
+/// and appends happen nowhere else, so journal content is always at most one
+/// complete record (plus a torn tail under 65 bytes) after any sequence of
+/// writer crashes; the 128 KiB read cap therefore only ever rejects
+/// foreign/oversized journals.
+///
+/// Unix pins the container dirfd and addresses `attempts` relative to it
+/// with `NOFOLLOW`; an absent journal is a vacuous success. The file
+/// `sync_all` and the container dir `fsync` are mandatory. The non-unix
+/// branch keeps the same `symlink_metadata` regular-file gate, the file
+/// `sync_all` stays mandatory, and the container dir sync is best-effort
+/// (seq956).
+#[cfg(unix)]
+fn truncate_stage_sidecar_journal(
+    sidecar_path: &std::path::Path,
+    stage_dir: &std::path::Path,
+) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+    let sidecar_fd: rustix::fd::OwnedFd = match rustix::fs::open(
+        sidecar_path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
         Err(_) => return Err(ambiguous_stage_owner_err(stage_dir)),
+    };
+    match rustix::fs::statat(&sidecar_fd, "attempts", AtFlags::SYMLINK_NOFOLLOW) {
+        Err(e) if e == Errno::NOENT => return Ok(()),
+        Err(_) => return Err(ambiguous_stage_owner_err(stage_dir)),
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile => {
+            return Err(ambiguous_stage_owner_err(stage_dir));
+        }
+        Ok(_) => {}
     }
+    let journal_fd: rustix::fd::OwnedFd = match rustix::fs::openat(
+        &sidecar_fd,
+        "attempts",
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Err(e) if e == Errno::NOENT => return Ok(()),
+        Err(_) => return Err(ambiguous_stage_owner_err(stage_dir)),
+        Ok(fd) => fd,
+    };
+    {
+        let journal: std::fs::File = journal_fd.into();
+        if journal.set_len(0).is_err() {
+            return Err(ambiguous_stage_owner_err(stage_dir));
+        }
+        if journal.sync_all().is_err() {
+            return Err(ambiguous_stage_owner_err(stage_dir));
+        }
+    }
+    if rustix::fs::fsync(&sidecar_fd).is_err() {
+        return Err(ambiguous_stage_owner_err(stage_dir));
+    }
+    Ok(())
+}
+
+/// Truncate the attempt journal to zero after enumeration+retirement passed
+/// and before journaling the new attempt (seq957 journal end-of-life).
+///
+/// See the unix branch for the crash-safety contract. The existing occupant
+/// (if any) must be a regular file (`symlink_metadata`, never followed);
+/// absent is a vacuous success. The file `sync_all` stays mandatory; the
+/// container dir sync is best-effort via `sync_sidecar_dir_best_effort`
+/// (seq956: Windows cannot open a directory with
+/// `File::open(path).sync_all()`).
+#[cfg(not(unix))]
+fn truncate_stage_sidecar_journal(
+    sidecar_path: &std::path::Path,
+    stage_dir: &std::path::Path,
+) -> std::io::Result<()> {
+    let journal_path = sidecar_path.join(stage_owner_sidecar_journal_name());
+    match std::fs::symlink_metadata(&journal_path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(ambiguous_stage_owner_err(stage_dir)),
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(ambiguous_stage_owner_err(stage_dir));
+        }
+        Ok(_) => {}
+    }
+    let journal = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&journal_path)
+    {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(ambiguous_stage_owner_err(stage_dir)),
+        Ok(journal) => journal,
+    };
+    if journal.set_len(0).is_err() {
+        return Err(ambiguous_stage_owner_err(stage_dir));
+    }
+    if journal.sync_all().is_err() {
+        return Err(ambiguous_stage_owner_err(stage_dir));
+    }
+    drop(journal);
+    sync_sidecar_dir_best_effort(sidecar_path);
     Ok(())
 }
 
@@ -1374,6 +1560,16 @@ fn ensure_sidecar_inner_in_existing_dir(
             return Err(ambiguous_stage_owner_err(stage_dir));
         }
     }
+    // Journal end-of-life (seq957): truncate to zero after enumeration and
+    // retirement passed and before journaling the new attempt. Truncation
+    // happens only here, so no present temp still needs its record (retired
+    // ones are gone; non-retired journaled entries such as symlink-swapped
+    // temps became foreign-preserved, which is safe). A crash during or
+    // after truncate leaves an empty or pre-truncate journal, both
+    // parseable, and no temp is created until the new record is
+    // appended+synced. A truncate failure fails closed without creating a
+    // temp.
+    truncate_stage_sidecar_journal(sidecar_path, stage_dir)?;
     publish_fresh_inner_via_temp(sidecar_path, expected_owner, stage_dir)
 }
 

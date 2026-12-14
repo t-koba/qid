@@ -2999,13 +2999,15 @@ async fn stage_legacy_save_reclaims_interrupted_inner_publication() {
             vec!["attempts".to_string(), "owner".to_string()],
             "{label}: no temp may remain after reclaim, got {inner_names:?}"
         );
-        // The successful publish journals its own fresh attempt alongside
-        // the crashed attempt's line; the crashed line is still there.
+        // seq957: the ensure-dir pass truncates the journal after
+        // enumeration+retirement and before journaling its fresh attempt,
+        // so the crashed line is gone and exactly one valid record remains.
         let journal = std::fs::read_to_string(&journal_path).unwrap();
         assert!(
-            journal.contains(&format!("{suffix}\n")),
-            "{label}: crashed attempt line must survive in the journal"
+            !journal.contains(&format!("{suffix}\n")),
+            "{label}: crashed attempt line must be truncated, got {journal:?}"
         );
+        assert_journal_is_single_valid_record(journal.as_bytes(), label);
         assert!(
             !stage_file.exists(),
             "{label}: successful save must not strand a stage file"
@@ -3685,18 +3687,18 @@ async fn stage_legacy_save_reclaims_many_journaled_temps_seq953() {
         vec!["attempts".to_string(), "owner".to_string()],
         "seq953: only the inner marker and the journal may remain, got {inner_names:?}"
     );
-    // The successful publish journals its own fresh attempt on top of the 70
-    // crashed lines; every crashed line is still there.
-    let after = std::fs::read_to_string(&journal_path).unwrap();
-    assert_eq!(
-        after.lines().count(),
-        71,
-        "seq953: journal must hold the 70 crashed lines plus the fresh attempt"
-    );
+    // seq957: the ensure-dir pass truncates the 70 crashed lines after
+    // enumeration+retirement and before journaling its fresh attempt, so
+    // exactly one valid record remains.
+    let after = std::fs::read(&journal_path).unwrap();
+    assert_journal_is_single_valid_record(&after, "seq953");
     for index in 0..70 {
         assert!(
-            after.contains(&format!("{:064}\n", index)),
-            "seq953: crashed line {index} must survive in the journal"
+            !after
+                .windows(65)
+                .any(|w| w == format!("{:064}\n", index).as_bytes()),
+            "seq953: crashed line {index} must be truncated, got {} bytes",
+            after.len()
         );
     }
     assert_eq!(
@@ -3881,6 +3883,268 @@ async fn stage_legacy_save_tolerates_torn_journal_tail_seq953() {
     assert!(
         !stage_file.exists(),
         "seq953: successful save must not strand a stage file"
+    );
+}
+
+/// Assert the seq957 journal invariant: exactly one complete valid record
+/// (64 lowercase hex chars plus `'\n'`, 65 bytes total), no torn tail and no
+/// accumulation.
+fn assert_journal_is_single_valid_record(journal: &[u8], context: &str) {
+    assert_eq!(
+        journal.len(),
+        65,
+        "{context}: journal must hold exactly one 65-byte record, got {} bytes: {journal:?}",
+        journal.len()
+    );
+    assert_eq!(
+        journal[64], b'\n',
+        "{context}: journal record must end with a newline, got {journal:?}"
+    );
+    assert!(
+        journal[..64]
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        "{context}: journal record must be 64 lowercase hex chars, got {journal:?}"
+    );
+}
+
+#[tokio::test]
+async fn stage_legacy_save_repairs_torn_tail_seq955() {
+    // seq955: a crash mid-append leaves an unterminated torn tail. The next
+    // append must repair it first (truncate to the end of the last complete
+    // line) instead of concatenating onto it, which would create a malformed
+    // over-long line wedging the NEXT pass.
+    //
+    // Case one: the journal holds ONLY a torn tail (no complete line). The
+    // legacy save must succeed, publish the inner marker, and leave exactly
+    // one valid record behind.
+    {
+        let (file, repo) = TestFile::new().await;
+        repo.create_token_family(&family("torn955-kept", "h", Some(200)))
+            .await
+            .unwrap();
+        let stage_dir = file.0.with_added_extension("stage");
+        let owner_path = stage_dir.join("owner");
+        let stage_file = stage_dir.join("current.tmp");
+        let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+        let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
+        let journal_path = sidecar_path.join("attempts");
+        let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+        let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+        std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+        let _ = std::fs::remove_dir_all(&sidecar_path);
+        std::fs::create_dir_all(&sidecar_path).unwrap();
+        std::fs::write(&journal_path, b"abc").unwrap();
+        assert!(
+            !inner_path.exists(),
+            "seq955 precondition: no inner marker yet"
+        );
+        repo.create_token_family(&family("torn955-next", "h2", None))
+            .await
+            .expect("seq955: torn-tail-only journal must be repaired");
+        assert_eq!(
+            std::fs::read(&inner_path).unwrap(),
+            versioned.as_bytes(),
+            "seq955: inner marker must hold exact versioned bytes"
+        );
+        let after = std::fs::read(&journal_path).unwrap();
+        assert_journal_is_single_valid_record(&after, "seq955 torn-only");
+        // Every line is a valid 64-hex record; in particular no 67-byte
+        // line from concatenating the 3-byte tail with a fresh record.
+        for line in after.split(|byte| *byte == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            assert_eq!(
+                line.len(),
+                64,
+                "seq955: every journal line must be 64 hex chars, got {line:?}"
+            );
+            assert!(
+                line.iter()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+                "seq955: every journal line must be lowercase hex, got {line:?}"
+            );
+        }
+        assert!(
+            !stage_file.exists(),
+            "seq955: successful save must not strand a stage file"
+        );
+    }
+    // Case two (stronger): one complete journaled line plus a torn tail,
+    // with the journaled attempt's (empty) temp present. The save must
+    // succeed, retire the journaled temp, and leave only valid lines.
+    {
+        let (file, repo) = TestFile::new().await;
+        repo.create_token_family(&family("torn955b-kept", "h", Some(200)))
+            .await
+            .unwrap();
+        let stage_dir = file.0.with_added_extension("stage");
+        let owner_path = stage_dir.join("owner");
+        let stage_file = stage_dir.join("current.tmp");
+        let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+        let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
+        let journal_path = sidecar_path.join("attempts");
+        let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+        let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+        std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+        let _ = std::fs::remove_dir_all(&sidecar_path);
+        std::fs::create_dir_all(&sidecar_path).unwrap();
+        let suffix = "b".repeat(64);
+        let temp_path = sidecar_path.join(format!("owner.tmp-{suffix}"));
+        std::fs::write(&journal_path, format!("{suffix}\nabc")).unwrap();
+        std::fs::write(&temp_path, b"").unwrap();
+        assert!(
+            !inner_path.exists(),
+            "seq955 precondition: no inner marker yet"
+        );
+        repo.create_token_family(&family("torn955b-next", "h2", None))
+            .await
+            .expect("seq955: valid line plus torn tail must be repaired");
+        assert_eq!(
+            std::fs::read(&inner_path).unwrap(),
+            versioned.as_bytes(),
+            "seq955: inner marker must hold exact versioned bytes"
+        );
+        assert!(
+            !temp_path.exists(),
+            "seq955: journaled temp must be retired despite the torn tail"
+        );
+        let after = std::fs::read(&journal_path).unwrap();
+        assert_journal_is_single_valid_record(&after, "seq955 valid+torn");
+        assert!(
+            !after.windows(3).any(|w| w == b"abc"),
+            "seq955: torn tail bytes must be gone, got {after:?}"
+        );
+        assert!(
+            !stage_file.exists(),
+            "seq955: successful save must not strand a stage file"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stage_legacy_save_truncates_journal_each_pass_seq957() {
+    // seq957 repeated-interruption simulation: 80 passes, each seeding one
+    // journal record plus its empty temp and removing the inner `owner`
+    // (simulating a crash before the rename). Every save must succeed, retire
+    // its temp, and leave a tiny journal (exactly one 65-byte record, well
+    // under the 130-byte bound) instead of accumulating history.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("loop957-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let stage_file = stage_dir.join("current.tmp");
+    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
+    let journal_path = sidecar_path.join("attempts");
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+    std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+    let _ = std::fs::remove_dir_all(&sidecar_path);
+    std::fs::create_dir_all(&sidecar_path).unwrap();
+    for index in 0..80 {
+        let suffix = format!("{index:064}");
+        let temp_path = sidecar_path.join(format!("owner.tmp-{suffix}"));
+        // Simulate a crash before the rename: one journaled record, its
+        // (empty) temp, and no inner marker.
+        std::fs::write(&journal_path, format!("{suffix}\n")).unwrap();
+        std::fs::write(&temp_path, b"").unwrap();
+        let _ = std::fs::remove_file(&inner_path);
+        repo.create_token_family(&family(&format!("loop957-{index}"), "h", None))
+            .await
+            .unwrap_or_else(|e| panic!("seq957 iteration {index}: save must succeed, got {e:?}"));
+        assert!(
+            !temp_path.exists(),
+            "seq957 iteration {index}: journaled temp must be retired"
+        );
+        assert_eq!(
+            std::fs::read(&inner_path).unwrap(),
+            versioned.as_bytes(),
+            "seq957 iteration {index}: inner marker must hold exact versioned bytes"
+        );
+        let journal_len = std::fs::metadata(&journal_path).unwrap().len();
+        assert!(
+            journal_len <= 130,
+            "seq957 iteration {index}: journal must stay tiny, got {journal_len} bytes"
+        );
+        assert!(
+            !stage_file.exists(),
+            "seq957 iteration {index}: successful save must not strand a stage file"
+        );
+    }
+    // After the whole crash sequence the journal holds exactly the final
+    // successful attempt record.
+    let after = std::fs::read(&journal_path).unwrap();
+    assert_journal_is_single_valid_record(&after, "seq957 final");
+}
+
+#[tokio::test]
+async fn stage_legacy_save_refuses_oversized_journal_seq957() {
+    // A foreign oversized journal (>128 KiB of valid-looking lines) fails
+    // closed: the journal bytes, the planted temp and the legacy owner are
+    // all untouched, and no inner marker appears.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("huge957-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let stage_file = stage_dir.join("current.tmp");
+    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
+    let journal_path = sidecar_path.join("attempts");
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+    let _ = std::fs::remove_dir_all(&sidecar_path);
+    std::fs::create_dir_all(&sidecar_path).unwrap();
+    let mut huge = String::new();
+    for index in 0..2100 {
+        huge.push_str(&format!("{index:064}\n"));
+    }
+    assert!(
+        huge.len() as u64 > 128 * 1024,
+        "seq957 precondition: journal must exceed the 128 KiB cap"
+    );
+    std::fs::write(&journal_path, &huge).unwrap();
+    let temp_path = sidecar_path.join(format!("owner.tmp-{:064}", 0));
+    std::fs::write(&temp_path, b"").unwrap();
+    assert!(
+        !inner_path.exists(),
+        "seq957 precondition: no inner marker yet"
+    );
+    let error = repo
+        .create_token_family(&family("huge957-next", "h2", None))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("ambiguous store stage file"),
+        "seq957: oversized journal must fail closed, got {error:?}"
+    );
+    assert!(
+        !stage_file.exists(),
+        "seq957: refused save must not stage a stage file"
+    );
+    assert!(
+        !inner_path.exists(),
+        "seq957: refused save must not create an inner marker"
+    );
+    assert_eq!(
+        std::fs::read(&journal_path).unwrap(),
+        huge.as_bytes(),
+        "seq957: oversized journal must survive byte-identical"
+    );
+    assert_eq!(
+        std::fs::read(&temp_path).unwrap(),
+        b"",
+        "seq957: planted temp must survive untouched"
+    );
+    assert_eq!(
+        std::fs::read(&owner_path).unwrap(),
+        basename.as_bytes(),
+        "seq957: legacy owner must survive byte-identical"
     );
 }
 

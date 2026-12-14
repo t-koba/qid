@@ -803,6 +803,167 @@ fn stage_owner_sidecar_journal_name() -> &'static str {
     "attempts"
 }
 
+/// Independent, store-specific provenance marker for the attempt journal.
+/// A journal is not its own ownership proof: syntax can match by accident, so
+/// it is only read or changed when this separately published marker exists.
+fn stage_owner_sidecar_journal_owner_name() -> &'static str {
+    "attempts-owner"
+}
+
+fn stage_owner_sidecar_journal_owner_content(expected_owner: &std::ffi::OsStr) -> String {
+    format!(
+        "qid-file-store-stage-journal-owner:v1\n{}\n",
+        expected_owner.to_string_lossy()
+    )
+}
+
+/// Validate the journal's independent owner marker without following links.
+#[cfg(unix)]
+fn stage_sidecar_journal_owner_marker_is_valid(
+    sidecar_path: &std::path::Path,
+    expected_owner: &std::ffi::OsStr,
+    stage_dir: &std::path::Path,
+) -> std::io::Result<bool> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+    let sidecar_fd = rustix::fs::open(
+        sidecar_path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| ambiguous_stage_owner_err(stage_dir))?;
+    let name = stage_owner_sidecar_journal_owner_name();
+    match rustix::fs::statat(&sidecar_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(error) if error == Errno::NOENT => return Ok(false),
+        Err(_) => return Err(ambiguous_stage_owner_err(stage_dir)),
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile => {
+            return Err(ambiguous_stage_owner_err(stage_dir));
+        }
+        Ok(_) => {}
+    }
+    let mut file: std::fs::File = rustix::fs::openat(
+        &sidecar_fd,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| ambiguous_stage_owner_err(stage_dir))?
+    .into();
+    let expected = stage_owner_sidecar_journal_owner_content(expected_owner);
+    let mut bytes = Vec::new();
+    use std::io::Read as _;
+    if std::io::Read::by_ref(&mut file)
+        .take(expected.len() as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes != expected.as_bytes()
+    {
+        return Err(ambiguous_stage_owner_err(stage_dir));
+    }
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+fn stage_sidecar_journal_owner_marker_is_valid(
+    sidecar_path: &std::path::Path,
+    expected_owner: &std::ffi::OsStr,
+    stage_dir: &std::path::Path,
+) -> std::io::Result<bool> {
+    let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
+    match std::fs::symlink_metadata(&marker_path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(ambiguous_stage_owner_err(stage_dir)),
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(ambiguous_stage_owner_err(stage_dir));
+        }
+        Ok(_) => {}
+    }
+    let expected = stage_owner_sidecar_journal_owner_content(expected_owner);
+    let mut file =
+        std::fs::File::open(&marker_path).map_err(|_| ambiguous_stage_owner_err(stage_dir))?;
+    let mut bytes = Vec::new();
+    use std::io::Read as _;
+    if std::io::Read::by_ref(&mut file)
+        .take(expected.len() as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes != expected.as_bytes()
+        || !matches!(
+            std::fs::symlink_metadata(&marker_path),
+            Ok(meta) if meta.file_type().is_file()
+        )
+    {
+        return Err(ambiguous_stage_owner_err(stage_dir));
+    }
+    Ok(true)
+}
+
+/// Establish the journal's independent owner marker before any attempt
+/// journal is created or trusted. An existing journal without this marker is
+/// foreign and remains untouched. The marker is published by a no-clobber
+/// hard link from a synced, unpredictable temporary file, so interruption
+/// leaves either no marker or a complete marker.
+fn ensure_stage_sidecar_journal_owner_marker(
+    sidecar_path: &std::path::Path,
+    expected_owner: &std::ffi::OsStr,
+    stage_dir: &std::path::Path,
+) -> std::io::Result<()> {
+    match stage_sidecar_journal_owner_marker_is_valid(sidecar_path, expected_owner, stage_dir) {
+        Ok(true) => return Ok(()),
+        Err(error) => return Err(error),
+        Ok(false) => {}
+    }
+    let journal_path = sidecar_path.join(stage_owner_sidecar_journal_name());
+    match std::fs::symlink_metadata(&journal_path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        _ => return Err(ambiguous_stage_owner_err(stage_dir)),
+    }
+    use std::io::Write as _;
+    let owner_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
+    let content = stage_owner_sidecar_journal_owner_content(expected_owner);
+    for _ in 0..4 {
+        let suffix = stage_sidecar_attempt_suffix_hex();
+        let temp_path = stage_owner_sidecar_attempt_temp_path(sidecar_path, &suffix);
+        let mut file = match File::create_new(&temp_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(ambiguous_stage_owner_err(stage_dir)),
+        };
+        if file
+            .write_all(content.as_bytes())
+            .and_then(|()| file.sync_all())
+            .is_err()
+        {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(ambiguous_stage_owner_err(stage_dir));
+        }
+        drop(file);
+        match std::fs::hard_link(&temp_path, &owner_path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&temp_path);
+                sync_sidecar_dir_best_effort(sidecar_path);
+                return Ok(());
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&temp_path);
+                if stage_sidecar_journal_owner_marker_is_valid(
+                    sidecar_path,
+                    expected_owner,
+                    stage_dir,
+                )? {
+                    return Ok(());
+                }
+                return Err(ambiguous_stage_owner_err(stage_dir));
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(ambiguous_stage_owner_err(stage_dir));
+            }
+        }
+    }
+    Err(ambiguous_stage_owner_err(stage_dir))
+}
+
 /// Bounded read cap for the attempt journal (128 KiB): the journal holds one
 /// 65-byte line per publish attempt, so legitimate journals are tiny; the
 /// cap bounds the read without collecting an unbounded peer file. Reading
@@ -957,6 +1118,7 @@ fn stage_sync_test_clear(sidecar: &std::path::Path) {
 #[cfg(unix)]
 fn stage_sidecar_journal_suffixes(
     sidecar_path: &std::path::Path,
+    expected_owner: &std::ffi::OsStr,
     stage_dir: &std::path::Path,
 ) -> std::io::Result<HashSet<String>> {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags};
@@ -969,6 +1131,12 @@ fn stage_sidecar_journal_suffixes(
         Ok(fd) => fd,
         Err(_) => return Err(ambiguous_stage_owner_err(stage_dir)),
     };
+    if !stage_sidecar_journal_owner_marker_is_valid(sidecar_path, expected_owner, stage_dir)? {
+        match rustix::fs::statat(&sidecar_fd, "attempts", AtFlags::SYMLINK_NOFOLLOW) {
+            Err(error) if error == Errno::NOENT => return Ok(HashSet::new()),
+            _ => return Err(ambiguous_stage_owner_err(stage_dir)),
+        }
+    }
     match rustix::fs::statat(&sidecar_fd, "attempts", AtFlags::SYMLINK_NOFOLLOW) {
         Err(e) if e == Errno::NOENT => return Ok(HashSet::new()),
         Err(_) => return Err(ambiguous_stage_owner_err(stage_dir)),
@@ -1017,9 +1185,16 @@ fn stage_sidecar_journal_suffixes(
 #[cfg(not(unix))]
 fn stage_sidecar_journal_suffixes(
     sidecar_path: &std::path::Path,
+    expected_owner: &std::ffi::OsStr,
     stage_dir: &std::path::Path,
 ) -> std::io::Result<HashSet<String>> {
     let journal_path = sidecar_path.join(stage_owner_sidecar_journal_name());
+    if !stage_sidecar_journal_owner_marker_is_valid(sidecar_path, expected_owner, stage_dir)? {
+        match std::fs::symlink_metadata(&journal_path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashSet::new()),
+            _ => return Err(ambiguous_stage_owner_err(stage_dir)),
+        }
+    }
     match std::fs::symlink_metadata(&journal_path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(HashSet::new()),
         Err(_) => return Err(ambiguous_stage_owner_err(stage_dir)),
@@ -1072,9 +1247,11 @@ fn stage_sidecar_journal_suffixes(
 #[cfg(unix)]
 fn journal_stage_sidecar_attempt(
     sidecar_path: &std::path::Path,
+    expected_owner: &std::ffi::OsStr,
     suffix_hex: &str,
     stage_dir: &std::path::Path,
 ) -> std::io::Result<()> {
+    ensure_stage_sidecar_journal_owner_marker(sidecar_path, expected_owner, stage_dir)?;
     use rustix::fs::{Mode, OFlags};
     use std::io::{Read as _, Seek as _, Write as _};
     let sidecar_fd: rustix::fd::OwnedFd = match rustix::fs::open(
@@ -1172,9 +1349,11 @@ fn journal_stage_sidecar_attempt(
 #[cfg(not(unix))]
 fn journal_stage_sidecar_attempt(
     sidecar_path: &std::path::Path,
+    expected_owner: &std::ffi::OsStr,
     suffix_hex: &str,
     stage_dir: &std::path::Path,
 ) -> std::io::Result<()> {
+    ensure_stage_sidecar_journal_owner_marker(sidecar_path, expected_owner, stage_dir)?;
     use std::io::{Read as _, Seek as _, Write as _};
     let journal_path = sidecar_path.join(stage_owner_sidecar_journal_name());
     match std::fs::symlink_metadata(&journal_path) {
@@ -1440,7 +1619,8 @@ fn publish_fresh_inner_via_temp(
         let suffix = stage_sidecar_attempt_suffix_hex();
         // Ownership first: journal (and sync) the attempt before the temp
         // exists. A journal failure fails closed without creating the temp.
-        if journal_stage_sidecar_attempt(sidecar_path, &suffix, stage_dir).is_err() {
+        if journal_stage_sidecar_attempt(sidecar_path, expected_owner, &suffix, stage_dir).is_err()
+        {
             return Err(ambiguous_stage_owner_err(stage_dir));
         }
         let temp_path = stage_owner_sidecar_attempt_temp_path(sidecar_path, &suffix);
@@ -1582,7 +1762,7 @@ fn ensure_sidecar_inner_in_existing_dir(
     }
     // Ownership record first: absent is the empty set, malformed fails
     // closed touching nothing (ambiguous owner, nothing removed/created).
-    let journaled = stage_sidecar_journal_suffixes(sidecar_path, stage_dir)?;
+    let journaled = stage_sidecar_journal_suffixes(sidecar_path, expected_owner, stage_dir)?;
     // Bounded enumeration: stream entries, never `collect` them all (seq946
     // unbounded allocation on a peer directory). At most 4096 entries are
     // examined; at most 65 non-journaled (foreign) pattern entries are
@@ -1617,6 +1797,8 @@ fn ensure_sidecar_inner_in_existing_dir(
         let file_name = entry.file_name();
         if file_name.as_os_str() == std::ffi::OsStr::new(stage_owner_sidecar_inner_name())
             || file_name.as_os_str() == std::ffi::OsStr::new(stage_owner_sidecar_journal_name())
+            || file_name.as_os_str()
+                == std::ffi::OsStr::new(stage_owner_sidecar_journal_owner_name())
         {
             // Structural entries: the inner marker (handled by the validity
             // order above; a raced-in `owner` carries this store's exact
@@ -1672,6 +1854,10 @@ fn ensure_sidecar_inner_in_existing_dir(
     if foreign_pattern_temps > MAX_FOREIGN_PATTERN_TEMPS {
         return Err(ambiguous_stage_owner_err(stage_dir));
     }
+    // Enumeration passed fully, so creating a journal ownership marker has
+    // no side effect on a directory already known to contain peer data.
+    // Existing journals without this marker were rejected by the reader.
+    ensure_stage_sidecar_journal_owner_marker(sidecar_path, expected_owner, stage_dir)?;
     // Enumeration passed fully: every collected temp is journaled own
     // residue. Remove our residue, then publish fresh. A removal failure
     // fails closed ambiguous (temps already removed stay removed: they met

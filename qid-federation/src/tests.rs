@@ -5,7 +5,7 @@ use axum::{
     http::{Method, Request, StatusCode},
 };
 use http_body_util::BodyExt;
-use qid_core::{state::SharedState, test_helpers, util};
+use qid_core::{jwt::Signer, state::SharedState, test_helpers, util};
 use qid_crypto::LocalSigner;
 use qid_storage::FileRepository;
 use qid_storage::{AuditRepository, RealmRepository};
@@ -31,6 +31,7 @@ fn rp_statement() -> EntityStatement {
         trust_marks: vec![TrustMark {
             id: "https://trust.example/marks/verified".to_string(),
             issuer: "https://anchor.example".to_string(),
+            trust_mark: None,
         }],
     }
 }
@@ -80,8 +81,38 @@ fn signed_statement() -> EntityStatement {
         trust_marks: vec![TrustMark {
             id: "https://trust.example/marks/verified".to_string(),
             issuer: "https://anchor.example".to_string(),
+            trust_mark: None,
         }],
     }
+}
+
+/// Mint a signed trust-mark JWT for tests: `iss` is the mark issuer,
+/// `sub` the marked entity, `id` the mark id, under `trust-mark+jwt` typ.
+fn mint_trust_mark(
+    signer: &LocalSigner,
+    issuer: &str,
+    subject: &str,
+    id: &str,
+    now: u64,
+    exp: u64,
+) -> String {
+    let mut extra = std::collections::HashMap::new();
+    extra.insert("id".to_string(), serde_json::Value::String(id.to_string()));
+    signer
+        .sign_with_typ(
+            &qid_core::jwt::JwtClaims {
+                iss: Some(issuer.to_string()),
+                sub: Some(subject.to_string()),
+                aud: None,
+                exp: Some(exp as usize),
+                nbf: None,
+                iat: Some(now as usize),
+                jti: None,
+                extra,
+            },
+            "trust-mark+jwt",
+        )
+        .expect("sign test trust mark")
 }
 
 /// Build an ES256 test issuer: signer plus its public JWKS value.
@@ -377,6 +408,10 @@ fn signed_entity_statement_round_trips_with_bound_jwks_and_rejects_tampering() {
     statement.iat = now;
     statement.exp = now + 3600;
     statement.jwks = Some(jwks.clone());
+    // This round-trip fixture carries no trust marks: the incidental mark
+    // from `signed_statement()` is removed deliberately so the signed path
+    // exercises statement verification only.
+    statement.trust_marks.clear();
 
     let token = sign_entity_statement(&signer, &statement).unwrap();
     let anchors = vec![TrustAnchor {
@@ -418,6 +453,16 @@ fn signed_trust_chain_validates_and_rejects_tampered_statement() {
         statement.exp = now + 3600;
         statement.jwks = Some(jwks.clone());
     }
+    // The leaf mark is issued by the anchor, which is also the mark issuer
+    // statement in this single-key chain; mint its JWT with the chain key.
+    rp.trust_marks[0].trust_mark = Some(mint_trust_mark(
+        &signer,
+        "https://anchor.example",
+        "https://rp.example",
+        "https://trust.example/marks/verified",
+        now,
+        now + 3600,
+    ));
     let chain = [rp, intermediate, anchor];
     let signed_chain = chain
         .iter()
@@ -470,6 +515,16 @@ fn signed_trust_chain_verifies_each_statement_with_bound_superior_jwks() {
     rp.jwks = Some(leaf_jwks);
     intermediate.jwks = Some(intermediate_jwks.clone());
     anchor.jwks = Some(anchor_jwks.clone());
+    // The leaf mark is issued by the anchor; mint its JWT with the anchor key
+    // so it verifies against the anchor issuer statement's bound JWKS.
+    rp.trust_marks[0].trust_mark = Some(mint_trust_mark(
+        &anchor_signer,
+        "https://anchor.example",
+        "https://rp.example",
+        "https://trust.example/marks/verified",
+        now,
+        now + 3600,
+    ));
     // Leaf is issued by the intermediate, both upper statements by the anchor.
     let signed_chain = vec![
         sign_entity_statement(&intermediate_signer, &rp).unwrap(),
@@ -599,6 +654,196 @@ fn trust_chain_rejects_untrusted_trust_mark_issuer() {
     let err = validate_trust_chain("https://rp.example", &chain, &anchors, 200).unwrap_err();
 
     assert_eq!(federation_error_code(&err), "untrusted_trust_mark_issuer");
+}
+
+/// Build a three-statement chain whose leaf carries the given trust-mark
+/// JWT (or none), signing every statement with `statement_signer`. Each
+/// statement embeds its subject JWKS so superior bindings verify top-down.
+fn signed_chain_with_leaf_mark(
+    statement_signer: &LocalSigner,
+    statement_jwks: &serde_json::Value,
+    mark_jwt: Option<String>,
+    now: u64,
+) -> Vec<String> {
+    let mut rp = rp_statement();
+    let mut intermediate = intermediate_statement();
+    let mut anchor = anchor_statement();
+    for statement in [&mut rp, &mut intermediate, &mut anchor] {
+        statement.iat = now;
+        statement.exp = now + 3600;
+        statement.jwks = Some(statement_jwks.clone());
+    }
+    rp.trust_marks[0].trust_mark = mark_jwt;
+    [rp, intermediate, anchor]
+        .iter()
+        .map(|statement| sign_entity_statement(statement_signer, statement).unwrap())
+        .collect()
+}
+
+fn anchor_requiring_verified_mark(jwks: serde_json::Value) -> Vec<TrustAnchor> {
+    vec![TrustAnchor {
+        entity_id: "https://anchor.example".to_string(),
+        jwks: Some(jwks),
+        required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
+        trusted_trust_mark_issuers: Vec::new(),
+        allowed_redirect_hosts: vec!["rp.example".to_string()],
+    }]
+}
+
+#[test]
+fn signed_trust_chain_accepts_valid_anchor_issued_mark() {
+    let (signer, jwks) = es256_issuer("mark-valid");
+    let now = util::now_seconds();
+    let mark = mint_trust_mark(
+        &signer,
+        "https://anchor.example",
+        "https://rp.example",
+        "https://trust.example/marks/verified",
+        now,
+        now + 3600,
+    );
+    let signed_chain = signed_chain_with_leaf_mark(&signer, &jwks, Some(mark), now);
+    let anchors = anchor_requiring_verified_mark(jwks);
+
+    let validation =
+        validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now).unwrap();
+    assert_eq!(validation.trust_anchor, "https://anchor.example");
+    assert!(validation.automatic_client_trust);
+}
+
+#[test]
+fn signed_trust_chain_rejects_attacker_signed_mark() {
+    let (signer, jwks) = es256_issuer("mark-honest");
+    let (attacker_signer, _) = es256_issuer("mark-attacker");
+    let now = util::now_seconds();
+    // The claims name the anchor as issuer, but the attacker key is bound
+    // nowhere in the chain, so chain-bound verification must fail closed.
+    let mark = mint_trust_mark(
+        &attacker_signer,
+        "https://anchor.example",
+        "https://rp.example",
+        "https://trust.example/marks/verified",
+        now,
+        now + 3600,
+    );
+    let signed_chain = signed_chain_with_leaf_mark(&signer, &jwks, Some(mark), now);
+    let anchors = anchor_requiring_verified_mark(jwks);
+
+    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now)
+        .unwrap_err();
+    assert_eq!(federation_error_code(&err), "trust_mark_invalid");
+}
+
+#[test]
+fn signed_trust_chain_rejects_unsigned_mark_while_structural_path_passes() {
+    let (signer, jwks) = es256_issuer("mark-unsigned");
+    let now = util::now_seconds();
+    // No `trust_mark` JWT: the signed path requires it, while the decoded
+    // structural validator keeps the old presence/membership semantics.
+    let signed_chain = signed_chain_with_leaf_mark(&signer, &jwks, None, now);
+    let anchors = anchor_requiring_verified_mark(jwks.clone());
+
+    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now)
+        .unwrap_err();
+    assert_eq!(federation_error_code(&err), "trust_mark_unsigned");
+
+    let mut rp = rp_statement();
+    let mut intermediate = intermediate_statement();
+    let mut anchor = anchor_statement();
+    for statement in [&mut rp, &mut intermediate, &mut anchor] {
+        statement.iat = now;
+        statement.exp = now + 3600;
+        statement.jwks = Some(jwks.clone());
+    }
+    let decoded = vec![rp, intermediate, anchor];
+    validate_trust_chain("https://rp.example", &decoded, &anchors, now).unwrap();
+}
+
+#[test]
+fn signed_trust_chain_rejects_expired_mark() {
+    let (signer, jwks) = es256_issuer("mark-expired");
+    let now = util::now_seconds();
+    let mark = mint_trust_mark(
+        &signer,
+        "https://anchor.example",
+        "https://rp.example",
+        "https://trust.example/marks/verified",
+        now - 3600,
+        now - 10,
+    );
+    let signed_chain = signed_chain_with_leaf_mark(&signer, &jwks, Some(mark), now);
+    let anchors = anchor_requiring_verified_mark(jwks);
+
+    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now)
+        .unwrap_err();
+    assert_eq!(federation_error_code(&err), "trust_mark_expired");
+}
+
+#[test]
+fn signed_trust_chain_rejects_mark_id_mismatch() {
+    let (signer, jwks) = es256_issuer("mark-id-mismatch");
+    let now = util::now_seconds();
+    let mark = mint_trust_mark(
+        &signer,
+        "https://anchor.example",
+        "https://rp.example",
+        "https://trust.example/marks/other",
+        now,
+        now + 3600,
+    );
+    let signed_chain = signed_chain_with_leaf_mark(&signer, &jwks, Some(mark), now);
+    let anchors = anchor_requiring_verified_mark(jwks);
+
+    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now)
+        .unwrap_err();
+    assert_eq!(federation_error_code(&err), "trust_mark_id_mismatch");
+}
+
+#[test]
+fn signed_trust_chain_rejects_mark_issuer_missing_from_chain() {
+    let (signer, jwks) = es256_issuer("mark-no-issuer");
+    let (issuer_signer, _) = es256_issuer("mark-outer-issuer");
+    let now = util::now_seconds();
+    // The outer issuer is structurally trusted via the anchor's
+    // `trusted_trust_mark_issuers`, so membership passes, but no chain
+    // statement carries that `sub` with bound keys, so the JWT cannot be
+    // verified against chain-bound keys.
+    let mark = mint_trust_mark(
+        &issuer_signer,
+        "https://marks.example",
+        "https://rp.example",
+        "https://trust.example/marks/verified",
+        now,
+        now + 3600,
+    );
+    let mut rp = rp_statement();
+    let mut intermediate = intermediate_statement();
+    let mut anchor = anchor_statement();
+    for statement in [&mut rp, &mut intermediate, &mut anchor] {
+        statement.iat = now;
+        statement.exp = now + 3600;
+        statement.jwks = Some(jwks.clone());
+    }
+    rp.trust_marks[0].issuer = "https://marks.example".to_string();
+    rp.trust_marks[0].trust_mark = Some(mark);
+    let signed_chain = [rp, intermediate, anchor]
+        .iter()
+        .map(|statement| sign_entity_statement(&signer, statement).unwrap())
+        .collect::<Vec<_>>();
+    let anchors = vec![TrustAnchor {
+        entity_id: "https://anchor.example".to_string(),
+        jwks: Some(jwks),
+        required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
+        trusted_trust_mark_issuers: vec!["https://marks.example".to_string()],
+        allowed_redirect_hosts: vec!["rp.example".to_string()],
+    }];
+
+    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now)
+        .unwrap_err();
+    assert_eq!(
+        federation_error_code(&err),
+        "trust_mark_unverifiable_issuer"
+    );
 }
 
 #[test]
@@ -969,6 +1214,16 @@ fn signed_trust_chain_validation_request_body(now: u64) -> serde_json::Value {
     anchor.iat = now - 10;
     anchor.exp = now + 1000;
     anchor.jwks = Some(jwks.clone());
+    // The leaf mark is issued by the anchor; mint its JWT with the chain key
+    // so the route fixture passes signed trust-mark verification.
+    rp.trust_marks[0].trust_mark = Some(mint_trust_mark(
+        &signer,
+        "https://anchor.example",
+        "https://rp.example",
+        "https://trust.example/marks/verified",
+        now - 10,
+        now + 1000,
+    ));
     let signed_chain = vec![rp, intermediate, anchor]
         .into_iter()
         .map(|statement| sign_entity_statement(&signer, &statement).unwrap())

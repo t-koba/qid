@@ -42,6 +42,12 @@ pub struct TrustAnchor {
 pub struct TrustMark {
     pub id: String,
     pub issuer: String,
+    /// The signed trust-mark JWT (spec `trust_mark` member). The structural
+    /// [`validate_trust_chain`] validator ignores this claim and checks only
+    /// presence/membership; [`validate_signed_trust_chain`] requires it on
+    /// every mark and verifies it against chain-bound issuer keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_mark: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -110,6 +116,14 @@ pub fn sign_entity_statement(
 /// it is `entity-statement+jwt`. `jsonwebtoken`'s own `exp`/`aud`
 /// enforcement stays disabled because [`validate_trust_chain`] applies the
 /// `iat`/`exp` window against the injected `now_epoch_seconds`.
+///
+/// Trust marks are verified cryptographically on this path only: after the
+/// structural [`validate_trust_chain`] checks pass, every `trust_marks[]`
+/// entry must carry its `trust_mark` JWT, which is verified with the keys
+/// the mark issuer bound in the verified chain (the statement whose `sub`
+/// equals the mark `issuer`) under `trust-mark+jwt` `typ`, with `iss`/`sub`/
+/// `id` binding and lifetime checks. The structural validator alone checks
+/// only mark presence/membership.
 pub fn validate_signed_trust_chain(
     subject: &str,
     signed_chain: &[String],
@@ -182,7 +196,115 @@ pub fn validate_signed_trust_chain(
             .push(verify_with_jwks(&signed_chain[index], parent_jwks).map_err(wrap_signed_error)?);
     }
     verified.reverse();
-    validate_trust_chain(subject, &verified, anchors, now_epoch_seconds)
+    // Structural checks first so existing structural codes win over mark
+    // crypto failures; then every mark JWT is verified against the
+    // chain-bound keys of its issuer statement.
+    let validation = validate_trust_chain(subject, &verified, anchors, now_epoch_seconds)?;
+    verify_signed_trust_marks(&verified, now_epoch_seconds)?;
+    Ok(validation)
+}
+
+/// Verify every signed trust-mark JWT in an already verified chain.
+///
+/// For each statement `S` and each mark `M` in `S.trust_marks`: `M` must
+/// carry its `trust_mark` JWT (`trust_mark_unsigned` otherwise); the issuer
+/// statement `I` with `I.sub == M.issuer` must be present in the chain with
+/// bound `jwks` keys (`trust_mark_unverifiable_issuer` otherwise); the JWT
+/// is verified with those keys under `trust-mark+jwt` `typ`
+/// (`trust_mark_invalid` on crypto failure, wrapping the inner reason the
+/// way `signed_entity_statement_invalid` does); and the verified claims
+/// must bind `iss == M.issuer` (`trust_mark_issuer_mismatch`),
+/// `sub == S.sub` (`trust_mark_subject_mismatch`) and `id == M.id`
+/// (`trust_mark_id_mismatch`), with a present numeric `exp` after `now`
+/// and an `iat` (when present) at or before `now` (`trust_mark_expired`
+/// otherwise).
+fn verify_signed_trust_marks(
+    chain: &[EntityStatement],
+    now_epoch_seconds: u64,
+) -> Result<(), QidError> {
+    for statement in chain {
+        for mark in &statement.trust_marks {
+            let Some(token) = mark.trust_mark.as_ref() else {
+                return Err(error(
+                    "trust_mark_unsigned",
+                    "Trust mark is present without its signed JWT",
+                ));
+            };
+            let Some(issuer) = chain.iter().find(|candidate| candidate.sub == mark.issuer) else {
+                return Err(error(
+                    "trust_mark_unverifiable_issuer",
+                    &format!(
+                        "Trust mark issuer {:?} is not present in the verified chain",
+                        mark.issuer
+                    ),
+                ));
+            };
+            let Some(issuer_jwks) = issuer.jwks.as_ref() else {
+                return Err(error(
+                    "trust_mark_unverifiable_issuer",
+                    &format!(
+                        "Trust mark issuer {:?} carries no JWKS keys in the verified chain",
+                        mark.issuer
+                    ),
+                ));
+            };
+            let verified = verify_jwt_claims_with_jwks(token, issuer_jwks, "trust-mark+jwt")
+                .map_err(|err| {
+                    crate::coded_error(
+                        "trust_mark_invalid",
+                        format!(
+                            "Trust mark is invalid: {}",
+                            federation_error_description(&err)
+                        ),
+                    )
+                })?;
+            let issuer_matches = verified
+                .get("iss")
+                .and_then(|value| value.as_str())
+                .is_some_and(|iss| iss == mark.issuer);
+            if !issuer_matches {
+                return Err(error(
+                    "trust_mark_issuer_mismatch",
+                    "Trust mark JWT issuer does not match the marking claim",
+                ));
+            }
+            let subject_matches = verified
+                .get("sub")
+                .and_then(|value| value.as_str())
+                .is_some_and(|sub| sub == statement.sub);
+            if !subject_matches {
+                return Err(error(
+                    "trust_mark_subject_mismatch",
+                    "Trust mark JWT subject does not match the marked entity",
+                ));
+            }
+            let id_matches = verified
+                .get("id")
+                .and_then(|value| value.as_str())
+                .is_some_and(|id| id == mark.id);
+            if !id_matches {
+                return Err(error(
+                    "trust_mark_id_mismatch",
+                    "Trust mark JWT id does not match the marking claim",
+                ));
+            }
+            let exp_valid = verified
+                .get("exp")
+                .and_then(|value| value.as_u64())
+                .is_some_and(|exp| exp > now_epoch_seconds);
+            let iat_valid = match verified.get("iat") {
+                None | Some(serde_json::Value::Null) => true,
+                Some(value) => value.as_u64().is_some_and(|iat| iat <= now_epoch_seconds),
+            };
+            if !exp_valid || !iat_valid {
+                return Err(error(
+                    "trust_mark_expired",
+                    "Trust mark is not valid at the evaluation time",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Wrap signature and decode failures as `signed_entity_statement_invalid`,
@@ -252,25 +374,75 @@ fn decode_unverified(
 /// enforcement stays disabled because [`validate_trust_chain`] applies the
 /// `iat`/`exp` window against the injected clock.
 fn verify_with_jwks(token: &str, jwks: &serde_json::Value) -> Result<EntityStatement, QidError> {
-    use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
+    let claims = verify_jwt_claims_with_jwks(token, jwks, "entity-statement+jwt")?;
+    entity_statement_from_verified_json(&claims)
+}
 
-    let (alg, typ, kid, _) = decode_unverified(token)?;
-    if typ
-        .as_deref()
-        .is_some_and(|typ| typ != "entity-statement+jwt")
-    {
+/// Verify one JWT against issuer-bound JWKS keys and return its claims.
+///
+/// This is the shared core behind entity-statement and trust-mark
+/// verification: strict header/payload pre-checks (duplicate members
+/// rejected before any decoder selects a value), `typ` rejection unless it
+/// matches `expected_typ` (absent `typ` stays accepted), fail-closed HMAC
+/// rejection per RFC 8725 section 3.1, required `kid` matched tolerantly
+/// against the JWKS `keys` array, asymmetric algs only
+/// (RS256/RS384/RS512, ES256/ES384, EdDSA), and `jsonwebtoken` time/audience
+/// enforcement disabled so callers apply their injected clock. Error codes
+/// for the `entity-statement+jwt` path are unchanged from the previous
+/// `verify_with_jwks` behavior.
+fn verify_jwt_claims_with_jwks(
+    token: &str,
+    jwks: &serde_json::Value,
+    expected_typ: &str,
+) -> Result<serde_json::Value, QidError> {
+    use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
+
+    let is_entity_statement = expected_typ == "entity-statement+jwt";
+    let header_code = if is_entity_statement {
+        "entity_statement_header_decode_failed"
+    } else {
+        "trust_mark_header_decode_failed"
+    };
+    let payload_code = if is_entity_statement {
+        "entity_statement_payload_decode_failed"
+    } else {
+        "trust_mark_payload_decode_failed"
+    };
+
+    qid_core::jwt::check_jwt_header(token)
+        .map_err(|err| jwt_error(header_code, format!("{err}")))?;
+    // Strict-decode the payload before verification so duplicate members
+    // fail closed instead of letting a decoder pick one competing value.
+    let payload_part = token.split('.').nth(1).unwrap_or_default();
+    qid_core::jwt::decode_jwt_json_part(payload_part)
+        .map_err(|err| jwt_error(payload_code, format!("{err}")))?;
+    let header = decode_header(token).map_err(|err| jwt_error(header_code, format!("{err}")))?;
+    let (alg, typ, kid) = (header.alg, header.typ, header.kid);
+    if typ.as_deref().is_some_and(|typ| typ != expected_typ) {
+        if is_entity_statement {
+            return Err(jwt_error(
+                "entity_statement_unexpected_typ",
+                format!("Unexpected entity statement typ {typ:?}"),
+            ));
+        }
         return Err(jwt_error(
-            "entity_statement_unexpected_typ",
-            format!("Unexpected entity statement typ {typ:?}"),
+            "trust_mark_unexpected_typ",
+            format!("Unexpected trust mark typ {typ:?}"),
         ));
     }
 
     // RFC 8725 section 3.1: pin verification to asymmetric JWKS algs so a
     // crafted header can never reroute verification to an HMAC secret.
     if matches!(alg, Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512) {
+        if is_entity_statement {
+            return Err(jwt_error(
+                "symmetric_alg_not_allowed",
+                "Entity statements must use asymmetric JWKS algs; HMAC algs are rejected",
+            ));
+        }
         return Err(jwt_error(
-            "symmetric_alg_not_allowed",
-            "Entity statements must use asymmetric JWKS algs; HMAC algs are rejected",
+            "trust_mark_symmetric_alg_not_allowed",
+            "Trust marks must use asymmetric JWKS algs; HMAC algs are rejected",
         ));
     }
 
@@ -287,7 +459,7 @@ fn verify_with_jwks(token: &str, jwks: &serde_json::Value) -> Result<EntityState
                     "Asymmetric algorithm requires kid in JWT header",
                 )
             })?;
-            // Parse the superior-bound JWKS tolerantly per RFC 7517 robustness:
+            // Parse the bound JWKS tolerantly per RFC 7517 robustness:
             // undecodable entries are skipped instead of aborting the whole
             // set, while unknown `kid` values still fail closed.
             let keys_value = jwks
@@ -320,9 +492,15 @@ fn verify_with_jwks(token: &str, jwks: &serde_json::Value) -> Result<EntityState
                 .map_err(|err| jwt_error("jwk_decode_failed", format!("{err}")))?
         }
         other => {
+            if is_entity_statement {
+                return Err(jwt_error(
+                    "unsupported_algorithm",
+                    format!("Unsupported entity statement algorithm: {other:?}"),
+                ));
+            }
             return Err(jwt_error(
-                "unsupported_algorithm",
-                format!("Unsupported entity statement algorithm: {other:?}"),
+                "trust_mark_unsupported_algorithm",
+                format!("Unsupported trust mark algorithm: {other:?}"),
             ));
         }
     };
@@ -332,10 +510,15 @@ fn verify_with_jwks(token: &str, jwks: &serde_json::Value) -> Result<EntityState
     validation.validate_nbf = false;
     validation.validate_aud = false;
     validation.required_spec_claims = HashSet::new();
+    let verification_code = if is_entity_statement {
+        "entity_statement_verification_failed"
+    } else {
+        "trust_mark_verification_failed"
+    };
     let verified = decode::<serde_json::Value>(token, &key, &validation)
-        .map_err(|err| jwt_error("entity_statement_verification_failed", format!("{err}")))?;
+        .map_err(|err| jwt_error(verification_code, format!("{err}")))?;
 
-    entity_statement_from_verified_json(&verified.claims)
+    Ok(verified.claims)
 }
 
 /// Rebuild [`JwtClaims`] from already signature-verified JSON.
@@ -504,6 +687,13 @@ pub struct TrustChainValidation {
 
 const MAX_TRUST_CHAIN_DEPTH: usize = 5;
 
+/// Validate a decoded trust chain structurally (no signatures).
+///
+/// Trust marks are presence/membership checks only here: required mark ids
+/// must appear and every mark issuer must be the anchor, one of its
+/// `trusted_trust_mark_issuers`, or a chain subject. Signed trust-mark JWT
+/// verification (the `trust_mark` claim, chain-bound issuer keys, binding
+/// and lifetime checks) happens only in [`validate_signed_trust_chain`].
 pub fn validate_trust_chain(
     subject: &str,
     chain: &[EntityStatement],

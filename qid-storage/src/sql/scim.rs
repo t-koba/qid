@@ -885,7 +885,7 @@ impl SqlRepository {
                 if let Some(condition) =
                     resource_condition(sort, rank, after, self.id_collation(), 2)
                 {
-                    selects.push(format!("SELECT id, {rank} AS resource_type_rank FROM {table} WHERE realm_id = $1{condition}"));
+                    selects.push(format!("SELECT id, CAST({rank} AS BIGINT) AS resource_type_rank FROM {table} WHERE realm_id = $1{condition}"));
                 }
             }
             let bounds = if after.is_some() {
@@ -1107,7 +1107,7 @@ impl SqlRepository {
             };
             has_anchor |= !condition.is_empty();
             selects.push(format!(
-                "SELECT id, {rank} AS resource_type_rank FROM {table} WHERE realm_id = $1 AND {page_predicate}{condition}"
+                "SELECT id, CAST({rank} AS BIGINT) AS resource_type_rank FROM {table} WHERE realm_id = $1 AND {page_predicate}{condition}"
             ));
         }
         if selects.is_empty() {

@@ -490,6 +490,43 @@ pub struct HttpMessageSignatureConfig {
     pub route_max_body_bytes: Vec<HttpMessageSignatureRouteBodyLimit>,
 }
 
+impl HttpMessageSignatureConfig {
+    /// Production signed-ingress assembly for a server configuration:
+    /// the daemon's `http_message_signatures` settings mapped onto the
+    /// middleware config, the global content-digest cap, and the DCR
+    /// request-byte budget as per-route overrides for both DCR paths.
+    /// `qidd` builds its layer through this constructor so the wiring a
+    /// deployment runs and the wiring tests exercise cannot drift.
+    pub fn for_server_config(server: &qid_core::config::ServerConfig) -> Self {
+        let sig = &server.http_message_signatures;
+        Self {
+            shared_secret: sig.shared_secret.clone().unwrap_or_default().into_bytes(),
+            key_id: sig.key_id.clone(),
+            keys: sig
+                .keys
+                .iter()
+                .map(|key| HttpMessageSignatureKey {
+                    key_id: key.key_id.clone(),
+                    shared_secret: key.shared_secret.clone().into_bytes(),
+                })
+                .collect(),
+            max_age_seconds: sig.max_age_seconds,
+            require_content_digest: sig.require_content_digest,
+            max_body_bytes: CONTENT_DIGEST_MAX_BODY_BYTES,
+            route_max_body_bytes: vec![
+                HttpMessageSignatureRouteBodyLimit {
+                    path_template: server.paths.dynamic_client_registration.clone(),
+                    max_body_bytes: server.max_dcr_request_bytes,
+                },
+                HttpMessageSignatureRouteBodyLimit {
+                    path_template: server.paths.dynamic_client_registration_management.clone(),
+                    max_body_bytes: server.max_dcr_request_bytes,
+                },
+            ],
+        }
+    }
+}
+
 /// Per-route signed-ingress request-body budget.
 ///
 /// `path_template` uses Axum `:param` segments (for example
@@ -2295,6 +2332,103 @@ mod tests {
         assert!(
             other_reached.load(Ordering::SeqCst),
             "non-override routes keep the previous budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn production_signed_assembly_stops_first_read_at_dcr_budget() {
+        // The production daemon builds its signed-ingress layer through
+        // `for_server_config`; exercise exactly that assembly with a
+        // frame-counting body (no declared length, far more bytes than
+        // the DCR budget) and prove the first reader stops at the route
+        // budget instead of buffering the offered stream.
+        use axum::Router;
+        use axum::routing::post;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use tower::ServiceExt;
+
+        const FRAME: usize = 8192;
+        const BUDGET: usize = 10_000;
+        let server = qid_core::config::ServerConfig {
+            listen: "127.0.0.1:0".to_string(),
+            public_base_url: "https://id.example.com".to_string(),
+            tls: None,
+            notification: None,
+            http_message_signatures: qid_core::config::HttpMessageSignaturesConfig::default(),
+            cors: CorsConfig::default(),
+            paths: ServerPaths::default(),
+            hsts: Default::default(),
+            quic: Default::default(),
+            max_dcr_request_bytes: BUDGET,
+        };
+        let assembly = HttpMessageSignatureConfig::for_server_config(&server);
+        assert_eq!(assembly.max_body_bytes, CONTENT_DIGEST_MAX_BODY_BYTES);
+        assert_eq!(assembly.route_max_body_bytes.len(), 2);
+        assert!(
+            assembly
+                .route_max_body_bytes
+                .iter()
+                .all(|entry| entry.max_body_bytes == BUDGET),
+            "both DCR routes carry the configured request-byte budget"
+        );
+        assert!(assembly.require_content_digest);
+
+        let reached = Arc::new(AtomicBool::new(false));
+        let reached_flag = reached.clone();
+        let dcr_path = server.paths.dynamic_client_registration.clone();
+        let app = Router::new()
+            .route(
+                &dcr_path,
+                post(move || {
+                    let flag = reached_flag.clone();
+                    async move {
+                        flag.store(true, Ordering::SeqCst);
+                        "ok"
+                    }
+                }),
+            )
+            .route_layer(axum::middleware::from_fn_with_state(
+                assembly,
+                http_message_signatures_layer,
+            ));
+
+        let yielded = Arc::new(AtomicUsize::new(0));
+        let yielded_counter = yielded.clone();
+        let stream = futures_util::stream::unfold(
+            (yielded_counter.clone(), 0usize),
+            |(counter, produced)| async move {
+                // Offer 64 frames (512 KiB) unless the reader stops first.
+                const MAX_FRAMES: usize = 64;
+                if produced >= MAX_FRAMES {
+                    return None;
+                }
+                counter.fetch_add(FRAME, Ordering::SeqCst);
+                Some((
+                    Ok::<Vec<u8>, std::io::Error>(vec![b'x'; FRAME]),
+                    (counter, produced + 1),
+                ))
+            },
+        );
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("http://example.com{dcr_path}"))
+            .header("signature-input", "sig1=(\"@method\")")
+            .header("signature", "sig1=:aGk=:")
+            .body(axum::body::Body::from_stream(stream))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            !reached.load(Ordering::SeqCst),
+            "over-budget stream must not reach the handler"
+        );
+        let drawn = yielded.load(Ordering::SeqCst);
+        assert!(
+            drawn > 0 && drawn <= BUDGET + FRAME,
+            "first read must stop at the route budget (drawn {drawn} bytes, budget {BUDGET}, frame {FRAME})"
         );
     }
 

@@ -370,39 +370,9 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
 
     let paths = &config.server.paths;
     let oauth_router = if config.server.http_message_signatures.enabled {
-        let sig_config = qid_http::middleware::HttpMessageSignatureConfig {
-            shared_secret: config
-                .server
-                .http_message_signatures
-                .shared_secret
-                .clone()
-                .unwrap_or_default()
-                .into_bytes(),
-            key_id: config.server.http_message_signatures.key_id.clone(),
-            keys: config
-                .server
-                .http_message_signatures
-                .keys
-                .iter()
-                .map(|key| qid_http::middleware::HttpMessageSignatureKey {
-                    key_id: key.key_id.clone(),
-                    shared_secret: key.shared_secret.clone().into_bytes(),
-                })
-                .collect(),
-            max_age_seconds: config.server.http_message_signatures.max_age_seconds,
-            require_content_digest: config.server.http_message_signatures.require_content_digest,
-            max_body_bytes: qid_core::config::CONTENT_DIGEST_MAX_BODY_BYTES,
-            route_max_body_bytes: vec![
-                qid_http::middleware::HttpMessageSignatureRouteBodyLimit {
-                    path_template: paths.dynamic_client_registration.clone(),
-                    max_body_bytes: config.server.max_dcr_request_bytes,
-                },
-                qid_http::middleware::HttpMessageSignatureRouteBodyLimit {
-                    path_template: paths.dynamic_client_registration_management.clone(),
-                    max_body_bytes: config.server.max_dcr_request_bytes,
-                },
-            ],
-        };
+        let sig_config = qid_http::middleware::HttpMessageSignatureConfig::for_server_config(
+            &config.server,
+        );
         signed_oauth_routes::<AnyRepository>(paths, config.server.max_dcr_request_bytes)
             .route_layer(axum::middleware::from_fn_with_state(
                 sig_config,

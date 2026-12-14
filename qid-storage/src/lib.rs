@@ -276,6 +276,7 @@ delegate!(VcRepository {
     store_vc_credential_status(&self, status: &qid_core::models::VcCredentialStatusRecord) -> QidResult<()>;
     get_vc_credential_status(&self, credential_id: &str) -> QidResult<Option<qid_core::models::VcCredentialStatusRecord>>;
     revoke_vc_credential(&self, credential_id: &str, reason: &str, revoked_at: u64) -> QidResult<()>;
+    list_vc_credential_statuses_by_issuer(&self, issuer: &str) -> QidResult<Vec<qid_core::models::VcCredentialStatusRecord>>;
 });
 
 delegate!(ServiceAccountRepository {

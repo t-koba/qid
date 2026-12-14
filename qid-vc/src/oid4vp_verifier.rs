@@ -847,6 +847,7 @@ mod dc_sd_jwt_oid4vp_tests {
             revoked: false,
             revocation_reason: None,
             revoked_at: None,
+            status_list_index: None,
         };
         Fixture {
             issuer_signer,

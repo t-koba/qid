@@ -439,6 +439,14 @@ pub trait CredentialRepository: Send + Sync + 'static {
 
 #[async_trait]
 pub trait VcRepository: Send + Sync + 'static {
+    /// Persist a credential status, assigning its per-issuer status list index.
+    ///
+    /// When `status.status_list_index` is `None`, the backend assigns the next
+    /// index for `status.issuer` (0 for a new issuer, otherwise one past the
+    /// highest index that issuer holds) atomically with the insert, and that
+    /// assigned value is what gets persisted; callers read it back via `get`.
+    /// An explicit index is stored as given. Records are insert-only: storing
+    /// an existing `credential_id` fails without allocating an index.
     async fn store_vc_credential_status(&self, status: &VcCredentialStatusRecord) -> QidResult<()>;
     async fn get_vc_credential_status(
         &self,
@@ -450,6 +458,13 @@ pub trait VcRepository: Send + Sync + 'static {
         reason: &str,
         revoked_at: u64,
     ) -> QidResult<()>;
+    /// All status records for one issuer, ordered by `status_list_index`
+    /// ascending. Records without an index sort last, ordered by `issued_at`
+    /// then `credential_id` for determinism.
+    async fn list_vc_credential_statuses_by_issuer(
+        &self,
+        issuer: &str,
+    ) -> QidResult<Vec<VcCredentialStatusRecord>>;
 }
 
 #[async_trait]

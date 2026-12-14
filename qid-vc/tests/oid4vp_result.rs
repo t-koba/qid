@@ -662,6 +662,7 @@ fn live_status(fixture: &Fixture) -> VcCredentialStatusRecord {
         revoked: false,
         revocation_reason: None,
         revoked_at: None,
+        status_list_index: None,
     }
 }
 

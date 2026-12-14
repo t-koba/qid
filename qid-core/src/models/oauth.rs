@@ -193,6 +193,10 @@ pub struct VcCredentialStatusRecord {
     pub revocation_reason: Option<String>,
     #[serde(default)]
     pub revoked_at: Option<u64>,
+    /// Per-issuer Token Status List index, allocated atomically on store.
+    /// `None` marks records written before index allocation existed.
+    #[serde(default)]
+    pub status_list_index: Option<u64>,
 }
 
 /// A service account for client_credentials grant.

@@ -1,6 +1,22 @@
 use async_trait::async_trait;
+use std::cmp::Ordering;
 
 use super::*;
+
+fn sort_by_status_list_index(records: &mut [VcCredentialStatusRecord]) {
+    records.sort_by(|a, b| match (a.status_list_index, b.status_list_index) {
+        (Some(left), Some(right)) => left
+            .cmp(&right)
+            .then_with(|| a.issued_at.cmp(&b.issued_at))
+            .then_with(|| a.credential_id.cmp(&b.credential_id)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a
+            .issued_at
+            .cmp(&b.issued_at)
+            .then_with(|| a.credential_id.cmp(&b.credential_id)),
+    });
+}
 
 #[async_trait]
 impl VcRepository for FileRepository {
@@ -14,9 +30,21 @@ impl VcRepository for FileRepository {
                 message: format!("duplicate vc credential status {}", status.credential_id),
             });
         }
+        let mut assigned = status.clone();
+        if assigned.status_list_index.is_none() {
+            let next = store
+                .vc_credential_statuses
+                .values()
+                .filter(|record| record.issuer == assigned.issuer)
+                .filter_map(|record| record.status_list_index)
+                .max()
+                .map(|index| index + 1)
+                .unwrap_or(0);
+            assigned.status_list_index = Some(next);
+        }
         store
             .vc_credential_statuses
-            .insert(status.credential_id.clone(), status.clone());
+            .insert(assigned.credential_id.clone(), assigned);
         drop(store);
         self.save().await
     }
@@ -46,5 +74,21 @@ impl VcRepository for FileRepository {
         status.revoked_at = Some(revoked_at);
         drop(store);
         self.save().await
+    }
+
+    async fn list_vc_credential_statuses_by_issuer(
+        &self,
+        issuer: &str,
+    ) -> QidResult<Vec<VcCredentialStatusRecord>> {
+        let store = self.store.read().await;
+        let mut records: Vec<VcCredentialStatusRecord> = store
+            .vc_credential_statuses
+            .values()
+            .filter(|record| record.issuer == issuer)
+            .cloned()
+            .collect();
+        drop(store);
+        sort_by_status_list_index(&mut records);
+        Ok(records)
     }
 }

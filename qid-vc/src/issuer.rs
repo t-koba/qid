@@ -488,6 +488,7 @@ pub async fn issue_jwt_vc_json_from_bearer<R: Repository>(
         revoked: false,
         revocation_reason: None,
         revoked_at: None,
+        status_list_index: None,
     };
     state.repo.store_vc_credential_status(&record).await?;
 
@@ -707,6 +708,7 @@ pub async fn issue_dc_sd_jwt_from_bearer<R: Repository>(
         revoked: false,
         revocation_reason: None,
         revoked_at: None,
+        status_list_index: None,
     };
     state.repo.store_vc_credential_status(&record).await?;
     let mut compact = issuer_jwt;
@@ -1176,6 +1178,7 @@ pub fn credential_status_record(
         revoked: credential.status.revoked,
         revocation_reason: credential.status.revocation_reason.clone(),
         revoked_at: None,
+        status_list_index: None,
     }
 }
 

@@ -5963,10 +5963,17 @@ where
         revoked: false,
         revocation_reason: None,
         revoked_at: None,
+        status_list_index: None,
     };
     repo.store_vc_credential_status(&incumbent)
         .await
         .expect("store incumbent VC credential status failed");
+    // The store assigns the first per-issuer index; later assertions compare
+    // against the persisted assignment, not the unassigned input.
+    let incumbent = VcCredentialStatusRecord {
+        status_list_index: Some(0),
+        ..incumbent
+    };
 
     let collision = VcCredentialStatusRecord {
         realm_id: "realm-vc-other".to_string(),
@@ -5995,11 +6002,16 @@ where
     let distinct = VcCredentialStatusRecord {
         credential_id: "credential-vc-distinct".to_string(),
         status_list_uri: "https://issuer.example.com/status/distinct".to_string(),
+        status_list_index: None,
         ..incumbent.clone()
     };
     repo.store_vc_credential_status(&distinct)
         .await
         .expect("a distinct VC credential ID must be storable");
+    let distinct = VcCredentialStatusRecord {
+        status_list_index: Some(1),
+        ..distinct
+    };
     assert_eq!(
         repo.get_vc_credential_status(&distinct.credential_id)
             .await

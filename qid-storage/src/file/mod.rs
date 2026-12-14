@@ -582,7 +582,8 @@ fn ambiguous_stage_owner_message(stage_dir: &std::path::Path) -> String {
 ///   `mkdir` where the container was published but the inner marker was not
 ///   (destroys no bytes) and proceeds to temp publication. Only pattern
 ///   entries passing `sidecar_pattern_temp_is_own_residue` (regular
-///   single-link file with exact-or-prefix marker bytes) are ever removed,
+///   single-link file with exact-or-non-empty-prefix marker bytes) are ever
+///   removed,
 ///   and only after the enumeration passes fully; foreign pattern data is
 ///   preserved byte-identical and ignored. Any non-pattern entry (a fixed
 ///   `owner.tmp` file of any content (seq945: indistinguishable from a peer
@@ -619,8 +620,9 @@ fn ambiguous_stage_owner_message(stage_dir: &std::path::Path) -> String {
 /// atomic rename of a fully-written-and-synced temp, so a crash can never
 /// leave a partial inner marker: any partial/empty inner file is foreign by
 /// construction and fails closed. A crash-interrupted inner publication
-/// instead strands only `owner.tmp-<hex>` attempt temps (exact-or-prefix
-/// marker bytes in regular single-link files), which the next save on this
+/// instead strands only `owner.tmp-<hex>` attempt temps (exact-or-non-empty-prefix
+/// marker bytes in regular single-link files; an empty stranded temp stays
+/// as inert foreign-preserved residue), which the next save on this
 /// publish path removes (after the bounded enumeration passes fully) and
 /// replaces with a fresh publication; oversized or foreign-container states
 /// fail closed byte-identical, leaving residue for the operator, while
@@ -730,9 +732,10 @@ fn stage_sidecar_inner_is_valid(
 /// pattern-matching name alone proves nothing because an innocent
 /// predecessor/peer can pre-create a same-pattern file with foreign bytes.
 /// Provenance is the content this writer exclusively writes (exact versioned
-/// marker or a strict prefix left by an interrupted write) in a regular
-/// single-link file (see `sidecar_pattern_temp_is_own_residue`); anything
-/// else pattern-named is foreign, preserved byte-identical and ignored.
+/// marker or a non-empty strict prefix left by an interrupted write) in a
+/// regular single-link file (see `sidecar_pattern_temp_is_own_residue`);
+/// anything else pattern-named (including empty files) is foreign, preserved
+/// byte-identical and ignored.
 /// Threat model is innocent predecessor/peer data (seq880 magic-bytes
 /// standard), not adversarial local forgers.
 /// from an interrupted publish.
@@ -773,13 +776,17 @@ fn is_sidecar_attempt_temp_name(name: &std::ffi::OsStr) -> bool {
 /// (regular file; symlink/dir/other is foreign, never followed); on unix
 /// metadata `nlink == 1` (other platforms skip this check); a bounded read
 /// (`take(marker_len + 1)`) yields exactly the full versioned marker or a
-/// strict prefix of it (empty qualifies).
+/// non-empty strict prefix of it.
 ///
-/// Longer-than-marker, padded, garbage, unreadable, non-regular, nlink > 1,
-/// or metadata error is foreign pattern data: preserved byte-identical and
-/// ignored (it does not block publication). Threat model is innocent
-/// predecessor/peer data (seq880 magic-bytes standard), not adversarial
-/// local forgers.
+/// Empty content is preserved by design because zero bytes establish no
+/// provenance (a peer may own an empty pattern-named file; our own
+/// crash-after-create empty temp remains as inert residue).
+///
+/// Longer-than-marker, empty, padded, garbage, unreadable, non-regular,
+/// nlink > 1, or metadata error is foreign pattern data: preserved
+/// byte-identical and ignored (it does not block publication). Threat model
+/// is innocent predecessor/peer data (seq880 magic-bytes standard), not
+/// adversarial local forgers.
 fn sidecar_pattern_temp_is_own_residue(
     temp_path: &std::path::Path,
     versioned_marker: &[u8],
@@ -819,7 +826,9 @@ fn sidecar_pattern_temp_is_own_residue(
     if bytes == versioned_marker {
         return true;
     }
-    bytes.len() < versioned_marker.len() && versioned_marker.starts_with(&bytes)
+    !bytes.is_empty()
+        && bytes.len() < versioned_marker.len()
+        && versioned_marker.starts_with(&bytes)
 }
 
 /// Per-attempt temp suffix entropy (seq945).

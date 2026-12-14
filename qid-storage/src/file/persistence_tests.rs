@@ -2934,17 +2934,101 @@ async fn stage_legacy_save_reclaims_interrupted_inner_publication() {
     // seq945: a crash between attempt-temp creation and its rename to the
     // inner `owner` strands only `owner.tmp-<64 hex>` pattern temps, never a
     // partial inner marker (the inner marker appears only via atomic rename).
-    // seq948: the pattern alone is not provenance — only empty, prefix or
+    // seq948: the pattern alone is not provenance — only non-empty prefix or
     // full-marker bytes in a regular single-link file are our residue and go;
     // foreign pattern bytes are preserved and ignored (see the seq948 garbage
-    // case below). The next legacy-migration save removes own residue and
-    // publishes the exact inner marker, leaving no own temp behind.
-    // Recovery afterwards reclaims an interrupted save through the inner
-    // marker.
+    // case below). seq950: an empty pattern-named file is foreign by design
+    // (zero bytes prove nothing) and is preserved byte-identical alongside
+    // the fresh inner marker. The next legacy-migration save removes own
+    // residue and publishes the exact inner marker, leaving no own temp
+    // behind. Recovery afterwards reclaims an interrupted save through the
+    // inner marker.
     let pattern_path = |sidecar: &std::path::Path, fill: char| {
         sidecar.join(format!("owner.tmp-{}", fill.to_string().repeat(64)))
     };
-    for label in ["empty temp", "partial temp", "full marker temp"] {
+    // seq950: a sole empty pattern-named file is preserved, not reclaimed.
+    {
+        let label = "empty temp";
+        let (file, repo) = TestFile::new().await;
+        repo.create_token_family(&family("reclaim-kept", "h", Some(200)))
+            .await
+            .unwrap();
+        let stage_dir = file.0.with_added_extension("stage");
+        let owner_path = stage_dir.join("owner");
+        let stage_file = stage_dir.join("current.tmp");
+        let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+        let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
+        let temp_path = pattern_path(&sidecar_path, 'a');
+        let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+        let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+        std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+        let _ = std::fs::remove_dir_all(&sidecar_path);
+        std::fs::create_dir_all(&sidecar_path).unwrap();
+        std::fs::write(&temp_path, b"").unwrap();
+        assert!(
+            !inner_path.exists(),
+            "{label}: precondition: no inner marker yet"
+        );
+        repo.create_token_family(&family("reclaim-next", "h2", None))
+            .await
+            .unwrap_or_else(|e| {
+                panic!("{label}: save with empty pattern file must succeed, got {e:?}")
+            });
+        assert_eq!(
+            std::fs::read(&owner_path).unwrap(),
+            basename.as_bytes(),
+            "{label}: legacy owner must stay byte-identical"
+        );
+        assert_eq!(
+            std::fs::read(&inner_path).unwrap(),
+            versioned.as_bytes(),
+            "{label}: inner marker must hold exact versioned bytes"
+        );
+        assert_eq!(
+            std::fs::read(&temp_path).unwrap(),
+            b"",
+            "{label}: empty pattern file must survive byte-identical"
+        );
+        assert_eq!(
+            std::fs::metadata(&temp_path).unwrap().len(),
+            0,
+            "{label}: empty pattern file must stay empty"
+        );
+        let mut inner_names: Vec<String> = std::fs::read_dir(&sidecar_path)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        inner_names.sort();
+        let mut expected = vec![
+            "owner".to_string(),
+            temp_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        expected.sort();
+        assert_eq!(
+            inner_names, expected,
+            "{label}: empty file must remain alongside inner, got {inner_names:?}"
+        );
+        assert!(
+            !stage_file.exists(),
+            "{label}: successful save must not strand a stage file"
+        );
+        drop(repo);
+        std::fs::write(&stage_file, b"garbage-not-json").unwrap();
+        let reopened = file.reopen().await;
+        assert!(
+            !stage_file.exists(),
+            "{label}: inner-marker-attributed residue must be reclaimed"
+        );
+        assert_family(&reopened, "reclaim-kept", "h", Some(200)).await;
+        assert_family(&reopened, "reclaim-next", "h2", None).await;
+        drop(reopened);
+    }
+    for label in ["partial temp", "full marker temp"] {
         let (file, repo) = TestFile::new().await;
         repo.create_token_family(&family("reclaim-kept", "h", Some(200)))
             .await
@@ -2964,7 +3048,6 @@ async fn stage_legacy_save_reclaims_interrupted_inner_publication() {
         let _ = std::fs::remove_dir_all(&sidecar_path);
         std::fs::create_dir_all(&sidecar_path).unwrap();
         let temp_bytes: Vec<u8> = match label {
-            "empty temp" => Vec::new(),
             "partial temp" => versioned.as_bytes()[..5].to_vec(),
             _ => versioned.as_bytes().to_vec(),
         };
@@ -3014,7 +3097,9 @@ async fn stage_legacy_save_reclaims_interrupted_inner_publication() {
         assert_family(&reopened, "reclaim-next", "h2", None).await;
         drop(reopened);
     }
-    // Multiple pattern temps at once: all are our residue and all go.
+    // Multiple pattern temps at once: non-empty prefix and full-marker temps
+    // are our residue and go; the empty pattern file stays byte-identical
+    // alongside the fresh inner marker.
     {
         let (file, repo) = TestFile::new().await;
         repo.create_token_family(&family("reclaim-kept", "h", Some(200)))
@@ -3047,10 +3132,28 @@ async fn stage_legacy_save_reclaims_interrupted_inner_publication() {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
         inner_names.sort();
+        let empty_name = pattern_path(&sidecar_path, 'a')
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut expected = vec!["owner".to_string(), empty_name];
+        expected.sort();
         assert_eq!(
-            inner_names,
-            vec!["owner".to_string()],
-            "multi-temp: no temp may remain after reclaim, got {inner_names:?}"
+            inner_names, expected,
+            "multi-temp: only the empty file may remain after reclaim, got {inner_names:?}"
+        );
+        assert_eq!(
+            std::fs::read(pattern_path(&sidecar_path, 'a')).unwrap(),
+            b"",
+            "multi-temp: empty pattern file must survive byte-identical"
+        );
+        assert_eq!(
+            std::fs::metadata(pattern_path(&sidecar_path, 'a'))
+                .unwrap()
+                .len(),
+            0,
+            "multi-temp: empty pattern file must stay empty"
         );
         assert!(
             !stage_file.exists(),
@@ -3137,6 +3240,83 @@ async fn stage_legacy_save_ignores_foreign_pattern_temp_seq948() {
     assert!(
         !stage_file.exists(),
         "seq948: successful save must not strand a stage file"
+    );
+}
+
+#[tokio::test]
+async fn stage_legacy_save_ignores_empty_pattern_temp_seq950() {
+    // seq950: a sole empty pattern-named `owner.tmp-<64 hex>` regular file is
+    // foreign by design — zero bytes establish no provenance (a peer may own
+    // an empty pattern-named file; our own crash-after-create empty temp
+    // remains as inert residue). The save must SUCCEED, leave the empty file
+    // byte-identical (len 0), and publish the exact inner marker alongside
+    // it, exactly like other foreign pattern entries.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("empty950-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let stage_file = stage_dir.join("current.tmp");
+    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
+    let temp_path = sidecar_path.join(format!("owner.tmp-{}", "b".repeat(64)));
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+    std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+    let _ = std::fs::remove_dir_all(&sidecar_path);
+    std::fs::create_dir_all(&sidecar_path).unwrap();
+    std::fs::write(&temp_path, b"").unwrap();
+    assert!(
+        !inner_path.exists(),
+        "seq950 precondition: no inner marker yet"
+    );
+    repo.create_token_family(&family("empty950-next", "h2", None))
+        .await
+        .expect("seq950: empty pattern file must not block publication");
+    assert_eq!(
+        std::fs::read(&temp_path).unwrap(),
+        b"",
+        "seq950: empty pattern file must survive byte-identical"
+    );
+    assert_eq!(
+        std::fs::metadata(&temp_path).unwrap().len(),
+        0,
+        "seq950: empty pattern file must stay empty"
+    );
+    assert_eq!(
+        std::fs::read(&inner_path).unwrap(),
+        versioned.as_bytes(),
+        "seq950: inner marker must hold exact versioned bytes"
+    );
+    assert_eq!(
+        std::fs::read(&owner_path).unwrap(),
+        basename.as_bytes(),
+        "seq950: legacy owner must stay byte-identical"
+    );
+    let mut inner_names: Vec<String> = std::fs::read_dir(&sidecar_path)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    inner_names.sort();
+    assert!(
+        inner_names.contains(&"owner".to_string()),
+        "seq950: inner marker must be published, got {inner_names:?}"
+    );
+    assert!(
+        inner_names.contains(
+            &temp_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        ),
+        "seq950: empty pattern file must remain alongside inner, got {inner_names:?}"
+    );
+    assert!(
+        !stage_file.exists(),
+        "seq950: successful save must not strand a stage file"
     );
 }
 

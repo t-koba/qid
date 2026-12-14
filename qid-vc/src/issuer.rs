@@ -358,7 +358,7 @@ pub async fn issue_credential_from_bearer<R: Repository>(
         if let Some(idx) = assigned.status_list_index {
             credential.status.status_list = Some(TokenStatusListRef {
                 idx,
-                uri: token_status_list_uri(&realm.issuer, &realm.id),
+                uri: token_status_list_uri(&state.plan.public_base_url, &realm.id),
             });
         }
     }
@@ -727,7 +727,7 @@ pub async fn issue_dc_sd_jwt_from_bearer<R: Repository>(
             serde_json::json!({
                 "status_list": {
                     "idx": idx,
-                    "uri": crate::status::token_status_list_uri(&realm.issuer, &realm.id),
+                    "uri": crate::status::token_status_list_uri(&state.plan.public_base_url, &realm.id),
                 }
             }),
         );

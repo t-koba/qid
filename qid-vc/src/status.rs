@@ -203,14 +203,17 @@ const TOKEN_STATUS_LIST_CONTENT_TYPE: &str = "application/statuslist+jwt";
 /// Lifetime of a signed status list, in seconds.
 const TOKEN_STATUS_LIST_TTL_SECONDS: u64 = 300;
 
-/// List URI for a realm's Token Status List: the credential issuer string
-/// plus the realm path segment. The segment is deliberate: issuers are
-/// path-discriminated per realm while the per-credential status route
-/// resolves its realm from the stored record, not the path.
-pub fn token_status_list_uri(issuer: &str, realm_id: &str) -> String {
+/// List URI for a realm's Token Status List: a base URL plus the path
+/// `/vc/v1/status-list/{realm_id}`, which is the single registered route;
+/// the realm segment discriminates path-scoped issuers. The base must be
+/// the deployment public base URL (the same base as the per-credential
+/// status endpoint), not the realm issuer: path issuers such as
+/// `https://id.example.com/realms/corp` have no route below their issuer
+/// path, so an issuer-derived URI would be unreachable.
+pub fn token_status_list_uri(base_url: &str, realm_id: &str) -> String {
     format!(
         "{}/vc/v1/status-list/{}",
-        issuer.trim_end_matches('/'),
+        base_url.trim_end_matches('/'),
         realm_id
     )
 }
@@ -303,7 +306,12 @@ async fn serve_token_status_list<R: Repository>(
     );
     let claims = JwtClaims {
         iss: Some(realm.issuer.clone()),
-        sub: None,
+        // Draft section 5.1: `sub` is the list URI as carried in issued
+        // credentials; section 6 requires relying parties to check it.
+        sub: Some(token_status_list_uri(
+            &state.plan.public_base_url,
+            &realm.id,
+        )),
         aud: None,
         exp: Some((now + TOKEN_STATUS_LIST_TTL_SECONDS) as usize),
         nbf: None,

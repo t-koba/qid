@@ -4013,6 +4013,11 @@ async fn token_status_list_endpoint_serves_signed_list_and_reflects_revocation()
         .unwrap()
         .claims;
     assert_eq!(list_claims.iss.as_deref(), Some("https://id.example.com"));
+    // Draft section 5.1: `sub` equals the list URI carried in credentials.
+    assert_eq!(
+        list_claims.sub.as_deref(),
+        Some(vc["status"]["status_list"]["uri"].as_str().unwrap())
+    );
     assert_eq!(list_claims.extra["status_list"]["bits"], 1);
     assert_eq!(
         list_claims.exp.unwrap() - list_claims.iat.unwrap(),

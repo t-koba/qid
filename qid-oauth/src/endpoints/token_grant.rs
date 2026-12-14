@@ -37,12 +37,7 @@ pub(super) async fn redeem_code<R: Repository>(
     let code = req.code.as_deref().ok_or_else(|| QidError::BadRequest {
         message: "code required".to_string(),
     })?;
-    let redirect_uri = req
-        .redirect_uri
-        .as_deref()
-        .ok_or_else(|| QidError::BadRequest {
-            message: "redirect_uri required".to_string(),
-        })?;
+    let redirect_uri = req.redirect_uri.as_deref();
 
     let code_hash = qid_core::util::sha256_base64url(code);
     let auth_code = state
@@ -53,10 +48,18 @@ pub(super) async fn redeem_code<R: Repository>(
             message: "invalid code".to_string(),
         })?;
 
+    // A supplied redirect_uri must equal the code's. Omitting it is the
+    // OAuth 2.1 redemption shape (draft-ietf-oauth-v2-1 §4.1.3/§10.2):
+    // accepted only for PKCE-bound codes, whose verifier is enforced
+    // below; non-PKCE codes keep the RFC 6749 requirement.
+    let redirect_uri_matches = match redirect_uri {
+        Some(supplied) => supplied == auth_code.redirect_uri,
+        None => auth_code.code_challenge.is_some(),
+    };
     if code.starts_with(crate::client_metadata::CODE_PREFIX) != cimd
         || auth_code.used
         || auth_code.expires_at <= qid_core::util::now_seconds()
-        || auth_code.redirect_uri != redirect_uri
+        || !redirect_uri_matches
         || auth_code.client_id != client.client_id
         || auth_code.realm_id != client.realm_id
     {

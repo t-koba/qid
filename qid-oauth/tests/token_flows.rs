@@ -3130,6 +3130,128 @@ async fn refresh_keeps_implicit_client_audience_after_unrelated_server_registrat
 }
 
 #[tokio::test]
+async fn pkce_code_redeems_without_redirect_uri_and_wrong_one_still_fails() {
+    // OAuth 2.1 draft redemption omits redirect_uri and relies on the
+    // PKCE verifier; a supplied value must still match exactly.
+    let (app, token_path, state) = setup_with_oauth(|_oauth| {}).await;
+    let code = "omit-redirect-code-1";
+    let verifier = "e1f2a3b4c5d60718293a4b5c6d7e8f9012345678abc";
+    create_user_with_code(
+        &state,
+        "omit-redirect-user",
+        code,
+        verifier,
+        vec!["read".to_string()],
+        Some(1234),
+        None,
+        vec!["pwd".to_string()],
+        Vec::new(),
+    )
+    .await;
+    let redeem = |extra: &str| {
+        Request::builder()
+            .method(Method::POST)
+            .uri(&token_path)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "grant_type=authorization_code&code={}&client_id=test-client&code_verifier={}{}",
+                urlencoding::encode(code),
+                urlencoding::encode(verifier),
+                extra,
+            )))
+            .unwrap()
+    };
+    // Wrong supplied redirect_uri: rejected, and the code is not spent.
+    let response = app
+        .clone()
+        .oneshot(redeem(
+            "&redirect_uri=https%3A%2F%2Fapp.example.com%2Fwrong",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = json_body(response).await;
+    assert_eq!(body["error"], "invalid_grant");
+    // Omitted redirect_uri with the PKCE verifier: redeemed.
+    let response = app.clone().oneshot(redeem("")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn non_pkce_code_without_redirect_uri_still_rejected() {
+    // RFC 6749 shape kept for codes without a PKCE challenge: omission
+    // fails as an invalid code, the exact redirect_uri still redeems.
+    let (app, token_path, state) = setup_with_oauth(|_oauth| {}).await;
+    state
+        .repo
+        .create_user(&User {
+            id: "omit-nonpkce-user".to_string(),
+            realm_id: "test".to_string(),
+            email: Some("omit-nonpkce-user@example.com".to_string()),
+            email_verified: true,
+            display_name: Some("omit-nonpkce-user".to_string()),
+            failed_login_attempts: 0,
+            locked_until: None,
+            org: None,
+        })
+        .await
+        .unwrap();
+    let code = "omit-nonpkce-code-1";
+    state
+        .repo
+        .create_authorization_code(&AuthorizationCode {
+            id_token_verified_claims: None,
+            userinfo_verified_claims: None,
+            code_hash: util::sha256_base64url(code),
+            client_id: "test-client".to_string(),
+            user_id: "omit-nonpkce-user".to_string(),
+            realm_id: "test".to_string(),
+            redirect_uri: "https://app.example.com/callback".to_string(),
+            state: None,
+            nonce: None,
+            auth_time: Some(1234),
+            acr: None,
+            amr: vec!["pwd".to_string()],
+            code_challenge: None,
+            code_challenge_method: None,
+            scopes: vec!["read".to_string()],
+            resource: Vec::new(),
+            authorization_details: None,
+            expires_at: util::now_seconds() + 300,
+            used: false,
+            created_at: util::now_seconds(),
+            session_id: None,
+            dpop_jkt: None,
+        })
+        .await
+        .unwrap();
+    let redeem = |extra: &str| {
+        Request::builder()
+            .method(Method::POST)
+            .uri(&token_path)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "grant_type=authorization_code&code={}&client_id=test-client{}",
+                urlencoding::encode(code),
+                extra,
+            )))
+            .unwrap()
+    };
+    let response = app.clone().oneshot(redeem("")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = json_body(response).await;
+    assert_eq!(body["error"], "invalid_grant");
+    let response = app
+        .clone()
+        .oneshot(redeem(
+            "&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn refresh_preserves_original_scope_ceiling() {
     // RFC 6749 section 6: omitted scope means the original grant, explicit
     // scope must be a subset, and the replacement refresh token keeps the

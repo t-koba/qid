@@ -522,7 +522,6 @@ fn categorize_grant_error(err: QidError) -> TokenEndpointError {
     let malformed_parameter = matches!(
         message.as_str(),
         "code required"
-            | "redirect_uri required"
             | "refresh_token required"
             | "assertion required"
             | "subject_token required for token exchange"

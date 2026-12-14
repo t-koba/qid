@@ -73,8 +73,9 @@ send a direct authorization request with the admitted document URL as `client_id
 `authorization_details` is supported for these clients. Realm JARM and DPoP
 rules still apply. Discovery failures do not redirect.
 
-Redeem with `grant_type=authorization_code`, `client_id`, `code`, the same
-`redirect_uri` and `code_verifier` (public authentication method `none`).
+Redeem with `grant_type=authorization_code`, `client_id`, `code` and
+`code_verifier` (public authentication method `none`); `redirect_uri` may be
+repeated exactly or omitted for these PKCE-bound codes.
 Omit `audience` and `authorization_details`. The code binds the target and
 permissions: omit `resource` and `scope` or repeat their exact values. qid fetches the document again and checks
 the current redirect and policy before spending the code. Transient discovery

@@ -537,8 +537,7 @@ fn build_saml_bearer_assertion_with_name_id_attributes(
 ) -> String {
     build_saml_bearer_assertion_with_name_id_attributes_and_recipient(
         subject,
-        audience,
-        audience,
+        (audience, audience),
         expires_at,
         issuer,
         signer,
@@ -553,17 +552,15 @@ fn build_saml_bearer_assertion_with_audience_and_recipient(
     recipient: &str,
     expires_at: u64,
     issuer: &str,
-    cert_pem: &str,
-    key_pem: &str,
+    signer: (&str, &str),
     assertion_id: &str,
 ) -> String {
     build_saml_bearer_assertion_with_name_id_attributes_and_recipient(
         subject,
-        audience,
-        recipient,
+        (audience, recipient),
         expires_at,
         issuer,
-        (cert_pem, key_pem),
+        signer,
         assertion_id,
         "",
     )
@@ -571,14 +568,14 @@ fn build_saml_bearer_assertion_with_audience_and_recipient(
 
 fn build_saml_bearer_assertion_with_name_id_attributes_and_recipient(
     subject: &str,
-    audience: &str,
-    recipient: &str,
+    target: (&str, &str),
     expires_at: u64,
     issuer: &str,
     signer: (&str, &str),
     assertion_id: &str,
     name_id_attributes: &str,
 ) -> String {
+    let (audience, recipient) = target;
     let (cert_pem, key_pem) = signer;
     let now = util::now_seconds();
     let unsigned = format!(
@@ -1676,8 +1673,7 @@ async fn token_exchange_saml_subject_and_actor_remain_token_endpoint_only() {
         &token_url,
         expires_at,
         issuer,
-        cert,
-        key,
+        (cert, key),
         "assert-saml-exchange-issuer-subject",
     );
     let subject_body = format!(
@@ -1698,8 +1694,7 @@ async fn token_exchange_saml_subject_and_actor_remain_token_endpoint_only() {
         &token_url,
         expires_at,
         issuer,
-        cert,
-        key,
+        (cert, key),
         "assert-saml-exchange-issuer-actor",
     );
     let actor_body = format!(
@@ -1726,8 +1721,7 @@ async fn saml_bearer_grant_accepts_issuer_audience_but_requires_token_endpoint_r
         &token_url,
         expires_at,
         issuer,
-        cert,
-        key,
+        (cert, key),
         "assert-saml-issuer-audience",
     );
     let body = format!(
@@ -1743,8 +1737,7 @@ async fn saml_bearer_grant_accepts_issuer_audience_but_requires_token_endpoint_r
         "https://id.example.com/not-token",
         expires_at,
         issuer,
-        cert,
-        key,
+        (cert, key),
         "assert-saml-wrong-recipient",
     );
     let body = format!(

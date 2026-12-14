@@ -2278,7 +2278,10 @@ async fn stage_recovery_rejects_bare_and_stale_owner_markers() {
         // the ambiguous file aside.
         std::fs::remove_file(&a_stage_file).unwrap();
         std::fs::remove_file(&owner_path).unwrap();
-        let _ = std::fs::remove_dir_all(a_stage_dir.join("qid-stage-owner-v1"));
+        let _ = std::fs::remove_dir_all(stage_owner_sidecar_path(
+            &a_stage_dir,
+            path_a.file_name().unwrap(),
+        ));
     }
 
     // With the versioned marker for this store, recovery reclaims the slot.
@@ -2298,18 +2301,114 @@ async fn stage_recovery_rejects_bare_and_stale_owner_markers() {
 }
 
 #[tokio::test]
+async fn stage_recovery_rejects_preexisting_fixed_name_sidecar_directory() {
+    // Seq 938: attribution comes from the store-specific digest name, not
+    // from the type of an entry at a fixed name. A predecessor ordinary
+    // directory at the old fixed name `qid-stage-owner-v1`, or at another
+    // store's digest name, must NOT authorize reclaiming an ambiguous
+    // `current.tmp` under an exact legacy `owner`. Both cases fail closed
+    // with every byte surviving.
+    let dir = tempfile::tempdir().unwrap();
+    let path_a = dir.path().join("a.json");
+    {
+        let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
+        repo_a
+            .create_token_family(&family("a-kept", "h-a", Some(200)))
+            .await
+            .unwrap();
+    }
+    let seed_path = dir.path().join("seed.json");
+    {
+        let seed = FileRepository::new(seed_path.to_str().unwrap())
+            .await
+            .unwrap();
+        seed.create_token_family(&family("b-kept", "h-b", Some(200)))
+            .await
+            .unwrap();
+    }
+    let seed_bytes = std::fs::read(&seed_path).unwrap();
+    let a_stage_dir = path_a.with_added_extension("stage");
+    let a_stage_file = a_stage_dir.join("current.tmp");
+    let owner_path = a_stage_dir.join("owner");
+    let basename = path_a.file_name().unwrap().to_string_lossy().into_owned();
+    let other_digest = stage_owner_sidecar_name(std::ffi::OsStr::new("other.json"));
+    assert_ne!(
+        other_digest,
+        stage_owner_sidecar_name(path_a.file_name().unwrap()),
+        "other-store digest must differ from this store's digest name"
+    );
+    let cases: Vec<(String, std::path::PathBuf)> = vec![
+        (
+            "old fixed name".to_string(),
+            a_stage_dir.join("qid-stage-owner-v1"),
+        ),
+        (
+            "other-store digest".to_string(),
+            a_stage_dir.join(&other_digest),
+        ),
+    ];
+    for (label, decoy_dir) in &cases {
+        std::fs::create_dir_all(&a_stage_dir).unwrap();
+        std::fs::write(&a_stage_file, &seed_bytes).unwrap();
+        std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+        std::fs::create_dir_all(decoy_dir).unwrap();
+        let inner = decoy_dir.join("inner.txt");
+        std::fs::write(&inner, b"predecessor-data").unwrap();
+        let before_tmp = std::fs::read(&a_stage_file).unwrap();
+        let error = FileRepository::new(path_a.to_str().unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&a_stage_file.display().to_string()),
+            "{label}: refusal must name the ambiguous stage file, got {error:?}"
+        );
+        assert!(
+            error.to_string().contains("move it aside"),
+            "{label}: refusal must instruct the operator to move the file aside, got {error:?}"
+        );
+        assert_eq!(
+            std::fs::read(&a_stage_file).unwrap(),
+            before_tmp,
+            "{label}: unattributable bytes must survive byte-for-byte"
+        );
+        assert_eq!(
+            std::fs::read(&owner_path).unwrap(),
+            basename.as_bytes(),
+            "{label}: legacy owner must survive byte-for-byte"
+        );
+        assert!(
+            decoy_dir.is_dir(),
+            "{label}: predecessor directory must survive"
+        );
+        assert_eq!(
+            std::fs::read(&inner).unwrap(),
+            b"predecessor-data",
+            "{label}: predecessor directory contents must survive byte-for-byte"
+        );
+        // Next case starts from a clean slot, as if the operator had moved
+        // the ambiguous file aside.
+        std::fs::remove_file(&a_stage_file).unwrap();
+        std::fs::remove_file(&owner_path).unwrap();
+        let _ = std::fs::remove_dir_all(decoy_dir);
+    }
+}
+
+#[tokio::test]
 async fn stage_legacy_migration_creates_sidecar_and_reclaims() {
     // Exact legacy `owner` + no sidecar: the next save atomically publishes
-    // the reserved sidecar directory `qid-stage-owner-v1` with `mkdir`
-    // (no temp files, owner left byte-identical), and recovery afterwards
-    // recognizes the sidecar.
+    // the store-specific reserved sidecar directory (see
+    // `stage_owner_sidecar_name`) with `mkdir` (no temp files, owner left
+    // byte-identical), and recovery afterwards recognizes the sidecar.
     let (file, repo) = TestFile::new().await;
     repo.create_token_family(&family("legacy-kept", "h", Some(200)))
         .await
         .unwrap();
     let stage_dir = file.0.with_added_extension("stage");
     let owner_path = stage_dir.join("owner");
-    let sidecar_path = stage_dir.join("qid-stage-owner-v1");
+    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let sidecar_name = stage_owner_sidecar_name(file.0.file_name().unwrap());
     let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
     assert_eq!(
         stage_owner_marker_legacy_content(file.0.file_name().unwrap()),
@@ -2359,7 +2458,7 @@ async fn stage_legacy_migration_creates_sidecar_and_reclaims() {
     names.sort();
     assert_eq!(
         names,
-        vec!["owner".to_string(), "qid-stage-owner-v1".to_string()],
+        vec!["owner".to_string(), sidecar_name.clone()],
         "legacy migration must create only the sidecar directory, got {names:?}"
     );
     // A further save with legacy + sidecar dir succeeds with no temp work.
@@ -2379,7 +2478,7 @@ async fn stage_legacy_migration_creates_sidecar_and_reclaims() {
     names.sort();
     assert_eq!(
         names,
-        vec!["owner".to_string(), "qid-stage-owner-v1".to_string()],
+        vec!["owner".to_string(), sidecar_name.clone()],
         "steady legacy+sidecar save must create no temp files, got {names:?}"
     );
     drop(repo);
@@ -2462,16 +2561,16 @@ async fn stage_legacy_migration_creates_sidecar_and_reclaims() {
 
 #[tokio::test]
 async fn stage_legacy_save_refuses_when_sidecar_blocked() {
-    // A collision at the reserved sidecar path with a non-directory fails
-    // before staging: no `current.tmp` is created and the blocker is left
-    // untouched.
+    // A collision at the store-specific reserved sidecar path with a
+    // non-directory fails before staging: no `current.tmp` is created and
+    // the blocker is left untouched.
     let (file, repo) = TestFile::new().await;
     repo.create_token_family(&family("blocked-kept", "h", Some(200)))
         .await
         .unwrap();
     let stage_dir = file.0.with_added_extension("stage");
     let owner_path = stage_dir.join("owner");
-    let sidecar_path = stage_dir.join("qid-stage-owner-v1");
+    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
     let stage_file = stage_dir.join("current.tmp");
     let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
     std::fs::write(&owner_path, basename.as_bytes()).unwrap();
@@ -2677,7 +2776,7 @@ async fn stage_legacy_save_with_full_slot_set_succeeds_via_sidecar() {
             basename.as_bytes(),
             "attempt {index}: exact legacy owner must stay byte-identical (never upgraded)"
         );
-        let sidecar_path = stage_dir.join("qid-stage-owner-v1");
+        let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
         assert!(
             std::fs::symlink_metadata(&sidecar_path)
                 .map(|m| m.file_type().is_dir())
@@ -2702,7 +2801,7 @@ async fn stage_legacy_save_with_full_slot_set_succeeds_via_sidecar() {
             "attempt {index}: `owner` must remain, got {after:?}"
         );
         assert!(
-            after.contains(&"qid-stage-owner-v1".to_string()),
+            after.contains(&stage_owner_sidecar_name(file.0.file_name().unwrap()),),
             "attempt {index}: sidecar must remain, got {after:?}"
         );
         for slot in 0..8u32 {
@@ -2741,9 +2840,12 @@ async fn stage_legacy_save_with_full_slot_set_succeeds_via_sidecar() {
         "recovery must leave the exact legacy owner byte-identical"
     );
     assert!(
-        std::fs::symlink_metadata(stage_dir.join("qid-stage-owner-v1"))
-            .map(|m| m.file_type().is_dir())
-            .unwrap_or(false),
+        std::fs::symlink_metadata(stage_owner_sidecar_path(
+            &stage_dir,
+            file.0.file_name().unwrap(),
+        ))
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false),
         "recovery must leave the sidecar directory in place"
     );
     assert_family(&reopened, "blocked-kept", "h", Some(200)).await;
@@ -2928,7 +3030,10 @@ async fn stage_recovery_rejects_padded_versioned_owner_marker() {
         // the ambiguous file aside.
         std::fs::remove_file(&a_stage_file).unwrap();
         std::fs::remove_file(&owner_path).unwrap();
-        let _ = std::fs::remove_dir_all(a_stage_dir.join("qid-stage-owner-v1"));
+        let _ = std::fs::remove_dir_all(stage_owner_sidecar_path(
+            &a_stage_dir,
+            path_a.file_name().unwrap(),
+        ));
     }
 }
 

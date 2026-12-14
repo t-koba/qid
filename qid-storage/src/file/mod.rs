@@ -469,20 +469,35 @@ fn owner_marker_bytes_match(actual: &[u8], expected: &[u8]) -> bool {
     actual == expected
 }
 
-/// Fixed reserved sidecar directory name inside each per-store stage dir.
+/// Store-specific reserved sidecar directory name inside each per-store stage dir.
 ///
-/// The entry `<store>.stage/qid-stage-owner-v1` identifies this protocol via
-/// its fixed reserved name under that store-specific stage dir; it carries
-/// no content file. Directory creation (`create_dir`) is one atomic
-/// publication and cannot leave a partial marker, nor overwrite a foreign
-/// entry. The sidecar is persistent authorization metadata referenced by
-/// recovery while the stage dir exists: it is not a temporary file, has no
-/// per-save scan, and is never rewritten, deleted or enumerated.
-const STAGE_OWNER_SIDECAR_NAME: &str = "qid-stage-owner-v1";
+/// The entry `<store>.stage/<digest name>` identifies this protocol via its
+/// name, which encodes `sha256_hex` of the versioned marker content for this
+/// store (`stage_owner_marker_content` for the opening store basename). The
+/// digest is part of the name itself, so attribution comes from the name
+/// rather than from trusting the type of an entry at a fixed name: a
+/// predecessor ordinary directory at the old fixed name `qid-stage-owner-v1`
+/// (or at another store's digest name) never authorizes. Predecessor code
+/// never computed this digest, so it cannot have published the name. The
+/// entry carries no content file. Directory creation (`create_dir`) is one
+/// atomic publication and cannot leave a partial marker, nor overwrite a
+/// foreign entry; there are no temp files and no partial state, only the
+/// single atomic `mkdir`. The sidecar is persistent authorization metadata
+/// referenced by recovery while the stage dir exists: it is not a temporary
+/// file, has no per-save scan, and is never rewritten, deleted or enumerated.
+fn stage_owner_sidecar_name(expected_owner: &std::ffi::OsStr) -> String {
+    format!(
+        "qid-stage-owner-v1-{}",
+        qid_core::util::sha256_hex(stage_owner_marker_content(expected_owner).as_bytes())
+    )
+}
 
-/// Reserved sidecar directory path for a stage dir.
-fn stage_owner_sidecar_path(stage_dir: &std::path::Path) -> std::path::PathBuf {
-    stage_dir.join(STAGE_OWNER_SIDECAR_NAME)
+/// Reserved sidecar directory path for a stage dir and its expected owner.
+fn stage_owner_sidecar_path(
+    stage_dir: &std::path::Path,
+    expected_owner: &std::ffi::OsStr,
+) -> std::path::PathBuf {
+    stage_dir.join(stage_owner_sidecar_name(expected_owner))
 }
 
 /// Ambiguous-owner refusal context shared by the save gate and recovery:
@@ -503,9 +518,10 @@ fn ambiguous_stage_owner_message(stage_dir: &std::path::Path) -> String {
 /// - Marker present as a regular file whose bytes are exactly the versioned
 ///   content: leave untouched and permit the save.
 /// - Marker present as a regular file whose bytes are exactly the legacy
-///   bare basename: migrate once by atomically creating the reserved sidecar
-///   directory `qid-stage-owner-v1` with `create_dir` (no temp files, no
-///   rewrite/delete of `owner`). Success proceeds; `AlreadyExists` proceeds
+///   bare basename: migrate once by atomically creating the store-specific
+///   reserved sidecar directory (see `stage_owner_sidecar_name`) with
+///   `create_dir` (no temp files, no rewrite/delete of `owner`). Success
+///   proceeds; `AlreadyExists` proceeds
 ///   only if the sidecar path is a real directory (`symlink_metadata`, never
 ///   followed). If the sidecar is already a real directory, proceed with no
 ///   work. A non-directory collision blocks legacy migration. Any
@@ -543,7 +559,7 @@ fn establish_stage_owner_marker(
     expected_owner: &std::ffi::OsStr,
 ) -> std::io::Result<()> {
     use std::io::Write as _;
-    let sidecar_path = stage_owner_sidecar_path(stage_dir);
+    let sidecar_path = stage_owner_sidecar_path(stage_dir, expected_owner);
     // Reserved sidecar state without following symlinks. A real directory
     // can authorize legacy migration or stand alone if `owner` was removed;
     // other occupants matter only if the legacy marker needs migration. An
@@ -670,8 +686,9 @@ fn establish_stage_owner_marker(
 /// to the opening store (see `stage_tmp_is_attributable`): either the
 /// `owner` marker is a regular file (checked with `SYMLINK_NOFOLLOW`, never
 /// followed) whose bytes are exactly the versioned marker for the opening
-/// store, or the reserved sidecar directory `qid-stage-owner-v1` is a real
-/// directory (checked with `SYMLINK_NOFOLLOW`, never followed). An exact bare
+/// store, or the store-specific reserved sidecar directory (see
+/// `stage_owner_sidecar_name`) is a real directory (checked with
+/// `SYMLINK_NOFOLLOW`, never followed). An exact bare
 /// legacy `owner` alone never attributes: before the stage-namespace
 /// reservation it was not reserved and may be pre-existing user data. When
 /// the sidecar directory is present, the `owner` file (if present) must still
@@ -755,13 +772,15 @@ fn recover_owned_stage(
 ///
 /// Either the `owner` marker is a regular file (never followed) whose bytes
 /// are exactly the versioned marker for the opening store (see
-/// `stage_owner_marker_content`), or the reserved sidecar directory
-/// `qid-stage-owner-v1` is a real directory (never followed). An exact bare
-/// legacy `owner` alone never attributes. When the sidecar directory is
-/// present, a present `owner` must still be exactly versioned or exactly
-/// legacy; a present foreign/padded/non-regular/unreadable `owner` stays
-/// unattributable so conflicting data is never ignored, while a missing
-/// `owner` lets the sidecar alone authorize. Missing, mismatched,
+/// `stage_owner_marker_content`), or the store-specific reserved sidecar
+/// directory (see `stage_owner_sidecar_name`) is a real directory (never
+/// followed). An exact bare legacy `owner` alone never attributes. A
+/// directory at the old fixed name `qid-stage-owner-v1` or at another
+/// store's digest name never attributes. When the store-specific sidecar
+/// directory is present, a present `owner` must still be exactly versioned
+/// or exactly legacy; a present foreign/padded/non-regular/unreadable
+/// `owner` stays unattributable so conflicting data is never ignored, while
+/// a missing `owner` lets the sidecar alone authorize. Missing, mismatched,
 /// non-regular or unreadable markers (without a qualifying sidecar) mean
 /// unattributable.
 #[cfg(unix)]
@@ -774,12 +793,15 @@ fn stage_tmp_is_attributable(
     let Some(expected) = expected_owner else {
         return false;
     };
-    // Reserved sidecar without following symlinks: only a real directory
-    // authorizes. Absent, blocked (file/symlink/other) or unreadable all
-    // count as "no sidecar"; the versioned `owner` below still attributes
-    // on its own.
+    // Store-specific reserved sidecar without following symlinks: only the
+    // digest name derived from the opening store authorizes, and only as a
+    // real directory. Absent, blocked (file/symlink/other), a directory at
+    // the old fixed name or at another store's digest name, or unreadable
+    // all count as "no sidecar"; the versioned `owner` below still
+    // attributes on its own.
+    let sidecar_name = stage_owner_sidecar_name(expected);
     let sidecar_dir = matches!(
-        rustix::fs::statat(dirfd, STAGE_OWNER_SIDECAR_NAME, AtFlags::SYMLINK_NOFOLLOW),
+        rustix::fs::statat(dirfd, sidecar_name.as_str(), AtFlags::SYMLINK_NOFOLLOW),
         Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Directory
     );
     let stat = match rustix::fs::statat(dirfd, "owner", AtFlags::SYMLINK_NOFOLLOW) {
@@ -839,11 +861,12 @@ fn stage_tmp_is_attributable(
 /// A regular `current.tmp` is removed only when it is attributable to the
 /// opening store (see `stage_tmp_is_attributable`): either the `owner`
 /// marker is a regular file (lstat-checked, never followed) whose bytes are
-/// exactly the versioned marker, or the reserved sidecar directory
-/// `qid-stage-owner-v1` is a real directory (lstat-checked, never followed).
-/// An exact bare legacy `owner` alone never attributes. When the sidecar is
-/// present, a present `owner` must still be exactly versioned or exactly
-/// legacy; otherwise recovery refuses to open, naming the ambiguous stage
+/// exactly the versioned marker, or the store-specific reserved sidecar
+/// directory (see `stage_owner_sidecar_name`) is a real directory
+/// (lstat-checked, never followed). An exact bare legacy `owner` alone never
+/// attributes. When the store-specific sidecar is present, a present `owner`
+/// must still be exactly versioned or exactly legacy; otherwise recovery
+/// refuses to open, naming the ambiguous stage
 /// file and instructing the operator to move it aside (or remove it after
 /// confirming it is not a needed store) and retry. Non-regular entries are
 /// left alone; other errors name the stage path. The sidecar is long-lived
@@ -917,14 +940,16 @@ fn recover_owned_stage(
 ///
 /// Either the `owner` marker is a regular file (lstat-checked, never
 /// followed) whose bytes are exactly the versioned marker (see
-/// `stage_owner_marker_content`), or the reserved sidecar directory
-/// `qid-stage-owner-v1` is a real directory (lstat-checked, never followed).
-/// An exact bare legacy `owner` alone never attributes. When the sidecar is
-/// present, a present `owner` must still be exactly versioned or exactly
-/// legacy; a present foreign/padded/non-regular/unreadable `owner` stays
-/// unattributable while a missing `owner` lets the sidecar alone authorize.
-/// Missing, mismatched, non-regular or unreadable markers (without a
-/// qualifying sidecar) mean unattributable.
+/// `stage_owner_marker_content`), or the store-specific reserved sidecar
+/// directory (see `stage_owner_sidecar_name`) is a real directory
+/// (lstat-checked, never followed). An exact bare legacy `owner` alone never
+/// attributes. A directory at the old fixed name `qid-stage-owner-v1` or at
+/// another store's digest name never attributes. When the store-specific
+/// sidecar is present, a present `owner` must still be exactly versioned or
+/// exactly legacy; a present foreign/padded/non-regular/unreadable `owner`
+/// stays unattributable while a missing `owner` lets the sidecar alone
+/// authorize. Missing, mismatched, non-regular or unreadable markers
+/// (without a qualifying sidecar) mean unattributable.
 #[cfg(not(unix))]
 fn stage_tmp_is_attributable(
     stage_dir: &std::path::Path,
@@ -933,11 +958,13 @@ fn stage_tmp_is_attributable(
     let Some(expected) = expected_owner else {
         return false;
     };
-    // Reserved sidecar without following symlinks: only a real directory
-    // authorizes. `symlink_metadata` never follows, so a symlink to a
-    // directory counts as blocked, not as a directory.
+    // Store-specific reserved sidecar without following symlinks: only the
+    // digest name derived from the opening store authorizes, and only as a
+    // real directory. `symlink_metadata` never follows, so a symlink to a
+    // directory counts as blocked, not as a directory. A directory at the old
+    // fixed name or at another store's digest name never attributes.
     let sidecar_dir = matches!(
-        std::fs::symlink_metadata(&stage_owner_sidecar_path(stage_dir)),
+        std::fs::symlink_metadata(&stage_owner_sidecar_path(stage_dir, expected)),
         Ok(meta) if meta.file_type().is_dir()
     );
     let owner_path = stage_dir.join("owner");
@@ -1188,9 +1215,11 @@ impl FileRepository {
         // Ownership-backed staging: writers stage at the fixed inner name
         // `<store>.stage/current.tmp` with owner authorization recorded as
         // `<store>.stage/owner` (versioned when created, never overwritten)
-        // and/or the reserved sidecar directory
-        // `<store>.stage/qid-stage-owner-v1` (atomically published once by
-        // `mkdir` when migrating an exact legacy bare-basename `owner`).
+        // and/or the store-specific reserved sidecar directory
+        // `<store>.stage/<digest name>` (atomically published once by
+        // `mkdir` when migrating an exact legacy bare-basename `owner`;
+        // the name encodes `sha256_hex` of the versioned marker content for
+        // this store, which predecessor code never computed).
         // An exact legacy `owner` alone never attributes. The stage
         // directory alone does not prove ownership of arbitrary contents — a
         // peer repository may be configured inside it, and a predecessor
@@ -1422,8 +1451,9 @@ impl FileRepository {
             // `current.tmp` is staged (see `establish_stage_owner_marker`):
             // an absent marker is created versioned, an exact versioned
             // marker is left untouched, and an exact legacy marker is
-            // migrated once via the atomic sidecar directory (owner left
-            // untouched). Any other content (foreign, padded, garbage),
+            // migrated once via the atomic store-specific sidecar directory
+            // (see `stage_owner_sidecar_name`; owner left untouched). Any
+            // other content (foreign, padded, garbage),
             // non-regular entry, or a blocked legacy migration fails closed
             // here so `current.tmp` is never staged without attributable
             // authorization. Predecessor slot/numbered temps are

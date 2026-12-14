@@ -1044,6 +1044,20 @@ impl ServerPaths {
                     .to_string(),
             });
         } else {
+            // Axum 0.7 treats `:` (path params) and `*` (wildcard) in the
+            // route pattern as router syntax, so an identifier path containing
+            // either would mount a parameter/wildcard route instead of the
+            // literal discovery route. Reject it here, before any router
+            // construction, regardless of collision outcome. A root
+            // identifier (empty path) always passes.
+            let identifier = authzen_identifier_path(public_base_url);
+            if !identifier.is_empty() && (identifier.contains(':') || identifier.contains('*')) {
+                return Err(QidError::Config {
+                    message: format!(
+                        "server.public_base_url identifier path '{identifier}' must not contain ':' or '*' (AuthZEN discovery route would be interpreted as a router pattern)"
+                    ),
+                });
+            }
             let slash_form = format!("{effective}/");
             for (name, value) in &paths {
                 if *name == "well_known_authzen_configuration" {

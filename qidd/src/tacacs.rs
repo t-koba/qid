@@ -189,22 +189,46 @@ async fn handle_connection(
                 };
                 let (status, arguments) = match authenticated_user.as_deref() {
                     Some(authenticated) if authenticated == request.user => {
+                        // RFC 8907: `name=value` is mandatory, `name*value`
+                        // is optional; a client may use either priv-lvl
+                        // form, so the requested level is the largest level
+                        // stated in the header or any priv-lvl argument.
+                        let is_priv_lvl_arg = |arg: &String| {
+                            arg.starts_with("priv-lvl=") || arg.starts_with("priv-lvl*")
+                        };
+                        let parse_priv_lvl = |arg: &String| {
+                            arg.strip_prefix("priv-lvl=")
+                                .or_else(|| arg.strip_prefix("priv-lvl*"))
+                                .and_then(|value| value.parse::<u8>().ok())
+                        };
+                        let had_priv_arg = request.arguments.iter().any(is_priv_lvl_arg);
                         let requested = request
                             .arguments
                             .iter()
-                            .find_map(|arg| {
-                                arg.strip_prefix("priv-lvl=")
-                                    .and_then(|value| value.parse::<u8>().ok())
-                            })
-                            .unwrap_or(request.privilege_level);
+                            .filter_map(parse_priv_lvl)
+                            .chain(std::iter::once(request.privilege_level))
+                            .max()
+                            .unwrap_or(0);
                         let granted = requested.min(max_priv_lvl);
                         let mut arguments: Vec<String> = request
                             .arguments
                             .into_iter()
-                            .filter(|arg| !arg.starts_with("priv-lvl="))
+                            .filter(|arg| !is_priv_lvl_arg(arg))
                             .collect();
                         arguments.push(format!("priv-lvl={granted}"));
-                        (qid_network::tacacs::AUTHOR_STATUS_PASS_ADD, arguments)
+                        // We normalized the privilege arguments, so the
+                        // reply must replace the request's (PASS_REPL);
+                        // PASS_ADD would leave the client's original
+                        // level authorized alongside ours. PASS_ADD is
+                        // only accurate when nothing was modified: no
+                        // priv-lvl argument arrived and the granted level
+                        // equals the header level.
+                        let status = if had_priv_arg || granted != request.privilege_level {
+                            qid_network::tacacs::AUTHOR_STATUS_PASS_REPL
+                        } else {
+                            qid_network::tacacs::AUTHOR_STATUS_PASS_ADD
+                        };
+                        (status, arguments)
                     }
                     _ => (qid_network::tacacs::AUTHOR_STATUS_FAIL, Vec::new()),
                 };
@@ -288,7 +312,7 @@ async fn handle_authentication(
                 *pending = Some(Pending::AwaitingPass(user));
                 encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
                     status: qid_network::tacacs::AUTHEN_STATUS_GETPASS,
-                    flags: 0,
+                    flags: qid_network::tacacs::AUTHEN_FLAG_NOECHO,
                     msg: "Password:".to_string(),
                     data: Vec::new(),
                 })
@@ -417,7 +441,7 @@ async fn handle_authentication(
                         *pending = Some(Pending::AwaitingPass(start.user.clone()));
                         encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
                             status: qid_network::tacacs::AUTHEN_STATUS_GETPASS,
-                            flags: 0,
+                            flags: qid_network::tacacs::AUTHEN_FLAG_NOECHO,
                             msg: "Password:".to_string(),
                             data: Vec::new(),
                         })
@@ -696,6 +720,33 @@ mod tests {
         (reply_header, reply_clear)
     }
 
+    /// Privilege levels a conforming client derives: PASS_REPL replaces
+    /// the request arguments with the reply's; PASS_ADD combines them.
+    /// Both `priv-lvl=` and `priv-lvl*` forms count.
+    fn effective_priv_lvl(
+        request_arguments: &[String],
+        reply_status: u8,
+        reply_arguments: &[String],
+    ) -> Vec<u8> {
+        let combined: Vec<&String> = if reply_status == qid_network::tacacs::AUTHOR_STATUS_PASS_REPL
+        {
+            reply_arguments.iter().collect()
+        } else {
+            request_arguments
+                .iter()
+                .chain(reply_arguments.iter())
+                .collect()
+        };
+        combined
+            .iter()
+            .filter_map(|arg| {
+                arg.strip_prefix("priv-lvl=")
+                    .or_else(|| arg.strip_prefix("priv-lvl*"))
+                    .and_then(|value| value.parse::<u8>().ok())
+            })
+            .collect()
+    }
+
     fn pap_start(user: &str, password: &str) -> Vec<u8> {
         encode_tacacs_authentication_start(&TacacsAuthenticationStart {
             action: 1,
@@ -775,6 +826,11 @@ mod tests {
             roundtrip(&mut stream, &authen_header(session_id, 3, 0), cont_user).await;
         let reply = parse_tacacs_authentication_reply(&clear).unwrap();
         assert_eq!(reply.status, qid_network::tacacs::AUTHEN_STATUS_GETPASS);
+        assert_ne!(
+            reply.flags & qid_network::tacacs::AUTHEN_FLAG_NOECHO,
+            0,
+            "GETPASS must request hidden password input (NOECHO)"
+        );
         let cont_pass = encode_tacacs_authentication_continue(&TacacsAuthenticationContinue {
             user_msg: "s3cret!".to_string(),
             data: Vec::new(),
@@ -999,10 +1055,99 @@ mod tests {
         )
         .await;
         let reply = parse_tacacs_authorization_reply(&clear).unwrap();
-        assert_eq!(reply.status, qid_network::tacacs::AUTHOR_STATUS_PASS_ADD);
+        // Arguments were modified, so replacement semantics are required;
+        // PASS_ADD would leave the request's priv-lvl=15 authorized.
+        assert_eq!(reply.status, qid_network::tacacs::AUTHOR_STATUS_PASS_REPL);
         assert!(reply.arguments.contains(&"service=shell".to_string()));
         assert!(reply.arguments.contains(&"priv-lvl=1".to_string()));
         assert!(!reply.arguments.contains(&"priv-lvl=15".to_string()));
+        assert_eq!(
+            effective_priv_lvl(
+                &["service=shell".to_string(), "priv-lvl=15".to_string()],
+                reply.status,
+                &reply.arguments,
+            ),
+            vec![1],
+            "effective authorization after client combination is the granted level"
+        );
+    }
+
+    #[tokio::test]
+    async fn authorization_optional_priv_lvl_separator_cannot_bypass_ceiling() {
+        let repo = test_repo_with_user("author-optional", "dave", "dave-pass").await;
+        let (addr, _shutdown) = start_tacacs_with_max(repo, 1).await;
+        let mut stream = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .unwrap()
+            .unwrap();
+        let session_id = 0xcccc_0004;
+        let (_reply_header, clear) = roundtrip(
+            &mut stream,
+            &authen_header(session_id, 1, 0),
+            pap_start("dave", "dave-pass"),
+        )
+        .await;
+        let reply = parse_tacacs_authentication_reply(&clear).unwrap();
+        assert_eq!(reply.status, qid_network::tacacs::AUTHEN_STATUS_PASS);
+        let request_arguments = vec!["service=shell".to_string(), "priv-lvl*15".to_string()];
+        let author_body = encode_tacacs_authorization_request(&TacacsAuthorizationRequest {
+            authentication_method: qid_network::tacacs::AUTHOR_METH_TACACSPLUS,
+            privilege_level: 1,
+            authentication_type: qid_network::tacacs::AUTHEN_TYPE_PAP,
+            authentication_service: qid_network::tacacs::AUTHEN_SVC_LOGIN,
+            user: "dave".to_string(),
+            port: String::new(),
+            remote_address: String::new(),
+            arguments: request_arguments.clone(),
+        })
+        .unwrap();
+        let (_reply_header, clear) = roundtrip(
+            &mut stream,
+            &TacacsHeader {
+                version: 0xc1,
+                tacacs_type: TacacsType::Authorization,
+                sequence_number: 3,
+                flags: 0,
+                session_id,
+                length: 0,
+            },
+            author_body,
+        )
+        .await;
+        let reply = parse_tacacs_authorization_reply(&clear).unwrap();
+        assert_eq!(reply.status, qid_network::tacacs::AUTHOR_STATUS_PASS_REPL);
+        assert!(!reply.arguments.contains(&"priv-lvl*15".to_string()));
+        assert_eq!(
+            effective_priv_lvl(&request_arguments, reply.status, &reply.arguments),
+            vec![1],
+            "optional priv-lvl*15 must not survive into the effective authorization"
+        );
+    }
+
+    #[tokio::test]
+    async fn ascii_start_with_user_getpass_uses_noecho() {
+        let repo = test_repo_with_user("ascii-noecho", "carol", "s3cret!").await;
+        let (addr, _shutdown) = start_tacacs(repo).await;
+        let mut stream = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .unwrap()
+            .unwrap();
+        let start = encode_tacacs_authentication_start(&TacacsAuthenticationStart {
+            action: 1,
+            privilege_level: 1,
+            authentication_type: qid_network::tacacs::AUTHEN_TYPE_ASCII,
+            authentication_service: qid_network::tacacs::AUTHEN_SVC_LOGIN,
+            user: "carol".to_string(),
+            port: String::new(),
+            remote_address: String::new(),
+            data: Vec::new(),
+        })
+        .unwrap();
+        let (_reply_header, clear) =
+            roundtrip(&mut stream, &authen_header(0x4444_5555, 1, 0), start).await;
+        let reply = parse_tacacs_authentication_reply(&clear).unwrap();
+        assert_eq!(reply.status, qid_network::tacacs::AUTHEN_STATUS_GETPASS);
+        assert_ne!(reply.flags & qid_network::tacacs::AUTHEN_FLAG_NOECHO, 0);
     }
 
     #[tokio::test]

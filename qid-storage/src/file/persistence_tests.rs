@@ -3034,7 +3034,7 @@ async fn stage_journal_owner_marker_adopts_interrupted_append() {
     // untouched) instead of refusing the store's own files forever. A
     // record-shaped prefix beside a foreign (unparseable) complete line
     // is not an interrupted append and still refuses without mutation.
-    for label in ["interrupted append", "foreign suffix line"] {
+    for label in ["interrupted append", "first append", "foreign suffix line"] {
         let (file, repo) = TestFile::new().await;
         repo.create_token_family(&family("reclaim-kept", "h", Some(200)))
             .await
@@ -3050,21 +3050,23 @@ async fn stage_journal_owner_marker_adopts_interrupted_append() {
         let first = format!("{}\n", "a".repeat(64));
         let journal_bytes = match label {
             "interrupted append" => format!("{first}{}\n", "b".repeat(64)),
+            "first append" => first.clone(),
             _ => format!("{first}not-a-record\n"),
         };
         std::fs::write(&journal_path, &journal_bytes).unwrap();
         // Marker still authenticates only the first complete record, as
         // the crash left it.
-        seed_stage_journal_owner_marker(
-            &sidecar_path,
-            file.0.file_name().unwrap(),
-            first.as_bytes(),
-        );
-        let marker_before = std::fs::read(
-            sidecar_path.join(stage_owner_sidecar_journal_owner_name()),
-        )
-        .unwrap();
-        if label == "interrupted append" {
+        // "first append" carries the initial empty-prefix marker the
+        // ensure step publishes before any record exists.
+        let seeded_prefix: &[u8] = if label == "first append" {
+            b""
+        } else {
+            first.as_bytes()
+        };
+        seed_stage_journal_owner_marker(&sidecar_path, file.0.file_name().unwrap(), seeded_prefix);
+        let marker_before =
+            std::fs::read(sidecar_path.join(stage_owner_sidecar_journal_owner_name())).unwrap();
+        if label != "foreign suffix line" {
             // Adoption itself: state is the interrupted-publication case,
             // and adopting republishes the marker without touching the
             // journal bytes (later save lifecycle may rewrite both).
@@ -3088,8 +3090,7 @@ async fn stage_journal_owner_marker_adopts_interrupted_append() {
                 "adoption must not change journal bytes"
             );
             assert_eq!(
-                std::fs::read(sidecar_path.join(stage_owner_sidecar_journal_owner_name()))
-                    .unwrap(),
+                std::fs::read(sidecar_path.join(stage_owner_sidecar_journal_owner_name())).unwrap(),
                 stage_owner_sidecar_journal_owner_content(
                     file.0.file_name().unwrap(),
                     journal_bytes.as_bytes(),
@@ -3101,7 +3102,7 @@ async fn stage_journal_owner_marker_adopts_interrupted_append() {
         let result = repo
             .create_token_family(&family("adopted-next", "h2", None))
             .await;
-        if label == "interrupted append" {
+        if label != "foreign suffix line" {
             result.unwrap();
         } else {
             assert!(
@@ -3114,8 +3115,7 @@ async fn stage_journal_owner_marker_adopts_interrupted_append() {
                 "refused save must preserve the journal byte-identical"
             );
             assert_eq!(
-                std::fs::read(sidecar_path.join(stage_owner_sidecar_journal_owner_name()))
-                    .unwrap(),
+                std::fs::read(sidecar_path.join(stage_owner_sidecar_journal_owner_name())).unwrap(),
                 marker_before,
                 "refused save must not rewrite the marker"
             );

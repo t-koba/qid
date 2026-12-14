@@ -919,16 +919,21 @@ fn stage_sidecar_journal_marker_is_stale_interrupted(
     if parse_stage_sidecar_journal_bytes(complete, stage_dir).is_err() {
         return false;
     }
+    // The empty prefix is a boundary too: `ensure_..._marker` first
+    // publishes a marker for `b""`, so an interruption after the very
+    // first append leaves that marker beside one complete record.
+    if complete_len > 0
+        && marker_bytes == stage_owner_sidecar_journal_owner_content(expected_owner, b"").as_bytes()
+    {
+        return true;
+    }
     let mut offset = 0usize;
     for line in complete.split_inclusive(|byte| *byte == b'\n') {
         offset += line.len();
         if offset < complete_len
             && marker_bytes
-                == stage_owner_sidecar_journal_owner_content(
-                    expected_owner,
-                    &complete[..offset],
-                )
-                .as_bytes()
+                == stage_owner_sidecar_journal_owner_content(expected_owner, &complete[..offset])
+                    .as_bytes()
         {
             return true;
         }
@@ -1070,7 +1075,9 @@ fn stage_sidecar_journal_owner_marker_state(
 ) -> std::io::Result<StageSidecarJournalMarker> {
     let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
     match std::fs::symlink_metadata(&marker_path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(StageSidecarJournalMarker::Absent),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok(StageSidecarJournalMarker::Absent);
+        }
         Err(_) => return Err(ambiguous_stage_owner_err(stage_dir)),
         Ok(meta) if !meta.file_type().is_file() => {
             return Err(ambiguous_stage_owner_err(stage_dir));
@@ -1099,7 +1106,9 @@ fn stage_sidecar_journal_owner_marker_state(
         // it is unproven and fails closed. Only absent still authorizes.
         let journal_path = sidecar_path.join(stage_owner_sidecar_journal_name());
         match std::fs::symlink_metadata(&journal_path) {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(StageSidecarJournalMarker::Valid),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(StageSidecarJournalMarker::Valid);
+            }
             _ => return Err(ambiguous_stage_owner_err(stage_dir)),
         }
     }
@@ -1375,8 +1384,8 @@ fn adopt_stale_stage_sidecar_journal_marker(
         Ok(meta) if meta.file_type().is_file() => {}
         _ => return Err(ambiguous_stage_owner_err(stage_dir)),
     }
-    let mut journal = std::fs::File::open(&journal_path)
-        .map_err(|_| ambiguous_stage_owner_err(stage_dir))?;
+    let mut journal =
+        std::fs::File::open(&journal_path).map_err(|_| ambiguous_stage_owner_err(stage_dir))?;
     let mut bytes = Vec::new();
     use std::io::Read as _;
     if std::io::Read::by_ref(&mut journal)
@@ -1580,12 +1589,10 @@ fn stage_sidecar_journal_suffixes(
 ) -> std::io::Result<HashSet<String>> {
     let journal_path = sidecar_path.join(stage_owner_sidecar_journal_name());
     match stage_sidecar_journal_owner_marker_state(sidecar_path, expected_owner, stage_dir)? {
-        StageSidecarJournalMarker::Absent => {
-            match std::fs::symlink_metadata(&journal_path) {
-                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashSet::new()),
-                _ => return Err(ambiguous_stage_owner_err(stage_dir)),
-            }
-        }
+        StageSidecarJournalMarker::Absent => match std::fs::symlink_metadata(&journal_path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashSet::new()),
+            _ => return Err(ambiguous_stage_owner_err(stage_dir)),
+        },
         StageSidecarJournalMarker::StaleInterrupted => {
             adopt_stale_stage_sidecar_journal_marker(sidecar_path, expected_owner, stage_dir)?;
         }

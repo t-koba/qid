@@ -759,16 +759,19 @@ fn stage_owner_sidecar_attempt_temp_prefix() -> &'static str {
 /// is only a screen, never provenance: pattern entries are further
 /// classified by journal membership (see `stage_sidecar_journal_suffixes`).
 fn is_sidecar_attempt_temp_name(name: &std::ffi::OsStr) -> bool {
-    const HEX_SUFFIX_LEN: usize = 64;
     let Some(text) = name.to_str() else {
         return false;
     };
     let Some(suffix) = text.strip_prefix(stage_owner_sidecar_attempt_temp_prefix()) else {
         return false;
     };
-    suffix.len() == HEX_SUFFIX_LEN
-        && suffix
-            .bytes()
+    is_stage_hex_field(suffix.as_bytes())
+}
+
+fn is_stage_hex_field(bytes: &[u8]) -> bool {
+    bytes.len() == 64
+        && bytes
+            .iter()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -789,16 +792,21 @@ fn stage_sidecar_attempt_suffix(name: &std::ffi::OsStr) -> Option<String> {
 ///
 /// Ownership of attempt temps is established here, not in their content:
 /// before creating each `owner.tmp-<64 hex>` attempt temp, the publisher
-/// repairs any torn tail, appends the temp's suffix plus `'\n'` in one
-/// write and syncs it (see `journal_stage_sidecar_attempt`). Only pattern
-/// entries whose suffix is recorded here are ever removed (see
-/// `ensure_sidecar_inner_in_existing_dir`). The journal is never consulted
-/// by recovery. Lifecycle invariant (seq957): every ensure-dir pass
+/// repairs any torn tail, durably publishes a pending intent inside
+/// `attempts-owner` for the repaired prefix plus the fresh suffix, then
+/// appends the temp's suffix plus `'\n'` in one write and syncs it (see
+/// `journal_stage_sidecar_attempt`). Only pattern entries whose suffix is
+/// recorded here are ever removed (see
+/// `ensure_sidecar_inner_in_existing_dir`). Store-file recovery does not
+/// consult the journal. Lifecycle invariant (seq957): every ensure-dir pass
 /// truncates the journal to zero after enumeration+retirement passes and
 /// before journaling the new attempt, and appends happen nowhere else, so
 /// journal content is always at most one complete record (plus a torn tail
-/// under 65 bytes) after any sequence of writer crashes; the 128 KiB read
-/// cap therefore only ever rejects foreign/oversized journals.
+/// under 65 bytes) after any sequence of writer crashes; the pending intent
+/// lives inside `attempts-owner`, never as an extra file, and is replaced
+/// by the stable marker once the record is durable, so no pending state
+/// accumulates. The 128 KiB read cap therefore only ever rejects
+/// foreign/oversized journals.
 fn stage_owner_sidecar_journal_name() -> &'static str {
     "attempts"
 }
@@ -831,33 +839,11 @@ fn stage_owner_sidecar_journal_owner_legacy_content(expected_owner: &std::ffi::O
 /// `sha256_hex` of the exact journal complete-prefix bytes this writer last
 /// synced.
 ///
-/// The digest binds the marker to the precise journal bytes, so any journal
-/// whose complete-record prefix does not hash to the recorded digest is
-/// refused WITHOUT mutation (no truncate, no retirement, bytes preserved),
-/// failing closed like the missing-marker case. Validation recomputes over
-/// (a) the full bytes when the journal is complete (empty or newline
-/// terminated), or (b) the complete-line prefix when the remainder is a
-/// valid torn hex tail (lowercase hex, `< 65` bytes, the only bytes this
-/// writer can emit mid-append). A torn tail is tolerated only after a
-/// digest-matching prefix; any other mismatch or any non-hex/overlong tail
-/// fails closed and preserves the journal byte-identical.
-///
-/// Innocent-predecessor standard (same as the versioned `owner` marker):
-/// only bytes this writer produces (`64` lowercase hex + `'\n'` per record,
-/// torn tail `< 65` hex) can be attributed; anything else is foreign.
-/// Crash tradeoff: the marker is rewritten (temp + rename + sync) after
-/// every journal mutation that changes the complete prefix
-/// (create/truncate-to-zero/append) and synced before relying on it. A
-/// torn-tail repair truncation preserves the complete prefix, so its digest
-/// is unchanged and needs no rewrite. A crash between a journal sync and
-/// its marker rewrite leaves the marker authenticating the prior complete
-/// prefix beside newer complete records (`StaleInterrupted`); the next
-/// gated operation adopts that interrupted publication by rewriting the
-/// marker for the full current prefix — predecessor bytes are never lost
-/// and foreign occupants (no authenticating prefix, unparseable suffix)
-/// still fail closed untouched. A crash mid-append leaves a
-/// digest-matching prefix plus a genuine torn tail and still repairs as
-/// today.
+/// Stable validation hashes complete records, tolerating only a torn hex
+/// tail. A previous interrupted publication may also authenticate a strict
+/// nonempty record prefix (`StaleInterrupted`). An empty stable digest never
+/// authorizes additional complete records. New appends publish a pending
+/// intent first, binding even the first record to its exact suffix.
 fn stage_owner_sidecar_journal_owner_content(
     expected_owner: &std::ffi::OsStr,
     journal_complete: &[u8],
@@ -867,6 +853,71 @@ fn stage_owner_sidecar_journal_owner_content(
         expected_owner.to_string_lossy(),
         qid_core::util::sha256_hex(journal_complete)
     )
+}
+
+/// Pending append-intent marker content inside `attempts-owner`.
+///
+/// Binds the exact pre-append complete-prefix bytes (via `sha256_hex`) plus
+/// the exact intended 64-hex suffix for `expected_owner`. Published and
+/// synced BEFORE the journal record `<suffix>\n` is appended, then replaced
+/// by the stable v2 marker for the full journal bytes after the journal
+/// sync (see `journal_stage_sidecar_attempt`). No extra file accumulates:
+/// the single `attempts-owner` occupant is either stable v2 or this pending
+/// shape. The empty base is only meaningful here: the pending intent itself
+/// names the next suffix, so an empty journal beside a pending marker is
+/// attributable, while an empty stable marker cannot authorize a complete
+/// first record.
+fn stage_owner_sidecar_journal_owner_pending_content(
+    expected_owner: &std::ffi::OsStr,
+    base_complete: &[u8],
+    suffix_hex: &str,
+) -> String {
+    format!(
+        "{}\n{}\n{}\n{suffix_hex}\n",
+        stage_owner_sidecar_journal_owner_pending_magic(),
+        expected_owner.to_string_lossy(),
+        qid_core::util::sha256_hex(base_complete)
+    )
+}
+
+/// Magic first line of the pending intent marker.
+fn stage_owner_sidecar_journal_owner_pending_magic() -> &'static str {
+    "qid-file-store-stage-journal-owner:pending"
+}
+
+/// Parse a well-formed pending intent marker for this owner.
+///
+/// Returns `Ok(Some((base_digest_hex, suffix_hex)))` only when the bytes are
+/// exactly the pending shape for `expected_owner`: magic line, owner line,
+/// 64 lowercase hex base digest, 64 lowercase hex suffix, each newline
+/// terminated and nothing else. Returns `Ok(None)` when the bytes are not
+/// pending-shaped at all (stable/legacy/foreign handled elsewhere).
+/// Returns `Err` for any pending-shaped but malformed occupant (wrong
+/// owner, bad hex, extra/missing bytes, non-UTF8): fail closed without
+/// mutation. Owner matching uses the exact prefix `magic + owner + "\n"`,
+/// so basenames containing newlines still validate exactly.
+fn parse_stage_sidecar_pending_marker(
+    marker_bytes: &[u8],
+    expected_owner: &std::ffi::OsStr,
+    stage_dir: &std::path::Path,
+) -> std::io::Result<Option<(String, String)>> {
+    let magic_nl = format!("{}\n", stage_owner_sidecar_journal_owner_pending_magic());
+    if !marker_bytes.starts_with(magic_nl.as_bytes()) {
+        return Ok(None);
+    }
+    let prefix = format!("{magic_nl}{}\n", expected_owner.to_string_lossy());
+    let (base_digest, suffix) = marker_bytes
+        .strip_prefix(prefix.as_bytes())
+        .and_then(|rest| std::str::from_utf8(rest).ok())
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .and_then(|fields| fields.split_once('\n'))
+        .ok_or_else(|| ambiguous_stage_owner_err(stage_dir))?;
+    for field in [base_digest, suffix] {
+        if !is_stage_hex_field(field.as_bytes()) {
+            return Err(ambiguous_stage_owner_err(stage_dir));
+        }
+    }
+    Ok(Some((base_digest.to_owned(), suffix.to_owned())))
 }
 
 /// Whether an unterminated journal tail could be a genuine torn append.
@@ -888,11 +939,11 @@ fn stage_sidecar_journal_tail_is_genuine_torn(tail: &[u8]) -> bool {
 /// the journal beside it.
 enum StageSidecarJournalMarker {
     /// Marker authenticates the journal's complete prefix exactly
-    /// (including the legacy-marker-with-empty-journal case).
+    /// (including the legacy-marker-with-absent-journal case).
     Valid,
     /// No marker exists.
     Absent,
-    /// The marker authenticates a strict record-boundary prefix of the
+    /// The marker authenticates a strict nonempty record-boundary prefix of the
     /// journal and every complete line parses as a record: a previous
     /// writer appended complete record(s) and synced them, then crashed
     /// before republishing the marker. This is qid-owned interrupted
@@ -900,10 +951,20 @@ enum StageSidecarJournalMarker {
     /// current complete prefix (see
     /// `adopt_stale_stage_sidecar_journal_marker`).
     StaleInterrupted,
+    /// A well-formed pending append intent for this owner: the marker
+    /// binds the exact pre-append complete-prefix digest plus the exact
+    /// intended 64-hex suffix. Gated callers recover it via
+    /// `recover_pending_stage_sidecar_journal` (restore/finalize/rollback)
+    /// instead of treating it as stable. Any malformed pending shape fails
+    /// closed without mutation.
+    Pending {
+        base_digest_hex: String,
+        suffix_hex: String,
+    },
 }
 
 /// Whether `marker` is a stale-but-ours interrupted publication: it
-/// exactly equals the expected content for some strict record-boundary
+/// exactly equals the expected content for some strict nonempty record-boundary
 /// prefix of the complete journal, and the whole complete journal parses
 /// as records (so the suffix beyond the authenticated prefix is complete
 /// qid-shaped records, never foreign text). Any other mismatch is a
@@ -921,8 +982,8 @@ fn stage_sidecar_journal_marker_is_stale_interrupted(
     }
     // The empty prefix is deliberately not a boundary: its marker
     // authenticates no records (it is the initial state of every fresh
-    // sidecar), so a nonempty journal beside it may be a foreign
-    // occupant and fails closed, first-append interruption included.
+    // sidecar), so additional complete records require a pending
+    // intent, not an empty stable marker.
     let mut offset = 0usize;
     for line in complete.split_inclusive(|byte| *byte == b'\n') {
         offset += line.len();
@@ -944,7 +1005,7 @@ fn stage_sidecar_journal_marker_is_stale_interrupted(
 /// equal the expected content for the journal's complete prefix, otherwise
 /// the journal is refused WITHOUT mutation (no truncate, no retirement).
 /// One mismatch is recoverable by construction: a marker authenticating a
-/// strict record-boundary prefix while the remaining complete lines parse
+/// strict nonempty record-boundary prefix while the remaining complete lines parse
 /// as records is an interrupted append (`StaleInterrupted`); gated callers
 /// adopt it by republishing the marker for the full current prefix
 /// (`adopt_stale_stage_sidecar_journal_marker`) instead of refusing the
@@ -989,16 +1050,36 @@ fn stage_sidecar_journal_owner_marker_state(
     )
     .map_err(|_| ambiguous_stage_owner_err(stage_dir))?
     .into();
-    // Bound is the v2 length (digest is always 64 hex); legacy v1 is shorter.
+    // Bound covers the longer pending intent (base digest plus suffix);
+    // legacy v1 is shorter. Reading one past the bound keeps it exact.
     let v2_len = stage_owner_sidecar_journal_owner_content(expected_owner, b"").len() as u64;
+    let pending_len =
+        stage_owner_sidecar_journal_owner_pending_content(expected_owner, b"", &"0".repeat(64))
+            .len() as u64;
+    let bound = v2_len.max(pending_len);
     let mut bytes = Vec::new();
     use std::io::Read as _;
     if std::io::Read::by_ref(&mut file)
-        .take(v2_len + 1)
+        .take(bound + 1)
         .read_to_end(&mut bytes)
         .is_err()
     {
         return Err(ambiguous_stage_owner_err(stage_dir));
+    }
+    if bytes.len() as u64 > bound {
+        return Err(ambiguous_stage_owner_err(stage_dir));
+    }
+    // Pending intents are detected before stable validation: a well-formed
+    // pending marker for this owner recovers via
+    // `recover_pending_stage_sidecar_journal`, while any pending-shaped but
+    // malformed occupant fails closed without mutation.
+    if let Some((base_digest_hex, suffix_hex)) =
+        parse_stage_sidecar_pending_marker(&bytes, expected_owner, stage_dir)?
+    {
+        return Ok(StageSidecarJournalMarker::Pending {
+            base_digest_hex,
+            suffix_hex,
+        });
     }
     let legacy = stage_owner_sidecar_journal_owner_legacy_content(expected_owner);
     if bytes == legacy.as_bytes() {
@@ -1081,12 +1162,16 @@ fn stage_sidecar_journal_owner_marker_state(
         Ok(_) => {}
     }
     let v2_len = stage_owner_sidecar_journal_owner_content(expected_owner, b"").len() as u64;
+    let pending_len =
+        stage_owner_sidecar_journal_owner_pending_content(expected_owner, b"", &"0".repeat(64))
+            .len() as u64;
+    let bound = v2_len.max(pending_len);
     let mut file =
         std::fs::File::open(&marker_path).map_err(|_| ambiguous_stage_owner_err(stage_dir))?;
     let mut bytes = Vec::new();
     use std::io::Read as _;
     if std::io::Read::by_ref(&mut file)
-        .take(v2_len + 1)
+        .take(bound + 1)
         .read_to_end(&mut bytes)
         .is_err()
         || !matches!(
@@ -1095,6 +1180,17 @@ fn stage_sidecar_journal_owner_marker_state(
         )
     {
         return Err(ambiguous_stage_owner_err(stage_dir));
+    }
+    if bytes.len() as u64 > bound {
+        return Err(ambiguous_stage_owner_err(stage_dir));
+    }
+    if let Some((base_digest_hex, suffix_hex)) =
+        parse_stage_sidecar_pending_marker(&bytes, expected_owner, stage_dir)?
+    {
+        return Ok(StageSidecarJournalMarker::Pending {
+            base_digest_hex,
+            suffix_hex,
+        });
     }
     let legacy = stage_owner_sidecar_journal_owner_legacy_content(expected_owner);
     if bytes == legacy.as_bytes() {
@@ -1172,6 +1268,19 @@ fn ensure_stage_sidecar_journal_owner_marker(
             adopt_stale_stage_sidecar_journal_marker(sidecar_path, expected_owner, stage_dir)?;
             return Ok(());
         }
+        Ok(StageSidecarJournalMarker::Pending {
+            base_digest_hex,
+            suffix_hex,
+        }) => {
+            recover_pending_stage_sidecar_journal(
+                sidecar_path,
+                expected_owner,
+                &base_digest_hex,
+                &suffix_hex,
+                stage_dir,
+            )?;
+            return Ok(());
+        }
         Err(error) => return Err(error),
         Ok(StageSidecarJournalMarker::Absent) => {}
     }
@@ -1224,6 +1333,19 @@ fn ensure_stage_sidecar_journal_owner_marker(
                         )?;
                         return Ok(());
                     }
+                    StageSidecarJournalMarker::Pending {
+                        base_digest_hex,
+                        suffix_hex,
+                    } => {
+                        recover_pending_stage_sidecar_journal(
+                            sidecar_path,
+                            expected_owner,
+                            &base_digest_hex,
+                            &suffix_hex,
+                            stage_dir,
+                        )?;
+                        return Ok(());
+                    }
                     StageSidecarJournalMarker::Absent => {}
                 }
                 return Err(ambiguous_stage_owner_err(stage_dir));
@@ -1237,26 +1359,12 @@ fn ensure_stage_sidecar_journal_owner_marker(
     Err(ambiguous_stage_owner_err(stage_dir))
 }
 
-/// Rewrite the journal-owner marker to the digest of `journal_complete`
-/// after a journal mutation that changed the complete prefix
-/// (create/truncate-to-zero/append), and sync before relying on it.
-///
-/// The rewrite uses a fresh unpredictable `owner.tmp-<64 hex>` temp (a
-/// pattern temp, so a crash-stranded temp is foreign-tolerated, never a
-/// hard failure) written + synced, then atomically renamed over
-/// `attempts-owner`, then the container dir synced (mandatory `fsync` on
-/// unix, best-effort elsewhere, mirroring the journal durability it
-/// follows). A torn-tail repair truncation preserves the complete prefix,
-/// so its digest is unchanged and needs no rewrite. A crash between a
-/// journal sync and this rewrite leaves a stale-but-ours marker
-/// (`StaleInterrupted`), which gated callers adopt by republishing via
-/// this fn for the full current prefix; foreign occupants still fail
-/// closed untouched. A genuine torn tail (digest-matching prefix + hex
-/// tail) repairs as today.
-fn rewrite_stage_sidecar_journal_owner_marker(
+/// Sync a fresh pattern temp, rename it over `attempts-owner`, then sync
+/// the directory (best effort off Unix). A stranded temp is not journaled
+/// and is treated as foreign.
+fn write_stage_sidecar_journal_owner_bytes(
     sidecar_path: &std::path::Path,
-    expected_owner: &std::ffi::OsStr,
-    journal_complete: &[u8],
+    content: &[u8],
     stage_dir: &std::path::Path,
 ) -> std::io::Result<()> {
     use std::io::Write as _;
@@ -1264,7 +1372,6 @@ fn rewrite_stage_sidecar_journal_owner_marker(
         Ok(meta) if meta.file_type().is_dir() => {}
         _ => return Err(ambiguous_stage_owner_err(stage_dir)),
     }
-    let content = stage_owner_sidecar_journal_owner_content(expected_owner, journal_complete);
     let owner_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
     for _ in 0..4 {
         let suffix = stage_sidecar_attempt_suffix_hex();
@@ -1275,7 +1382,7 @@ fn rewrite_stage_sidecar_journal_owner_marker(
             Err(_) => return Err(ambiguous_stage_owner_err(stage_dir)),
         };
         if file
-            .write_all(content.as_bytes())
+            .write_all(content)
             .and_then(|()| file.sync_all())
             .is_err()
         {
@@ -1312,6 +1419,135 @@ fn rewrite_stage_sidecar_journal_owner_marker(
     Err(ambiguous_stage_owner_err(stage_dir))
 }
 
+/// Publish the stable marker for the durable complete journal prefix.
+fn rewrite_stage_sidecar_journal_owner_marker(
+    sidecar_path: &std::path::Path,
+    expected_owner: &std::ffi::OsStr,
+    journal_complete: &[u8],
+    stage_dir: &std::path::Path,
+) -> std::io::Result<()> {
+    let content = stage_owner_sidecar_journal_owner_content(expected_owner, journal_complete);
+    write_stage_sidecar_journal_owner_bytes(sidecar_path, content.as_bytes(), stage_dir)
+}
+
+/// Publish a pending append intent before writing the journal record.
+///
+/// Binds `base_complete` (the exact complete prefix before the append) plus
+/// `suffix_hex` for `expected_owner` via
+/// `stage_owner_sidecar_journal_owner_pending_content`, durably synced (file
+/// `sync_all` plus container dir sync) before the caller appends
+/// `<suffix_hex>\n`. The next gated pass recovers it (see
+/// `recover_pending_stage_sidecar_journal`): not-started restores the base
+/// stable marker, a full record is synced and finalized, a torn strict prefix
+/// rolls back. Anything else fails closed without mutation.
+fn publish_pending_stage_sidecar_journal_marker(
+    sidecar_path: &std::path::Path,
+    expected_owner: &std::ffi::OsStr,
+    base_complete: &[u8],
+    suffix_hex: &str,
+    stage_dir: &std::path::Path,
+) -> std::io::Result<()> {
+    let content = stage_owner_sidecar_journal_owner_pending_content(
+        expected_owner,
+        base_complete,
+        suffix_hex,
+    );
+    write_stage_sidecar_journal_owner_bytes(sidecar_path, content.as_bytes(), stage_dir)
+}
+
+/// Recover only the recorded base, the base plus the intended record, or
+/// the base plus a strict prefix of that record. Read, repair and sync the
+/// same file before replacing the intent; absence can only match an empty base.
+fn recover_pending_stage_sidecar_journal(
+    sidecar_path: &std::path::Path,
+    expected_owner: &std::ffi::OsStr,
+    base_digest_hex: &str,
+    suffix_hex: &str,
+    stage_dir: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::io::Read as _;
+    let ambiguous = |_| ambiguous_stage_owner_err(stage_dir);
+    #[cfg(unix)]
+    let (sidecar_fd, mut journal) = {
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+        let fd = rustix::fs::open(
+            sidecar_path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| ambiguous_stage_owner_err(stage_dir))?;
+        let name = stage_owner_sidecar_journal_name();
+        let journal: Option<File> = match rustix::fs::statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => None,
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => Some(
+                rustix::fs::openat(
+                    &fd,
+                    name,
+                    OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|_| ambiguous_stage_owner_err(stage_dir))?
+                .into(),
+            ),
+            _ => return Err(ambiguous_stage_owner_err(stage_dir)),
+        };
+        (fd, journal)
+    };
+    #[cfg(not(unix))]
+    let mut journal = {
+        let path = sidecar_path.join(stage_owner_sidecar_journal_name());
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Ok(meta) if meta.file_type().is_file() => Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .map_err(ambiguous)?,
+            ),
+            _ => return Err(ambiguous_stage_owner_err(stage_dir)),
+        }
+    };
+    let mut bytes = Vec::new();
+    if let Some(file) = journal.as_mut() {
+        file.take(STAGE_SIDECAR_JOURNAL_READ_CAP + 1)
+            .read_to_end(&mut bytes)
+            .map_err(ambiguous)?;
+        if bytes.len() as u64 > STAGE_SIDECAR_JOURNAL_READ_CAP {
+            return Err(ambiguous_stage_owner_err(stage_dir));
+        }
+    }
+    let (complete, tail) = bytes.split_at(stage_sidecar_journal_complete_len(&bytes) as usize);
+    parse_stage_sidecar_journal_bytes(complete, stage_dir)?;
+    // Only one record can be in flight. The base is either all complete
+    // records or (only without a tail) all but the final intended record.
+    if qid_core::util::sha256_hex(complete) == base_digest_hex {
+        if !suffix_hex.as_bytes().starts_with(tail) {
+            return Err(ambiguous_stage_owner_err(stage_dir));
+        }
+    } else {
+        let intended = format!("{suffix_hex}\n");
+        let base = complete
+            .strip_suffix(intended.as_bytes())
+            .ok_or_else(|| ambiguous_stage_owner_err(stage_dir))?;
+        if !tail.is_empty() || qid_core::util::sha256_hex(base) != base_digest_hex {
+            return Err(ambiguous_stage_owner_err(stage_dir));
+        }
+    }
+    if let Some(file) = journal {
+        if !tail.is_empty() {
+            file.set_len(complete.len() as u64).map_err(ambiguous)?;
+        }
+        // A full record can be visible after a process crash before sync.
+        file.sync_all().map_err(ambiguous)?;
+        #[cfg(unix)]
+        rustix::fs::fsync(&sidecar_fd).map_err(|_| ambiguous_stage_owner_err(stage_dir))?;
+        #[cfg(not(unix))]
+        sync_sidecar_dir_best_effort(sidecar_path);
+    }
+    rewrite_stage_sidecar_journal_owner_marker(sidecar_path, expected_owner, complete, stage_dir)
+}
+
 /// Bounded read cap for the attempt journal (128 KiB): the journal holds one
 /// 65-byte line per publish attempt, so legitimate journals are tiny; the
 /// cap bounds the read without collecting an unbounded peer file. Reading
@@ -1341,11 +1577,7 @@ fn parse_stage_sidecar_journal_bytes(
     segments.pop();
     let mut suffixes = HashSet::new();
     for line in segments {
-        if line.len() != 64
-            || !line
-                .iter()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        {
+        if !is_stage_hex_field(line) {
             return Err(ambiguous_stage_owner_err(stage_dir));
         }
         match std::str::from_utf8(line) {
@@ -1358,12 +1590,6 @@ fn parse_stage_sidecar_journal_bytes(
     Ok(suffixes)
 }
 
-/// Length of the complete-line prefix of journal bytes: bytes up to and
-/// including the final `'\n'`, or 0 when there is no `'\n'`. Empty or
-/// newline-terminated content is already complete, so the result is the full
-/// length. Used by the journal append repair (seq955): a crash mid-append
-/// leaves an unterminated torn tail whose temp was never created, so the
-/// next append first truncates to this length before writing its record.
 /// Adopt an interrupted journal publication: republish the owner marker
 /// for the journal's current complete prefix. Only called when the
 /// marker state is `StaleInterrupted` (the marker authenticates a strict
@@ -1405,6 +1631,12 @@ fn adopt_stale_stage_sidecar_journal_marker(
     )
 }
 
+/// Length of the complete-line prefix of journal bytes: bytes up to and
+/// including the final `'\n'`, or 0 when there is no `'\n'`. Empty or
+/// newline-terminated content is already complete, so the result is the full
+/// length. Used by the journal append repair (seq955): a crash mid-append
+/// leaves an unterminated torn tail whose temp was never created, so the
+/// next append first truncates to this length before writing its record.
 fn stage_sidecar_journal_complete_len(bytes: &[u8]) -> u64 {
     if bytes.is_empty() || bytes[bytes.len() - 1] == b'\n' {
         return bytes.len() as u64;
@@ -1415,8 +1647,9 @@ fn stage_sidecar_journal_complete_len(bytes: &[u8]) -> u64 {
     }
 }
 
-// seq961 test seam: lets ordering/failure tests observe the seq959 durability
-// barriers (retirement dir sync, journal truncate/append, torn-tail repair).
+// Test seam: lets ordering/failure tests observe durability barriers
+// (retirement dir sync, journal truncate/append, torn-tail repair, and the
+// pending-marker-before-append order).
 // Exists solely so tests can observe the barriers; it is a no-op in
 // non-test builds, and power-loss resurrection itself is not simulated.
 // NOTE: state is keyed by sidecar path, not thread-local: the save path runs
@@ -1530,6 +1763,18 @@ fn stage_sidecar_journal_suffixes(
         StageSidecarJournalMarker::StaleInterrupted => {
             adopt_stale_stage_sidecar_journal_marker(sidecar_path, expected_owner, stage_dir)?;
         }
+        StageSidecarJournalMarker::Pending {
+            base_digest_hex,
+            suffix_hex,
+        } => {
+            recover_pending_stage_sidecar_journal(
+                sidecar_path,
+                expected_owner,
+                &base_digest_hex,
+                &suffix_hex,
+                stage_dir,
+            )?;
+        }
         StageSidecarJournalMarker::Valid => {}
     }
     match rustix::fs::statat(&sidecar_fd, "attempts", AtFlags::SYMLINK_NOFOLLOW) {
@@ -1592,6 +1837,18 @@ fn stage_sidecar_journal_suffixes(
         StageSidecarJournalMarker::StaleInterrupted => {
             adopt_stale_stage_sidecar_journal_marker(sidecar_path, expected_owner, stage_dir)?;
         }
+        StageSidecarJournalMarker::Pending {
+            base_digest_hex,
+            suffix_hex,
+        } => {
+            recover_pending_stage_sidecar_journal(
+                sidecar_path,
+                expected_owner,
+                &base_digest_hex,
+                &suffix_hex,
+                stage_dir,
+            )?;
+        }
         StageSidecarJournalMarker::Valid => {}
     }
     match std::fs::symlink_metadata(&journal_path) {
@@ -1632,10 +1889,14 @@ fn stage_sidecar_journal_suffixes(
 /// complete line before the new record is written at that offset and synced.
 /// A crash mid-append leaves an unterminated tail; concatenating the next
 /// record onto it would create a malformed over-long line that wedges the
-/// NEXT pass, so the repair must happen before every append. The suffix plus
-/// `'\n'` is then written in ONE `write_all`, the file is synced and the
-/// container dir is synced, so a synced journal line means its temp may
-/// exist. Any error fails closed with the ambiguous-owner error.
+/// NEXT pass, so the repair must happen before every append. The repaired
+/// prefix plus the fresh suffix is then durably published as a pending
+/// intent inside `attempts-owner` (file plus dir synced) BEFORE the record
+/// write; the suffix plus `'\n'` is written in ONE `write_all`, the file
+/// is synced and the container dir is synced, then the pending intent is
+/// replaced by the stable v2 marker for the full bytes. A synced journal
+/// line means its temp may exist. Any error fails closed with the
+/// ambiguous-owner error.
 ///
 /// Unix opens `attempts` with `O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC`
 /// relative to the pinned container dirfd (read+write so the current
@@ -1720,6 +1981,19 @@ fn journal_stage_sidecar_attempt(
                 return Err(ambiguous_stage_owner_err(stage_dir));
             }
         }
+        // Exact-record intent: durably publish the pending marker for the
+        // repaired complete prefix plus this suffix BEFORE the record write,
+        // so a crash at any point below is attributable and recoverable.
+        // The marker sync (file plus dir) precedes the journal write; the
+        // stable marker below follows the journal+dir syncs.
+        publish_pending_stage_sidecar_journal_marker(
+            sidecar_path,
+            expected_owner,
+            &bytes[..complete_len as usize],
+            suffix_hex,
+            stage_dir,
+        )?;
+        let _ = stage_sync_test_event("pending_marker_sync", sidecar_path);
         if journal
             .seek(std::io::SeekFrom::Start(complete_len))
             .is_err()
@@ -1764,9 +2038,12 @@ fn journal_stage_sidecar_attempt(
 /// complete line before the new record is written at that offset and synced.
 /// A crash mid-append leaves an unterminated tail; concatenating the next
 /// record onto it would create a malformed over-long line that wedges the
-/// NEXT pass, so the repair must happen before every append. The suffix plus
-/// `'\n'` is then written in ONE `write_all` and the file is synced, so a
-/// synced journal line means its temp may exist. The container dir sync is
+/// NEXT pass, so the repair must happen before every append. The repaired
+/// prefix plus the fresh suffix is then durably published as a pending
+/// intent inside `attempts-owner` BEFORE the record write; the suffix plus
+/// `'\n'` is written in ONE `write_all` and the file is synced, so a
+/// synced journal line means its temp may exist, then the pending intent is
+/// replaced by the stable v2 marker. The container dir sync is
 /// best-effort via `sync_sidecar_dir_best_effort` (seq956: Windows cannot
 /// open a directory with `File::open(path).sync_all()`). The journal FILE
 /// `sync_all` stays mandatory on all platforms. Any other error fails closed
@@ -1843,6 +2120,16 @@ fn journal_stage_sidecar_attempt(
             return Err(ambiguous_stage_owner_err(stage_dir));
         }
     }
+    // Exact-record intent: durably publish the pending marker for the
+    // repaired complete prefix plus this suffix BEFORE the record write.
+    publish_pending_stage_sidecar_journal_marker(
+        sidecar_path,
+        expected_owner,
+        &bytes[..complete_len as usize],
+        suffix_hex,
+        stage_dir,
+    )?;
+    let _ = stage_sync_test_event("pending_marker_sync", sidecar_path);
     if journal
         .seek(std::io::SeekFrom::Start(complete_len))
         .is_err()

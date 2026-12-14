@@ -1322,6 +1322,13 @@ pub mod radius_attrs {
     pub const ACCT_INPUT_PACKETS: u8 = 47;
     pub const ACCT_OUTPUT_PACKETS: u8 = 48;
     pub const ACCT_MULTI_SESSION_ID: u8 = 50;
+    pub const ACCT_AUTHENTIC: u8 = 45;
+    pub const ACCT_LINK_COUNT: u8 = 51;
+    pub const TUNNEL_CLIENT_ENDPOINT: u8 = 66;
+    pub const TUNNEL_SERVER_ENDPOINT: u8 = 67;
+    pub const TUNNEL_PRIVATE_GROUP_ID: u8 = 77;
+    pub const ACCT_INPUT_GIGAWORDS: u8 = 52;
+    pub const ACCT_OUTPUT_GIGAWORDS: u8 = 53;
     pub const NAS_PORT_ID: u8 = 87;
 
     /// Look up a human-readable name for a RADIUS attribute type.

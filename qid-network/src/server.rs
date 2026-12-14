@@ -355,6 +355,12 @@ fn rendered_accounting_attributes(record: &RadiusAccountingRecord) -> Vec<(u8, S
                 | ra::ACCT_SESSION_TIME
                 | ra::ACCT_INPUT_PACKETS
                 | ra::ACCT_OUTPUT_PACKETS
+                | ra::ACCT_INPUT_GIGAWORDS
+                | ra::ACCT_OUTPUT_GIGAWORDS
+                | ra::ACCT_AUTHENTIC
+                | ra::ACCT_LINK_COUNT
+                | ra::TUNNEL_TYPE
+                | ra::TUNNEL_MEDIUM_TYPE
                 | ra::NAS_PORT
                 | ra::NAS_PORT_TYPE => match value.as_slice() {
                     [b0, b1, b2, b3] => u32::from_be_bytes([*b0, *b1, *b2, *b3]).to_string(),
@@ -370,7 +376,10 @@ fn rendered_accounting_attributes(record: &RadiusAccountingRecord) -> Vec<(u8, S
                 | ra::NAS_IDENTIFIER
                 | ra::ACCT_SESSION_ID
                 | ra::ACCT_MULTI_SESSION_ID
-                | ra::NAS_PORT_ID => String::from_utf8_lossy(value).into_owned(),
+                | ra::NAS_PORT_ID
+                | ra::TUNNEL_CLIENT_ENDPOINT
+                | ra::TUNNEL_SERVER_ENDPOINT
+                | ra::TUNNEL_PRIVATE_GROUP_ID => String::from_utf8_lossy(value).into_owned(),
                 _ => format!("<redacted {} bytes>", value.len()),
             };
             (*kind, rendered)
@@ -1970,6 +1979,17 @@ mod tests {
                 kind: attrs::PROXY_STATE,
                 value: b"proxysecret",
             },
+            // High-order counters (RFC 2869): Input-Octets wraps at 4 GiB;
+            // Gigawords carries the high 32 bits and is a plain numeric
+            // accounting field, not opaque data.
+            RadiusAttribute {
+                kind: crate::radius_attrs::ACCT_INPUT_GIGAWORDS,
+                value: &[0, 0, 0, 1],
+            },
+            RadiusAttribute {
+                kind: crate::radius_attrs::ACCT_OUTPUT_GIGAWORDS,
+                value: &[0, 0, 0, 2],
+            },
         ]);
         let rendered = rendered_accounting_attributes(&record);
         let joined = format!("{rendered:?}");
@@ -1996,6 +2016,11 @@ mod tests {
         assert!(rendered.contains(&(1, "alice".to_string())));
         assert!(rendered.contains(&(25, "<redacted 12 bytes>".to_string())));
         assert!(rendered.contains(&(33, "<redacted 11 bytes>".to_string())));
+        assert!(
+            rendered.contains(&(52, "1".to_string())),
+            "input gigawords renders decimal, not redacted: {rendered:?}"
+        );
+        assert!(rendered.contains(&(53, "2".to_string())));
         // The record itself still retains the verbatim bytes in-process.
         assert_eq!(record.attributes[3].1, b"secret-token");
     }

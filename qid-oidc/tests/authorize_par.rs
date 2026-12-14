@@ -765,6 +765,24 @@ async fn create_browser_session(state: &Arc<SharedState<SqlRepository>>, session
 }
 
 #[tokio::test]
+async fn discovery_metadata_advertises_refresh_token_expiration_types() {
+    // draft-ietf-oauth-refresh-token-expiration-03 (work in progress): both
+    // expiration types are always returned with every refresh token, so the
+    // authorization-server metadata unconditionally advertises both.
+    let (app, state) = setup().await;
+    let metadata = get_json(
+        app,
+        state.paths.well_known_oauth_authorization_server.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        metadata["refresh_token_expiration_types_supported"],
+        serde_json::json!(["authorization", "token_timeout"])
+    );
+}
+
+#[tokio::test]
 async fn discovery_metadata_only_advertises_implemented_bearer_grants() {
     let (app, state) = setup().await;
     let metadata = get_json(

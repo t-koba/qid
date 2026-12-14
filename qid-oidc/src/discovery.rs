@@ -424,6 +424,13 @@ fn oauth_authorization_server_response<R: Repository>(
         "authorization_response_iss_parameter_supported".to_string(),
         json!(true),
     );
+    // draft-ietf-oauth-refresh-token-expiration-03 (work in progress, not an
+    // RFC): qid always returns both refresh expiration values with every
+    // refresh token, so both types are unconditionally advertised.
+    metadata.insert(
+        "refresh_token_expiration_types_supported".to_string(),
+        json!(["authorization", "token_timeout"]),
+    );
     metadata.insert(
         "dpop_signing_alg_values_supported".to_string(),
         if oauth.is_some_and(|o| o.dpop.enabled) {

@@ -18,6 +18,13 @@ use crate::jwk::Jwk;
 use crate::keyring::{RemoteSignerConfig, RemoteSignerTransport, remote_sign};
 
 /// An access token / refresh token pair.
+///
+/// `refresh_token_timeout` is the idle window in seconds before the current
+/// refresh token expires (`refresh_token` `exp` minus now). It shrinks as the
+/// token sits unexchanged and rotation near the family deadline shortens it
+/// further. `authorization_expires_in` is the remaining lifetime of the whole
+/// grant in seconds (family deadline minus now). Both derive from the same
+/// values used to sign the refresh token, so they match enforcement exactly.
 #[derive(Debug, Clone)]
 pub struct TokenPair {
     pub access_token: String,
@@ -25,6 +32,25 @@ pub struct TokenPair {
     pub access_jti: String,
     pub refresh_jti: String,
     pub expires_in: u64,
+    pub refresh_token_timeout: u64,
+    pub authorization_expires_in: u64,
+}
+
+/// Derive draft-ietf-oauth-refresh-token-expiration-03 timeout values from
+/// the values used to sign the refresh token.
+///
+/// Returns `(refresh_token_timeout, authorization_expires_in)`:
+/// the presented refresh token's `exp` minus now, and the family deadline
+/// minus now. Both saturate at zero past expiry.
+pub fn refresh_expiration_values(
+    now: u64,
+    refresh_token_exp: u64,
+    family_deadline: u64,
+) -> (u64, u64) {
+    (
+        refresh_token_exp.saturating_sub(now),
+        family_deadline.saturating_sub(now),
+    )
 }
 
 /// Validate the syntax of an `x5c` JOSE header value. This checks canonical

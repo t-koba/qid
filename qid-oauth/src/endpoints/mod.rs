@@ -140,6 +140,14 @@ pub struct TokenResponse {
     pub expires_in: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
+    /// Idle window before the returned refresh token expires. Always present
+    /// exactly when `refresh_token` is present (draft-ietf-oauth-refresh-token-expiration-03 `token_timeout`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_token_timeout: Option<u64>,
+    /// Remaining lifetime of the whole grant. Always present exactly when
+    /// `refresh_token` is present (draft-ietf-oauth-refresh-token-expiration-03 `authorization`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization_expires_in: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

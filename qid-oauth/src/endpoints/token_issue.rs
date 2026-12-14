@@ -142,12 +142,20 @@ pub async fn issue_token_pair<R: Repository>(
         refresh_expires_at,
     )?;
 
+    // Both draft-ietf-oauth-refresh-token-expiration-03 values derive from
+    // the same values used to sign above: the refresh token exp is
+    // min(now + TTL, deadline) and the deadline is refresh_expires_at.
+    // At issuance the deadline is now + TTL, so both equal the TTL.
+    let (refresh_token_timeout, authorization_expires_in) =
+        qid_crypto::jwt::refresh_expiration_values(now, refresh_expires_at, refresh_expires_at);
     Ok(TokenPair {
         access_token: access,
         refresh_token: refresh,
         access_jti,
         refresh_jti,
         expires_in: access_expires_at.saturating_sub(now),
+        refresh_token_timeout,
+        authorization_expires_in,
     })
 }
 

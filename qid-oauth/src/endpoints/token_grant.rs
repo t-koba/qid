@@ -204,6 +204,8 @@ pub(super) async fn redeem_code<R: Repository>(
             expires_in,
             token_type: access_token_type_for_cnf(cnf).into(),
             refresh_token: None,
+            refresh_token_timeout: None,
+            authorization_expires_in: None,
             id_token: None,
             scope: Some(scopes.join(" ")),
             issued_token_type: None,
@@ -280,6 +282,8 @@ pub(super) async fn redeem_code<R: Repository>(
         token_type: access_token_type_for_cnf(cnf).to_string(),
         expires_in: pair.expires_in,
         refresh_token: Some(pair.refresh_token),
+        refresh_token_timeout: Some(pair.refresh_token_timeout),
+        authorization_expires_in: Some(pair.authorization_expires_in),
         id_token: Some(issue_id_token(
             state,
             &issuer,
@@ -450,6 +454,8 @@ pub async fn client_credentials_grant<R: Repository>(
         token_type: access_token_type_for_cnf(cnf).to_string(),
         expires_in,
         refresh_token: None,
+        refresh_token_timeout: None,
+        authorization_expires_in: None,
         id_token: None,
         scope: Some(scopes.join(" ")),
         issued_token_type: None,
@@ -814,6 +820,14 @@ pub async fn refresh_token_grant<R: Repository>(
     )?;
 
     let response_cnf = cnf.or(family.sender_constraint.as_ref());
+    // Report exactly what enforcement signed: the new refresh token exp is
+    // min(now + TTL, refresh_deadline) and rotation never extends past the
+    // already-computed refresh_deadline (legacy families pinned above).
+    let new_refresh_exp = now
+        .saturating_add(token_ttl(state, &family.realm_id).refresh_token_ttl_seconds)
+        .min(refresh_deadline);
+    let (refresh_token_timeout, authorization_expires_in) =
+        qid_crypto::jwt::refresh_expiration_values(now, new_refresh_exp, refresh_deadline);
     Ok(TokenResponse {
         access_token: access,
         token_type: access_token_type_for_cnf(response_cnf).to_string(),
@@ -821,6 +835,8 @@ pub async fn refresh_token_grant<R: Repository>(
             .saturating_sub(now)
             .min(token_ttl(state, &family.realm_id).access_token_ttl_seconds),
         refresh_token: Some(refresh),
+        refresh_token_timeout: Some(refresh_token_timeout),
+        authorization_expires_in: Some(authorization_expires_in),
         id_token: None,
         scope: Some(scopes.join(" ")),
         issued_token_type: None,
@@ -2011,6 +2027,136 @@ mod tests {
         let deadline = stored.refresh_expires_at.unwrap();
         assert_eq!(deadline, stored.issued_at + 3600);
         assert_eq!(decode_exp(&state, &issued.access_token), deadline as usize);
+    }
+
+    #[tokio::test]
+    async fn initial_issuance_reports_refresh_expiration_values() {
+        // draft-ietf-oauth-refresh-token-expiration-03: initial issuance
+        // carries both values equal to the configured refresh TTL, since
+        // the family deadline is now + TTL at issuance.
+        let (state, repo) = setup_state().await;
+        let ttl = state.config.realms[0]
+            .protocols
+            .oauth
+            .tokens
+            .refresh_token_ttl_seconds;
+        let now = util::now_seconds();
+        let client = refresh_test_client("exp-id", "exp-client", ClientType::Public, "none");
+        repo.create_client(&client).await.unwrap();
+        let user = refresh_test_user("exp-user");
+        repo.create_user(&user).await.unwrap();
+        let code = "exp-code-1";
+        repo.create_authorization_code(&AuthorizationCode {
+            id_token_verified_claims: None,
+            userinfo_verified_claims: None,
+            code_hash: util::sha256_base64url(code),
+            client_id: "exp-client".to_string(),
+            user_id: user.id.clone(),
+            realm_id: "test".to_string(),
+            redirect_uri: "https://app.example.com/callback".to_string(),
+            state: None,
+            nonce: None,
+            auth_time: None,
+            acr: None,
+            amr: Vec::new(),
+            code_challenge: None,
+            code_challenge_method: None,
+            scopes: vec!["openid".to_string()],
+            resource: Vec::new(),
+            authorization_details: None,
+            expires_at: now + 300,
+            used: false,
+            created_at: now,
+            session_id: None,
+            dpop_jkt: None,
+        })
+        .await
+        .unwrap();
+        let req = TokenRequest {
+            grant_type: "authorization_code".to_string(),
+            code: Some(code.to_string()),
+            redirect_uri: Some("https://app.example.com/callback".to_string()),
+            ..Default::default()
+        };
+        let issued = authorization_code_grant(&state, &req, &client, None)
+            .await
+            .unwrap();
+        assert!(issued.refresh_token.is_some());
+        assert_eq!(issued.refresh_token_timeout, Some(ttl));
+        assert_eq!(issued.authorization_expires_in, Some(ttl));
+        // The signed refresh token exp matches the reported idle window
+        // and the stored family deadline.
+        let family_id = state
+            .signer
+            .decode_signature_only(issued.refresh_token.as_ref().unwrap())
+            .unwrap()
+            .claims
+            .extra["family_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let stored = get_family(&repo, &family_id).await;
+        let deadline = stored.refresh_expires_at.unwrap();
+        assert_eq!(deadline, stored.issued_at + ttl);
+        assert_eq!(
+            decode_exp(&state, issued.refresh_token.as_ref().unwrap()),
+            deadline as usize
+        );
+        let _ = now;
+    }
+
+    #[tokio::test]
+    async fn rotation_near_deadline_shrinks_both_values() {
+        // Remaining family lifetime below the TTL: both reported values
+        // shrink to the remaining lifetime, with timeout <= authorization.
+        let now = util::now_seconds();
+        let deadline = now + 600;
+        let (state, _, client, _, token) =
+            setup_refresh_case("near-deadline", now - 100, Some(deadline), None).await;
+        let before = util::now_seconds();
+        let rotated = grant_refresh(&state, token, &client, None, None)
+            .await
+            .unwrap();
+        let after = util::now_seconds();
+        let timeout = rotated.refresh_token_timeout.unwrap();
+        let authorization = rotated.authorization_expires_in.unwrap();
+        assert!(rotated.refresh_token.is_some());
+        assert!(timeout >= deadline.saturating_sub(after));
+        assert!(timeout <= deadline.saturating_sub(before));
+        assert!(authorization >= deadline.saturating_sub(after));
+        assert!(authorization <= deadline.saturating_sub(before));
+        assert_eq!(timeout, authorization);
+        assert!(timeout <= authorization);
+        // The signed replacement refresh token exp matches the timeout.
+        let refresh_exp = decode_exp(&state, rotated.refresh_token.as_ref().unwrap()) as u64;
+        let measured = util::now_seconds();
+        assert!(refresh_exp.saturating_sub(measured) <= timeout);
+        assert!(refresh_exp >= measured);
+    }
+
+    #[tokio::test]
+    async fn rotation_mid_life_reports_full_idle_window() {
+        // Remaining family lifetime above the TTL: the idle window stays at
+        // the full TTL while authorization reflects the remaining lifetime.
+        let now = util::now_seconds();
+        let ttl = test_helpers::test_config().realms[0]
+            .protocols
+            .oauth
+            .tokens
+            .refresh_token_ttl_seconds;
+        let deadline = now + ttl + 10_000;
+        let (state, _, client, _, token) =
+            setup_refresh_case("mid-life", now, Some(deadline), None).await;
+        let before = util::now_seconds();
+        let rotated = grant_refresh(&state, token, &client, None, None)
+            .await
+            .unwrap();
+        let after = util::now_seconds();
+        assert_eq!(rotated.refresh_token_timeout, Some(ttl));
+        let authorization = rotated.authorization_expires_in.unwrap();
+        assert!(authorization >= deadline.saturating_sub(after));
+        assert!(authorization <= deadline.saturating_sub(before));
+        assert!(rotated.refresh_token_timeout.unwrap() <= authorization);
     }
 
     #[tokio::test]

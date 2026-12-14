@@ -1055,6 +1055,8 @@ async fn advanced_subject_grant<R: Repository>(
         token_type: access_token_type_for_cnf(token_cnf).to_string(),
         expires_in,
         refresh_token: None,
+        refresh_token_timeout: None,
+        authorization_expires_in: None,
         id_token: None,
         scope: Some(scopes.join(" ")),
         issued_token_type: (grant_name == "token-exchange")

@@ -520,6 +520,8 @@ pub(crate) async fn device_code_grant<R: Repository>(
         token_type: access_token_type_for_cnf(cnf).to_string(),
         expires_in: pair.expires_in,
         refresh_token: Some(pair.refresh_token),
+        refresh_token_timeout: Some(pair.refresh_token_timeout),
+        authorization_expires_in: Some(pair.authorization_expires_in),
         id_token: None,
         scope: Some(scopes.join(" ")),
         issued_token_type: None,

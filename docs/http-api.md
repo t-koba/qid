@@ -329,6 +329,28 @@ against its configuration. Re-resolution applies when a refresh token mints a
 new access token; it does not revoke access tokens already issued, which an
 offline verifier may continue to accept until they expire.
 
+### Refresh token expiration
+
+Every token response that carries a `refresh_token` also carries
+`refresh_token_timeout` and `authorization_expires_in`, following
+[draft-ietf-oauth-refresh-token-expiration-03](https://datatracker.ietf.org/doc/draft-ietf-oauth-refresh-token-expiration-03/)
+(which is work in progress, not an RFC). Responses without a refresh token
+carry neither field. `refresh_token_timeout` is the idle window in seconds
+before the returned refresh token itself expires (`refresh_token` `exp` minus
+now: `min(now + refresh_token_ttl_seconds, family deadline) - now` as signed).
+`authorization_expires_in` is the remaining lifetime of the whole grant in
+seconds (family deadline minus now). The family deadline is fixed at issuance
+to `now + refresh_token_ttl_seconds` and rotation never extends past it, so
+both reported values match enforcement exactly. Near the family deadline
+rotation shortens both values to the remaining lifetime
+(`refresh_token_timeout <= authorization_expires_in`); mid-life rotation
+reports the full `refresh_token_ttl_seconds` idle window with a longer
+authorization lifetime. The OAuth authorization-server metadata unconditionally
+advertises `refresh_token_expiration_types_supported:
+["authorization", "token_timeout"]`. Refresh tokens cannot be introspected
+(introspection accepts access tokens only), so these values appear in token
+responses only, never in introspection responses.
+
 ### Token exchange actor chains
 
 For token exchange with an `access_token` subject token, qid reads the `act`

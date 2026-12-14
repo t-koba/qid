@@ -4666,6 +4666,7 @@ dependencies = [
  "libsqlite3-sys",
  "num-bigint",
  "qid-core",
+ "rand 0.8.8",
  "rustix",
  "serde",
  "serde_json",

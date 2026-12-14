@@ -919,14 +919,10 @@ fn stage_sidecar_journal_marker_is_stale_interrupted(
     if parse_stage_sidecar_journal_bytes(complete, stage_dir).is_err() {
         return false;
     }
-    // The empty prefix is a boundary too: `ensure_..._marker` first
-    // publishes a marker for `b""`, so an interruption after the very
-    // first append leaves that marker beside one complete record.
-    if complete_len > 0
-        && marker_bytes == stage_owner_sidecar_journal_owner_content(expected_owner, b"").as_bytes()
-    {
-        return true;
-    }
+    // The empty prefix is deliberately not a boundary: its marker
+    // authenticates no records (it is the initial state of every fresh
+    // sidecar), so a nonempty journal beside it may be a foreign
+    // occupant and fails closed, first-append interruption included.
     let mut offset = 0usize;
     for line in complete.split_inclusive(|byte| *byte == b'\n') {
         offset += line.len();

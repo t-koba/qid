@@ -3057,7 +3057,11 @@ async fn stage_journal_owner_marker_adopts_interrupted_append() {
         // Marker still authenticates only the first complete record, as
         // the crash left it.
         // "first append" carries the initial empty-prefix marker the
-        // ensure step publishes before any record exists.
+        // ensure step publishes before any record exists. It
+        // authenticates no records, so it refuses like a foreign
+        // occupant: an interruption after the very first append fails
+        // closed for operator recovery instead of adopting bytes the
+        // marker never bound.
         let seeded_prefix: &[u8] = if label == "first append" {
             b""
         } else {
@@ -3066,7 +3070,7 @@ async fn stage_journal_owner_marker_adopts_interrupted_append() {
         seed_stage_journal_owner_marker(&sidecar_path, file.0.file_name().unwrap(), seeded_prefix);
         let marker_before =
             std::fs::read(sidecar_path.join(stage_owner_sidecar_journal_owner_name())).unwrap();
-        if label != "foreign suffix line" {
+        if label == "interrupted append" {
             // Adoption itself: state is the interrupted-publication case,
             // and adopting republishes the marker without touching the
             // journal bytes (later save lifecycle may rewrite both).
@@ -3102,12 +3106,12 @@ async fn stage_journal_owner_marker_adopts_interrupted_append() {
         let result = repo
             .create_token_family(&family("adopted-next", "h2", None))
             .await;
-        if label != "foreign suffix line" {
+        if label == "interrupted append" {
             result.unwrap();
         } else {
             assert!(
                 result.is_err(),
-                "foreign suffix: unparseable complete line must refuse, got {result:?}"
+                "{label}: unauthenticated journal must refuse without mutation, got {result:?}"
             );
             assert_eq!(
                 std::fs::read(&journal_path).unwrap(),

@@ -17,6 +17,16 @@ use super::{
     providers_from_config, transaction, verify_authorization_response_issuer,
 };
 
+fn provider_http_client() -> Result<reqwest::Client, QidError> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| QidError::Internal {
+            message: format!("OIDC HTTP client initialization failed: {error}"),
+        })
+}
+
 /// Exchange an authorization code for tokens at the external provider's token endpoint.
 pub async fn exchange_code_for_tokens(
     token_url: &str,
@@ -25,12 +35,7 @@ pub async fn exchange_code_for_tokens(
     code: &str,
     redirect_uri: &str,
 ) -> Result<serde_json::Value, QidError> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|error| QidError::Internal {
-            message: format!("OIDC HTTP client initialization failed: {error}"),
-        })?;
+    let client = provider_http_client()?;
     let params = [
         ("grant_type", "authorization_code"),
         ("code", code),
@@ -71,12 +76,7 @@ pub async fn fetch_userinfo(
     userinfo_url: &str,
     access_token: &str,
 ) -> Result<serde_json::Value, QidError> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|error| QidError::Internal {
-            message: format!("OIDC HTTP client initialization failed: {error}"),
-        })?;
+    let client = provider_http_client()?;
     let resp = client
         .get(userinfo_url)
         .bearer_auth(access_token)
@@ -447,12 +447,106 @@ async fn oidc_inbound_callback_inner<R: Repository>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::{HeaderMap, header};
+    use axum::{
+        Router,
+        extract::State as AxumState,
+        http::{HeaderMap, HeaderValue, header},
+        routing::{any, get, post},
+    };
     use http_body_util::BodyExt;
     use qid_core::tenant::RealmId;
     use serde_json::Value;
 
     use super::super::transaction::test_support as tx_test;
+
+    fn redirect_response(status: StatusCode, location: String) -> (StatusCode, HeaderMap) {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::LOCATION,
+            HeaderValue::from_str(&location).expect("redirect location"),
+        );
+        (status, headers)
+    }
+
+    async fn record_redirect_target(
+        AxumState(hits): AxumState<Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> axum::Json<Value> {
+        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        axum::Json(serde_json::json!({
+            "access_token": "redirected-token",
+            "sub": "redirected-subject"
+        }))
+    }
+
+    #[tokio::test]
+    async fn inbound_provider_requests_do_not_follow_credential_bearing_redirects() {
+        let target_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("redirect target listener");
+        let target_address = target_listener
+            .local_addr()
+            .expect("redirect target address");
+        let target_app = Router::new()
+            .route("/capture", any(record_redirect_target))
+            .with_state(Arc::clone(&target_hits));
+        let target_task = tokio::spawn(async move {
+            let _ = axum::serve(target_listener, target_app).await;
+        });
+        let target_url = format!("http://{target_address}/capture");
+
+        let token_location = target_url.clone();
+        let userinfo_location = target_url;
+        let app = Router::new()
+            .route(
+                "/token",
+                post(move || {
+                    let location = token_location.clone();
+                    async move { redirect_response(StatusCode::TEMPORARY_REDIRECT, location) }
+                }),
+            )
+            .route(
+                "/userinfo",
+                get(move || async move {
+                    redirect_response(StatusCode::PERMANENT_REDIRECT, userinfo_location)
+                }),
+            );
+        let provider_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("provider listener");
+        let provider_address = provider_listener.local_addr().expect("provider address");
+        let provider_task = tokio::spawn(async move {
+            let _ = axum::serve(provider_listener, app).await;
+        });
+        let provider_url = format!("http://{provider_address}");
+
+        assert!(
+            exchange_code_for_tokens(
+                &format!("{provider_url}/token"),
+                "client-id",
+                "client-secret",
+                "authorization-code",
+                "http://qid.test/callback",
+            )
+            .await
+            .is_err(),
+            "a token endpoint 307 must fail instead of forwarding its request body"
+        );
+        assert!(
+            fetch_userinfo(&format!("{provider_url}/userinfo"), "access-token")
+                .await
+                .is_err(),
+            "a UserInfo 308 must fail instead of forwarding its bearer token"
+        );
+
+        provider_task.abort();
+        target_task.abort();
+        assert_eq!(
+            target_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "redirect target must never receive a code-exchange body or bearer token"
+        );
+    }
 
     fn callback_headers(cookie: Option<&str>) -> HeaderMap {
         let mut headers = HeaderMap::new();

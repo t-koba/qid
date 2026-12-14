@@ -286,6 +286,8 @@ pub(crate) fn verify_radius_access_request<'a>(
 ///
 /// First occurrence wins for singular fields; all other attributes are
 /// summarized by count so every accounting path records the same shape.
+/// The full attribute list is kept verbatim so usage values (e.g.
+/// Acct-Session-Time, Acct-Input/Output-Octets) survive extraction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RadiusAccountingRecord {
     pub user_name: Option<String>,
@@ -293,6 +295,7 @@ pub struct RadiusAccountingRecord {
     pub acct_session_id: Option<String>,
     pub proxy_state_count: usize,
     pub attribute_count: usize,
+    pub attributes: Vec<(u8, Vec<u8>)>,
 }
 
 /// Extract the accounting record from verified request attributes.
@@ -325,6 +328,10 @@ pub fn radius_accounting_record(attributes: &[RadiusAttribute<'_>]) -> RadiusAcc
             .filter(|attribute| attribute.kind == attrs::PROXY_STATE)
             .count(),
         attribute_count: attributes.len(),
+        attributes: attributes
+            .iter()
+            .map(|attribute| (attribute.kind, attribute.value.to_vec()))
+            .collect(),
     }
 }
 
@@ -336,6 +343,7 @@ pub fn log_radius_accounting_record(record: &RadiusAccountingRecord) {
         acct_session_id = ?record.acct_session_id,
         proxy_state_count = record.proxy_state_count,
         attribute_count = record.attribute_count,
+        attributes = ?record.attributes,
         "received RADIUS accounting request",
     );
 }
@@ -1828,13 +1836,43 @@ mod tests {
                 kind: attrs::REPLY_MESSAGE,
                 value: b"unrelated",
             },
+            RadiusAttribute {
+                kind: 46,
+                value: &[0, 0, 0, 90],
+            },
+            RadiusAttribute {
+                kind: radius_attrs::ACCT_INPUT_OCTETS,
+                value: &[0, 0, 16, 0],
+            },
         ];
         let record = radius_accounting_record(&attributes);
         assert_eq!(record.user_name.as_deref(), Some("alice"));
         assert_eq!(record.acct_status_type, Some(2));
         assert_eq!(record.acct_session_id.as_deref(), Some("sess-123"));
         assert_eq!(record.proxy_state_count, 2);
-        assert_eq!(record.attribute_count, 6);
+        assert_eq!(record.attribute_count, 8);
+        // Every request attribute survives verbatim, in wire order.
+        assert_eq!(
+            record.attributes,
+            vec![
+                (attrs::USER_NAME, b"alice".to_vec()),
+                (radius_attrs::ACCT_STATUS_TYPE, vec![0, 0, 0, 2]),
+                (radius_attrs::ACCT_SESSION_ID, b"sess-123".to_vec()),
+                (attrs::PROXY_STATE, b"first-proxy".to_vec()),
+                (attrs::PROXY_STATE, b"second-proxy".to_vec()),
+                (attrs::REPLY_MESSAGE, b"unrelated".to_vec()),
+                (46u8, vec![0, 0, 0, 90]),
+                (radius_attrs::ACCT_INPUT_OCTETS, vec![0, 0, 16, 0]),
+            ]
+        );
+        // Two Stop records differing only in usage values stay distinct.
+        let mut varied = attributes.clone();
+        varied[6] = RadiusAttribute {
+            kind: 46,
+            value: &[0, 0, 0, 91],
+        };
+        let varied_record = radius_accounting_record(&varied);
+        assert_ne!(record, varied_record);
         // First occurrence wins for singular fields.
         let duplicates = vec![
             RadiusAttribute {

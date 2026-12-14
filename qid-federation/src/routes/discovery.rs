@@ -25,6 +25,7 @@ pub async fn entity_statement<R: Repository>(State(state): State<Arc<SharedState
         iat: now,
         exp: now + 3600,
         authority_hints: Vec::new(),
+        jwks: None,
         metadata: Some(FederationMetadata {
             openid_provider: Some(OpenIdProviderMetadata {
                 issuer,

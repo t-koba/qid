@@ -1715,6 +1715,7 @@ impl RealmConfig {
         network_aaa.eap_tls_material(&self.id)?;
         network_aaa.validate_eap_tls_session_limits(&self.id)?;
         network_aaa.validate_tacacs_plus_max_priv_lvl(&self.id)?;
+        network_aaa.validate_coa_tls(&self.id)?;
         network_aaa.eap_tls_users_by_fingerprint(&self.id)?;
         if self.id.trim().is_empty() {
             return Err(QidError::Config {

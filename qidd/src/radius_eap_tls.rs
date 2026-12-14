@@ -64,7 +64,7 @@ pub(super) async fn serve_radsec(
     listener: TcpListener,
     legacy_secret: Option<Vec<u8>>,
     accounting: bool,
-    coa: bool,
+    coa_tls: bool,
     non_eap: RadiusAccessAuthorizer,
     eap: Option<mpsc::Sender<RadSecEapRequest>>,
     shutdown: oneshot::Receiver<()>,
@@ -90,7 +90,7 @@ pub(super) async fn serve_radsec(
                     && bytes.len() >= 20
                     && (bytes[0] == 40 || bytes[0] == 43)
                 {
-                    if coa {
+                    if coa_tls {
                         return build_radius_coa_response(&bytes, secret).map(Some);
                     }
                     return Ok(None);

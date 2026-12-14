@@ -2088,6 +2088,11 @@ pub struct NetworkAaaProtocolConfig {
     pub coa: bool,
     #[serde(default)]
     pub coa_bind: Option<String>,
+    /// Answer CoA/Disconnect-Request packets over the RadSec (TLS)
+    /// listener instead of dropping them. Requires `radius_tls`;
+    /// independent of the UDP CoA listener gated by `coa`.
+    #[serde(default)]
+    pub coa_tls: bool,
     #[serde(default)]
     pub accounting: bool,
     #[serde(default)]
@@ -2129,6 +2134,15 @@ pub struct EapTlsMaterialPaths<'a> {
 }
 
 impl NetworkAaaProtocolConfig {
+    pub(super) fn validate_coa_tls(&self, realm: &str) -> QidResult<()> {
+        if self.coa_tls && !self.radius_tls {
+            return Err(QidError::Config {
+                message: format!("realm {realm} protocols.network_aaa.coa_tls requires radius_tls"),
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_tacacs_plus_max_priv_lvl(&self, realm: &str) -> QidResult<()> {
         if self.tacacs_plus_max_priv_lvl > 15 {
             return Err(QidError::Config {

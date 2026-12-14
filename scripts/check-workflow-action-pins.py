@@ -25,6 +25,15 @@ Supported structural subset (block mappings only; every document is scanned):
   (``---`` sharing a line with entry content does not hide that content from
   the fail-closed rules below.)
 * Local (``./...``) and docker (``docker://...``) uses entries are ignored.
+* Every other meaningful line must positively belong to the subset: a block
+  mapping entry (bare key from ``[A-Za-z0-9_.-/]+`` or a quote-wrapped key
+  without escapes, then ``:`` and an optional same-line value), a list item
+  (``- `` marker plus a mapping entry or a plain scalar), a document marker,
+  or a more-indented continuation of the previous entry's plain/quoted/flow
+  value. Anything else -- a bare scalar line, tab indentation, a ``key:value``
+  pair with no space after the colon outside a list item, directives -- is
+  reported as outside the supported subset instead of being silently
+  accepted, so a green result proves every line was classified.
 
 Fail-closed rules (anything outside the subset is an error, never silently OK):
 
@@ -71,6 +80,12 @@ UNCLASSIFIED_USES_HEAD_RE = re.compile(
 )
 USES_COLON_RE = re.compile(r"\buses\s*:")
 REF_COMPONENT = r"(?!\.{1,2}(?:/|@))[A-Za-z0-9_.-]+"
+SUBSET_KEY = (
+    r"(?:'[^'\n]*'"
+    r"|\"[^\"\\\n]*\""
+    r"|[A-Za-z0-9_.\-/]+)"
+)
+SUBSET_MAP_ENTRY_RE = re.compile(rf"^{SUBSET_KEY}(?:\s*:(?:\s+(.*))?)?\s*$")
 REMOTE_RE = re.compile(
     rf"{REF_COMPONENT}/{REF_COMPONENT}(?:/{REF_COMPONENT})*@[0-9a-fA-F]{{40}}\Z"
 )
@@ -105,6 +120,8 @@ def check_file(path):
         return [f"could not read file ({exc})"]
     problems = []
     block_indent = None
+    prev_key_indent = -1
+    prev_plain_value = False
     for number, raw in enumerate(lines, 1):
         if block_indent is not None:
             if not raw.strip() or len(raw) - len(raw.lstrip()) > block_indent:
@@ -137,6 +154,8 @@ def check_file(path):
                 problem = ref_problem(value)
                 if problem:
                     problems.append(f"line {number}: {problem}")
+            prev_key_indent = len(raw) - len(raw.lstrip())
+            prev_plain_value = True
             continue
         if FLOW_USES_RE.search(text):
             problems.append(f"line {number}: flow-style uses: cannot be verified: {text}")
@@ -151,6 +170,8 @@ def check_file(path):
             while rest.startswith("- "):
                 rest = rest[2:].lstrip()
             block_indent = len(raw) - len(rest)
+            prev_key_indent = block_indent
+            prev_plain_value = False
             continue
         head = text.split(":", 1)[0]
         if UNCLASSIFIED_USES_HEAD_RE.match(head):
@@ -162,6 +183,36 @@ def check_file(path):
         if colon_match and ("{" in text[: colon_match.start()] or "[" in text[: colon_match.start()]):
             problems.append(f"line {number}: flow-style uses: cannot be verified: {text}")
             continue
+        # Positive subset classification: the line must be a mapping entry,
+        # a list item, a document marker, or a continuation of the previous
+        # entry's value. Anything else is outside the supported grammar and
+        # is reported rather than silently accepted.
+        stripped_leading = raw[: len(raw) - len(raw.lstrip())]
+        indent = len(raw) - len(raw.lstrip())
+        rest = text
+        if rest.startswith("--- "):
+            rest = rest[4:].lstrip()
+        markers = 0
+        while rest.startswith("- "):
+            markers += 1
+            rest = rest[2:].lstrip()
+        entry = SUBSET_MAP_ENTRY_RE.match(rest)
+        if "\t" in stripped_leading:
+            problems.append(f"line {number}: tab indentation is outside the supported workflow subset: {text}")
+        elif entry:
+            prev_key_indent = indent + 2 * markers
+            prev_plain_value = bool(entry.group(1) and entry.group(1).strip())
+        elif markers or rest == "-":
+            prev_key_indent = indent
+            prev_plain_value = True
+        elif rest in ("---", "..."):
+            prev_plain_value = False
+        elif prev_plain_value and indent > prev_key_indent:
+            pass
+        else:
+            problems.append(
+                f"line {number}: outside the supported workflow subset cannot be verified: {text}"
+            )
     return problems
 
 

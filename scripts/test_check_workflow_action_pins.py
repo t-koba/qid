@@ -295,6 +295,49 @@ class WorkflowActionPinGuardTests(unittest.TestCase):
     def test_workflow_without_uses_entries_allowed(self):
         self.assertEqual([], file_verdict("name: demo\njobs:\n  build:\n    runs-on: ubuntu-latest\n"))
 
+    # The supported subset is positively defined: lines belonging to no
+    # recognized production are reported instead of silently accepted, so
+    # a green run proves every line was classified.
+    def test_bare_scalar_line_outside_subset_rejected(self):
+        verdict = file_verdict("name: demo\njobs:\n  build:\n    just some words\n")
+        self.assertTrue(
+            any("outside the supported workflow subset" in item for item in verdict),
+            verdict,
+        )
+
+    def test_tab_indentation_outside_subset_rejected(self):
+        verdict = file_verdict("name: demo\njobs:\n\tbuild:\n")
+        self.assertTrue(
+            any("tab indentation" in item for item in verdict),
+            verdict,
+        )
+
+    def test_no_space_mapping_outside_list_item_rejected(self):
+        verdict = file_verdict("name: demo\njobs:\n  build:\n    runs-on:ubuntu-latest\n")
+        self.assertTrue(
+            any("outside the supported workflow subset" in item for item in verdict),
+            verdict,
+        )
+
+    def test_continuation_of_plain_value_and_nested_entries_allowed(self):
+        text = (
+            "name: demo\njobs:\n  build:\n    steps:\n"
+            "      - run: echo hello\n"
+            "          wrapped continuation text\n"
+            "      - with:\n"
+            "          args: first\n"
+        )
+        self.assertEqual([], file_verdict(text))
+
+    def test_unpinned_uses_on_flow_continuation_line_rejected(self):
+        text = (
+            "name: demo\njobs:\n  build:\n    steps:\n"
+            "      - with:\n"
+            "          args: [first,\n"
+            "            uses: actions/checkout@v4]\n"
+        )
+        self.assertTrue(file_verdict(text))
+
 
 if __name__ == "__main__":
     unittest.main()

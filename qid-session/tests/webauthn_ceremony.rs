@@ -41,6 +41,13 @@ async fn app() -> anyhow::Result<TestApp> {
 async fn app_with_policy(
     policy: Option<qid_core::config::PackedAttestationPolicy>,
 ) -> anyhow::Result<TestApp> {
+    app_with_options(policy, false).await
+}
+
+async fn app_with_options(
+    policy: Option<qid_core::config::PackedAttestationPolicy>,
+    require_user_verification: bool,
+) -> anyhow::Result<TestApp> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("webauthn.json");
     let repo = Arc::new(
@@ -83,6 +90,7 @@ async fn app_with_policy(
     config.realms[0].id = "corp".to_string();
     config.realms[0].authentication.passkeys.enabled = true;
     config.realms[0].authentication.passkeys.attestation = policy;
+    config.realms[0].authentication.passkeys.require_user_verification = require_user_verification;
     let state = Arc::new(
         SharedState::new(
             config,
@@ -200,6 +208,13 @@ fn cbor(value: CborValue) -> anyhow::Result<Vec<u8>> {
 }
 
 fn attestation_fields() -> anyhow::Result<Vec<(CborValue, CborValue)>> {
+    attestation_fields_with(0x41, None)
+}
+
+fn attestation_fields_with(
+    flags: u8,
+    key_xy: Option<([u8; 32], [u8; 32])>,
+) -> anyhow::Result<Vec<(CborValue, CborValue)>> {
     // A public P-256 key; none attestation requires no signing key.
     let key = CborValue::Map(vec![
         (1.into(), 2.into()),
@@ -218,8 +233,21 @@ fn attestation_fields() -> anyhow::Result<Vec<(CborValue, CborValue)>> {
             ),
         ),
     ]);
+    let key = match key_xy {
+        // Rebuild the COSE key map with the caller's coordinates in place
+        // of the fixture pair (entries 3 and 4 are -2/-3 by construction).
+        Some((x, y)) => {
+            let CborValue::Map(mut entries) = key else {
+                anyhow::bail!("fixture key shape");
+            };
+            entries[3].1 = CborValue::Bytes(x.to_vec());
+            entries[4].1 = CborValue::Bytes(y.to_vec());
+            CborValue::Map(entries)
+        }
+        None => key,
+    };
     let mut auth_data = Sha256::digest(b"id.example.com").to_vec();
-    auth_data.push(0x41); // UP + attested credential data.
+    auth_data.push(flags);
     auth_data.extend_from_slice(&0u32.to_be_bytes());
     auth_data.extend_from_slice(&[0x11; 16]); // AAGUID.
     auth_data.extend_from_slice(&4u16.to_be_bytes());
@@ -401,5 +429,143 @@ async fn ambiguous_or_malformed_registration_is_not_stored_and_consumes_the_cere
             "{name} retry"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn registration_requires_user_verification_when_configured() -> anyhow::Result<()> {
+    let app = app_with_options(None, true).await?;
+    // UP + attested credential data, no UV: the server refuses even though
+    // the browser was asked for "required".
+    let challenge = start_registration(&app).await?;
+    assert_eq!(
+        challenge["challenge"]["authenticatorSelection"]["userVerification"],
+        "required"
+    );
+    let evidence = cbor(CborValue::Map(attestation_fields_with(0x41, None)?))?;
+    let (status, body) = post(
+        app.router.clone(),
+        "/api/v1/corp/auth/webauthn/finish",
+        registration_response(&challenge, &evidence),
+        Some(&app.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("user verification"), "{body}");
+    assert!(app.repo.get_webauthn_credentials("alice").await?.is_empty());
+
+    // UP + UV + attested credential data registers.
+    let challenge = start_registration(&app).await?;
+    let evidence = cbor(CborValue::Map(attestation_fields_with(0x45, None)?))?;
+    let (status, body) = post(
+        app.router.clone(),
+        "/api/v1/corp/auth/webauthn/finish",
+        registration_response(&challenge, &evidence),
+        Some(&app.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(app.repo.get_webauthn_credentials("alice").await?.len(), 1);
+    Ok(())
+}
+
+async fn auth_start(app: &TestApp) -> anyhow::Result<serde_json::Value> {
+    let (status, body) = post(
+        app.router.clone(),
+        "/api/v1/corp/auth/webauthn/auth/start",
+        json!({"email": "alice@example.com"}),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(serde_json::from_str(&body)?)
+}
+
+#[tokio::test]
+async fn authentication_requires_user_verification_when_configured() -> anyhow::Result<()> {
+    use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
+
+    let app = app_with_options(None, true).await?;
+    let rng = ring::rand::SystemRandom::new();
+    let document = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)?;
+    let credential_key =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, document.as_ref(), &rng)?;
+    let public = credential_key.public_key().as_ref();
+    assert_eq!(public.len(), 65);
+    let mut x = [0u8; 32];
+    let mut y = [0u8; 32];
+    x.copy_from_slice(&public[1..33]);
+    y.copy_from_slice(&public[33..65]);
+
+    // Register the generated credential with UV established.
+    let challenge = start_registration(&app).await?;
+    let evidence = cbor(CborValue::Map(attestation_fields_with(0x45, Some((x, y)))?))?;
+    let (status, body) = post(
+        app.router.clone(),
+        "/api/v1/corp/auth/webauthn/finish",
+        registration_response(&challenge, &evidence),
+        Some(&app.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let assertion = |challenge: &serde_json::Value,
+                     flags: u8,
+                     counter: u32|
+     -> anyhow::Result<serde_json::Value> {
+        let client_data = json!({
+            "type": "webauthn.get",
+            "challenge": challenge["challenge"]["challenge"].clone(),
+            "origin": "https://id.example.com",
+            "crossOrigin": false,
+        })
+        .to_string();
+        let mut auth_data = Sha256::digest(b"id.example.com").to_vec();
+        auth_data.push(flags);
+        auth_data.extend_from_slice(&counter.to_be_bytes());
+        let mut signed = auth_data.clone();
+        signed.extend_from_slice(&Sha256::digest(client_data.as_bytes()));
+        let signature = credential_key.sign(&rng, &signed)?;
+        Ok(json!({
+            "id": URL_SAFE_NO_PAD.encode(b"cred"),
+            "rawId": URL_SAFE_NO_PAD.encode(b"cred"),
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": URL_SAFE_NO_PAD.encode(client_data),
+                "authenticatorData": URL_SAFE_NO_PAD.encode(auth_data),
+                "signature": URL_SAFE_NO_PAD.encode(signature.as_ref()),
+                "userHandle": URL_SAFE_NO_PAD.encode(&Sha256::digest(b"alice")[..16]),
+            },
+        }))
+    };
+    // UP without UV: refused on the server despite a valid signature.
+    let challenge = auth_start(&app).await?;
+    assert_eq!(challenge["challenge"]["userVerification"], "required");
+    let (status, body) = post(
+        app.router.clone(),
+        "/api/v1/corp/auth/webauthn/auth/finish",
+        json!({
+            "email": "alice@example.com",
+            "response": assertion(&challenge, 0x01, 1)?,
+        }),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("user verification"), "{body}");
+
+    // UP + UV: accepted.
+    let challenge = auth_start(&app).await?;
+    let (status, body) = post(
+        app.router.clone(),
+        "/api/v1/corp/auth/webauthn/auth/finish",
+        json!({
+            "email": "alice@example.com",
+            "response": assertion(&challenge, 0x05, 1)?,
+        }),
+        None,
+    )
+    .await?;
+    assert!(status.is_success(), "{status} {body}");
     Ok(())
 }

@@ -149,7 +149,8 @@ pub(crate) fn build_webauthn_service<'a, R: Repository>(
     });
     let rp_name = &passkey_config.rp_name;
     Ok(WebAuthnService::new(&rp_id, rp_name, &rp_origin)?
-        .with_attestation(passkey_config.attestation.as_ref()))
+        .with_attestation(passkey_config.attestation.as_ref())
+        .with_user_verification_required(passkey_config.require_user_verification))
 }
 
 #[derive(Debug, Deserialize)]

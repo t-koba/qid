@@ -167,6 +167,20 @@ pub struct WebAuthnService<'a> {
     rp: RelyingParty,
     rp_id: String,
     rp_name: String,
+    require_user_verification: bool,
+}
+
+/// Bit 2 (0x04) of the authenticator-data flags byte: user verification
+/// was performed for the ceremony (WebAuthn §6.1 authenticator data).
+const AUTH_DATA_FLAG_USER_VERIFIED: u8 = 0x04;
+
+/// Whether authenticator data establishes user verification. The flags
+/// byte follows the 32-byte RP ID hash; shorter data cannot establish
+/// anything and is refused by the caller.
+fn authenticator_data_user_verified(auth_data: &[u8]) -> bool {
+    auth_data
+        .get(32)
+        .is_some_and(|flags| flags & AUTH_DATA_FLAG_USER_VERIFIED != 0)
 }
 
 pub struct WebAuthnAuthOutcome {
@@ -225,6 +239,34 @@ impl<'a> WebAuthnService<'a> {
         self
     }
 
+    /// Attach the realm's user-verification policy. When required, every
+    /// ceremony asks for `required` and every finish rejects authenticator
+    /// data without the UV flag, so the browser hint is never the only
+    /// enforcement.
+    pub fn with_user_verification_required(mut self, required: bool) -> Self {
+        self.require_user_verification = required;
+        self
+    }
+
+    fn user_verification_option(&self) -> &'static str {
+        if self.require_user_verification {
+            "required"
+        } else {
+            "preferred"
+        }
+    }
+
+    fn require_user_verified(&self, auth_data: &[u8]) -> QidResult<()> {
+        if self.require_user_verification && !authenticator_data_user_verified(auth_data) {
+            return Err(QidError::BadRequest {
+                message:
+                    "WebAuthn ceremony did not establish user verification as this realm requires"
+                        .to_string(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn new(rp_id: &str, rp_name: &str, rp_origin: &str) -> QidResult<Self> {
         let parsed = Url::parse(rp_origin).map_err(|e| QidError::BadRequest {
             message: format!("invalid rp_origin: {e}"),
@@ -244,6 +286,7 @@ impl<'a> WebAuthnService<'a> {
         }
         Ok(Self {
             attestation: None,
+            require_user_verification: false,
             rp: RelyingParty::new(rp_id, rp_origin, rp_name)
                 .allowed_algorithms([COSE_ES256, COSE_ES384, COSE_EDDSA, COSE_RS256]),
             rp_id: rp_id.to_string(),
@@ -285,7 +328,7 @@ impl<'a> WebAuthnService<'a> {
             "authenticatorSelection": {
                 "residentKey": "preferred",
                 "requireResidentKey": false,
-                "userVerification": "preferred",
+                "userVerification": self.user_verification_option(),
             },
         }))
     }
@@ -332,6 +375,7 @@ impl<'a> WebAuthnService<'a> {
                 message: "webauthn registration credential id mismatch".to_string(),
             });
         }
+        self.require_user_verified(&evidence.auth_data)?;
         let pk_json = serde_json::to_vec(&result.credential).map_err(|e| QidError::Internal {
             message: format!("serialize webauthn credential: {e}"),
         })?;
@@ -360,7 +404,12 @@ impl<'a> WebAuthnService<'a> {
             });
         }
         let challenge = new_challenge()?;
-        let options = authentication_options(&self.rp_id, &challenge, credentials);
+        let options = authentication_options(
+            &self.rp_id,
+            &challenge,
+            credentials,
+            self.user_verification_option(),
+        );
         webauthn_state.insert_auth(realm, user_unique_id, challenge)?;
         Ok(options)
     }
@@ -382,6 +431,7 @@ impl<'a> WebAuthnService<'a> {
             .map_err(|e| QidError::Crypto {
                 message: format!("webauthn finish authentication: {e}"),
             })?;
+        self.require_user_verified(&parsed.response.authenticator_data)?;
         Ok(WebAuthnAuthOutcome {
             credential_id: outcome.credential_id,
             counter: u64::from(outcome.new_sign_count),
@@ -395,7 +445,11 @@ impl<'a> WebAuthnService<'a> {
         ceremony_id: &str,
     ) -> QidResult<serde_json::Value> {
         let challenge = new_challenge()?;
-        let options = discoverable_authentication_options(&self.rp_id, &challenge);
+        let options = discoverable_authentication_options(
+            &self.rp_id,
+            &challenge,
+            self.user_verification_option(),
+        );
         webauthn_state.insert_disc_auth(realm, ceremony_id, challenge)?;
         Ok(options)
     }
@@ -449,6 +503,7 @@ impl<'a> WebAuthnService<'a> {
             .map_err(|e| QidError::Crypto {
                 message: format!("webauthn finish discoverable auth: {e}"),
             })?;
+        self.require_user_verified(&parsed.response.authenticator_data)?;
         Ok(WebAuthnAuthOutcome {
             credential_id: outcome.credential_id,
             counter: u64::from(outcome.new_sign_count),
@@ -470,6 +525,7 @@ fn authentication_options(
     rp_id: &str,
     challenge: &Challenge,
     credentials: &[WebAuthnCredential],
+    user_verification: &str,
 ) -> serde_json::Value {
     let allow_credentials: Vec<_> = credentials
         .iter()
@@ -480,16 +536,20 @@ fn authentication_options(
         "rpId": rp_id,
         "allowCredentials": allow_credentials,
         "timeout": 300000u64,
-        "userVerification": "preferred",
+        "userVerification": user_verification,
     })
 }
 
-fn discoverable_authentication_options(rp_id: &str, challenge: &Challenge) -> serde_json::Value {
+fn discoverable_authentication_options(
+    rp_id: &str,
+    challenge: &Challenge,
+    user_verification: &str,
+) -> serde_json::Value {
     serde_json::json!({
         "challenge": challenge_json(challenge),
         "rpId": rp_id,
         "timeout": 300000u64,
-        "userVerification": "preferred",
+        "userVerification": user_verification,
     })
 }
 
@@ -695,6 +755,68 @@ mod tests {
         let disc_map = state.disc_auth.lock().unwrap();
         assert_eq!(disc_map.entries("realm-1"), 0);
         drop(disc_map);
+    }
+
+    #[test]
+    fn user_verification_options_follow_the_realm_policy() {
+        let state = WebAuthnState::new();
+        let credential = WebAuthnCredential {
+            id: "cred".to_string(),
+            user_id: "alice".to_string(),
+            credential_id: vec![1, 2, 3],
+            public_key: vec![],
+            counter: 0,
+            aaguid: vec![],
+            device_name: None,
+            created_at: 0,
+        };
+        for (required, expected) in [(false, "preferred"), (true, "required")] {
+            let service = WebAuthnService::new("example.com", "Example", "https://example.com")
+                .unwrap()
+                .with_user_verification_required(required);
+            let registration = service
+                .start_registration(&state, "realm", "alice", "alice@example.com", "Alice")
+                .unwrap();
+            assert_eq!(
+                registration["authenticatorSelection"]["userVerification"], expected,
+                "registration required={required}"
+            );
+            let authentication = service
+                .start_authentication(&state, "realm", "alice", std::slice::from_ref(&credential))
+                .unwrap();
+            assert_eq!(
+                authentication["userVerification"], expected,
+                "authentication required={required}"
+            );
+            let discoverable = service
+                .start_discoverable_authentication(&state, "realm", &format!("disc-{required}"))
+                .unwrap();
+            assert_eq!(
+                discoverable["userVerification"], expected,
+                "discoverable required={required}"
+            );
+        }
+    }
+
+    #[test]
+    fn user_verified_flag_and_required_gate() {
+        let mut data = vec![0u8; 32];
+        data.push(0x41);
+        assert!(!authenticator_data_user_verified(&data));
+        data[32] = 0x45;
+        assert!(authenticator_data_user_verified(&data));
+        assert!(!authenticator_data_user_verified(&data[..32]));
+
+        let relaxed =
+            WebAuthnService::new("example.com", "Example", "https://example.com").unwrap();
+        data[32] = 0x41;
+        relaxed.require_user_verified(&data).unwrap();
+        let required = WebAuthnService::new("example.com", "Example", "https://example.com")
+            .unwrap()
+            .with_user_verification_required(true);
+        assert!(required.require_user_verified(&data).is_err());
+        data[32] = 0x45;
+        required.require_user_verified(&data).unwrap();
     }
 
     #[test]

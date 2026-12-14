@@ -2613,6 +2613,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "hmac 0.12.1",
+ "http-body-util",
  "metrics",
  "qid-core",
  "serde_json",

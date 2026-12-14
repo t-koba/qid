@@ -474,17 +474,11 @@ pub async fn handle_radius_accounting_request(
     Ok(())
 }
 
-/// Handle a single RADIUS CoA-Request / Disconnect-Request packet
-/// (RFC 5176). Validate authenticators, then return a NAK with Error-Cause 406
-/// because this server has no session-action handler. Preserve required
-/// Proxy-State attributes and CoA State attributes unchanged.
-pub async fn handle_radius_coa_request(
-    socket: &tokio::net::UdpSocket,
-    peer: std::net::SocketAddr,
-    request_bytes: Vec<u8>,
-    shared_secret: &[u8],
-) -> QidResult<()> {
-    let (request, wire) = parse_radius_packet_with_wire(&request_bytes)?;
+/// Build the CoA-NAK / Disconnect-NAK for a RADIUS CoA-Request /
+/// Disconnect-Request packet (code 43/40).
+/// Validates authenticators and returns the encoded NAK with Error-Cause 406.
+pub fn build_radius_coa_response(request_bytes: &[u8], shared_secret: &[u8]) -> QidResult<Vec<u8>> {
+    let (request, wire) = parse_radius_packet_with_wire(request_bytes)?;
     if request.code != RadiusCode::CoARequest && request.code != RadiusCode::DisconnectRequest {
         return Err(QidError::BadRequest {
             message: "not a CoA/Disconnect-Request packet".to_string(),
@@ -512,13 +506,27 @@ pub async fn handle_radius_coa_request(
         .map(|attribute| (attribute.kind, attribute.value.to_vec()))
         .collect();
     response_attributes.push((attrs::ERROR_CAUSE, error_cause.to_vec()));
-    let encoded = encode_radius_response(
+    encode_radius_response(
         request.identifier,
         &request.authenticator,
         response_code,
         response_attributes,
         shared_secret,
-    )?;
+    )
+}
+
+/// Handle a single RADIUS CoA-Request / Disconnect-Request packet
+/// (RFC 5176) via the shared [`build_radius_coa_response`] builder.
+/// Validate authenticators, then return a NAK with Error-Cause 406
+/// because this server has no session-action handler. Preserve required
+/// Proxy-State attributes and CoA State attributes unchanged.
+pub async fn handle_radius_coa_request(
+    socket: &tokio::net::UdpSocket,
+    peer: std::net::SocketAddr,
+    request_bytes: Vec<u8>,
+    shared_secret: &[u8],
+) -> QidResult<()> {
+    let encoded = build_radius_coa_response(&request_bytes, shared_secret)?;
     socket
         .send_to(&encoded, peer)
         .await
@@ -1869,6 +1877,128 @@ mod tests {
         assert!(
             matches!(&error, QidError::BadRequest { message }
                 if message == "not an Accounting-Request packet"),
+            "unexpected error: {error:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn coa_response_builder_preserves_proxy_state_and_state_in_order() -> QidResult<()> {
+        let request = signed_coa_request(
+            RadiusCode::CoARequest,
+            vec![
+                RadiusAttribute {
+                    kind: attrs::PROXY_STATE,
+                    value: b"first-proxy",
+                },
+                RadiusAttribute {
+                    kind: attrs::USER_NAME,
+                    value: b"alice",
+                },
+                RadiusAttribute {
+                    kind: attrs::STATE,
+                    value: b"opaque state",
+                },
+                RadiusAttribute {
+                    kind: attrs::PROXY_STATE,
+                    value: b"second-proxy",
+                },
+            ],
+            false,
+        )?;
+        let (request_packet, _) = parse_radius_packet_with_wire(&request)?;
+        let request_authenticator = request_packet.authenticator;
+        let answer = build_radius_coa_response(&request, TEST_SECRET)?;
+        let (response, wire) = parse_radius_packet_with_wire(&answer)?;
+        assert_eq!(response.code, RadiusCode::CoANAK);
+        assert_eq!(response.identifier, 7);
+        let kinds: Vec<u8> = response.attributes.iter().map(|attr| attr.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                attrs::PROXY_STATE,
+                attrs::STATE,
+                attrs::PROXY_STATE,
+                attrs::ERROR_CAUSE
+            ]
+        );
+        assert_eq!(response.attributes[0].value, b"first-proxy");
+        assert_eq!(response.attributes[1].value, b"opaque state");
+        assert_eq!(response.attributes[2].value, b"second-proxy");
+        assert_eq!(response.attributes[3].value, 406u32.to_be_bytes());
+        assert!(
+            response
+                .attributes
+                .iter()
+                .all(|attr| attr.kind != attrs::USER_NAME),
+            "User-Name must not be echoed"
+        );
+        assert_eq!(
+            response.authenticator,
+            radius_authenticator(TEST_SECRET, wire, &request_authenticator)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn disconnect_response_builder_drops_state() -> QidResult<()> {
+        let request = signed_coa_request(
+            RadiusCode::DisconnectRequest,
+            vec![
+                RadiusAttribute {
+                    kind: attrs::PROXY_STATE,
+                    value: b"proxy",
+                },
+                RadiusAttribute {
+                    kind: attrs::STATE,
+                    value: b"opaque state",
+                },
+                RadiusAttribute {
+                    kind: attrs::USER_NAME,
+                    value: b"alice",
+                },
+            ],
+            true,
+        )?;
+        let (request_packet, _) = parse_radius_packet_with_wire(&request)?;
+        let request_authenticator = request_packet.authenticator;
+        let answer = build_radius_coa_response(&request, TEST_SECRET)?;
+        let (response, wire) = parse_radius_packet_with_wire(&answer)?;
+        assert_eq!(response.code, RadiusCode::DisconnectNAK);
+        let kinds: Vec<u8> = response.attributes.iter().map(|attr| attr.kind).collect();
+        assert_eq!(kinds, vec![attrs::PROXY_STATE, attrs::ERROR_CAUSE]);
+        assert_eq!(response.attributes[0].value, b"proxy");
+        assert_eq!(response.attributes[1].value, 406u32.to_be_bytes());
+        assert_eq!(
+            response.authenticator,
+            radius_authenticator(TEST_SECRET, wire, &request_authenticator)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn coa_response_builder_rejects_invalid_requests() -> QidResult<()> {
+        let request = signed_coa_request(
+            RadiusCode::CoARequest,
+            vec![RadiusAttribute {
+                kind: attrs::USER_NAME,
+                value: b"alice",
+            }],
+            false,
+        )?;
+        let mut tampered = request.clone();
+        tampered[4] ^= 1;
+        assert!(build_radius_coa_response(&tampered, TEST_SECRET).is_err());
+        let error = build_radius_coa_response(&request, b"wrong secret").unwrap_err();
+        assert!(
+            matches!(&error, QidError::Unauthorized { .. }),
+            "unexpected error: {error:?}"
+        );
+        let access = signed_access_request(None)?;
+        let error = build_radius_coa_response(&access, TEST_SECRET).unwrap_err();
+        assert!(
+            matches!(&error, QidError::BadRequest { message }
+                if message == "not a CoA/Disconnect-Request packet"),
             "unexpected error: {error:?}"
         );
         Ok(())

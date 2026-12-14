@@ -18,7 +18,7 @@ use qid_network::{
     radius_v11::parse_radius_v11_packet,
     server::{
         RadiusAccessAuthorizer, RadiusAccessRequestContext, build_radius_accounting_response,
-        encode_radius_response, encode_radius_v11_response,
+        build_radius_coa_response, encode_radius_response, encode_radius_v11_response,
         handle_radius_access_request_bytes_with_authorizer,
         handle_radius_v11_access_request_with_authorizer, log_radius_accounting_record,
         preserve_radius_proxy_state, radius_accounting_record,
@@ -58,11 +58,13 @@ pub(super) struct RadSecEapRequest {
     reply: oneshot::Sender<Option<Zeroizing<Vec<u8>>>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_radsec(
     config: RadiusTlsServerConfig,
     listener: TcpListener,
     legacy_secret: Option<Vec<u8>>,
     accounting: bool,
+    coa: bool,
     non_eap: RadiusAccessAuthorizer,
     eap: Option<mpsc::Sender<RadSecEapRequest>>,
     shutdown: oneshot::Receiver<()>,
@@ -84,6 +86,15 @@ pub(super) async fn serve_radsec(
             let legacy_secret = legacy_secret.clone();
             let eap = eap.clone();
             async move {
+                if let Some(secret) = legacy_secret.as_deref()
+                    && bytes.len() >= 20
+                    && (bytes[0] == 40 || bytes[0] == 43)
+                {
+                    if coa {
+                        return build_radius_coa_response(&bytes, secret).map(Some);
+                    }
+                    return Ok(None);
+                }
                 if accounting
                     && let Some(secret) = legacy_secret.as_deref()
                     && bytes.len() >= 20
@@ -174,6 +185,9 @@ async fn handle_radius_v11_request(
             return radius_v11_protocol_error(packet.token, UnsupportedService).map(Some);
         }
         RadiusCode::AccessRequest => {}
+        RadiusCode::CoARequest | RadiusCode::DisconnectRequest => {
+            return radius_v11_protocol_error(packet.token, UnsupportedService).map(Some);
+        }
         _ => return Ok(None),
     }
 

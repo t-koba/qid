@@ -4,6 +4,7 @@ mod saml_decrypt_limit;
 
 use axum::{
     Router,
+    extract::DefaultBodyLimit,
     routing::{get, post},
 };
 use qid_core::config::{OAuthProtocolConfig, RealmConfig, TokenTtlConfig};
@@ -56,6 +57,10 @@ pub fn routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<SharedState<R>>>
 /// Routes that may be placed behind RFC 9421 HTTP Message Signature
 /// verification for FAPI-style back-channel ingress. Public metadata and
 /// browser front-channel endpoints must stay outside this router.
+/// DCR request bodies stay far below this; inline JWKS metadata is small.
+/// The bound stops unbounded body buffering on this unauthenticated-adjacent endpoint.
+pub const DCR_MAX_BODY_BYTES: usize = 1 << 20;
+
 pub fn signed_routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<SharedState<R>>> {
     Router::new()
         .route(&paths.token, post(token))
@@ -63,13 +68,14 @@ pub fn signed_routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<SharedSta
         .route(&paths.revoke, post(revoke))
         .route(
             &paths.dynamic_client_registration,
-            post(dynamic_client_registration),
+            post(dynamic_client_registration).layer(DefaultBodyLimit::max(DCR_MAX_BODY_BYTES)),
         )
         .route(
             &paths.dynamic_client_registration_management,
             get(dynamic_client_registration_get)
                 .put(dynamic_client_registration_update)
-                .delete(dynamic_client_registration_delete),
+                .delete(dynamic_client_registration_delete)
+                .layer(DefaultBodyLimit::max(DCR_MAX_BODY_BYTES)),
         )
 }
 

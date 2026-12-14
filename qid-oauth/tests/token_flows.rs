@@ -4309,6 +4309,42 @@ async fn dynamic_client_registration_creates_client() {
 }
 
 #[tokio::test]
+async fn dynamic_client_registration_rejects_oversized_body() {
+    let mut config = test_helpers::test_config();
+    config.realms[0]
+        .protocols
+        .oauth
+        .dynamic_client_registration
+        .enabled = true;
+    config.realms[0]
+        .protocols
+        .oauth
+        .dynamic_client_registration
+        .allow_open_registration = true;
+    let (app, _, state) = setup_with_config(config).await;
+    let path = state.paths.dynamic_client_registration.clone();
+
+    // Pad an ignored-but-declared field (jwks is unchecked for this auth
+    // method) so the body exceeds 1 MiB while passing metadata validation.
+    // Without the route body limit this would register successfully; the
+    // limit must reject it during extraction before validation runs.
+    let pad = "a".repeat((1 << 20) + 1024);
+    let body = format!(
+        r#"{{"redirect_uris":["https://app.example.com/cb"],"grant_types":["authorization_code"],"token_endpoint_auth_method":"none","jwks":{{"keys":[],"pad":"{pad}"}}}}"#
+    );
+    assert!(body.len() > (1 << 20), "body must exceed 1 MiB");
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(&path)
+        .header("Content-Type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn dynamic_client_registration_rejects_unsupported_grant_type() {
     let mut config = test_helpers::test_config();
     config.realms[0]

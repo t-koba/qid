@@ -90,7 +90,10 @@ async fn app_with_options(
     config.realms[0].id = "corp".to_string();
     config.realms[0].authentication.passkeys.enabled = true;
     config.realms[0].authentication.passkeys.attestation = policy;
-    config.realms[0].authentication.passkeys.require_user_verification = require_user_verification;
+    config.realms[0]
+        .authentication
+        .passkeys
+        .require_user_verification = require_user_verification;
     let state = Arc::new(
         SharedState::new(
             config,

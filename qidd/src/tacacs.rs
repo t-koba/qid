@@ -189,27 +189,39 @@ async fn handle_connection(
                 };
                 let (status, arguments) = match authenticated_user.as_deref() {
                     Some(authenticated) if authenticated == request.user => {
-                        // RFC 8907: `name=value` is mandatory, `name*value`
-                        // is optional; a client may use either priv-lvl
-                        // form, so the requested level is the largest level
-                        // stated in the header or any priv-lvl argument.
+                        // RFC 8907 §8.2: a priv-lvl argument states the
+                        // privilege level to be ASSIGNED, while the header
+                        // level is only the level authorization was
+                        // requested at. The assigned candidate is therefore
+                        // the mandatory `priv-lvl=` value when present,
+                        // else the optional `priv-lvl*` value (a client
+                        // may use it, so it bounds the grant), else the
+                        // header level. The ceiling may only lower the
+                        // candidate, never raise it above an explicit ask.
                         let is_priv_lvl_arg = |arg: &String| {
                             arg.starts_with("priv-lvl=") || arg.starts_with("priv-lvl*")
                         };
-                        let parse_priv_lvl = |arg: &String| {
-                            arg.strip_prefix("priv-lvl=")
-                                .or_else(|| arg.strip_prefix("priv-lvl*"))
-                                .and_then(|value| value.parse::<u8>().ok())
-                        };
-                        let had_priv_arg = request.arguments.iter().any(is_priv_lvl_arg);
-                        let requested = request
+                        let explicit_level = request
                             .arguments
                             .iter()
-                            .filter_map(parse_priv_lvl)
-                            .chain(std::iter::once(request.privilege_level))
-                            .max()
-                            .unwrap_or(0);
-                        let granted = requested.min(max_priv_lvl);
+                            .filter_map(|arg| {
+                                arg.strip_prefix("priv-lvl=")
+                                    .and_then(|value| value.parse::<u8>().ok())
+                            })
+                            .max();
+                        let optional_level = request
+                            .arguments
+                            .iter()
+                            .filter_map(|arg| {
+                                arg.strip_prefix("priv-lvl*")
+                                    .and_then(|value| value.parse::<u8>().ok())
+                            })
+                            .max();
+                        let had_priv_arg = request.arguments.iter().any(is_priv_lvl_arg);
+                        let candidate = explicit_level
+                            .or(optional_level)
+                            .unwrap_or(request.privilege_level);
+                        let granted = candidate.min(max_priv_lvl);
                         let mut arguments: Vec<String> = request
                             .arguments
                             .into_iter()
@@ -1121,6 +1133,57 @@ mod tests {
             effective_priv_lvl(&request_arguments, reply.status, &reply.arguments),
             vec![1],
             "optional priv-lvl*15 must not survive into the effective authorization"
+        );
+    }
+
+    #[tokio::test]
+    async fn authorization_explicit_lower_priv_lvl_is_not_elevated() {
+        let repo = test_repo_with_user("author-lower", "dave", "dave-pass").await;
+        let (addr, _shutdown) = start_tacacs_with_max(repo, 1).await;
+        let mut stream = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .unwrap()
+            .unwrap();
+        let session_id = 0xcccc_0005;
+        let (_reply_header, clear) = roundtrip(
+            &mut stream,
+            &authen_header(session_id, 1, 0),
+            pap_start("dave", "dave-pass"),
+        )
+        .await;
+        let reply = parse_tacacs_authentication_reply(&clear).unwrap();
+        assert_eq!(reply.status, qid_network::tacacs::AUTHEN_STATUS_PASS);
+        let request_arguments = vec!["service=shell".to_string(), "priv-lvl=0".to_string()];
+        let author_body = encode_tacacs_authorization_request(&TacacsAuthorizationRequest {
+            authentication_method: qid_network::tacacs::AUTHOR_METH_TACACSPLUS,
+            privilege_level: 15,
+            authentication_type: qid_network::tacacs::AUTHEN_TYPE_PAP,
+            authentication_service: qid_network::tacacs::AUTHEN_SVC_LOGIN,
+            user: "dave".to_string(),
+            port: String::new(),
+            remote_address: String::new(),
+            arguments: request_arguments.clone(),
+        })
+        .unwrap();
+        let (_reply_header, clear) = roundtrip(
+            &mut stream,
+            &TacacsHeader {
+                version: 0xc1,
+                tacacs_type: TacacsType::Authorization,
+                sequence_number: 3,
+                flags: 0,
+                session_id,
+                length: 0,
+            },
+            author_body,
+        )
+        .await;
+        let reply = parse_tacacs_authorization_reply(&clear).unwrap();
+        assert_eq!(reply.status, qid_network::tacacs::AUTHOR_STATUS_PASS_REPL);
+        assert_eq!(
+            effective_priv_lvl(&request_arguments, reply.status, &reply.arguments),
+            vec![0],
+            "an explicit priv-lvl=0 must be assigned 0, never elevated to the ceiling or header level"
         );
     }
 

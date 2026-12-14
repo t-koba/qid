@@ -48,6 +48,8 @@ jobs:
           arguments: --all-features
       - name: Cargo audit
         uses: actions-rust-lang/audit@72c09e02f132669d52284a3323acdb503cfc1a24 # v1
+        with:
+          createIssues: false
 
   package-crates:
     name: Package Crates

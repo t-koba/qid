@@ -847,12 +847,14 @@ async fn start_network_aaa_listeners(
                 RadiusTlsProfile::Rfc6614 => Some(shared_secret()?),
                 RadiusTlsProfile::RadiusV11 => None,
             };
+            let accounting_enabled = network_aaa.accounting;
             tokio::spawn(async move {
                 info!(realm = %tls_realm, bind = %tls_bind, "starting RADIUS/TLS listener");
                 if let Err(error) = radius_eap_tls::serve_radsec(
                     tls_config,
                     tls_listener,
                     legacy_secret,
+                    accounting_enabled,
                     authorizer,
                     radsec_eap_tx,
                     tls_rx,

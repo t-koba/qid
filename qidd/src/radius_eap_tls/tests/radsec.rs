@@ -114,6 +114,7 @@ async fn radsec_requires_pinned_leaves_and_authorizes_non_eap() -> anyhow::Resul
         config,
         tcp,
         Some(SECRET.to_vec()),
+        false,
         authorizer,
         None,
         shutdown,
@@ -422,6 +423,7 @@ async fn radsec_eap_challenge_success_and_replay_are_bound_to_the_tls_leaf() -> 
         config,
         tcp,
         Some(SECRET.to_vec()),
+        false,
         authorizer,
         Some(tx),
         tls_shutdown,
@@ -485,6 +487,7 @@ async fn radsec_enforces_connection_cap() -> anyhow::Result<()> {
         tls,
         tcp,
         Some(SECRET.to_vec()),
+        false,
         Arc::new(|_, _, _| RadiusAccessDecision::Reject {
             reply_message: "unused".into(),
         }),
@@ -516,6 +519,7 @@ async fn radsec_expires_incomplete_tls_handshakes() -> anyhow::Result<()> {
         tls,
         tcp,
         Some(SECRET.to_vec()),
+        false,
         Arc::new(|_, _, _| RadiusAccessDecision::Reject {
             reply_message: "unused".into(),
         }),
@@ -556,6 +560,7 @@ async fn radsec_reclaims_stalled_authenticated_streams() -> anyhow::Result<()> {
             tls,
             tcp,
             Some(SECRET.to_vec()),
+            false,
             Arc::new(|_, _, _| RadiusAccessDecision::Reject {
                 reply_message: "test policy".into(),
             }),
@@ -593,5 +598,104 @@ async fn radsec_reclaims_stalled_authenticated_streams() -> anyhow::Result<()> {
         stop.send(()).ok();
         server.await??;
     }
+    Ok(())
+}
+
+fn accounting_request(id: u8) -> Vec<u8> {
+    use qid_network::radius_attrs::{ACCT_SESSION_ID, ACCT_STATUS_TYPE};
+    let mut wire = encode_radius_packet(&RadiusPacket {
+        code: RadiusCode::AccountingRequest,
+        identifier: id,
+        authenticator: [0; 16],
+        attributes: vec![
+            RadiusAttribute {
+                kind: ACCT_STATUS_TYPE,
+                value: &1u32.to_be_bytes(),
+            },
+            RadiusAttribute {
+                kind: ACCT_SESSION_ID,
+                value: b"test-session",
+            },
+        ],
+    });
+    let mut hash = Md5::new();
+    hash.update(&wire[..4]);
+    hash.update([0u8; 16]);
+    hash.update(&wire[20..]);
+    hash.update(SECRET);
+    let authenticator: [u8; 16] = hash.finalize().into();
+    wire[4..20].copy_from_slice(&authenticator);
+    wire
+}
+
+fn verify_accounting_response<'a>(
+    request: &[u8],
+    response: &'a [u8],
+) -> anyhow::Result<RadiusPacket<'a>> {
+    let packet = parse_radius_packet(response)?;
+    ensure!(packet.code == RadiusCode::AccountingResponse);
+    ensure!(packet.identifier == request[1]);
+    ensure!(packet.attributes.is_empty());
+    let mut signed = response.to_vec();
+    signed[4..20].copy_from_slice(&request[4..20]);
+    let mut hash = Md5::new();
+    hash.update(&signed);
+    hash.update(SECRET);
+    ensure!(packet.authenticator == <[u8; 16]>::from(hash.finalize()));
+    Ok(packet)
+}
+
+#[tokio::test]
+async fn radsec_accounting_over_tls_respects_enable_flag() -> anyhow::Result<()> {
+    let mut config = crate::tests::minimal_config();
+    let realm = &mut config.realms[0];
+    let pki = issue_pki("localhost")?;
+    let [Identity(ca, _), _, mapped] = &pki;
+    let request = accounting_request(7);
+
+    let tcp = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = tcp.local_addr()?;
+    let tls = transport_config(addr, &pki, realm, &[mapped])?;
+    let (stop, shutdown) = oneshot::channel();
+    let server = tokio::spawn(serve_radsec(
+        tls,
+        tcp,
+        Some(SECRET.to_vec()),
+        true,
+        Arc::new(|_, _, _| RadiusAccessDecision::Reject {
+            reply_message: "unused".into(),
+        }),
+        None,
+        shutdown,
+    ));
+    let mut stream = connect(addr, ca, mapped).await?;
+    verify_accounting_response(&request, &exchange_tls(&mut stream, &request).await?)?;
+    stop.send(()).ok();
+    server.await??;
+
+    let tcp = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = tcp.local_addr()?;
+    let tls = transport_config(addr, &pki, realm, &[mapped])?;
+    let (stop, shutdown) = oneshot::channel();
+    let server = tokio::spawn(serve_radsec(
+        tls,
+        tcp,
+        Some(SECRET.to_vec()),
+        false,
+        Arc::new(|_, _, _| RadiusAccessDecision::Reject {
+            reply_message: "unused".into(),
+        }),
+        None,
+        shutdown,
+    ));
+    let mut stream = connect(addr, ca, mapped).await?;
+    timeout(IO_TIMEOUT, stream.write_all(&request)).await??;
+    let mut byte = [0];
+    assert!(!matches!(
+        timeout(IO_TIMEOUT, stream.read(&mut byte)).await?,
+        Ok(1)
+    ));
+    stop.send(()).ok();
+    server.await??;
     Ok(())
 }

@@ -17,8 +17,9 @@ use qid_network::{
     radius_udp::{DATAGRAM_BUFFER_LEN, DuplicateRequestKey, RadiusUdpDuplicateCache},
     radius_v11::parse_radius_v11_packet,
     server::{
-        RadiusAccessAuthorizer, RadiusAccessRequestContext, encode_radius_response,
-        encode_radius_v11_response, handle_radius_access_request_bytes_with_authorizer,
+        RadiusAccessAuthorizer, RadiusAccessRequestContext, build_radius_accounting_response,
+        encode_radius_response, encode_radius_v11_response,
+        handle_radius_access_request_bytes_with_authorizer,
         handle_radius_v11_access_request_with_authorizer, preserve_radius_proxy_state,
     },
 };
@@ -60,6 +61,7 @@ pub(super) async fn serve_radsec(
     config: RadiusTlsServerConfig,
     listener: TcpListener,
     legacy_secret: Option<Vec<u8>>,
+    accounting: bool,
     non_eap: RadiusAccessAuthorizer,
     eap: Option<mpsc::Sender<RadSecEapRequest>>,
     shutdown: oneshot::Receiver<()>,
@@ -81,6 +83,13 @@ pub(super) async fn serve_radsec(
             let legacy_secret = legacy_secret.clone();
             let eap = eap.clone();
             async move {
+                if accounting
+                    && let Some(secret) = legacy_secret.as_deref()
+                    && bytes.len() >= 20
+                    && bytes[0] == 4
+                {
+                    return build_radius_accounting_response(&bytes, secret).map(Some);
+                }
                 match legacy_secret.as_deref() {
                     Some(secret) if eap.is_none() || !carries_eap(&bytes)? => {
                         handle_radius_access_request_bytes_with_authorizer(

@@ -282,16 +282,14 @@ pub(crate) fn verify_radius_access_request<'a>(
     Ok((request, wire))
 }
 
-/// Handle a single RADIUS Accounting-Request packet (code 4).
-/// Validates the request authenticator, logs the accounting data,
-/// and responds with Accounting-Response (code 5).
-pub async fn handle_radius_accounting_request(
-    socket: &tokio::net::UdpSocket,
-    peer: std::net::SocketAddr,
-    request_bytes: Vec<u8>,
+/// Build the Accounting-Response for a RADIUS Accounting-Request packet (code 4).
+/// Validates the request authenticator and returns the encoded
+/// Accounting-Response (code 5).
+pub fn build_radius_accounting_response(
+    request_bytes: &[u8],
     shared_secret: &[u8],
-) -> QidResult<()> {
-    let (request, wire) = parse_radius_packet_with_wire(&request_bytes)?;
+) -> QidResult<Vec<u8>> {
+    let (request, wire) = parse_radius_packet_with_wire(request_bytes)?;
     if request.code != RadiusCode::AccountingRequest {
         return Err(QidError::BadRequest {
             message: "not an Accounting-Request packet".to_string(),
@@ -310,13 +308,25 @@ pub async fn handle_radius_accounting_request(
     }
     verify_signed_request(shared_secret, wire, &request)?;
     // Build Accounting-Response
-    let encoded = encode_radius_response(
+    encode_radius_response(
         request.identifier,
         &request.authenticator,
         RadiusCode::AccountingResponse,
         Vec::new(),
         shared_secret,
-    )?;
+    )
+}
+
+/// Handle a single RADIUS Accounting-Request packet (code 4).
+/// Validates the request authenticator, logs the accounting data,
+/// and responds with Accounting-Response (code 5).
+pub async fn handle_radius_accounting_request(
+    socket: &tokio::net::UdpSocket,
+    peer: std::net::SocketAddr,
+    request_bytes: Vec<u8>,
+    shared_secret: &[u8],
+) -> QidResult<()> {
+    let encoded = build_radius_accounting_response(&request_bytes, shared_secret)?;
     socket
         .send_to(&encoded, peer)
         .await
@@ -1605,6 +1615,92 @@ mod tests {
             let mut response_buffer = [0u8; RADIUS_MAX_PACKET_LEN];
             assert!(peer.try_recv(&mut response_buffer).is_err());
         }
+    }
+
+    #[test]
+    fn accounting_response_builder_round_trips_with_request_authenticator() -> QidResult<()> {
+        let request = signed_accounting_request(
+            7,
+            vec![RadiusAttribute {
+                kind: attrs::USER_NAME,
+                value: b"alice",
+            }],
+        )?;
+        let (request_packet, _) = parse_radius_packet_with_wire(&request)?;
+        let request_authenticator = request_packet.authenticator;
+        let answer = build_radius_accounting_response(&request, TEST_SECRET)?;
+        let (response, wire) = parse_radius_packet_with_wire(&answer)?;
+        assert_eq!(response.code, RadiusCode::AccountingResponse);
+        assert_eq!(response.identifier, 7);
+        assert!(response.attributes.is_empty());
+        assert_eq!(
+            response.authenticator,
+            radius_authenticator(TEST_SECRET, wire, &request_authenticator)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn accounting_response_builder_rejects_invalid_requests() -> QidResult<()> {
+        let request = signed_accounting_request(
+            7,
+            vec![RadiusAttribute {
+                kind: attrs::USER_NAME,
+                value: b"alice",
+            }],
+        )?;
+        let error = build_radius_accounting_response(&request, b"wrong secret").unwrap_err();
+        assert!(
+            matches!(&error, QidError::Unauthorized { message }
+                if message == "RADIUS request authenticator mismatch"),
+            "unexpected error: {error:?}"
+        );
+        let mut with_mac = signed_accounting_request(
+            7,
+            vec![
+                RadiusAttribute {
+                    kind: attrs::USER_NAME,
+                    value: b"alice",
+                },
+                RadiusAttribute {
+                    kind: attrs::MESSAGE_AUTHENTICATOR,
+                    value: &[0; 16],
+                },
+            ],
+        )?;
+        // Re-sign over the Message-Authenticator bytes; the builder rejects
+        // its presence before the MD5 check.
+        let authenticator = radius_authenticator(TEST_SECRET, &with_mac, &[0; 16]);
+        with_mac[4..20].copy_from_slice(&authenticator);
+        let error = build_radius_accounting_response(&with_mac, TEST_SECRET).unwrap_err();
+        assert!(
+            matches!(&error, QidError::BadRequest { message }
+                if message == "Message-Authenticator is not permitted in Accounting-Request"),
+            "unexpected error: {error:?}"
+        );
+        let access = signed_access_request(None)?;
+        let error = build_radius_accounting_response(&access, TEST_SECRET).unwrap_err();
+        assert!(
+            matches!(&error, QidError::BadRequest { message }
+                if message == "not an Accounting-Request packet"),
+            "unexpected error: {error:?}"
+        );
+        Ok(())
+    }
+
+    fn signed_accounting_request(
+        identifier: u8,
+        attributes: Vec<RadiusAttribute<'_>>,
+    ) -> QidResult<Vec<u8>> {
+        let mut wire = encode_radius_packet(&RadiusPacket {
+            code: RadiusCode::AccountingRequest,
+            identifier,
+            authenticator: [0; 16],
+            attributes,
+        });
+        let authenticator = radius_authenticator(TEST_SECRET, &wire, &[0; 16]);
+        wire[4..20].copy_from_slice(&authenticator);
+        Ok(wire)
     }
 
     fn signed_coa_request(

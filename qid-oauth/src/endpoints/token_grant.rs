@@ -2088,12 +2088,28 @@ mod tests {
             redirect_uri: Some("https://app.example.com/callback".to_string()),
             ..Default::default()
         };
+        // Durations are sampled at response generation, so a seconds
+        // boundary crossed during issuance legitimately reports TTL minus
+        // the elapsed measured time. Bound against the measured window
+        // instead of exact equality to keep the test clock-boundary safe.
+        let before = util::now_seconds();
         let issued = authorization_code_grant(&state, &req, &client, None)
             .await
             .unwrap();
+        let after = util::now_seconds();
+        let elapsed = after.saturating_sub(before);
         assert!(issued.refresh_token.is_some());
-        assert_eq!(issued.refresh_token_timeout, Some(ttl));
-        assert_eq!(issued.authorization_expires_in, Some(ttl));
+        for value in [
+            issued.refresh_token_timeout,
+            issued.authorization_expires_in,
+        ] {
+            let value = value.unwrap();
+            assert!(value <= ttl, "duration {value} exceeds TTL {ttl}");
+            assert!(
+                value >= ttl.saturating_sub(elapsed),
+                "duration {value} below TTL {ttl} minus measured elapsed {elapsed}"
+            );
+        }
         // The signed refresh token exp matches the reported idle window
         // and the stored family deadline.
         let family_id = state
@@ -2162,7 +2178,15 @@ mod tests {
             .await
             .unwrap();
         let after = util::now_seconds();
-        assert_eq!(rotated.refresh_token_timeout, Some(ttl));
+        // Response-time sampling can legitimately report TTL minus the
+        // measured elapsed seconds; bound rather than exact-match.
+        let timeout = rotated.refresh_token_timeout.unwrap();
+        let elapsed = after.saturating_sub(before);
+        assert!(timeout <= ttl, "timeout {timeout} exceeds TTL {ttl}");
+        assert!(
+            timeout >= ttl.saturating_sub(elapsed),
+            "timeout {timeout} below TTL {ttl} minus measured elapsed {elapsed}"
+        );
         let authorization = rotated.authorization_expires_in.unwrap();
         assert!(authorization >= deadline.saturating_sub(after));
         assert!(authorization <= deadline.saturating_sub(before));

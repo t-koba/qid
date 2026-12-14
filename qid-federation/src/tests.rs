@@ -785,6 +785,53 @@ fn signed_trust_chain_accepts_valid_anchor_issued_mark() {
 }
 
 #[test]
+fn signed_trust_chain_rejects_subordinate_signed_mark_when_anchor_allowlist_excludes_it() {
+    // The intermediate is a chain subject with bound keys and signs a
+    // cryptographically valid mark — but the anchor configured an
+    // issuer allowlist naming only itself, so the subordinate may not
+    // satisfy the required mark by issuing it.
+    let (signer, jwks) = es256_issuer("mark-subordinate-allowlist");
+    let now = util::now_seconds();
+    let mark = mint_trust_mark(
+        &signer,
+        "https://intermediate.example",
+        "https://rp.example",
+        "https://trust.example/marks/verified",
+        now,
+        Some(now + 3600),
+    );
+    let signed_chain = signed_chain_with_leaf_mark(&signer, &jwks, mark, now);
+    let mut anchors = anchor_requiring_verified_mark(jwks);
+    anchors[0].trusted_trust_mark_issuers = vec!["https://anchor.example".to_string()];
+
+    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now)
+        .unwrap_err();
+    assert_eq!(federation_error_code(&err), "untrusted_trust_mark_issuer");
+}
+
+#[test]
+fn signed_trust_chain_accepts_subordinate_signed_mark_without_allowlist() {
+    // With no configured allowlist, chain subjects remain trusted mark
+    // issuers (prior default); the intermediate-bound keys verify.
+    let (signer, jwks) = es256_issuer("mark-subordinate-default");
+    let now = util::now_seconds();
+    let mark = mint_trust_mark(
+        &signer,
+        "https://intermediate.example",
+        "https://rp.example",
+        "https://trust.example/marks/verified",
+        now,
+        Some(now + 3600),
+    );
+    let signed_chain = signed_chain_with_leaf_mark(&signer, &jwks, mark, now);
+    let anchors = anchor_requiring_verified_mark(jwks);
+
+    let validation =
+        validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now).unwrap();
+    assert_eq!(validation.trust_anchor, "https://anchor.example");
+}
+
+#[test]
 fn signed_trust_chain_accepts_non_expiring_mark_without_exp() {
     // Final §7.1 regression: `exp` is optional, and an absent `exp`
     // means a non-expiring mark rather than a rejection.

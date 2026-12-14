@@ -285,7 +285,8 @@ fn verify_signed_trust_marks(
                     .trusted_trust_mark_issuers
                     .iter()
                     .any(|issuer| issuer == jwt_iss)
-                || chain.iter().any(|candidate| candidate.sub == jwt_iss);
+                || (anchor.trusted_trust_mark_issuers.is_empty()
+                    && chain.iter().any(|candidate| candidate.sub == jwt_iss));
             if !issuer_trusted {
                 return Err(error(
                     "untrusted_trust_mark_issuer",
@@ -782,11 +783,15 @@ fn trust_mark_jwt_iss(token: &str) -> Option<String> {
 }
 
 /// Issuer-membership policy shared by both validation tiers: every
-/// trust mark's JWT `iss` must be trusted by the selected anchor — the
-/// anchor entity itself, a configured `trusted_trust_mark_issuers`
-/// entry, or a subject in the chain. A mark whose JWT cannot be decoded
-/// establishes no issuer and fails closed. Signatures are verified only
-/// on the signed path; this fn reads the claim unverified by design.
+/// trust mark's JWT `iss` must be trusted by the selected anchor. The
+/// anchor entity itself is always trusted. When
+/// `trusted_trust_mark_issuers` is non-empty it is an allowlist: only
+/// the anchor and listed issuers may issue marks, so a subordinate in
+/// the chain cannot satisfy a required mark by issuing it itself. When
+/// the list is empty, chain subjects are trusted as issuers (the prior
+/// default). A mark whose JWT cannot be decoded establishes no issuer
+/// and fails closed. Signatures are verified only on the signed path;
+/// this fn reads the claim unverified by design.
 fn validate_trust_mark_issuers(
     chain: &[EntityStatement],
     anchor: &TrustAnchor,
@@ -795,8 +800,10 @@ fn validate_trust_mark_issuers(
     for issuer in &anchor.trusted_trust_mark_issuers {
         trusted.insert(issuer.as_str());
     }
-    for statement in chain {
-        trusted.insert(statement.sub.as_str());
+    if anchor.trusted_trust_mark_issuers.is_empty() {
+        for statement in chain {
+            trusted.insert(statement.sub.as_str());
+        }
     }
     for mark in chain
         .iter()

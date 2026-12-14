@@ -1111,19 +1111,21 @@ fn journal_stage_sidecar_attempt(
         if journal.set_len(complete_len).is_err() {
             return Err(ambiguous_stage_owner_err(stage_dir));
         }
-        // seq961 seam: fail-closed hook for the torn-tail repair sync. It is
-        // consulted unconditionally (not only when truncation shortened the
-        // file): the ensure-dir pass truncates the journal before this append
-        // runs, so a seeded torn tail would otherwise never reach this repair
-        // through a full save; consulting here keeps the barrier fail-closed
-        // testable while staying a no-op outside test builds.
-        if stage_sync_test_event("torn_tail_sync", sidecar_path).is_err() {
-            return Err(ambiguous_stage_owner_err(stage_dir));
-        }
         if complete_len < bytes.len() as u64 {
             // Torn-tail truncation shortened the file: sync the truncation
             // before writing the new record, so a power-loss-resurrected
             // torn tail cannot overwrite the record region.
+            // seq963 seam: fail-closed hook for the torn-tail repair sync
+            // lives inside this branch at the sync it guards, so an injected
+            // failure short-circuits exactly where a sync_all failure would,
+            // before any record write. The ensure-dir pass truncates the
+            // journal to zero before this append runs, so a seeded torn tail
+            // never reaches this branch through a full save; the branch is
+            // reachable via fresh-container retry appends and is exercised
+            // directly by helper-level tests. No-op outside test builds.
+            if stage_sync_test_event("torn_tail_sync", sidecar_path).is_err() {
+                return Err(ambiguous_stage_owner_err(stage_dir));
+            }
             if journal.sync_all().is_err() {
                 return Err(ambiguous_stage_owner_err(stage_dir));
             }
@@ -1207,16 +1209,22 @@ fn journal_stage_sidecar_attempt(
     if journal.set_len(complete_len).is_err() {
         return Err(ambiguous_stage_owner_err(stage_dir));
     }
-    // seq961 seam: fail-closed hook for the torn-tail repair sync (see the
-    // unix branch: unconditional so the barrier stays testable through the
-    // full save, which truncates before this append runs).
-    if stage_sync_test_event("torn_tail_sync", sidecar_path).is_err() {
-        return Err(ambiguous_stage_owner_err(stage_dir));
-    }
     if complete_len < bytes.len() as u64 {
         // Torn-tail truncation shortened the file: sync the truncation
         // before writing the new record, so a power-loss-resurrected torn
         // tail cannot overwrite the record region.
+        // seq963 seam (mirrors the unix branch): fail-closed hook for the
+        // torn-tail repair sync lives inside this branch at the sync it
+        // guards, so an injected failure short-circuits exactly where a
+        // sync_all failure would, before any record write. The ensure-dir
+        // pass truncates the journal to zero before this append runs, so a
+        // seeded torn tail never reaches this branch through a full save;
+        // the branch is reachable via fresh-container retry appends and is
+        // exercised directly by helper-level tests. No-op outside test
+        // builds.
+        if stage_sync_test_event("torn_tail_sync", sidecar_path).is_err() {
+            return Err(ambiguous_stage_owner_err(stage_dir));
+        }
         if journal.sync_all().is_err() {
             return Err(ambiguous_stage_owner_err(stage_dir));
         }

@@ -5314,56 +5314,111 @@ async fn stage_sidecar_retire_dir_sync_failure_is_fail_closed_seq961() {
 }
 
 #[tokio::test]
-async fn stage_sidecar_torn_tail_sync_failure_is_fail_closed_seq961() {
-    // seq961: failing the torn-tail repair sync must fail the save closed
-    // before the fresh record is written: the journal must hold exactly the
-    // complete prefix (empty for a torn-only journal), no journal_append may
-    // be recorded, and no inner `owner` may appear.
-    let (file, repo) = TestFile::new().await;
-    repo.create_token_family(&family("tornfail961-kept", "h", Some(200)))
-        .await
-        .unwrap();
+async fn stage_sidecar_journal_torn_tail_sync_failure_seq963() {
+    // seq963: exercise the torn-tail repair branch of
+    // `journal_stage_sidecar_attempt` directly with a real torn tail. Seed
+    // one complete 64-hex line plus an unterminated tail, arm the
+    // `torn_tail_sync` injection at the truncation sync, and require
+    // fail-stop before any record write: the journal must hold exactly the
+    // complete prefix (set_len truncation applied, no new record appended)
+    // and no `journal_append` may be recorded.
+    let (file, _repo) = TestFile::new().await;
     let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
     let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
-    let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let journal_path = sidecar_path.join("attempts");
-    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
-    std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+    let valid = "a".repeat(64);
+    let fresh = "b".repeat(64);
     let _ = std::fs::remove_dir_all(&sidecar_path);
     std::fs::create_dir_all(&sidecar_path).unwrap();
-    std::fs::write(&journal_path, b"abc").unwrap();
-    assert!(
-        !inner_path.exists(),
-        "seq961 precondition: no inner marker yet"
-    );
+    std::fs::write(&journal_path, format!("{valid}\nabc")).unwrap();
     stage_sync_test_clear(&sidecar_path);
     stage_sync_test_fail_next(&sidecar_path, "torn_tail_sync");
-    let error = repo
-        .create_token_family(&family("tornfail961-next", "h2", None))
-        .await
-        .unwrap_err();
+    let error = journal_stage_sidecar_attempt(&sidecar_path, &fresh, &stage_dir).unwrap_err();
     assert!(
         error.to_string().contains("ambiguous store stage file"),
-        "seq961: failed torn-tail sync must fail closed, got {error:?}"
+        "seq963: failed torn-tail sync must fail closed, got {error:?}"
     );
     let events = stage_sync_test_events(&sidecar_path);
     assert!(
+        events.contains(&"torn_tail_sync"),
+        "seq963: torn-tail branch must be entered, got {events:?}"
+    );
+    assert!(
         !events.contains(&"journal_append"),
-        "seq961: failed torn-tail sync must stop before the record write, got {events:?}"
+        "seq963: failed torn-tail sync must stop before the record write, got {events:?}"
+    );
+    let after = std::fs::read(&journal_path).unwrap();
+    assert_eq!(
+        after,
+        format!("{valid}\n").as_bytes(),
+        "seq963: journal must hold exactly the complete prefix with no record written"
     );
     assert_eq!(
-        std::fs::read(&journal_path).unwrap(),
-        b"",
-        "seq961: journal must hold exactly the complete prefix (empty) with no record written"
+        after.len(),
+        65,
+        "seq963: journal must be exactly one 65-byte record, got {} bytes: {after:?}",
+        after.len()
+    );
+    stage_sync_test_clear(&sidecar_path);
+}
+
+#[tokio::test]
+async fn stage_sidecar_journal_torn_tail_append_repairs_seq963() {
+    // seq963: the same torn-tail seed without injection must repair and
+    // append: the journal ends as the valid line plus the fresh suffix line
+    // (130 bytes, both 64-hex lines), and the `torn_tail_sync` event proves
+    // the truncation branch was entered (reachability).
+    let (file, _repo) = TestFile::new().await;
+    let stage_dir = file.0.with_added_extension("stage");
+    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let journal_path = sidecar_path.join("attempts");
+    let valid = "c".repeat(64);
+    let fresh = "d".repeat(64);
+    let _ = std::fs::remove_dir_all(&sidecar_path);
+    std::fs::create_dir_all(&sidecar_path).unwrap();
+    std::fs::write(&journal_path, format!("{valid}\nabc")).unwrap();
+    stage_sync_test_clear(&sidecar_path);
+    journal_stage_sidecar_attempt(&sidecar_path, &fresh, &stage_dir)
+        .expect("seq963: torn-tail repair append must succeed");
+    let events = stage_sync_test_events(&sidecar_path);
+    assert!(
+        events.contains(&"torn_tail_sync"),
+        "seq963: repair path must enter the truncation branch, got {events:?}"
     );
     assert!(
-        !inner_path.exists(),
-        "seq961: refused save must not publish an inner marker"
+        events.contains(&"journal_append"),
+        "seq963: successful repair must record the append, got {events:?}"
     );
+    let after = std::fs::read(&journal_path).unwrap();
+    assert_eq!(
+        after,
+        format!("{valid}\n{fresh}\n").as_bytes(),
+        "seq963: journal must hold the valid line plus the fresh record"
+    );
+    assert_eq!(
+        after.len(),
+        130,
+        "seq963: journal must be exactly two 65-byte records, got {} bytes: {after:?}",
+        after.len()
+    );
+    for line in after
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        assert_eq!(
+            line.len(),
+            64,
+            "seq963: every journal line must be 64 hex chars, got {line:?}"
+        );
+        assert!(
+            line.iter()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+            "seq963: every journal line must be lowercase hex, got {line:?}"
+        );
+    }
     assert!(
-        !stage_file.exists(),
-        "seq961: refused save must not stage a stage file"
+        !after.windows(3).any(|window| window == b"abc"),
+        "seq963: torn tail bytes must be gone, got {after:?}"
     );
+    stage_sync_test_clear(&sidecar_path);
 }

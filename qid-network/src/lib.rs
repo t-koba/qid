@@ -560,6 +560,16 @@ fn tacacs_string(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Decode an identity string. Usernames stay strict UTF-8 so distinct
+/// non-UTF-8 identities never collapse through lossy decoding.
+fn tacacs_user(bytes: &[u8], what: &str) -> QidResult<String> {
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| QidError::BadRequest {
+            message: format!("TACACS+ {what} is not valid UTF-8"),
+        })
+}
+
 /// Check a string length against a one-octet length field.
 fn tacacs_u8_len(len: usize, what: &str) -> QidResult<u8> {
     u8::try_from(len).map_err(|_| QidError::BadRequest {
@@ -591,7 +601,8 @@ fn tacacs_no_trailing(body_len: usize, offset: usize, what: &str) -> QidResult<(
 ///
 /// Wire order: `action`, `priv_lvl`, `authen_type`, `authen_service`, four
 /// one-octet lengths, then the `user`, `port`, `rem_addr` and `data`
-/// strings in order.
+/// fields in order. `data` stays raw bytes: CHAP/MSCHAP START data is
+/// binary (PPP id + challenge + response).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TacacsAuthenticationStart {
     pub action: u8,
@@ -601,7 +612,7 @@ pub struct TacacsAuthenticationStart {
     pub user: String,
     pub port: String,
     pub remote_address: String,
-    pub data: String,
+    pub data: Vec<u8>,
 }
 
 /// Encode an Authentication START body (without the 12-byte header).
@@ -609,7 +620,7 @@ pub fn encode_tacacs_authentication_start(start: &TacacsAuthenticationStart) -> 
     let user = start.user.as_bytes();
     let port = start.port.as_bytes();
     let remote_address = start.remote_address.as_bytes();
-    let data = start.data.as_bytes();
+    let data: &[u8] = &start.data;
     let mut body =
         Vec::with_capacity(8 + user.len() + port.len() + remote_address.len() + data.len());
     body.push(start.action);
@@ -659,10 +670,10 @@ pub fn parse_tacacs_authentication_start(body: &[u8]) -> QidResult<TacacsAuthent
         privilege_level: body[1],
         authentication_type: body[2],
         authentication_service: body[3],
-        user: tacacs_string(user),
+        user: tacacs_user(user, "authentication start user")?,
         port: tacacs_string(port),
         remote_address: tacacs_string(remote_address),
-        data: tacacs_string(data),
+        data: data.to_vec(),
     })
 }
 
@@ -879,7 +890,7 @@ pub fn parse_tacacs_authorization_request(body: &[u8]) -> QidResult<TacacsAuthor
         privilege_level: body[1],
         authentication_type: body[2],
         authentication_service: body[3],
-        user: tacacs_string(user),
+        user: tacacs_user(user, "authorization request user")?,
         port: tacacs_string(port),
         remote_address: tacacs_string(remote_address),
         arguments,
@@ -1068,7 +1079,7 @@ pub fn parse_tacacs_accounting_request(body: &[u8]) -> QidResult<TacacsAccountin
         privilege_level: body[2],
         authentication_type: body[3],
         authentication_service: body[4],
-        user: tacacs_string(user),
+        user: tacacs_user(user, "accounting request user")?,
         port: tacacs_string(port),
         remote_address: tacacs_string(remote_address),
         arguments,
@@ -1410,7 +1421,7 @@ mod tests {
             user: "alice".to_string(),
             port: "tty0".to_string(),
             remote_address: "host".to_string(),
-            data: "extra".to_string(),
+            data: b"extra".to_vec(),
         };
         let body = encode_tacacs_authentication_start(&start).unwrap();
         let expected: Vec<u8> = vec![
@@ -1431,7 +1442,7 @@ mod tests {
             user: String::new(),
             port: "console".to_string(),
             remote_address: "198.51.100.7".to_string(),
-            data: "challenge".to_string(),
+            data: b"challenge".to_vec(),
         };
         let body = encode_tacacs_authentication_start(&start).unwrap();
         assert_eq!(parse_tacacs_authentication_start(&body).unwrap(), start);
@@ -1641,18 +1652,75 @@ mod tests {
 
     #[test]
     fn tacacs_strings_decode_lossy_but_data_stays_bytes() {
-        // Non-UTF8 user bytes decode with replacement, without an error.
-        let mut body = vec![0x01, 0x01, 0x01, 0x01, 0x02, 0x00, 0x00, 0x00, 0xff, b'a'];
+        // Non-UTF8 port bytes still decode with replacement, without an error.
+        let body = vec![0x01, 0x01, 0x01, 0x01, 0x00, 0x02, 0x00, 0x00, 0xff, b'a'];
         let parsed = parse_tacacs_authentication_start(&body).unwrap();
-        assert_eq!(parsed.user, "\u{fffd}a");
+        assert_eq!(parsed.port, "\u{fffd}a");
         // Password-bearing continue data keeps its raw bytes.
         let mut cont = vec![0x00, 0x00, 0x00, 0x02, 0x00, 0xff, 0xfe];
         let parsed_cont = parse_tacacs_authentication_continue(&cont).unwrap();
         assert_eq!(parsed_cont.data, vec![0xff, 0xfe]);
-        body.push(0x00);
-        assert!(parse_tacacs_authentication_start(&body).is_err());
+        let mut trailing = body.clone();
+        trailing.push(0x00);
+        assert!(parse_tacacs_authentication_start(&trailing).is_err());
         cont.push(0x00);
         assert!(parse_tacacs_authentication_continue(&cont).is_err());
+    }
+
+    #[test]
+    fn tacacs_authentication_start_data_round_trips_binary() {
+        // CHAP/MSCHAP START data is binary and must survive byte-identical.
+        let start = TacacsAuthenticationStart {
+            action: tacacs::AUTHEN_ACTION_LOGIN,
+            privilege_level: 1,
+            authentication_type: tacacs::AUTHEN_TYPE_CHAP,
+            authentication_service: tacacs::AUTHEN_SVC_PPP,
+            user: "alice".to_string(),
+            port: "tty0".to_string(),
+            remote_address: "host".to_string(),
+            data: vec![0x01, 0xff, 0x00, 0xfe, b'c'],
+        };
+        let body = encode_tacacs_authentication_start(&start).unwrap();
+        assert_eq!(parse_tacacs_authentication_start(&body).unwrap(), start);
+        assert_eq!(
+            parse_tacacs_authentication_start(&body).unwrap().data,
+            vec![0x01, 0xff, 0x00, 0xfe, b'c']
+        );
+    }
+
+    #[test]
+    fn tacacs_start_rejects_non_utf8_user() {
+        // Hand-built START body with non-UTF-8 user bytes.
+        let body = vec![0x01, 0x01, 0x01, 0x01, 0x02, 0x00, 0x00, 0x00, 0xff, b'a'];
+        let error = parse_tacacs_authentication_start(&body).unwrap_err();
+        assert!(
+            matches!(&error, QidError::BadRequest { message }
+                if message == "TACACS+ authentication start user is not valid UTF-8"),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn tacacs_authorization_request_rejects_non_utf8_user() {
+        let request = TacacsAuthorizationRequest {
+            authentication_method: tacacs::AUTHOR_METH_TACACSPLUS,
+            privilege_level: tacacs::PRIV_LVL_USER,
+            authentication_type: tacacs::AUTHEN_TYPE_ASCII,
+            authentication_service: tacacs::AUTHEN_SVC_LOGIN,
+            user: "shell".to_string(),
+            port: "tty0".to_string(),
+            remote_address: "203.0.113.9".to_string(),
+            arguments: Vec::new(),
+        };
+        let mut body = encode_tacacs_authorization_request(&request).unwrap();
+        // Corrupt the first user byte to non-UTF-8.
+        body[8] = 0xff;
+        let error = parse_tacacs_authorization_request(&body).unwrap_err();
+        assert!(
+            matches!(&error, QidError::BadRequest { message }
+                if message == "TACACS+ authorization request user is not valid UTF-8"),
+            "unexpected error: {error:?}"
+        );
     }
 
     #[test]
@@ -1670,7 +1738,7 @@ mod tests {
             user: "s".to_string(),
             port: String::new(),
             remote_address: String::new(),
-            data: String::new(),
+            data: Vec::new(),
         })
         .unwrap();
         start.push(0x00);
@@ -1709,7 +1777,7 @@ mod tests {
                 user: too_long.clone(),
                 port: String::new(),
                 remote_address: String::new(),
-                data: String::new(),
+                data: Vec::new(),
             })
             .is_err()
         );

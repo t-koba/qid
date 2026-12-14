@@ -405,8 +405,8 @@ At the token, PAR, and device authorization endpoints, set `aud` to the exact is
 | `POST` | configurable `auth_webauthn_auth_finish`, default `/api/v1/:realm/auth/webauthn/auth/finish` | WebAuthn auth finish. |
 | `POST` | configurable `auth_webauthn_discoverable_start`, default `/api/v1/:realm/auth/webauthn/discoverable/start` | Discoverable credential auth start. |
 | `POST` | configurable `auth_webauthn_discoverable_finish`, default `/api/v1/:realm/auth/webauthn/discoverable/finish` | Discoverable credential auth finish. |
-| `POST` | `/api/v1/:realm/auth/totp/enroll` | Enroll TOTP. |
-| `POST` | `/api/v1/:realm/auth/totp/verify` | Verify enrolled TOTP. |
+| `POST` | `/api/v1/:realm/auth/totp/enroll` | Begin TOTP enrollment or replacement. Requires a live browser session in the path realm; no fresh reauthentication (step-up) is required, unlike push registration changes (`recent_reauth_seconds`). Ordinary live-session possession is therefore the accepted assurance for establishing a first TOTP credential as well as for replacing one. The new secret is stored inactive until confirmed. |
+| `POST` | `/api/v1/:realm/auth/totp/verify` | Verify a TOTP code: confirms a pending enrollment/replacement by activating the new credential, replacing any previous one. |
 | `POST` | `/api/v1/:realm/auth/totp/authenticate` | TOTP authentication. |
 
 Browser session cookies may share a name across realms (the default is

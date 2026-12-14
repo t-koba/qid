@@ -316,7 +316,8 @@ async fn setup_with_config_and_shared_cache(
         state.repo.create_client(&client).await.unwrap();
     }
     let token_path = state.paths.token.clone();
-    let app = qid_oauth::routes(&state.paths).with_state(state.clone());
+    let app = qid_oauth::routes(&state.paths, state.config.server.max_dcr_request_bytes)
+        .with_state(state.clone());
     (app, token_path, state, db)
 }
 

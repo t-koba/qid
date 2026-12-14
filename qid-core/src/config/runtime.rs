@@ -309,6 +309,12 @@ fn default_leader_lease_ttl_seconds() -> u64 {
     30
 }
 
+pub const DEFAULT_MAX_DCR_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+
+fn default_max_dcr_request_bytes() -> usize {
+    DEFAULT_MAX_DCR_REQUEST_BYTES
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
@@ -328,6 +334,8 @@ pub struct ServerConfig {
     pub hsts: HstsConfig,
     #[serde(default)]
     pub quic: QuicConfig,
+    #[serde(default = "default_max_dcr_request_bytes")]
+    pub max_dcr_request_bytes: usize,
 }
 
 /// Optional server notification transport. Absent means no transport is
@@ -435,6 +443,11 @@ impl ServerNotificationConfig {
 
 impl ServerConfig {
     pub(crate) fn validate(&self) -> QidResult<()> {
+        if self.max_dcr_request_bytes == 0 {
+            return Err(QidError::Config {
+                message: "server.max_dcr_request_bytes must be positive".to_string(),
+            });
+        }
         self.listen
             .parse::<std::net::SocketAddr>()
             .map_err(|e| QidError::Config {

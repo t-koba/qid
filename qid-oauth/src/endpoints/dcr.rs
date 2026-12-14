@@ -595,51 +595,9 @@ fn validate_sector_identifier_uri(uri: &str) -> QidResult<()> {
     Ok(())
 }
 
-fn reject_overlong_metadata(value: &str, field: &str, max_bytes: usize) -> QidResult<()> {
-    if value.len() > max_bytes {
-        return Err(QidError::BadRequest {
-            message: format!("{field} is too long"),
-        });
-    }
-    Ok(())
-}
-
 fn validate_dynamic_client_metadata(
     req: &DynamicClientRegistrationRequest,
 ) -> QidResult<DynamicClientMetadata> {
-    if let Some(name) = req.client_name.as_deref() {
-        reject_overlong_metadata(name, "client_name", 256)?;
-    }
-    for (value, field) in [
-        (req.client_uri.as_deref(), "client_uri"),
-        (req.logo_uri.as_deref(), "logo_uri"),
-        (
-            req.sector_identifier_uri.as_deref(),
-            "sector_identifier_uri",
-        ),
-        (
-            req.backchannel_logout_uri.as_deref(),
-            "backchannel_logout_uri",
-        ),
-        (
-            req.frontchannel_logout_uri.as_deref(),
-            "frontchannel_logout_uri",
-        ),
-        (
-            req.backchannel_client_notification_endpoint.as_deref(),
-            "backchannel_client_notification_endpoint",
-        ),
-    ] {
-        if let Some(value) = value {
-            reject_overlong_metadata(value, field, 2048)?;
-        }
-    }
-    for contact in &req.contacts {
-        reject_overlong_metadata(contact, "contacts", 254)?;
-    }
-    for uri in &req.post_logout_redirect_uris {
-        reject_overlong_metadata(uri, "post_logout_redirect_uris", 2048)?;
-    }
     if req.introspection_signed_response_alg.is_some() {
         return Err(QidError::BadRequest {
             message: "introspection_signed_response_alg is set by realm introspection policy, not client registration".to_string(),
@@ -1297,65 +1255,6 @@ mod tests {
     }
 
     #[test]
-    fn dcr_rejects_overlong_client_name() {
-        let long_name = "a".repeat(257);
-        let req: DynamicClientRegistrationRequest = serde_json::from_value(serde_json::json!({
-            "redirect_uris": ["https://client.example.com/cb"],
-            "client_name": long_name,
-        }))
-        .unwrap();
-        let err = validate_dynamic_client_metadata(&req).unwrap_err();
-        assert!(err.to_string().contains("client_name is too long"), "{err}");
-    }
-
-    #[test]
-    fn dcr_rejects_overlong_contacts_entry() {
-        let long_contact = "a".repeat(255);
-        let req: DynamicClientRegistrationRequest = serde_json::from_value(serde_json::json!({
-            "redirect_uris": ["https://client.example.com/cb"],
-            "contacts": [long_contact],
-        }))
-        .unwrap();
-        let err = validate_dynamic_client_metadata(&req).unwrap_err();
-        assert!(err.to_string().contains("contacts is too long"), "{err}");
-    }
-
-    #[test]
-    fn dcr_rejects_overlong_post_logout_redirect_uri() {
-        let long_uri = format!("https://client.example.com/{}", "a".repeat(2030));
-        assert!(long_uri.len() > 2048);
-        let req = dcr_request_with_post_logout_redirect_uri(&long_uri);
-        let err = validate_dynamic_client_metadata(&req).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("post_logout_redirect_uris is too long"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn dcr_accepts_boundary_length_metadata() {
-        let post_logout_uri = format!("https://client.example.com/{}", "a".repeat(2021));
-        assert_eq!(post_logout_uri.len(), 2048);
-        let req: DynamicClientRegistrationRequest = serde_json::from_value(serde_json::json!({
-            "redirect_uris": ["https://client.example.com/cb"],
-            "client_name": "a".repeat(256),
-            "client_uri": format!("https://client.example.com/{}", "a".repeat(2021)),
-            "logo_uri": format!("https://client.example.com/{}", "a".repeat(2021)),
-            "contacts": ["a".repeat(254)],
-            "post_logout_redirect_uris": [post_logout_uri],
-            "sector_identifier_uri": format!("https://sector.example.net/{}", "a".repeat(2021)),
-            "backchannel_logout_uri": format!("https://client.example.com/{}", "a".repeat(2021)),
-            "frontchannel_logout_uri": format!("https://client.example.com/{}", "a".repeat(2021)),
-            "backchannel_client_notification_endpoint": format!("https://client.example.com/{}", "a".repeat(2021)),
-        }))
-        .unwrap();
-        assert_eq!(req.client_name.as_deref().unwrap().len(), 256);
-        assert_eq!(req.contacts[0].len(), 254);
-        validate_dynamic_client_metadata(&req).unwrap();
-    }
-
-    #[test]
     fn dcr_rejects_ephemeral_subject_type() {
         let req = dcr_request_with_subject_type(Some("ephemeral"));
         let err = validate_dynamic_client_metadata(&req).unwrap_err();
@@ -1674,7 +1573,8 @@ mod tests {
         .unwrap();
         repo.delete_client(&realm, &client.id).await.unwrap();
 
-        let app = crate::routes(&state.paths).with_state(state.clone());
+        let app = crate::routes(&state.paths, state.config.server.max_dcr_request_bytes)
+            .with_state(state.clone());
         let path = state
             .paths
             .dynamic_client_registration_management

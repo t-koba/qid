@@ -3,9 +3,10 @@
 //! Only available when feature `test-utils` is enabled.
 
 use crate::config::{
-    AdminConfig, AuthenticationConfig, CorsConfig, CryptoConfig, DeploymentProfile,
-    ObservabilityConfig, OpsConfig, PepRegistrationsConfig, PolicyConfig, ProtocolConfig,
-    QidConfig, RealmConfig, ServerConfig, ServerPaths, SessionConfig, StorageConfig,
+    AdminConfig, AuthenticationConfig, CorsConfig, CryptoConfig, DEFAULT_MAX_DCR_REQUEST_BYTES,
+    DeploymentProfile, ObservabilityConfig, OpsConfig, PepRegistrationsConfig, PolicyConfig,
+    ProtocolConfig, QidConfig, RealmConfig, ServerConfig, ServerPaths, SessionConfig,
+    StorageConfig,
 };
 
 /// Create a minimal valid `QidConfig` for testing.
@@ -26,6 +27,7 @@ pub fn test_config() -> QidConfig {
             hsts: Default::default(),
             notification: None,
             quic: Default::default(),
+            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),

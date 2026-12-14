@@ -1,7 +1,8 @@
 use qid_core::config::{
-    AdminConfig, AuthenticationConfig, CorsConfig, CryptoConfig, DeploymentProfile,
-    ObservabilityConfig, OpsConfig, PepRegistrationsConfig, PolicyConfig, ProtocolConfig,
-    QidConfig, RealmConfig, ServerConfig, ServerPaths, SessionConfig, StorageConfig,
+    AdminConfig, AuthenticationConfig, CorsConfig, CryptoConfig, DEFAULT_MAX_DCR_REQUEST_BYTES,
+    DeploymentProfile, ObservabilityConfig, OpsConfig, PepRegistrationsConfig, PolicyConfig,
+    ProtocolConfig, QidConfig, RealmConfig, ServerConfig, ServerPaths, SessionConfig,
+    StorageConfig,
 };
 use qid_core::jwt::{JwtClaims, Signer, TokenData};
 use qid_core::notification::{
@@ -52,6 +53,7 @@ fn test_state() -> qid_core::state::SharedState<()> {
             paths: ServerPaths::default(),
             hsts: Default::default(),
             quic: Default::default(),
+            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),

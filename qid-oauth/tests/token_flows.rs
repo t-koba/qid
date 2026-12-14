@@ -430,7 +430,8 @@ async fn setup_with_signer_and_jwks(
     let state = Arc::new(SharedState::new(config, repo, Arc::new(signer), jwks).unwrap());
     let token_path = state.paths.token.clone();
 
-    let app = qid_oauth::routes(&state.paths).with_state(state.clone());
+    let app = qid_oauth::routes(&state.paths, state.config.server.max_dcr_request_bytes)
+        .with_state(state.clone());
 
     (app, token_path, state)
 }
@@ -2965,7 +2966,8 @@ fn app_with_changed_config(config: QidConfig, state: &Arc<SharedState<SqlReposit
         )
         .unwrap(),
     );
-    qid_oauth::routes(&changed.paths).with_state(changed)
+    qid_oauth::routes(&changed.paths, changed.config.server.max_dcr_request_bytes)
+        .with_state(changed)
 }
 
 #[tokio::test]
@@ -4311,6 +4313,7 @@ async fn dynamic_client_registration_creates_client() {
 #[tokio::test]
 async fn dynamic_client_registration_rejects_oversized_body() {
     let mut config = test_helpers::test_config();
+    config.server.max_dcr_request_bytes = 1 << 20;
     config.realms[0]
         .protocols
         .oauth
@@ -5823,7 +5826,11 @@ async fn device_authorization_accepts_private_key_jwt_only_when_realm_enables_it
         )
         .unwrap(),
     );
-    let disabled_app = qid_oauth::routes(&disabled_state.paths).with_state(disabled_state);
+    let disabled_app = qid_oauth::routes(
+        &disabled_state.paths,
+        disabled_state.config.server.max_dcr_request_bytes,
+    )
+    .with_state(disabled_state);
     let assertion = build_client_assertion("device-pkjwt", "device-pkjwt-2");
     assert_eq!(
         post_form(
@@ -6023,7 +6030,11 @@ async fn device_browser_verification_and_approval_use_grant_realm_feature_flag()
         )
         .unwrap(),
     );
-    let disabled_app = qid_oauth::routes(&disabled_state.paths).with_state(disabled_state);
+    let disabled_app = qid_oauth::routes(
+        &disabled_state.paths,
+        disabled_state.config.server.max_dcr_request_bytes,
+    )
+    .with_state(disabled_state);
 
     // Code entry is unrelated to any particular grant and stays available.
     let entry = get_response(disabled_app.clone(), &state.paths.device_verification).await;
@@ -7185,7 +7196,11 @@ async fn jwt_introspection_signing_failure_fails_closed_without_disclosure() {
         )
         .unwrap(),
     );
-    let failing_app = qid_oauth::routes(&failing_state.paths).with_state(failing_state.clone());
+    let failing_app = qid_oauth::routes(
+        &failing_state.paths,
+        failing_state.config.server.max_dcr_request_bytes,
+    )
+    .with_state(failing_state.clone());
     for (body, accept, status, error) in [
         (
             form.clone(),
@@ -7678,7 +7693,11 @@ async fn resource_bound_polling_flow(ciba: bool, require_proof: bool) {
             )
             .unwrap(),
         );
-        let changed_app = qid_oauth::routes(&changed_state.paths).with_state(changed_state);
+        let changed_app = qid_oauth::routes(
+            &changed_state.paths,
+            changed_state.config.server.max_dcr_request_bytes,
+        )
+        .with_state(changed_state);
         assert!(
             post_token_status(changed_app, &token_path, poll.clone())
                 .await
@@ -9729,7 +9748,11 @@ async fn dynamic_client_registration_checks_pairwise_binding_on_create_and_updat
         )
         .unwrap(),
     );
-    let enrolled_app = qid_oauth::routes(&enrolled_state.paths).with_state(enrolled_state.clone());
+    let enrolled_app = qid_oauth::routes(
+        &enrolled_state.paths,
+        enrolled_state.config.server.max_dcr_request_bytes,
+    )
+    .with_state(enrolled_state.clone());
     // A mismatched host for the enrolled record fails with the metadata diagnostic.
     let response = enrolled_app
         .clone()
@@ -9900,7 +9923,11 @@ async fn dynamic_client_registration_explicit_pairwise_members_share_the_keyed_s
         )
         .unwrap(),
     );
-    let enrolled_app = qid_oauth::routes(&enrolled_state.paths).with_state(enrolled_state.clone());
+    let enrolled_app = qid_oauth::routes(
+        &enrolled_state.paths,
+        enrolled_state.config.server.max_dcr_request_bytes,
+    )
+    .with_state(enrolled_state.clone());
     let expected = qid_core::compute_pairwise_sub(
         PAIRWISE_USER,
         "app.example.com",
@@ -10136,7 +10163,11 @@ async fn pairwise_membership_does_not_survive_public_id_reuse() {
         )
         .unwrap(),
     );
-    let enrolled_app = qid_oauth::routes(&enrolled_state.paths).with_state(enrolled_state.clone());
+    let enrolled_app = qid_oauth::routes(
+        &enrolled_state.paths,
+        enrolled_state.config.server.max_dcr_request_bytes,
+    )
+    .with_state(enrolled_state.clone());
     let management_path = enrolled_state
         .paths
         .dynamic_client_registration_management

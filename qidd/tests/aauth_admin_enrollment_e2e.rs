@@ -9,9 +9,10 @@ use axum::{
 };
 use qid_core::{
     config::{
-        AdminConfig, AuthenticationConfig, CorsConfig, CryptoConfig, DeploymentProfile,
-        ObservabilityConfig, OpsConfig, PepRegistrationsConfig, PolicyConfig, ProtocolConfig,
-        QidConfig, RealmConfig, ServerConfig, ServerPaths, SessionConfig, StorageConfig,
+        AdminConfig, AuthenticationConfig, CorsConfig, CryptoConfig, DEFAULT_MAX_DCR_REQUEST_BYTES,
+        DeploymentProfile, ObservabilityConfig, OpsConfig, PepRegistrationsConfig, PolicyConfig,
+        ProtocolConfig, QidConfig, RealmConfig, ServerConfig, ServerPaths, SessionConfig,
+        StorageConfig,
     },
     models::{Admin, AdminElevation, Session, User},
     state::SharedState,
@@ -52,6 +53,7 @@ async fn setup() -> (
             hsts: Default::default(),
             notification: None,
             quic: Default::default(),
+            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),

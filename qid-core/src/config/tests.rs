@@ -14,6 +14,7 @@ fn minimal_config() -> QidConfig {
             hsts: Default::default(),
             notification: None,
             quic: Default::default(),
+            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
@@ -676,6 +677,7 @@ fn test_minimal_config_validation() {
             hsts: Default::default(),
             notification: None,
             quic: Default::default(),
+            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
@@ -715,6 +717,26 @@ fn server_cors_rejects_wildcard_credentials_and_non_origins() {
     config.server.cors.allowed_origins = vec!["https://app.example.com/callback".to_string()];
     let err = config.validate().unwrap_err();
     assert!(err.message().contains("path"));
+}
+
+#[test]
+fn server_max_dcr_request_bytes_defaults_and_rejects_zero() {
+    assert_eq!(DEFAULT_MAX_DCR_REQUEST_BYTES, 2 * 1024 * 1024);
+    let config = minimal_config();
+    assert_eq!(
+        config.server.max_dcr_request_bytes,
+        DEFAULT_MAX_DCR_REQUEST_BYTES
+    );
+    assert!(config.validate().is_ok());
+
+    let mut config = minimal_config();
+    config.server.max_dcr_request_bytes = 0;
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message()
+            .contains("server.max_dcr_request_bytes must be positive"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -1029,6 +1051,7 @@ fn test_duplicate_realm_rejected() {
             hsts: Default::default(),
             notification: None,
             quic: Default::default(),
+            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
@@ -1089,6 +1112,7 @@ fn test_config_validation_no_realms() {
             hsts: Default::default(),
             notification: None,
             quic: Default::default(),
+            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
@@ -1117,6 +1141,7 @@ fn test_issuer_url_validation() {
             hsts: Default::default(),
             notification: None,
             quic: Default::default(),
+            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
@@ -1227,6 +1252,7 @@ fn ops_config_rejects_incomplete_cache_and_multi_region() {
             hsts: Default::default(),
             notification: None,
             quic: Default::default(),
+            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
@@ -2184,6 +2210,7 @@ fn saml_service_provider_config_validates_trust_material() {
             hsts: Default::default(),
             notification: None,
             quic: Default::default(),
+            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
@@ -2267,6 +2294,7 @@ fn saml_service_provider_config_rejects_duplicates_and_missing_encryption() {
             hsts: Default::default(),
             notification: None,
             quic: Default::default(),
+            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),

@@ -176,7 +176,8 @@ async fn grant_flow(repo: Arc<SqlRepository>, ciba: bool) {
     let signer = Arc::new(LocalSigner::from_secret("test", b"test-secret-for-tests"));
     let state =
         Arc::new(SharedState::new(config, repo.clone(), signer, json!({"keys": []})).unwrap());
-    let app = qid_oauth::routes(&state.paths).with_state(state.clone());
+    let app = qid_oauth::routes(&state.paths, state.config.server.max_dcr_request_bytes)
+        .with_state(state.clone());
     let initiation_path = if ciba {
         &state.paths.backchannel_authentication
     } else {

@@ -239,7 +239,10 @@ async fn authorization_code_user_token_can_request_iga_access() {
     let state =
         Arc::new(SharedState::new(config, repo.clone(), signer, serde_json::json!({})).unwrap());
     let app = qid_oidc::routes(&state.paths)
-        .merge(qid_oauth::routes(&state.paths))
+        .merge(qid_oauth::routes(
+            &state.paths,
+            state.config.server.max_dcr_request_bytes,
+        ))
         .merge(qid_iga::iga_routes())
         .with_state(state.clone());
     let verifier = "iga-pkce-verifier-with-at-least-43-characters-long";

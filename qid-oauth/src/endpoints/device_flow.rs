@@ -850,7 +850,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let app = super::super::routes(&state.paths)
+        let app = super::super::routes(&state.paths, state.config.server.max_dcr_request_bytes)
             .layer(middleware::from_fn_with_state(
                 qid_http::CsrfConfig::new(state.paths.clone(), "https"),
                 qid_http::csrf_protection_layer,

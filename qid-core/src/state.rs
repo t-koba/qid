@@ -406,9 +406,9 @@ fn random_pepper() -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::config::{
-        AdminConfig, AuthenticationConfig, CorsConfig, CryptoConfig, DeploymentProfile,
-        ObservabilityConfig, OpsConfig, PepRegistrationsConfig, PolicyConfig, ProtocolConfig,
-        RealmConfig, ServerConfig, ServerPaths, SessionConfig, StorageConfig,
+        AdminConfig, AuthenticationConfig, CorsConfig, CryptoConfig, DEFAULT_MAX_DCR_REQUEST_BYTES,
+        DeploymentProfile, ObservabilityConfig, OpsConfig, PepRegistrationsConfig, PolicyConfig,
+        ProtocolConfig, RealmConfig, ServerConfig, ServerPaths, SessionConfig, StorageConfig,
     };
     use crate::jwt::{JwtClaims, Signer, TokenData};
 
@@ -454,6 +454,7 @@ mod tests {
                 hsts: Default::default(),
                 notification: None,
                 quic: Default::default(),
+                max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
             },
             admin: AdminConfig::default(),
             storage: StorageConfig::default(),

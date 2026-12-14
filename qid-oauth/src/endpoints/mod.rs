@@ -50,32 +50,42 @@ fn trusted_pairwise_sector<'a>(
 }
 
 /// Add OAuth endpoint routes with configurable paths.
-pub fn routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<SharedState<R>>> {
-    signed_routes::<R>(paths).merge(unsigned_routes::<R>(paths))
+///
+/// The DCR body limit is operator configuration
+/// (`server.max_dcr_request_bytes`); requests over the limit are rejected
+/// before parsing.
+pub fn routes<R: Repository>(
+    paths: &ServerPaths,
+    max_dcr_request_bytes: usize,
+) -> Router<Arc<SharedState<R>>> {
+    signed_routes::<R>(paths, max_dcr_request_bytes).merge(unsigned_routes::<R>(paths))
 }
 
 /// Routes that may be placed behind RFC 9421 HTTP Message Signature
 /// verification for FAPI-style back-channel ingress. Public metadata and
 /// browser front-channel endpoints must stay outside this router.
-/// DCR request bodies stay far below this; inline JWKS metadata is small.
-/// The bound stops unbounded body buffering on this unauthenticated-adjacent endpoint.
-pub const DCR_MAX_BODY_BYTES: usize = 1 << 20;
-
-pub fn signed_routes<R: Repository>(paths: &ServerPaths) -> Router<Arc<SharedState<R>>> {
+///
+/// The DCR body limit is operator configuration
+/// (`server.max_dcr_request_bytes`); requests over the limit are rejected
+/// before parsing.
+pub fn signed_routes<R: Repository>(
+    paths: &ServerPaths,
+    max_dcr_request_bytes: usize,
+) -> Router<Arc<SharedState<R>>> {
     Router::new()
         .route(&paths.token, post(token))
         .route(&paths.introspect, post(introspect))
         .route(&paths.revoke, post(revoke))
         .route(
             &paths.dynamic_client_registration,
-            post(dynamic_client_registration).layer(DefaultBodyLimit::max(DCR_MAX_BODY_BYTES)),
+            post(dynamic_client_registration).layer(DefaultBodyLimit::max(max_dcr_request_bytes)),
         )
         .route(
             &paths.dynamic_client_registration_management,
             get(dynamic_client_registration_get)
                 .put(dynamic_client_registration_update)
                 .delete(dynamic_client_registration_delete)
-                .layer(DefaultBodyLimit::max(DCR_MAX_BODY_BYTES)),
+                .layer(DefaultBodyLimit::max(max_dcr_request_bytes)),
         )
 }
 

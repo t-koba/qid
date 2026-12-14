@@ -149,7 +149,8 @@ async fn revoke_route_passes_authenticated_realm_to_storage() {
     assert!(take_revokes().is_empty());
     let (_file, state) = fixture().await;
     let repo = state.repo.clone();
-    let app = crate::routes(&state.paths).with_state(state.clone());
+    let app = crate::routes(&state.paths, state.config.server.max_dcr_request_bytes)
+        .with_state(state.clone());
     let before = snapshot(&*repo).await;
     // Every refused/unknown request is the same empty RFC 7009 success, with no write.
     for id in ["missing", "foreign-realm", "foreign-client"] {
@@ -318,7 +319,7 @@ async fn revoke_route_hints_never_exclude_supported_token_types() {
                 expected["tokens"][usize::from(kind == "jwt")]["revoked"] = true.into();
                 (vec![(kind.into(), "test".into())], vec![])
             };
-            let response = crate::routes(&state.paths)
+            let response = crate::routes(&state.paths, state.config.server.max_dcr_request_bytes)
                 .with_state(state.clone())
                 .oneshot(request_with_hint(&state.paths.revoke, &token, hint))
                 .await
@@ -368,7 +369,7 @@ async fn revoke_route_hints_preserve_empty_success_without_writes_for_invalid_to
         for token in &tokens {
             assert!(take_revokes().is_empty());
             assert!(take_family_revokes().is_empty());
-            let response = crate::routes(&state.paths)
+            let response = crate::routes(&state.paths, state.config.server.max_dcr_request_bytes)
                 .with_state(state.clone())
                 .oneshot(request_with_hint(&state.paths.revoke, token, hint))
                 .await

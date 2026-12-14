@@ -551,7 +551,10 @@ async fn setup_with_config(mut config: QidConfig) -> (Router, Arc<SharedState<Sq
     let signer = Arc::new(LocalSigner::from_secret("test", b"test-secret-for-tests"));
     let state = Arc::new(SharedState::new(config, repo, signer, serde_json::json!({})).unwrap());
     let app = qid_oidc::routes(&state.paths)
-        .merge(qid_oauth::routes(&state.paths))
+        .merge(qid_oauth::routes(
+            &state.paths,
+            state.config.server.max_dcr_request_bytes,
+        ))
         .with_state(state.clone());
     (app, state)
 }
@@ -3539,7 +3542,10 @@ async fn userinfo_pairwise_subject_stays_bound_to_issued_token_after_sector_chan
     .await
     .unwrap();
     let app = qid_oidc::routes(&updated_state.paths)
-        .merge(qid_oauth::routes(&updated_state.paths))
+        .merge(qid_oauth::routes(
+            &updated_state.paths,
+            updated_state.config.server.max_dcr_request_bytes,
+        ))
         .with_state(updated_state.clone());
 
     for token in [&access_token, &refresh_pair.access_token] {
@@ -5874,7 +5880,11 @@ async fn verified_claims_handoff_is_explicit_and_rechecks_policy() {
         )
         .unwrap(),
     );
-    let disabled_app = qid_oauth::routes(&disabled.paths).with_state(disabled);
+    let disabled_app = qid_oauth::routes(
+        &disabled.paths,
+        disabled.config.server.max_dcr_request_bytes,
+    )
+    .with_state(disabled);
     // The second request carries the selector only inside a pushed signed request.
     let jar = signed_request_object(
         &state,
@@ -6277,9 +6287,12 @@ async fn verified_claims_withdrawn_policy_silently_omits_and_hides_discovery() {
         )
         .unwrap(),
     );
-    let withdrawn_app = qid_oauth::routes(&withdrawn.paths)
-        .merge(qid_oidc::routes(&withdrawn.paths))
-        .with_state(withdrawn.clone());
+    let withdrawn_app = qid_oauth::routes(
+        &withdrawn.paths,
+        withdrawn.config.server.max_dcr_request_bytes,
+    )
+    .merge(qid_oidc::routes(&withdrawn.paths))
+    .with_state(withdrawn.clone());
     // Code authorized under the releasing profile redeems silently without release once withdrawn.
     let url = authorize_query(
         &state,

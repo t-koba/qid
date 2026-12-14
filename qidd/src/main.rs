@@ -391,14 +391,14 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
             max_age_seconds: config.server.http_message_signatures.max_age_seconds,
             require_content_digest: config.server.http_message_signatures.require_content_digest,
         };
-        signed_oauth_routes::<AnyRepository>(paths)
+        signed_oauth_routes::<AnyRepository>(paths, config.server.max_dcr_request_bytes)
             .route_layer(axum::middleware::from_fn_with_state(
                 sig_config,
                 qid_http::middleware::http_message_signatures_layer,
             ))
             .merge(unsigned_oauth_routes::<AnyRepository>(paths))
     } else {
-        oauth_routes::<AnyRepository>(paths)
+        oauth_routes::<AnyRepository>(paths, config.server.max_dcr_request_bytes)
     };
 
     // One password admission limiter serves both password login paths, so
@@ -2177,10 +2177,10 @@ fn safe_keyring_file_component(value: &str) -> String {
 mod tests {
     use super::*;
     use qid_core::config::{
-        AdminConfig, AuthenticationConfig, CorsConfig, CryptoConfig, DeploymentProfile,
-        KeyringConfig, ObservabilityConfig, OpsConfig, PepRegistrationsConfig, ProtocolConfig,
-        RealmConfig, RotationConfig, ServerConfig, ServerPaths, SignerConfig, StaticClientConfig,
-        StorageConfig,
+        AdminConfig, AuthenticationConfig, CorsConfig, CryptoConfig, DEFAULT_MAX_DCR_REQUEST_BYTES,
+        DeploymentProfile, KeyringConfig, ObservabilityConfig, OpsConfig, PepRegistrationsConfig,
+        ProtocolConfig, RealmConfig, RotationConfig, ServerConfig, ServerPaths, SignerConfig,
+        StaticClientConfig, StorageConfig,
     };
     use qid_core::models::{AccessToken, ClientType, TokenFormat, User};
     use qid_network::server::RadiusAccessRequestContext;
@@ -2201,6 +2201,7 @@ mod tests {
                 hsts: Default::default(),
                 notification: None,
                 quic: Default::default(),
+                max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
             },
             admin: AdminConfig::default(),
             storage: StorageConfig::default(),
@@ -3886,7 +3887,8 @@ mod tests {
         ));
         let state = Arc::new(SharedState::new(config.clone(), repo, signer, json!({})).unwrap());
         let paths = &state.paths;
-        let routes = qid_oidc::routes(paths).merge(oauth_routes(paths));
+        let routes =
+            qid_oidc::routes(paths).merge(oauth_routes(paths, config.server.max_dcr_request_bytes));
         let app = merge_optional_protocol_routes(routes, &config, &state).with_state(state.clone());
         let metadata = app
             .clone()
@@ -4183,7 +4185,8 @@ mod tests {
         ));
         let state = Arc::new(SharedState::new(config.clone(), repo, signer, json!({})).unwrap());
         let paths = &state.paths;
-        let routes = qid_oidc::routes(paths).merge(oauth_routes(paths));
+        let routes =
+            qid_oidc::routes(paths).merge(oauth_routes(paths, config.server.max_dcr_request_bytes));
         let app = merge_optional_protocol_routes(routes, &config, &state).with_state(state.clone());
         let cookie = format!(
             "{}=wallet-browser-session",

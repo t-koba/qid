@@ -1,11 +1,11 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use qid_core::config::{
-    AdminConfig, AuthenticationConfig, CryptoConfig, DeploymentProfile, InboundProviderConfig,
-    KeyringConfig, OAuthResourceServerConfig, ObservabilityConfig, OpsConfig, PepCapabilityConfig,
-    PepRegistrationConfig, PepRegistrationsConfig, PolicyBundleConfig, PolicyConfig,
-    ProtocolConfig, RealmConfig, RotationConfig, ServerConfig, ServerPaths, SignerConfig,
-    StaticClientConfig, StorageConfig,
+    AdminConfig, AuthenticationConfig, CryptoConfig, DEFAULT_MAX_DCR_REQUEST_BYTES,
+    DeploymentProfile, InboundProviderConfig, KeyringConfig, OAuthResourceServerConfig,
+    ObservabilityConfig, OpsConfig, PepCapabilityConfig, PepRegistrationConfig,
+    PepRegistrationsConfig, PolicyBundleConfig, PolicyConfig, ProtocolConfig, RealmConfig,
+    RotationConfig, ServerConfig, ServerPaths, SignerConfig, StaticClientConfig, StorageConfig,
 };
 use qid_core::models::ClientType;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,6 +24,7 @@ fn minimal_config() -> QidConfig {
             hsts: Default::default(),
             notification: None,
             quic: Default::default(),
+            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),

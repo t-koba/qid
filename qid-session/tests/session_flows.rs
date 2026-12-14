@@ -5,9 +5,10 @@ use anyhow::Context;
 use qid_core::{
     cache::{MemoryCache, SharedCache},
     config::{
-        AdminConfig, AuthenticationConfig, CorsConfig, CryptoConfig, DeploymentProfile,
-        ObservabilityConfig, OpsConfig, PepRegistrationsConfig, PolicyConfig, ProtocolConfig,
-        QidConfig, RealmConfig, ServerConfig, ServerPaths, SessionConfig, StorageConfig,
+        AdminConfig, AuthenticationConfig, CorsConfig, CryptoConfig, DEFAULT_MAX_DCR_REQUEST_BYTES,
+        DeploymentProfile, ObservabilityConfig, OpsConfig, PepRegistrationsConfig, PolicyConfig,
+        ProtocolConfig, QidConfig, RealmConfig, ServerConfig, ServerPaths, SessionConfig,
+        StorageConfig,
     },
     jwt::{JwtClaims, Signer, TokenData},
     models::{PasswordCredential, User},
@@ -65,6 +66,7 @@ fn config() -> QidConfig {
             hsts: Default::default(),
             notification: None,
             quic: Default::default(),
+            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),

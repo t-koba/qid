@@ -7,6 +7,7 @@ iga:
 server:
   listen: "0.0.0.0:8443"
   public_base_url: "https://id.example.com"
+  # max_dcr_request_bytes: 2097152 # Dynamic client registration body limit.
   # Optional shared delivery; required to enable email magic-link login.
   # notification:
   #   provider: https://notifications.example.com/deliver

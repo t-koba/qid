@@ -1,10 +1,10 @@
 use super::*;
 use qid_core::config::{
-    AdminConfig, AuthenticationConfig, CorsConfig, CryptoConfig, DeploymentProfile, KeyringConfig,
-    OAuthResourceServerConfig, ObservabilityConfig, OpsConfig, PepDecisionCacheConfig,
-    PepDecisionConfig, PepRegistrationAuthConfig, PepRegistrationConfig, PepRegistrationsConfig,
-    PolicyConfig, ProtocolConfig, ProxyAssertionConfig, RealmConfig, RotationConfig, ServerConfig,
-    ServerPaths, SignerConfig, StorageConfig,
+    AdminConfig, AuthenticationConfig, CorsConfig, CryptoConfig, DEFAULT_MAX_DCR_REQUEST_BYTES,
+    DeploymentProfile, KeyringConfig, OAuthResourceServerConfig, ObservabilityConfig, OpsConfig,
+    PepDecisionCacheConfig, PepDecisionConfig, PepRegistrationAuthConfig, PepRegistrationConfig,
+    PepRegistrationsConfig, PolicyConfig, ProtocolConfig, ProxyAssertionConfig, RealmConfig,
+    RotationConfig, ServerConfig, ServerPaths, SignerConfig, StorageConfig,
 };
 use qid_ops::KeyPurpose;
 use qid_policy::{Decision, DecisionDetails, PolicyContext};
@@ -25,6 +25,7 @@ fn minimal_config() -> QidConfig {
             hsts: Default::default(),
             notification: None,
             quic: Default::default(),
+            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),

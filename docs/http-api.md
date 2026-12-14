@@ -99,6 +99,13 @@ Routes below are installed for OAuth. When `server.http_message_signatures.enabl
 | `POST` | `/oauth2/challenge` | OAuth challenge helper (see below). |
 | `POST` | configurable `par`, default `/oauth2/par` | Pushed Authorization Request, installed when PAR is enabled. |
 
+JWT-bearer grants accept an assertion `aud` equal to the realm issuer or token
+endpoint; SAML-bearer grants accept the same values in each
+`AudienceRestriction`, while the SAML bearer `Recipient` must still be the
+token endpoint. Token-exchange JWT and SAML subject/actor tokens remain
+token-endpoint-only. This does not change `private_key_jwt` client
+authentication, which requires the realm issuer as its sole audience.
+
 ### Step-up challenge helper
 
 `POST /oauth2/challenge` takes a JSON object with `access_token` plus

@@ -535,6 +535,50 @@ fn build_saml_bearer_assertion_with_name_id_attributes(
     assertion_id: &str,
     name_id_attributes: &str,
 ) -> String {
+    build_saml_bearer_assertion_with_name_id_attributes_and_recipient(
+        subject,
+        audience,
+        audience,
+        expires_at,
+        issuer,
+        signer,
+        assertion_id,
+        name_id_attributes,
+    )
+}
+
+fn build_saml_bearer_assertion_with_audience_and_recipient(
+    subject: &str,
+    audience: &str,
+    recipient: &str,
+    expires_at: u64,
+    issuer: &str,
+    cert_pem: &str,
+    key_pem: &str,
+    assertion_id: &str,
+) -> String {
+    build_saml_bearer_assertion_with_name_id_attributes_and_recipient(
+        subject,
+        audience,
+        recipient,
+        expires_at,
+        issuer,
+        (cert_pem, key_pem),
+        assertion_id,
+        "",
+    )
+}
+
+fn build_saml_bearer_assertion_with_name_id_attributes_and_recipient(
+    subject: &str,
+    audience: &str,
+    recipient: &str,
+    expires_at: u64,
+    issuer: &str,
+    signer: (&str, &str),
+    assertion_id: &str,
+    name_id_attributes: &str,
+) -> String {
     let (cert_pem, key_pem) = signer;
     let now = util::now_seconds();
     let unsigned = format!(
@@ -544,7 +588,7 @@ fn build_saml_bearer_assertion_with_name_id_attributes(
   <saml:Subject>
     <saml:NameID{name_id_attributes}>{subject}</saml:NameID>
     <saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
-      <saml:SubjectConfirmationData Recipient="{audience}" NotOnOrAfter="{expires_at}"/>
+      <saml:SubjectConfirmationData Recipient="{recipient}" NotOnOrAfter="{expires_at}"/>
     </saml:SubjectConfirmation>
   </saml:Subject>
   <saml:Conditions NotBefore="{now}" NotOnOrAfter="{expires_at}">
@@ -640,11 +684,12 @@ async fn jwt_oauth_subjects_are_issuer_scoped_and_stable_across_grants() {
             .unwrap();
     }
     let audience = format!("https://id.example.com{token_path}");
+    let issuer_audience = "https://id.example.com";
     let subject = "same-external-subject";
     let assertion_a_bearer = build_jwt_subject_assertion(
         "jwt-subject-a",
         subject,
-        &audience,
+        issuer_audience,
         "jwt-subject-a-bearer",
         &key_a.private_pem,
         &key_a.public_jwk,
@@ -701,7 +746,7 @@ async fn jwt_oauth_subjects_are_issuer_scoped_and_stable_across_grants() {
     )
     .await;
     let b_exchange = jwt_oauth_subject(
-        app,
+        app.clone(),
         &token_path,
         &state,
         "jwt-subject-b",
@@ -715,6 +760,22 @@ async fn jwt_oauth_subjects_are_issuer_scoped_and_stable_across_grants() {
     assert_eq!(a_bearer, a_exchange);
     assert_eq!(b_bearer, b_exchange);
     assert_ne!(a_bearer, b_bearer);
+
+    let issuer_only_exchange = build_jwt_subject_assertion(
+        "jwt-subject-a",
+        subject,
+        issuer_audience,
+        "jwt-subject-a-exchange-issuer-only",
+        &key_a.private_pem,
+        &key_a.public_jwk,
+    );
+    let body = format!(
+        "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&client_id=jwt-subject-a&client_secret=secret&subject_token_type=urn:ietf:params:oauth:token-type:jwt&subject_token={}&audience=api://jwt-exchange&scope=jwt-exchange",
+        urlencoding::encode(&issuer_only_exchange)
+    );
+    let response = post_form(app, &token_path, body).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(response).await["error"], "invalid_grant");
     db.close().await;
 }
 
@@ -1495,7 +1556,7 @@ async fn token_exchange_saml_actor_rejects_without_inbound_trust() {
         util::now_seconds() + 300,
     );
     let body = format!(
-        "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&client_id=exchange-client&client_secret=secret&subject_token_type=urn:ietf:params:oauth:token-type:access_token&subject_token={}&actor_token_type=urn:ietf:params:oauth:token-type:saml2&actor_token={}&audience=api://delegated&scope=delegated",
+        "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&client_id=exchange-client&client_secret=secret&subject_token_type=urn:ietf:params:oauth:token-type:access_token&subject_token={}&actor_token_type=urn:ietf:params:oauth:token-type:saml2&actor_token={}&scope=delegated",
         urlencoding::encode(&subject_token),
         urlencoding::encode(&actor_assertion)
     );
@@ -1591,6 +1652,107 @@ async fn token_exchange_saml_subject_and_actor_use_configured_trust() {
     let variant_claims = decode_claims(&state, variant_json["access_token"].as_str().unwrap());
     assert_eq!(claims.sub, variant_claims.sub);
     assert_ne!(actor_id, variant_claims.extra["act"]["sub"]);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn token_exchange_saml_subject_and_actor_remain_token_endpoint_only() {
+    let issuer = "https://saml-idp.example.com";
+    let cert = include_str!("../../qid-oauth/tests/data/test-sp.crt");
+    let key = include_str!("../../qid-oauth/tests/data/test-sp.key");
+    let mut config = config_with_saml_trust(issuer, cert);
+    config.realms[0].protocols.oauth.resource_servers = vec![test_server(
+        "api://delegated",
+        &["delegated"],
+        "introspection-client",
+    )];
+    let (app, token_path, _, db) = setup_with_config(config).await;
+    let token_url = format!("https://id.example.com{token_path}");
+    let expires_at = util::now_seconds() + 300;
+
+    let subject_assertion = build_saml_bearer_assertion_with_audience_and_recipient(
+        "saml-exchange-issuer-subject",
+        issuer,
+        &token_url,
+        expires_at,
+        issuer,
+        cert,
+        key,
+        "assert-saml-exchange-issuer-subject",
+    );
+    let subject_body = format!(
+        "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&client_id=exchange-client&client_secret=secret&subject_token_type=urn:ietf:params:oauth:token-type:saml2&subject_token={}&audience=api://delegated&scope=delegated",
+        urlencoding::encode(&subject_assertion)
+    );
+    assert_saml_invalid_grant(post_form(app.clone(), &token_path, subject_body).await).await;
+
+    let subject_token = mint_access_token(
+        app.clone(),
+        &token_path,
+        "grant_type=client_credentials&client_id=exchange-client&client_secret=secret&audience=api://delegated&scope=delegated",
+    )
+    .await;
+    let actor_assertion = build_saml_bearer_assertion_with_audience_and_recipient(
+        "saml-exchange-issuer-actor",
+        issuer,
+        &token_url,
+        expires_at,
+        issuer,
+        cert,
+        key,
+        "assert-saml-exchange-issuer-actor",
+    );
+    let actor_body = format!(
+        "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&client_id=exchange-client&client_secret=secret&subject_token_type=urn:ietf:params:oauth:token-type:access_token&subject_token={}&actor_token_type=urn:ietf:params:oauth:token-type:saml2&actor_token={}&audience=api://delegated&scope=delegated",
+        urlencoding::encode(&subject_token),
+        urlencoding::encode(&actor_assertion)
+    );
+    assert_saml_invalid_grant(post_form(app, &token_path, actor_body).await).await;
+    db.close().await;
+}
+
+#[tokio::test]
+async fn saml_bearer_grant_accepts_issuer_audience_but_requires_token_endpoint_recipient() {
+    let issuer = "https://saml-idp.example.com";
+    let cert = include_str!("../../qid-oauth/tests/data/test-sp.crt");
+    let key = include_str!("../../qid-oauth/tests/data/test-sp.key");
+    let (app, token_path, _, db) = setup_with_saml_trust(issuer, cert).await;
+    let token_url = format!("https://id.example.com{token_path}");
+    let audience = "https://id.example.com";
+    let expires_at = util::now_seconds() + 300;
+    let assertion = build_saml_bearer_assertion_with_audience_and_recipient(
+        "saml-subject-issuer-audience",
+        audience,
+        &token_url,
+        expires_at,
+        issuer,
+        cert,
+        key,
+        "assert-saml-issuer-audience",
+    );
+    let body = format!(
+        "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&client_id=saml-bearer-client&client_secret=secret&assertion={}",
+        urlencoding::encode(&assertion)
+    );
+    let response = post_form(app.clone(), &token_path, body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let wrong_recipient = build_saml_bearer_assertion_with_audience_and_recipient(
+        "saml-subject-wrong-recipient",
+        audience,
+        "https://id.example.com/not-token",
+        expires_at,
+        issuer,
+        cert,
+        key,
+        "assert-saml-wrong-recipient",
+    );
+    let body = format!(
+        "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&client_id=saml-bearer-client&client_secret=secret&assertion={}",
+        urlencoding::encode(&wrong_recipient)
+    );
+    let response = post_form(app, &token_path, body).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     db.close().await;
 }
 

@@ -91,6 +91,7 @@ fn test_assertion_request(
 fn assert_bearer_rejected(assertion: &str, audience: &str, now: u64) {
     assert_bad_request(validate_saml_bearer_assertion(
         assertion,
+        &[audience],
         audience,
         now,
         60,
@@ -562,6 +563,7 @@ fn validates_saml_bearer_assertion_profile() {
     let assertion = crate::test_support::sign_test_document(&unsigned, "assert-bearer-1");
     let validated = validate_saml_bearer_assertion(
         &assertion,
+        &["https://id.example.com/oauth2/token"],
         "https://id.example.com/oauth2/token",
         now,
         60,
@@ -572,6 +574,26 @@ fn validates_saml_bearer_assertion_profile() {
     assert_eq!(validated.issuer, "https://issuer.example.com");
     assert_eq!(validated.expires_at, 1_700_000_300);
     assert_eq!(validated.auth_time, Some(now));
+
+    let issuer_unsigned = unsigned.replace(
+        "<saml:Audience>https://id.example.com/oauth2/token</saml:Audience>",
+        "<saml:Audience>https://id.example.com</saml:Audience>",
+    );
+    let issuer_assertion =
+        crate::test_support::sign_test_document(&issuer_unsigned, "assert-bearer-1");
+    let issuer_validated = validate_saml_bearer_assertion(
+        &issuer_assertion,
+        &["https://id.example.com"],
+        "https://id.example.com/oauth2/token",
+        now,
+        60,
+        &[TEST_SP_CERT_PEM.to_string()],
+    )
+    .expect("authorization-server issuer is a valid grant audience");
+    assert_eq!(
+        issuer_validated.audience,
+        "https://id.example.com/oauth2/token"
+    );
 
     assert_bearer_rejected(&assertion, "https://other.example.com/token", now);
 
@@ -597,6 +619,7 @@ fn rejects_malformed_saml_bearer_authn_instant() {
     let assertion = crate::test_support::sign_test_document(&unsigned, "assert-bearer-1");
     let error = validate_saml_bearer_assertion(
         &assertion,
+        &["https://id.example.com/oauth2/token"],
         "https://id.example.com/oauth2/token",
         now,
         60,

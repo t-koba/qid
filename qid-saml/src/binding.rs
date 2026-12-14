@@ -261,7 +261,8 @@ pub fn inspect_saml_response_profile(xml: &str) -> QidResult<SamlResponseProfile
 /// the provider associated with these certificates.
 pub fn validate_saml_bearer_assertion(
     xml: &str,
-    expected_audience: &str,
+    expected_audiences: &[&str],
+    expected_recipient: &str,
     now_epoch: u64,
     clock_skew_seconds: u64,
     trusted_signing_certificates: &[String],
@@ -387,9 +388,9 @@ pub fn validate_saml_bearer_assertion(
         });
     }
     let audience_mismatch = || QidError::BadRequest {
-        message: "SAML bearer Assertion audience does not match token endpoint".into(),
+        message: "SAML bearer Assertion audience does not match authorization server".into(),
     };
-    if restrictions.is_empty() {
+    if restrictions.is_empty() || expected_audiences.is_empty() {
         return Err(audience_mismatch());
     }
     for restriction in restrictions {
@@ -401,9 +402,11 @@ pub fn validate_saml_bearer_assertion(
             .count();
         if audiences.is_empty()
             || audiences.len() != element_children
-            || !audiences
-                .iter()
-                .any(|audience| text(*audience) == expected_audience)
+            || !audiences.iter().any(|audience| {
+                expected_audiences
+                    .iter()
+                    .any(|expected| text(*audience) == *expected)
+            })
         {
             return Err(audience_mismatch());
         }
@@ -421,7 +424,7 @@ pub fn validate_saml_bearer_assertion(
                 .into(),
         });
     }
-    if attribute(doc, data, "Recipient") != Some(expected_audience) {
+    if attribute(doc, data, "Recipient") != Some(expected_recipient) {
         return Err(QidError::BadRequest {
             message: "SAML bearer Assertion recipient does not match token endpoint".into(),
         });
@@ -469,7 +472,7 @@ pub fn validate_saml_bearer_assertion(
         assertion_id,
         issuer,
         name_id,
-        audience: expected_audience.to_string(),
+        audience: expected_recipient.to_string(),
         expires_at,
         auth_time,
     })

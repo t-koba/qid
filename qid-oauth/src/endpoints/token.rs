@@ -820,10 +820,11 @@ async fn advanced_subject_grant<R: Repository>(
                 inherited_amr = decoded.amr;
             }
             "urn:ietf:params:oauth:token-type:jwt" => {
+                let token_url = token_endpoint_url_for_realm(state, &realm.id);
                 let assertion = validate_jwt_bearer_assertion(
                     state,
                     client,
-                    &realm.issuer,
+                    &[token_url.as_str()],
                     subject_material,
                     qid_core::util::now_seconds(),
                 )?;
@@ -843,11 +844,13 @@ async fn advanced_subject_grant<R: Repository>(
                 let decrypted =
                     decrypt_encrypted_saml_assertion(state, &realm.id, subject_material)
                         .map_err(normalize_saml_assertion_error)?;
+                let token_url = token_endpoint_url_for_realm(state, &realm.id);
                 let assertion = validate_oauth_saml_bearer_assertion(
                     state,
                     &realm.id,
                     &decrypted,
-                    &token_endpoint_url_for_realm(state, &realm.id),
+                    &[token_url.as_str()],
+                    &token_url,
                     realm.saml_clock_skew_seconds,
                 )
                 .map_err(normalize_saml_assertion_error)?;
@@ -899,10 +902,12 @@ async fn advanced_subject_grant<R: Repository>(
                 message: "only jwt subject_token_type is supported for jwt bearer".to_string(),
             });
         }
+        let token_url = token_endpoint_url_for_realm(state, &realm.id);
+        let allowed_audiences = [realm.issuer.as_str(), token_url.as_str()];
         let assertion = validate_jwt_bearer_assertion(
             state,
             client,
-            &realm.issuer,
+            &allowed_audiences,
             subject_material,
             qid_core::util::now_seconds(),
         )?;
@@ -930,11 +935,14 @@ async fn advanced_subject_grant<R: Repository>(
         }
         let decrypted = decrypt_encrypted_saml_assertion(state, &realm.id, subject_material)
             .map_err(normalize_saml_assertion_error)?;
+        let token_url = token_endpoint_url_for_realm(state, &realm.id);
+        let allowed_audiences = [realm.issuer.as_str(), token_url.as_str()];
         let assertion = validate_oauth_saml_bearer_assertion(
             state,
             &realm.id,
             &decrypted,
-            &token_endpoint_url_for_realm(state, &realm.id),
+            &allowed_audiences,
+            &token_url,
             realm.saml_clock_skew_seconds,
         )
         .map_err(normalize_saml_assertion_error)?;
@@ -1099,11 +1107,13 @@ async fn validate_token_exchange_actor<R: Repository>(
             let realm = state.realm(realm_id).ok_or_else(|| QidError::Config {
                 message: format!("realm {realm_id} not found for actor token"),
             })?;
+            let token_url = token_endpoint_url_for_realm(state, realm_id);
             let assertion = validate_oauth_saml_bearer_assertion(
                 state,
                 realm_id,
                 &decrypted,
-                &token_endpoint_url_for_realm(state, realm_id),
+                &[token_url.as_str()],
+                &token_url,
                 realm.saml_clock_skew_seconds,
             )
             .map_err(normalize_saml_assertion_error)?;
@@ -1128,7 +1138,7 @@ struct ValidatedJwtBearerAssertion {
 fn validate_jwt_bearer_assertion<R: Repository>(
     state: &SharedState<R>,
     client: &Client,
-    issuer: &str,
+    expected_audiences: &[&str],
     assertion: &str,
     now: u64,
 ) -> QidResult<ValidatedJwtBearerAssertion> {
@@ -1148,8 +1158,7 @@ fn validate_jwt_bearer_assertion<R: Repository>(
         .ok_or_else(|| QidError::Unauthorized {
             message: "jwt bearer assertion missing sub claim".to_string(),
         })?;
-    let token_url = format!("{}{}", issuer.trim_end_matches('/'), state.paths.token);
-    if !json_audience_matches(claims.get("aud"), &token_url) {
+    if !json_audience_matches(claims.get("aud"), expected_audiences) {
         return Err(QidError::Unauthorized {
             message: "jwt bearer assertion audience mismatch".to_string(),
         });
@@ -1287,12 +1296,14 @@ fn json_string_claim(claims: &serde_json::Value, name: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn json_audience_matches(aud: Option<&serde_json::Value>, expected: &str) -> bool {
+fn json_audience_matches(aud: Option<&serde_json::Value>, expected: &[&str]) -> bool {
     match aud {
-        Some(serde_json::Value::String(value)) => value == expected,
-        Some(serde_json::Value::Array(values)) => {
-            values.iter().any(|value| value.as_str() == Some(expected))
-        }
+        Some(serde_json::Value::String(value)) => expected.contains(&value.as_str()),
+        Some(serde_json::Value::Array(values)) => values.iter().any(|value| {
+            value
+                .as_str()
+                .is_some_and(|value| expected.contains(&value))
+        }),
         _ => false,
     }
 }
@@ -1585,7 +1596,8 @@ fn validate_oauth_saml_bearer_assertion<R: Repository>(
     state: &SharedState<R>,
     realm_id: &str,
     xml: &str,
-    expected_audience: &str,
+    expected_audiences: &[&str],
+    expected_recipient: &str,
     clock_skew_seconds: u64,
 ) -> QidResult<qid_saml::SamlBearerAssertion> {
     let realm_config = oauth_realm_config(state, realm_id)?;
@@ -1607,7 +1619,8 @@ fn validate_oauth_saml_bearer_assertion<R: Repository>(
         attempted = true;
         match qid_saml::validate_saml_bearer_assertion(
             xml,
-            expected_audience,
+            expected_audiences,
+            expected_recipient,
             qid_core::util::now_seconds(),
             clock_skew_seconds,
             &provider.saml_signing_certificates,

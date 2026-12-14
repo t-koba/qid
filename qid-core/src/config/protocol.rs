@@ -2092,6 +2092,11 @@ pub struct NetworkAaaProtocolConfig {
     pub accounting: bool,
     #[serde(default)]
     pub accounting_bind: Option<String>,
+    /// Enable TACACS+ (RFC 8907) over TCP.
+    #[serde(default)]
+    pub tacacs_plus: bool,
+    #[serde(default)]
+    pub tacacs_plus_bind: Option<String>,
     #[serde(default)]
     pub directory_authority: bool,
     #[serde(default)]

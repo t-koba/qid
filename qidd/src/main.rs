@@ -49,6 +49,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod radius_eap_tls;
 mod radius_eap_tls_policy;
+mod tacacs;
 mod tls;
 mod workload_ca;
 #[cfg(test)]
@@ -767,6 +768,41 @@ async fn start_network_aaa_listeners(
                 {
                     tracing::error!(realm = %accounting_realm, error = %error, "RADIUS accounting listener stopped");
                 }
+            });
+        }
+
+        if network_aaa.tacacs_plus {
+            let secret = shared_secret()?;
+            let bind = parse_network_bind(
+                network_aaa.tacacs_plus_bind.as_deref(),
+                "tacacs_plus_bind",
+                &realm.id,
+            )?;
+            let listener = tokio::net::TcpListener::bind(bind).await.with_context(|| {
+                format!("failed to bind TACACS+ listener for realm {}", realm.id)
+            })?;
+            let password_contexts =
+                qid_crypto::resolve_password_contexts(config).with_context(|| {
+                    format!(
+                        "failed to resolve password contexts for TACACS+ realm {}",
+                        realm.id
+                    )
+                })?;
+            let (tx, rx) = oneshot::channel();
+            shutdown_senders.push(tx);
+            let tacacs_realm = realm.id.clone();
+            let tacacs_repo = repo.clone();
+            tokio::spawn(async move {
+                info!(realm = %tacacs_realm, bind = %bind, "starting TACACS+ listener");
+                tacacs::serve_tacacs(
+                    listener,
+                    secret,
+                    tacacs_realm,
+                    tacacs_repo,
+                    password_contexts,
+                    rx,
+                )
+                .await;
             });
         }
 

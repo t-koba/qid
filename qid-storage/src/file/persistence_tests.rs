@@ -7,10 +7,22 @@ use tokio::sync::oneshot;
 fn seed_stage_journal_owner_marker(
     sidecar_path: &std::path::Path,
     expected_owner: &std::ffi::OsStr,
+    journal_complete: &[u8],
 ) {
     std::fs::write(
         sidecar_path.join(stage_owner_sidecar_journal_owner_name()),
-        stage_owner_sidecar_journal_owner_content(expected_owner).as_bytes(),
+        stage_owner_sidecar_journal_owner_content(expected_owner, journal_complete).as_bytes(),
+    )
+    .unwrap();
+}
+
+fn seed_stage_journal_owner_legacy_marker(
+    sidecar_path: &std::path::Path,
+    expected_owner: &std::ffi::OsStr,
+) {
+    std::fs::write(
+        sidecar_path.join(stage_owner_sidecar_journal_owner_name()),
+        stage_owner_sidecar_journal_owner_legacy_content(expected_owner).as_bytes(),
     )
     .unwrap();
 }
@@ -2949,6 +2961,70 @@ async fn stage_legacy_save_refuses_when_sidecar_blocked() {
 }
 
 #[tokio::test]
+async fn stage_journal_owner_marker_binds_exact_journal_bytes() {
+    // A marker that does not authenticate the exact journal bytes beside
+    // it (a stale v2 digest for a replaced journal, or a legacy marker
+    // beside any journal occupant) fails closed without mutation: the
+    // save is refused and the journal survives byte-identical. A legacy
+    // marker with no journal occupant still authorizes the empty set.
+    for label in ["stale v2 marker", "legacy marker with journal"] {
+        let (file, repo) = TestFile::new().await;
+        repo.create_token_family(&family("reclaim-kept", "h", Some(200)))
+            .await
+            .unwrap();
+        let stage_dir = file.0.with_added_extension("stage");
+        let owner_path = stage_dir.join("owner");
+        let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+        let journal_path = sidecar_path.join("attempts");
+        let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+        std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+        let _ = std::fs::remove_dir_all(&sidecar_path);
+        std::fs::create_dir_all(&sidecar_path).unwrap();
+        let journal_bytes = format!("{}\n", "b".repeat(64));
+        std::fs::write(&journal_path, &journal_bytes).unwrap();
+        match label {
+            "stale v2 marker" => seed_stage_journal_owner_marker(
+                &sidecar_path,
+                file.0.file_name().unwrap(),
+                format!("{}\n", "a".repeat(64)).as_bytes(),
+            ),
+            _ => seed_stage_journal_owner_legacy_marker(&sidecar_path, file.0.file_name().unwrap()),
+        }
+        let result = repo
+            .create_token_family(&family("refused-next", "h2", None))
+            .await;
+        assert!(
+            result.is_err(),
+            "{label}: unproven journal must refuse the save, got {result:?}"
+        );
+        assert_eq!(
+            std::fs::read(&journal_path).unwrap(),
+            journal_bytes.as_bytes(),
+            "{label}: refused save must preserve the journal byte-identical"
+        );
+        drop(repo);
+    }
+    {
+        let (file, repo) = TestFile::new().await;
+        repo.create_token_family(&family("reclaim-kept", "h", Some(200)))
+            .await
+            .unwrap();
+        let stage_dir = file.0.with_added_extension("stage");
+        let owner_path = stage_dir.join("owner");
+        let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+        let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+        std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+        let _ = std::fs::remove_dir_all(&sidecar_path);
+        std::fs::create_dir_all(&sidecar_path).unwrap();
+        seed_stage_journal_owner_legacy_marker(&sidecar_path, file.0.file_name().unwrap());
+        repo.create_token_family(&family("legacy-empty-next", "h2", None))
+            .await
+            .unwrap();
+        drop(repo);
+    }
+}
+
+#[tokio::test]
 async fn stage_legacy_save_reclaims_interrupted_inner_publication() {
     // seq953 (stage sidecar v8): ownership of attempt temps is the synced
     // `attempts` journal plus its independent owner marker, not content. A crash between the journal append
@@ -2983,8 +3059,12 @@ async fn stage_legacy_save_reclaims_interrupted_inner_publication() {
         std::fs::write(&owner_path, basename.as_bytes()).unwrap();
         let _ = std::fs::remove_dir_all(&sidecar_path);
         std::fs::create_dir_all(&sidecar_path).unwrap();
-        seed_stage_journal_owner_marker(&sidecar_path, file.0.file_name().unwrap());
         std::fs::write(&journal_path, format!("{suffix}\n")).unwrap();
+        seed_stage_journal_owner_marker(
+            &sidecar_path,
+            file.0.file_name().unwrap(),
+            format!("{suffix}\n").as_bytes(),
+        );
         let temp_bytes: Vec<u8> = match label {
             "empty temp" => Vec::new(),
             "partial temp" => versioned.as_bytes()[..5].to_vec(),
@@ -3066,7 +3146,6 @@ async fn stage_legacy_save_reclaims_interrupted_inner_publication() {
         std::fs::write(&owner_path, basename.as_bytes()).unwrap();
         let _ = std::fs::remove_dir_all(&sidecar_path);
         std::fs::create_dir_all(&sidecar_path).unwrap();
-        seed_stage_journal_owner_marker(&sidecar_path, file.0.file_name().unwrap());
         std::fs::write(
             &journal_path,
             format!(
@@ -3077,6 +3156,17 @@ async fn stage_legacy_save_reclaims_interrupted_inner_publication() {
             ),
         )
         .unwrap();
+        seed_stage_journal_owner_marker(
+            &sidecar_path,
+            file.0.file_name().unwrap(),
+            format!(
+                "{}\n{}\n{}\n",
+                "a".repeat(64),
+                "0".repeat(64),
+                "f".repeat(64)
+            )
+            .as_bytes(),
+        );
         std::fs::write(pattern_path(&sidecar_path, 'a'), b"").unwrap();
         std::fs::write(pattern_path(&sidecar_path, '0'), &versioned.as_bytes()[..7]).unwrap();
         std::fs::write(pattern_path(&sidecar_path, 'f'), versioned.as_bytes()).unwrap();
@@ -3671,7 +3761,6 @@ async fn stage_legacy_save_reclaims_many_journaled_temps_seq953() {
     std::fs::write(&owner_path, basename.as_bytes()).unwrap();
     let _ = std::fs::remove_dir_all(&sidecar_path);
     std::fs::create_dir_all(&sidecar_path).unwrap();
-    seed_stage_journal_owner_marker(&sidecar_path, file.0.file_name().unwrap());
     let mut planted: Vec<std::path::PathBuf> = Vec::new();
     let mut journal = String::new();
     for index in 0..70 {
@@ -3683,6 +3772,11 @@ async fn stage_legacy_save_reclaims_many_journaled_temps_seq953() {
         planted.push(temp);
     }
     std::fs::write(&journal_path, &journal).unwrap();
+    seed_stage_journal_owner_marker(
+        &sidecar_path,
+        file.0.file_name().unwrap(),
+        journal.as_bytes(),
+    );
     assert!(
         !inner_path.exists(),
         "seq953 precondition: no inner marker yet"
@@ -3891,8 +3985,12 @@ async fn stage_legacy_save_refuses_malformed_journal_seq953() {
     std::fs::write(&owner_path, basename.as_bytes()).unwrap();
     let _ = std::fs::remove_dir_all(&sidecar_path);
     std::fs::create_dir_all(&sidecar_path).unwrap();
-    seed_stage_journal_owner_marker(&sidecar_path, file.0.file_name().unwrap());
     std::fs::write(&journal_path, b"not-hex-at-all\n").unwrap();
+    seed_stage_journal_owner_marker(
+        &sidecar_path,
+        file.0.file_name().unwrap(),
+        b"not-hex-at-all\n",
+    );
     std::fs::write(&temp_path, versioned.as_bytes()).unwrap();
     assert!(
         !inner_path.exists(),
@@ -3953,8 +4051,12 @@ async fn stage_legacy_save_tolerates_torn_journal_tail_seq953() {
     std::fs::write(&owner_path, basename.as_bytes()).unwrap();
     let _ = std::fs::remove_dir_all(&sidecar_path);
     std::fs::create_dir_all(&sidecar_path).unwrap();
-    seed_stage_journal_owner_marker(&sidecar_path, file.0.file_name().unwrap());
-    std::fs::write(&journal_path, format!("{suffix}\ntorn-append")).unwrap();
+    std::fs::write(&journal_path, format!("{suffix}\nabc")).unwrap();
+    seed_stage_journal_owner_marker(
+        &sidecar_path,
+        file.0.file_name().unwrap(),
+        format!("{suffix}\n").as_bytes(),
+    );
     std::fs::write(&temp_path, b"").unwrap();
     assert!(
         !inner_path.exists(),
@@ -4041,8 +4143,8 @@ async fn stage_legacy_save_repairs_torn_tail_seq955() {
         std::fs::write(&owner_path, basename.as_bytes()).unwrap();
         let _ = std::fs::remove_dir_all(&sidecar_path);
         std::fs::create_dir_all(&sidecar_path).unwrap();
-        seed_stage_journal_owner_marker(&sidecar_path, file.0.file_name().unwrap());
         std::fs::write(&journal_path, b"abc").unwrap();
+        seed_stage_journal_owner_marker(&sidecar_path, file.0.file_name().unwrap(), b"");
         assert!(
             !inner_path.exists(),
             "seq955 precondition: no inner marker yet"
@@ -4098,10 +4200,14 @@ async fn stage_legacy_save_repairs_torn_tail_seq955() {
         std::fs::write(&owner_path, basename.as_bytes()).unwrap();
         let _ = std::fs::remove_dir_all(&sidecar_path);
         std::fs::create_dir_all(&sidecar_path).unwrap();
-        seed_stage_journal_owner_marker(&sidecar_path, file.0.file_name().unwrap());
         let suffix = "b".repeat(64);
         let temp_path = sidecar_path.join(format!("owner.tmp-{suffix}"));
         std::fs::write(&journal_path, format!("{suffix}\nabc")).unwrap();
+        seed_stage_journal_owner_marker(
+            &sidecar_path,
+            file.0.file_name().unwrap(),
+            format!("{suffix}\n").as_bytes(),
+        );
         std::fs::write(&temp_path, b"").unwrap();
         assert!(
             !inner_path.exists(),
@@ -4159,13 +4265,17 @@ async fn stage_legacy_save_truncates_journal_each_pass_seq957() {
     std::fs::write(&owner_path, basename.as_bytes()).unwrap();
     let _ = std::fs::remove_dir_all(&sidecar_path);
     std::fs::create_dir_all(&sidecar_path).unwrap();
-    seed_stage_journal_owner_marker(&sidecar_path, file.0.file_name().unwrap());
     for index in 0..80 {
         let suffix = format!("{index:064}");
         let temp_path = sidecar_path.join(format!("owner.tmp-{suffix}"));
         // Simulate a crash before the rename: one journaled record, its
         // (empty) temp, and no inner marker.
         std::fs::write(&journal_path, format!("{suffix}\n")).unwrap();
+        seed_stage_journal_owner_marker(
+            &sidecar_path,
+            file.0.file_name().unwrap(),
+            format!("{suffix}\n").as_bytes(),
+        );
         std::fs::write(&temp_path, b"").unwrap();
         let _ = std::fs::remove_file(&inner_path);
         repo.create_token_family(&family(&format!("loop957-{index}"), "h", None))
@@ -4215,11 +4325,11 @@ async fn stage_legacy_save_refuses_oversized_journal_seq957() {
     std::fs::write(&owner_path, basename.as_bytes()).unwrap();
     let _ = std::fs::remove_dir_all(&sidecar_path);
     std::fs::create_dir_all(&sidecar_path).unwrap();
-    seed_stage_journal_owner_marker(&sidecar_path, file.0.file_name().unwrap());
     let mut huge = String::new();
     for index in 0..2100 {
         huge.push_str(&format!("{index:064}\n"));
     }
+    seed_stage_journal_owner_marker(&sidecar_path, file.0.file_name().unwrap(), huge.as_bytes());
     assert!(
         huge.len() as u64 > 128 * 1024,
         "seq957 precondition: journal must exceed the 128 KiB cap"
@@ -4286,8 +4396,12 @@ async fn stage_legacy_save_refuses_pattern_temp_with_peer_entry() {
     std::fs::write(&owner_path, basename.as_bytes()).unwrap();
     let _ = std::fs::remove_dir_all(&sidecar_path);
     std::fs::create_dir_all(&sidecar_path).unwrap();
-    seed_stage_journal_owner_marker(&sidecar_path, file.0.file_name().unwrap());
     std::fs::write(&peer_path, b"peer-data").unwrap();
+    seed_stage_journal_owner_marker(
+        &sidecar_path,
+        file.0.file_name().unwrap(),
+        format!("{}\n", "a".repeat(64)).as_bytes(),
+    );
     // The pattern temp is journaled own residue; the peer file still fails
     // the enumeration before any removal happens.
     std::fs::write(
@@ -5307,8 +5421,12 @@ async fn stage_sidecar_sync_barrier_order_seq961() {
     std::fs::write(&owner_path, basename.as_bytes()).unwrap();
     let _ = std::fs::remove_dir_all(&sidecar_path);
     std::fs::create_dir_all(&sidecar_path).unwrap();
-    seed_stage_journal_owner_marker(&sidecar_path, file.0.file_name().unwrap());
     std::fs::write(&journal_path, format!("{suffix}\n")).unwrap();
+    seed_stage_journal_owner_marker(
+        &sidecar_path,
+        file.0.file_name().unwrap(),
+        format!("{suffix}\n").as_bytes(),
+    );
     std::fs::write(&temp_path, b"").unwrap();
     assert!(
         !inner_path.exists(),
@@ -5382,8 +5500,12 @@ async fn stage_sidecar_retire_dir_sync_failure_is_fail_closed_seq961() {
     std::fs::write(&owner_path, basename.as_bytes()).unwrap();
     let _ = std::fs::remove_dir_all(&sidecar_path);
     std::fs::create_dir_all(&sidecar_path).unwrap();
-    seed_stage_journal_owner_marker(&sidecar_path, file.0.file_name().unwrap());
     std::fs::write(&journal_path, format!("{suffix}\n")).unwrap();
+    seed_stage_journal_owner_marker(
+        &sidecar_path,
+        file.0.file_name().unwrap(),
+        format!("{suffix}\n").as_bytes(),
+    );
     std::fs::write(&temp_path, b"").unwrap();
     assert!(
         !inner_path.exists(),
@@ -5442,8 +5564,12 @@ async fn stage_sidecar_journal_torn_tail_sync_failure_seq963() {
     let fresh = "b".repeat(64);
     let _ = std::fs::remove_dir_all(&sidecar_path);
     std::fs::create_dir_all(&sidecar_path).unwrap();
-    seed_stage_journal_owner_marker(&sidecar_path, file.0.file_name().unwrap());
     std::fs::write(&journal_path, format!("{valid}\nabc")).unwrap();
+    seed_stage_journal_owner_marker(
+        &sidecar_path,
+        file.0.file_name().unwrap(),
+        format!("{valid}\n").as_bytes(),
+    );
     stage_sync_test_clear(&sidecar_path);
     stage_sync_test_fail_next(&sidecar_path, "torn_tail_sync");
     let error = journal_stage_sidecar_attempt(
@@ -5495,8 +5621,12 @@ async fn stage_sidecar_journal_torn_tail_append_repairs_seq963() {
     let fresh = "d".repeat(64);
     let _ = std::fs::remove_dir_all(&sidecar_path);
     std::fs::create_dir_all(&sidecar_path).unwrap();
-    seed_stage_journal_owner_marker(&sidecar_path, file.0.file_name().unwrap());
     std::fs::write(&journal_path, format!("{valid}\nabc")).unwrap();
+    seed_stage_journal_owner_marker(
+        &sidecar_path,
+        file.0.file_name().unwrap(),
+        format!("{valid}\n").as_bytes(),
+    );
     stage_sync_test_clear(&sidecar_path);
     journal_stage_sidecar_attempt(
         &sidecar_path,

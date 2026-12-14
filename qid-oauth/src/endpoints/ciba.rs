@@ -488,38 +488,46 @@ pub(crate) async fn ciba_grant<R: Repository>(
     )
     .await?;
 
+    let id_token = issue_id_token(
+        state,
+        &realm.issuer,
+        &user,
+        &grant.client_id,
+        &grant.realm_id,
+        &scopes,
+        TokenIssueClaims {
+            audience: None,
+            resource: None,
+            authorization_details: None,
+            cnf,
+            auth_time: grant.approved_at,
+            acr: Some("urn:qid:acr:ciba"),
+            amr: Some(&ciba_amr),
+            nonce: None,
+            act: None,
+            authorization_code: None,
+            access_token: None,
+            access_expires_at: None,
+            session_id: None,
+            verified_claims: None,
+        },
+        sub_override.as_deref(),
+    )?;
+    // Sample after all issuance work so signer/storage latency cannot stale.
+    let (refresh_token_timeout, authorization_expires_in) =
+        qid_crypto::jwt::refresh_expiration_values(
+            qid_core::util::now_seconds(),
+            pair.refresh_token_expires_at,
+            pair.authorization_expires_at,
+        );
     Ok(TokenResponse {
         access_token: pair.access_token,
         token_type: access_token_type_for_cnf(cnf).to_string(),
         expires_in: pair.expires_in,
         refresh_token: Some(pair.refresh_token),
-        refresh_token_timeout: Some(pair.refresh_token_timeout),
-        authorization_expires_in: Some(pair.authorization_expires_in),
-        id_token: Some(issue_id_token(
-            state,
-            &realm.issuer,
-            &user,
-            &grant.client_id,
-            &grant.realm_id,
-            &scopes,
-            TokenIssueClaims {
-                audience: None,
-                resource: None,
-                authorization_details: None,
-                cnf,
-                auth_time: grant.approved_at,
-                acr: Some("urn:qid:acr:ciba"),
-                amr: Some(&ciba_amr),
-                nonce: None,
-                act: None,
-                authorization_code: None,
-                access_token: None,
-                access_expires_at: None,
-                session_id: None,
-                verified_claims: None,
-            },
-            sub_override.as_deref(),
-        )?),
+        refresh_token_timeout: Some(refresh_token_timeout),
+        authorization_expires_in: Some(authorization_expires_in),
+        id_token: Some(id_token),
         scope: Some(scopes.join(" ")),
         issued_token_type: None,
     })

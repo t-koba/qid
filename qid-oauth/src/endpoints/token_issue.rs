@@ -131,7 +131,7 @@ pub async fn issue_token_pair<R: Repository>(
         scopes,
         access_claims,
     )?;
-    let refresh = sign_refresh_token(
+    let (refresh, refresh_token_expires_at) = sign_refresh_token(
         state,
         issuer,
         &refresh_jti,
@@ -142,20 +142,16 @@ pub async fn issue_token_pair<R: Repository>(
         refresh_expires_at,
     )?;
 
-    // Both draft-ietf-oauth-refresh-token-expiration-03 values derive from
-    // the same values used to sign above: the refresh token exp is
-    // min(now + TTL, deadline) and the deadline is refresh_expires_at.
-    // At issuance the deadline is now + TTL, so both equal the TTL.
-    let (refresh_token_timeout, authorization_expires_in) =
-        qid_crypto::jwt::refresh_expiration_values(now, refresh_expires_at, refresh_expires_at);
+    // Carry the absolute expiries actually signed; response builders
+    // derive the draft durations sampled at response generation.
     Ok(TokenPair {
         access_token: access,
         refresh_token: refresh,
         access_jti,
         refresh_jti,
         expires_in: access_expires_at.saturating_sub(now),
-        refresh_token_timeout,
-        authorization_expires_in,
+        refresh_token_expires_at,
+        authorization_expires_at: refresh_expires_at,
     })
 }
 
@@ -355,8 +351,11 @@ pub fn sign_refresh_token<R: Repository>(
     realm_id: &str,
     family_id: Option<&str>,
     refresh_expires_at: u64,
-) -> QidResult<String> {
+) -> QidResult<(String, u64)> {
     let now = qid_core::util::now_seconds();
+    let expires_at = now
+        .saturating_add(token_ttl(state, realm_id).refresh_token_ttl_seconds)
+        .min(refresh_expires_at);
     let mut extra = HashMap::new();
     if let Some(fid) = family_id {
         extra.insert(
@@ -368,19 +367,17 @@ pub fn sign_refresh_token<R: Repository>(
         iss: Some(issuer.to_string()),
         sub: Some(user.id.clone()),
         aud: Some(Audience::single(client_id.to_string())),
-        exp: Some(
-            now.saturating_add(token_ttl(state, realm_id).refresh_token_ttl_seconds)
-                .min(refresh_expires_at) as usize,
-        ),
+        exp: Some(expires_at as usize),
         nbf: Some(now as usize),
         iat: Some(now as usize),
         jti: Some(jti.to_string()),
         extra,
     };
 
-    state.signer.sign(&claims).map_err(|e| QidError::Crypto {
+    let signed = state.signer.sign(&claims).map_err(|e| QidError::Crypto {
         message: format!("failed to sign refresh token: {e}"),
-    })
+    })?;
+    Ok((signed, expires_at))
 }
 
 #[expect(

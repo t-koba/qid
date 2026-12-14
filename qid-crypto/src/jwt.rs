@@ -19,12 +19,12 @@ use crate::keyring::{RemoteSignerConfig, RemoteSignerTransport, remote_sign};
 
 /// An access token / refresh token pair.
 ///
-/// `refresh_token_timeout` is the idle window in seconds before the current
-/// refresh token expires (`refresh_token` `exp` minus now). It shrinks as the
-/// token sits unexchanged and rotation near the family deadline shortens it
-/// further. `authorization_expires_in` is the remaining lifetime of the whole
-/// grant in seconds (family deadline minus now). Both derive from the same
-/// values used to sign the refresh token, so they match enforcement exactly.
+/// The pair carries the refresh token's signed `exp` and the family
+/// deadline as absolute timestamps. Callers derive the
+/// draft-ietf-oauth-refresh-token-expiration-03 durations
+/// (`refresh_token_timeout`, `authorization_expires_in`) from them via
+/// [`refresh_expiration_values`] sampled when the response is generated,
+/// so asynchronous issuance work before that point cannot stale them.
 #[derive(Debug, Clone)]
 pub struct TokenPair {
     pub access_token: String,
@@ -32,8 +32,8 @@ pub struct TokenPair {
     pub access_jti: String,
     pub refresh_jti: String,
     pub expires_in: u64,
-    pub refresh_token_timeout: u64,
-    pub authorization_expires_in: u64,
+    pub refresh_token_expires_at: u64,
+    pub authorization_expires_at: u64,
 }
 
 /// Derive draft-ietf-oauth-refresh-token-expiration-03 timeout values from
@@ -710,6 +710,17 @@ pub fn sign_unencoded_jwt(payload: &str, key_pem: &[u8]) -> QidResult<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn refresh_expiration_values_sample_at_response_generation() {
+        // Deadline/exp 600s after the issuance-time sample: reporting at a
+        // sample taken 10s later (storage/signing delay) must shrink both
+        // durations by the elapsed time, not replay the stale 600.
+        assert_eq!(refresh_expiration_values(1000, 1600, 1600), (600, 600));
+        assert_eq!(refresh_expiration_values(1010, 1600, 1600), (590, 590));
+        // Past expiry both saturate at zero.
+        assert_eq!(refresh_expiration_values(1700, 1600, 1600), (0, 0));
+    }
     use super::*;
     use crate::jwk::generate_es256;
     use crate::keyring::{

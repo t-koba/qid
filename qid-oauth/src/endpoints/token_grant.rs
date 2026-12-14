@@ -277,38 +277,47 @@ pub(super) async fn redeem_code<R: Repository>(
 
     log_token_issued(&auth_code.realm_id, &user.id);
 
+    let id_token = issue_id_token(
+        state,
+        &issuer,
+        &user,
+        &auth_code.client_id,
+        &auth_code.realm_id,
+        &scopes,
+        TokenIssueClaims {
+            audience: None,
+            resource: Some(&auth_code.resource),
+            authorization_details: auth_code.authorization_details.as_ref(),
+            cnf,
+            auth_time: auth_code.auth_time,
+            acr: auth_code.acr.as_deref(),
+            amr: Some(&auth_code.amr),
+            nonce: auth_code.nonce.as_deref(),
+            act: None,
+            authorization_code: Some(code),
+            access_token: Some(&pair.access_token),
+            access_expires_at: None,
+            session_id: None,
+            verified_claims: id_token_verified_claims.as_ref(),
+        },
+        sub_override.as_deref(),
+    )?;
+    // Sample the draft durations after all issuance work, at response
+    // generation, so storage/signer latency cannot stale them.
+    let (refresh_token_timeout, authorization_expires_in) =
+        qid_crypto::jwt::refresh_expiration_values(
+            qid_core::util::now_seconds(),
+            pair.refresh_token_expires_at,
+            pair.authorization_expires_at,
+        );
     Ok(TokenResponse {
         access_token: pair.access_token.clone(),
         token_type: access_token_type_for_cnf(cnf).to_string(),
         expires_in: pair.expires_in,
         refresh_token: Some(pair.refresh_token),
-        refresh_token_timeout: Some(pair.refresh_token_timeout),
-        authorization_expires_in: Some(pair.authorization_expires_in),
-        id_token: Some(issue_id_token(
-            state,
-            &issuer,
-            &user,
-            &auth_code.client_id,
-            &auth_code.realm_id,
-            &scopes,
-            TokenIssueClaims {
-                audience: None,
-                resource: Some(&auth_code.resource),
-                authorization_details: auth_code.authorization_details.as_ref(),
-                cnf,
-                auth_time: auth_code.auth_time,
-                acr: auth_code.acr.as_deref(),
-                amr: Some(&auth_code.amr),
-                nonce: auth_code.nonce.as_deref(),
-                act: None,
-                authorization_code: Some(code),
-                access_token: Some(&pair.access_token),
-                access_expires_at: None,
-                session_id: None,
-                verified_claims: id_token_verified_claims.as_ref(),
-            },
-            sub_override.as_deref(),
-        )?),
+        refresh_token_timeout: Some(refresh_token_timeout),
+        authorization_expires_in: Some(authorization_expires_in),
+        id_token: Some(id_token),
         scope: Some(scopes.join(" ")),
         issued_token_type: None,
     })
@@ -808,7 +817,7 @@ pub async fn refresh_token_grant<R: Repository>(
             verified_claims: None,
         },
     )?;
-    let refresh = sign_refresh_token(
+    let (refresh, signed_refresh_exp) = sign_refresh_token(
         state,
         &issuer,
         &new_refresh_jti,
@@ -820,14 +829,15 @@ pub async fn refresh_token_grant<R: Repository>(
     )?;
 
     let response_cnf = cnf.or(family.sender_constraint.as_ref());
-    // Report exactly what enforcement signed: the new refresh token exp is
-    // min(now + TTL, refresh_deadline) and rotation never extends past the
-    // already-computed refresh_deadline (legacy families pinned above).
-    let new_refresh_exp = now
-        .saturating_add(token_ttl(state, &family.realm_id).refresh_token_ttl_seconds)
-        .min(refresh_deadline);
+    // Report what enforcement signed, sampled at response generation (not
+    // the rotation-start `now`): signed_refresh_exp is the exp actually
+    // signed above and refresh_deadline already pins legacy families.
     let (refresh_token_timeout, authorization_expires_in) =
-        qid_crypto::jwt::refresh_expiration_values(now, new_refresh_exp, refresh_deadline);
+        qid_crypto::jwt::refresh_expiration_values(
+            qid_core::util::now_seconds(),
+            signed_refresh_exp,
+            refresh_deadline,
+        );
     Ok(TokenResponse {
         access_token: access,
         token_type: access_token_type_for_cnf(response_cnf).to_string(),

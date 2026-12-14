@@ -515,13 +515,20 @@ pub(crate) async fn device_code_grant<R: Repository>(
         None,
     )
     .await?;
+    // Sample after all issuance work so storage/signer latency cannot stale.
+    let (refresh_token_timeout, authorization_expires_in) =
+        qid_crypto::jwt::refresh_expiration_values(
+            qid_core::util::now_seconds(),
+            pair.refresh_token_expires_at,
+            pair.authorization_expires_at,
+        );
     Ok(TokenResponse {
         access_token: pair.access_token,
         token_type: access_token_type_for_cnf(cnf).to_string(),
         expires_in: pair.expires_in,
         refresh_token: Some(pair.refresh_token),
-        refresh_token_timeout: Some(pair.refresh_token_timeout),
-        authorization_expires_in: Some(pair.authorization_expires_in),
+        refresh_token_timeout: Some(refresh_token_timeout),
+        authorization_expires_in: Some(authorization_expires_in),
         id_token: None,
         scope: Some(scopes.join(" ")),
         issued_token_type: None,

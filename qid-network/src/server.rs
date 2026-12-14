@@ -340,7 +340,11 @@ pub fn radius_accounting_record(attributes: &[RadiusAttribute<'_>]) -> RadiusAcc
 /// every other kind -- opaque Proxy-State/Class/vendor-specific data
 /// included -- renders only as a redaction marker carrying its length, so
 /// potentially sensitive bytes never reach routine logs. The record
-/// itself keeps the verbatim attributes in-process.
+/// itself keeps the verbatim attributes in-process. RFC 2868 tunnel
+/// attributes carry a 1-octet Tag first: numeric tunnels render
+/// "tag=<t>:<3-byte value>" (a bare 3-byte value renders plain), and
+/// string tunnels render "tag=<t>:<text>" when the first octet is a
+/// control byte marking the tag, otherwise the untagged text.
 fn rendered_accounting_attributes(record: &RadiusAccountingRecord) -> Vec<(u8, String)> {
     use crate::radius_attrs as ra;
     record
@@ -359,11 +363,16 @@ fn rendered_accounting_attributes(record: &RadiusAccountingRecord) -> Vec<(u8, S
                 | ra::ACCT_OUTPUT_GIGAWORDS
                 | ra::ACCT_AUTHENTIC
                 | ra::ACCT_LINK_COUNT
-                | ra::TUNNEL_TYPE
-                | ra::TUNNEL_MEDIUM_TYPE
                 | ra::NAS_PORT
                 | ra::NAS_PORT_TYPE => match value.as_slice() {
                     [b0, b1, b2, b3] => u32::from_be_bytes([*b0, *b1, *b2, *b3]).to_string(),
+                    _ => format!("<redacted {} bytes>", value.len()),
+                },
+                ra::TUNNEL_TYPE | ra::TUNNEL_MEDIUM_TYPE => match value.as_slice() {
+                    [tag, b1, b2, b3] => {
+                        format!("tag={tag}:{}", u32::from_be_bytes([0, *b1, *b2, *b3]))
+                    }
+                    [b1, b2, b3] => u32::from_be_bytes([0, *b1, *b2, *b3]).to_string(),
                     _ => format!("<redacted {} bytes>", value.len()),
                 },
                 ra::NAS_IP_ADDRESS | ra::FRAMED_IP_ADDRESS => match value.as_slice() {
@@ -376,10 +385,15 @@ fn rendered_accounting_attributes(record: &RadiusAccountingRecord) -> Vec<(u8, S
                 | ra::NAS_IDENTIFIER
                 | ra::ACCT_SESSION_ID
                 | ra::ACCT_MULTI_SESSION_ID
-                | ra::NAS_PORT_ID
-                | ra::TUNNEL_CLIENT_ENDPOINT
+                | ra::NAS_PORT_ID => String::from_utf8_lossy(value).into_owned(),
+                ra::TUNNEL_CLIENT_ENDPOINT
                 | ra::TUNNEL_SERVER_ENDPOINT
-                | ra::TUNNEL_PRIVATE_GROUP_ID => String::from_utf8_lossy(value).into_owned(),
+                | ra::TUNNEL_PRIVATE_GROUP_ID => match value.split_first() {
+                    Some((tag, rest)) if *tag < 0x20 && !rest.is_empty() => {
+                        format!("tag={tag}:{}", String::from_utf8_lossy(rest))
+                    }
+                    _ => String::from_utf8_lossy(value).into_owned(),
+                },
                 _ => format!("<redacted {} bytes>", value.len()),
             };
             (*kind, rendered)
@@ -1990,6 +2004,20 @@ mod tests {
                 kind: crate::radius_attrs::ACCT_OUTPUT_GIGAWORDS,
                 value: &[0, 0, 0, 2],
             },
+            // RFC 2868 tagged tunnels: Tunnel-Type tag 1 (L2TP) value 3;
+            // Tunnel-Client-Endpoint tag 1 + address text.
+            RadiusAttribute {
+                kind: crate::radius_attrs::TUNNEL_TYPE,
+                value: &[1, 0, 0, 3],
+            },
+            RadiusAttribute {
+                kind: crate::radius_attrs::TUNNEL_CLIENT_ENDPOINT,
+                value: b"\x01192.0.0.1",
+            },
+            RadiusAttribute {
+                kind: crate::radius_attrs::TUNNEL_SERVER_ENDPOINT,
+                value: b"192.0.0.2",
+            },
         ]);
         let rendered = rendered_accounting_attributes(&record);
         let joined = format!("{rendered:?}");
@@ -2021,6 +2049,15 @@ mod tests {
             "input gigawords renders decimal, not redacted: {rendered:?}"
         );
         assert!(rendered.contains(&(53, "2".to_string())));
+        assert!(
+            rendered.contains(&(64, "tag=1:3".to_string())),
+            "tagged Tunnel-Type renders tag and 3-byte value: {rendered:?}"
+        );
+        assert!(
+            rendered.contains(&(66, "tag=1:192.0.0.1".to_string())),
+            "tagged endpoint renders tag and address: {rendered:?}"
+        );
+        assert!(rendered.contains(&(67, "192.0.0.2".to_string())));
         // The record itself still retains the verbatim bytes in-process.
         assert_eq!(record.attributes[3].1, b"secret-token");
     }

@@ -454,7 +454,8 @@ impl ServerConfig {
                 message: "server.max_dcr_request_bytes must be positive".to_string(),
             });
         }
-        if self.http_message_signatures.require_content_digest
+        if self.http_message_signatures.enabled
+            && self.http_message_signatures.require_content_digest
             && self.max_dcr_request_bytes > CONTENT_DIGEST_MAX_BODY_BYTES
         {
             return Err(QidError::Config {

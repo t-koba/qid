@@ -193,7 +193,8 @@ fn openid_configuration_response<R: Repository>(
     if !oidc_config.enabled {
         return qid_http::error_response(bad_request("OIDC is disabled"));
     }
-    let grant_types = grant_types_supported(oauth, Some(oidc_config));
+    let grant_types =
+        grant_types_supported(oauth, Some(oidc_config), realm.protocols.federation.enabled);
     let auth_methods = token_endpoint_auth_methods_supported(oauth);
     let mut metadata = Map::new();
     metadata.insert("issuer".to_string(), json!(issuer));
@@ -356,9 +357,9 @@ fn oauth_authorization_server_response<R: Repository>(
     let issuer = realm.issuer.clone();
     let oauth = Some(&realm.protocols.oauth);
     let oidc = Some(&realm.protocols.oidc);
-    let grant_types = grant_types_supported(oauth, oidc);
+    let grant_types = grant_types_supported(oauth, oidc, realm.protocols.federation.enabled);
     let auth_methods = token_endpoint_auth_methods_supported(oauth);
-    let subject_token_types = subject_token_types_supported();
+    let subject_token_types = subject_token_types_supported(realm.protocols.federation.enabled);
     let protected_resources =
         protected_resource_identifiers(&realm.protocols.oauth.resource_servers);
     let mut metadata = Map::new();
@@ -545,18 +546,25 @@ fn realm_by_issuer<'a, R: Repository>(
 fn grant_types_supported(
     oauth: Option<&OAuthProtocolConfig>,
     oidc: Option<&OidcProtocolConfig>,
+    federation_enabled: bool,
 ) -> Vec<&'static str> {
-    // The token endpoint implements the three advanced subject grants
-    // whenever a client lists them in its grant_types allowlist; like
+    // The token endpoint implements the advanced subject grants whenever a
+    // client lists them in its grant_types allowlist; like
     // client_credentials they are realm-level supported grants (RFC 8414),
     // while per-client authorization stays enforced at the token endpoint.
+    // The SAML2 bearer grant is the exception: the token endpoint rejects
+    // every SAML assertion while inbound federation is disabled, so it is
+    // advertised only with the federation functionality switch on (trust
+    // providers are per-assertion material, not realm functionality).
     let mut grant_types = vec![
         "client_credentials",
         "refresh_token",
         "urn:ietf:params:oauth:grant-type:token-exchange",
         "urn:ietf:params:oauth:grant-type:jwt-bearer",
-        "urn:ietf:params:oauth:grant-type:saml2-bearer",
     ];
+    if federation_enabled {
+        grant_types.push("urn:ietf:params:oauth:grant-type:saml2-bearer");
+    }
     if oidc.is_some_and(|o| o.enabled && o.authorization_code.enabled) {
         grant_types.push("authorization_code");
     }
@@ -604,12 +612,15 @@ fn request_object_alg_values_supported(oidc: Option<&OidcProtocolConfig>) -> Vec
     .unwrap_or_default()
 }
 
-fn subject_token_types_supported() -> Vec<&'static str> {
-    vec![
+fn subject_token_types_supported(federation_enabled: bool) -> Vec<&'static str> {
+    let mut subject_token_types = vec![
         "urn:ietf:params:oauth:token-type:access_token",
         "urn:ietf:params:oauth:token-type:jwt",
-        "urn:ietf:params:oauth:token-type:saml2",
-    ]
+    ];
+    if federation_enabled {
+        subject_token_types.push("urn:ietf:params:oauth:token-type:saml2");
+    }
+    subject_token_types
 }
 
 #[derive(Debug, Deserialize)]

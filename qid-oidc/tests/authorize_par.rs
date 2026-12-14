@@ -783,8 +783,10 @@ async fn discovery_metadata_advertises_refresh_token_expiration_types() {
 }
 
 #[tokio::test]
-async fn discovery_metadata_only_advertises_implemented_bearer_grants() {
-    let (app, state) = setup().await;
+async fn discovery_metadata_advertises_implemented_bearer_grants() {
+    let mut config = test_helpers::test_config();
+    config.realms[0].protocols.federation.enabled = true;
+    let (app, state) = setup_with_config(config).await;
     let metadata = get_json(
         app,
         state.paths.well_known_oauth_authorization_server.clone(),
@@ -963,6 +965,38 @@ async fn discovery_metadata_advertises_enabled_oauth_endpoints() {
         "urn:ietf:params:oauth:grant-type:device_code"
     )));
     assert!(grant_types.contains(&serde_json::json!("urn:openid:params:grant-type:ciba")));
+}
+
+#[tokio::test]
+async fn discovery_metadata_omits_saml_bearer_when_federation_disabled() {
+    let mut config = test_helpers::test_config();
+    config.realms[0].protocols.federation.enabled = false;
+    let (app, state) = setup_with_config(config).await;
+    let metadata = get_json(
+        app,
+        state.paths.well_known_oauth_authorization_server.clone(),
+        None,
+    )
+    .await;
+    let grant_types = metadata["grant_types_supported"].as_array().unwrap();
+    assert!(!grant_types.contains(&serde_json::json!(
+        "urn:ietf:params:oauth:grant-type:saml2-bearer"
+    )));
+    assert!(grant_types.contains(&serde_json::json!(
+        "urn:ietf:params:oauth:grant-type:token-exchange"
+    )));
+    assert!(grant_types.contains(&serde_json::json!(
+        "urn:ietf:params:oauth:grant-type:jwt-bearer"
+    )));
+    let subject_token_types = metadata["subject_token_types_supported"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !subject_token_types.contains(&serde_json::json!("urn:ietf:params:oauth:token-type:saml2"))
+    );
+    assert!(
+        subject_token_types.contains(&serde_json::json!("urn:ietf:params:oauth:token-type:jwt"))
+    );
 }
 
 #[tokio::test]

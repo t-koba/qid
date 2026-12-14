@@ -307,12 +307,16 @@ pub fn build_radius_accounting_response(
         });
     }
     verify_signed_request(shared_secret, wire, &request)?;
-    // Build Accounting-Response
+    // Build Accounting-Response. RFC 2866 \u00a72.1: Proxy-State attributes
+    // are copied to the response unchanged and in order so a proxy can
+    // route the response back to the originating NAS.
+    let mut attributes = Vec::new();
+    preserve_radius_proxy_state(&request.attributes, &mut attributes);
     encode_radius_response(
         request.identifier,
         &request.authenticator,
         RadiusCode::AccountingResponse,
-        Vec::new(),
+        attributes,
         shared_secret,
     )
 }
@@ -1638,6 +1642,54 @@ mod tests {
             radius_authenticator(TEST_SECRET, wire, &request_authenticator)
         );
         Ok(())
+    }
+
+    #[test]
+    fn accounting_response_builder_copies_proxy_state_in_order() {
+        // Two Proxy-State attributes with distinct values (plus an
+        // unrelated attribute between them): the response must carry
+        // exactly the two Proxy-State values, in request order, and its
+        // authenticator must verify with the shared secret.
+        let request = signed_accounting_request(
+            9,
+            vec![
+                RadiusAttribute {
+                    kind: attrs::PROXY_STATE,
+                    value: b"first-proxy-state",
+                },
+                RadiusAttribute {
+                    kind: 40, // Acct-Status-Type
+                    value: &[1, 0, 0, 0],
+                },
+                RadiusAttribute {
+                    kind: attrs::PROXY_STATE,
+                    value: b"second!",
+                },
+            ],
+        )
+        .unwrap();
+        let (request_packet, _) = parse_radius_packet_with_wire(&request).unwrap();
+        let request_authenticator = request_packet.authenticator;
+        let response = build_radius_accounting_response(&request, TEST_SECRET).unwrap();
+        let (parsed, wire) = parse_radius_packet_with_wire(&response).unwrap();
+        assert_eq!(parsed.code, RadiusCode::AccountingResponse);
+        assert_eq!(parsed.identifier, 9);
+        let proxy_values: Vec<&[u8]> = parsed
+            .attributes
+            .iter()
+            .filter(|attr| attr.kind == attrs::PROXY_STATE)
+            .map(|attr| attr.value)
+            .collect();
+        assert_eq!(
+            proxy_values,
+            vec![b"first-proxy-state".as_slice(), b"second!".as_slice()],
+            "Proxy-State attributes copied unmodified and in order"
+        );
+        assert_eq!(
+            parsed.authenticator,
+            radius_authenticator(TEST_SECRET, wire, &request_authenticator),
+            "response authenticator verifies with the shared secret"
+        );
     }
 
     #[test]

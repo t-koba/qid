@@ -40,14 +40,16 @@ pub struct TrustAnchor {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrustMark {
-    pub id: String,
-    pub issuer: String,
-    /// The signed trust-mark JWT (spec `trust_mark` member). The structural
-    /// [`validate_trust_chain`] validator ignores this claim and checks only
-    /// presence/membership; [`validate_signed_trust_chain`] requires it on
-    /// every mark and verifies it against chain-bound issuer keys.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trust_mark: Option<String>,
+    /// OpenID Federation 1.0 Final §3.1.2 outer `trust_mark_type`: MUST
+    /// equal the `trust_mark_type` claim inside the signed JWT.
+    #[serde(rename = "trust_mark_type")]
+    pub trust_mark_type: String,
+    /// OpenID Federation 1.0 Final §3.1.2 outer `trust_mark`: the signed
+    /// trust-mark JWT. The structural [`validate_trust_chain`] validator
+    /// checks mark types only and never inspects this JWT;
+    /// [`validate_signed_trust_chain`] verifies it against chain-bound
+    /// issuer keys.
+    pub trust_mark: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -119,11 +121,13 @@ pub fn sign_entity_statement(
 ///
 /// Trust marks are verified cryptographically on this path only: after the
 /// structural [`validate_trust_chain`] checks pass, every `trust_marks[]`
-/// entry must carry its `trust_mark` JWT, which is verified with the keys
-/// the mark issuer bound in the verified chain (the statement whose `sub`
-/// equals the mark `issuer`) under `trust-mark+jwt` `typ`, with `iss`/`sub`/
-/// `id` binding and lifetime checks. The structural validator alone checks
-/// only mark presence/membership.
+/// entry carries its required `trust_mark` JWT, which is verified with the
+/// keys the JWT `iss` routes to in the verified chain (the statement whose
+/// `sub` equals that `iss`) under required `trust-mark+jwt` `typ`, with
+/// `iss`/`sub`/`trust_mark_type` binding and Final lifetime checks
+/// (`iat` required, `exp` optional non-expiring). The structural validator
+/// alone checks mark types only; issuer trust is enforced on this signed
+/// path via chain-bound keys.
 pub fn validate_signed_trust_chain(
     subject: &str,
     signed_chain: &[String],
@@ -200,51 +204,76 @@ pub fn validate_signed_trust_chain(
     // crypto failures; then every mark JWT is verified against the
     // chain-bound keys of its issuer statement.
     let validation = validate_trust_chain(subject, &verified, anchors, now_epoch_seconds)?;
-    verify_signed_trust_marks(&verified, now_epoch_seconds)?;
+    verify_signed_trust_marks(&verified, anchor, now_epoch_seconds)?;
     Ok(validation)
 }
 
 /// Verify every signed trust-mark JWT in an already verified chain.
 ///
-/// For each statement `S` and each mark `M` in `S.trust_marks`: `M` must
-/// carry its `trust_mark` JWT (`trust_mark_unsigned` otherwise); the issuer
-/// statement `I` with `I.sub == M.issuer` must be present in the chain with
-/// bound `jwks` keys (`trust_mark_unverifiable_issuer` otherwise); the JWT
-/// is verified with those keys under `trust-mark+jwt` `typ`
-/// (`trust_mark_invalid` on crypto failure, wrapping the inner reason the
-/// way `signed_entity_statement_invalid` does); and the verified claims
-/// must bind `iss == M.issuer` (`trust_mark_issuer_mismatch`),
-/// `sub == S.sub` (`trust_mark_subject_mismatch`) and `id == M.id`
-/// (`trust_mark_id_mismatch`), with a present numeric `exp` after `now`
-/// and an `iat` (when present) at or before `now` (`trust_mark_expired`
-/// otherwise).
+/// OpenID Federation 1.0 Final profile (§7/§7.1): for each
+/// statement `S` and each mark `M` in `S.trust_marks`, route by the JWT
+/// `iss` (strict-unverified decode for routing only; missing `iss` is
+/// `trust_mark_invalid`), resolve the issuer statement `I` with
+/// `I.sub == iss` carrying bound `jwks` keys
+/// (`trust_mark_unverifiable_issuer` otherwise), verify the JWT with those
+/// keys under required `trust-mark+jwt` `typ` (`trust_mark_invalid` on
+/// crypto failure, wrapping the inner reason the way
+/// `signed_entity_statement_invalid` does), then bind the verified claims:
+/// `iss == I.sub` (`trust_mark_invalid`), `sub == S.sub`
+/// (`trust_mark_subject_mismatch`), `trust_mark_type == M.trust_mark_type`
+/// (`trust_mark_type_mismatch`); `iat` is required numeric with
+/// `iat <= now` (`trust_mark_invalid` for missing, non-numeric or future
+/// values); `exp` is optional (absent means non-expiring), and when present
+/// must be numeric and `> now` (`trust_mark_expired` when expired,
+/// `trust_mark_invalid` when non-numeric).
 fn verify_signed_trust_marks(
     chain: &[EntityStatement],
+    _anchor: &TrustAnchor,
     now_epoch_seconds: u64,
 ) -> Result<(), QidError> {
     for statement in chain {
         for mark in &statement.trust_marks {
-            let Some(token) = mark.trust_mark.as_ref() else {
-                return Err(error(
-                    "trust_mark_unsigned",
-                    "Trust mark is present without its signed JWT",
-                ));
-            };
-            let Some(issuer) = chain.iter().find(|candidate| candidate.sub == mark.issuer) else {
+            let token = mark.trust_mark.as_str();
+            // Route by JWT `iss`: strict-unverified decode for routing only,
+            // never trusted. Decode failures and a missing/non-string `iss`
+            // fail closed as `trust_mark_invalid`.
+            let routing_claims = (|| -> Result<serde_json::Value, QidError> {
+                qid_core::jwt::check_jwt_header(token).map_err(|err| {
+                    jwt_error("trust_mark_header_decode_failed", format!("{err}"))
+                })?;
+                let payload_part = token.split('.').nth(1).unwrap_or_default();
+                qid_core::jwt::decode_jwt_json_part(payload_part)
+                    .map_err(|err| jwt_error("trust_mark_payload_decode_failed", format!("{err}")))
+            })()
+            .map_err(|err| {
+                crate::coded_error(
+                    "trust_mark_invalid",
+                    format!(
+                        "Trust mark is invalid: {}",
+                        federation_error_description(&err)
+                    ),
+                )
+            })?;
+            let jwt_iss = routing_claims
+                .get("iss")
+                .and_then(|value| value.as_str())
+                .ok_or_else(|| {
+                    error(
+                        "trust_mark_invalid",
+                        "Trust mark JWT is missing its iss claim",
+                    )
+                })?;
+            let Some(issuer) = chain.iter().find(|candidate| candidate.sub == jwt_iss) else {
                 return Err(error(
                     "trust_mark_unverifiable_issuer",
-                    &format!(
-                        "Trust mark issuer {:?} is not present in the verified chain",
-                        mark.issuer
-                    ),
+                    &format!("Trust mark issuer {jwt_iss:?} is not present in the verified chain"),
                 ));
             };
             let Some(issuer_jwks) = issuer.jwks.as_ref() else {
                 return Err(error(
                     "trust_mark_unverifiable_issuer",
                     &format!(
-                        "Trust mark issuer {:?} carries no JWKS keys in the verified chain",
-                        mark.issuer
+                        "Trust mark issuer {jwt_iss:?} carries no JWKS keys in the verified chain"
                     ),
                 ));
             };
@@ -258,14 +287,11 @@ fn verify_signed_trust_marks(
                         ),
                     )
                 })?;
-            let issuer_matches = verified
-                .get("iss")
-                .and_then(|value| value.as_str())
-                .is_some_and(|iss| iss == mark.issuer);
-            if !issuer_matches {
+            let verified_iss = verified.get("iss").and_then(|value| value.as_str());
+            if verified_iss != Some(issuer.sub.as_str()) {
                 return Err(error(
-                    "trust_mark_issuer_mismatch",
-                    "Trust mark JWT issuer does not match the marking claim",
+                    "trust_mark_invalid",
+                    "Trust mark JWT issuer does not match its chain-bound issuer statement",
                 ));
             }
             let subject_matches = verified
@@ -278,29 +304,42 @@ fn verify_signed_trust_marks(
                     "Trust mark JWT subject does not match the marked entity",
                 ));
             }
-            let id_matches = verified
-                .get("id")
+            let type_matches = verified
+                .get("trust_mark_type")
                 .and_then(|value| value.as_str())
-                .is_some_and(|id| id == mark.id);
-            if !id_matches {
+                .is_some_and(|mark_type| mark_type == mark.trust_mark_type);
+            if !type_matches {
                 return Err(error(
-                    "trust_mark_id_mismatch",
-                    "Trust mark JWT id does not match the marking claim",
+                    "trust_mark_type_mismatch",
+                    "Trust mark JWT trust_mark_type does not match the marking claim",
                 ));
             }
-            let exp_valid = verified
-                .get("exp")
-                .and_then(|value| value.as_u64())
-                .is_some_and(|exp| exp > now_epoch_seconds);
-            let iat_valid = match verified.get("iat") {
-                None | Some(serde_json::Value::Null) => true,
-                Some(value) => value.as_u64().is_some_and(|iat| iat <= now_epoch_seconds),
-            };
-            if !exp_valid || !iat_valid {
-                return Err(error(
-                    "trust_mark_expired",
-                    "Trust mark is not valid at the evaluation time",
-                ));
+            match verified.get("iat") {
+                Some(value) if value.as_u64().is_some_and(|iat| iat <= now_epoch_seconds) => {}
+                _ => {
+                    return Err(error(
+                        "trust_mark_invalid",
+                        "Trust mark JWT iat is required and must not be in the future",
+                    ));
+                }
+            }
+            match verified.get("exp") {
+                None | Some(serde_json::Value::Null) => {}
+                Some(value) => match value.as_u64() {
+                    Some(exp) if exp > now_epoch_seconds => {}
+                    Some(_) => {
+                        return Err(error(
+                            "trust_mark_expired",
+                            "Trust mark is not valid at the evaluation time",
+                        ));
+                    }
+                    None => {
+                        return Err(error(
+                            "trust_mark_invalid",
+                            "Trust mark JWT exp must be numeric when present",
+                        ));
+                    }
+                },
             }
         }
     }
@@ -382,8 +421,8 @@ fn verify_with_jwks(token: &str, jwks: &serde_json::Value) -> Result<EntityState
 ///
 /// This is the shared core behind entity-statement and trust-mark
 /// verification: strict header/payload pre-checks (duplicate members
-/// rejected before any decoder selects a value), `typ` rejection unless it
-/// matches `expected_typ` (absent `typ` stays accepted), fail-closed HMAC
+/// rejected before any decoder selects a value), required `typ` equal to
+/// `expected_typ` (missing or different `typ` is rejected), fail-closed HMAC
 /// rejection per RFC 8725 section 3.1, required `kid` matched tolerantly
 /// against the JWKS `keys` array, asymmetric algs only
 /// (RS256/RS384/RS512, ES256/ES384, EdDSA), and `jsonwebtoken` time/audience
@@ -418,7 +457,7 @@ fn verify_jwt_claims_with_jwks(
         .map_err(|err| jwt_error(payload_code, format!("{err}")))?;
     let header = decode_header(token).map_err(|err| jwt_error(header_code, format!("{err}")))?;
     let (alg, typ, kid) = (header.alg, header.typ, header.kid);
-    if typ.as_deref().is_some_and(|typ| typ != expected_typ) {
+    if typ.as_deref() != Some(expected_typ) {
         if is_entity_statement {
             return Err(jwt_error(
                 "entity_statement_unexpected_typ",
@@ -689,11 +728,11 @@ const MAX_TRUST_CHAIN_DEPTH: usize = 5;
 
 /// Validate a decoded trust chain structurally (no signatures).
 ///
-/// Trust marks are presence/membership checks only here: required mark ids
-/// must appear and every mark issuer must be the anchor, one of its
-/// `trusted_trust_mark_issuers`, or a chain subject. Signed trust-mark JWT
-/// verification (the `trust_mark` claim, chain-bound issuer keys, binding
-/// and lifetime checks) happens only in [`validate_signed_trust_chain`].
+/// Trust marks are type checks only here: every required mark type must
+/// appear in `{mark.trust_mark_type}` across the chain. Issuer trust is not
+/// decided here; it is enforced on the signed path only, where each
+/// `trust_mark` JWT is verified against chain-bound issuer keys in
+/// [`validate_signed_trust_chain`].
 pub fn validate_trust_chain(
     subject: &str,
     chain: &[EntityStatement],
@@ -764,7 +803,12 @@ pub fn validate_trust_chain(
 
     let trust_marks = chain
         .iter()
-        .flat_map(|statement| statement.trust_marks.iter().map(|mark| mark.id.clone()))
+        .flat_map(|statement| {
+            statement
+                .trust_marks
+                .iter()
+                .map(|mark| mark.trust_mark_type.clone())
+        })
         .collect::<HashSet<_>>();
     for required in &anchor.required_trust_marks {
         if !trust_marks.contains(required) {
@@ -774,7 +818,6 @@ pub fn validate_trust_chain(
             ));
         }
     }
-    validate_trust_mark_issuers(chain, anchor)?;
 
     let effective_openid_relying_party = leaf
         .metadata
@@ -804,31 +847,6 @@ pub fn validate_trust_chain(
         automatic_client_trust,
         effective_openid_relying_party,
     })
-}
-
-fn validate_trust_mark_issuers(
-    chain: &[EntityStatement],
-    anchor: &TrustAnchor,
-) -> Result<(), QidError> {
-    let mut trusted_issuers = HashSet::from([anchor.entity_id.as_str()]);
-    for issuer in &anchor.trusted_trust_mark_issuers {
-        trusted_issuers.insert(issuer.as_str());
-    }
-    for statement in chain {
-        trusted_issuers.insert(statement.sub.as_str());
-    }
-    for mark in chain
-        .iter()
-        .flat_map(|statement| statement.trust_marks.iter())
-    {
-        if !trusted_issuers.contains(mark.issuer.as_str()) {
-            return Err(error(
-                "untrusted_trust_mark_issuer",
-                "Trust mark issuer is not trusted by the selected anchor",
-            ));
-        }
-    }
-    Ok(())
 }
 
 pub fn apply_metadata_policy(

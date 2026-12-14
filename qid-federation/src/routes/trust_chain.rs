@@ -11,8 +11,8 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 use crate::{
-    IssuerKeySet, TrustAnchor, TrustChainValidation, federation_error_code,
-    federation_error_description, validate_signed_trust_chain_with_issuer_keys,
+    TrustAnchor, TrustChainValidation, federation_error_code, federation_error_description,
+    validate_signed_trust_chain,
 };
 
 #[derive(Debug, Clone, serde::Serialize, Deserialize)]
@@ -20,8 +20,6 @@ pub struct TrustChainValidationRequest {
     pub subject: String,
     pub signed_trust_chain: Vec<String>,
     pub trust_anchors: Vec<TrustAnchor>,
-    #[serde(default)]
-    pub issuer_keys: Vec<IssuerKeySet>,
     #[serde(default)]
     pub now_epoch_seconds: Option<u64>,
     #[serde(default)]
@@ -53,11 +51,10 @@ pub(crate) async fn handle_trust_chain_validation<R: AuditRepository>(
     req: TrustChainValidationRequest,
     now: u64,
 ) -> Response {
-    let result = validate_signed_trust_chain_with_issuer_keys(
+    let result = validate_signed_trust_chain(
         &req.subject,
         &req.signed_trust_chain,
         &req.trust_anchors,
-        &req.issuer_keys,
         now,
     );
     let action = if result.is_ok() {

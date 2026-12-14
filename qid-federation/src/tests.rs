@@ -93,13 +93,6 @@ fn es256_issuer(kid: &str) -> (LocalSigner, serde_json::Value) {
     (signer, jwks)
 }
 
-fn issuer_key_set(entity_id: &str, jwks: serde_json::Value) -> IssuerKeySet {
-    IssuerKeySet {
-        entity_id: entity_id.to_string(),
-        jwks,
-    }
-}
-
 fn inbound_providers() -> Vec<InboundIdentityProvider> {
     vec![
         InboundIdentityProvider {
@@ -189,6 +182,7 @@ fn trust_chain_validates_to_anchor_and_enables_client_trust() {
     let chain = vec![rp_statement(), intermediate_statement(), anchor_statement()];
     let anchors = vec![TrustAnchor {
         entity_id: "https://anchor.example".to_string(),
+        jwks: None,
         required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
         trusted_trust_mark_issuers: Vec::new(),
         allowed_redirect_hosts: vec!["rp.example".to_string()],
@@ -219,6 +213,7 @@ fn trust_chain_rejects_broken_issuer_link() {
     chain[1].sub = "https://other.example".to_string();
     let anchors = vec![TrustAnchor {
         entity_id: "https://anchor.example".to_string(),
+        jwks: None,
         required_trust_marks: Vec::new(),
         trusted_trust_mark_issuers: Vec::new(),
         allowed_redirect_hosts: Vec::new(),
@@ -345,6 +340,7 @@ fn trust_chain_applies_anchor_redirect_host_policy() {
     let chain = vec![rp, intermediate_statement(), anchor_statement()];
     let anchors = vec![TrustAnchor {
         entity_id: "https://anchor.example".to_string(),
+        jwks: None,
         required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
         trusted_trust_mark_issuers: Vec::new(),
         allowed_redirect_hosts: vec!["rp.example".to_string()],
@@ -374,26 +370,26 @@ fn trust_chain_applies_anchor_redirect_host_policy() {
 }
 
 #[test]
-fn signed_entity_statement_round_trips_with_issuer_keys_and_rejects_tampering() {
+fn signed_entity_statement_round_trips_with_bound_jwks_and_rejects_tampering() {
     let (signer, jwks) = es256_issuer("fed-test");
     let now = util::now_seconds();
     let mut statement = signed_statement();
     statement.iat = now;
     statement.exp = now + 3600;
+    statement.jwks = Some(jwks.clone());
 
     let token = sign_entity_statement(&signer, &statement).unwrap();
-    let issuer_keys = vec![issuer_key_set("https://anchor.example", jwks)];
     let anchors = vec![TrustAnchor {
         entity_id: "https://anchor.example".to_string(),
+        jwks: Some(jwks),
         required_trust_marks: Vec::new(),
         trusted_trust_mark_issuers: Vec::new(),
         allowed_redirect_hosts: Vec::new(),
     }];
-    let validation = validate_signed_trust_chain_with_issuer_keys(
+    let validation = validate_signed_trust_chain(
         "https://anchor.example",
         std::slice::from_ref(&token),
         &anchors,
-        &issuer_keys,
         now,
     )
     .unwrap();
@@ -402,14 +398,8 @@ fn signed_entity_statement_round_trips_with_issuer_keys_and_rejects_tampering() 
     let mut parts = token.split('.').collect::<Vec<_>>();
     parts[1] = "eyJzdWIiOiJodHRwczovL2V2aWwuZXhhbXBsZSJ9";
     let tampered = parts.join(".");
-    let err = validate_signed_trust_chain_with_issuer_keys(
-        "https://anchor.example",
-        &[tampered],
-        &anchors,
-        &issuer_keys,
-        now,
-    )
-    .unwrap_err();
+    let err = validate_signed_trust_chain("https://anchor.example", &[tampered], &anchors, now)
+        .unwrap_err();
     assert_eq!(
         federation_error_code(&err),
         "signed_entity_statement_invalid"
@@ -426,6 +416,7 @@ fn signed_trust_chain_validates_and_rejects_tampered_statement() {
     for statement in [&mut rp, &mut intermediate, &mut anchor] {
         statement.iat = now;
         statement.exp = now + 3600;
+        statement.jwks = Some(jwks.clone());
     }
     let chain = [rp, intermediate, anchor];
     let signed_chain = chain
@@ -434,23 +425,14 @@ fn signed_trust_chain_validates_and_rejects_tampered_statement() {
         .collect::<Vec<_>>();
     let anchors = vec![TrustAnchor {
         entity_id: "https://anchor.example".to_string(),
+        jwks: Some(jwks),
         required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
         trusted_trust_mark_issuers: Vec::new(),
         allowed_redirect_hosts: vec!["rp.example".to_string()],
     }];
 
-    let issuer_keys = vec![
-        issuer_key_set("https://intermediate.example", jwks.clone()),
-        issuer_key_set("https://anchor.example", jwks),
-    ];
-    let validation = validate_signed_trust_chain_with_issuer_keys(
-        "https://rp.example",
-        &signed_chain,
-        &anchors,
-        &issuer_keys,
-        now,
-    )
-    .unwrap();
+    let validation =
+        validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now).unwrap();
 
     assert_eq!(validation.subject, "https://rp.example");
     assert_eq!(validation.trust_anchor, "https://anchor.example");
@@ -459,14 +441,8 @@ fn signed_trust_chain_validates_and_rejects_tampered_statement() {
     let mut token_parts = tampered_chain[0].split('.').collect::<Vec<_>>();
     token_parts[1] = "eyJzdWIiOiJodHRwczovL2V2aWwuZXhhbXBsZSJ9";
     tampered_chain[0] = token_parts.join(".");
-    let err = validate_signed_trust_chain_with_issuer_keys(
-        "https://rp.example",
-        &tampered_chain,
-        &anchors,
-        &issuer_keys,
-        now,
-    )
-    .unwrap_err();
+    let err = validate_signed_trust_chain("https://rp.example", &tampered_chain, &anchors, now)
+        .unwrap_err();
     assert_eq!(
         federation_error_code(&err),
         "signed_entity_statement_invalid"
@@ -474,7 +450,8 @@ fn signed_trust_chain_validates_and_rejects_tampered_statement() {
 }
 
 #[test]
-fn signed_trust_chain_verifies_each_statement_with_its_own_issuer_keys() {
+fn signed_trust_chain_verifies_each_statement_with_bound_superior_jwks() {
+    let (_leaf_signer, leaf_jwks) = es256_issuer("leaf-key");
     let (intermediate_signer, intermediate_jwks) = es256_issuer("intermediate-key");
     let (anchor_signer, anchor_jwks) = es256_issuer("anchor-key");
     let (attacker_signer, attacker_jwks) = es256_issuer("attacker-key");
@@ -486,6 +463,13 @@ fn signed_trust_chain_verifies_each_statement_with_its_own_issuer_keys() {
         statement.iat = now;
         statement.exp = now + 3600;
     }
+    // Each statement carries its SUBJECT's keys: the leaf embeds leaf keys
+    // (unused for verification within this chain), the intermediate
+    // statement embeds the intermediate keys, and the anchor self-statement
+    // embeds the anchor keys.
+    rp.jwks = Some(leaf_jwks);
+    intermediate.jwks = Some(intermediate_jwks.clone());
+    anchor.jwks = Some(anchor_jwks.clone());
     // Leaf is issued by the intermediate, both upper statements by the anchor.
     let signed_chain = vec![
         sign_entity_statement(&intermediate_signer, &rp).unwrap(),
@@ -494,99 +478,81 @@ fn signed_trust_chain_verifies_each_statement_with_its_own_issuer_keys() {
     ];
     let anchors = vec![TrustAnchor {
         entity_id: "https://anchor.example".to_string(),
+        jwks: Some(anchor_jwks.clone()),
         required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
         trusted_trust_mark_issuers: Vec::new(),
         allowed_redirect_hosts: vec!["rp.example".to_string()],
     }];
-    let issuer_keys = vec![
-        issuer_key_set("https://intermediate.example", intermediate_jwks.clone()),
-        issuer_key_set("https://anchor.example", anchor_jwks.clone()),
-    ];
 
-    let validation = validate_signed_trust_chain_with_issuer_keys(
-        "https://rp.example",
-        &signed_chain,
-        &anchors,
-        &issuer_keys,
-        now,
-    )
-    .unwrap();
+    let validation =
+        validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now).unwrap();
     assert_eq!(validation.trust_anchor, "https://anchor.example");
     assert!(validation.automatic_client_trust);
 
-    // Omitting the intermediate issuer's keys leaves its statement unverifiable.
-    let without_intermediate = vec![issuer_key_set(
-        "https://anchor.example",
-        anchor_jwks.clone(),
-    )];
-    let err = validate_signed_trust_chain_with_issuer_keys(
-        "https://rp.example",
-        &signed_chain,
-        &anchors,
-        &without_intermediate,
-        now,
-    )
-    .unwrap_err();
-    assert_eq!(
-        federation_error_code(&err),
-        "entity_statement_unverifiable_issuer"
-    );
+    // A superior statement without a `jwks` binding leaves its subordinate
+    // unverifiable: no caller-supplied keys can fill the gap.
+    let mut unbound = intermediate.clone();
+    unbound.jwks = None;
+    let unbound_chain = vec![
+        sign_entity_statement(&intermediate_signer, &rp).unwrap(),
+        sign_entity_statement(&anchor_signer, &unbound).unwrap(),
+        sign_entity_statement(&anchor_signer, &anchor).unwrap(),
+    ];
+    let err = validate_signed_trust_chain("https://rp.example", &unbound_chain, &anchors, now)
+        .unwrap_err();
+    assert_eq!(federation_error_code(&err), "entity_statement_missing_jwks");
 
-    // A signature made by a key the issuer never published fails closed.
+    // An attacker re-signs the leaf with their own key while keeping
+    // `iss` as the intermediate. The attacker key is bound nowhere — there
+    // is no caller key input anymore — so verification fails closed even
+    // though the attacker key itself is well-formed.
     let attacker_chain = vec![
         sign_entity_statement(&attacker_signer, &rp).unwrap(),
         sign_entity_statement(&anchor_signer, &intermediate).unwrap(),
         sign_entity_statement(&anchor_signer, &anchor).unwrap(),
     ];
-    let err = validate_signed_trust_chain_with_issuer_keys(
-        "https://rp.example",
-        &attacker_chain,
-        &anchors,
-        &issuer_keys,
-        now,
-    )
-    .unwrap_err();
+    let err = validate_signed_trust_chain("https://rp.example", &attacker_chain, &anchors, now)
+        .unwrap_err();
     assert_eq!(
         federation_error_code(&err),
         "signed_entity_statement_invalid"
     );
 
-    // Binding the wrong JWKS to an issuer fails the same way.
-    let wrong_jwks = vec![
-        issuer_key_set("https://intermediate.example", attacker_jwks),
-        issuer_key_set("https://anchor.example", anchor_jwks),
+    // A superior binding the WRONG keys for its subordinate fails the same way.
+    let mut wrong_binding = intermediate.clone();
+    wrong_binding.jwks = Some(attacker_jwks);
+    let wrong_chain = vec![
+        sign_entity_statement(&intermediate_signer, &rp).unwrap(),
+        sign_entity_statement(&anchor_signer, &wrong_binding).unwrap(),
+        sign_entity_statement(&anchor_signer, &anchor).unwrap(),
     ];
-    let err = validate_signed_trust_chain_with_issuer_keys(
-        "https://rp.example",
-        &signed_chain,
-        &anchors,
-        &wrong_jwks,
-        now,
-    )
-    .unwrap_err();
+    let err =
+        validate_signed_trust_chain("https://rp.example", &wrong_chain, &anchors, now).unwrap_err();
     assert_eq!(
         federation_error_code(&err),
         "signed_entity_statement_invalid"
     );
+}
 
-    // Duplicate key sets for one entity id are a caller error.
-    let duplicated = vec![
-        issuer_key_set("https://intermediate.example", intermediate_jwks),
-        issuer_key_set(
-            "https://intermediate.example",
-            serde_json::json!({ "keys": [] }),
-        ),
-        issuer_key_set("https://anchor.example", serde_json::json!({ "keys": [] })),
-    ];
-    let err = validate_signed_trust_chain_with_issuer_keys(
-        "https://rp.example",
-        &signed_chain,
-        &anchors,
-        &duplicated,
-        now,
-    )
-    .unwrap_err();
-    assert_eq!(federation_error_code(&err), "duplicate_issuer_keys");
+#[test]
+fn signed_trust_chain_rejects_anchor_without_configured_jwks() {
+    let (signer, jwks) = es256_issuer("fed-no-anchor-jwks");
+    let now = util::now_seconds();
+    let mut anchor = anchor_statement();
+    anchor.iat = now;
+    anchor.exp = now + 3600;
+    anchor.jwks = Some(jwks);
+    let token = sign_entity_statement(&signer, &anchor).unwrap();
+    let anchors = vec![TrustAnchor {
+        entity_id: "https://anchor.example".to_string(),
+        jwks: None,
+        required_trust_marks: Vec::new(),
+        trusted_trust_mark_issuers: Vec::new(),
+        allowed_redirect_hosts: Vec::new(),
+    }];
+    let err =
+        validate_signed_trust_chain("https://anchor.example", &[token], &anchors, now).unwrap_err();
+    assert_eq!(federation_error_code(&err), "trust_anchor_missing_jwks");
 }
 
 #[test]
@@ -597,24 +563,15 @@ fn signed_trust_chain_rejects_hs256_entity_statements() {
     anchor.iat = now;
     anchor.exp = now + 3600;
     let token = sign_entity_statement(&signer, &anchor).unwrap();
-    let issuer_keys = vec![issuer_key_set(
-        "https://anchor.example",
-        serde_json::json!({ "keys": [] }),
-    )];
     let anchors = vec![TrustAnchor {
         entity_id: "https://anchor.example".to_string(),
+        jwks: Some(serde_json::json!({ "keys": [] })),
         required_trust_marks: Vec::new(),
         trusted_trust_mark_issuers: Vec::new(),
         allowed_redirect_hosts: Vec::new(),
     }];
-    let err = validate_signed_trust_chain_with_issuer_keys(
-        "https://anchor.example",
-        &[token],
-        &anchors,
-        &issuer_keys,
-        now,
-    )
-    .unwrap_err();
+    let err =
+        validate_signed_trust_chain("https://anchor.example", &[token], &anchors, now).unwrap_err();
     assert_eq!(
         federation_error_code(&err),
         "signed_entity_statement_invalid"
@@ -633,6 +590,7 @@ fn trust_chain_rejects_untrusted_trust_mark_issuer() {
     let chain = vec![rp, intermediate_statement(), anchor_statement()];
     let anchors = vec![TrustAnchor {
         entity_id: "https://anchor.example".to_string(),
+        jwks: None,
         required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
         trusted_trust_mark_issuers: Vec::new(),
         allowed_redirect_hosts: vec!["rp.example".to_string()],
@@ -973,18 +931,17 @@ async fn federation_route_returns_signed_entity_statement_jwt() {
     );
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let token = std::str::from_utf8(&body).unwrap().to_string();
-    let issuer_keys = vec![issuer_key_set("https://id.example.com", route_jwks)];
     let anchors = vec![TrustAnchor {
         entity_id: "https://id.example.com".to_string(),
+        jwks: Some(route_jwks),
         required_trust_marks: Vec::new(),
         trusted_trust_mark_issuers: Vec::new(),
         allowed_redirect_hosts: Vec::new(),
     }];
-    let validation = validate_signed_trust_chain_with_issuer_keys(
+    let validation = validate_signed_trust_chain(
         "https://id.example.com",
         &[token],
         &anchors,
-        &issuer_keys,
         util::now_seconds(),
     )
     .unwrap();
@@ -992,18 +949,21 @@ async fn federation_route_returns_signed_entity_statement_jwt() {
 }
 
 fn signed_trust_chain_validation_request_body(now: u64) -> serde_json::Value {
-    // One test key signs every statement here; the leaf issuer and the anchor
-    // each get a key-set entry pointing at that key's JWKS.
+    // One test key signs every statement here; every statement embeds that
+    // key's JWKS as its subject keys and the anchor config binds the same JWKS.
     let (signer, jwks) = es256_issuer("fed-validation-route");
     let mut rp = rp_statement();
     rp.iat = now - 10;
     rp.exp = now + 1000;
+    rp.jwks = Some(jwks.clone());
     let mut intermediate = intermediate_statement();
     intermediate.iat = now - 10;
     intermediate.exp = now + 1000;
+    intermediate.jwks = Some(jwks.clone());
     let mut anchor = anchor_statement();
     anchor.iat = now - 10;
     anchor.exp = now + 1000;
+    anchor.jwks = Some(jwks.clone());
     let signed_chain = vec![rp, intermediate, anchor]
         .into_iter()
         .map(|statement| sign_entity_statement(&signer, &statement).unwrap())
@@ -1013,14 +973,11 @@ fn signed_trust_chain_validation_request_body(now: u64) -> serde_json::Value {
         "signed_trust_chain": signed_chain,
         "trust_anchors": [{
             "entity_id": "https://anchor.example",
+            "jwks": jwks,
             "required_trust_marks": ["https://trust.example/marks/verified"],
             "trusted_trust_mark_issuers": [],
             "allowed_redirect_hosts": ["rp.example"]
         }],
-        "issuer_keys": [
-            { "entity_id": "https://intermediate.example", "jwks": jwks },
-            { "entity_id": "https://anchor.example", "jwks": jwks },
-        ],
         "now_epoch_seconds": now,
         "actor": "federation-admin",
         "reason": "test federation onboarding"

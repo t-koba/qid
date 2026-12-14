@@ -27,6 +27,9 @@ pub use routes::{
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrustAnchor {
     pub entity_id: String,
+    /// Explicit trust basis verifying the anchor's self-issued statement.
+    #[serde(default)]
+    pub jwks: Option<serde_json::Value>,
     #[serde(default)]
     pub required_trust_marks: Vec<String>,
     #[serde(default)]
@@ -79,17 +82,6 @@ pub struct EntityStatement {
     pub jwks: Option<serde_json::Value>,
 }
 
-/// Caller-supplied superior key set for one issuer.
-///
-/// Trust-chain validation verifies every entity statement with the JWKS
-/// published by its issuer (`iss`); each entry binds one issuer entity id
-/// to the JWKS the caller fetched from that issuer's superior authority.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct IssuerKeySet {
-    pub entity_id: String,
-    pub jwks: serde_json::Value,
-}
-
 pub fn sign_entity_statement(
     signer: &dyn qid_core::jwt::Signer,
     statement: &EntityStatement,
@@ -100,66 +92,145 @@ pub fn sign_entity_statement(
 }
 
 /// Validate a signed trust chain, verifying every entity statement with the
-/// JWKS supplied for its issuer.
+/// keys its superior bound in a signed statement.
 ///
-/// Each token is routed to its issuer's key set by its unverified `iss`
-/// claim (routing only, never trusted) and then verified under the same
-/// asymmetric-JWKS rules as inbound broker tokens: only RS256/RS384/RS512,
-/// ES256/ES384 and EdDSA are accepted, HMAC algorithms are rejected
-/// fail-closed, `kid` is required in the header and matched against the
-/// issuer's JWKS, the JWKS must contain a `keys` array, and a `typ` header
-/// is rejected unless it is `entity-statement+jwt`. `jsonwebtoken`'s own
-/// `exp`/`aud` enforcement stays disabled because [`validate_trust_chain`]
-/// applies the `iat`/`exp` window against the injected `now_epoch_seconds`.
-pub fn validate_signed_trust_chain_with_issuer_keys(
+/// Trust flows top-down from the configured [`TrustAnchor`]: the anchor's
+/// `jwks` is the explicit trust basis verifying the anchor's self-issued
+/// statement, and each verified superior statement's `jwks` claim carries
+/// the keys used to verify the statement issued by that subordinate. No
+/// caller-supplied issuer keys are consulted, so an unbound key can never
+/// substitute for a superior's binding.
+///
+/// Each token is first strict-decoded unverified (routing only, never
+/// trusted) and then verified under the same asymmetric-JWKS rules as
+/// inbound broker tokens: only RS256/RS384/RS512, ES256/ES384 and EdDSA
+/// are accepted, HMAC algorithms are rejected fail-closed, `kid` is
+/// required in the header and matched against the superior-bound JWKS, the
+/// JWKS must contain a `keys` array, and a `typ` header is rejected unless
+/// it is `entity-statement+jwt`. `jsonwebtoken`'s own `exp`/`aud`
+/// enforcement stays disabled because [`validate_trust_chain`] applies the
+/// `iat`/`exp` window against the injected `now_epoch_seconds`.
+pub fn validate_signed_trust_chain(
     subject: &str,
     signed_chain: &[String],
     anchors: &[TrustAnchor],
-    issuer_keys: &[IssuerKeySet],
     now_epoch_seconds: u64,
 ) -> Result<TrustChainValidation, QidError> {
-    let mut seen_issuers = HashSet::new();
-    for entry in issuer_keys {
-        if !seen_issuers.insert(entry.entity_id.as_str()) {
-            return Err(error(
-                "duplicate_issuer_keys",
-                "Duplicate issuer key set for the same entity id",
-            ));
-        }
+    if signed_chain.is_empty() {
+        return Err(error("empty_trust_chain", "Trust chain is empty"));
     }
-    let chain = signed_chain
+    // Strict-decode every token unverified first; signature and decode
+    // failures below are wrapped as `signed_entity_statement_invalid`
+    // while trust-anchor, link and JWKS-binding errors pass through.
+    let unverified = signed_chain
         .iter()
         .map(|token| {
-            verify_entity_statement_with_issuer_keys(token, issuer_keys).map_err(|err| {
-                let code = federation_error_code(&err);
-                if matches!(
-                    code,
-                    "duplicate_issuer_keys" | "entity_statement_unverifiable_issuer"
-                ) {
-                    return err;
-                }
-                error(
-                    "signed_entity_statement_invalid",
-                    &format!(
-                        "Signed entity statement is invalid: {}",
-                        federation_error_description(&err)
-                    ),
-                )
-            })
+            decode_unverified(token)
+                .map(|decoded| decoded.3)
+                .map_err(wrap_signed_error)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    validate_trust_chain(subject, &chain, anchors, now_epoch_seconds)
+    let Some(root) = unverified.last() else {
+        return Err(error("empty_trust_chain", "Trust chain is empty"));
+    };
+    let Some(anchor) = anchors.iter().find(|anchor| anchor.entity_id == root.sub) else {
+        return Err(error(
+            "unknown_trust_anchor",
+            "Trust chain does not terminate at a configured trust anchor",
+        ));
+    };
+    if root.iss != root.sub {
+        return Err(error(
+            "trust_anchor_not_self_issued",
+            "Trust anchor entity statement must be self-issued",
+        ));
+    }
+    let Some(anchor_jwks) = anchor.jwks.as_ref() else {
+        return Err(error(
+            "trust_anchor_missing_jwks",
+            &format!(
+                "Trust anchor {:?} has no configured JWKS to verify its statement",
+                anchor.entity_id
+            ),
+        ));
+    };
+    // Verify top-down from the anchor: the loop invariant is that
+    // `verified` holds the verified parent chain in root-first order.
+    let root_index = unverified.len() - 1;
+    let mut verified = Vec::with_capacity(unverified.len());
+    verified
+        .push(verify_with_jwks(&signed_chain[root_index], anchor_jwks).map_err(wrap_signed_error)?);
+    for index in (0..root_index).rev() {
+        let parent = verified[verified.len() - 1].clone();
+        let child = &unverified[index];
+        if child.iss != parent.sub {
+            return Err(error(
+                "broken_issuer_link",
+                "Entity statement issuer must match the next authority subject",
+            ));
+        }
+        let Some(parent_jwks) = parent.jwks.as_ref() else {
+            return Err(error(
+                "entity_statement_missing_jwks",
+                &format!(
+                    "Entity statement for {:?} carries no JWKS to verify its subordinate",
+                    parent.sub
+                ),
+            ));
+        };
+        verified
+            .push(verify_with_jwks(&signed_chain[index], parent_jwks).map_err(wrap_signed_error)?);
+    }
+    verified.reverse();
+    validate_trust_chain(subject, &verified, anchors, now_epoch_seconds)
 }
 
-fn verify_entity_statement_with_issuer_keys(
+/// Wrap signature and decode failures as `signed_entity_statement_invalid`,
+/// keeping the inner policy reason in the description. Structural
+/// trust-anchor, issuer-link and JWKS-binding errors pass through
+/// unwrapped so callers can distinguish them.
+fn wrap_signed_error(error: QidError) -> QidError {
+    let code = federation_error_code(&error);
+    if matches!(
+        code,
+        "empty_trust_chain"
+            | "unknown_trust_anchor"
+            | "trust_anchor_not_self_issued"
+            | "broken_issuer_link"
+            | "trust_anchor_missing_jwks"
+            | "entity_statement_missing_jwks"
+    ) {
+        return error;
+    }
+    crate::coded_error(
+        "signed_entity_statement_invalid",
+        format!(
+            "Signed entity statement is invalid: {}",
+            federation_error_description(&error)
+        ),
+    )
+}
+
+/// Strict-decode a token without verifying its signature.
+///
+/// Returns the JOSE `alg`, `typ`, `kid` and claims. Unverified output is
+/// routing data only, never trusted.
+fn decode_unverified(
     token: &str,
-    issuer_keys: &[IssuerKeySet],
-) -> Result<EntityStatement, QidError> {
-    use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
+) -> Result<
+    (
+        jsonwebtoken::Algorithm,
+        Option<String>,
+        Option<String>,
+        EntityStatement,
+    ),
+    QidError,
+> {
+    use jsonwebtoken::decode_header;
 
     qid_core::jwt::check_jwt_header(token)
         .map_err(|err| jwt_error("entity_statement_header_decode_failed", format!("{err}")))?;
-    // Decode the payload unverified ONLY to route to the issuer's key set.
+    // Decode the payload unverified ONLY for routing and link checks.
     // Strict parsing rejects duplicate members before any decoder can
     // select one of two competing values for the same claim.
     let payload_part = token.split('.').nth(1).unwrap_or_default();
@@ -168,18 +239,32 @@ fn verify_entity_statement_with_issuer_keys(
     let header = decode_header(token)
         .map_err(|err| jwt_error("entity_statement_header_decode_failed", format!("{err}")))?;
 
-    if header
-        .typ
+    let statement = entity_statement_from_verified_json(&routing_claims)?;
+    Ok((header.alg, header.typ, header.kid, statement))
+}
+
+/// Verify one token against a superior-bound JWKS.
+///
+/// Keeps the broker verification rules: a `typ` header is rejected unless
+/// it is `entity-statement+jwt`, HMAC algorithms are rejected fail-closed,
+/// `kid` is required in the header and matched against the JWKS, the JWKS
+/// must contain a `keys` array, and `jsonwebtoken`'s own `exp`/`nbf`/`aud`
+/// enforcement stays disabled because [`validate_trust_chain`] applies the
+/// `iat`/`exp` window against the injected clock.
+fn verify_with_jwks(token: &str, jwks: &serde_json::Value) -> Result<EntityStatement, QidError> {
+    use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
+
+    let (alg, typ, kid, _) = decode_unverified(token)?;
+    if typ
         .as_deref()
         .is_some_and(|typ| typ != "entity-statement+jwt")
     {
         return Err(jwt_error(
             "entity_statement_unexpected_typ",
-            format!("Unexpected entity statement typ {:?}", header.typ),
+            format!("Unexpected entity statement typ {typ:?}"),
         ));
     }
 
-    let alg = header.alg;
     // RFC 8725 section 3.1: pin verification to asymmetric JWKS algs so a
     // crafted header can never reroute verification to an HMAC secret.
     if matches!(alg, Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512) {
@@ -189,20 +274,6 @@ fn verify_entity_statement_with_issuer_keys(
         ));
     }
 
-    let issuer = routing_claims
-        .get("iss")
-        .and_then(|value| value.as_str())
-        .ok_or_else(|| jwt_error("entity_statement_missing_iss", "missing iss"))?;
-    let issuer_set = issuer_keys
-        .iter()
-        .find(|entry| entry.entity_id == issuer)
-        .ok_or_else(|| {
-            jwt_error(
-                "entity_statement_unverifiable_issuer",
-                format!("No issuer keys supplied for {issuer:?}"),
-            )
-        })?;
-
     let key: DecodingKey = match alg {
         Algorithm::RS256
         | Algorithm::RS384
@@ -210,17 +281,16 @@ fn verify_entity_statement_with_issuer_keys(
         | Algorithm::ES256
         | Algorithm::ES384
         | Algorithm::EdDSA => {
-            let kid = header.kid.as_deref().ok_or_else(|| {
+            let kid = kid.as_deref().ok_or_else(|| {
                 jwt_error(
                     "missing_kid",
                     "Asymmetric algorithm requires kid in JWT header",
                 )
             })?;
-            // Parse the issuer JWKS tolerantly per RFC 7517 robustness:
+            // Parse the superior-bound JWKS tolerantly per RFC 7517 robustness:
             // undecodable entries are skipped instead of aborting the whole
             // set, while unknown `kid` values still fail closed.
-            let keys_value = issuer_set
-                .jwks
+            let keys_value = jwks
                 .get("keys")
                 .and_then(|value| value.as_array())
                 .ok_or_else(|| {

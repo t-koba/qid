@@ -65,6 +65,13 @@ Registered redirect URIs are validated: no wildcards, fragments or userinfo, HTT
 
 ## OAuth
 
+At token redemption, a supplied `redirect_uri` must exactly match the code's
+registered value. By default it remains required; the realm configuration
+`protocols.oauth.oauth2_1_code_redemption_client_ids` opts selected client IDs
+into the OAuth 2.1 draft shape that omits it. Omission is accepted only for a
+selected client and an S256-PKCE-bound code; PKCE alone does not identify a
+client version. See [OAuth client configuration](configuration.md#oauth-21-code-redemption).
+
 For [configured CIMD draft 03 trust](configuration.md#oauth-client-id-metadata-document-policy)
 (exact clients or a realm boundary),
 send a direct authorization request with the admitted document URL as `client_id`,
@@ -74,8 +81,9 @@ send a direct authorization request with the admitted document URL as `client_id
 rules still apply. Discovery failures do not redirect.
 
 Redeem with `grant_type=authorization_code`, `client_id`, `code` and
-`code_verifier` (public authentication method `none`); `redirect_uri` may be
-repeated exactly or omitted for these PKCE-bound codes.
+`code_verifier` (public authentication method `none`); include the same
+`redirect_uri` unless this client ID is explicitly selected in
+`oauth2_1_code_redemption_client_ids`, in which case it may be omitted.
 Omit `audience` and `authorization_details`. The code binds the target and
 permissions: omit `resource` and `scope` or repeat their exact values. qid fetches the document again and checks
 the current redirect and policy before spending the code. Transient discovery

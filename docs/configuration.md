@@ -863,6 +863,18 @@ they cannot be configured as required. `returned` is `default` unless otherwise
 set to `always`, `never`, or `request`. `writeOnly` attributes must use `never`,
 which is their default. See the [SCIM API](http-api.md#scim) for wire behavior.
 
+### OAuth 2.1 code redemption
+
+`realms[].protocols.oauth.oauth2_1_code_redemption_client_ids` defaults to an
+empty list. Add exact client IDs here only for clients configured to use the
+OAuth 2.1 draft authorization-code redemption shape, which omits
+`redirect_uri` at the token endpoint. A supplied value must still exactly
+match the authorization code's registered URI. Omission is accepted only for
+these selected clients and only for codes bound to an S256 PKCE challenge; all
+other clients continue to require `redirect_uri`, even when they use PKCE.
+This is an operator-selected client policy, not a request parameter or a claim
+of OAuth 2.1 conformance; the version remains a draft.
+
 ### OAuth Client ID Metadata Document policy
 
 `realms[].protocols.oauth.cimd_clients` defaults to `[]`, and

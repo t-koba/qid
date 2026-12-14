@@ -245,6 +245,11 @@ pub struct OAuthProtocolConfig {
     pub cimd_clients: Vec<CimdClientConfig>,
     #[serde(default)]
     pub cimd_boundary: Option<CimdBoundaryConfig>,
+    /// Client IDs configured to use the OAuth 2.1 draft authorization-code
+    /// redemption shape (omitting `redirect_uri` at the token endpoint).
+    /// Empty by default: other clients continue to follow RFC 6749.
+    #[serde(default)]
+    pub oauth2_1_code_redemption_client_ids: Vec<String>,
     /// When true, authorization endpoint requires pushed authorization requests (PAR).
     /// Per FAPI 2.0 Security Profile §5.2.2.
     #[serde(default)]
@@ -271,6 +276,7 @@ impl Default for OAuthProtocolConfig {
             authzen_resource_types: BTreeMap::new(),
             cimd_clients: Vec::new(),
             cimd_boundary: None,
+            oauth2_1_code_redemption_client_ids: Vec::new(),
             require_pushed_authorization_requests: false,
         }
     }

@@ -48,13 +48,33 @@ pub(super) async fn redeem_code<R: Repository>(
             message: "invalid code".to_string(),
         })?;
 
-    // A supplied redirect_uri must equal the code's. Omitting it is the
-    // OAuth 2.1 redemption shape (draft-ietf-oauth-v2-1 §4.1.3/§10.2):
-    // accepted only for PKCE-bound codes, whose verifier is enforced
-    // below; non-PKCE codes keep the RFC 6749 requirement.
+    // A supplied redirect_uri must equal the code's. Omitting it is
+    // the OAuth 2.1 draft redemption shape (draft-ietf-oauth-v2-1
+    // section 4.1.3/10.2), accepted only for clients the operator
+    // configured for it; PKCE alone cannot distinguish draft clients
+    // from RFC 6749 clients, so every other client's codes keep the RFC
+    // 6749 requirement. Draft-style omission also requires the code's
+    // S256 challenge, as OAuth 2.1 requires PKCE.
+    let oauth2_1_client = state
+        .config
+        .realms
+        .iter()
+        .find(|realm| realm.id == auth_code.realm_id)
+        .is_some_and(|realm| {
+            realm
+                .protocols
+                .oauth
+                .oauth2_1_code_redemption_client_ids
+                .iter()
+                .any(|id| id == &client.client_id)
+        });
     let redirect_uri_matches = match redirect_uri {
         Some(supplied) => supplied == auth_code.redirect_uri,
-        None => auth_code.code_challenge.is_some(),
+        None => {
+            oauth2_1_client
+                && auth_code.code_challenge.is_some()
+                && auth_code.code_challenge_method.as_deref() == Some("S256")
+        }
     };
     if code.starts_with(crate::client_metadata::CODE_PREFIX) != cimd
         || auth_code.used

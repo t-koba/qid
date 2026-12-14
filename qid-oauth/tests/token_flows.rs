@@ -3133,7 +3133,12 @@ async fn refresh_keeps_implicit_client_audience_after_unrelated_server_registrat
 async fn pkce_code_redeems_without_redirect_uri_and_wrong_one_still_fails() {
     // OAuth 2.1 draft redemption omits redirect_uri and relies on the
     // PKCE verifier; a supplied value must still match exactly.
-    let (app, token_path, state) = setup_with_oauth(|_oauth| {}).await;
+    let (app, token_path, state) = setup_with_oauth(|oauth| {
+        oauth
+            .oauth2_1_code_redemption_client_ids
+            .push("test-client".to_string());
+    })
+    .await;
     let code = "omit-redirect-code-1";
     let verifier = "e1f2a3b4c5d60718293a4b5c6d7e8f9012345678abc";
     create_user_with_code(
@@ -3174,6 +3179,48 @@ async fn pkce_code_redeems_without_redirect_uri_and_wrong_one_still_fails() {
     assert_eq!(body["error"], "invalid_grant");
     // Omitted redirect_uri with the PKCE verifier: redeemed.
     let response = app.clone().oneshot(redeem("")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn ordinary_pkce_client_still_requires_redirect_uri() {
+    let (app, token_path, state) = setup_with_oauth(|_oauth| {}).await;
+    let code = "ordinary-pkce-redirect-code";
+    let verifier = "e1f2a3b4c5d60718293a4b5c6d7e8f9012345678abc";
+    create_user_with_code(
+        &state,
+        "ordinary-pkce-redirect-user",
+        code,
+        verifier,
+        vec!["read".to_string()],
+        Some(1234),
+        None,
+        vec!["pwd".to_string()],
+        Vec::new(),
+    )
+    .await;
+    let redeem = |include_redirect: bool| {
+        let redirect = if include_redirect {
+            "&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback"
+        } else {
+            ""
+        };
+        Request::builder()
+            .method(Method::POST)
+            .uri(&token_path)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "grant_type=authorization_code&code={}&client_id=test-client&code_verifier={}{}",
+                urlencoding::encode(code),
+                urlencoding::encode(verifier),
+                redirect,
+            )))
+            .unwrap()
+    };
+    let response = app.clone().oneshot(redeem(false)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(response).await["error"], "invalid_grant");
+    let response = app.clone().oneshot(redeem(true)).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 }
 

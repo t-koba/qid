@@ -1660,6 +1660,16 @@ fn cimd_config() -> QidConfig {
 #[test]
 fn cimd_exact_lookup_and_request_limits() {
     assert!(OAuthProtocolConfig::default().cimd_clients.is_empty());
+    assert!(
+        OAuthProtocolConfig::default()
+            .oauth2_1_code_redemption_client_ids
+            .is_empty()
+    );
+    let parsed: OAuthProtocolConfig = serde_json::from_value(serde_json::json!({
+        "oauth2_1_code_redemption_client_ids": ["draft-client"]
+    }))
+    .unwrap();
+    assert_eq!(parsed.oauth2_1_code_redemption_client_ids, ["draft-client"]);
     let config = cimd_config();
     config.validate().unwrap();
     let oauth = &config.realms[0].protocols.oauth;

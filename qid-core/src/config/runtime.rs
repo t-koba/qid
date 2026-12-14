@@ -890,6 +890,16 @@ impl Default for ServerPaths {
     }
 }
 
+/// Axum 0.7 treats `:` (path params) and `*` (wildcards) as router syntax
+/// anywhere in a route pattern, so a literally-mounted `server.paths` value
+/// containing either would mount a parameter/wildcard route instead of the
+/// intended fixed path. Shared by [`ServerPaths::validate`], which rejects
+/// such values before any router construction, regardless of collision
+/// outcome.
+fn contains_router_metacharacters(value: &str) -> bool {
+    value.contains(':') || value.contains('*')
+}
+
 /// Identifier path for Authorization API 1.0 §9.2 discovery routing: the
 /// path component of the configured PDP identifier
 /// (`server.public_base_url`). A root identifier yields `""`;
@@ -1030,6 +1040,91 @@ impl ServerPaths {
                     message: format!("server.paths contains duplicate value: {p}"),
                 });
             }
+        }
+        // Axum 0.7 treats `:` and `*` as router syntax anywhere in a route
+        // pattern, so a literally-mounted path containing either would mount
+        // a parameter/wildcard route instead of the intended fixed path
+        // (the seq915 defect class). The fields below are contractually
+        // literal: each is mounted as-is with `.route(&paths.<name>, ..)`
+        // and its handler (or CSRF/URL-building use) treats the value as a
+        // fixed string, while no default, test, or example config gives any
+        // of them an intentional `:param` use. Intentional-pattern fields
+        // (`assertion`, `auth_password`, `auth_email_magic_link_*`,
+        // `auth_session_*`, `auth_webauthn_*`, `capport_details`,
+        // `dynamic_client_registration_management`) are excluded here and
+        // keep their own per-field rules. Reject before any collision check,
+        // regardless of collision outcome; derivation and collision logic
+        // below are unchanged for accepted inputs.
+        let literal_paths: Vec<(&str, &str)> = vec![
+            ("health", self.health.as_str()),
+            ("ready", self.ready.as_str()),
+            ("jwks", self.jwks.as_str()),
+            (
+                "well_known_openid_configuration",
+                self.well_known_openid_configuration.as_str(),
+            ),
+            (
+                "well_known_oauth_authorization_server",
+                self.well_known_oauth_authorization_server.as_str(),
+            ),
+            (
+                "well_known_oauth_protected_resource",
+                self.well_known_oauth_protected_resource.as_str(),
+            ),
+            ("authorize", self.authorize.as_str()),
+            ("par", self.par.as_str()),
+            ("device_authorization", self.device_authorization.as_str()),
+            ("device_verification", self.device_verification.as_str()),
+            (
+                "backchannel_authentication",
+                self.backchannel_authentication.as_str(),
+            ),
+            (
+                "dynamic_client_registration",
+                self.dynamic_client_registration.as_str(),
+            ),
+            ("userinfo", self.userinfo.as_str()),
+            ("token", self.token.as_str()),
+            ("introspect", self.introspect.as_str()),
+            ("revoke", self.revoke.as_str()),
+            ("pep_decision", self.pep_decision.as_str()),
+            ("authzen_evaluation", self.authzen_evaluation.as_str()),
+            ("authzen_evaluations", self.authzen_evaluations.as_str()),
+            (
+                "authzen_search_subject",
+                self.authzen_search_subject.as_str(),
+            ),
+            (
+                "authzen_search_resource",
+                self.authzen_search_resource.as_str(),
+            ),
+            ("authzen_search_action", self.authzen_search_action.as_str()),
+            ("logout", self.logout.as_str()),
+            ("backchannel_logout", self.backchannel_logout.as_str()),
+            ("frontchannel_logout", self.frontchannel_logout.as_str()),
+        ];
+        for (name, value) in &literal_paths {
+            if contains_router_metacharacters(value) {
+                return Err(QidError::Config {
+                    message: format!(
+                        "server.paths.{name} '{value}' must not contain ':' or '*' (route would be interpreted as a router pattern)"
+                    ),
+                });
+            }
+        }
+        // The discovery base is literal by contract: it is concatenated with
+        // the identifier path and mounted by `pep_decision_routes`, so a `:`
+        // or `*` anywhere in the trimmed base would silently become Axum
+        // param/wildcard syntax. Reject it here like the identifier path.
+        if contains_router_metacharacters(
+            self.well_known_authzen_configuration.trim_end_matches('/'),
+        ) {
+            return Err(QidError::Config {
+                message: format!(
+                    "server.paths.well_known_authzen_configuration '{}' must not contain ':' or '*' (AuthZEN discovery route would be interpreted as a router pattern)",
+                    self.well_known_authzen_configuration.trim_end_matches('/'),
+                ),
+            });
         }
         // pep_decision_routes registers the trimmed well-known authzen
         // configuration plus the PDP identifier path as exact GET routes

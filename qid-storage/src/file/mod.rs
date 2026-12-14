@@ -436,10 +436,8 @@ fn validate_store_path_not_in_stage_namespace(path: &std::path::Path) -> QidResu
 /// Versioned ownership marker content for `<store>.stage/owner`.
 ///
 /// The magic prefix distinguishes markers written by this protocol from any
-/// predecessor data: before the marker existed neither the stage directory
-/// name nor a bare-basename `owner` file was reserved, so a bare basename
-/// alone never attributes `current.tmp`. The writer and recovery attribution
-/// share this helper so they cannot drift.
+/// predecessor data. The writer and recovery attribution share this helper
+/// so they cannot drift.
 fn stage_owner_marker_content(expected_owner: &std::ffi::OsStr) -> String {
     format!(
         "qid-file-store-stage-owner:v1\n{}\n",
@@ -448,105 +446,118 @@ fn stage_owner_marker_content(expected_owner: &std::ffi::OsStr) -> String {
 }
 
 /// Content written by the previous protocol: the bare store main-file
-/// basename with no magic prefix. A marker with exactly this content
-/// predates the stage-namespace reservation and never attributes
-/// `current.tmp` at recovery (see `recover_owned_stage`); only the writer
-/// replaces it with the versioned marker, and only before staging its own
-/// `current.tmp`.
+/// basename with no magic prefix.
+///
+/// Before the stage-namespace reservation neither the stage directory name
+/// nor a bare-basename `owner` file was reserved, so a pre-existing regular
+/// `owner` whose content happens to equal the basename may be user data, not
+/// proof this writer staged `current.tmp`. An exact legacy `owner` alone
+/// therefore never attributes `current.tmp` at recovery (see
+/// `recover_owned_stage` / `stage_tmp_is_attributable`); only the writer
+/// migrates it to the versioned sidecar authorization, and only before
+/// staging its own `current.tmp`. Exact-byte equality remains the rule for
+/// recognizing legacy bytes when the sidecar is present. No trim, lossy
+/// decode or normalization; padded or lookalike bytes never match.
 fn stage_owner_marker_legacy_content(expected_owner: &std::ffi::OsStr) -> String {
     expected_owner.to_string_lossy().into_owned()
 }
 
-/// Exact-byte marker equality shared by recovery attribution and legacy
-/// promotion: a file is attributable (or legacy) iff its bytes are exactly
-/// the expected marker bytes. No lossy UTF-8 decode, no trim, no
-/// normalization; padded, lookalike or non-UTF8 bytes never match.
+/// Exact-byte marker equality shared by recovery attribution and the save
+/// gate. No lossy UTF-8 decode, no trim, no normalization; padded,
+/// lookalike or non-UTF8 bytes never match.
 fn owner_marker_bytes_match(actual: &[u8], expected: &[u8]) -> bool {
     actual == expected
 }
 
-/// Number of fixed upgrade slots for the one-time legacy-to-versioned
-/// `owner` marker upgrade. A small fixed set (not an unbounded sequence
-/// and not a single name): probing known names only, never enumerating the
-/// stage directory.
-const STAGE_OWNER_UPGRADE_SLOT_COUNT: u32 = 8;
+/// Fixed reserved sidecar directory name inside each per-store stage dir.
+///
+/// The entry `<store>.stage/qid-stage-owner-v1` identifies this protocol via
+/// its fixed reserved name under that store-specific stage dir; it carries
+/// no content file. Directory creation (`create_dir`) is one atomic
+/// publication and cannot leave a partial marker, nor overwrite a foreign
+/// entry. The sidecar is persistent authorization metadata referenced by
+/// recovery while the stage dir exists: it is not a temporary file, has no
+/// per-save scan, and is never rewritten, deleted or enumerated.
+const STAGE_OWNER_SIDECAR_NAME: &str = "qid-stage-owner-v1";
 
-/// Fixed upgrade slot name for the legacy-to-versioned `owner` marker
-/// upgrade. Slot `slot` in `0..STAGE_OWNER_UPGRADE_SLOT_COUNT` maps to
-/// `owner.upgrade-slot-{slot}.tmp`. These names are this protocol's own
-/// namespace inside the stage directory.
-fn stage_owner_upgrade_slot_name(slot: u32) -> String {
-    format!("owner.upgrade-slot-{slot}.tmp")
+/// Reserved sidecar directory path for a stage dir.
+fn stage_owner_sidecar_path(stage_dir: &std::path::Path) -> std::path::PathBuf {
+    stage_dir.join(STAGE_OWNER_SIDECAR_NAME)
 }
 
-/// Establish the `owner` marker for this write before `current.tmp` is
+/// Ambiguous-owner refusal context shared by the save gate and recovery:
+/// names the exact stage artifact and tells the operator to move it aside.
+fn ambiguous_stage_owner_message(stage_dir: &std::path::Path) -> String {
+    format!(
+        "ambiguous store stage file '{}': ownership cannot be proven (missing or mismatched stage owner marker); move it aside (or remove it after confirming it is not a needed store) and retry",
+        stage_dir.join("current.tmp").display()
+    )
+}
+
+/// Establish owner authorization for this write before `current.tmp` is
 /// staged. The caller holds the store save lock with the stage directory
 /// already verified to be a real directory.
 ///
-/// - Marker absent: create it with the versioned content.
+/// - Marker absent: create it with the versioned content (`create_new` /
+///   write / sync; remove the new file if the write fails).
+/// - Marker present as a regular file whose bytes are exactly the versioned
+///   content: leave untouched and permit the save.
 /// - Marker present as a regular file whose bytes are exactly the legacy
-///   bare basename: upgrade it to the versioned content via one of the
-///   fixed slot temp files in the same stage directory renamed over
-///   `owner` (exclusive create for a free slot, rename-promotion for a
-///   byte-exact slot), so a crash can leave the old marker plus slot
-///   residue but never an empty or partial marker alongside a later
-///   `current.tmp`.
-/// - Marker present with this store's versioned content: leave untouched.
-///   Steady-state saves do no temp work and no directory enumeration.
-/// - Marker present with any other content (foreign, versioned for another
-///   store, garbage) or unreadable: leave untouched; the save proceeds and
-///   recovery still refuses unattributable residue by design.
-/// - Marker is a symlink, directory or other non-regular entry: never
-///   overwrite; leave untouched. Regular-file status is rechecked
-///   immediately before the upgrade so a swapped-in symlink or directory is
-///   not replaced (residual swap races are accepted as documented at the
-///   recovery call sites).
+///   bare basename: migrate once by atomically creating the reserved sidecar
+///   directory `qid-stage-owner-v1` with `create_dir` (no temp files, no
+///   rewrite/delete of `owner`). Success proceeds; `AlreadyExists` proceeds
+///   only if the sidecar path is a real directory (`symlink_metadata`, never
+///   followed). If the sidecar is already a real directory, proceed with no
+///   work. A non-directory collision blocks legacy migration. Any
+///   unreadable/missing-underfoot legacy marker, or any foreign/padded owner
+///   bytes (even when the sidecar directory exists, so conflicting owner
+///   data is never ignored) fails closed with an `InvalidData` ambiguous-owner
+///   error without overwriting anything and without staging `current.tmp`.
+///   An exact versioned `owner` independently authorizes recovery and is not
+///   blocked by an unrelated sidecar-path collision.
+/// - A real sidecar directory alone authorizes a save when the `owner` file
+///   is absent (supports owner-file removal): recovery accepts the sidecar
+///   alone, so the save gate does too. But when an `owner` entry is present,
+///   its bytes must still be exactly versioned or exactly legacy; a present
+///   foreign/non-regular/unreadable `owner` fails closed even if the sidecar
+///   directory exists.
+/// - A collision at the reserved sidecar path with a non-directory blocks
+///   legacy migration, but does not override an exact versioned `owner`.
 ///
-/// Slot ownership: the store save lock does not establish ownership of a
-/// pre-existing file at any slot name. The stage directory predates the
-/// slot name reservation, so an unrelated regular file (or a hard link to
-/// live bytes elsewhere) may already occupy a slot, and overwriting it
-/// would destroy bytes this store never wrote. No pre-existing file is
-/// ever truncated, rewritten, unlinked, or written through here; the only
-/// reuse is rename-promotion of a byte-exact marker file over `owner`.
-/// Each slot is probed in order with an exclusive `create_new`: a free
-/// slot is written with the versioned bytes, synced, and renamed over
-/// `owner`. An `AlreadyExists` slot is classified without modification via
-/// `symlink_metadata`: symlinks, directories and other non-regular entries
-/// are never followed or touched and move the probe to the next slot.
-/// Regular files with more than one hard link (unix `nlink() > 1`; no
-/// equivalent `nlink` API exists in `std` on non-unix, so that guard is
-/// `cfg(unix)`-gated) are shared and never touched. Remaining regular
-/// files are bounded-read (at most one byte past the versioned marker; a
-/// metadata length above the marker length already proves foreign, as
-/// elsewhere in this file) and promoted only when the bytes are exactly
-/// the versioned marker (a complete crashed attempt renamed over `owner`
-/// with no rewrite); anything else (empty, strict prefix, garbage,
-/// padded, longer, unreadable) is unproven and left byte-identical while
-/// the probe moves to the next slot. A mid-write crash of this protocol
-/// leaves a partial at one slot, but the next save simply uses the next
-/// free slot, so the upgrade still completes; residue stays bounded by the
-/// slot count. When every slot holds an unproven file the upgrade is
-/// skipped honestly (the legacy marker stays and the save proceeds, still
-/// returning `Ok` while the caller stages `current.tmp` regardless):
-/// residue is then aggregate-bounded by the slot count, removing any one
-/// slot file unwedges that slot, and every other crash position recovers
-/// automatically via the next free slot. No directory enumeration happens
-/// anywhere here: only the fixed slot names are probed. Old-protocol
-/// numbered temps (`owner.upgrade-<pid>-<attempt>.tmp`) and any other
-/// foreign files are never deleted, rewritten, or enumerated for deletion
-/// here: they are preserved predecessor residue, not this protocol's
-/// file.
+/// Marker-dir publication via `mkdir` is atomic: a crash cannot leave an
+/// empty/partial file marker, and `create_dir` cannot overwrite a foreign
+/// entry. The new protocol creates no temp marker files, so it has no
+/// failed-attempt debris and no cap slots. Any `current.tmp` staged by this
+/// writer is preceded by a sidecar dir or a versioned `owner`. The
+/// sidecar is long-lived authorization metadata for the stage-dir lifecycle,
+/// not per-save temporary state.
+///
+/// No temp files, no slot probing, no directory enumeration. Predecessor
+/// slot/numbered temps (`owner.upgrade-slot-N.tmp`,
+/// `owner.upgrade-<pid>-<attempt>.tmp`) and any other foreign files are
+/// unowned predecessor data: never deleted, rewritten, enumerated for
+/// deletion, or otherwise touched here.
 fn establish_stage_owner_marker(
     stage_dir: &std::path::Path,
     owner_path: &std::path::Path,
     expected_owner: &std::ffi::OsStr,
 ) -> std::io::Result<()> {
     use std::io::Write as _;
+    let sidecar_path = stage_owner_sidecar_path(stage_dir);
+    // Reserved sidecar state without following symlinks. A real directory
+    // can authorize legacy migration or stand alone if `owner` was removed;
+    // other occupants matter only if the legacy marker needs migration. An
+    // exact versioned owner remains sufficient on its own.
+    let sidecar_dir = matches!(
+        std::fs::symlink_metadata(&sidecar_path),
+        Ok(meta) if meta.file_type().is_dir()
+    );
     match File::create_new(owner_path) {
         Ok(mut marker) => {
-            if let Err(e) = marker.write_all(stage_owner_marker_content(expected_owner).as_bytes())
-            {
+            let result = marker
+                .write_all(stage_owner_marker_content(expected_owner).as_bytes())
+                .and_then(|()| marker.sync_all());
+            if let Err(e) = result {
                 let _ = std::fs::remove_file(owner_path);
                 return Err(e);
             }
@@ -558,128 +569,87 @@ fn establish_stage_owner_marker(
     match std::fs::symlink_metadata(owner_path) {
         Ok(meta) if meta.file_type().is_file() => {}
         // Symlink, directory, other non-regular entry, or a marker that
-        // vanished underfoot: never overwrite; proceed with the save.
-        _ => return Ok(()),
+        // vanished underfoot: never overwrite; fail closed before staging.
+        _ => {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                ambiguous_stage_owner_message(stage_dir),
+            ));
+        }
     }
     let versioned_bytes = stage_owner_marker_content(expected_owner).into_bytes();
     let legacy_bytes = stage_owner_marker_legacy_content(expected_owner).into_bytes();
-    // Bounded read: at most one byte past the longer (versioned) marker; a
-    // longer file matches neither.
+    // Bounded read: at most one byte past the longer marker; a longer file
+    // matches neither.
+    let bound = versioned_bytes.len().max(legacy_bytes.len()) + 1;
     let bytes = match std::fs::File::open(owner_path) {
         Ok(mut file) => {
             use std::io::Read as _;
-            let mut buf = Vec::with_capacity(versioned_bytes.len() + 1);
+            let mut buf = Vec::with_capacity(bound);
             match std::io::Read::by_ref(&mut file)
-                .take(versioned_bytes.len() as u64 + 1)
+                .take(bound as u64)
                 .read_to_end(&mut buf)
             {
                 Ok(_) => buf,
-                Err(_) => return Ok(()),
+                Err(_) => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        ambiguous_stage_owner_message(stage_dir),
+                    ));
+                }
             }
         }
-        Err(_) => return Ok(()),
+        Err(_) => {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                ambiguous_stage_owner_message(stage_dir),
+            ));
+        }
     };
+    // A swapped-in symlink/directory between the first check and the read
+    // must not be trusted through the followed open.
+    match std::fs::symlink_metadata(owner_path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        _ => {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                ambiguous_stage_owner_message(stage_dir),
+            ));
+        }
+    }
     if owner_marker_bytes_match(&bytes, &versioned_bytes) {
         return Ok(());
     }
     if !owner_marker_bytes_match(&bytes, &legacy_bytes) {
+        // Foreign, padded, versioned-for-another-store, garbage or
+        // unreadable: fail closed even when the sidecar directory exists,
+        // so conflicting owner data is never ignored.
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            ambiguous_stage_owner_message(stage_dir),
+        ));
+    }
+    // Exact legacy bytes: only the versioned sidecar directory authorizes a
+    // save (legacy alone never does). Publish it atomically with `mkdir`.
+    if sidecar_dir {
         return Ok(());
     }
-    match std::fs::symlink_metadata(owner_path) {
-        Ok(meta) if meta.file_type().is_file() => {}
-        _ => return Ok(()),
-    }
-    // Same-directory slot temp files keep the replacement on one filesystem
-    // so the rename is atomic. Probe the fixed slots in order; never
-    // enumerate the directory. Only a freshly created slot or a byte-exact
-    // promotable slot is ever renamed over `owner`; no pre-existing file
-    // is truncated, rewritten, unlinked, or written through.
-    for slot in 0..STAGE_OWNER_UPGRADE_SLOT_COUNT {
-        let tmp_path = stage_dir.join(stage_owner_upgrade_slot_name(slot));
-        let mut tmp = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(tmp) => tmp,
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                let tmp_meta = match std::fs::symlink_metadata(&tmp_path) {
-                    Ok(meta) if meta.file_type().is_file() => meta,
-                    // Symlink, directory, other non-regular entry, or an
-                    // entry that vanished underfoot: never follow or touch
-                    // it; try the next slot.
-                    _ => continue,
-                };
-                // Hard-link guard: a regular file with more than one link
-                // shares its bytes with another name (possibly live bytes
-                // elsewhere), so it must never be touched.
-                // (`std` exposes `nlink` only on unix; there is no
-                // equivalent on non-unix, so this guard is
-                // `cfg(unix)`-gated.)
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt as _;
-                    if tmp_meta.nlink() > 1 {
-                        continue;
-                    }
-                }
-                // Length shortcut, as elsewhere in this file: longer than
-                // the marker cannot be exact.
-                if tmp_meta.len() > versioned_bytes.len() as u64 {
-                    continue;
-                }
-                // Bounded read: at most one byte past the versioned marker.
-                let tmp_bytes = match std::fs::File::open(&tmp_path) {
-                    Ok(mut file) => {
-                        use std::io::Read as _;
-                        let mut buf = Vec::with_capacity(versioned_bytes.len() + 1);
-                        match std::io::Read::by_ref(&mut file)
-                            .take(versioned_bytes.len() as u64 + 1)
-                            .read_to_end(&mut buf)
-                        {
-                            Ok(_) => buf,
-                            // Unreadable underfoot: unproven; next slot.
-                            Err(_) => continue,
-                        }
-                    }
-                    // Vanished or unreadable underfoot: unproven; next slot.
-                    Err(_) => continue,
-                };
-                if owner_marker_bytes_match(&tmp_bytes, &versioned_bytes) {
-                    // Complete crashed attempt: rename over `owner` with no
-                    // rewrite/truncate/unlink of anything. A failed rename
-                    // leaves the pre-existing slot file in place.
-                    std::fs::rename(&tmp_path, owner_path)?;
-                    return Ok(());
-                }
-                // Anything else (empty, strict prefix, garbage, padded,
-                // longer than the marker): unproven bytes this store never
-                // established. Leave byte-identical and try the next slot.
-                continue;
+    match std::fs::create_dir(&sidecar_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            match std::fs::symlink_metadata(&sidecar_path) {
+                Ok(meta) if meta.file_type().is_dir() => Ok(()),
+                _ => Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    ambiguous_stage_owner_message(stage_dir),
+                )),
             }
-            // A genuine I/O failure creating a fresh slot (permissions,
-            // missing stage dir underfoot, ...): report it; only
-            // `AlreadyExists` moves the probe to the next slot.
-            Err(e) => return Err(e),
-        };
-        let written = tmp
-            .write_all(versioned_bytes.as_slice())
-            .and_then(|()| tmp.sync_all());
-        drop(tmp);
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
         }
-        if let Err(e) = std::fs::rename(&tmp_path, owner_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-        return Ok(());
+        Err(_) => Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            ambiguous_stage_owner_message(stage_dir),
+        )),
     }
-    // Every slot holds an unproven file: skip the upgrade honestly. The
-    // legacy marker stays, the save proceeds, residue is bounded by the
-    // slot count, and removing any one slot file unwedges the next save.
-    Ok(())
 }
 
 /// Reclaim an abandoned `<stage_dir>/current.tmp` left by an interrupted
@@ -696,15 +666,25 @@ fn establish_stage_owner_marker(
 /// final symlink, so an entry swapped after the `statat` can at most affect
 /// a link inside the already-pinned directory, never foreign contents.
 /// Only a regular file is considered; anything else is unproven and left
-/// alone. A regular `current.tmp` is removed only when the `owner` marker
-/// inside the stage dir is a regular file (checked with `SYMLINK_NOFOLLOW`,
-/// never followed) whose bytes are exactly the versioned marker for the
-/// opening store (see `stage_owner_marker_content`). Otherwise the bytes are
-/// unattributable -- possibly committed at this slot by a predecessor
-/// version -- and recovery refuses to open, naming the ambiguous stage file
-/// and instructing the operator to move it aside (or remove it after
-/// confirming it is not a needed store) and retry. Other errors name the
-/// stage path.
+/// alone. A regular `current.tmp` is removed only when it is attributable
+/// to the opening store (see `stage_tmp_is_attributable`): either the
+/// `owner` marker is a regular file (checked with `SYMLINK_NOFOLLOW`, never
+/// followed) whose bytes are exactly the versioned marker for the opening
+/// store, or the reserved sidecar directory `qid-stage-owner-v1` is a real
+/// directory (checked with `SYMLINK_NOFOLLOW`, never followed). An exact bare
+/// legacy `owner` alone never attributes: before the stage-namespace
+/// reservation it was not reserved and may be pre-existing user data. When
+/// the sidecar directory is present, the `owner` file (if present) must still
+/// be exactly versioned or exactly legacy; a present foreign/padded/
+/// non-regular/unreadable `owner` is conflicting data and stays
+/// unattributable even with the sidecar, while a missing `owner` lets the
+/// sidecar alone authorize (supports owner-file removal). Otherwise the
+/// bytes are unattributable -- possibly committed at this slot by a
+/// predecessor version -- and recovery refuses to open, naming the ambiguous
+/// stage file and instructing the operator to move it aside (or remove it
+/// after confirming it is not a needed store) and retry. Other errors name
+/// the stage path. The sidecar is long-lived authorization metadata for the
+/// stage-dir lifecycle, not per-save temporary state.
 #[cfg(unix)]
 fn recover_owned_stage(
     stage_dir: &std::path::Path,
@@ -771,25 +751,48 @@ fn recover_owned_stage(
 }
 
 /// Whether `current.tmp` (already known to be a regular file relative to the
-/// pinned `dirfd`) is attributable to the opening store: the `owner` marker
-/// must be a regular file (never followed) whose bytes are exactly the
-/// versioned marker for the opening store (see
-/// `stage_owner_marker_content`). Missing, mismatched, non-regular or
-/// unreadable markers mean unattributable.
+/// pinned `dirfd`) is attributable to the opening store.
+///
+/// Either the `owner` marker is a regular file (never followed) whose bytes
+/// are exactly the versioned marker for the opening store (see
+/// `stage_owner_marker_content`), or the reserved sidecar directory
+/// `qid-stage-owner-v1` is a real directory (never followed). An exact bare
+/// legacy `owner` alone never attributes. When the sidecar directory is
+/// present, a present `owner` must still be exactly versioned or exactly
+/// legacy; a present foreign/padded/non-regular/unreadable `owner` stays
+/// unattributable so conflicting data is never ignored, while a missing
+/// `owner` lets the sidecar alone authorize. Missing, mismatched,
+/// non-regular or unreadable markers (without a qualifying sidecar) mean
+/// unattributable.
 #[cfg(unix)]
 fn stage_tmp_is_attributable(
     dirfd: &rustix::fd::OwnedFd,
     expected_owner: Option<&std::ffi::OsStr>,
 ) -> bool {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+    use rustix::io::Errno;
     let Some(expected) = expected_owner else {
         return false;
     };
+    // Reserved sidecar without following symlinks: only a real directory
+    // authorizes. Absent, blocked (file/symlink/other) or unreadable all
+    // count as "no sidecar"; the versioned `owner` below still attributes
+    // on its own.
+    let sidecar_dir = matches!(
+        rustix::fs::statat(dirfd, STAGE_OWNER_SIDECAR_NAME, AtFlags::SYMLINK_NOFOLLOW),
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+    );
     let stat = match rustix::fs::statat(dirfd, "owner", AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => stat,
+        // Missing `owner`: the sidecar alone may authorize (supports
+        // owner-file removal after migration). Any other inspection error
+        // is unreadable/conflicting, never ignored even with the sidecar.
+        Err(e) if e == Errno::NOENT => return sidecar_dir,
         Err(_) => return false,
     };
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        // A present non-regular `owner` (symlink/dir/other) is conflicting
+        // data: never ignored, even when the sidecar directory exists.
         return false;
     }
     let mut owned: std::fs::File = match rustix::fs::openat(
@@ -801,33 +804,51 @@ fn stage_tmp_is_attributable(
         Ok(fd) => fd.into(),
         Err(_) => return false,
     };
-    // Bounded read: at most one byte past the expected marker; a longer file
-    // cannot be exactly equal.
+    // Bounded read: at most one byte past the longer marker; a longer file
+    // matches neither.
     let versioned = stage_owner_marker_content(expected).into_bytes();
+    let legacy = stage_owner_marker_legacy_content(expected).into_bytes();
+    let bound = versioned.len().max(legacy.len()) + 1;
     {
         use std::io::Read as _;
-        let mut bytes = Vec::with_capacity(versioned.len() + 1);
+        let mut bytes = Vec::with_capacity(bound);
         if owned
             .by_ref()
-            .take(versioned.len() as u64 + 1)
+            .take(bound as u64)
             .read_to_end(&mut bytes)
             .is_err()
         {
             return false;
         }
-        owner_marker_bytes_match(&bytes, &versioned)
+        if owner_marker_bytes_match(&bytes, &versioned) {
+            return true;
+        }
+        if !owner_marker_bytes_match(&bytes, &legacy) {
+            // Foreign, padded or garbage: conflicting data, never ignored
+            // even when the sidecar directory exists.
+            return false;
+        }
+        // Exact legacy bytes authorize only together with the real sidecar
+        // directory; legacy alone never attributes.
+        sidecar_dir
     }
 }
 
 /// Pathname check-then-use fallback where no dirfd-relative API exists (same
 /// residual rename-swap race accepted there is documented at the call site).
-/// A regular `current.tmp` is removed only when the `owner` marker is a
-/// regular file (lstat-checked, never followed) whose bytes are exactly
-/// the versioned marker for the opening store (see
-/// `stage_owner_marker_content`); otherwise recovery refuses to open, naming
-/// the ambiguous stage file and instructing the operator to move it aside
-/// (or remove it after confirming it is not a needed store) and retry.
-/// Non-regular entries are left alone; other errors name the stage path.
+/// A regular `current.tmp` is removed only when it is attributable to the
+/// opening store (see `stage_tmp_is_attributable`): either the `owner`
+/// marker is a regular file (lstat-checked, never followed) whose bytes are
+/// exactly the versioned marker, or the reserved sidecar directory
+/// `qid-stage-owner-v1` is a real directory (lstat-checked, never followed).
+/// An exact bare legacy `owner` alone never attributes. When the sidecar is
+/// present, a present `owner` must still be exactly versioned or exactly
+/// legacy; otherwise recovery refuses to open, naming the ambiguous stage
+/// file and instructing the operator to move it aside (or remove it after
+/// confirming it is not a needed store) and retry. Non-regular entries are
+/// left alone; other errors name the stage path. The sidecar is long-lived
+/// authorization metadata for the stage-dir lifecycle, not per-save
+/// temporary state.
 #[cfg(not(unix))]
 fn recover_owned_stage(
     stage_dir: &std::path::Path,
@@ -892,11 +913,18 @@ fn recover_owned_stage(
     Ok(())
 }
 
-/// Whether `current.tmp` is attributable to the opening store: the `owner`
-/// marker must be a regular file (lstat-checked, never followed) whose
-/// bytes are exactly the versioned marker for the opening store (see
-/// `stage_owner_marker_content`). Missing, mismatched, non-regular or
-/// unreadable markers mean unattributable.
+/// Whether `current.tmp` is attributable to the opening store.
+///
+/// Either the `owner` marker is a regular file (lstat-checked, never
+/// followed) whose bytes are exactly the versioned marker (see
+/// `stage_owner_marker_content`), or the reserved sidecar directory
+/// `qid-stage-owner-v1` is a real directory (lstat-checked, never followed).
+/// An exact bare legacy `owner` alone never attributes. When the sidecar is
+/// present, a present `owner` must still be exactly versioned or exactly
+/// legacy; a present foreign/padded/non-regular/unreadable `owner` stays
+/// unattributable while a missing `owner` lets the sidecar alone authorize.
+/// Missing, mismatched, non-regular or unreadable markers (without a
+/// qualifying sidecar) mean unattributable.
 #[cfg(not(unix))]
 fn stage_tmp_is_attributable(
     stage_dir: &std::path::Path,
@@ -905,27 +933,49 @@ fn stage_tmp_is_attributable(
     let Some(expected) = expected_owner else {
         return false;
     };
+    // Reserved sidecar without following symlinks: only a real directory
+    // authorizes. `symlink_metadata` never follows, so a symlink to a
+    // directory counts as blocked, not as a directory.
+    let sidecar_dir = matches!(
+        std::fs::symlink_metadata(&stage_owner_sidecar_path(stage_dir)),
+        Ok(meta) if meta.file_type().is_dir()
+    );
     let owner_path = stage_dir.join("owner");
-    match std::fs::symlink_metadata(&owner_path) {
-        Ok(meta) if meta.file_type().is_file() => {}
-        _ => return false,
+    let meta = match std::fs::symlink_metadata(&owner_path) {
+        Ok(meta) => meta,
+        // Missing `owner`: the sidecar alone may authorize. Any other
+        // inspection error is unreadable/conflicting, never ignored.
+        Err(e) if e.kind() == ErrorKind::NotFound => return sidecar_dir,
+        Err(_) => return false,
+    };
+    if !meta.file_type().is_file() {
+        return false;
     }
     {
-        // Bounded read: at most one byte past the expected marker; a longer
-        // file cannot be exactly equal.
+        // Bounded read: at most one byte past the longer marker; a longer
+        // file matches neither. The followed `open` after an lstat carries
+        // the same residual rename-swap race accepted at the call site: a
+        // swap to a symlink between the checks could read through to a
+        // victim, but attribution still requires exact marker bytes.
         let versioned = stage_owner_marker_content(expected).into_bytes();
+        let legacy = stage_owner_marker_legacy_content(expected).into_bytes();
+        let bound = versioned.len().max(legacy.len()) + 1;
         let mut file = match std::fs::File::open(&owner_path) {
             Ok(file) => file,
             Err(_) => return false,
         };
         use std::io::Read as _;
-        let mut bytes = Vec::with_capacity(versioned.len() + 1);
-        match file
-            .by_ref()
-            .take(versioned.len() as u64 + 1)
-            .read_to_end(&mut bytes)
-        {
-            Ok(_) => owner_marker_bytes_match(&bytes, &versioned),
+        let mut bytes = Vec::with_capacity(bound);
+        match file.by_ref().take(bound as u64).read_to_end(&mut bytes) {
+            Ok(_) => {
+                if owner_marker_bytes_match(&bytes, &versioned) {
+                    return true;
+                }
+                if !owner_marker_bytes_match(&bytes, &legacy) {
+                    return false;
+                }
+                sidecar_dir
+            }
             Err(_) => false,
         }
     }
@@ -1136,13 +1186,18 @@ impl FileRepository {
         }
         let process_lock = acquire_process_lock(&p)?;
         // Ownership-backed staging: writers stage at the fixed inner name
-        // `<store>.stage/current.tmp` and record the versioned owner marker
-        // in `<store>.stage/owner` (create-new, never overwritten). The stage
+        // `<store>.stage/current.tmp` with owner authorization recorded as
+        // `<store>.stage/owner` (versioned when created, never overwritten)
+        // and/or the reserved sidecar directory
+        // `<store>.stage/qid-stage-owner-v1` (atomically published once by
+        // `mkdir` when migrating an exact legacy bare-basename `owner`).
+        // An exact legacy `owner` alone never attributes. The stage
         // directory alone does not prove ownership of arbitrary contents — a
         // peer repository may be configured inside it, and a predecessor
         // version may have committed at the same slot without a marker — so
         // recovery removes the exact writer artifact only when it is a regular
-        // file attributed by the versioned `owner` marker for this store;
+        // file attributed by the versioned `owner` marker or by the real
+        // sidecar directory for this store (with no conflicting `owner`);
         // otherwise it refuses to open, naming the ambiguous stage file so
         // the operator can move it aside and retry (never a symlink or
         // directory, never recursively, never other entries). On Unix the
@@ -1363,14 +1418,33 @@ impl FileRepository {
                 }
                 Err(e) => return Err(e),
             }
-            // Ownership marker for this write, established before
+            // Owner authorization for this write, established before
             // `current.tmp` is staged (see `establish_stage_owner_marker`):
-            // absent markers are created versioned, legacy bare-basename
-            // markers are upgraded via temp file + rename, and any other
-            // content (foreign, garbage) or non-regular entry is left
-            // untouched so recovery still refuses unattributable bytes.
-            if let Some(name) = owner_name.as_ref() {
-                establish_stage_owner_marker(&stage_dir, &owner_path, name.as_os_str())?;
+            // an absent marker is created versioned, an exact versioned
+            // marker is left untouched, and an exact legacy marker is
+            // migrated once via the atomic sidecar directory (owner left
+            // untouched). Any other content (foreign, padded, garbage),
+            // non-regular entry, or a blocked legacy migration fails closed
+            // here so `current.tmp` is never staged without attributable
+            // authorization. Predecessor slot/numbered temps are
+            // unowned data and are never touched.
+            match owner_name.as_ref() {
+                Some(name) => {
+                    establish_stage_owner_marker(&stage_dir, &owner_path, name.as_os_str())?;
+                }
+                None => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        ambiguous_stage_owner_message(&stage_dir),
+                    ));
+                }
+            }
+            // Persist the owner file or sidecar directory entry before
+            // publishing a stage file. Some platforms forbid opening or
+            // syncing directories, so this follows the best-effort directory
+            // durability policy used after the final store rename below.
+            if let Ok(dir) = File::open(&stage_dir) {
+                let _ = dir.sync_all();
             }
             let mut file = File::create_new(&stage_path)?;
             let stage = Stage {

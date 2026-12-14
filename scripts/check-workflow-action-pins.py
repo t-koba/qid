@@ -6,20 +6,45 @@ CI must not silently run code selected by a mutable ref: every remote
 This is a dependency-free line scanner so it can run in the CI Structure job
 locally as well as in CI.
 
-Choices made explicit here (and covered by the tests):
+Supported structural subset (block mappings only; every document is scanned):
 
-* The invariant is the ref itself. A trailing ``# ...`` comment, conventionally
-  recording the original mutable tag (e.g. ``# v7``), is documentation only:
-  no comment, a blank comment and any comment text are all accepted.
+* One mapping entry per line: an optional ``- `` list marker, then an unquoted
+  or singly/doubly quoted ``uses`` key, a colon, and the ref value on the same
+  line. A trailing ``# ...`` comment, conventionally recording the original
+  mutable tag (e.g. ``# v7``), is documentation only: no comment, a blank
+  comment and any comment text are all accepted.
+* Full-line ``#`` comments and blank lines carry no entries.
+* Block scalars (``key: |`` / ``key: >`` with optional chomping/indent
+  indicators and an optional trailing comment) are tracked by indentation:
+  blank lines and lines indented further than the header line are literal text
+  and are never treated as mappings, so ``uses:``-looking text inside
+  ``run: |`` blocks is ignored. A ``uses:`` header with a block-scalar value
+  is rejected.
+* Multi-document files are scanned with the same rules in every document:
+  ``---`` and ``...`` on their own line are just markers and are ignored.
+  (``---`` sharing a line with entry content does not hide that content from
+  the fail-closed rules below.)
+* Local (``./...``) and docker (``docker://...``) uses entries are ignored.
+
+Fail-closed rules (anything outside the subset is an error, never silently OK):
+
+* Flow-style ``uses`` mappings, YAML merge keys, explicit mapping keys and
+  aliased mapping keys are rejected instead of being guessed at.
+* Double-quoted keys containing a backslash escape are rejected: YAML would
+  decode the escapes (``"us\\u0065s"`` reads as ``uses``) and a byte scanner
+  cannot emulate that decoding. Single-quoted keys need no such rule because a
+  backslash is literal inside single quotes (``'us\\x65s'`` can never read as
+  ``uses``).
 * Quoted action refs are rejected rather than interpreted, since the scanner
   does not emulate YAML escape handling. Quoted local/docker refs are still
   ignored because they cannot select a remote action.
-* Local (``./...``) and docker (``docker://...``) uses entries are ignored.
-* The checker accepts block-style ``uses:`` mappings. Flow-style ``uses``
-  mappings, YAML merge keys, explicit mapping keys and aliased mapping keys
-  are outside that subset and fail closed instead of being guessed at. Other
-  unclassifiable values fail closed too. This keeps the scanner dependency-free
-  while making its supported workflow syntax explicit and testable.
+* A ``uses:`` entry with an empty value or a block-scalar value is rejected.
+* Any other line that could still smuggle a ``uses`` mapping key is rejected
+  as unclassifiable: a pre-colon head that is just ``uses`` (allowing ``-``,
+  ``---`` and ``?`` markers, an anchor/alias prefix, and quotes), or a
+  ``uses:`` occurrence preceded by ``{``/``[`` flow text on the same line.
+  Plain value text such as ``run: echo uses: hi`` stays accepted because the
+  ``uses`` word there follows the entry's own colon.
 """
 
 import re
@@ -38,6 +63,13 @@ ALIASED_KEY_RE = re.compile(r"(?:^|[\s,{])\*[A-Za-z_][A-Za-z0-9_-]*\s*:")
 ANCHORED_USES_KEY_RE = re.compile(
     r"(?:^|[\s,{])&[A-Za-z_][A-Za-z0-9_-]*\s+['\"]?uses['\"]?\s*:"
 )
+ESCAPED_DQ_KEY_RE = re.compile(r'"[^"\n]*\\[^"\n]*"\s*:')
+BLOCK_SCALAR_HEADER_RE = re.compile(r":\s*[|>][+\-0-9]*\s*\Z")
+BLOCK_SCALAR_VALUE_RE = re.compile(r"[|>][+\-0-9]*\Z")
+UNCLASSIFIED_USES_HEAD_RE = re.compile(
+    r"^(?:---\s+)?(?:-\s+)?(?:\?\s*)?(?:[&*][A-Za-z_][A-Za-z0-9_-]*\s+)?['\"]?uses['\"]?\s*$"
+)
+USES_COLON_RE = re.compile(r"\buses\s*:")
 REF_COMPONENT = r"(?!\.{1,2}(?:/|@))[A-Za-z0-9_.-]+"
 REMOTE_RE = re.compile(
     rf"{REF_COMPONENT}/{REF_COMPONENT}(?:/{REF_COMPONENT})*@[0-9a-fA-F]{{40}}\Z"
@@ -72,7 +104,12 @@ def check_file(path):
     except (OSError, UnicodeError) as exc:
         return [f"could not read file ({exc})"]
     problems = []
+    block_indent = None
     for number, raw in enumerate(lines, 1):
+        if block_indent is not None:
+            if not raw.strip() or len(raw) - len(raw.lstrip()) > block_indent:
+                continue
+            block_indent = None
         if not meaningful(raw):
             continue
         text = strip_comment(raw.strip())
@@ -84,17 +121,39 @@ def check_file(path):
         if EXPLICIT_USES_RE.search(text) or ALIASED_KEY_RE.search(text) or ANCHORED_USES_KEY_RE.search(text):
             problems.append(f"line {number}: explicit or aliased mapping keys cannot be verified")
             continue
+        if ESCAPED_DQ_KEY_RE.search(text):
+            problems.append(
+                f"line {number}: double-quoted mapping key with backslash escape cannot be verified"
+            )
+            continue
         match = USES_KEY_RE.fullmatch(text)
         if match:
             value = match.group("value").strip()
             if not value:
                 problems.append(f"line {number}: uses: has no readable value")
-                continue
-            problem = ref_problem(value)
-            if problem:
-                problems.append(f"line {number}: {problem}")
-        elif FLOW_USES_RE.search(text):
+            elif BLOCK_SCALAR_VALUE_RE.fullmatch(value):
+                problems.append(f"line {number}: uses: must not use a block scalar value")
+            else:
+                problem = ref_problem(value)
+                if problem:
+                    problems.append(f"line {number}: {problem}")
+            continue
+        if FLOW_USES_RE.search(text):
             problems.append(f"line {number}: flow-style uses: cannot be verified: {text}")
+            continue
+        if BLOCK_SCALAR_HEADER_RE.search(text):
+            block_indent = len(raw) - len(raw.lstrip())
+            continue
+        head = text.split(":", 1)[0]
+        if UNCLASSIFIED_USES_HEAD_RE.match(head):
+            problems.append(
+                f"line {number}: unclassifiable uses-like mapping key cannot be verified: {text}"
+            )
+            continue
+        colon_match = USES_COLON_RE.search(text)
+        if colon_match and ("{" in text[: colon_match.start()] or "[" in text[: colon_match.start()]):
+            problems.append(f"line {number}: flow-style uses: cannot be verified: {text}")
+            continue
     return problems
 
 

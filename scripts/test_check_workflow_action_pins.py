@@ -152,6 +152,120 @@ class WorkflowActionPinGuardTests(unittest.TestCase):
         self.assert_allowed("uses: 'docker://alpine:3.20'")
 
     # One diagnostic per problem, including the offending line.
+    # Fail-closed structural subset (auditor finding seq1119): escaped keys,
+    # block scalars, multi-document files and the unclassifiable catch-all.
+    def test_escaped_double_quoted_key_rejected_even_when_pinned(self):
+        for key in ('"us\\u0065s"', '"us\\x65s"', '"\\u0075ses"', '"use\\u0073"'):
+            with self.subTest(key=key):
+                verdict = file_verdict(
+                    "name: demo\njobs:\n  build:\n    steps:\n"
+                    f"      - {key}: actions/checkout@{SHA}\n"
+                )
+                self.assertTrue(verdict, "expected a problem for: " + key)
+                self.assertIn("backslash", verdict[0])
+
+    def test_escaped_double_quoted_key_in_flow_rejected(self):
+        verdict = file_verdict(
+            "name: demo\njobs:\n  build:\n    steps:\n"
+            f"      - {{\"us\\u0065s\": actions/checkout@{SHA}}}\n"
+        )
+        self.assertTrue(verdict)
+        self.assertIn("backslash", verdict[0])
+
+    def test_single_quoted_backslash_key_is_literal(self):
+        # A backslash is literal inside single quotes, so 'us\\x65s' can never
+        # read as `uses`: it is a different, inert key.
+        verdict = file_verdict(
+            "name: demo\njobs:\n  build:\n    steps:\n"
+            "      - 'us\\x65s': something\n"
+        )
+        self.assertEqual([], verdict)
+
+    def test_block_scalar_content_is_not_scanned_as_mappings(self):
+        text = (
+            "name: demo\njobs:\n  build:\n    steps:\n"
+            f"      - uses: actions/checkout@{SHA} # v7\n"
+            "      - name: script\n"
+            "        run: |\n"
+            "          echo uses: actions/checkout@v7\n"
+            "          echo uses:\n"
+            '          echo "uses": hi\n'
+            "      - name: folded\n"
+            "        if: >-\n"
+            "          github.event_name == 'push'\n"
+        )
+        self.assertEqual([], file_verdict(text))
+
+    def test_uses_with_block_scalar_value_rejected(self):
+        for header in ("uses: |", "uses: |-", "uses: >-", "uses: |+2"):
+            with self.subTest(header=header):
+                verdict = file_verdict(
+                    "name: demo\njobs:\n  build:\n    steps:\n"
+                    f"      - {header}\n"
+                    f"        actions/checkout@{SHA}\n"
+                )
+                self.assertTrue(verdict, "expected a problem for: " + header)
+                self.assertIn("block scalar", verdict[0])
+
+    def test_bare_uses_head_rejected(self):
+        for lines in (
+            "      - uses\n",
+            "      uses\n",
+            "--- uses: actions/checkout@v7\n",
+        ):
+            with self.subTest(lines=lines):
+                verdict = file_verdict(
+                    "name: demo\njobs:\n  build:\n    steps:\n" + lines
+                )
+                self.assertTrue(verdict, "expected a problem for: " + repr(lines))
+                self.assertIn("unclassifiable", verdict[0])
+
+    def test_uses_word_after_entry_colon_is_plain_value(self):
+        for line in (
+            "run: echo uses: hi",
+            "- run: echo uses: hi",
+            "reuses: foo",
+            "my-uses: foo",
+            "custom_uses: foo",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(
+                    [],
+                    file_verdict(
+                        "name: demo\njobs:\n  build:\n    steps:\n      "
+                        + line
+                        + "\n"
+                    ),
+                )
+
+    def test_bracket_flow_uses_rejected(self):
+        verdict = file_verdict(
+            "name: demo\njobs:\n  build:\n    steps:\n"
+            "      - data: [uses: actions/checkout@v7]\n"
+        )
+        self.assertTrue(verdict)
+        self.assertIn("flow-style", verdict[0])
+
+    def test_multi_document_files_scanned_with_same_rules(self):
+        ok = (
+            "name: a\njobs:\n  b:\n    steps:\n"
+            f"      - uses: actions/checkout@{SHA} # v7\n"
+            "...\n---\n"
+            "name: c\njobs:\n  d:\n    steps:\n"
+            f"      - uses: actions/checkout@{SHA} # v7\n"
+        )
+        self.assertEqual([], file_verdict(ok))
+        bad = (
+            "name: a\njobs:\n  b:\n    steps:\n"
+            f"      - uses: actions/checkout@{SHA} # v7\n"
+            "---\n"
+            "name: c\njobs:\n  d:\n    steps:\n"
+            "      - uses: actions/checkout@v7\n"
+        )
+        verdict = file_verdict(bad)
+        self.assertEqual(1, len(verdict))
+        self.assertIn("line 11", verdict[0])
+
     def test_each_bad_entry_gets_its_own_diagnostic(self):
         text = (
             "name: demo\njobs:\n  build:\n    steps:\n"

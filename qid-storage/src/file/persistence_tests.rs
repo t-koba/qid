@@ -5170,3 +5170,200 @@ async fn interval_aauth_replay_is_durable_without_flush() {
         "replayed tuple survives reopen without an interval flush"
     );
 }
+
+#[tokio::test]
+async fn stage_sidecar_sync_barrier_order_seq961() {
+    // seq961: the retirement dir sync (seq959) must be durable before the
+    // journal records that authorize the retired temps are discarded
+    // (truncate), and the fresh attempt must be journaled only after that.
+    // Seed a legacy store plus a sidecar container holding a journaled
+    // crashed attempt (journal line S plus its empty temp S), run one
+    // successful save, and require retire_remove < retire_dir_sync <
+    // journal_truncate < journal_append in the seam log. Removing or moving
+    // retire_dir_sync after truncation breaks this order.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("order961-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let stage_file = stage_dir.join("current.tmp");
+    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
+    let journal_path = sidecar_path.join("attempts");
+    let suffix = "a".repeat(64);
+    let temp_path = sidecar_path.join(format!("owner.tmp-{suffix}"));
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+    std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+    let _ = std::fs::remove_dir_all(&sidecar_path);
+    std::fs::create_dir_all(&sidecar_path).unwrap();
+    std::fs::write(&journal_path, format!("{suffix}\n")).unwrap();
+    std::fs::write(&temp_path, b"").unwrap();
+    assert!(
+        !inner_path.exists(),
+        "seq961 precondition: no inner marker yet"
+    );
+    stage_sync_test_clear(&sidecar_path);
+    repo.create_token_family(&family("order961-next", "h2", None))
+        .await
+        .expect("seq961: seeded reclaim save must succeed");
+    let events = stage_sync_test_events(&sidecar_path);
+    for name in [
+        "retire_remove",
+        "retire_dir_sync",
+        "journal_truncate",
+        "journal_append",
+    ] {
+        assert!(
+            events.contains(&name),
+            "seq961: event {name} must be recorded, got {events:?}"
+        );
+    }
+    let position = |name: &str| events.iter().position(|event| *event == name).unwrap();
+    assert!(
+        position("retire_remove") < position("retire_dir_sync"),
+        "seq961: retirement removal must precede the retirement dir sync, got {events:?}"
+    );
+    assert!(
+        position("retire_dir_sync") < position("journal_truncate"),
+        "seq961: the retirement dir sync must precede journal truncation, got {events:?}"
+    );
+    assert!(
+        position("journal_truncate") < position("journal_append"),
+        "seq961: journal truncation must precede the fresh attempt append, got {events:?}"
+    );
+    assert!(
+        !stage_file.exists(),
+        "seq961: successful save must not strand a stage file"
+    );
+    assert_eq!(
+        std::fs::read(&inner_path).unwrap(),
+        versioned.as_bytes(),
+        "seq961: inner marker must hold exact versioned bytes"
+    );
+    assert!(
+        !temp_path.exists(),
+        "seq961: journaled temp must be retired"
+    );
+    let after = std::fs::read(&journal_path).unwrap();
+    assert_journal_is_single_valid_record(&after, "seq961 order");
+}
+
+#[tokio::test]
+async fn stage_sidecar_retire_dir_sync_failure_is_fail_closed_seq961() {
+    // seq961: failing the post-retirement container dir sync must fail the
+    // save closed with the journal untouched (still the S line), no
+    // journal_truncate recorded, and no inner `owner` published.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("dirsync961-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let stage_file = stage_dir.join("current.tmp");
+    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
+    let journal_path = sidecar_path.join("attempts");
+    let suffix = "a".repeat(64);
+    let temp_path = sidecar_path.join(format!("owner.tmp-{suffix}"));
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+    let _ = std::fs::remove_dir_all(&sidecar_path);
+    std::fs::create_dir_all(&sidecar_path).unwrap();
+    std::fs::write(&journal_path, format!("{suffix}\n")).unwrap();
+    std::fs::write(&temp_path, b"").unwrap();
+    assert!(
+        !inner_path.exists(),
+        "seq961 precondition: no inner marker yet"
+    );
+    let before = std::fs::read(&journal_path).unwrap();
+    assert_eq!(
+        before,
+        format!("{suffix}\n").as_bytes(),
+        "seq961 precondition: journal must hold the S line"
+    );
+    stage_sync_test_clear(&sidecar_path);
+    stage_sync_test_fail_next(&sidecar_path, "retire_dir_sync");
+    let error = repo
+        .create_token_family(&family("dirsync961-next", "h2", None))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("ambiguous store stage file"),
+        "seq961: failed retirement sync must fail closed, got {error:?}"
+    );
+    let events = stage_sync_test_events(&sidecar_path);
+    assert!(
+        !events.contains(&"journal_truncate"),
+        "seq961: failed retirement sync must stop before truncation, got {events:?}"
+    );
+    assert_eq!(
+        std::fs::read(&journal_path).unwrap(),
+        before,
+        "seq961: journal bytes must be unchanged after the failed sync"
+    );
+    assert!(
+        !inner_path.exists(),
+        "seq961: refused save must not publish an inner marker"
+    );
+    assert!(
+        !stage_file.exists(),
+        "seq961: refused save must not stage a stage file"
+    );
+}
+
+#[tokio::test]
+async fn stage_sidecar_torn_tail_sync_failure_is_fail_closed_seq961() {
+    // seq961: failing the torn-tail repair sync must fail the save closed
+    // before the fresh record is written: the journal must hold exactly the
+    // complete prefix (empty for a torn-only journal), no journal_append may
+    // be recorded, and no inner `owner` may appear.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("tornfail961-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let stage_file = stage_dir.join("current.tmp");
+    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
+    let journal_path = sidecar_path.join("attempts");
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+    let _ = std::fs::remove_dir_all(&sidecar_path);
+    std::fs::create_dir_all(&sidecar_path).unwrap();
+    std::fs::write(&journal_path, b"abc").unwrap();
+    assert!(
+        !inner_path.exists(),
+        "seq961 precondition: no inner marker yet"
+    );
+    stage_sync_test_clear(&sidecar_path);
+    stage_sync_test_fail_next(&sidecar_path, "torn_tail_sync");
+    let error = repo
+        .create_token_family(&family("tornfail961-next", "h2", None))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("ambiguous store stage file"),
+        "seq961: failed torn-tail sync must fail closed, got {error:?}"
+    );
+    let events = stage_sync_test_events(&sidecar_path);
+    assert!(
+        !events.contains(&"journal_append"),
+        "seq961: failed torn-tail sync must stop before the record write, got {events:?}"
+    );
+    assert_eq!(
+        std::fs::read(&journal_path).unwrap(),
+        b"",
+        "seq961: journal must hold exactly the complete prefix (empty) with no record written"
+    );
+    assert!(
+        !inner_path.exists(),
+        "seq961: refused save must not publish an inner marker"
+    );
+    assert!(
+        !stage_file.exists(),
+        "seq961: refused save must not stage a stage file"
+    );
+}

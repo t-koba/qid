@@ -865,6 +865,82 @@ fn stage_sidecar_journal_complete_len(bytes: &[u8]) -> u64 {
     }
 }
 
+// seq961 test seam: lets ordering/failure tests observe the seq959 durability
+// barriers (retirement dir sync, journal truncate/append, torn-tail repair).
+// Exists solely so tests can observe the barriers; it is a no-op in
+// non-test builds, and power-loss resurrection itself is not simulated.
+// NOTE: state is keyed by sidecar path, not thread-local: the save path runs
+// inside `tokio::task::spawn_blocking`, so a thread-local on the test thread
+// would be invisible where these hooks fire, and parallel tests share the
+// process. Path keys keep every test's log and one-shot failures isolated
+// (each test uses a unique temp dir), so no test can record into or consume
+// another test's events.
+#[cfg(not(test))]
+fn stage_sync_test_event(_name: &'static str, _sidecar: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+fn stage_sync_test_event(name: &'static str, sidecar: &std::path::Path) -> std::io::Result<()> {
+    let mut state = stage_sync_test_state().lock().unwrap();
+    state.events.push((sidecar.to_path_buf(), name));
+    if state.fail_next.remove(&(sidecar.to_path_buf(), name)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stage sync test injection",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+struct StageSyncTestState {
+    events: Vec<(std::path::PathBuf, &'static str)>,
+    fail_next: HashSet<(std::path::PathBuf, &'static str)>,
+}
+
+#[cfg(test)]
+fn stage_sync_test_state() -> &'static std::sync::Mutex<StageSyncTestState> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<StageSyncTestState>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| {
+        std::sync::Mutex::new(StageSyncTestState {
+            events: Vec::new(),
+            fail_next: HashSet::new(),
+        })
+    })
+}
+
+#[cfg(test)]
+fn stage_sync_test_events(sidecar: &std::path::Path) -> Vec<&'static str> {
+    stage_sync_test_state()
+        .lock()
+        .unwrap()
+        .events
+        .iter()
+        .filter(|(path, _)| path.as_path() == sidecar)
+        .map(|(_, name)| *name)
+        .collect()
+}
+
+#[cfg(test)]
+fn stage_sync_test_fail_next(sidecar: &std::path::Path, name: &'static str) {
+    stage_sync_test_state()
+        .lock()
+        .unwrap()
+        .fail_next
+        .insert((sidecar.to_path_buf(), name));
+}
+
+#[cfg(test)]
+fn stage_sync_test_clear(sidecar: &std::path::Path) {
+    let mut state = stage_sync_test_state().lock().unwrap();
+    state.events.retain(|(path, _)| path.as_path() != sidecar);
+    state
+        .fail_next
+        .retain(|(path, _)| path.as_path() != sidecar);
+}
+
 /// Read the attempt journal into the set of journaled attempt suffixes.
 ///
 /// An absent journal is the empty set (no owned temps). A present journal
@@ -1035,6 +1111,15 @@ fn journal_stage_sidecar_attempt(
         if journal.set_len(complete_len).is_err() {
             return Err(ambiguous_stage_owner_err(stage_dir));
         }
+        // seq961 seam: fail-closed hook for the torn-tail repair sync. It is
+        // consulted unconditionally (not only when truncation shortened the
+        // file): the ensure-dir pass truncates the journal before this append
+        // runs, so a seeded torn tail would otherwise never reach this repair
+        // through a full save; consulting here keeps the barrier fail-closed
+        // testable while staying a no-op outside test builds.
+        if stage_sync_test_event("torn_tail_sync", sidecar_path).is_err() {
+            return Err(ambiguous_stage_owner_err(stage_dir));
+        }
         if complete_len < bytes.len() as u64 {
             // Torn-tail truncation shortened the file: sync the truncation
             // before writing the new record, so a power-loss-resurrected
@@ -1049,6 +1134,7 @@ fn journal_stage_sidecar_attempt(
         {
             return Err(ambiguous_stage_owner_err(stage_dir));
         }
+        let _ = stage_sync_test_event("journal_append", sidecar_path);
         if journal
             .write_all(format!("{suffix_hex}\n").as_bytes())
             .is_err()
@@ -1121,6 +1207,12 @@ fn journal_stage_sidecar_attempt(
     if journal.set_len(complete_len).is_err() {
         return Err(ambiguous_stage_owner_err(stage_dir));
     }
+    // seq961 seam: fail-closed hook for the torn-tail repair sync (see the
+    // unix branch: unconditional so the barrier stays testable through the
+    // full save, which truncates before this append runs).
+    if stage_sync_test_event("torn_tail_sync", sidecar_path).is_err() {
+        return Err(ambiguous_stage_owner_err(stage_dir));
+    }
     if complete_len < bytes.len() as u64 {
         // Torn-tail truncation shortened the file: sync the truncation
         // before writing the new record, so a power-loss-resurrected torn
@@ -1135,6 +1227,7 @@ fn journal_stage_sidecar_attempt(
     {
         return Err(ambiguous_stage_owner_err(stage_dir));
     }
+    let _ = stage_sync_test_event("journal_append", sidecar_path);
     if journal
         .write_all(format!("{suffix_hex}\n").as_bytes())
         .is_err()
@@ -1178,6 +1271,7 @@ fn truncate_stage_sidecar_journal(
     sidecar_path: &std::path::Path,
     stage_dir: &std::path::Path,
 ) -> std::io::Result<()> {
+    let _ = stage_sync_test_event("journal_truncate", sidecar_path);
     use rustix::fs::{AtFlags, FileType, Mode, OFlags};
     use rustix::io::Errno;
     let sidecar_fd: rustix::fd::OwnedFd = match rustix::fs::open(
@@ -1236,6 +1330,7 @@ fn truncate_stage_sidecar_journal(
     sidecar_path: &std::path::Path,
     stage_dir: &std::path::Path,
 ) -> std::io::Result<()> {
+    let _ = stage_sync_test_event("journal_truncate", sidecar_path);
     let journal_path = sidecar_path.join(stage_owner_sidecar_journal_name());
     match std::fs::symlink_metadata(&journal_path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -1575,6 +1670,7 @@ fn ensure_sidecar_inner_in_existing_dir(
     // the full predicate, and the residue lifecycle ends at the next
     // publish).
     for temp_path in &own_temps {
+        let _ = stage_sync_test_event("retire_remove", sidecar_path);
         if std::fs::remove_file(temp_path).is_err() {
             return Err(ambiguous_stage_owner_err(stage_dir));
         }
@@ -1588,6 +1684,9 @@ fn ensure_sidecar_inner_in_existing_dir(
     // ownership; non-unix syncs best-effort (seq956 consistency).
     #[cfg(unix)]
     {
+        if stage_sync_test_event("retire_dir_sync", sidecar_path).is_err() {
+            return Err(ambiguous_stage_owner_err(stage_dir));
+        }
         use rustix::fs::{Mode, OFlags};
         let sync_fd = match rustix::fs::open(
             sidecar_path,
@@ -1603,6 +1702,7 @@ fn ensure_sidecar_inner_in_existing_dir(
     }
     #[cfg(not(unix))]
     {
+        let _ = stage_sync_test_event("retire_dir_sync", sidecar_path);
         sync_sidecar_dir_best_effort(sidecar_path);
     }
     // Journal end-of-life (seq957): truncate to zero after enumeration,

@@ -83,8 +83,35 @@ class WorkflowActionPinGuardTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertTrue(file_verdict(f"name: demo\njobs:\n  build:\n    steps:\n      - uses: {value}\n"))
 
-    def test_flow_mapping_rejected(self):
-        self.assert_rejected(f"uses: {{{{ uses: actions/checkout@v7 }}}}")
+    def test_flow_mapping_rejected_independent_of_key_order(self):
+        for uses_entry in (
+            "{ uses: actions/checkout@v7, name: checkout }",
+            "{ name: checkout, uses: actions/checkout@v7 }",
+            "{ name: checkout, 'uses': actions/checkout@v7 }",
+            f"{{ name: checkout, uses: actions/checkout@{SHA} }}",
+        ):
+            with self.subTest(uses_entry=uses_entry):
+                text = (
+                    "name: demo\njobs:\n  build:\n    steps:\n"
+                    f"      - {uses_entry}\n"
+                )
+                verdict = file_verdict(text)
+                self.assertTrue(verdict)
+                self.assertIn("flow-style uses", verdict[0])
+
+    def test_explicit_aliased_and_merged_keys_rejected(self):
+        unsupported = (
+            "      ? uses\n      : actions/checkout@v7\n",
+            "      - { &action uses: actions/checkout@v7 }\n",
+            "      - { *action: actions/checkout@v7 }\n",
+            "      - { <<: *defaults }\n",
+        )
+        for lines in unsupported:
+            with self.subTest(lines=lines):
+                verdict = file_verdict(
+                    "name: demo\njobs:\n  build:\n    steps:\n" + lines
+                )
+                self.assertTrue(verdict)
 
     def test_quoted_key_is_checked(self):
         self.assert_rejected('"uses": actions/checkout@v7')

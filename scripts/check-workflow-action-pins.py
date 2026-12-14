@@ -15,11 +15,11 @@ Choices made explicit here (and covered by the tests):
   does not emulate YAML escape handling. Quoted local/docker refs are still
   ignored because they cannot select a remote action.
 * Local (``./...``) and docker (``docker://...``) uses entries are ignored.
-* Values that cannot be classified as one of the above -- blank values,
-  aliases, flow mappings, block scalars, malformed or traversal subpaths,
-  wrong-length hex, mutable tags, extra text -- fail closed with a diagnostic.
-  The scanner is line-oriented, so a ``uses:``-shaped line inside a block
-  scalar is also treated as a uses entry rather than guessed away.
+* The checker accepts block-style ``uses:`` mappings. Flow-style ``uses``
+  mappings, YAML merge keys, explicit mapping keys and aliased mapping keys
+  are outside that subset and fail closed instead of being guessed at. Other
+  unclassifiable values fail closed too. This keeps the scanner dependency-free
+  while making its supported workflow syntax explicit and testable.
 """
 
 import re
@@ -31,7 +31,13 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 
 COMMENT_RE = re.compile(r"(?:^|\s)#.*$")
 USES_KEY_RE = re.compile(r"^(?:-\s+)?['\"]?uses['\"]?\s*:(?P<value>.*)$")
-FLOW_USES_RE = re.compile(r"\{\s*['\"]?uses['\"]?\s*:")
+FLOW_USES_RE = re.compile(r"(?:\{|,)\s*(?:&[A-Za-z_][A-Za-z0-9_-]*\s+)?['\"]?uses['\"]?\s*:")
+EXPLICIT_USES_RE = re.compile(r"(?:^|[,{])\s*\?\s*['\"]?uses['\"]?\s*(?::|$)")
+MERGE_KEY_RE = re.compile(r"(?:^|[\s,{])<<\s*:")
+ALIASED_KEY_RE = re.compile(r"(?:^|[\s,{])\*[A-Za-z_][A-Za-z0-9_-]*\s*:")
+ANCHORED_USES_KEY_RE = re.compile(
+    r"(?:^|[\s,{])&[A-Za-z_][A-Za-z0-9_-]*\s+['\"]?uses['\"]?\s*:"
+)
 REF_COMPONENT = r"(?!\.{1,2}(?:/|@))[A-Za-z0-9_.-]+"
 REMOTE_RE = re.compile(
     rf"{REF_COMPONENT}/{REF_COMPONENT}(?:/{REF_COMPONENT})*@[0-9a-fA-F]{{40}}\Z"
@@ -71,6 +77,12 @@ def check_file(path):
             continue
         text = strip_comment(raw.strip())
         if not text:
+            continue
+        if MERGE_KEY_RE.search(text):
+            problems.append(f"line {number}: YAML merge keys are unsupported in workflow files")
+            continue
+        if EXPLICIT_USES_RE.search(text) or ALIASED_KEY_RE.search(text) or ANCHORED_USES_KEY_RE.search(text):
+            problems.append(f"line {number}: explicit or aliased mapping keys cannot be verified")
             continue
         match = USES_KEY_RE.fullmatch(text)
         if match:

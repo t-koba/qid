@@ -196,6 +196,21 @@ class WorkflowActionPinGuardTests(unittest.TestCase):
         )
         self.assertEqual([], file_verdict(text))
 
+    def test_list_item_block_scalar_then_sibling_uses_is_scanned(self):
+        # The block scalar sits on the `- name:` line itself: the sibling
+        # `uses:` aligns with the `name` key column (past the list marker),
+        # so it ends the block and must be scanned like any other entry.
+        template = (
+            "name: demo\njobs:\n  build:\n    steps:\n"
+            "      - name: |\n"
+            "          checkout\n"
+            "        uses: %s\n"
+        )
+        unpinned = file_verdict(template % "actions/checkout@v7")
+        self.assertTrue(unpinned, "sibling uses after list-item block scalar must be scanned")
+        pinned = file_verdict(template % f"actions/checkout@{SHA}")
+        self.assertEqual([], pinned)
+
     def test_uses_with_block_scalar_value_rejected(self):
         for header in ("uses: |", "uses: |-", "uses: >-", "uses: |+2"):
             with self.subTest(header=header):

@@ -142,7 +142,15 @@ def check_file(path):
             problems.append(f"line {number}: flow-style uses: cannot be verified: {text}")
             continue
         if BLOCK_SCALAR_HEADER_RE.search(text):
-            block_indent = len(raw) - len(raw.lstrip())
+            # Block content must outdent the mapping key holding the scalar.
+            # On a list-item line (`- name: |`) that key starts after the
+            # marker(s), not at the line's indentation, so sibling keys at
+            # the key column end the block instead of being swallowed as
+            # scalar content.
+            rest = raw.lstrip()
+            while rest.startswith("- "):
+                rest = rest[2:].lstrip()
+            block_indent = len(raw) - len(rest)
             continue
         head = text.split(":", 1)[0]
         if UNCLASSIFIED_USES_HEAD_RE.match(head):

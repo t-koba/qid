@@ -744,7 +744,8 @@ fn server_max_dcr_limit_above_content_digest_cap_rejected_with_digest() {
     assert_eq!(CONTENT_DIGEST_MAX_BODY_BYTES, 16 * 1024 * 1024);
     let mut config = minimal_config();
     config.server.http_message_signatures.enabled = true;
-    config.server.http_message_signatures.shared_secret = Some("01234567890123456789012345678901".to_string());
+    config.server.http_message_signatures.shared_secret =
+        Some("01234567890123456789012345678901".to_string());
     config.server.http_message_signatures.require_content_digest = true;
     config.server.max_dcr_request_bytes = CONTENT_DIGEST_MAX_BODY_BYTES;
     assert!(config.validate().is_ok(), "{:?}", config.validate().err());

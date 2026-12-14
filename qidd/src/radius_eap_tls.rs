@@ -20,7 +20,8 @@ use qid_network::{
         RadiusAccessAuthorizer, RadiusAccessRequestContext, build_radius_accounting_response,
         encode_radius_response, encode_radius_v11_response,
         handle_radius_access_request_bytes_with_authorizer,
-        handle_radius_v11_access_request_with_authorizer, preserve_radius_proxy_state,
+        handle_radius_v11_access_request_with_authorizer, log_radius_accounting_record,
+        preserve_radius_proxy_state, radius_accounting_record,
     },
 };
 use qid_storage::AnyRepository;
@@ -159,6 +160,8 @@ async fn handle_radius_v11_request(
     match packet.code {
         RadiusCode::AccountingRequest => {
             if accounting_enabled {
+                let record = radius_accounting_record(&packet.attributes);
+                log_radius_accounting_record(&record);
                 let mut attributes = Vec::new();
                 preserve_radius_proxy_state(&packet.attributes, &mut attributes);
                 return encode_radius_v11_response(

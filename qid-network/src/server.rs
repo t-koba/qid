@@ -282,6 +282,64 @@ pub(crate) fn verify_radius_access_request<'a>(
     Ok((request, wire))
 }
 
+/// Extracted RADIUS accounting record (RFC 2866).
+///
+/// First occurrence wins for singular fields; all other attributes are
+/// summarized by count so every accounting path records the same shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadiusAccountingRecord {
+    pub user_name: Option<String>,
+    pub acct_status_type: Option<u32>,
+    pub acct_session_id: Option<String>,
+    pub proxy_state_count: usize,
+    pub attribute_count: usize,
+}
+
+/// Extract the accounting record from verified request attributes.
+pub fn radius_accounting_record(attributes: &[RadiusAttribute<'_>]) -> RadiusAccountingRecord {
+    let mut user_name: Option<String> = None;
+    let mut acct_status_type: Option<u32> = None;
+    let mut acct_session_id: Option<String> = None;
+    for attribute in attributes {
+        if attribute.kind == attrs::USER_NAME && user_name.is_none() {
+            user_name = Some(String::from_utf8_lossy(attribute.value).into_owned());
+        } else if attribute.kind == crate::radius_attrs::ACCT_STATUS_TYPE
+            && acct_status_type.is_none()
+        {
+            acct_status_type = match attribute.value {
+                [b0, b1, b2, b3] => Some(u32::from_be_bytes([*b0, *b1, *b2, *b3])),
+                _ => None,
+            };
+        } else if attribute.kind == crate::radius_attrs::ACCT_SESSION_ID
+            && acct_session_id.is_none()
+        {
+            acct_session_id = Some(String::from_utf8_lossy(attribute.value).into_owned());
+        }
+    }
+    RadiusAccountingRecord {
+        user_name,
+        acct_status_type,
+        acct_session_id,
+        proxy_state_count: attributes
+            .iter()
+            .filter(|attribute| attribute.kind == attrs::PROXY_STATE)
+            .count(),
+        attribute_count: attributes.len(),
+    }
+}
+
+/// Emit the shared structured accounting log for a verified request.
+pub fn log_radius_accounting_record(record: &RadiusAccountingRecord) {
+    tracing::info!(
+        user_name = ?record.user_name,
+        acct_status_type = ?record.acct_status_type,
+        acct_session_id = ?record.acct_session_id,
+        proxy_state_count = record.proxy_state_count,
+        attribute_count = record.attribute_count,
+        "received RADIUS accounting request",
+    );
+}
+
 /// Build the Accounting-Response for a RADIUS Accounting-Request packet (code 4).
 /// Validates the request authenticator and returns the encoded
 /// Accounting-Response (code 5).
@@ -307,6 +365,8 @@ pub fn build_radius_accounting_response(
         });
     }
     verify_signed_request(shared_secret, wire, &request)?;
+    let record = radius_accounting_record(&request.attributes);
+    log_radius_accounting_record(&record);
     // Build Accounting-Response. RFC 2866 \u00a72.1: Proxy-State attributes
     // are copied to the response unchanged and in order so a proxy can
     // route the response back to the originating NAS.
@@ -322,7 +382,7 @@ pub fn build_radius_accounting_response(
 }
 
 /// Handle a single RADIUS Accounting-Request packet (code 4).
-/// Validates the request authenticator, logs the accounting data,
+/// Validates the request authenticator, records the accounting data,
 /// and responds with Accounting-Response (code 5).
 pub async fn handle_radius_accounting_request(
     socket: &tokio::net::UdpSocket,
@@ -1738,6 +1798,88 @@ mod tests {
             "unexpected error: {error:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn radius_accounting_record_extracts_fields() {
+        use crate::radius_attrs;
+        let attributes = vec![
+            RadiusAttribute {
+                kind: attrs::USER_NAME,
+                value: b"alice",
+            },
+            RadiusAttribute {
+                kind: radius_attrs::ACCT_STATUS_TYPE,
+                value: &[0, 0, 0, 2],
+            },
+            RadiusAttribute {
+                kind: radius_attrs::ACCT_SESSION_ID,
+                value: b"sess-123",
+            },
+            RadiusAttribute {
+                kind: attrs::PROXY_STATE,
+                value: b"first-proxy",
+            },
+            RadiusAttribute {
+                kind: attrs::PROXY_STATE,
+                value: b"second-proxy",
+            },
+            RadiusAttribute {
+                kind: attrs::REPLY_MESSAGE,
+                value: b"unrelated",
+            },
+        ];
+        let record = radius_accounting_record(&attributes);
+        assert_eq!(record.user_name.as_deref(), Some("alice"));
+        assert_eq!(record.acct_status_type, Some(2));
+        assert_eq!(record.acct_session_id.as_deref(), Some("sess-123"));
+        assert_eq!(record.proxy_state_count, 2);
+        assert_eq!(record.attribute_count, 6);
+        // First occurrence wins for singular fields.
+        let duplicates = vec![
+            RadiusAttribute {
+                kind: attrs::USER_NAME,
+                value: b"alice",
+            },
+            RadiusAttribute {
+                kind: attrs::USER_NAME,
+                value: b"bob",
+            },
+            RadiusAttribute {
+                kind: radius_attrs::ACCT_STATUS_TYPE,
+                value: &[0, 0, 0, 2],
+            },
+            RadiusAttribute {
+                kind: radius_attrs::ACCT_STATUS_TYPE,
+                value: &[0, 0, 0, 1],
+            },
+        ];
+        let record = radius_accounting_record(&duplicates);
+        assert_eq!(record.user_name.as_deref(), Some("alice"));
+        assert_eq!(record.acct_status_type, Some(2));
+    }
+
+    #[test]
+    fn radius_accounting_record_absent_fields_are_none() {
+        use crate::radius_attrs;
+        let attributes = vec![RadiusAttribute {
+            kind: attrs::REPLY_MESSAGE,
+            value: b"unrelated",
+        }];
+        let record = radius_accounting_record(&attributes);
+        assert_eq!(record.user_name, None);
+        assert_eq!(record.acct_status_type, None);
+        assert_eq!(record.acct_session_id, None);
+        assert_eq!(record.proxy_state_count, 0);
+        assert_eq!(record.attribute_count, 1);
+        // Truncated Acct-Status-Type carries no status value.
+        let truncated = vec![RadiusAttribute {
+            kind: radius_attrs::ACCT_STATUS_TYPE,
+            value: &[0, 2],
+        }];
+        let record = radius_accounting_record(&truncated);
+        assert_eq!(record.acct_status_type, None);
+        assert_eq!(record.attribute_count, 1);
     }
 
     fn signed_accounting_request(

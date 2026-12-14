@@ -4121,9 +4121,14 @@ async fn stage_legacy_save_repairs_torn_tail_seq955() {
         );
         let after = std::fs::read(&journal_path).unwrap();
         assert_journal_is_single_valid_record(&after, "seq955 valid+torn");
-        assert!(
-            !after.windows(3).any(|w| w == b"abc"),
-            "seq955: torn tail bytes must be gone, got {after:?}"
+        // The exact single-record shape above proves the torn tail is gone:
+        // concatenating it would leave a 68-byte (or still-seeded) record.
+        // (A substring search for the torn bytes would be flaky here: the
+        // fresh random hex record may itself contain "abc".)
+        assert_ne!(
+            &after[..64],
+            suffix.as_bytes(),
+            "seq955: repaired journal must hold the fresh record, not the seeded one"
         );
         assert!(
             !stage_file.exists(),
@@ -5536,9 +5541,8 @@ async fn stage_sidecar_journal_torn_tail_append_repairs_seq963() {
             "seq963: every journal line must be lowercase hex, got {line:?}"
         );
     }
-    assert!(
-        !after.windows(3).any(|window| window == b"abc"),
-        "seq963: torn tail bytes must be gone, got {after:?}"
-    );
+    // The exact two-record equality above proves the torn tail is gone;
+    // a substring search for the torn bytes would be flaky because a
+    // random hex record may itself contain "abc".
     stage_sync_test_clear(&sidecar_path);
 }

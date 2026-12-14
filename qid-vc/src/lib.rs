@@ -65,7 +65,8 @@ pub use oid4vp_verifier::{
 };
 pub use status::{
     CredentialRevocationRequest, CredentialStatus, CredentialStatusPublic,
-    CredentialStatusResponse, revoke_credential, revoke_credential_from_bearer,
+    CredentialStatusResponse, TokenStatusListRef, encode_token_status_list, revoke_credential,
+    revoke_credential_from_bearer, token_status_list_uri,
 };
 pub use verifier::{
     PresentationProof, PresentationVerification, PresentationVerificationRequest,
@@ -102,6 +103,10 @@ pub fn vc_routes<R: Repository>() -> Router<Arc<SharedState<R>>> {
         .route(
             "/vc/v1/status/:credential_id",
             get(status::credential_status::<R>),
+        )
+        .route(
+            "/vc/v1/status-list/:realm_id",
+            get(status::token_status_list::<R>),
         )
         .route(
             "/vc/v1/status/:credential_id/revoke",

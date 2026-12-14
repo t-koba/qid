@@ -1948,6 +1948,7 @@ requiring an admin API session.
 | `GET` | `/vc/v1/types/qid_identity/v1`, `/vc/v1/types/qid_identity/v1/` | SD-JWT VC Type Metadata for `qid_identity_dc_sd_jwt`; served only with a valid HTTPS `server.public_base_url` (otherwise `404`), independent of current signer eligibility. |
 | `POST` | `/vc/v1/credential` | Credential endpoint. |
 | `GET` | `/vc/v1/status/:credential_id` | Public credential status: revocation and expiry only, no subject or revocation details. |
+| `GET` | `/vc/v1/status-list/:realm_id` | Token Status List for the realm (`404` if the realm is unknown or has no VC issuer signer): a signed `statuslist+jwt` (`application/statuslist+jwt`) whose `status_list` claim (`bits: 1`, zlib-compressed LSB-first `lst`) reflects indexed revocations; 5-minute `exp`. Public and unauthenticated, like the per-credential status lookup. |
 | `POST` | `/vc/v1/status/:credential_id/revoke` | Revoke credential status (holder-only). |
 | `POST` | `/vc/v1/presentation/verify` | Verify presentation. |
 | `POST` | `/vc/v1/verifier/request`, `/vc/v1/verifier/request/` | OID4VP verifier request initiation (authenticated; returns `request_uri`, `client_id`, and `state`). |
@@ -2033,7 +2034,7 @@ credential-response encryption). The issued compact credential is
 `vct`, RFC 9901 `_sd` digests (`_sd_alg: sha-256`), holder-bound `cnf.jwk`
 (public members plus `kid` only when supplied), always-disclosed mandatory
 `sub` alongside each available optional `email`/`name`, and a qid-specific
-`qid_status` pointer (`credential_id` plus `status_endpoint`); the issuer JWT
+`qid_status` pointer (`credential_id` plus `status_endpoint`) and a draft Token Status List `status` claim (`status_list` with the credential's per-issuer `idx` and the `GET /vc/v1/status-list/:realm_id` URI); the issuer JWT
 carries no `sub` in the clear and no key-binding JWT is attached at issuance.
 The same `vct` is served as JSON at
 `GET /vc/v1/types/qid_identity/v1` (draft-28 entries with `path`/`sd`/
@@ -2053,8 +2054,14 @@ eligibility. Small placeholder shapes
 { "credentials": [{ "credential": "<issuer-jwt>~<disclosure>~...~" }] }
 ```
 
-This bounded implementation does not claim full OID4VCI, OID4VP, or HAIP
-conformance, Token Status List conformance, or full RFC 9901 or
+Credentials in the private `qid_identity_sd_jwt` and `dc+sd-jwt` formats
+also carry the Token Status List `status` claim described above, and
+revocation through `POST /vc/v1/status/:credential_id/revoke` flips the
+corresponding bit in the signed list served at
+`GET /vc/v1/status-list/:realm_id`; records written before index allocation
+existed have no index and are not part of the list. This bounded
+implementation does not claim full OID4VCI, OID4VP, or HAIP conformance, full
+Token Status List conformance, or full RFC 9901 or
 `draft-ietf-oauth-sd-jwt-vc-28` conformance.
 
 Credential revocation is subject-bound, not issuer-admin: the bearer token's

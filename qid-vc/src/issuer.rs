@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use crate::status::CredentialStatus;
+use crate::status::{CredentialStatus, TokenStatusListRef, token_status_list_uri};
 use crate::{
     CredentialFormat, bad_request, bearer_token, credential_configurations_for_issuer,
     decode_base64url_json, default_credential_configurations, error_response, internal_error,
@@ -339,6 +339,29 @@ pub async fn issue_credential_from_bearer<R: Repository>(
     credential.holder_binding = Some(holder_binding);
     let status = credential_status_record(&user.realm_id, &credential);
     state.repo.store_vc_credential_status(&status).await?;
+    // The store assigned the per-issuer Token Status List index atomically;
+    // read it back so the signed payload carries the final status object.
+    // Store-then-read keeps today's error semantics: a store failure still
+    // fails issuance before anything is signed.
+    let assigned = state
+        .repo
+        .get_vc_credential_status(&credential.status.credential_id)
+        .await?
+        .ok_or_else(|| internal_error("credential status missing after store"))?;
+    if default_status_list_uri {
+        // Only credentials whose status this issuer serves (the default
+        // per-credential status URI) carry a draft list pointer. A
+        // caller-supplied `status_list_uri` override points status at an
+        // external location this issuer does not own, so emitting our list
+        // URI there would be a false pointer: omit `status_list` and keep
+        // the caller's URI untouched.
+        if let Some(idx) = assigned.status_list_index {
+            credential.status.status_list = Some(TokenStatusListRef {
+                idx,
+                uri: token_status_list_uri(&realm.issuer, &realm.id),
+            });
+        }
+    }
 
     let credential_json = serde_json::to_value(&credential)
         .map_err(|e| internal_error(format!("credential serialization: {e}")))?;
@@ -640,9 +663,11 @@ pub async fn issue_dc_sd_jwt_from_bearer<R: Repository>(
         .filter(|expires_at| *expires_at <= i64::MAX as u64)
         .ok_or_else(|| bad_request("Credential lifetime is out of range"))?;
     let status_id = new_credential_id();
-    // qid custom status pointer: an HTTPS endpoint URL, never a Token
-    // Status List. The persistent record keeps the legacy `status_list_uri`
-    // storage column, but the issued `qid_status` member is `status_endpoint`.
+    // qid custom status pointer: an HTTPS endpoint URL. The persistent
+    // record keeps the legacy `status_list_uri` storage column, but the
+    // issued `qid_status` member is `status_endpoint`. Alongside it, the
+    // credential carries the draft Token Status List `status` claim once
+    // the store has assigned this credential its per-issuer index.
     let status_endpoint = format!(
         "{}/vc/v1/status/{}",
         state.plan.public_base_url.trim_end_matches('/'),
@@ -666,6 +691,29 @@ pub async fn issue_dc_sd_jwt_from_bearer<R: Repository>(
     }
     disclosures.sort();
     digests.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    // Persist before signing so the signed payload can carry the assigned
+    // Token Status List index. A signing failure after this point leaves an
+    // orphan record whose index bit stays 0 (not revoked) forever: harmless,
+    // since no credential referencing it was ever issued.
+    let record = VcCredentialStatusRecord {
+        credential_id: status_id.clone(),
+        realm_id: user.realm_id.clone(),
+        subject: user.id.clone(),
+        issuer: realm.issuer.clone(),
+        status_list_uri: status_endpoint.clone(),
+        issued_at: now,
+        expires_at,
+        revoked: false,
+        revocation_reason: None,
+        revoked_at: None,
+        status_list_index: None,
+    };
+    state.repo.store_vc_credential_status(&record).await?;
+    let assigned = state
+        .repo
+        .get_vc_credential_status(&status_id)
+        .await?
+        .ok_or_else(|| internal_error("vc credential status record missing after store"))?;
     let holder_public_jwk = public_holder_jwk_value(&holder_jwk);
     let mut extra = std::collections::HashMap::new();
     extra.insert("vct".to_string(), Value::String(vct));
@@ -673,6 +721,17 @@ pub async fn issue_dc_sd_jwt_from_bearer<R: Repository>(
         "cnf".to_string(),
         serde_json::json!({ "jwk": holder_public_jwk }),
     );
+    if let Some(idx) = assigned.status_list_index {
+        extra.insert(
+            "status".to_string(),
+            serde_json::json!({
+                "status_list": {
+                    "idx": idx,
+                    "uri": crate::status::token_status_list_uri(&realm.issuer, &realm.id),
+                }
+            }),
+        );
+    }
     extra.insert(
         "qid_status".to_string(),
         serde_json::json!({
@@ -695,22 +754,6 @@ pub async fn issue_dc_sd_jwt_from_bearer<R: Repository>(
     let issuer_jwt = signer
         .sign_with_typ(&jwt_claims, "dc+sd-jwt")
         .map_err(|e| internal_error(format!("credential JWT signing: {e}")))?;
-    // Persist only after successful signing so a signing failure never leaves
-    // an orphan status record.
-    let record = VcCredentialStatusRecord {
-        credential_id: status_id.clone(),
-        realm_id: user.realm_id.clone(),
-        subject: user.id.clone(),
-        issuer: realm.issuer.clone(),
-        status_list_uri: status_endpoint.clone(),
-        issued_at: now,
-        expires_at,
-        revoked: false,
-        revocation_reason: None,
-        revoked_at: None,
-        status_list_index: None,
-    };
-    state.repo.store_vc_credential_status(&record).await?;
     let mut compact = issuer_jwt;
     compact.push('~');
     for disclosure in disclosures {
@@ -1340,6 +1383,10 @@ pub fn issue_sd_jwt_credential(
             status_list_uri: status_list_uri.to_string(),
             revoked: false,
             revocation_reason: None,
+            // The Token Status List index is assigned atomically at store
+            // time; the issuance call site reads it back and fills this in
+            // before signing.
+            status_list: None,
         },
         holder_binding: None,
     };

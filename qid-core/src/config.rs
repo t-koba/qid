@@ -771,28 +771,19 @@ fn validate_directory_providers(config: &QidConfig) -> QidResult<()> {
                     ),
                 });
             }
-            if connection
-                .page_size
-                .is_some_and(|size| size == 0 || size > protocol::MAX_DIRECTORY_PAGE_SIZE)
-            {
+            if connection.page_size.is_some_and(|size| size == 0) {
                 return Err(QidError::Config {
                     message: format!(
-                        "provider {} of realm {} page_size must be between 1 and {}",
-                        provider.id,
-                        realm.id,
-                        protocol::MAX_DIRECTORY_PAGE_SIZE
+                        "provider {} of realm {} page_size must be positive",
+                        provider.id, realm.id
                     ),
                 });
             }
-            if connection.max_entries.is_some_and(|entries| {
-                entries == 0 || entries > protocol::MAX_DIRECTORY_SEARCH_ENTRIES_LIMIT
-            }) {
+            if connection.max_entries.is_some_and(|entries| entries == 0) {
                 return Err(QidError::Config {
                     message: format!(
-                        "provider {} of realm {} max_entries must be between 1 and {}",
-                        provider.id,
-                        realm.id,
-                        protocol::MAX_DIRECTORY_SEARCH_ENTRIES_LIMIT
+                        "provider {} of realm {} max_entries must be positive",
+                        provider.id, realm.id
                     ),
                 });
             }
@@ -812,15 +803,15 @@ fn validate_webhook_provider(provider: &DirectoryProviderConfig) -> QidResult<()
         provider.connection != DirectoryConnectionConfig::default()
             || provider.sync != DirectorySyncConfig::default()
             || provider.attribute_mapping != DirectoryAttributeMapping::default()
-            || !(1..=protocol::MAX_HR_REQUEST_BYTES).contains(&limits.max_request_bytes)
-            || !(1..=protocol::MAX_DIRECTORY_SEARCH_ENTRIES_LIMIT).contains(&limits.max_records)
+            || limits.max_request_bytes == 0
+            || limits.max_records == 0
     } else {
         provider.webhook.is_some()
     };
     if invalid {
         return Err(QidError::Config {
             message: format!(
-                "provider {}: webhook accepts only webhook limits (bytes 1..=8388608, records 1..=10000000); connection, sync and mapping must remain defaults; webhook settings require type webhook",
+                "provider {}: webhook accepts only positive webhook limits; connection, sync and mapping must remain defaults; webhook settings require type webhook",
                 provider.id
             ),
         });
@@ -906,14 +897,11 @@ fn validate_csv_directory_provider(
             ),
         });
     }
-    if connection.max_entries.is_some_and(|entries| {
-        entries == 0 || entries > protocol::MAX_DIRECTORY_SEARCH_ENTRIES_LIMIT
-    }) {
+    if connection.max_entries.is_some_and(|entries| entries == 0) {
         return Err(QidError::Config {
             message: format!(
-                "provider {} of realm {realm_id} max_entries must be between 1 and {}",
-                provider.id,
-                protocol::MAX_DIRECTORY_SEARCH_ENTRIES_LIMIT
+                "provider {} of realm {realm_id} max_entries must be positive",
+                provider.id
             ),
         });
     }

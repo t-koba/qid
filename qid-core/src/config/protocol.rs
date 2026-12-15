@@ -2724,20 +2724,11 @@ pub struct DirectoryConnectionConfig {
     pub tls_insecure_skip_verify: bool,
 }
 
-/// The largest page a directory search may request. The bound keeps one
-/// search round's work and memory finite.
-pub const MAX_DIRECTORY_PAGE_SIZE: u32 = 1000;
-
 /// The most entries one directory search may collect when the configuration
 /// does not say. The bound keeps a search's memory finite and is above the
 /// number of objects the supported directory servers are documented to hold,
 /// so an ordinary large directory still syncs.
 pub const MAX_DIRECTORY_SEARCH_ENTRIES: u32 = 1_000_000;
-
-/// The largest entry ceiling a configuration may ask for. The limit keeps a
-/// wrong value from turning one search into an allocation the host cannot
-/// serve.
-pub const MAX_DIRECTORY_SEARCH_ENTRIES_LIMIT: u32 = 10_000_000;
 
 /// The bind credentials a directory search uses, if any.
 pub fn bind_credentials<'a>(
@@ -2769,7 +2760,8 @@ pub const DIRECTORY_PROVIDER_TYPES: [&str; 4] = ["ldap", "active-directory", "cs
 
 /// Providers eligible for periodic pulls; inbound webhook bindings are never polled.
 pub const DIRECTORY_SYNC_PROVIDER_TYPES: [&str; 3] = ["ldap", "active-directory", "csv"];
-pub const MAX_HR_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+/// The default most bytes an inbound HR webhook body may hold.
+pub const DEFAULT_HR_MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -2780,7 +2772,7 @@ pub struct DirectoryWebhookConfig {
 impl Default for DirectoryWebhookConfig {
     fn default() -> Self {
         Self {
-            max_request_bytes: MAX_HR_REQUEST_BYTES,
+            max_request_bytes: DEFAULT_HR_MAX_REQUEST_BYTES,
             max_records: MAX_DIRECTORY_SEARCH_ENTRIES,
         }
     }

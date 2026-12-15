@@ -3636,7 +3636,7 @@ fn the_boolean_or_object_form_names_the_offending_field() {
 }
 
 #[test]
-fn a_directory_entry_ceiling_must_be_within_the_supported_range() {
+fn a_directory_entry_ceiling_must_be_positive() {
     let mut config = minimal_config();
     config.realms[0].protocols.directory.providers = vec![DirectoryProviderConfig {
         webhook: None,
@@ -3660,10 +3660,9 @@ fn a_directory_entry_ceiling_must_be_within_the_supported_range() {
     config.realms[0].protocols.directory.providers[0]
         .connection
         .max_entries = Some(10_000_001);
-    let err = config
+    config
         .validate()
-        .expect_err("a ceiling above the limit is a configuration fault");
-    assert!(err.message().contains("max_entries"), "{}", err.message());
+        .expect("a ceiling above the old limit is accepted");
     config.realms[0].protocols.directory.providers[0]
         .connection
         .max_entries = Some(2_000_000);
@@ -3673,7 +3672,7 @@ fn a_directory_entry_ceiling_must_be_within_the_supported_range() {
 }
 
 #[test]
-fn a_directory_page_size_must_be_within_the_supported_range() {
+fn a_directory_page_size_must_be_positive() {
     let mut config = minimal_config();
     config.realms[0].protocols.directory.providers = vec![DirectoryProviderConfig {
         webhook: None,
@@ -3697,10 +3696,9 @@ fn a_directory_page_size_must_be_within_the_supported_range() {
     config.realms[0].protocols.directory.providers[0]
         .connection
         .page_size = Some(1001);
-    let err = config
+    config
         .validate()
-        .expect_err("a page size above the bound is a configuration fault");
-    assert!(err.message().contains("page_size"), "{}", err.message());
+        .expect("a page size above the old bound is accepted");
     config.realms[0].protocols.directory.providers[0]
         .connection
         .page_size = Some(500);
@@ -4154,7 +4152,7 @@ fn a_csv_directory_provider_accepts_only_default_or_unset_connect_timeout() {
 }
 
 #[test]
-fn webhook_configuration_is_bounded_disabled_by_default_and_type_specific() {
+fn webhook_configuration_requires_positive_limits_disabled_by_default_and_type_specific() {
     use super::protocol::*;
     let mut provider = csv_provider("unused");
     provider.provider_type = "webhook".into();
@@ -4163,30 +4161,36 @@ fn webhook_configuration_is_bounded_disabled_by_default_and_type_specific() {
     provider.enabled = false;
     assert!(validate_webhook_provider(&provider).is_ok());
     let limits = DirectoryWebhookConfig::default();
-    assert_eq!(limits.max_request_bytes, MAX_HR_REQUEST_BYTES);
+    assert_eq!(limits.max_request_bytes, DEFAULT_HR_MAX_REQUEST_BYTES);
     assert_eq!(limits.max_records, MAX_DIRECTORY_SEARCH_ENTRIES);
-    for bytes in [0, MAX_HR_REQUEST_BYTES + 1] {
-        provider.webhook = Some(DirectoryWebhookConfig {
-            max_request_bytes: bytes,
-            ..Default::default()
-        });
-        assert!(validate_webhook_provider(&provider).is_err());
-    }
-    for count in [0, MAX_DIRECTORY_SEARCH_ENTRIES_LIMIT + 1] {
-        provider.webhook = Some(DirectoryWebhookConfig {
-            max_records: count,
-            ..Default::default()
-        });
-        assert!(validate_webhook_provider(&provider).is_err());
-    }
+    provider.webhook = Some(DirectoryWebhookConfig {
+        max_request_bytes: 0,
+        ..Default::default()
+    });
+    assert!(validate_webhook_provider(&provider).is_err());
+    provider.webhook = Some(DirectoryWebhookConfig {
+        max_request_bytes: DEFAULT_HR_MAX_REQUEST_BYTES + 1,
+        ..Default::default()
+    });
+    assert!(validate_webhook_provider(&provider).is_ok());
+    provider.webhook = Some(DirectoryWebhookConfig {
+        max_records: 0,
+        ..Default::default()
+    });
+    assert!(validate_webhook_provider(&provider).is_err());
+    provider.webhook = Some(DirectoryWebhookConfig {
+        max_records: 10_000_001,
+        ..Default::default()
+    });
+    assert!(validate_webhook_provider(&provider).is_ok());
     provider.webhook = Some(DirectoryWebhookConfig {
         max_request_bytes: 1,
         max_records: 1,
     });
     assert!(validate_webhook_provider(&provider).is_ok());
     provider.webhook = Some(DirectoryWebhookConfig {
-        max_request_bytes: MAX_HR_REQUEST_BYTES,
-        max_records: MAX_DIRECTORY_SEARCH_ENTRIES_LIMIT,
+        max_request_bytes: DEFAULT_HR_MAX_REQUEST_BYTES,
+        max_records: 10_000_001,
     });
     assert!(validate_webhook_provider(&provider).is_ok());
     provider.connection.url = "ldap://unused.invalid".into();

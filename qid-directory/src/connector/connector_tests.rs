@@ -1,5 +1,5 @@
 use super::*;
-use qid_core::config::{MAX_DIRECTORY_SEARCH_ENTRIES, MAX_DIRECTORY_SEARCH_ENTRIES_LIMIT};
+use qid_core::config::MAX_DIRECTORY_SEARCH_ENTRIES;
 
 /// In-memory test connector that returns pre-configured entries.
 pub(super) struct TestDirectoryConnector {
@@ -119,14 +119,11 @@ fn the_configured_ceiling_is_the_bound_the_search_uses() {
 }
 
 #[test]
-fn a_ceiling_above_the_limit_is_clamped() {
-    // The loader rejects a ceiling above the limit, and a caller that skips
-    // the loader cannot ask for more than a host can serve.
+fn a_ceiling_above_the_old_limit_is_used_as_configured() {
+    // Queue sizes and entry ceilings are deployment policy: the search uses
+    // the configured ceiling exactly as given.
     let progress = PagedSearch::new(1000, Some(u32::MAX));
-    assert_eq!(
-        progress.max_entries,
-        MAX_DIRECTORY_SEARCH_ENTRIES_LIMIT as usize
-    );
+    assert_eq!(progress.max_entries, u32::MAX as usize);
 }
 
 #[test]

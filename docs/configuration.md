@@ -1117,8 +1117,8 @@ An LDAP or Active Directory provider's `connection` holds:
 | `bind_password` | The bind password for that DN. |
 | `base_dn` | The subtree the sync reads. |
 | `connect_timeout_seconds` | The timeout in seconds for the bind, the search and the unbind. Defaults to 10; the connect itself is not bounded by it. |
-| `page_size` | The page size an RFC 2696 paged search requests. Between 1 and 1000; a value outside that range is rejected when the configuration loads. |
-| `max_entries` | The most entries one directory search or CSV batch may collect. Defaults to 1,000,000; between 1 and 10,000,000, and a value outside that range is rejected when the configuration loads. |
+| `page_size` | The page size an RFC 2696 paged search requests. Must be positive; zero is rejected when the configuration loads. |
+| `max_entries` | The most entries one directory search or CSV batch may collect. Defaults to 1,000,000; must be positive, and zero is rejected when the configuration loads. |
 | `tls_insecure_skip_verify` | Skip the TLS certificate verification. This disables the server name check as well as the chain check, so it applies to the whole connection. |
 
 For a realm whose directory is enabled, every provider, enabled or not, needs a
@@ -1329,10 +1329,10 @@ protocols:
 ```
 
 `webhook.max_request_bytes` defaults to 8 MiB (8,388,608 bytes), the same
-ceiling as CSV HR files; allowed range is 1..=8,388,608. The raw body is bounded
+ceiling as CSV HR files; it must be positive. The raw body is bounded
 before JSON parsing. `webhook.max_records` defaults to
-`MAX_DIRECTORY_SEARCH_ENTRIES` (1,000,000), allowed range
-1..=`MAX_DIRECTORY_SEARCH_ENTRIES_LIMIT` (10,000,000), checked before preflight.
+`MAX_DIRECTORY_SEARCH_ENTRIES` (1,000,000) and must be positive,
+checked before preflight.
 Omitting the `webhook` block uses those defaults. Unknown keys are rejected.
 The block is rejected on non-webhook types. For webhooks, `connection`,
 `sync`, and `attribute_mapping` must be omitted or equal their defaults;
@@ -1358,11 +1358,12 @@ search expects the PagedResults control on every page, so a directory that does
 not implement RFC 2696 paging must be read without a page size. A directory
 that ignores the request fails the sync rather than returning a partial result.
 
-One search collects at most 1,000,000 entries. That ceiling is above the
+One search collects at most the configured `max_entries`, or 1,000,000 entries
+when the configuration does not say. That default is above the
 number of objects the supported directory servers are documented to hold, so an
 ordinary large directory still syncs. A provider's connection raises the
 ceiling with `max_entries` when its directory holds more; the setting is
-rejected when the configuration loads unless it is between 1 and 10,000,000.
+rejected when the configuration loads unless it is positive.
 The pages a search may fetch follow from the ceiling and the requested page
 size, so a directory that keeps handing back a paging cookie fails the sync
 with the bound in the error instead of running forever. The entry ceiling

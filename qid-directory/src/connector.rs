@@ -5,10 +5,7 @@
 //! entries into the canonical [`LdapDirectoryEntry`] used by qid's sync engine.
 
 use async_trait::async_trait;
-use qid_core::config::{
-    MAX_DIRECTORY_SEARCH_ENTRIES, MAX_DIRECTORY_SEARCH_ENTRIES_LIMIT, bind_credentials,
-    valid_bind_dn,
-};
+use qid_core::config::{MAX_DIRECTORY_SEARCH_ENTRIES, bind_credentials, valid_bind_dn};
 use qid_core::{
     config::{DirectoryAttributeMapping, DirectoryConnectionConfig, DirectorySyncConfig},
     error::{QidError, QidResult},
@@ -600,13 +597,9 @@ impl PagedSearch {
     /// The bounds for a search that requests `page_size` entries per page.
     ///
     /// The entry ceiling is the configured one, or the default when the
-    /// configuration does not say. The ceiling is clamped to the limit the
-    /// configuration loader accepts, so a caller that skips the loader
-    /// cannot ask for more than a host can serve.
+    /// configuration does not say.
     fn new(page_size: usize, max_entries: Option<u32>) -> Self {
-        let max_entries = max_entries
-            .unwrap_or(MAX_DIRECTORY_SEARCH_ENTRIES)
-            .min(MAX_DIRECTORY_SEARCH_ENTRIES_LIMIT) as usize;
+        let max_entries = max_entries.unwrap_or(MAX_DIRECTORY_SEARCH_ENTRIES) as usize;
         // A search without paging fetches one page, so the page bound is
         // one; a paged search may fetch the pages the entry ceiling allows
         // at the requested page size.

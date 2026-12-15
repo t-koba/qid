@@ -65,6 +65,12 @@ PostgreSQL applies the shared versioned migrations with SQLite-only foreign-key 
 
 Migration source files use LF on every platform to keep new checksums stable. For databases created by older CRLF checkouts, the migrator accepts only the SHA-384 checksum of identical migration SQL with CRLF line endings; it preserves the recorded checksum and still rejects other changes.
 
+**Client registration upgrade.** Previously `client_registration_id` used `''` for CIMD access tokens and pre-fence records; serde defaulted a missing field to `''`. CIMD authorization codes stored the document URL. The field is now required: `null` (`None`) means CIMD document identity; a nonempty string (`Some`) is the issuing registration's internal `Client.id`, not the public `client_id`. Registered issuance is always fenced against that live registration. Deleting a registration revokes only its access tokens, not CIMD tokens sharing the public ID; the realm/client grant sweep is unchanged.
+
+Stop writers and back up the store before installation. For file storage, rewrite every authorization code, access token, token family, PAR request, device authorization grant, backchannel authentication grant and CIAM consent grant. For registered issuance, match `(realm_id, client_id)` to the issuing client and set `client_registration_id` to its internal `id`. Preserve existing registration IDs; never substitute a replacement registration. For CIMD issuance set it to `null`. Add the field to pre-fence rows by the same rule. Resolve uncertain ownership from issuance records before deploying; missing or empty fields prevent loading.
+
+SQL migration `20261215000003` fills empty strings from `clients.id` by `(realm_id, client_id)` first, then converts remaining empty strings to NULL. Review recycled public IDs and missing registrations before migration. Nonempty values are preserved, so outstanding old CIMD codes with URL bindings must be reissued.
+
 After applying the SQL schema migrations for custom SCIM User filters, the
 migrator backfills equality keys, numeric minimum/maximum keys, and exact and
 canonical-caseless byte keys for custom string substring filters from stored

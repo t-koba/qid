@@ -1269,7 +1269,7 @@ async fn assert_ciam_repository_round_trip(
     .await
     .unwrap();
     let consent = CiamConsentGrant {
-        client_registration_id: "client-ciam".to_string(),
+        client_registration_id: Some("client-ciam".to_string()),
         id: "consent-1".to_string(),
         realm_id: "realm-ciam".to_string(),
         user_id: "user-ciam".to_string(),
@@ -1506,7 +1506,7 @@ impl CiamDeletionFixture {
                 updated_at: 200,
             },
             consent: CiamConsentGrant {
-                client_registration_id: "client".into(),
+                client_registration_id: Some("client".into()),
                 id: format!("consent-{id}"),
                 realm_id: "realm-ciam-delete".into(),
                 user_id: id.into(),
@@ -2992,7 +2992,7 @@ async fn test_authorization_code_crud() {
     .await
     .unwrap();
     let code = AuthorizationCode {
-        client_registration_id: "client-1".to_string(),
+        client_registration_id: Some("client-1".to_string()),
         id_token_verified_claims: None,
         userinfo_verified_claims: None,
         code_hash: "abc123".to_string(),
@@ -3138,7 +3138,7 @@ async fn test_device_authorization_grant_polling_crud() {
     .await
     .unwrap();
     let grant = DeviceAuthorizationGrant {
-        client_registration_id: "device-client".to_string(),
+        client_registration_id: Some("device-client".to_string()),
         resource: Vec::new(),
         audience: Vec::new(),
         device_code_hash: "device-code-hash".to_string(),
@@ -3223,7 +3223,7 @@ async fn test_backchannel_authentication_grant_crud() {
     .await
     .unwrap();
     let grant = BackchannelAuthenticationGrant {
-        client_registration_id: "ciba-client".to_string(),
+        client_registration_id: Some("ciba-client".to_string()),
         resource: Vec::new(),
         audience: Vec::new(),
         auth_req_id_hash: "auth-req-hash".to_string(),
@@ -3297,7 +3297,7 @@ fn test_family(
     deadline: Option<u64>,
 ) -> qid_core::models::TokenFamily {
     qid_core::models::TokenFamily {
-        client_registration_id: "client-1".to_string(),
+        client_registration_id: Some("client-1".to_string()),
         userinfo_verified_claims: None,
         id: id.to_string(),
         user_id: user_id.to_string(),
@@ -3431,7 +3431,7 @@ async fn test_access_token_crud() {
         family_id: None,
         user_id: "user-at".to_string(),
         client_id: "client-1".to_string(),
-        client_registration_id: "".to_string(),
+        client_registration_id: None,
         realm_id: "realm-at".to_string(),
         scopes: vec!["api".to_string()],
         audience: vec!["client-1".to_string()],
@@ -5741,6 +5741,7 @@ async fn test_polling_grant_target_migration_defaults_existing_rows() {
         sqlx::raw_sql(sql).execute(&pool).await.unwrap();
     }
     sqlx::query("INSERT INTO realms (id, tenant_id, issuer, created_at) VALUES ('test', 'tenant', 'https://id.example.com', 1)").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO clients (id, realm_id, client_id, client_type, redirect_uris, grant_types) VALUES ('registration', 'test', 'client', 'public', '[]', '[]')").execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO device_authorization_grants (device_code_hash, user_code, client_id, realm_id, scopes, expires_at, created_at) VALUES ('device', 'user-code', 'client', 'test', '[\"read\"]', 3000, 1)").execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO backchannel_authentication_grants (auth_req_id_hash, client_id, realm_id, login_hint, scopes, expires_at, created_at) VALUES ('ciba', 'client', 'test', 'user@example.com', '[\"read\"]', 3000, 1)").execute(&pool).await.unwrap();
     sqlx::raw_sql(include_str!(
@@ -5752,6 +5753,8 @@ async fn test_polling_grant_target_migration_defaults_existing_rows() {
     for sql in [
         include_str!("../migrations/20250618000029_ciam_records.sql"),
         include_str!("../migrations/20261215000001_client_registration_fence.sql"),
+        include_str!("../migrations/20261215000002_client_registration_access_tokens.sql"),
+        include_str!("../migrations/20261215000003_registration_explicit_form.sql"),
     ] {
         sqlx::raw_sql(sql).execute(&pool).await.unwrap();
     }
@@ -5760,6 +5763,10 @@ async fn test_polling_grant_target_migration_defaults_existing_rows() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(
+        device.client_registration_id.as_deref(),
+        Some("registration")
+    );
     assert!(device.resource.is_empty() && device.audience.is_empty());
     assert_eq!(device.scopes, ["read"]);
     let ciba = repo

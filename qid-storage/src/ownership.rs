@@ -19,13 +19,13 @@ pub(super) fn ensure_same_binding<T: PartialEq>(
 /// and public client id. A recycled public id under a new registration does
 /// not satisfy a record bound to the deleted one.
 pub(super) fn client_registration_conflict(
-    registration_id: &str,
+    registration_id: Option<&str>,
     client_id: &str,
     realm_id: &str,
 ) -> QidError {
     QidError::Conflict {
         message: format!(
-            "client registration {registration_id} for client {client_id} in realm {realm_id} is not registered"
+            "client registration {registration_id:?} for client {client_id} in realm {realm_id} is not registered"
         ),
     }
 }
@@ -67,7 +67,7 @@ pub(super) fn ensure_row_present(
 }
 
 pub(super) fn validate_cimd_code(code: &qid_core::models::AuthorizationCode) -> QidResult<()> {
-    if code.client_registration_id != code.client_id
+    if code.client_registration_id.is_some()
         || qid_core::oauth::cimd::identifier(&code.client_id).is_none()
     {
         return Err(QidError::Conflict {

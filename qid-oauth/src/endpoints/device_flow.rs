@@ -119,7 +119,7 @@ pub async fn device_authorization<R: Repository>(
         device_code_hash: qid_core::util::sha256_base64url(&device_code),
         user_code: user_code.clone(),
         client_id: client.client_id.clone(),
-        client_registration_id: client.id.clone(),
+        client_registration_id: Some(client.id.clone()),
         realm_id: realm.id.clone(),
         scopes: scope,
         resource,
@@ -263,9 +263,10 @@ pub async fn device_verification_page<R: Repository>(
             .get_client_by_client_id(&RealmId::from(grant.realm_id.clone()), &grant.client_id)
             .await
         {
-            Ok(Some(client)) => {
-                qid_core::oauth::client_registration_matches(&grant.client_registration_id, &client)
-            }
+            Ok(Some(client)) => qid_core::oauth::client_registration_matches(
+                grant.client_registration_id.as_deref(),
+                &client,
+            ),
             _ => false,
         }
     }
@@ -409,7 +410,10 @@ async fn approve_device_authorization<R: Repository>(
             .get_client_by_client_id(&RealmId::from(grant.realm_id.clone()), &grant.client_id)
             .await?
             .is_some_and(|client| {
-                qid_core::oauth::client_registration_matches(&grant.client_registration_id, &client)
+                qid_core::oauth::client_registration_matches(
+                    grant.client_registration_id.as_deref(),
+                    &client,
+                )
             });
         if !live {
             return Err(QidError::NotFound {
@@ -542,7 +546,10 @@ pub(crate) async fn device_code_grant<R: Repository>(
         .ok_or_else(|| QidError::NotFound {
             resource: format!("client {}", grant.client_id),
         })?;
-    if !qid_core::oauth::client_registration_matches(&grant.client_registration_id, &client) {
+    if !qid_core::oauth::client_registration_matches(
+        grant.client_registration_id.as_deref(),
+        &client,
+    ) {
         return Err(QidError::Unauthorized {
             message: "client_id does not match device_code".to_string(),
         });
@@ -802,7 +809,7 @@ mod tests {
         let approved_at = now - 600;
         let device_code = "device-code-with-old-approval";
         let grant = DeviceAuthorizationGrant {
-            client_registration_id: "device-client-id".into(),
+            client_registration_id: Some("device-client-id".into()),
             device_code_hash: qid_core::util::sha256_base64url(device_code),
             user_code: "ABCD-EFGH".into(),
             client_id: "device-client".into(),
@@ -1226,7 +1233,7 @@ mod tests {
         let stale_code = "reuse-device-code-stale";
         let stale_hash = qid_core::util::sha256_base64url(stale_code);
         repo.store_device_authorization_grant(&DeviceAuthorizationGrant {
-            client_registration_id: "reg-a".into(),
+            client_registration_id: Some("reg-a".into()),
             device_code_hash: stale_hash.clone(),
             user_code: "ABCD-EFGH".into(),
             client_id: "reuse-client".into(),
@@ -1254,7 +1261,7 @@ mod tests {
         // a grant carrying its own registration id.
         let live_code = "reuse-device-code-live";
         repo.store_device_authorization_grant(&DeviceAuthorizationGrant {
-            client_registration_id: "reg-b".into(),
+            client_registration_id: Some("reg-b".into()),
             device_code_hash: qid_core::util::sha256_base64url(live_code),
             user_code: "IJKL-MNOP".into(),
             client_id: "reuse-client".into(),
@@ -1318,7 +1325,7 @@ mod tests {
             .unwrap();
         let now = qid_core::util::now_seconds();
         repo.store_device_authorization_grant(&DeviceAuthorizationGrant {
-            client_registration_id: "reg-a".into(),
+            client_registration_id: Some("reg-a".into()),
             device_code_hash: qid_core::util::sha256_base64url("reuse-device-code-stale-page"),
             user_code: "STALE-PAGE".into(),
             client_id: "reuse-client".into(),
@@ -1343,7 +1350,7 @@ mod tests {
             .await
             .unwrap();
         repo.store_device_authorization_grant(&DeviceAuthorizationGrant {
-            client_registration_id: "reg-b".into(),
+            client_registration_id: Some("reg-b".into()),
             device_code_hash: qid_core::util::sha256_base64url("reuse-device-code-live-page"),
             user_code: "LIVE-PAGE".into(),
             client_id: "reuse-client".into(),
@@ -1451,7 +1458,7 @@ mod tests {
         let stale_req_id = "reuse-auth-req-id-stale";
         let stale_hash = qid_core::util::sha256_base64url(stale_req_id);
         repo.store_backchannel_authentication_grant(&BackchannelAuthenticationGrant {
-            client_registration_id: "reg-a".into(),
+            client_registration_id: Some("reg-a".into()),
             auth_req_id_hash: stale_hash.clone(),
             client_id: "reuse-client".into(),
             realm_id: "test".into(),
@@ -1480,7 +1487,7 @@ mod tests {
         // a grant carrying its own registration id.
         let live_req_id = "reuse-auth-req-id-live";
         repo.store_backchannel_authentication_grant(&BackchannelAuthenticationGrant {
-            client_registration_id: "reg-b".into(),
+            client_registration_id: Some("reg-b".into()),
             auth_req_id_hash: qid_core::util::sha256_base64url(live_req_id),
             client_id: "reuse-client".into(),
             realm_id: "test".into(),

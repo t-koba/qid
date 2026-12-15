@@ -201,7 +201,7 @@ impl From<DeviceRow> for Device {
 pub(in crate::sql) struct ParRequestRow {
     request_uri: String,
     client_id: String,
-    client_registration_id: String,
+    client_registration_id: Option<String>,
     realm_id: String,
     params_json: String,
     expires_at: i64,

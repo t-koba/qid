@@ -1052,7 +1052,10 @@ async fn userinfo_verified_claims<R: Repository>(
         .await
         .ok()?
         .filter(|client| client.realm_id == realm.id && client.client_id == decoded.client_id)?;
-    if !qid_core::oauth::client_registration_matches(&family.client_registration_id, &client) {
+    if !qid_core::oauth::client_registration_matches(
+        family.client_registration_id.as_deref(),
+        &client,
+    ) {
         return None;
     }
     let policy =
@@ -1074,7 +1077,10 @@ async fn userinfo_verified_claims<R: Repository>(
         .ok()?
         .into_iter()
         .filter(|grant| {
-            qid_core::oauth::client_registration_matches(&grant.client_registration_id, &client)
+            qid_core::oauth::client_registration_matches(
+                grant.client_registration_id.as_deref(),
+                &client,
+            )
         })
         .collect::<Vec<_>>();
     let allowed_frameworks: Vec<&str> = policy

@@ -10,7 +10,7 @@ use qid_storage::prelude::*;
 
 fn auth_code(hash: &str, realm: &str, client: &str, user: &str, now: u64) -> AuthorizationCode {
     AuthorizationCode {
-        client_registration_id: client.into(),
+        client_registration_id: Some(client.into()),
         id_token_verified_claims: None,
         userinfo_verified_claims: None,
         code_hash: hash.into(),

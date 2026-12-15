@@ -741,7 +741,7 @@ async fn issue_request_token(state: &SharedState<SqlRepository>, user: &User) ->
             act: None,
         },
         None,
-        "",
+        None,
     )
     .await
     .unwrap();
@@ -774,7 +774,7 @@ async fn issue_holder_credential_token(state: &SharedState<SqlRepository>, user:
             act: None,
         },
         None,
-        "",
+        None,
     )
     .await
     .unwrap();

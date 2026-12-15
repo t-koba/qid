@@ -42,24 +42,17 @@ pub struct AuthorizeRequest {
     pub dpop_jkt: Option<String>,
 }
 
+/// Use-side binding of a persisted grant to the live client registration.
+///
+/// A document identity never matches a registered client, even when the
+/// public identifier is reused.
+pub fn client_registration_matches(record: Option<&str>, client: &Client) -> bool {
+    record.is_some_and(|id| !id.is_empty() && id == client.id)
+}
+
 /// Grant types qid can redeem at the token endpoint. Registration and static
 /// client configuration share this set so that every configured grant is
 /// redeemable.
-/// Use-side binding of a persisted grant to the live client registration.
-///
-/// Every grant stores the internal registration identity (`Client.id`) that
-/// created it. A surviving record may only be consumed for the registration
-/// it names: deletion plus public-ID reuse must not let the new registration
-/// redeem the old one. An empty registration (rows written before the fence)
-/// never matches, so legacy records fail closed. CIMD codes use
-/// document-identity semantics (`client_registration_id` is the document URL,
-/// which is also the ephemeral client's id), so the same equality keeps
-/// registered-client authentication from redeeming a CIMD code and CIMD
-/// document authentication from redeeming a registered-client code.
-pub fn client_registration_matches(record_registration_id: &str, client: &Client) -> bool {
-    !record_registration_id.is_empty() && record_registration_id == client.id
-}
-
 pub fn is_supported_grant_type(grant_type: &str) -> bool {
     matches!(
         grant_type,
@@ -781,20 +774,11 @@ mod tests {
     #[test]
     fn registration_binds_grant_to_live_registration() {
         let live = registration_client("reg-new", "public-id");
-        // The creating registration may consume its own record.
-        assert!(client_registration_matches("reg-new", &live));
-        // A recycled public id under a new registration does not satisfy a
-        // record bound to the deleted one, and legacy rows without a
-        // registration never match, even for the original public client.
-        assert!(!client_registration_matches("reg-old", &live));
-        assert!(!client_registration_matches("", &live));
-        // CIMD codes use document-identity semantics: the ephemeral client's
-        // id is the document URL, so the same equality separates the flows.
-        let document = "https://rp.example/client?version=1";
-        let cimd = registration_client(document, document);
-        assert!(client_registration_matches(document, &cimd));
-        assert!(!client_registration_matches(document, &live));
-        assert!(!client_registration_matches("reg-new", &cimd));
+        assert!(client_registration_matches(Some("reg-new"), &live));
+        assert!(!client_registration_matches(Some("reg-old"), &live));
+        assert!(!client_registration_matches(None, &live));
+        let empty = registration_client("", "public-id");
+        assert!(!client_registration_matches(Some(""), &empty));
     }
 
     fn realm_with_resource_servers(

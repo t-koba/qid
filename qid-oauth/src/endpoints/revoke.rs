@@ -187,7 +187,10 @@ async fn revoke_refresh_token_family_if_owned<R: Repository>(
     };
     if family.client_id != client.client_id
         || family.realm_id != client.realm_id
-        || !qid_core::oauth::client_registration_matches(&family.client_registration_id, client)
+        || !qid_core::oauth::client_registration_matches(
+            family.client_registration_id.as_deref(),
+            client,
+        )
     {
         return Ok(false);
     }

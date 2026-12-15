@@ -532,7 +532,7 @@ where
     .await
     .unwrap();
     let grant = CiamConsentGrant {
-        client_registration_id: "client-consent".to_string(),
+        client_registration_id: Some("client-consent".to_string()),
         id: "consent-owner-1".to_string(),
         realm_id: "realm-consent".to_string(),
         user_id: "user-consent".to_string(),
@@ -582,7 +582,7 @@ where
     );
     repo.create_client(&other_realm_client).await.unwrap();
     let mut cross_realm = updated.clone();
-    cross_realm.client_registration_id = other_realm_client.id;
+    cross_realm.client_registration_id = Some(other_realm_client.id);
     cross_realm.realm_id = "realm-consent-other".to_string();
     cross_realm.user_id = "user-consent-realm".to_string();
     cross_realm.granted_claims = vec!["phone".to_string()];
@@ -599,7 +599,7 @@ where
         sample_cross_realm_client("other-client-id", &updated.realm_id, "client-other");
     repo.create_client(&other_client).await.unwrap();
     let mut cross_client = updated.clone();
-    cross_client.client_registration_id = other_client.id;
+    cross_client.client_registration_id = Some(other_client.id);
     cross_client.client_id = "client-other".to_string();
     cross_client.granted_claims = vec!["phone".to_string()];
     let error = repo
@@ -809,7 +809,7 @@ where
     .await
     .unwrap();
     let grant = CiamConsentGrant {
-        client_registration_id: "client-consent-revoke".to_string(),
+        client_registration_id: Some("client-consent-revoke".to_string()),
         id: "consent-revoke-1".to_string(),
         realm_id: "realm-consent-revoke".to_string(),
         user_id: "user-consent-revoke".to_string(),
@@ -4116,7 +4116,7 @@ where
     .await
     .unwrap();
     let mut expected = ParRequest {
-        client_registration_id: "client-par-consumption".into(),
+        client_registration_id: Some("client-par-consumption".into()),
         request_uri: "urn:par:consumption-contract".into(),
         client_id: "client-par-consumption".into(),
         realm_id: "realm-par-consumption".into(),
@@ -4193,7 +4193,7 @@ where
     .await
     .unwrap();
     let initial = ParRequest {
-        client_registration_id: "client-par-contract".into(),
+        client_registration_id: Some("client-par-contract".into()),
         request_uri: "urn:par:identity-contract".into(),
         client_id: "client-par-contract".into(),
         realm_id: "realm-par-contract".into(),
@@ -4225,7 +4225,7 @@ where
     .await
     .unwrap();
     let duplicate = ParRequest {
-        client_registration_id: "other-client".into(),
+        client_registration_id: Some("other-client".into()),
         request_uri: initial.request_uri.clone(),
         client_id: "other-client".into(),
         realm_id: "other-realm".into(),
@@ -4296,7 +4296,7 @@ where
     .await
     .unwrap();
     let incumbent = DeviceAuthorizationGrant {
-        client_registration_id: "client-device-contract".into(),
+        client_registration_id: Some("client-device-contract".into()),
         resource: vec!["https://api.example.com/device".into()],
         audience: vec!["api://device".into()],
         device_code_hash: "device-code-contract".into(),
@@ -4343,7 +4343,7 @@ where
     .await
     .unwrap();
     let duplicate_hash = DeviceAuthorizationGrant {
-        client_registration_id: "other-client".into(),
+        client_registration_id: Some("other-client".into()),
         resource: Vec::new(),
         audience: Vec::new(),
         device_code_hash: incumbent.device_code_hash.clone(),
@@ -4387,7 +4387,7 @@ where
     // A second grant that carries the incumbent user code under a distinct
     // hash is refused, and the new hash stays absent.
     let duplicate_code = DeviceAuthorizationGrant {
-        client_registration_id: "other-client".into(),
+        client_registration_id: Some("other-client".into()),
         resource: Vec::new(),
         audience: Vec::new(),
         device_code_hash: "device-code-contract-other".into(),
@@ -4475,7 +4475,7 @@ where
     .await
     .unwrap();
     let grant = DeviceAuthorizationGrant {
-        client_registration_id: "device-approval-contract-client".into(),
+        client_registration_id: Some("device-approval-contract-client".into()),
         resource: Vec::new(),
         audience: Vec::new(),
         device_code_hash: "device-approval-contract-hash".into(),
@@ -4522,7 +4522,7 @@ where
     // repository, so an atomic one-time approval must still yield one winner
     // and one conflict regardless of which future is polled first.
     let concurrent_grant = DeviceAuthorizationGrant {
-        client_registration_id: "device-approval-contract-client".into(),
+        client_registration_id: Some("device-approval-contract-client".into()),
         resource: Vec::new(),
         audience: Vec::new(),
         device_code_hash: "device-approval-contract-concurrent-hash".into(),
@@ -4636,7 +4636,7 @@ where
     .unwrap();
     // Expired grant: expiry is checked against the approval instant.
     let expired = DeviceAuthorizationGrant {
-        client_registration_id: "device-liveness-reg".into(),
+        client_registration_id: Some("device-liveness-reg".into()),
         resource: Vec::new(),
         audience: Vec::new(),
         device_code_hash: "device-liveness-expired-hash".into(),
@@ -4749,7 +4749,7 @@ where
     .await
     .unwrap();
     let incumbent = BackchannelAuthenticationGrant {
-        client_registration_id: "client-backchannel-contract".into(),
+        client_registration_id: Some("client-backchannel-contract".into()),
         resource: vec!["https://api.example.com/ciba".into()],
         audience: vec!["api://ciba".into()],
         auth_req_id_hash: "auth-req-contract".into(),
@@ -4801,7 +4801,7 @@ where
     .await
     .unwrap();
     let duplicate = BackchannelAuthenticationGrant {
-        client_registration_id: "other-client".into(),
+        client_registration_id: Some("other-client".into()),
         resource: Vec::new(),
         audience: Vec::new(),
         auth_req_id_hash: incumbent.auth_req_id_hash.clone(),
@@ -6460,7 +6460,7 @@ where
 
     fn family(id: &str, client: &Client, hash: &str) -> TokenFamily {
         TokenFamily {
-            client_registration_id: client.id.clone(),
+            client_registration_id: Some(client.id.clone()),
             userinfo_verified_claims: Some(serde_json::from_str("{}").unwrap()),
             id: id.into(),
             user_id: "client-delete-refresh-user".into(),
@@ -6621,8 +6621,7 @@ where
         );
     }
 }
-/// Deleting a registration ends only the access tokens bound to its public
-/// client id in its realm. Records stay for audit history, and a recreated
+/// Deleting a registration ends only its own access tokens. Records stay for audit history, and a recreated
 /// public id cannot inherit the old registration's revocation.
 pub async fn assert_client_delete_ends_access_tokens<R>(repo: &R)
 where
@@ -6681,14 +6680,14 @@ where
             .expect("create client for access delete contract failed");
     }
 
-    fn access_token(jti: &str, realm_id: &str, client_id: &str, user_id: &str) -> AccessToken {
+    fn access_token(jti: &str, client: &Client, user_id: &str) -> AccessToken {
         AccessToken {
             jti: jti.into(),
             family_id: None,
             user_id: user_id.into(),
-            client_id: client_id.into(),
-            client_registration_id: "".into(),
-            realm_id: realm_id.into(),
+            client_id: client.client_id.clone(),
+            client_registration_id: Some(client.id.clone()),
+            realm_id: client.realm_id.clone(),
             scopes: vec!["read".into()],
             audience: Vec::new(),
             resource: Vec::new(),
@@ -6716,20 +6715,17 @@ where
 
     let old_token = access_token(
         "client-delete-access-old-token",
-        realm.as_str(),
-        "reused-app",
+        &old,
         "client-delete-access-user",
     );
     let neighbour_token = access_token(
         "client-delete-access-neighbour-token",
-        realm.as_str(),
-        "other-app",
+        &neighbour,
         "client-delete-access-user",
     );
     let across_token = access_token(
         "client-delete-access-across-token",
-        other_realm.as_str(),
-        "reused-app",
+        &across,
         "client-delete-access-user-other",
     );
     for token in [&old_token, &neighbour_token, &across_token] {
@@ -6778,8 +6774,7 @@ where
         .expect("recreate client with the same public id failed");
     let fresh = access_token(
         "client-delete-access-fresh-token",
-        realm.as_str(),
-        "reused-app",
+        &replacement,
         "client-delete-access-user",
     );
     repo.create_access_token(&fresh)
@@ -6871,7 +6866,7 @@ where
             family_id: None,
             user_id: user_id.into(),
             client_id: client.client_id.clone(),
-            client_registration_id: client.id.clone(),
+            client_registration_id: Some(client.id.clone()),
             realm_id: client.realm_id.clone(),
             scopes: vec!["read".into()],
             audience: Vec::new(),
@@ -6960,7 +6955,7 @@ where
         ended.revoked,
         "deleted client's access token must be revoked"
     );
-    assert_eq!(ended.client_registration_id, old.id);
+    assert_eq!(ended.client_registration_id, Some(old.id));
     assert_eq!(ended.client_id, "reused-fence-app");
 
     let replacement = sample_cross_realm_client(
@@ -7000,18 +6995,17 @@ where
         !revoked(repo, &fresh.jti).await,
         "a fresh access token of the recreated client must stay live"
     );
-    // The empty registration keeps the existing unfenced insert: CIMD-issued
-    // rows never name a registered client, so the EXISTS fence must not
-    // apply to them.
+    // A document identity survives deletion of a same-public-id registration.
     let mut unfenced = access_token(
         "client-delete-access-fence-unfenced-token",
         &replacement,
         "client-delete-access-fence-user",
     );
-    unfenced.client_registration_id.clear();
+    unfenced.client_registration_id = None;
     repo.create_access_token(&unfenced)
         .await
         .expect("create unfenced access token failed");
+    repo.delete_client(&realm, &replacement.id).await.unwrap();
     assert!(
         !revoked(repo, &unfenced.jti).await,
         "an unfenced access token of the recreated client must stay live"
@@ -7090,7 +7084,7 @@ where
 
     fn code(hash: &str, client: &Client, user_id: &str) -> AuthorizationCode {
         AuthorizationCode {
-            client_registration_id: client.id.clone(),
+            client_registration_id: Some(client.id.clone()),
             id_token_verified_claims: Some(serde_json::from_str("{}").unwrap()),
             userinfo_verified_claims: Some(serde_json::from_str("{}").unwrap()),
             code_hash: hash.into(),
@@ -7117,7 +7111,7 @@ where
     }
     fn device(hash: &str, client: &Client, user_id: &str) -> DeviceAuthorizationGrant {
         DeviceAuthorizationGrant {
-            client_registration_id: client.id.clone(),
+            client_registration_id: Some(client.id.clone()),
             device_code_hash: hash.into(),
             user_code: hash.into(),
             client_id: client.client_id.clone(),
@@ -7136,7 +7130,7 @@ where
     }
     fn ciba(hash: &str, client: &Client, user_id: &str) -> BackchannelAuthenticationGrant {
         BackchannelAuthenticationGrant {
-            client_registration_id: client.id.clone(),
+            client_registration_id: Some(client.id.clone()),
             auth_req_id_hash: hash.into(),
             client_id: client.client_id.clone(),
             realm_id: client.realm_id.clone(),
@@ -7156,7 +7150,7 @@ where
     }
     fn par(uri: &str, client: &Client) -> ParRequest {
         ParRequest {
-            client_registration_id: client.id.clone(),
+            client_registration_id: Some(client.id.clone()),
             request_uri: uri.into(),
             client_id: client.client_id.clone(),
             realm_id: client.realm_id.clone(),

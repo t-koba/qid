@@ -214,7 +214,7 @@ impl Drop for TestFile {
 
 fn family(id: &str, hash: &str, deadline: Option<u64>) -> TokenFamily {
     TokenFamily {
-        client_registration_id: "client".to_string(),
+        client_registration_id: Some("client".to_string()),
         userinfo_verified_claims: None,
         id: id.to_string(),
         user_id: "user".to_string(),

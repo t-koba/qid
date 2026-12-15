@@ -479,7 +479,7 @@ async fn issue_token(
             act: None,
         },
         None,
-        "",
+        None,
     )
     .await
     .unwrap();

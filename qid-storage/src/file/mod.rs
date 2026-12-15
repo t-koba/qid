@@ -3188,13 +3188,17 @@ impl FileRepository {
     /// between cannot admit a new grant.
     pub(super) fn client_registration_live(
         clients: &HashMap<String, Client>,
-        registration_id: &str,
+        registration_id: Option<&str>,
         realm_id: &str,
         client_id: &str,
     ) -> QidResult<()> {
-        let live = clients
-            .get(registration_id)
-            .is_some_and(|client| client.realm_id == realm_id && client.client_id == client_id);
+        let Some(id) = registration_id else {
+            return Ok(());
+        };
+        let live = !id.is_empty()
+            && clients
+                .get(id)
+                .is_some_and(|client| client.realm_id == realm_id && client.client_id == client_id);
         if live {
             Ok(())
         } else {

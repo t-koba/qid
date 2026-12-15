@@ -1,5 +1,16 @@
 use serde::{Deserialize, Serialize};
 
+// Plain Option deserialization would silently treat a missing field as CIMD.
+pub(super) fn registration_id<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    let id = Option::<String>::deserialize(d)?;
+    if id.as_deref() == Some("") {
+        return Err(serde::de::Error::custom("empty client registration id"));
+    }
+    Ok(id)
+}
+
 /// A browser/session record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
@@ -44,14 +55,9 @@ pub struct AuthorizationCode {
     pub userinfo_verified_claims: Option<VerifiedClaimsSelector>,
     pub code_hash: String,
     pub client_id: String,
-    /// Internal registration identity of the client that created this record
-    /// (`Client.id`; for unregistered CIMD clients, the document URL). Stores refuse
-    /// creation once the named registration is gone; consumption requires
-    /// it to equal the live client's id (see
-    /// `crate::oauth::client_registration_matches`), so legacy rows without
-    /// one fail closed.
-    #[serde(default)]
-    pub client_registration_id: String,
+    /// Nonempty internal `Client.id`, or explicit null for CIMD document identity.
+    #[serde(deserialize_with = "super::oauth::registration_id")]
+    pub client_registration_id: Option<String>,
     pub user_id: String,
     pub realm_id: String,
     pub redirect_uri: String,
@@ -93,14 +99,9 @@ pub struct TokenFamily {
     pub id: String,
     pub user_id: String,
     pub client_id: String,
-    /// Internal registration identity of the client that created this record
-    /// (`Client.id`, never the reusable public `client_id`). Stores refuse
-    /// creation once the named registration is gone; consumption requires
-    /// it to equal the live client's id (see
-    /// `crate::oauth::client_registration_matches`), so legacy rows without
-    /// one fail closed.
-    #[serde(default)]
-    pub client_registration_id: String,
+    /// Nonempty internal `Client.id`, or explicit null for CIMD document identity.
+    #[serde(deserialize_with = "super::oauth::registration_id")]
+    pub client_registration_id: Option<String>,
     pub realm_id: String,
     pub current_refresh_hash: String,
     #[serde(default)]
@@ -143,13 +144,9 @@ pub struct AccessToken {
     pub family_id: Option<String>,
     pub user_id: String,
     pub client_id: String,
-    /// Internal registration identity of the client that created this record
-    /// (`Client.id`, never the reusable public `client_id`). Stores refuse
-    /// creation once the named registration is gone; empty for CIMD-issued
-    /// and legacy rows, which skip the registered-client fence (see
-    /// `crate::oauth::client_registration_matches`).
-    #[serde(default)]
-    pub client_registration_id: String,
+    /// Nonempty internal `Client.id`, or explicit null for CIMD document identity.
+    #[serde(deserialize_with = "super::oauth::registration_id")]
+    pub client_registration_id: Option<String>,
     pub realm_id: String,
     /// Pairwise subject established when this access token was issued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -273,14 +270,9 @@ pub struct Device {
 pub struct ParRequest {
     pub request_uri: String,
     pub client_id: String,
-    /// Internal registration identity of the client that created this record
-    /// (`Client.id`, never the reusable public `client_id`). Stores refuse
-    /// creation once the named registration is gone; consumption requires
-    /// it to equal the live client's id (see
-    /// `crate::oauth::client_registration_matches`), so legacy rows without
-    /// one fail closed.
-    #[serde(default)]
-    pub client_registration_id: String,
+    /// Nonempty internal `Client.id`, or explicit null for CIMD document identity.
+    #[serde(deserialize_with = "super::oauth::registration_id")]
+    pub client_registration_id: Option<String>,
     pub realm_id: String,
     pub params_json: serde_json::Value,
     pub expires_at: u64,
@@ -294,14 +286,9 @@ pub struct DeviceAuthorizationGrant {
     pub device_code_hash: String,
     pub user_code: String,
     pub client_id: String,
-    /// Internal registration identity of the client that created this record
-    /// (`Client.id`, never the reusable public `client_id`). Stores refuse
-    /// creation once the named registration is gone; consumption requires
-    /// it to equal the live client's id (see
-    /// `crate::oauth::client_registration_matches`), so legacy rows without
-    /// one fail closed.
-    #[serde(default)]
-    pub client_registration_id: String,
+    /// Nonempty internal `Client.id`, or explicit null for CIMD document identity.
+    #[serde(deserialize_with = "super::oauth::registration_id")]
+    pub client_registration_id: Option<String>,
     pub realm_id: String,
     pub scopes: Vec<String>,
     #[serde(default)]
@@ -328,14 +315,9 @@ pub fn default_device_poll_interval_seconds() -> u64 {
 pub struct BackchannelAuthenticationGrant {
     pub auth_req_id_hash: String,
     pub client_id: String,
-    /// Internal registration identity of the client that created this record
-    /// (`Client.id`, never the reusable public `client_id`). Stores refuse
-    /// creation once the named registration is gone; consumption requires
-    /// it to equal the live client's id (see
-    /// `crate::oauth::client_registration_matches`), so legacy rows without
-    /// one fail closed.
-    #[serde(default)]
-    pub client_registration_id: String,
+    /// Nonempty internal `Client.id`, or explicit null for CIMD document identity.
+    #[serde(deserialize_with = "super::oauth::registration_id")]
+    pub client_registration_id: Option<String>,
     pub realm_id: String,
     pub login_hint: String,
     pub binding_message: Option<String>,

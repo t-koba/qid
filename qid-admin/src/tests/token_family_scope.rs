@@ -104,7 +104,7 @@ async fn revoke_route_passes_validated_realm_to_storage() {
         .await
         .unwrap();
         repo.create_token_family(&TokenFamily {
-            client_registration_id: id.into(),
+            client_registration_id: Some(id.into()),
             userinfo_verified_claims: None,
             id: id.into(),
             realm_id: realm.into(),

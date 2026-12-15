@@ -69,6 +69,11 @@ impl FileRepository {
     ) -> QidResult<()> {
         crate::domain::validate_code_selectors(code)?;
         let mut store = self.store.write().await;
+        if cimd != code.client_registration_id.is_none() {
+            return Err(QidError::Conflict {
+                message: "incorrect code identity".into(),
+            });
+        }
         if cimd {
             if store
                 .clients
@@ -82,7 +87,7 @@ impl FileRepository {
         } else {
             Self::client_registration_live(
                 &store.clients,
-                &code.client_registration_id,
+                code.client_registration_id.as_deref(),
                 &code.realm_id,
                 &code.client_id,
             )?;
@@ -222,7 +227,7 @@ impl TokenRepository for FileRepository {
         let mut store = self.store.write().await;
         Self::client_registration_live(
             &store.clients,
-            &family.client_registration_id,
+            family.client_registration_id.as_deref(),
             &family.realm_id,
             &family.client_id,
         )?;
@@ -344,19 +349,12 @@ impl TokenRepository for FileRepository {
 
     async fn create_access_token(&self, token: &AccessToken) -> QidResult<()> {
         let mut store = self.store.write().await;
-        // Non-empty registrations are fenced like the other grants: the check
-        // shares this locked section with `delete_client`'s sweep, so a
-        // registration deleted in between cannot admit a new access token.
-        // Empty registrations (CIMD-issued and pre-fence legacy rows) keep
-        // the existing unfenced insert.
-        if !token.client_registration_id.is_empty() {
-            Self::client_registration_live(
-                &store.clients,
-                &token.client_registration_id,
-                &token.realm_id,
-                &token.client_id,
-            )?;
-        }
+        Self::client_registration_live(
+            &store.clients,
+            token.client_registration_id.as_deref(),
+            &token.realm_id,
+            &token.client_id,
+        )?;
         if store.access_tokens.contains_key(&token.jti) {
             return Err(QidError::Storage {
                 message: format!("duplicate token {}", token.jti),
@@ -384,7 +382,7 @@ impl TokenRepository for FileRepository {
         let mut store = self.store.write().await;
         Self::client_registration_live(
             &store.clients,
-            &req.client_registration_id,
+            req.client_registration_id.as_deref(),
             &req.realm_id,
             &req.client_id,
         )?;
@@ -424,7 +422,7 @@ impl TokenRepository for FileRepository {
         let mut store = self.store.write().await;
         Self::client_registration_live(
             &store.clients,
-            &grant.client_registration_id,
+            grant.client_registration_id.as_deref(),
             &grant.realm_id,
             &grant.client_id,
         )?;
@@ -490,15 +488,17 @@ impl TokenRepository for FileRepository {
                 message: "device authorization grant is already approved".to_string(),
             });
         }
-        if !store
-            .clients
-            .get(&snapshot.client_registration_id)
+        if !snapshot
+            .client_registration_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .and_then(|id| store.clients.get(id))
             .is_some_and(|client| {
                 client.realm_id == snapshot.realm_id && client.client_id == snapshot.client_id
             })
         {
             return Err(crate::ownership::client_registration_conflict(
-                &snapshot.client_registration_id,
+                snapshot.client_registration_id.as_deref(),
                 &snapshot.client_id,
                 &snapshot.realm_id,
             ));
@@ -565,7 +565,7 @@ impl TokenRepository for FileRepository {
         let mut store = self.store.write().await;
         Self::client_registration_live(
             &store.clients,
-            &grant.client_registration_id,
+            grant.client_registration_id.as_deref(),
             &grant.realm_id,
             &grant.client_id,
         )?;

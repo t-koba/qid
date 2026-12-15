@@ -229,7 +229,7 @@ async fn issue_access_token_with_scopes(
             act: None,
         },
         None,
-        "",
+        None,
     )
     .await
     .unwrap();
@@ -296,7 +296,7 @@ async fn credential_endpoint_issues_sd_jwt_for_authorized_scope() {
             act: None,
         },
         None,
-        "",
+        None,
     )
     .await
     .unwrap();
@@ -571,7 +571,7 @@ async fn credential_endpoint_rejects_missing_scope() {
             act: None,
         },
         None,
-        "",
+        None,
     )
     .await
     .unwrap();
@@ -987,7 +987,7 @@ async fn realm_issuers_isolate_credentials_keys_status_and_metadata() {
                 ..Default::default()
             },
             None,
-            "",
+            None,
         )
         .await
         .unwrap();
@@ -3311,7 +3311,7 @@ async fn dc_sd_jwt_rejects_missing_scope_and_wrong_audience() {
             act: None,
         },
         None,
-        "",
+        None,
     )
     .await
     .unwrap();

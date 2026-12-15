@@ -120,7 +120,7 @@ async fn file_authorization_code_single_use() {
     let repo = setup().await;
     let now = qid_core::util::now_seconds();
     let code = AuthorizationCode {
-        client_registration_id: "client-1".to_string(),
+        client_registration_id: Some("client-1".to_string()),
         id_token_verified_claims: None,
         userinfo_verified_claims: None,
         code_hash: "code-hash-1".to_string(),
@@ -161,7 +161,7 @@ async fn file_authorization_code_single_use() {
 
 fn test_family(id: &str, hash: &str, issued_at: u64, deadline: Option<u64>) -> TokenFamily {
     TokenFamily {
-        client_registration_id: "client-1".to_string(),
+        client_registration_id: Some("client-1".to_string()),
         userinfo_verified_claims: None,
         id: id.to_string(),
         user_id: "user-1".to_string(),
@@ -636,21 +636,18 @@ async fn file_polling_grant_targets_survive_reopen_and_legacy_records_default_em
     let path = std::env::temp_dir().join(format!("qid_grant_targets_{}.json", ulid::Ulid::new()));
     let repo = setup_at(path.clone()).await;
     let mut device: DeviceAuthorizationGrant = serde_json::from_value(serde_json::json!({
-        "device_code_hash": "device", "user_code": "user-code", "client_id": "client", "realm_id": "test",
+        "client_registration_id": "record", "device_code_hash": "device", "user_code": "user-code", "client_id": "client", "realm_id": "test",
         "scopes": ["read"], "user_id": null, "expires_at": 3000, "approved_at": null, "consumed": false, "created_at": 1
     })).unwrap();
     let mut ciba: BackchannelAuthenticationGrant = serde_json::from_value(serde_json::json!({
-        "auth_req_id_hash": "ciba", "client_id": "client", "realm_id": "test", "login_hint": "user@example.com",
+        "client_registration_id": "record", "auth_req_id_hash": "ciba", "client_id": "client", "realm_id": "test", "login_hint": "user@example.com",
         "binding_message": null, "scopes": ["read"], "user_id": null, "expires_at": 3000,
         "approved_at": null, "consumed": false, "created_at": 1
     })).unwrap();
     assert!(device.resource.is_empty() && device.audience.is_empty());
     assert!(ciba.resource.is_empty() && ciba.audience.is_empty());
-    assert!(device.client_registration_id.is_empty() && ciba.client_registration_id.is_empty());
     let client = sample_client("record", "test", "client");
     repo.create_client(&client).await.unwrap();
-    device.client_registration_id = client.id.clone();
-    ciba.client_registration_id = client.id;
     device.resource = vec!["https://api.example.com/bound".into()];
     device.audience = vec!["api://bound".into()];
     ciba.resource = device.resource.clone();
@@ -703,6 +700,12 @@ async fn file_polling_grant_targets_survive_reopen_and_legacy_records_default_em
         .unwrap();
     assert!(legacy.resource.is_empty() && legacy.audience.is_empty());
     drop(repo);
+    stored["device_authorization_grants"]["device"]
+        .as_object_mut()
+        .unwrap()
+        .remove("client_registration_id");
+    std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    assert!(FileRepository::new(path.to_str().unwrap()).await.is_err());
     std::fs::remove_file(path).unwrap();
 }
 
@@ -725,7 +728,7 @@ async fn file_device_user_code_ambiguity_fails_closed_without_changing_legacy_re
             device_code_hash.into(),
             serde_json::json!({
                 "device_code_hash": device_code_hash,
-                "user_code": "DUPLICATE-CODE",
+                "user_code": "DUPLICATE-CODE", "client_registration_id": "record",
                 "client_id": "client",
                 "realm_id": "test",
                 "scopes": ["read"],

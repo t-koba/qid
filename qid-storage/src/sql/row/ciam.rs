@@ -39,7 +39,7 @@ pub(in crate::sql) struct CiamConsentGrantRow {
     realm_id: String,
     user_id: String,
     client_id: String,
-    client_registration_id: String,
+    client_registration_id: Option<String>,
     granted_claims_json: String,
     terms_version: Option<String>,
     granted_at_epoch_seconds: i64,

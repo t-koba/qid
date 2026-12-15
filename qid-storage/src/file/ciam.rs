@@ -22,7 +22,7 @@ impl CiamRepository for FileRepository {
         let mut store = self.store.write().await;
         Self::client_registration_live(
             &store.clients,
-            &grant.client_registration_id,
+            grant.client_registration_id.as_deref(),
             &grant.realm_id,
             &grant.client_id,
         )?;

@@ -76,13 +76,21 @@ pub(super) async fn redeem_code<R: Repository>(
                 && auth_code.code_challenge_method.as_deref() == Some("S256")
         }
     };
+    let identity_matches = if cimd {
+        auth_code.client_registration_id.is_none()
+    } else {
+        qid_core::oauth::client_registration_matches(
+            auth_code.client_registration_id.as_deref(),
+            client,
+        )
+    };
     if code.starts_with(crate::client_metadata::CODE_PREFIX) != cimd
         || auth_code.used
         || auth_code.expires_at <= qid_core::util::now_seconds()
         || !redirect_uri_matches
         || auth_code.client_id != client.client_id
         || auth_code.realm_id != client.realm_id
-        || !qid_core::oauth::client_registration_matches(&auth_code.client_registration_id, client)
+        || !identity_matches
     {
         return Err(QidError::Unauthorized {
             message: "invalid code".to_string(),
@@ -211,10 +219,7 @@ pub(super) async fn redeem_code<R: Repository>(
         verified_claims: None,
     };
     if cimd {
-        // CIMD-issued access tokens keep the empty registration: the
-        // registered-client EXISTS fence must not apply to '' records, and the
-        // CIMD absence check already ran at authorization-code creation and
-        // redemption. Stores persist '' rows unfenced.
+        // The document, not a stored registration, identifies this client.
         let (access_token, expires_in) = issue_access_token(
             state,
             &issuer,
@@ -224,7 +229,7 @@ pub(super) async fn redeem_code<R: Repository>(
             &scopes,
             claims,
             sub_override.as_deref(),
-            "",
+            None,
         )
         .await?;
         log_token_issued(&auth_code.realm_id, &user.id);
@@ -268,7 +273,10 @@ pub(super) async fn redeem_code<R: Repository>(
             .ok()?
             .into_iter()
             .filter(|grant| {
-                qid_core::oauth::client_registration_matches(&grant.client_registration_id, client)
+                qid_core::oauth::client_registration_matches(
+                    grant.client_registration_id.as_deref(),
+                    client,
+                )
             })
             .collect::<Vec<_>>();
         let allowed_frameworks: Vec<&str> = policy
@@ -488,7 +496,7 @@ pub async fn client_credentials_grant<R: Repository>(
             verified_claims: None,
         },
         pairwise_subject.as_deref(),
-        &client.id,
+        Some(&client.id),
     )
     .await?;
 
@@ -577,7 +585,7 @@ pub async fn refresh_token_grant<R: Repository>(
     if family.client_id != authenticated_client.client_id
         || family.realm_id != authenticated_client.realm_id
         || !qid_core::oauth::client_registration_matches(
-            &family.client_registration_id,
+            family.client_registration_id.as_deref(),
             authenticated_client,
         )
     {
@@ -1055,7 +1063,7 @@ mod tests {
     ) -> TokenFamily {
         let client_id = &client.client_id;
         TokenFamily {
-            client_registration_id: client.id.clone(),
+            client_registration_id: Some(client.id.clone()),
             userinfo_verified_claims: None,
             id: id.to_string(),
             user_id: user_id.to_string(),
@@ -1188,7 +1196,7 @@ mod tests {
             refresh_test_client("client-id-record", "client-id", ClientType::Public, "none");
         repo.create_client(&client).await.unwrap();
         let auth_code = AuthorizationCode {
-            client_registration_id: client.id.clone(),
+            client_registration_id: Some(client.id.clone()),
             id_token_verified_claims: None,
             userinfo_verified_claims: None,
             code_hash: code_hash.to_string(),
@@ -1250,7 +1258,7 @@ mod tests {
         );
         repo.create_client(&client).await.unwrap();
         let par = ParRequest {
-            client_registration_id: client.id.clone(),
+            client_registration_id: Some(client.id.clone()),
             request_uri: request_uri.to_string(),
             client_id: "par-client".to_string(),
             realm_id: "test".to_string(),
@@ -1297,7 +1305,7 @@ mod tests {
         );
         repo.create_client(&client).await.unwrap();
         let grant = DeviceAuthorizationGrant {
-            client_registration_id: client.id.clone(),
+            client_registration_id: Some(client.id.clone()),
             resource: Vec::new(),
             audience: Vec::new(),
             device_code_hash: device_code_hash.to_string(),
@@ -1746,7 +1754,7 @@ mod tests {
         );
         repo.create_client(&client).await.unwrap();
         let grant = BackchannelAuthenticationGrant {
-            client_registration_id: client.id.clone(),
+            client_registration_id: Some(client.id.clone()),
             resource: Vec::new(),
             audience: Vec::new(),
             auth_req_id_hash: auth_req_id_hash.to_string(),
@@ -1991,7 +1999,7 @@ mod tests {
         seed_linked_session(&repo, "code-sess", &user.id, now + 3600).await;
         let code = "code-sess-code-1";
         repo.create_authorization_code(&AuthorizationCode {
-            client_registration_id: client.id.clone(),
+            client_registration_id: Some(client.id.clone()),
             id_token_verified_claims: None,
             userinfo_verified_claims: None,
             code_hash: util::sha256_base64url(code),
@@ -2066,7 +2074,7 @@ mod tests {
         repo.create_user(&user).await.unwrap();
         let code = "cap-code-1";
         repo.create_authorization_code(&AuthorizationCode {
-            client_registration_id: client.id.clone(),
+            client_registration_id: Some(client.id.clone()),
             id_token_verified_claims: None,
             userinfo_verified_claims: None,
             code_hash: util::sha256_base64url(code),
@@ -2137,7 +2145,7 @@ mod tests {
         repo.create_user(&user).await.unwrap();
         let code = "exp-code-1";
         repo.create_authorization_code(&AuthorizationCode {
-            client_registration_id: client.id.clone(),
+            client_registration_id: Some(client.id.clone()),
             id_token_verified_claims: None,
             userinfo_verified_claims: None,
             code_hash: util::sha256_base64url(code),

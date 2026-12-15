@@ -37,7 +37,7 @@ async fn assert_scope(repo: &impl Repository) {
     .await
     .unwrap();
     let mut expected = TokenFamily {
-        client_registration_id: "client-b".into(),
+        client_registration_id: Some("client-b".into()),
         userinfo_verified_claims: Some(
             serde_json::from_str(r#"{"claims":{"private_info":null}}"#).unwrap(),
         ),

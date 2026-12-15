@@ -23,7 +23,26 @@ use crate::{
 // INSERT: deletion takes FOR UPDATE before sweeping grants, so it either
 // sees the committed insert or the insert sees a missing registration.
 macro_rules! fenced_insert {
-    ($repo:expr, $before:literal, $after:literal) => {
+    // Only a document identity bypasses registration lookup. Cast before
+    // IS NULL so PostgreSQL can infer the type even for a null bind.
+    ($repo:expr, $insert:literal, $id:literal, $realm:literal, $client:literal, $after:literal) => {
+        fenced_insert!(
+            $repo,
+            concat!(
+                $insert,
+                " WHERE CAST(",
+                $id,
+                " AS TEXT) IS NULL OR EXISTS (SELECT 1 FROM clients WHERE id <> '' AND id = ",
+                $id,
+                " AND realm_id = ",
+                $realm,
+                " AND client_id = ",
+                $client
+            ),
+            $after
+        )
+    };
+    ($repo:expr, $before:expr, $after:literal) => {
         match $repo.database_kind {
             SqlDatabaseKind::Postgres => concat!($before, " FOR KEY SHARE", $after),
             SqlDatabaseKind::Sqlite => concat!($before, $after),
@@ -124,10 +143,13 @@ impl SqlRepository {
     /// write as a fence refusal or an identity conflict.
     async fn client_registration_live(
         &self,
-        registration_id: &str,
+        registration_id: Option<&str>,
         realm_id: &str,
         client_id: &str,
     ) -> QidResult<bool> {
+        let Some(registration_id) = registration_id else {
+            return Ok(true);
+        };
         let present: Option<i32> = sqlx::query_scalar(
             "SELECT 1 FROM clients WHERE id = $1 AND realm_id = $2 AND client_id = $3",
         )

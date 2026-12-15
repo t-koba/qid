@@ -1,6 +1,6 @@
 // Use-side binding of grants to the live client registration: deletion plus
 // public-ID reuse must not let the new registration redeem the old one, and
-// legacy rows without a registration fail closed.
+// document rows without a registration fail closed.
 
 fn reuse_code(
     code_hash: String,
@@ -10,7 +10,7 @@ fn reuse_code(
     now: u64,
 ) -> AuthorizationCode {
     AuthorizationCode {
-        client_registration_id: client.id.clone(),
+        client_registration_id: Some(client.id.clone()),
         id_token_verified_claims: None,
         userinfo_verified_claims: None,
         code_hash,
@@ -137,11 +137,11 @@ async fn reregistered_client_cannot_refresh_deleted_client_family() {
 }
 
 #[tokio::test]
-async fn legacy_code_without_registration_is_refused_for_original_client() {
-    let path = std::env::temp_dir().join(format!("qid_oauth_legacy_{}.json", ulid::Ulid::new()));
+async fn document_code_without_registration_is_refused_for_original_client() {
+    let path = std::env::temp_dir().join(format!("qid_oauth_document_{}.json", ulid::Ulid::new()));
     let path_str = path.to_str().unwrap().to_string();
-    let client_id = "legacy-client";
-    let code = "legacy-code-value";
+    let client_id = "document-client";
+    let code = "document-code-value";
     let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     let code_hash = util::sha256_base64url(code);
     {
@@ -149,18 +149,16 @@ async fn legacy_code_without_registration_is_refused_for_original_client() {
         repo.migrate().await.unwrap();
         create_test_realm(&repo, "test", "https://id.example.com").await;
         let client =
-            refresh_test_client("legacy-id", client_id, ClientType::Public, "none");
+            refresh_test_client("document-id", client_id, ClientType::Public, "none");
         repo.create_client(&client).await.unwrap();
-        let user = refresh_test_user("legacy-user");
+        let user = refresh_test_user("document-user");
         repo.create_user(&user).await.unwrap();
         let now = util::now_seconds();
         repo.create_authorization_code(&reuse_code(code_hash.clone(), &client, &user, verifier, now))
             .await
             .unwrap();
     }
-    // Simulate a pre-fence row: the stored code keeps its owner but loses
-    // the registration binding. The deletion sweep never ran here, so only
-    // the use-side check can refuse it.
+    // A document identity must not match the registered client.
     let raw = std::fs::read_to_string(&path).unwrap();
     let mut store: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let codes = store
@@ -170,7 +168,7 @@ async fn legacy_code_without_registration_is_refused_for_original_client() {
     let stored = codes
         .get_mut(code_hash.as_str())
         .expect("created code must be persisted");
-    stored["client_registration_id"] = serde_json::Value::String(String::new());
+    stored["client_registration_id"] = serde_json::Value::Null;
     assert_eq!(stored["used"], serde_json::Value::Bool(false));
     std::fs::write(&path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
 
@@ -192,9 +190,9 @@ async fn legacy_code_without_registration_is_refused_for_original_client() {
         .expect("original client row still exists");
     let error = authorization_code_grant(&state, &code_request(code, verifier), &client, None)
         .await
-        .expect_err("legacy code without registration must fail closed");
+        .expect_err("document code without registration must fail closed");
     assert!(
         matches!(error, QidError::Unauthorized { ref message } if message == "invalid code"),
-        "legacy refusal must stay generic, got {error:?}"
+        "document refusal must stay generic, got {error:?}"
     );
 }

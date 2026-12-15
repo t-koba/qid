@@ -11,14 +11,9 @@ pub struct CiamConsentGrant {
     pub realm_id: String,
     pub user_id: String,
     pub client_id: String,
-    /// Internal registration identity of the client that created this record
-    /// (`Client.id`, never the reusable public `client_id`). Stores refuse
-    /// creation once the named registration is gone; consumption requires
-    /// it to equal the live client's id (see
-    /// `crate::oauth::client_registration_matches`), so legacy rows without
-    /// one fail closed.
-    #[serde(default)]
-    pub client_registration_id: String,
+    /// Nonempty internal `Client.id`, or explicit null for CIMD document identity.
+    #[serde(deserialize_with = "super::oauth::registration_id")]
+    pub client_registration_id: Option<String>,
     pub granted_claims: Vec<String>,
     pub terms_version: Option<String>,
     pub granted_at_epoch_seconds: u64,

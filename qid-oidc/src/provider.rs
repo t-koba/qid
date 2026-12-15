@@ -643,7 +643,8 @@ async fn resolve_authorize_request<R: Repository>(
             .await?
             .ok_or_else(|| bad_request("client_id required"))?,
     };
-    if !qid_core::oauth::client_registration_matches(&par.client_registration_id, &client) {
+    if !qid_core::oauth::client_registration_matches(par.client_registration_id.as_deref(), &client)
+    {
         return Err(unauthorized("request_uri client mismatch"));
     }
     if consume_par {
@@ -1320,7 +1321,7 @@ async fn issue_authorization_code<R: Repository>(
         userinfo_verified_claims: selector("userinfo"),
         code_hash,
         client_id: client.client_id.clone(),
-        client_registration_id: client.id.clone(),
+        client_registration_id: (!req.cimd).then(|| client.id.clone()),
         user_id: auth_result.user.id.clone(),
         realm_id: client.realm_id.clone(),
         redirect_uri: req.redirect_uri.clone(),

@@ -36,7 +36,7 @@ async fn assert_scope(repo: &impl Repository) {
         family_id: None,
         user_id: "user-b".into(),
         client_id: "client-b".into(),
-        client_registration_id: "".into(),
+        client_registration_id: None,
         realm_id: "b".into(),
         scopes: vec!["read".into()],
         audience: vec!["api".into()],

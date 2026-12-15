@@ -19,7 +19,7 @@ impl CiamRepository for SqlRepository {
         // grant bound to a deleted registration cannot be created under a
         // recycled public client id.
         let result = sqlx::query(
-            fenced_insert!(self, "INSERT INTO ciam_consent_grants (id, realm_id, user_id, client_id, client_registration_id, granted_claims_json, terms_version, granted_at_epoch_seconds, revoked) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9 WHERE EXISTS (SELECT 1 FROM clients WHERE id = $5 AND realm_id = $2 AND client_id = $4", ") \
+            fenced_insert!(self, "INSERT INTO ciam_consent_grants (id, realm_id, user_id, client_id, client_registration_id, granted_claims_json, terms_version, granted_at_epoch_seconds, revoked) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9", "$5", "$2", "$4", ") \
              ON CONFLICT(id) DO UPDATE SET client_registration_id = excluded.client_registration_id, granted_claims_json = excluded.granted_claims_json, terms_version = excluded.terms_version, granted_at_epoch_seconds = excluded.granted_at_epoch_seconds, revoked = excluded.revoked \
              WHERE ciam_consent_grants.realm_id = excluded.realm_id AND ciam_consent_grants.user_id = excluded.user_id AND ciam_consent_grants.client_id = excluded.client_id"),
         )
@@ -38,14 +38,14 @@ impl CiamRepository for SqlRepository {
         if result.rows_affected() == 0
             && !self
                 .client_registration_live(
-                    &grant.client_registration_id,
+                    grant.client_registration_id.as_deref(),
                     &grant.realm_id,
                     &grant.client_id,
                 )
                 .await?
         {
             return Err(crate::ownership::client_registration_conflict(
-                &grant.client_registration_id,
+                grant.client_registration_id.as_deref(),
                 &grant.client_id,
                 &grant.realm_id,
             ));

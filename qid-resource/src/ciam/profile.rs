@@ -262,7 +262,7 @@ pub async fn consent_evaluate<R: Repository>(
                         .filter(|grant| {
                             !grant.revoked
                                 && qid_core::oauth::client_registration_matches(
-                                    &grant.client_registration_id,
+                                    grant.client_registration_id.as_deref(),
                                     &client,
                                 )
                         })
@@ -308,11 +308,22 @@ pub fn evaluate_consent(req: &ConsentEvaluationRequest) -> ConsentEvaluation {
     }
 }
 
+#[derive(Deserialize)]
+pub struct ConsentGrantRequest {
+    id: String,
+    user_id: String,
+    client_id: String,
+    granted_claims: Vec<String>,
+    terms_version: Option<String>,
+    granted_at_epoch_seconds: u64,
+    revoked: bool,
+}
+
 pub async fn consent_grant<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     headers: HeaderMap,
     Path(realm): Path<String>,
-    JsonObject(req): JsonObject<CiamConsentGrant>,
+    JsonObject(req): JsonObject<ConsentGrantRequest>,
 ) -> Response {
     if let Err(e) = session_auth::require_session(&headers, &state, &realm, &req.user_id).await {
         return e;
@@ -331,9 +342,17 @@ pub async fn consent_grant<R: Repository>(
         }
         Err(error) => return qid_http::error_response(error),
     };
-    let mut grant = req;
-    grant.realm_id = realm;
-    grant.client_registration_id = client.id;
+    let grant = CiamConsentGrant {
+        id: req.id,
+        realm_id: realm,
+        user_id: req.user_id,
+        client_id: req.client_id,
+        client_registration_id: Some(client.id),
+        granted_claims: req.granted_claims,
+        terms_version: req.terms_version,
+        granted_at_epoch_seconds: req.granted_at_epoch_seconds,
+        revoked: req.revoked,
+    };
     match state.repo.store_ciam_consent_grant(&grant).await {
         Ok(()) => (StatusCode::CREATED, Json(grant)).into_response(),
         Err(err) => qid_http::error_response(err),

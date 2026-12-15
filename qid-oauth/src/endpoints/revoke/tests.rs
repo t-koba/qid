@@ -121,7 +121,7 @@ async fn fixture() -> (TestFile, Arc<SharedState<AnyRepository>>) {
             family_id: None,
             realm_id: realm.into(),
             client_id: client_id.into(),
-            client_registration_id: "".into(),
+            client_registration_id: (realm == "test" && client_id == "client").then(|| client().id),
             user_id: "user".into(),
             scopes: vec!["read".into()],
             audience: vec!["api".into()],
@@ -241,7 +241,7 @@ async fn seed_families(repo: &(impl TokenRepository + qid_storage::ClientReposit
             repo.create_client(&registration).await.unwrap();
         }
         repo.create_token_family(&TokenFamily {
-            client_registration_id: registration.id.clone(),
+            client_registration_id: Some(registration.id.clone()),
             userinfo_verified_claims: None,
             id: id.into(),
             user_id: "user".into(),

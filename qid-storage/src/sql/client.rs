@@ -351,15 +351,9 @@ impl ClientRepository for SqlRepository {
                     .await
                     .map_err(storage_to_qid_error)?;
             }
-            // Access tokens name their registration exactly when fenced, so
-            // only the deleted registration's tokens end. Pre-fence legacy
-            // rows carry no registration and keep the realm+client sweep;
-            // CIMD '' rows sharing the public id are revoked with them (CIMD
-            // code creation is already refused while a registered client holds
-            // that id, so overlap is legacy/transitional only). A recreated
-            // public id under a new registration is unaffected.
+            // CIMD tokens belong to the document, not this registration.
             sqlx::query(
-                "UPDATE access_tokens SET revoked = 1 WHERE realm_id = $1 AND client_id = $2 AND (client_registration_id = $3 OR client_registration_id = '')",
+                "UPDATE access_tokens SET revoked = 1 WHERE realm_id = $1 AND client_id = $2 AND client_registration_id = $3",
             )
             .bind(realm_id.as_str())
             .bind(&client_id)

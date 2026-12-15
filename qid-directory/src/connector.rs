@@ -546,7 +546,7 @@ async fn fetch_search_entries(
     loop {
         if page_size > 0 {
             ldap.with_controls(ldap3::controls::PagedResults {
-                size: page_size as i32,
+                size: i32::try_from(page_size).unwrap_or(i32::MAX),
                 cookie: cookie.clone(),
             });
         }

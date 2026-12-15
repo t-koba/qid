@@ -1117,7 +1117,7 @@ An LDAP or Active Directory provider's `connection` holds:
 | `bind_password` | The bind password for that DN. |
 | `base_dn` | The subtree the sync reads. |
 | `connect_timeout_seconds` | The timeout in seconds for the bind, the search and the unbind. Defaults to 10; the connect itself is not bounded by it. |
-| `page_size` | The page size an RFC 2696 paged search requests. Must be positive; zero is rejected when the configuration loads. |
+| `page_size` | The page size an RFC 2696 paged search requests. Must be in 1..=2147483647 (the LDAP INTEGER range the paged-results control can carry); out-of-range values are rejected when the configuration loads. |
 | `max_entries` | The most entries one directory search or CSV batch may collect. Defaults to 1,000,000; must be positive, and zero is rejected when the configuration loads. |
 | `tls_insecure_skip_verify` | Skip the TLS certificate verification. This disables the server name check as well as the chain check, so it applies to the whole connection. |
 

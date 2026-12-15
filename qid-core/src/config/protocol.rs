@@ -2728,6 +2728,11 @@ pub struct DirectoryConnectionConfig {
 /// does not say. The bound keeps a search's memory finite and is above the
 /// number of objects the supported directory servers are documented to hold,
 /// so an ordinary large directory still syncs.
+/// The largest page size an RFC 2696 paged search can carry: the control's
+/// size is an LDAP INTEGER, so values above `i32::MAX` are not representable
+/// on the wire. Protocol-representable limit, not deployment policy.
+pub const MAX_DIRECTORY_PAGE_SIZE: u32 = i32::MAX as u32;
+
 pub const MAX_DIRECTORY_SEARCH_ENTRIES: u32 = 1_000_000;
 
 /// The bind credentials a directory search uses, if any.

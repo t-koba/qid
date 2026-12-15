@@ -3705,6 +3705,21 @@ fn a_directory_page_size_must_be_positive() {
     config
         .validate()
         .expect("a page size within the range is accepted");
+    // The paged-results size is an LDAP INTEGER: i32::MAX is representable,
+    // i32::MAX + 1 would encode negative on the wire and is rejected.
+    config.realms[0].protocols.directory.providers[0]
+        .connection
+        .page_size = Some(i32::MAX as u32);
+    config
+        .validate()
+        .expect("the largest representable page size is accepted");
+    config.realms[0].protocols.directory.providers[0]
+        .connection
+        .page_size = Some(i32::MAX as u32 + 1);
+    let err = config
+        .validate()
+        .expect_err("a page size above i32::MAX is not representable");
+    assert!(err.message().contains("page_size"), "{}", err.message());
 }
 
 #[test]

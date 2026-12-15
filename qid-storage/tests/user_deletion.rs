@@ -454,7 +454,7 @@ async fn sql_authentication_ownership_migration_drops_orphans_and_preserves_live
         resource: vec!["resource".into()],
         authorization_details: Some(json!([{"type": "example"}])),
         expires_at: 1000,
-        used: false,
+        used: true,
         created_at: 100,
         session_id: Some("session".into()),
         dpop_jkt: None,
@@ -533,7 +533,7 @@ async fn sql_authentication_ownership_migration_drops_orphans_and_preserves_live
                 "user_id": if live { Some("live") } else { None },
                 "expires_at": 1000,
                 "approved_at": if live { Some(150) } else { None },
-                "consumed": false,
+                "consumed": true,
                 "last_poll_at": 120,
                 "poll_interval_seconds": 10,
                 "created_at": 100
@@ -559,7 +559,7 @@ async fn sql_authentication_ownership_migration_drops_orphans_and_preserves_live
                 "user_id": if live { Some("live") } else { None },
                 "expires_at": 1000,
                 "approved_at": if live { Some(150) } else { None },
-                "consumed": false,
+                "consumed": true,
                 "last_poll_at": 120,
                 "poll_interval_seconds": 10,
                 "created_at": 100

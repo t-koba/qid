@@ -67,9 +67,12 @@ Migration source files use LF on every platform to keep new checksums stable. Fo
 
 **Client registration upgrade.** Previously `client_registration_id` used `''` for CIMD access tokens and pre-fence records; serde defaulted a missing field to `''`. CIMD authorization codes stored the document URL. The field is now required: `null` (`None`) means CIMD document identity; a nonempty string (`Some`) is the issuing registration's internal `Client.id`, not the public `client_id`. Registered issuance is always fenced against that live registration. Deleting a registration revokes only its access tokens, not CIMD tokens sharing the public ID; the realm/client grant sweep is unchanged.
 
-Stop writers and back up the store before installation. For file storage, rewrite every authorization code, access token, token family, PAR request, device authorization grant, backchannel authentication grant and CIAM consent grant. For registered issuance, match `(realm_id, client_id)` to the issuing client and set `client_registration_id` to its internal `id`. Preserve existing registration IDs; never substitute a replacement registration. For CIMD issuance set it to `null`. Add the field to pre-fence rows by the same rule. Resolve uncertain ownership from issuance records before deploying; missing or empty fields prevent loading.
+Stop writers and back up the store before installation. A missing or empty binding cannot establish issuance. Never infer it from a current registration or its absence. Retire ambiguous records before resuming service and issue fresh credentials.
 
-SQL migration `20261215000003` fills empty strings from `clients.id` by `(realm_id, client_id)` first, then converts remaining empty strings to NULL. Review recycled public IDs and missing registrations before migration. Nonempty values are preserved, so outstanding old CIMD codes with URL bindings must be reissued.
+- **File storage:** Before installation, delete every record with a missing or empty `client_registration_id`, or set that field to explicit `null` **and** mark the record terminal: `revoked: true` for access tokens, token families and CIAM consent grants; `used: true` for authorization codes and PAR requests; `consumed: true` for device and backchannel grants. Clear verified-claims selectors on used codes and revoked families. Missing or empty fields prevent loading by design.
+- **SQL:** Run migration `20261215000003` offline. It applies these terminal markers to every `''` binding (including pre-fence rows and old CIMD access tokens) and converts it to NULL. NULL on these retired rows does not establish CIMD issuance.
+
+Preserve nonempty values in both stores. Historical CIMD authorization codes bound to document URLs cannot be redeemed as new CIMD codes; restart authorization.
 
 After applying the SQL schema migrations for custom SCIM User filters, the
 migrator backfills equality keys, numeric minimum/maximum keys, and exact and

@@ -5751,22 +5751,41 @@ async fn test_polling_grant_target_migration_defaults_existing_rows() {
     .await
     .unwrap();
     for sql in [
+        include_str!("../migrations/20250630000004_token_family_refresh_deadline.sql"),
+        include_str!("../migrations/20261212000003_verified_claims_selectors.sql"),
         include_str!("../migrations/20250618000029_ciam_records.sql"),
         include_str!("../migrations/20261215000001_client_registration_fence.sql"),
         include_str!("../migrations/20261215000002_client_registration_access_tokens.sql"),
+        "INSERT INTO users (id, realm_id) VALUES ('user', 'test');
+         INSERT INTO token_families (id, user_id, client_id, realm_id, current_refresh_hash, issued_at, client_registration_id) VALUES
+             ('old', 'user', 'client', 'test', 'a', 1, ''), ('bound', 'user', 'client', 'test', 'b', 1, 'original');
+         INSERT INTO access_tokens (jti, user_id, client_id, realm_id, expires_at, issued_at, client_registration_id) VALUES
+             ('old', 'user', 'absent', 'test', 3000, 1, ''), ('bound', 'user', 'client', 'test', 3000, 1, 'original');
+         INSERT INTO par_requests (request_uri, client_id, realm_id, params_json, expires_at, created_at) VALUES ('uri', 'client', 'test', '{}', 3000, 1);
+         INSERT INTO ciam_consent_grants (id, realm_id, user_id, client_id, granted_claims_json, granted_at_epoch_seconds) VALUES ('consent', 'test', 'user', 'client', '[]', 1);",
         include_str!("../migrations/20261215000003_registration_explicit_form.sql"),
     ] {
         sqlx::raw_sql(sql).execute(&pool).await.unwrap();
     }
+    for query in [
+        "SELECT client_registration_id, revoked FROM access_tokens ORDER BY jti",
+        "SELECT client_registration_id, revoked FROM token_families ORDER BY id",
+    ] {
+        let rows: Vec<(Option<String>, i64)> =
+            sqlx::query_as(query).fetch_all(&pool).await.unwrap();
+        assert_eq!(rows, [(Some("original".into()), 0), (None, 1)]);
+    }
+    let terminal: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM par_requests WHERE used = 1 AND client_registration_id IS NULL)
+              + (SELECT COUNT(*) FROM ciam_consent_grants WHERE revoked = 1 AND client_registration_id IS NULL)",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(terminal, 2);
     let device = repo
         .get_device_authorization_grant("device")
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        device.client_registration_id.as_deref(),
-        Some("registration")
-    );
+    assert!(device.consumed && device.client_registration_id.is_none());
     assert!(device.resource.is_empty() && device.audience.is_empty());
     assert_eq!(device.scopes, ["read"]);
     let ciba = repo
@@ -5774,6 +5793,7 @@ async fn test_polling_grant_target_migration_defaults_existing_rows() {
         .await
         .unwrap()
         .unwrap();
+    assert!(ciba.consumed && ciba.client_registration_id.is_none());
     assert!(ciba.resource.is_empty() && ciba.audience.is_empty());
     assert_eq!(ciba.scopes, ["read"]);
     sqlx::raw_sql(r#"UPDATE device_authorization_grants SET audience = '"QZX"' WHERE device_code_hash = 'device'; UPDATE backchannel_authentication_grants SET resource = '"QZX"' WHERE auth_req_id_hash = 'ciba';"#)

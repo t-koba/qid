@@ -127,7 +127,7 @@ This guide records qid's current standards and protocol support boundaries. A he
   1. `value`: assign, or remove on null. Multiple assignments must be equal.
   2. `add`: union arrays in statement order, appending only new items or initializing an absent parameter.
   3. `default`: fill only an absent parameter. Multiple defaults must be equal.
-  4. `one_of`: intersect choices (an empty intersection is an error); a present scalar must match a choice, comparing `scope` as a whole string.
+  4. `one_of`: intersect choices (an empty intersection is an error); a present scalar must match a choice. Applying scalar-only `one_of` (§6.1.3.1.4) to `scope` is a policy error because policy operators treat `scope` as a string array (§6.1.3.1.8).
   5. `subset_of`: intersect allowlists and filter present arrays in their original order. Empty results are allowed.
   6. `superset_of`: union requirements; a present array must contain every required item.
   7. `essential`: merge by logical OR (omitted means false); true requires presence, not a nonempty value.

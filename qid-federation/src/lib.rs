@@ -1067,7 +1067,6 @@ fn string_array(value: &Value) -> Result<Vec<&str>, QidError> {
         .collect()
 }
 
-// Set operations split scope on spaces; one_of compares the whole string.
 fn scope_tokens(scope: &str) -> impl Iterator<Item = &str> {
     scope.split(' ').filter(|s| !s.is_empty())
 }
@@ -1159,7 +1158,9 @@ impl<'a> ParameterPolicy<'a> {
             return Err(invalid_policy());
         }
         if let Some(one) = &self.one {
-            if self.add.is_some()
+            // Federation §§6.1.3.1.8 and 6.1.3.1.4: scope is an array; one_of is scalar-only.
+            if claim == "scope"
+                || self.add.is_some()
                 || self.subset.is_some()
                 || self.superset.is_some()
                 || self

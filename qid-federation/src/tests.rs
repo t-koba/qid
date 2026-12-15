@@ -2939,33 +2939,26 @@ fn signed_policy_add_unions_in_order_before_default() {
 }
 
 #[test]
-fn signed_policy_one_of_intersects_literal_choices_even_when_absent() {
+fn signed_policy_rejects_one_of_on_scope_even_for_a_matching_string() {
     use serde_json::json;
     let mut chain = full_chain();
     chain[2].metadata_policy = rp_policy(json!({"scope":{"one_of":["openid email","phone"]}}));
-    for (policy, valid) in [
-        (json!({"one_of":["openid email","profile"]}), true),
-        (
-            json!({"one_of":["openid email"],"default":"openid email"}),
-            true,
-        ),
-        (
-            json!({"one_of":["openid email","profile"],"default":"profile"}),
-            false,
-        ),
-        (json!({"one_of":["profile"]}), false),
-    ] {
-        chain[1].metadata_policy = rp_policy(json!({"scope":policy}));
-        let result = validate_policy_chain(chain.clone());
-        if valid {
-            result.unwrap();
-        } else {
-            assert_eq!(
-                federation_error_code(&result.unwrap_err()),
-                "metadata_policy_invalid"
-            );
-        }
-    }
+    let assert_invalid = |chain| {
+        let err = validate_policy_chain(chain).unwrap_err();
+        assert_eq!(federation_error_code(&err), "metadata_policy_invalid");
+    };
+    assert_invalid(chain.clone());
+    chain[0]
+        .metadata
+        .as_mut()
+        .unwrap()
+        .openid_relying_party
+        .as_mut()
+        .unwrap()
+        .scope = Some("openid email".into());
+    assert_invalid(chain.clone());
+    chain[1].metadata_policy = rp_policy(json!({"scope":{"value":"openid email"}}));
+    assert_invalid(chain);
 }
 
 #[test]

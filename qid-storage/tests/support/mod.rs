@@ -4600,6 +4600,116 @@ where
     );
 }
 
+/// Approval is live-only: a consumed, expired or registration-orphaned
+/// device grant refuses with `Conflict` and keeps its pending state.
+pub async fn assert_device_authorization_grant_approval_requires_live_grant<R>(repo: &R)
+where
+    R: ClientRepository + RealmRepository + UserRepository + TokenRepository,
+{
+    let realm = RealmId("realm-device-approval-liveness".to_string());
+    repo.create_realm(
+        &TenantId("tenant-device-approval-liveness".to_string()),
+        &realm,
+        "https://device-approval-liveness.example.com",
+        None,
+    )
+    .await
+    .expect("create liveness realm failed");
+    repo.create_user(&User {
+        id: "device-liveness-user".to_string(),
+        realm_id: realm.0.clone(),
+        email: None,
+        email_verified: false,
+        display_name: None,
+        failed_login_attempts: 0,
+        locked_until: None,
+        org: None,
+    })
+    .await
+    .expect("create liveness user failed");
+    repo.create_client(&sample_cross_realm_client(
+        "device-liveness-reg",
+        realm.as_str(),
+        "device-liveness-client",
+    ))
+    .await
+    .unwrap();
+    // Expired grant: expiry is checked against the approval instant.
+    let expired = DeviceAuthorizationGrant {
+        client_registration_id: "device-liveness-reg".into(),
+        resource: Vec::new(),
+        audience: Vec::new(),
+        device_code_hash: "device-liveness-expired-hash".into(),
+        user_code: "DEVICE-LIVENESS-EXPIRED".into(),
+        client_id: "device-liveness-client".into(),
+        realm_id: realm.0.clone(),
+        scopes: vec![],
+        user_id: None,
+        expires_at: 1000,
+        approved_at: None,
+        consumed: false,
+        last_poll_at: None,
+        poll_interval_seconds: 5,
+        created_at: 1,
+    };
+    repo.store_device_authorization_grant(&expired)
+        .await
+        .expect("store expired grant");
+    let error = repo
+        .approve_device_authorization_grant(&expired.user_code, "device-liveness-user", 1200)
+        .await
+        .expect_err("expired grant must not approve");
+    assert!(
+        matches!(error, QidError::Conflict { .. }),
+        "expired grant approval returned {error:?}"
+    );
+    // Consumed grant: the deletion sweep leaves rows consumed for audit.
+    let consumed = DeviceAuthorizationGrant {
+        device_code_hash: "device-liveness-consumed-hash".into(),
+        user_code: "DEVICE-LIVENESS-CONSUMED".into(),
+        expires_at: 3000,
+        created_at: 1,
+        ..expired.clone()
+    };
+    repo.store_device_authorization_grant(&consumed)
+        .await
+        .expect("store consumable grant");
+    repo.consume_device_authorization_grant(&consumed.device_code_hash)
+        .await
+        .expect("consume grant");
+    let error = repo
+        .approve_device_authorization_grant(&consumed.user_code, "device-liveness-user", 1200)
+        .await
+        .expect_err("consumed grant must not approve");
+    assert!(
+        matches!(error, QidError::Conflict { .. }),
+        "consumed grant approval returned {error:?}"
+    );
+    // Orphaned registration: deleting the client sweeps the grant, so the
+    // surviving row is both consumed and unbound; approval must refuse.
+    let orphan = DeviceAuthorizationGrant {
+        device_code_hash: "device-liveness-orphan-hash".into(),
+        user_code: "DEVICE-LIVENESS-ORPHAN".into(),
+        expires_at: 3000,
+        created_at: 1,
+        ..expired.clone()
+    };
+    repo.store_device_authorization_grant(&orphan)
+        .await
+        .expect("store orphanable grant");
+    repo.delete_client(&realm, "device-liveness-reg")
+        .await
+        .expect("delete client");
+    let error = repo
+        .approve_device_authorization_grant(&orphan.user_code, "device-liveness-user", 1200)
+        .await
+        .expect_err("orphaned grant must not approve");
+    assert!(
+        matches!(error, QidError::Conflict { .. }),
+        "orphaned grant approval returned {error:?}"
+    );
+}
+
 /// The create-only contract of a backchannel authentication grant: the
 /// `auth_req_id_hash` names one grant, so a second grant with the same hash
 /// is refused with `Conflict` and the incumbent keeps its owner, payload,

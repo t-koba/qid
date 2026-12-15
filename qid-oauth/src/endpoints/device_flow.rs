@@ -247,6 +247,28 @@ pub async fn device_verification_page<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     Query(query): Query<DeviceVerificationQuery>,
 ) -> Response {
+    // A grant is shown only while it is live: unconsumed, unexpired and
+    // still bound to the current registration for its public client id.
+    // Anything else reuses the expired/unknown-usercode refusal below.
+    async fn grant_is_live<R: Repository>(
+        state: &SharedState<R>,
+        grant: &DeviceAuthorizationGrant,
+        now: u64,
+    ) -> bool {
+        if grant.consumed || grant.expires_at <= now {
+            return false;
+        }
+        match state
+            .repo
+            .get_client_by_client_id(&RealmId::from(grant.realm_id.clone()), &grant.client_id)
+            .await
+        {
+            Ok(Some(client)) => {
+                qid_core::oauth::client_registration_matches(&grant.client_registration_id, &client)
+            }
+            _ => false,
+        }
+    }
     let grant = match query.user_code.as_deref() {
         None => None,
         Some(code) => match super::error_response_or_return!(
@@ -256,11 +278,15 @@ pub async fn device_verification_page<R: Repository>(
                 .await
         ) {
             Some(grant)
-                if grant.expires_at > qid_core::util::now_seconds()
-                    && oauth_feature_enabled(&state, &grant.realm_id, |oauth| {
-                        oauth.device_authorization.enabled
-                    }) =>
+                if oauth_feature_enabled(&state, &grant.realm_id, |oauth| {
+                    oauth.device_authorization.enabled
+                }) =>
             {
+                if !grant_is_live(&state, &grant, qid_core::util::now_seconds()).await {
+                    return qid_http::error_response(QidError::NotFound {
+                        resource: "device authorization grant".to_string(),
+                    });
+                }
                 Some(grant)
             }
             _ => {
@@ -365,6 +391,31 @@ async fn approve_device_authorization<R: Repository>(
         return Err(QidError::BadRequest {
             message: "device authorization is disabled".to_string(),
         });
+    }
+
+    // Browser approval handles only live grants: unconsumed, unexpired and
+    // still bound to the current registration. A swept or replaced grant
+    // refuses like an unknown user code; the storage write below rechecks
+    // the same conditions atomically.
+    {
+        let now = qid_core::util::now_seconds();
+        if grant.consumed || grant.expires_at <= now {
+            return Err(QidError::NotFound {
+                resource: "device authorization grant".to_string(),
+            });
+        }
+        let live = state
+            .repo
+            .get_client_by_client_id(&RealmId::from(grant.realm_id.clone()), &grant.client_id)
+            .await?
+            .is_some_and(|client| {
+                qid_core::oauth::client_registration_matches(&grant.client_registration_id, &client)
+            });
+        if !live {
+            return Err(QidError::NotFound {
+                resource: "device authorization grant".to_string(),
+            });
+        }
     }
 
     let cookie_name = &realm_cfg.browser_session.cookie_name;
@@ -1257,6 +1308,136 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reregistered_client_browser_verification_refuses_swept_grant() {
+        let (dir, state, repo) = reuse_test_state().await;
+        repo.create_client(&reuse_test_client("reg-a", "reuse-client"))
+            .await
+            .unwrap();
+        let now = qid_core::util::now_seconds();
+        repo.store_device_authorization_grant(&DeviceAuthorizationGrant {
+            client_registration_id: "reg-a".into(),
+            device_code_hash: qid_core::util::sha256_base64url("reuse-device-code-stale-page"),
+            user_code: "STALE-PAGE".into(),
+            client_id: "reuse-client".into(),
+            realm_id: "test".into(),
+            scopes: vec![],
+            resource: vec![],
+            audience: vec![],
+            user_id: None,
+            expires_at: now + 600,
+            approved_at: None,
+            consumed: false,
+            last_poll_at: None,
+            poll_interval_seconds: 5,
+            created_at: now,
+        })
+        .await
+        .unwrap();
+        repo.delete_client(&RealmId::from("test"), "reg-a")
+            .await
+            .unwrap();
+        repo.create_client(&reuse_test_client("reg-b", "reuse-client"))
+            .await
+            .unwrap();
+        repo.store_device_authorization_grant(&DeviceAuthorizationGrant {
+            client_registration_id: "reg-b".into(),
+            device_code_hash: qid_core::util::sha256_base64url("reuse-device-code-live-page"),
+            user_code: "LIVE-PAGE".into(),
+            client_id: "reuse-client".into(),
+            realm_id: "test".into(),
+            scopes: vec![],
+            resource: vec![],
+            audience: vec![],
+            user_id: None,
+            expires_at: now + 600,
+            approved_at: None,
+            consumed: false,
+            last_poll_at: None,
+            poll_interval_seconds: 5,
+            created_at: now,
+        })
+        .await
+        .unwrap();
+        // Revive the swept stale row as a surviving unconsumed
+        // old-registration grant so the browser checks face it directly.
+        let stale_hash = qid_core::util::sha256_base64url("reuse-device-code-stale-page");
+        drop(state);
+        drop(repo);
+        revive_swept_grant(&dir, "device_authorization_grants", &stale_hash, "reg-a");
+        let (state, repo) = reopen_reuse_test_state(&dir).await;
+        // Stale grant: the browser page refuses like an unknown user code.
+        let stale_page = device_verification_page(
+            State(state.clone()),
+            Query(DeviceVerificationQuery {
+                user_code: Some("STALE-PAGE".into()),
+            }),
+        )
+        .await;
+        assert_eq!(stale_page.status(), StatusCode::NOT_FOUND);
+        // Live grant: the browser page renders the approval form.
+        let live_page = device_verification_page(
+            State(state.clone()),
+            Query(DeviceVerificationQuery {
+                user_code: Some("LIVE-PAGE".into()),
+            }),
+        )
+        .await;
+        assert_eq!(live_page.status(), StatusCode::OK);
+        assert!(response_text(live_page).await.contains("LIVE-PAGE"));
+        // Browser approval needs an active session for the same realm user.
+        let sessions = SessionManager::new(repo.clone(), 60, 24);
+        let active = sessions
+            .create("test", "reuse-user", "password", &[])
+            .await
+            .unwrap();
+        let cookie_name = state
+            .require_realm("test")
+            .unwrap()
+            .browser_session
+            .cookie_name
+            .clone();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            format!("{cookie_name}={}", active.id).parse().unwrap(),
+        );
+        let stale = approve_device_authorization(
+            &state,
+            &DeviceAuthorizationApprovalRequest {
+                user_code: "STALE-PAGE".into(),
+            },
+            &headers,
+        )
+        .await
+        .expect_err("swept grant must not approve");
+        assert!(
+            matches!(stale, QidError::NotFound { .. }),
+            "swept grant approval must look like an unknown user code, got {stale:?}"
+        );
+        approve_device_authorization(
+            &state,
+            &DeviceAuthorizationApprovalRequest {
+                user_code: "LIVE-PAGE".into(),
+            },
+            &headers,
+        )
+        .await
+        .expect("live grant must approve");
+        device_code_grant(
+            &state,
+            &TokenRequest {
+                grant_type: "urn:ietf:params:oauth:grant-type:device_code".into(),
+                client_id: Some("reuse-client".into()),
+                device_code: Some("reuse-device-code-live-page".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("approved live grant must redeem");
     }
 
     #[tokio::test]

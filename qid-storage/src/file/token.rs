@@ -451,6 +451,45 @@ impl TokenRepository for FileRepository {
         approved_at: u64,
     ) -> QidResult<()> {
         let mut store = self.store.write().await;
+        // Snapshot under the write lock, then verify liveness against the
+        // clients map while holding only shared borrows. The lock is held
+        // throughout, so the `delete_client` sweep cannot interleave.
+        let snapshot = unique_match(
+            store
+                .device_authorization_grants
+                .values()
+                .filter(|g| g.user_code == user_code),
+            "ambiguous device user code",
+        )?
+        .cloned()
+        .ok_or(QidError::NotFound {
+            resource: "device authorization grant".into(),
+        })?;
+        if snapshot.user_id.is_some() || snapshot.approved_at.is_some() {
+            return Err(QidError::Conflict {
+                message: "device authorization grant is already approved".to_string(),
+            });
+        }
+        // `approved_at` is the approval instant, so it doubles as `now` for
+        // the liveness check.
+        if snapshot.consumed || snapshot.expires_at <= approved_at {
+            return Err(QidError::Conflict {
+                message: "device authorization grant is already approved".to_string(),
+            });
+        }
+        if !store
+            .clients
+            .get(&snapshot.client_registration_id)
+            .is_some_and(|client| {
+                client.realm_id == snapshot.realm_id && client.client_id == snapshot.client_id
+            })
+        {
+            return Err(crate::ownership::client_registration_conflict(
+                &snapshot.client_registration_id,
+                &snapshot.client_id,
+                &snapshot.realm_id,
+            ));
+        }
         let grant = unique_match(
             store
                 .device_authorization_grants
@@ -461,6 +500,7 @@ impl TokenRepository for FileRepository {
         .ok_or(QidError::NotFound {
             resource: "device authorization grant".into(),
         })?;
+        // Re-check the one-shot transition under the same lock before writing.
         if grant.user_id.is_some() || grant.approved_at.is_some() {
             return Err(QidError::Conflict {
                 message: "device authorization grant is already approved".to_string(),

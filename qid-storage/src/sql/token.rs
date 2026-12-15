@@ -467,8 +467,13 @@ impl TokenRepository for SqlRepository {
         user_id: &str,
         approved_at: u64,
     ) -> QidResult<()> {
+        // `approved_at` is the approval instant, so it doubles as `now` for
+        // the expiry check. The correlated EXISTS keeps the grant bound to
+        // its registration; client deletion holds that row FOR UPDATE, so a
+        // concurrent sweep either commits first (EXISTS fails) or blocks on
+        // the grant row this update locks.
         let result = sqlx::query(
-            "UPDATE device_authorization_grants SET user_id = $1, approved_at = $2 WHERE user_code = $3 AND user_id IS NULL AND approved_at IS NULL",
+            "UPDATE device_authorization_grants SET user_id = $1, approved_at = $2 WHERE user_code = $3 AND user_id IS NULL AND approved_at IS NULL AND consumed = 0 AND expires_at > $2 AND EXISTS (SELECT 1 FROM clients WHERE id = device_authorization_grants.client_registration_id AND realm_id = device_authorization_grants.realm_id AND client_id = device_authorization_grants.client_id)",
         )
         .bind(user_id)
         .bind(approved_at as i64)

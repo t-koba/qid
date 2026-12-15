@@ -220,7 +220,7 @@ pub(super) async fn redeem_code<R: Repository>(
     };
     if cimd {
         // The document, not a stored registration, identifies this client.
-        let (access_token, expires_in) = issue_access_token(
+        let (access_token, access_expires_at) = issue_access_token(
             state,
             &issuer,
             &user,
@@ -235,7 +235,7 @@ pub(super) async fn redeem_code<R: Repository>(
         log_token_issued(&auth_code.realm_id, &user.id);
         return Ok(TokenResponse {
             access_token,
-            expires_in,
+            expires_in: access_expires_at.saturating_sub(qid_core::util::now_seconds()),
             token_type: access_token_type_for_cnf(cnf).into(),
             refresh_token: None,
             refresh_token_timeout: None,
@@ -345,25 +345,13 @@ pub(super) async fn redeem_code<R: Repository>(
         },
         sub_override.as_deref(),
     )?;
-    // Sample the draft durations after all issuance work, at response
-    // generation, so storage/signer latency cannot stale them.
-    let (refresh_token_timeout, authorization_expires_in) =
-        qid_crypto::jwt::refresh_expiration_values(
-            qid_core::util::now_seconds(),
-            pair.refresh_token_expires_at,
-            pair.authorization_expires_at,
-        );
-    Ok(TokenResponse {
-        access_token: pair.access_token.clone(),
-        token_type: access_token_type_for_cnf(cnf).to_string(),
-        expires_in: pair.expires_in,
-        refresh_token: Some(pair.refresh_token),
-        refresh_token_timeout: Some(refresh_token_timeout),
-        authorization_expires_in: Some(authorization_expires_in),
-        id_token: Some(id_token),
-        scope: Some(scopes.join(" ")),
-        issued_token_type: None,
-    })
+    Ok(TokenResponse::from_pair(
+        pair,
+        cnf,
+        Some(id_token),
+        &scopes,
+        qid_core::util::now_seconds(),
+    ))
 }
 
 pub async fn client_credentials_grant<R: Repository>(
@@ -472,7 +460,7 @@ pub async fn client_credentials_grant<R: Repository>(
     let pairwise_subject =
         super::token::pairwise_sub_override(realm_cfg, client, &service_user.id)?;
 
-    let (access_token, expires_in) = issue_access_token(
+    let (access_token, access_expires_at) = issue_access_token(
         state,
         &issuer,
         &service_user,
@@ -505,7 +493,7 @@ pub async fn client_credentials_grant<R: Repository>(
     Ok(TokenResponse {
         access_token,
         token_type: access_token_type_for_cnf(cnf).to_string(),
-        expires_in,
+        expires_in: access_expires_at.saturating_sub(qid_core::util::now_seconds()),
         refresh_token: None,
         refresh_token_timeout: None,
         authorization_expires_in: None,
@@ -884,16 +872,17 @@ pub async fn refresh_token_grant<R: Repository>(
     // Report what enforcement signed, sampled at response generation (not
     // the rotation-start `now`): signed_refresh_exp is the exp actually
     // signed above and refresh_deadline already pins legacy families.
+    let response_now = qid_core::util::now_seconds();
     let (refresh_token_timeout, authorization_expires_in) =
         qid_crypto::jwt::refresh_expiration_values(
-            qid_core::util::now_seconds(),
+            response_now,
             signed_refresh_exp,
             refresh_deadline,
         );
     Ok(TokenResponse {
         access_token: access,
         token_type: access_token_type_for_cnf(response_cnf).to_string(),
-        expires_in: access_expires_at.saturating_sub(now),
+        expires_in: access_expires_at.saturating_sub(response_now),
         refresh_token: Some(refresh),
         refresh_token_timeout: Some(refresh_token_timeout),
         authorization_expires_in: Some(authorization_expires_in),
@@ -941,8 +930,8 @@ mod tests {
     use qid_storage::prelude::*;
 
     use super::{
-        TokenRequest, TokenResponse, authorization_code_grant, client_credentials_grant,
-        refresh_token_grant,
+        TokenIssueClaims, TokenRequest, TokenResponse, authorization_code_grant,
+        client_credentials_grant, issue_token_pair, refresh_token_grant,
     };
 
     async fn state_with_config(
@@ -1163,6 +1152,48 @@ mod tests {
         refresh_token_grant(state, &refresh_req(token, scope), client, cnf).await
     }
 
+    #[tokio::test]
+    async fn pair_response_reports_only_remaining_access_lifetime() {
+        let (state, repo) = setup_state().await;
+        let client = refresh_test_client("registration", "client", ClientType::Public, "none");
+        repo.create_client(&client).await.unwrap();
+        let user = refresh_test_user("timing-user");
+        repo.create_user(&user).await.unwrap();
+        let pair = issue_token_pair(
+            &state,
+            "https://id.example.com",
+            &user,
+            "client",
+            "test",
+            "registration",
+            &[],
+            TokenIssueClaims::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let stored = state
+            .repo
+            .get_access_token(&pair.access_jti)
+            .await
+            .unwrap()
+            .unwrap();
+        let expiry = stored.expires_at;
+        let later = stored.issued_at + 7;
+        assert!(later < expiry);
+        for now in [later, expiry, expiry + 1] {
+            let response = TokenResponse::from_pair(pair.clone(), None, None, &[], now);
+            assert_eq!(response.expires_in, expiry.saturating_sub(now));
+            let claims = state
+                .signer
+                .decode_signature_only(&response.access_token)
+                .unwrap()
+                .claims;
+            assert_eq!(claims.exp, Some(expiry as usize));
+        }
+    }
+
     async fn assert_access_lifetime(
         state: &SharedState<FileRepository>,
         response: &TokenResponse,
@@ -1180,7 +1211,8 @@ mod tests {
             .unwrap();
         assert_eq!(claims.iat, Some(stored.issued_at as usize));
         assert_eq!(claims.exp, Some(stored.expires_at as usize));
-        assert_eq!(stored.expires_at, stored.issued_at + response.expires_in);
+        assert!(response.expires_in <= stored.expires_at.saturating_sub(stored.issued_at));
+        assert!(response.expires_in >= stored.expires_at.saturating_sub(util::now_seconds()));
         if let Some(refresh) = &response.refresh_token {
             let refresh = state.signer.decode_signature_only(refresh).unwrap().claims;
             assert_eq!(refresh.iat, claims.iat);
@@ -1746,7 +1778,6 @@ mod tests {
         );
 
         let resp = result.unwrap();
-        assert_eq!(resp.expires_in, 123);
         let token_data = state
             .signer
             .decode_signature_only(&resp.access_token)
@@ -1756,7 +1787,10 @@ mod tests {
             Some("https://id.example.com/realms/realm-b"),
             "token issuer should be realm-b, not the first realm"
         );
-        assert_access_lifetime(&state, &resp).await;
+        assert_eq!(
+            assert_access_lifetime(&state, &resp).await,
+            token_data.claims.iat.unwrap() as u64 + 123
+        );
     }
 
     #[tokio::test]
@@ -2071,7 +2105,7 @@ mod tests {
     async fn initial_issuance_caps_access_at_family_deadline() {
         // Access TTL longer than refresh TTL must not let the first access
         // token outlive the family deadline: the family record and JWT share
-        // the issued-plus-refresh-TTL deadline, and expires_in uses that TTL.
+        // the issued-plus-refresh-TTL deadline, and expires_in reports the remainder.
         let mut config = test_helpers::test_config();
         config.realms[0]
             .protocols
@@ -2127,7 +2161,6 @@ mod tests {
         let issued = authorization_code_grant(&state, &req, &client, None)
             .await
             .unwrap();
-        assert_eq!(issued.expires_in, 3600);
         let stored = get_family(
             &repo,
             state

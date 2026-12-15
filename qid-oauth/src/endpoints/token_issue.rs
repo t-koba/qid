@@ -171,10 +171,38 @@ pub async fn issue_token_pair<R: Repository>(
         refresh_token: refresh,
         access_jti,
         refresh_jti,
-        expires_in: access_expires_at.saturating_sub(now),
+        access_expires_at,
         refresh_token_expires_at: refresh_expires_at,
         authorization_expires_at: refresh_expires_at,
     })
+}
+
+impl super::TokenResponse {
+    // Sample once after storage and signing for all response lifetimes.
+    pub(super) fn from_pair(
+        pair: TokenPair,
+        cnf: Option<&serde_json::Value>,
+        id_token: Option<String>,
+        scopes: &[String],
+        now: u64,
+    ) -> Self {
+        let (timeout, authorization) = qid_crypto::jwt::refresh_expiration_values(
+            now,
+            pair.refresh_token_expires_at,
+            pair.authorization_expires_at,
+        );
+        Self {
+            access_token: pair.access_token,
+            token_type: access_token_type_for_cnf(cnf).into(),
+            expires_in: pair.access_expires_at.saturating_sub(now),
+            refresh_token: Some(pair.refresh_token),
+            refresh_token_timeout: Some(timeout),
+            authorization_expires_in: Some(authorization),
+            id_token,
+            scope: Some(scopes.join(" ")),
+            issued_token_type: None,
+        }
+    }
 }
 
 pub fn generate_jti() -> String {
@@ -268,6 +296,7 @@ pub fn access_token_type_for_cnf(cnf: Option<&serde_json::Value>) -> &'static st
     clippy::too_many_arguments,
     reason = "access-token issuance keeps protocol context explicit at call sites"
 )]
+/// Return the encoded token and its absolute expiry in Unix seconds.
 pub async fn issue_access_token<R: Repository>(
     state: &SharedState<R>,
     issuer: &str,
@@ -315,7 +344,7 @@ pub async fn issue_access_token<R: Repository>(
     state.repo.create_access_token(&access_token).await?;
 
     let access = format_access_token(state, issuer, &access_token, claims)?;
-    Ok((access, expires_at.saturating_sub(now)))
+    Ok((access, expires_at))
 }
 
 pub fn format_access_token<R: Repository>(

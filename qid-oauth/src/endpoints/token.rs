@@ -1023,7 +1023,7 @@ async fn advanced_subject_grant<R: Repository>(
     } else {
         super::token::pairwise_sub_override(realm_config, client, &subject_user.id)?
     };
-    let (access_token, expires_in) = issue_access_token(
+    let (access_token, access_expires_at) = issue_access_token(
         state,
         &realm.issuer,
         &subject_user,
@@ -1053,7 +1053,7 @@ async fn advanced_subject_grant<R: Repository>(
     Ok(TokenResponse {
         access_token,
         token_type: access_token_type_for_cnf(token_cnf).to_string(),
-        expires_in,
+        expires_in: access_expires_at.saturating_sub(qid_core::util::now_seconds()),
         refresh_token: None,
         refresh_token_timeout: None,
         authorization_expires_in: None,

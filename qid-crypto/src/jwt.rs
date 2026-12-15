@@ -19,7 +19,7 @@ use crate::keyring::{RemoteSignerConfig, RemoteSignerTransport, remote_sign};
 
 /// An access token / refresh token pair.
 ///
-/// The pair carries the refresh token's signed `exp` and the family
+/// The pair carries both tokens' absolute expiries and the family
 /// deadline as absolute timestamps. Callers derive the
 /// draft-ietf-oauth-refresh-token-expiration-03 durations
 /// (`refresh_token_timeout`, `authorization_expires_in`) from them via
@@ -31,7 +31,7 @@ pub struct TokenPair {
     pub refresh_token: String,
     pub access_jti: String,
     pub refresh_jti: String,
-    pub expires_in: u64,
+    pub access_expires_at: u64,
     pub refresh_token_expires_at: u64,
     pub authorization_expires_at: u64,
 }

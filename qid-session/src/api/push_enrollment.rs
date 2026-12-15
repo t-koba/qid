@@ -221,6 +221,12 @@ async fn start_inner<R: Repository>(
         .map_err(|_| invalid())?;
     let now = now_seconds();
     let nonce = secret();
+    // Stored expiries are i64 epoch seconds: fail closed before storage when
+    // now + ttl leaves the signed range.
+    let expires_at = now
+        .checked_add(policy.ttl_seconds)
+        .filter(|expiry| i64::try_from(*expiry).is_ok())
+        .ok_or_else(invalid)?;
     let c = PushRegistrationChallenge {
         authenticator: PushAuthenticator {
             id: bound_id(&secret(), &session),
@@ -234,7 +240,7 @@ async fn start_inner<R: Repository>(
             revoked_at: None,
         },
         nonce_verifier: sha256_hex(nonce.as_bytes()),
-        expires_at: now.saturating_add(policy.ttl_seconds),
+        expires_at,
         max_attempts: policy.max_attempts,
         attempt_count: 0,
     };

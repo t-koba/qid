@@ -120,6 +120,15 @@ pub(crate) async fn send<R: Repository>(
     );
     let now = now_seconds();
     let code = format!("{:08}", OsRng.gen_range(0..100_000_000u32));
+    // Stored expiries are i64 epoch seconds: fail closed before storage when
+    // now + ttl leaves the signed range. `?` would change the indistinguishable
+    // send response into an oracle, so return the generic response instead.
+    let Some(expires_at_epoch_seconds) = now
+        .checked_add(ttl)
+        .filter(|expiry| i64::try_from(*expiry).is_ok())
+    else {
+        return response;
+    };
     let mut record = CiamVerificationChallengeRecord {
         id,
         realm_id: realm,
@@ -130,7 +139,7 @@ pub(crate) async fn send<R: Repository>(
         code_hash: String::new(),
         attempt_count: 0,
         created_at_epoch_seconds: now,
-        expires_at_epoch_seconds: now.saturating_add(ttl),
+        expires_at_epoch_seconds,
         consumed_at_epoch_seconds: None,
     };
     record.code_hash = challenge_hash(&record, &code, &binding);

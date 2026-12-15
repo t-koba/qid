@@ -340,11 +340,12 @@ pub fn issue_password_reset(
     let id = format!("pwdreset_{}", ulid::Ulid::new());
     let token = generate_password_reset_token();
     let now = util::now_seconds();
-    let expires_at_epoch_seconds =
-        now.checked_add(ttl_seconds)
-            .ok_or_else(|| QidError::BadRequest {
-                message: "password reset expiry is out of range".to_string(),
-            })?;
+    let expires_at_epoch_seconds = now
+        .checked_add(ttl_seconds)
+        .filter(|expiry| i64::try_from(*expiry).is_ok())
+        .ok_or_else(|| QidError::BadRequest {
+            message: "password reset expiry is out of range".to_string(),
+        })?;
     let challenge = PasswordResetChallenge {
         id,
         user_id: req.user_id.clone(),

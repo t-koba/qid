@@ -5147,7 +5147,9 @@ fn push_policy_is_disabled_positive_and_strict() {
 
 #[test]
 fn auth_ttl_expiry_representational_bound() {
-    // Ten years in seconds stays representable; half of i64::MAX does too.
+    // Time-independent bound: stored expiries are i64 epoch seconds, so a TTL
+    // above half the i64 range cannot keep now + ttl in range for every
+    // issuance time. The bound below is deterministic and clock-independent.
     for ttl in [315_360_000u64, (i64::MAX / 2) as u64] {
         assert!(
             EmailMagicLinkConfig {
@@ -5195,43 +5197,45 @@ fn auth_ttl_expiry_representational_bound() {
             "sms_recovery {ttl}"
         );
     }
-    // i64::MAX at today's clock always overflows now + ttl, so issuance would
-    // saturate and storage would reject every record: reject at validation.
-    let err = EmailMagicLinkConfig {
-        ttl_seconds: i64::MAX as u64,
-        ..EmailMagicLinkConfig::default()
+    // Anything above half the i64 range is rejected, including the boundary
+    // neighbour and i64::MAX itself.
+    for ttl in [(i64::MAX / 2 + 1) as u64, i64::MAX as u64] {
+        let err = EmailMagicLinkConfig {
+            ttl_seconds: ttl,
+            ..EmailMagicLinkConfig::default()
+        }
+        .validate()
+        .expect_err(&format!("email_magic_link {ttl}"));
+        assert!(err.to_string().contains("representable"), "{err}");
+        let err = PasswordResetConfig {
+            ttl_seconds: ttl,
+            ..PasswordResetConfig::default()
+        }
+        .validate()
+        .expect_err(&format!("password_reset {ttl}"));
+        assert!(err.to_string().contains("representable"), "{err}");
+        let err = EmailVerificationConfig {
+            ttl_seconds: ttl,
+            ..EmailVerificationConfig::default()
+        }
+        .validate()
+        .expect_err(&format!("email_verification {ttl}"));
+        assert!(err.to_string().contains("representable"), "{err}");
+        let err = PushConfig {
+            ttl_seconds: ttl,
+            ..PushConfig::default()
+        }
+        .validate()
+        .expect_err(&format!("push {ttl}"));
+        assert!(err.to_string().contains("representable"), "{err}");
+        let err = SmsRecoveryConfig {
+            ttl_seconds: ttl,
+            ..SmsRecoveryConfig::default()
+        }
+        .validate()
+        .expect_err(&format!("sms_recovery {ttl}"));
+        assert!(err.to_string().contains("representable"), "{err}");
     }
-    .validate()
-    .expect_err("email_magic_link i64::MAX");
-    assert!(err.to_string().contains("representable"), "{err}");
-    let err = PasswordResetConfig {
-        ttl_seconds: i64::MAX as u64,
-        ..PasswordResetConfig::default()
-    }
-    .validate()
-    .expect_err("password_reset i64::MAX");
-    assert!(err.to_string().contains("representable"), "{err}");
-    let err = EmailVerificationConfig {
-        ttl_seconds: i64::MAX as u64,
-        ..EmailVerificationConfig::default()
-    }
-    .validate()
-    .expect_err("email_verification i64::MAX");
-    assert!(err.to_string().contains("representable"), "{err}");
-    let err = PushConfig {
-        ttl_seconds: i64::MAX as u64,
-        ..PushConfig::default()
-    }
-    .validate()
-    .expect_err("push i64::MAX");
-    assert!(err.to_string().contains("representable"), "{err}");
-    let err = SmsRecoveryConfig {
-        ttl_seconds: i64::MAX as u64,
-        ..SmsRecoveryConfig::default()
-    }
-    .validate()
-    .expect_err("sms_recovery i64::MAX");
-    assert!(err.to_string().contains("representable"), "{err}");
     // Zero stays rejected with the positive-only message, and defaults load.
     assert!(
         EmailMagicLinkConfig {
@@ -5239,7 +5243,47 @@ fn auth_ttl_expiry_representational_bound() {
             ..EmailMagicLinkConfig::default()
         }
         .validate()
-        .expect_err("zero")
+        .expect_err("email_magic_link zero")
+        .to_string()
+        .contains("positive")
+    );
+    assert!(
+        PasswordResetConfig {
+            ttl_seconds: 0,
+            ..PasswordResetConfig::default()
+        }
+        .validate()
+        .expect_err("password_reset zero")
+        .to_string()
+        .contains("positive")
+    );
+    assert!(
+        EmailVerificationConfig {
+            ttl_seconds: 0,
+            ..EmailVerificationConfig::default()
+        }
+        .validate()
+        .expect_err("email_verification zero")
+        .to_string()
+        .contains("positive")
+    );
+    assert!(
+        PushConfig {
+            ttl_seconds: 0,
+            ..PushConfig::default()
+        }
+        .validate()
+        .expect_err("push zero")
+        .to_string()
+        .contains("positive")
+    );
+    assert!(
+        SmsRecoveryConfig {
+            ttl_seconds: 0,
+            ..SmsRecoveryConfig::default()
+        }
+        .validate()
+        .expect_err("sms_recovery zero")
         .to_string()
         .contains("positive")
     );

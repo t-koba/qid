@@ -108,6 +108,12 @@ pub async fn prepare<R: Repository>(
     }
     let now = now_seconds();
     let nonce = secret();
+    // Stored expiries are i64 epoch seconds: fail closed before storage when
+    // now + ttl leaves the signed range.
+    let expires_at = now
+        .checked_add(policy.ttl_seconds)
+        .filter(|expiry| i64::try_from(*expiry).is_ok())
+        .ok_or_else(invalid)?;
     let challenge = PushLoginChallenge {
         id: secret(),
         realm_id: realm_id.to_string(),
@@ -118,7 +124,7 @@ pub async fn prepare<R: Repository>(
         browser_binding_verifier,
         resend_admitted_at: Vec::new(),
         created_at: now,
-        expires_at: now.saturating_add(policy.ttl_seconds),
+        expires_at,
         max_attempts: policy.max_attempts,
         attempt_count: 0,
         decision: None,

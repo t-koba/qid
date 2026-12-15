@@ -9,12 +9,17 @@ pub const REFRESH_REUSE_DETECTION_REVOKE_FAMILY: &str = "revoke_family";
 /// credential the product creates is always Argon2id.
 pub const PASSWORD_HASH_ALGORITHM: &str = "argon2id";
 
-/// Whether `now + ttl_seconds` fits the signed storage range for persisted
-/// expiries. Issuance computes `now.saturating_add(ttl)` and storage rejects
-/// expiries that do not fit `i64`, so a ttl accepted here must keep every
-/// issuance representable.
+/// Largest TTL that keeps `now + ttl_seconds` inside the signed storage range
+/// for any issuance time. Stored expiries are `i64` epoch seconds; halving the
+/// range leaves headroom so `now + ttl_seconds` fits in `i64` whether `now` is
+/// small or near the range end.
+pub(crate) const MAX_REPRESENTABLE_TTL_SECONDS: u64 = (i64::MAX as u64) / 2;
+
+/// Time-independent bound checked at configuration load: a TTL at or below
+/// half the `i64` range keeps every issuance representable. Issuance still
+/// checks `now + ttl_seconds` with checked arithmetic before storage.
 fn ttl_expiry_representable(ttl_seconds: u64) -> bool {
-    (crate::util::now_seconds() as u128) + (ttl_seconds as u128) <= (i64::MAX as u128)
+    ttl_seconds <= MAX_REPRESENTABLE_TTL_SECONDS
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq, Default)]
@@ -77,7 +82,7 @@ impl EmailMagicLinkConfig {
         }
         if !ttl_expiry_representable(self.ttl_seconds) {
             return Err(QidError::Config {
-                message: "authentication.email_magic_link.ttl_seconds is not representable: now + ttl_seconds must fit in i64 (stored expiry bound)".into(),
+                message: "authentication.email_magic_link.ttl_seconds is not representable: stored expiries are i64 epoch seconds; ttl_seconds must be at most (i64::MAX/2) so now + ttl_seconds fits in i64 for any issuance time".into(),
             });
         }
         Ok(())
@@ -115,7 +120,7 @@ impl PasswordResetConfig {
         }
         if !ttl_expiry_representable(self.ttl_seconds) {
             return Err(QidError::Config {
-                message: "authentication.password_reset.ttl_seconds is not representable: now + ttl_seconds must fit in i64 (stored expiry bound)".into(),
+                message: "authentication.password_reset.ttl_seconds is not representable: stored expiries are i64 epoch seconds; ttl_seconds must be at most (i64::MAX/2) so now + ttl_seconds fits in i64 for any issuance time".into(),
             });
         }
         Ok(())
@@ -156,7 +161,7 @@ impl EmailVerificationConfig {
         }
         if !ttl_expiry_representable(self.ttl_seconds) {
             return Err(QidError::Config {
-                message: "authentication.email_verification.ttl_seconds is not representable: now + ttl_seconds must fit in i64 (stored expiry bound)".into(),
+                message: "authentication.email_verification.ttl_seconds is not representable: stored expiries are i64 epoch seconds; ttl_seconds must be at most (i64::MAX/2) so now + ttl_seconds fits in i64 for any issuance time".into(),
             });
         }
         Ok(())
@@ -1000,7 +1005,7 @@ impl PushConfig {
         }
         if !ttl_expiry_representable(self.ttl_seconds) {
             return Err(QidError::Config {
-                message: "authentication.mfa.push.ttl_seconds is not representable: now + ttl_seconds must fit in i64 (stored expiry bound)".into(),
+                message: "authentication.mfa.push.ttl_seconds is not representable: stored expiries are i64 epoch seconds; ttl_seconds must be at most (i64::MAX/2) so now + ttl_seconds fits in i64 for any issuance time".into(),
             });
         }
         Ok(())
@@ -1042,7 +1047,7 @@ impl SmsRecoveryConfig {
     pub(crate) fn validate(&self) -> QidResult<()> {
         if !ttl_expiry_representable(self.ttl_seconds) {
             return Err(QidError::Config {
-                message: "authentication.mfa.sms_recovery.ttl_seconds is not representable: now + ttl_seconds must fit in i64 (stored expiry bound)".into(),
+                message: "authentication.mfa.sms_recovery.ttl_seconds is not representable: stored expiries are i64 epoch seconds; ttl_seconds must be at most (i64::MAX/2) so now + ttl_seconds fits in i64 for any issuance time".into(),
             });
         }
         if self.ttl_seconds == 0

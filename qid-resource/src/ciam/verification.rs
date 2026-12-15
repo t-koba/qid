@@ -107,6 +107,14 @@ pub async fn verification_issue<R: Repository>(
     let mut bytes = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     let code = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    // Stored expiries are i64 epoch seconds: fail closed before storage when
+    // now + ttl leaves the signed range.
+    let Some(expires_at_epoch_seconds) = now
+        .checked_add(policy.ttl_seconds)
+        .filter(|expiry| i64::try_from(*expiry).is_ok())
+    else {
+        return rejected();
+    };
     let mut record = CiamVerificationChallengeRecord {
         id: format!("verify_{}", ulid::Ulid::new()),
         realm_id: realm.clone(),
@@ -116,7 +124,7 @@ pub async fn verification_issue<R: Repository>(
         purpose: "email_verification".into(),
         code_hash: String::new(),
         attempt_count: 0,
-        expires_at_epoch_seconds: now.saturating_add(policy.ttl_seconds),
+        expires_at_epoch_seconds,
         consumed_at_epoch_seconds: None,
         created_at_epoch_seconds: now,
     };

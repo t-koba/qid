@@ -726,11 +726,14 @@ async fn start_network_aaa_listeners(
             let (accounting_tx, accounting_rx) = oneshot::channel();
             shutdown_senders.push(accounting_tx);
             let accounting_realm = realm.id.clone();
+            let accounting_sink: std::sync::Arc<dyn qid_network::server::RadiusAccountingSink> =
+                std::sync::Arc::new(qid_network::server::StdoutRadiusAccountingSink::stdout());
             tokio::spawn(async move {
                 info!(realm = %accounting_realm, bind = %accounting_bind, "starting RADIUS accounting listener");
                 if let Err(error) = qid_network::server::run_radius_accounting_server_with_socket(
                     accounting_socket,
                     accounting_secret,
+                    accounting_sink,
                     accounting_rx,
                 )
                 .await
@@ -863,6 +866,8 @@ async fn start_network_aaa_listeners(
             };
             let accounting_enabled = network_aaa.accounting;
             let coa_tls_enabled = network_aaa.coa_tls;
+            let accounting_sink: std::sync::Arc<dyn qid_network::server::RadiusAccountingSink> =
+                std::sync::Arc::new(qid_network::server::StdoutRadiusAccountingSink::stdout());
             tokio::spawn(async move {
                 info!(realm = %tls_realm, bind = %tls_bind, "starting RADIUS/TLS listener");
                 if let Err(error) = radius_eap_tls::serve_radsec(
@@ -873,6 +878,7 @@ async fn start_network_aaa_listeners(
                     coa_tls_enabled,
                     authorizer,
                     radsec_eap_tx,
+                    accounting_sink,
                     tls_rx,
                 )
                 .await

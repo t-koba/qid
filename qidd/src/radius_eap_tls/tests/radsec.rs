@@ -11,6 +11,31 @@ use super::*;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn accepting_accounting_sink() -> std::sync::Arc<dyn qid_network::server::RadiusAccountingSink> {
+    std::sync::Arc::new(
+        qid_network::server::StdoutRadiusAccountingSink::with_writer(std::sync::Arc::new(
+            std::sync::Mutex::new(Box::new(std::io::sink()) as Box<dyn std::io::Write + Send>),
+        )),
+    )
+}
+
+struct FailingAccountingSink;
+
+impl qid_network::server::RadiusAccountingSink for FailingAccountingSink {
+    fn record(
+        &self,
+        _record: &qid_network::server::RadiusAccountingRecord,
+    ) -> qid_core::QidResult<()> {
+        Err(qid_core::QidError::Internal {
+            message: "test accounting sink failure".to_string(),
+        })
+    }
+}
+
+fn failing_accounting_sink() -> std::sync::Arc<dyn qid_network::server::RadiusAccountingSink> {
+    std::sync::Arc::new(FailingAccountingSink)
+}
+
 fn transport_config(
     addr: SocketAddr,
     [Identity(ca, _), Identity(server, key), _]: &[Identity; 3],
@@ -118,6 +143,7 @@ async fn radsec_requires_pinned_leaves_and_authorizes_non_eap() -> anyhow::Resul
         false,
         authorizer,
         None,
+        accepting_accounting_sink(),
         shutdown,
     ));
     let accept = request(10, None, &[]);
@@ -428,6 +454,7 @@ async fn radsec_eap_challenge_success_and_replay_are_bound_to_the_tls_leaf() -> 
         false,
         authorizer,
         Some(tx),
+        accepting_accounting_sink(),
         tls_shutdown,
     ));
     let mut a = connect(addr, ca, peer_a).await?;
@@ -495,6 +522,7 @@ async fn radsec_enforces_connection_cap() -> anyhow::Result<()> {
             reply_message: "unused".into(),
         }),
         None,
+        accepting_accounting_sink(),
         shutdown,
     ));
     let _first = connect(addr, ca, mapped).await?;
@@ -528,6 +556,7 @@ async fn radsec_expires_incomplete_tls_handshakes() -> anyhow::Result<()> {
             reply_message: "unused".into(),
         }),
         None,
+        accepting_accounting_sink(),
         shutdown,
     ));
     let mut incomplete = TcpStream::connect(addr).await?;
@@ -570,6 +599,7 @@ async fn radsec_reclaims_stalled_authenticated_streams() -> anyhow::Result<()> {
                 reply_message: "test policy".into(),
             }),
             None,
+            accepting_accounting_sink(),
             shutdown,
         ));
         let mut stalled = connect(addr, ca, stalled_peer).await?;
@@ -672,6 +702,7 @@ async fn radsec_accounting_over_tls_respects_enable_flag() -> anyhow::Result<()>
             reply_message: "unused".into(),
         }),
         None,
+        accepting_accounting_sink(),
         shutdown,
     ));
     let mut stream = connect(addr, ca, mapped).await?;
@@ -693,6 +724,7 @@ async fn radsec_accounting_over_tls_respects_enable_flag() -> anyhow::Result<()>
             reply_message: "unused".into(),
         }),
         None,
+        accepting_accounting_sink(),
         shutdown,
     ));
     let mut stream = connect(addr, ca, mapped).await?;
@@ -751,6 +783,7 @@ async fn radsec_v11_accounting_respects_enable_flag() -> anyhow::Result<()> {
                 reply_message: "unused".into(),
             }),
             None,
+            accepting_accounting_sink(),
             shutdown,
         ));
         let mut stream = connect_with_tls(addr, ca, mapped, &TLS13, Some(b"radius/1.1")).await?;
@@ -868,6 +901,7 @@ async fn radsec_coa_over_tls_respects_enable_flag() -> anyhow::Result<()> {
                 reply_message: "unused".into(),
             }),
             None,
+            accepting_accounting_sink(),
             shutdown,
         ));
         let mut stream = connect(addr, ca, mapped).await?;
@@ -906,6 +940,7 @@ async fn radsec_coa_over_tls_respects_enable_flag() -> anyhow::Result<()> {
                 reply_message: "unused".into(),
             }),
             None,
+            accepting_accounting_sink(),
             shutdown,
         ));
         let mut stream = connect(addr, ca, mapped).await?;
@@ -952,6 +987,7 @@ async fn radsec_v11_coa_returns_unsupported_service() -> anyhow::Result<()> {
                 reply_message: "unused".into(),
             }),
             None,
+            accepting_accounting_sink(),
             shutdown,
         ));
         let mut stream = connect_with_tls(addr, ca, mapped, &TLS13, Some(b"radius/1.1")).await?;
@@ -967,5 +1003,75 @@ async fn radsec_v11_coa_returns_unsupported_service() -> anyhow::Result<()> {
         stop.send(()).ok();
         server.await??;
     }
+    Ok(())
+}
+#[tokio::test]
+async fn radsec_accounting_sink_failure_withholds_radsec_response() -> anyhow::Result<()> {
+    let mut config = crate::tests::minimal_config();
+    let realm = &mut config.realms[0];
+    let pki = issue_pki("localhost")?;
+    let [Identity(ca, _), _, mapped] = &pki;
+    let request = accounting_request(7);
+    let tcp = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = tcp.local_addr()?;
+    let tls = transport_config(addr, &pki, realm, &[mapped])?;
+    let (stop, shutdown) = oneshot::channel();
+    let server = tokio::spawn(serve_radsec(
+        tls,
+        tcp,
+        Some(SECRET.to_vec()),
+        true,
+        false,
+        Arc::new(|_, _, _| RadiusAccessDecision::Reject {
+            reply_message: "unused".into(),
+        }),
+        None,
+        failing_accounting_sink(),
+        shutdown,
+    ));
+    let mut stream = connect(addr, ca, mapped).await?;
+    timeout(IO_TIMEOUT, stream.write_all(&request)).await??;
+    // Sink failure propagates as Err, so the TLS dispatch sends no reply bytes:
+    // the stream either closes (EOF) or stays silent, but never carries an
+    // Accounting-Response.
+    let mut byte = [0];
+    assert!(
+        !matches!(timeout(IO_TIMEOUT, stream.read(&mut byte)).await?, Ok(1)),
+        "failing sink must withhold the RadSec ACK"
+    );
+    stop.send(()).ok();
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn radsec_v11_accounting_sink_failure_returns_506() -> anyhow::Result<()> {
+    let mut config = crate::tests::minimal_config();
+    let realm = &mut config.realms[0];
+    realm.protocols.network_aaa.radius_tls_profile = RadiusTlsProfile::RadiusV11;
+    let pki = issue_pki("localhost")?;
+    let [Identity(ca, _), _, mapped] = &pki;
+    let tcp = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = tcp.local_addr()?;
+    let tls = transport_config(addr, &pki, realm, &[mapped])?;
+    let (stop, shutdown) = oneshot::channel();
+    let server = tokio::spawn(serve_radsec(
+        tls,
+        tcp,
+        None,
+        true,
+        false,
+        Arc::new(|_, _, _| RadiusAccessDecision::Reject {
+            reply_message: "unused".into(),
+        }),
+        None,
+        failing_accounting_sink(),
+        shutdown,
+    ));
+    let mut stream = connect_with_tls(addr, ca, mapped, &TLS13, Some(b"radius/1.1")).await?;
+    let request = accounting_v11_request([0x11, 0x22, 0x33, 0x44])?;
+    assert_v11_protocol_error(&mut stream, &request, 506).await?;
+    stop.send(()).ok();
+    server.await??;
     Ok(())
 }

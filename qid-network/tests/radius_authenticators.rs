@@ -13,6 +13,51 @@ use std::{
 };
 use tokio::net::UdpSocket;
 
+struct CapturingSink {
+    records: std::sync::Mutex<Vec<qid_network::server::RadiusAccountingRecord>>,
+}
+
+impl CapturingSink {
+    fn new() -> Self {
+        Self {
+            records: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl qid_network::server::RadiusAccountingSink for CapturingSink {
+    fn record(
+        &self,
+        record: &qid_network::server::RadiusAccountingRecord,
+    ) -> Result<(), qid_core::error::QidError> {
+        let mut records = self
+            .records
+            .lock()
+            .map_err(|_| qid_core::error::QidError::Internal {
+                message: "test sink lock poisoned".to_string(),
+            })?;
+        records.push(record.clone());
+        Ok(())
+    }
+}
+
+struct FailingSink;
+
+impl qid_network::server::RadiusAccountingSink for FailingSink {
+    fn record(
+        &self,
+        _record: &qid_network::server::RadiusAccountingRecord,
+    ) -> Result<(), qid_core::error::QidError> {
+        Err(qid_core::error::QidError::Internal {
+            message: "test sink failure".to_string(),
+        })
+    }
+}
+
+fn accepting_sink() -> std::sync::Arc<dyn qid_network::server::RadiusAccountingSink> {
+    std::sync::Arc::new(CapturingSink::new())
+}
+
 // Fixed synthetic wire packets calculated with Python hashlib.md5 and hmac.digest
 // from RFC 2865 §3/§4.1, RFC 2866 §4.1-4.2, RFC 3579 §3.1-3.2, and RFC 5176 §§2.3/3.4/3.5.
 const SECRET: &[u8] = b"testing123";
@@ -444,7 +489,14 @@ async fn accounting_coa_and_disconnect_verify_and_sign_md5_wire_packets() {
     ] {
         let handle = async |bytes| {
             if packet == ACCOUNTING {
-                server::handle_radius_accounting_request(&sender, peer, bytes, SECRET).await
+                server::handle_radius_accounting_request(
+                    &sender,
+                    peer,
+                    bytes,
+                    SECRET,
+                    accepting_sink(),
+                )
+                .await
             } else {
                 server::handle_radius_coa_request(&sender, peer, bytes, SECRET).await
             }
@@ -555,14 +607,22 @@ async fn accounting_rejects_message_authenticator_presence() {
     let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let peer = receiver.local_addr().unwrap();
     assert!(matches!(
-        server::handle_radius_accounting_request(&sender, peer, wire(ACCOUNTING_MA), SECRET).await,
+        server::handle_radius_accounting_request(
+            &sender,
+            peer,
+            wire(ACCOUNTING_MA),
+            SECRET,
+            accepting_sink(),
+        )
+        .await,
         Err(QidError::BadRequest { .. })
     ));
     let mut tampered = wire(ACCOUNTING_MA);
     let last = tampered.len() - 1;
     tampered[last] ^= 1;
     assert!(matches!(
-        server::handle_radius_accounting_request(&sender, peer, tampered, SECRET).await,
+        server::handle_radius_accounting_request(&sender, peer, tampered, SECRET, accepting_sink())
+            .await,
         Err(QidError::BadRequest { .. }) | Err(QidError::Unauthorized { .. })
     ));
     let mut duplicate = wire(ACCOUNTING_MA);
@@ -570,10 +630,44 @@ async fn accounting_rejects_message_authenticator_presence() {
     duplicate.extend_from_slice(&ma_tlv);
     duplicate[3] = duplicate.len() as u8;
     assert!(matches!(
-        server::handle_radius_accounting_request(&sender, peer, duplicate, SECRET).await,
+        server::handle_radius_accounting_request(
+            &sender,
+            peer,
+            duplicate,
+            SECRET,
+            accepting_sink()
+        )
+        .await,
         Err(QidError::BadRequest { .. })
     ));
-    server::handle_radius_accounting_request(&sender, peer, wire(ACCOUNTING), SECRET)
+    server::handle_radius_accounting_request(
+        &sender,
+        peer,
+        wire(ACCOUNTING),
+        SECRET,
+        accepting_sink(),
+    )
+    .await
+    .unwrap();
+    let mut response = [0; 64];
+    let size = tokio::time::timeout(Duration::from_secs(5), receiver.recv(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        &response[..size],
+        wire("05280014d11c4bd1d1f24ea84602164f67b6c987")
+    );
+}
+
+#[tokio::test]
+async fn accounting_sink_accepts_and_records_before_response() {
+    let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = receiver.local_addr().unwrap();
+    let sink = std::sync::Arc::new(CapturingSink::new());
+    let sink_dyn: std::sync::Arc<dyn server::RadiusAccountingSink> = sink.clone();
+    server::handle_radius_accounting_request(&sender, peer, wire(ACCOUNTING), SECRET, sink_dyn)
         .await
         .unwrap();
     let mut response = [0; 64];
@@ -584,5 +678,30 @@ async fn accounting_rejects_message_authenticator_presence() {
     assert_eq!(
         &response[..size],
         wire("05280014d11c4bd1d1f24ea84602164f67b6c987")
+    );
+    let records = sink.records.lock().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].acct_session_id.as_deref(), Some("sess"));
+    assert_eq!(records[0].attribute_count, 2);
+}
+
+#[tokio::test]
+async fn accounting_sink_failure_withholds_datagram() {
+    let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = receiver.local_addr().unwrap();
+    let failing: std::sync::Arc<dyn server::RadiusAccountingSink> =
+        std::sync::Arc::new(FailingSink);
+    assert!(matches!(
+        server::handle_radius_accounting_request(&sender, peer, wire(ACCOUNTING), SECRET, failing)
+            .await,
+        Err(QidError::Internal { .. })
+    ));
+    let mut response = [0; 64];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), receiver.recv(&mut response))
+            .await
+            .is_err(),
+        "failing sink must withhold the datagram"
     );
 }

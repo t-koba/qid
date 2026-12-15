@@ -17,11 +17,11 @@ use qid_network::{
     radius_udp::{DATAGRAM_BUFFER_LEN, DuplicateRequestKey, RadiusUdpDuplicateCache},
     radius_v11::parse_radius_v11_packet,
     server::{
-        RadiusAccessAuthorizer, RadiusAccessRequestContext, build_radius_accounting_response,
-        build_radius_coa_response, encode_radius_response, encode_radius_v11_response,
-        handle_radius_access_request_bytes_with_authorizer,
-        handle_radius_v11_access_request_with_authorizer, log_radius_accounting_record,
-        preserve_radius_proxy_state, radius_accounting_record,
+        RadiusAccessAuthorizer, RadiusAccessRequestContext, RadiusAccountingSink,
+        build_radius_accounting_response, build_radius_coa_response, encode_radius_response,
+        encode_radius_v11_response, handle_radius_access_request_bytes_with_authorizer,
+        handle_radius_v11_access_request_with_authorizer, preserve_radius_proxy_state,
+        radius_accounting_record,
     },
 };
 use qid_storage::AnyRepository;
@@ -67,6 +67,7 @@ pub(super) async fn serve_radsec(
     coa_tls: bool,
     non_eap: RadiusAccessAuthorizer,
     eap: Option<mpsc::Sender<RadSecEapRequest>>,
+    accounting_sink: Arc<dyn RadiusAccountingSink>,
     shutdown: oneshot::Receiver<()>,
 ) -> QidResult<()> {
     let legacy_secret = match (config.profile, legacy_secret) {
@@ -85,6 +86,7 @@ pub(super) async fn serve_radsec(
             let non_eap = non_eap.clone();
             let legacy_secret = legacy_secret.clone();
             let eap = eap.clone();
+            let accounting_sink = accounting_sink.clone();
             async move {
                 if let Some(secret) = legacy_secret.as_deref()
                     && bytes.len() >= 20
@@ -100,7 +102,12 @@ pub(super) async fn serve_radsec(
                     && bytes.len() >= 20
                     && bytes[0] == 4
                 {
-                    return build_radius_accounting_response(&bytes, secret).map(Some);
+                    return build_radius_accounting_response(
+                        &bytes,
+                        secret,
+                        accounting_sink.as_ref(),
+                    )
+                    .map(Some);
                 }
                 match legacy_secret.as_deref() {
                     Some(secret) if eap.is_none() || !carries_eap(&bytes)? => {
@@ -131,7 +138,15 @@ pub(super) async fn serve_radsec(
                         Ok(response.map(|mut wire| std::mem::take(&mut *wire)))
                     }
                     None => {
-                        handle_radius_v11_request(bytes, context, non_eap, eap, accounting).await
+                        handle_radius_v11_request(
+                            bytes,
+                            context,
+                            non_eap,
+                            eap,
+                            accounting,
+                            accounting_sink.as_ref(),
+                        )
+                        .await
                     }
                 }
             }
@@ -147,6 +162,7 @@ async fn handle_radius_v11_request(
     non_eap: RadiusAccessAuthorizer,
     eap: Option<mpsc::Sender<RadSecEapRequest>>,
     accounting_enabled: bool,
+    accounting_sink: &dyn RadiusAccountingSink,
 ) -> QidResult<Option<Vec<u8>>> {
     use RadiusV11ErrorCause::{InvalidRequest, ResourcesUnavailable, UnsupportedService};
 
@@ -172,7 +188,13 @@ async fn handle_radius_v11_request(
         RadiusCode::AccountingRequest => {
             if accounting_enabled {
                 let record = radius_accounting_record(&packet.attributes);
-                log_radius_accounting_record(&record);
+                if let Err(error) = accounting_sink.record(&record) {
+                    tracing::debug!(
+                        %error,
+                        "RADIUS/1.1 accounting sink rejected the record; returning Protocol-Error"
+                    );
+                    return radius_v11_protocol_error(packet.token, ResourcesUnavailable).map(Some);
+                }
                 let mut attributes = Vec::new();
                 preserve_radius_proxy_state(&packet.attributes, &mut attributes);
                 return encode_radius_v11_response(

@@ -533,7 +533,7 @@ pub mod tacacs {
     pub const PRIV_LVL_ROOT: u8 = 0x0f;
     pub const PRIV_LVL_MAX: u8 = 0x0f;
 
-    /// Header flags (see [`TacacsHeader::flags`]).
+    /// Header flags (see [`crate::TacacsHeader::flags`]).
     pub const FLAG_UNENCRYPTED: u8 = 0x01;
     pub const FLAG_SINGLE_CONNECT: u8 = 0x04;
 }

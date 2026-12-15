@@ -54,6 +54,25 @@ pub(crate) fn checked_token_expiry(now: u64, ttl_seconds: u64, what: &str) -> Qi
         })
 }
 
+/// Capped expiry for tokens bound by a family deadline (RFC 10017 rotation):
+/// compute the uncapped `now + ttl` with saturating arithmetic, apply the
+/// family cap, then fail closed only when the capped result leaves the
+/// signed `i64` range. Capping first lets a near family deadline rescue an
+/// otherwise unrepresentable TTL instead of rejecting issuance outright.
+pub(crate) fn checked_capped_token_expiry(
+    now: u64,
+    ttl_seconds: u64,
+    cap: u64,
+    what: &str,
+) -> QidResult<u64> {
+    let capped = now.saturating_add(ttl_seconds).min(cap);
+    i64::try_from(capped)
+        .map(|_| capped)
+        .map_err(|_| QidError::Internal {
+            message: format!("{what} expiry is out of range"),
+        })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "token pair issuance keeps protocol context explicit at call sites"
@@ -81,12 +100,12 @@ pub async fn issue_token_pair<R: Repository>(
         token_ttl(state, realm_id).refresh_token_ttl_seconds,
         "refresh token",
     )?;
-    let access_expires_at = checked_token_expiry(
+    let access_expires_at = checked_capped_token_expiry(
         now,
         token_ttl(state, realm_id).access_token_ttl_seconds,
+        refresh_expires_at,
         "access token",
-    )?
-    .min(refresh_expires_at);
+    )?;
     let access_claims = TokenIssueClaims {
         access_expires_at: Some(refresh_expires_at),
         verified_claims: None,
@@ -247,14 +266,12 @@ pub fn sign_access_token<R: Repository>(
         iss: Some(issuer.to_string()),
         sub: Some(user.id.clone()),
         aud: Audience::from_values(audiences),
-        exp: Some(
-            checked_token_expiry(
-                now,
-                token_ttl(state, realm_id).access_token_ttl_seconds,
-                "access token",
-            )?
-            .min(claims.access_expires_at.unwrap_or(u64::MAX)) as usize,
-        ),
+        exp: Some(checked_capped_token_expiry(
+            now,
+            token_ttl(state, realm_id).access_token_ttl_seconds,
+            claims.access_expires_at.unwrap_or(u64::MAX),
+            "access token",
+        )? as usize),
         nbf: Some(now as usize),
         iat: Some(now as usize),
         jti: Some(jti.to_string()),
@@ -377,12 +394,12 @@ pub fn sign_refresh_token<R: Repository>(
     refresh_expires_at: u64,
 ) -> QidResult<(String, u64)> {
     let now = qid_core::util::now_seconds();
-    let expires_at = checked_token_expiry(
+    let expires_at = checked_capped_token_expiry(
         now,
         token_ttl(state, realm_id).refresh_token_ttl_seconds,
+        refresh_expires_at,
         "refresh token",
-    )?
-    .min(refresh_expires_at);
+    )?;
     let mut extra = HashMap::new();
     if let Some(fid) = family_id {
         extra.insert(
@@ -512,4 +529,35 @@ fn token_amr(claims: TokenIssueClaims<'_>) -> Vec<String> {
         .filter(|value| !value.is_empty())
         .map(|value| value.to_vec())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::checked_capped_token_expiry;
+
+    #[test]
+    fn capped_expiry_prefers_family_deadline_over_unrepresentable_ttl() {
+        // Access TTL `i64::MAX` overflows the signed range from any nonzero
+        // `now`, but the near family deadline caps it first.
+        let now = 1_700_000_000u64;
+        let deadline = now + 3_600;
+        assert_eq!(
+            checked_capped_token_expiry(now, i64::MAX as u64, deadline, "access token")
+                .expect("family cap rescues unrepresentable TTL"),
+            deadline
+        );
+    }
+
+    #[test]
+    fn capped_expiry_still_fails_closed_beyond_i64_max() {
+        // A cap beyond `i64::MAX` cannot be stored as an `i64` epoch.
+        let capped = i64::MAX as u64 + 1;
+        let err = checked_capped_token_expiry(0, u64::MAX, capped, "access token")
+            .expect_err("capped result beyond i64::MAX must fail closed");
+        assert!(
+            err.to_string()
+                .contains("access token expiry is out of range"),
+            "{err:?}"
+        );
+    }
 }

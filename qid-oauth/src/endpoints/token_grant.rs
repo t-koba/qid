@@ -13,9 +13,9 @@ use qid_storage::prelude::*;
 use std::collections::HashMap;
 
 use super::{
-    TokenIssueClaims, TokenRequest, TokenResponse, access_token_type_for_cnf, checked_token_expiry,
-    format_access_token, generate_jti, issue_access_token, issue_id_token, issue_token_pair,
-    sign_refresh_token, token_ttl,
+    TokenIssueClaims, TokenRequest, TokenResponse, access_token_type_for_cnf,
+    checked_capped_token_expiry, checked_token_expiry, format_access_token, generate_jti,
+    issue_access_token, issue_id_token, issue_token_pair, sign_refresh_token, token_ttl,
 };
 
 pub async fn authorization_code_grant<R: Repository>(
@@ -821,12 +821,12 @@ pub async fn refresh_token_grant<R: Repository>(
         nonce: None,
         sender_constraint: cnf.cloned().or(family.sender_constraint.clone()),
         token_format: token_ttl(state, &family.realm_id).access_token_format,
-        expires_at: checked_token_expiry(
+        expires_at: checked_capped_token_expiry(
             now,
             token_ttl(state, &family.realm_id).access_token_ttl_seconds,
+            refresh_deadline,
             "access token",
-        )?
-        .min(refresh_deadline),
+        )?,
         revoked: false,
         issued_at: now,
     };

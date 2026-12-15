@@ -15,6 +15,8 @@ fn minimal_config() -> QidConfig {
             notification: None,
             quic: Default::default(),
             max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
+            dcr_registration_access_token_ttl_seconds:
+                DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
             trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         },
         admin: AdminConfig::default(),
@@ -840,6 +842,8 @@ fn test_minimal_config_validation() {
             notification: None,
             quic: Default::default(),
             max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
+            dcr_registration_access_token_ttl_seconds:
+                DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
             trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         },
         admin: AdminConfig::default(),
@@ -898,6 +902,26 @@ fn server_max_dcr_request_bytes_defaults_and_rejects_zero() {
     assert!(
         err.message()
             .contains("server.max_dcr_request_bytes must be positive"),
+        "{err}"
+    );
+}
+
+#[test]
+fn server_dcr_registration_access_token_ttl_defaults_and_rejects_zero() {
+    assert_eq!(DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS, 3600);
+    let config = minimal_config();
+    assert_eq!(
+        config.server.dcr_registration_access_token_ttl_seconds,
+        DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS
+    );
+    assert!(config.validate().is_ok());
+
+    let mut config = minimal_config();
+    config.server.dcr_registration_access_token_ttl_seconds = 0;
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message()
+            .contains("server.dcr_registration_access_token_ttl_seconds must be positive"),
         "{err}"
     );
 }
@@ -1244,6 +1268,8 @@ fn test_duplicate_realm_rejected() {
             notification: None,
             quic: Default::default(),
             max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
+            dcr_registration_access_token_ttl_seconds:
+                DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
             trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         },
         admin: AdminConfig::default(),
@@ -1306,6 +1332,8 @@ fn test_config_validation_no_realms() {
             notification: None,
             quic: Default::default(),
             max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
+            dcr_registration_access_token_ttl_seconds:
+                DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
             trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         },
         admin: AdminConfig::default(),
@@ -1336,6 +1364,8 @@ fn test_issuer_url_validation() {
             notification: None,
             quic: Default::default(),
             max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
+            dcr_registration_access_token_ttl_seconds:
+                DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
             trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         },
         admin: AdminConfig::default(),
@@ -1448,6 +1478,8 @@ fn ops_config_rejects_incomplete_cache_and_multi_region() {
             notification: None,
             quic: Default::default(),
             max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
+            dcr_registration_access_token_ttl_seconds:
+                DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
             trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         },
         admin: AdminConfig::default(),
@@ -2519,6 +2551,8 @@ fn saml_service_provider_config_validates_trust_material() {
             notification: None,
             quic: Default::default(),
             max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
+            dcr_registration_access_token_ttl_seconds:
+                DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
             trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         },
         admin: AdminConfig::default(),
@@ -2604,6 +2638,8 @@ fn saml_service_provider_config_rejects_duplicates_and_missing_encryption() {
             notification: None,
             quic: Default::default(),
             max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
+            dcr_registration_access_token_ttl_seconds:
+                DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
             trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         },
         admin: AdminConfig::default(),

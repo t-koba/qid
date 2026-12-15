@@ -529,6 +529,16 @@ fn sign_dcr_registration_access_token<R: Repository>(
     registration_client_uri: &str,
 ) -> QidResult<String> {
     let now = qid_core::util::now_seconds();
+    let exp = now
+        .checked_add(
+            state
+                .config
+                .server
+                .dcr_registration_access_token_ttl_seconds,
+        )
+        .ok_or_else(|| QidError::Internal {
+            message: "DCR registration access token expiry is out of range".to_string(),
+        })?;
     let mut extra = std::collections::HashMap::new();
     extra.insert(
         DCR_CLIENT_RECORD_ID_CLAIM.to_string(),
@@ -538,7 +548,7 @@ fn sign_dcr_registration_access_token<R: Repository>(
         iss: Some(issuer.to_string()),
         sub: Some(client_id.to_string()),
         aud: Some(Audience::single(registration_client_uri.to_string())),
-        exp: Some((now + 3600) as usize),
+        exp: Some(exp as usize),
         nbf: Some(now as usize),
         iat: Some(now as usize),
         jti: Some(format!("rat_{}", ulid::Ulid::new())),
@@ -1390,6 +1400,40 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn dcr_registration_access_token_honors_configured_ttl() {
+        let path = std::env::temp_dir().join(format!("qid_dcr_rat_ttl_{}.json", ulid::Ulid::new()));
+        let repo = Arc::new(FileRepository::new(path.to_str().unwrap()).await.unwrap());
+        repo.migrate().await.unwrap();
+        let mut config = qid_core::test_helpers::test_config();
+        config.server.dcr_registration_access_token_ttl_seconds = 7200;
+        let state = Arc::new(
+            SharedState::new(
+                config,
+                repo,
+                Arc::new(qid_crypto::LocalSigner::from_secret(
+                    "test",
+                    b"test-secret-for-tests",
+                )),
+                serde_json::json!({ "keys": [] }),
+            )
+            .unwrap(),
+        );
+        let rat = sign_dcr_registration_access_token(
+            &state,
+            "https://id.example.com",
+            "ttl-client",
+            "record-1",
+            "https://id.example.com/oauth2/register/ttl-client",
+        )
+        .unwrap();
+        let data = state.signer.decode_signature_only(&rat).unwrap();
+        let exp = data.claims.exp.expect("RAT carries exp");
+        let iat = data.claims.iat.expect("RAT carries iat");
+        assert_eq!(exp - iat, 7200);
+        let _ = std::fs::remove_file(&path);
     }
 
     fn dcr_binding_client(id: &str, public_id: &str, name: &str) -> Client {

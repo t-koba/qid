@@ -26,6 +26,8 @@ fn minimal_config() -> QidConfig {
             notification: None,
             quic: Default::default(),
             max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
+            dcr_registration_access_token_ttl_seconds:
+                qid_core::config::DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
             trust_chain_max_depth: qid_core::config::DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         },
         admin: AdminConfig::default(),

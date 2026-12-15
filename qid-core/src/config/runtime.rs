@@ -311,6 +311,8 @@ fn default_leader_lease_ttl_seconds() -> u64 {
 
 pub const DEFAULT_MAX_DCR_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 
+pub const DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS: u64 = 3600;
+
 /// Largest request body the HTTP message signature content-digest verifier
 /// buffers in memory before hashing (qid-http middleware). Configured
 /// per-route body limits above this cannot be honored while content-digest
@@ -325,6 +327,10 @@ fn default_federation_trust_chain_max_depth() -> u64 {
 }
 fn default_max_dcr_request_bytes() -> usize {
     DEFAULT_MAX_DCR_REQUEST_BYTES
+}
+
+fn default_dcr_registration_access_token_ttl_seconds() -> u64 {
+    DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -348,6 +354,8 @@ pub struct ServerConfig {
     pub quic: QuicConfig,
     #[serde(default = "default_max_dcr_request_bytes")]
     pub max_dcr_request_bytes: usize,
+    #[serde(default = "default_dcr_registration_access_token_ttl_seconds")]
+    pub dcr_registration_access_token_ttl_seconds: u64,
     /// Maximum statements including leaf and anchor (positive, default 5).
     #[serde(default = "default_federation_trust_chain_max_depth")]
     pub trust_chain_max_depth: u64,
@@ -466,6 +474,12 @@ impl ServerConfig {
         if self.max_dcr_request_bytes == 0 {
             return Err(QidError::Config {
                 message: "server.max_dcr_request_bytes must be positive".to_string(),
+            });
+        }
+        if self.dcr_registration_access_token_ttl_seconds == 0 {
+            return Err(QidError::Config {
+                message: "server.dcr_registration_access_token_ttl_seconds must be positive"
+                    .to_string(),
             });
         }
         if self.http_message_signatures.enabled

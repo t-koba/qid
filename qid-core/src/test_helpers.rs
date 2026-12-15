@@ -3,7 +3,8 @@
 //! Only available when feature `test-utils` is enabled.
 
 use crate::config::{
-    AdminConfig, AuthenticationConfig, CorsConfig, CryptoConfig, DEFAULT_MAX_DCR_REQUEST_BYTES,
+    AdminConfig, AuthenticationConfig, CorsConfig, CryptoConfig,
+    DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS, DEFAULT_MAX_DCR_REQUEST_BYTES,
     DeploymentProfile, ObservabilityConfig, OpsConfig, PepRegistrationsConfig, PolicyConfig,
     ProtocolConfig, QidConfig, RealmConfig, ServerConfig, ServerPaths, SessionConfig,
     StorageConfig,
@@ -28,6 +29,8 @@ pub fn test_config() -> QidConfig {
             notification: None,
             quic: Default::default(),
             max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
+            dcr_registration_access_token_ttl_seconds:
+                DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
             trust_chain_max_depth: crate::config::DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         },
         admin: AdminConfig::default(),

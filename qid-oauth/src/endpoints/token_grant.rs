@@ -13,9 +13,9 @@ use qid_storage::prelude::*;
 use std::collections::HashMap;
 
 use super::{
-    TokenIssueClaims, TokenRequest, TokenResponse, access_token_type_for_cnf, format_access_token,
-    generate_jti, issue_access_token, issue_id_token, issue_token_pair, sign_refresh_token,
-    token_ttl,
+    TokenIssueClaims, TokenRequest, TokenResponse, access_token_type_for_cnf, checked_token_expiry,
+    format_access_token, generate_jti, issue_access_token, issue_id_token, issue_token_pair,
+    sign_refresh_token, token_ttl,
 };
 
 pub async fn authorization_code_grant<R: Repository>(
@@ -590,11 +590,14 @@ pub async fn refresh_token_grant<R: Repository>(
     // changes cannot extend existing grants; the rotation write pins legacy
     // families without one to issued_at plus the realm TTL.
     let now = qid_core::util::now_seconds();
-    let refresh_deadline = family.refresh_expires_at.unwrap_or_else(|| {
-        family
-            .issued_at
-            .saturating_add(token_ttl(state, &family.realm_id).refresh_token_ttl_seconds)
-    });
+    let refresh_deadline = match family.refresh_expires_at {
+        Some(deadline) => deadline,
+        None => checked_token_expiry(
+            family.issued_at,
+            token_ttl(state, &family.realm_id).refresh_token_ttl_seconds,
+            "refresh token",
+        )?,
+    };
     if now >= refresh_deadline {
         return Err(QidError::Unauthorized {
             message: "refresh token family expired".to_string(),
@@ -818,9 +821,12 @@ pub async fn refresh_token_grant<R: Repository>(
         nonce: None,
         sender_constraint: cnf.cloned().or(family.sender_constraint.clone()),
         token_format: token_ttl(state, &family.realm_id).access_token_format,
-        expires_at: now
-            .saturating_add(token_ttl(state, &family.realm_id).access_token_ttl_seconds)
-            .min(refresh_deadline),
+        expires_at: checked_token_expiry(
+            now,
+            token_ttl(state, &family.realm_id).access_token_ttl_seconds,
+            "access token",
+        )?
+        .min(refresh_deadline),
         revoked: false,
         issued_at: now,
     };

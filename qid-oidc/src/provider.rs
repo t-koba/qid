@@ -1306,6 +1306,15 @@ async fn issue_authorization_code<R: Repository>(
             .as_object()?;
         qid_core::identity_assurance::select(fields.clone(), policy?)
     };
+    // Stored expiries are `i64` epoch seconds: fail closed before storage
+    // when `now + ttl` leaves the signed range.
+    let now = qid_core::util::now_seconds();
+    let expires_at = now
+        .checked_add(ttl)
+        .filter(|expiry| i64::try_from(*expiry).is_ok())
+        .ok_or_else(|| QidError::Internal {
+            message: "authorization code expiry is out of range".to_string(),
+        })?;
     let auth_code = AuthorizationCode {
         id_token_verified_claims: selector("id_token"),
         userinfo_verified_claims: selector("userinfo"),
@@ -1325,9 +1334,9 @@ async fn issue_authorization_code<R: Repository>(
         scopes: scopes.unwrap_or_else(|| vec![realm.protocols.oidc.default_scope.clone()]),
         resource: req.resource.iter().cloned().collect(),
         authorization_details: req.authorization_details.clone(),
-        expires_at: qid_core::util::now_seconds() + ttl,
+        expires_at,
         used: false,
-        created_at: qid_core::util::now_seconds(),
+        created_at: now,
         session_id: auth_result.session_id.clone(),
         dpop_jkt: req.dpop_jkt.clone(),
     };

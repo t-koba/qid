@@ -1755,8 +1755,8 @@ fn token_ttl_zero_rejected() {
 
 #[test]
 fn token_ttl_expiry_representational_bound() {
-    // Ten years in seconds stays representable, as does half of i64::MAX.
-    for ttl_seconds in [315_360_000u64, (i64::MAX / 2) as u64] {
+    // Ten years in seconds stays representable, as does i64::MAX itself.
+    for ttl_seconds in [315_360_000u64, i64::MAX as u64] {
         let ttl = TokenTtlConfig {
             access_token_ttl_seconds: ttl_seconds,
             refresh_token_ttl_seconds: ttl_seconds,
@@ -1769,9 +1769,8 @@ fn token_ttl_expiry_representational_bound() {
         ttl.validate("corp")
             .unwrap_or_else(|err| panic!("token TTL {ttl_seconds} must validate: {err}"));
     }
-    // Anything above half the i64 range is rejected, including the boundary
-    // neighbour and i64::MAX itself.
-    for ttl_seconds in [(i64::MAX / 2 + 1) as u64, i64::MAX as u64] {
+    // Anything above i64::MAX is rejected, including the boundary neighbour.
+    for ttl_seconds in [(i64::MAX as u64) + 1, u64::MAX] {
         for field in [
             "access_token_ttl_seconds",
             "refresh_token_ttl_seconds",
@@ -5250,10 +5249,11 @@ fn push_policy_is_disabled_positive_and_strict() {
 
 #[test]
 fn auth_ttl_expiry_representational_bound() {
-    // Time-independent bound: stored expiries are i64 epoch seconds, so a TTL
-    // above half the i64 range cannot keep now + ttl in range for every
-    // issuance time. The bound below is deterministic and clock-independent.
-    for ttl in [315_360_000u64, (i64::MAX / 2) as u64] {
+    // Time-independent bound: stored expiries are i64 epoch seconds and
+    // issuance times are non-negative, so a TTL above i64::MAX can never
+    // yield a representable expiry. The bound below is deterministic and
+    // clock-independent.
+    for ttl in [315_360_000u64, i64::MAX as u64] {
         assert!(
             EmailMagicLinkConfig {
                 ttl_seconds: ttl,
@@ -5300,9 +5300,8 @@ fn auth_ttl_expiry_representational_bound() {
             "sms_recovery {ttl}"
         );
     }
-    // Anything above half the i64 range is rejected, including the boundary
-    // neighbour and i64::MAX itself.
-    for ttl in [(i64::MAX / 2 + 1) as u64, i64::MAX as u64] {
+    // Anything above i64::MAX is rejected, including the boundary neighbour.
+    for ttl in [(i64::MAX as u64) + 1, u64::MAX] {
         let err = EmailMagicLinkConfig {
             ttl_seconds: ttl,
             ..EmailMagicLinkConfig::default()

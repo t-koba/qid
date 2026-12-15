@@ -2921,7 +2921,7 @@ impl TokenTtlConfig {
             if !ttl_expiry_representable(ttl_seconds) {
                 return Err(crate::error::QidError::Config {
                     message: format!(
-                        "realm {realm_id} protocols.oauth.tokens.{field} is not representable: stored expiries are i64 epoch seconds; {field} must be at most (i64::MAX/2) so now + {field} fits in i64 for any issuance time"
+                        "realm {realm_id} protocols.oauth.tokens.{field} is not representable: stored expiries are i64 epoch seconds; {field} must not exceed i64::MAX"
                     ),
                 });
             }

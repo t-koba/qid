@@ -263,13 +263,23 @@ pub async fn push_authorization_request<R: Repository>(
         .realm(&client.realm_id)
         .map(|realm| realm.token_ttl.par_request_ttl_seconds)
         .unwrap_or_else(|| qid_core::config::TokenTtlConfig::default().par_request_ttl_seconds);
+    // Stored expiries are `i64` epoch seconds: fail closed before storage
+    // when `now + ttl_seconds` leaves the signed range.
+    let Some(expires_at) = now
+        .checked_add(ttl_seconds)
+        .filter(|expiry| i64::try_from(*expiry).is_ok())
+    else {
+        return qid_http::error_response(QidError::Internal {
+            message: "PAR expiry is out of range".to_string(),
+        });
+    };
     let par_req = ParRequest {
         request_uri: request_uri.clone(),
         client_id: client.client_id,
         client_registration_id: client.id.clone(),
         realm_id: client.realm_id,
         params_json,
-        expires_at: now + ttl_seconds,
+        expires_at,
         used: false,
         created_at: now,
     };

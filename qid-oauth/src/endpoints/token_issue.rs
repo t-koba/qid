@@ -42,6 +42,18 @@ pub struct TokenIssueClaims<'a> {
     pub verified_claims: Option<&'a serde_json::Value>,
 }
 
+/// Stored expiries are `i64` epoch seconds (bound as `i64` in SQL): fail
+/// closed before storage when `now + ttl_seconds` leaves the signed range.
+/// Saturating would persist a wrong expiry and wrapping would store a past
+/// one, so issuance returns an error instead.
+pub(crate) fn checked_token_expiry(now: u64, ttl_seconds: u64, what: &str) -> QidResult<u64> {
+    now.checked_add(ttl_seconds)
+        .filter(|expiry| i64::try_from(*expiry).is_ok())
+        .ok_or_else(|| QidError::Internal {
+            message: format!("{what} expiry is out of range"),
+        })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "token pair issuance keeps protocol context explicit at call sites"
@@ -64,11 +76,17 @@ pub async fn issue_token_pair<R: Repository>(
     let family_id = generate_jti();
     // RFC 10017 section 6.3.2.3: the family carries its initial refresh
     // expiration; later TTL changes must not extend existing grants.
-    let refresh_expires_at =
-        now.saturating_add(token_ttl(state, realm_id).refresh_token_ttl_seconds);
-    let access_expires_at = now
-        .saturating_add(token_ttl(state, realm_id).access_token_ttl_seconds)
-        .min(refresh_expires_at);
+    let refresh_expires_at = checked_token_expiry(
+        now,
+        token_ttl(state, realm_id).refresh_token_ttl_seconds,
+        "refresh token",
+    )?;
+    let access_expires_at = checked_token_expiry(
+        now,
+        token_ttl(state, realm_id).access_token_ttl_seconds,
+        "access token",
+    )?
+    .min(refresh_expires_at);
     let access_claims = TokenIssueClaims {
         access_expires_at: Some(refresh_expires_at),
         verified_claims: None,
@@ -230,8 +248,12 @@ pub fn sign_access_token<R: Repository>(
         sub: Some(user.id.clone()),
         aud: Audience::from_values(audiences),
         exp: Some(
-            now.saturating_add(token_ttl(state, realm_id).access_token_ttl_seconds)
-                .min(claims.access_expires_at.unwrap_or(u64::MAX)) as usize,
+            checked_token_expiry(
+                now,
+                token_ttl(state, realm_id).access_token_ttl_seconds,
+                "access token",
+            )?
+            .min(claims.access_expires_at.unwrap_or(u64::MAX)) as usize,
         ),
         nbf: Some(now as usize),
         iat: Some(now as usize),
@@ -291,7 +313,7 @@ pub async fn issue_access_token<R: Repository>(
         nonce: claims.nonce.map(ToOwned::to_owned),
         sender_constraint: claims.cnf.cloned(),
         token_format: token_ttl(state, realm_id).access_token_format,
-        expires_at: now + expires_in,
+        expires_at: checked_token_expiry(now, expires_in, "access token")?,
         revoked: false,
         issued_at: now,
     };
@@ -355,9 +377,12 @@ pub fn sign_refresh_token<R: Repository>(
     refresh_expires_at: u64,
 ) -> QidResult<(String, u64)> {
     let now = qid_core::util::now_seconds();
-    let expires_at = now
-        .saturating_add(token_ttl(state, realm_id).refresh_token_ttl_seconds)
-        .min(refresh_expires_at);
+    let expires_at = checked_token_expiry(
+        now,
+        token_ttl(state, realm_id).refresh_token_ttl_seconds,
+        "refresh token",
+    )?
+    .min(refresh_expires_at);
     let mut extra = HashMap::new();
     if let Some(fid) = family_id {
         extra.insert(
@@ -441,7 +466,11 @@ pub fn issue_id_token<R: Repository>(
         iss: Some(issuer.to_string()),
         sub: Some(sub.to_string()),
         aud: Some(Audience::single(client_id.to_string())),
-        exp: Some((now + token_ttl(state, realm_id).id_token_ttl_seconds) as usize),
+        exp: Some(checked_token_expiry(
+            now,
+            token_ttl(state, realm_id).id_token_ttl_seconds,
+            "id token",
+        )? as usize),
         nbf: Some(now as usize),
         iat: Some(now as usize),
         jti: Some(generate_jti()),

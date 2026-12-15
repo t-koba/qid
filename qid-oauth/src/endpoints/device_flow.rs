@@ -18,9 +18,9 @@ use std::sync::Arc;
 
 use super::{
     ClientCredentials, TokenIssueClaims, TokenRequest, TokenResponse, access_token_type_for_cnf,
-    client_assertion_client_id, extract_basic_client_auth, extract_mtls_client_thumbprint,
-    issue_token_pair, oauth_feature_enabled, reject_client_id_mismatch,
-    validate_client_authentication,
+    checked_token_expiry, client_assertion_client_id, extract_basic_client_auth,
+    extract_mtls_client_thumbprint, issue_token_pair, oauth_feature_enabled,
+    reject_client_id_mismatch, validate_client_authentication,
 };
 
 #[derive(Debug, Deserialize)]
@@ -108,6 +108,13 @@ pub async fn device_authorization<R: Repository>(
     let audience = super::error_response_or_return!(
         qid_core::oauth::resolve_authorization_audience(realm_config, &[], &resource, &scope)
     );
+    // Stored expiries are `i64` epoch seconds: fail closed before storage
+    // when `now + ttl_seconds` leaves the signed range.
+    let expires_at = super::error_response_or_return!(checked_token_expiry(
+        now,
+        ttl_seconds,
+        "device authorization",
+    ));
     let grant = DeviceAuthorizationGrant {
         device_code_hash: qid_core::util::sha256_base64url(&device_code),
         user_code: user_code.clone(),
@@ -118,7 +125,7 @@ pub async fn device_authorization<R: Repository>(
         resource,
         audience,
         user_id: None,
-        expires_at: now + ttl_seconds,
+        expires_at,
         approved_at: None,
         consumed: false,
         last_poll_at: None,

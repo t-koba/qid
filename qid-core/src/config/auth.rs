@@ -69,7 +69,7 @@ impl EmailMagicLinkConfig {
         }
         if !ttl_expiry_representable(self.ttl_seconds) {
             return Err(QidError::Config {
-                message: "authentication.email_magic_link.ttl_seconds is not representable: stored expiries are i64 epoch seconds; ttl_seconds must be at most (i64::MAX/2) so now + ttl_seconds fits in i64 for any issuance time".into(),
+                message: "authentication.email_magic_link.ttl_seconds is not representable: stored expiries are i64 epoch seconds; ttl_seconds must not exceed i64::MAX".into(),
             });
         }
         Ok(())
@@ -107,7 +107,7 @@ impl PasswordResetConfig {
         }
         if !ttl_expiry_representable(self.ttl_seconds) {
             return Err(QidError::Config {
-                message: "authentication.password_reset.ttl_seconds is not representable: stored expiries are i64 epoch seconds; ttl_seconds must be at most (i64::MAX/2) so now + ttl_seconds fits in i64 for any issuance time".into(),
+                message: "authentication.password_reset.ttl_seconds is not representable: stored expiries are i64 epoch seconds; ttl_seconds must not exceed i64::MAX".into(),
             });
         }
         Ok(())
@@ -148,7 +148,7 @@ impl EmailVerificationConfig {
         }
         if !ttl_expiry_representable(self.ttl_seconds) {
             return Err(QidError::Config {
-                message: "authentication.email_verification.ttl_seconds is not representable: stored expiries are i64 epoch seconds; ttl_seconds must be at most (i64::MAX/2) so now + ttl_seconds fits in i64 for any issuance time".into(),
+                message: "authentication.email_verification.ttl_seconds is not representable: stored expiries are i64 epoch seconds; ttl_seconds must not exceed i64::MAX".into(),
             });
         }
         Ok(())
@@ -992,7 +992,7 @@ impl PushConfig {
         }
         if !ttl_expiry_representable(self.ttl_seconds) {
             return Err(QidError::Config {
-                message: "authentication.mfa.push.ttl_seconds is not representable: stored expiries are i64 epoch seconds; ttl_seconds must be at most (i64::MAX/2) so now + ttl_seconds fits in i64 for any issuance time".into(),
+                message: "authentication.mfa.push.ttl_seconds is not representable: stored expiries are i64 epoch seconds; ttl_seconds must not exceed i64::MAX".into(),
             });
         }
         Ok(())
@@ -1034,7 +1034,7 @@ impl SmsRecoveryConfig {
     pub(crate) fn validate(&self) -> QidResult<()> {
         if !ttl_expiry_representable(self.ttl_seconds) {
             return Err(QidError::Config {
-                message: "authentication.mfa.sms_recovery.ttl_seconds is not representable: stored expiries are i64 epoch seconds; ttl_seconds must be at most (i64::MAX/2) so now + ttl_seconds fits in i64 for any issuance time".into(),
+                message: "authentication.mfa.sms_recovery.ttl_seconds is not representable: stored expiries are i64 epoch seconds; ttl_seconds must not exceed i64::MAX".into(),
             });
         }
         if self.ttl_seconds == 0

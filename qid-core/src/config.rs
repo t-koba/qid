@@ -58,15 +58,16 @@ pub const EDGE_PEP_REQUIRED_CAPABILITY_EFFECTS: &[&str] = &[
     "policy_tags",
 ];
 
-/// Largest TTL that keeps `now + ttl_seconds` inside the signed storage range
-/// for any issuance time. Stored expiries are `i64` epoch seconds; halving the
-/// range leaves headroom so `now + ttl_seconds` fits in `i64` whether `now` is
-/// small or near the range end.
-pub(crate) const MAX_REPRESENTABLE_TTL_SECONDS: u64 = (i64::MAX as u64) / 2;
+/// Largest TTL that can ever yield a representable stored expiry. Stored
+/// expiries are `i64` epoch seconds and issuance times are non-negative, so
+/// above this bound `now + ttl_seconds` can never fit in `i64` for any
+/// issuance time.
+pub(crate) const MAX_REPRESENTABLE_TTL_SECONDS: u64 = i64::MAX as u64;
 
-/// Time-independent bound checked at configuration load: a TTL at or below
-/// half the `i64` range keeps every issuance representable. Issuance still
-/// checks `now + ttl_seconds` with checked arithmetic before storage.
+/// Time-independent bound checked at configuration load: a TTL above
+/// `i64::MAX` can never produce a representable expiry. A TTL at or below
+/// the bound is accepted; issuance still checks `now + ttl_seconds` with
+/// checked arithmetic before storage and fails closed on overflow.
 pub(crate) fn ttl_expiry_representable(ttl_seconds: u64) -> bool {
     ttl_seconds <= MAX_REPRESENTABLE_TTL_SECONDS
 }

@@ -1035,8 +1035,8 @@ Remote fetching is configured per realm under
 | --- | --- | --- | --- |
 | `timeout_seconds` | `30` | positive `u64` seconds | HTTP fetch timeout per attempt. |
 | `max_response_bytes` | `1048576` (1 MiB) | positive `u64` bytes | Bound applied while streaming the response body. |
-| `cache_ttl_seconds` | `300` | any `u64` seconds | TTL for the fetched set in the shared cache; `0` disables caching. |
-| `refresh_cooldown_seconds` | `30` | positive `u64` seconds | Minimum interval between forced refreshes when a cached set misses the token `kid`; an unrepresentable cache TTL fails the refresh closed. |
+| `cache_ttl_seconds` | `300` | any `u64` seconds | TTL for the fetched set in the shared cache; `0` disables caching. Cache writes are best-effort: an unrepresentable TTL (expiry beyond the monotonic clock range) or a write failure leaves the fetched set uncached, so verification keeps working from the just-fetched keys and later requests refetch instead of failing. |
+| `refresh_cooldown_seconds` | `30` | positive `u64` seconds | Minimum interval between forced refreshes when a cached set misses the token `kid`. Reserving the cooldown entry is fail-closed: if the reservation fails (for example its expiry is unrepresentable), the forced refresh is aborted and the cached set is used as-is, so key rotation waits until a reservation succeeds. |
 
 Omitting `jwks_fetch` keeps all four defaults; unknown keys are rejected, and
 out-of-range values fail realm validation. Token and UserInfo response size is

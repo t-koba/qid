@@ -18,7 +18,9 @@
 //! single-connect idle timeout and a timeout closes the connection.
 //! Without negotiation the server answers exactly one session (multi-packet
 //! authentication within that session still works) and then closes the
-//! connection.
+//! connection. The connection is bound to the first `session_id` seen:
+//! packets carrying a different `session_id` are not dispatched and close
+//! the connection without a reply.
 //!
 //! Served subset: PAP and ASCII authentication against realm users,
 //! authorization as above with `priv-lvl` clamped to the configured ceiling,
@@ -135,6 +137,10 @@ async fn handle_connection(
     // flag. Captured once below; flags on later packets never change it.
     let mut first_packet = true;
     let mut negotiated = false;
+    // Without negotiation the connection is bound to the first session_id
+    // seen: at most one session may proceed on the socket, so a second
+    // session interleaved mid-authentication is never dispatched.
+    let mut bound_session: Option<u32> = None;
     // Set once the first reply (which carries FLAG_SINGLE_CONNECT) is sent,
     // and only when the client negotiated reuse: it gates the idle timeout
     // for later header reads.
@@ -162,6 +168,13 @@ async fn handle_connection(
         if first_packet {
             negotiated = request_header.flags & qid_network::tacacs::FLAG_SINGLE_CONNECT != 0;
             first_packet = false;
+            bound_session = Some(request_header.session_id);
+        } else if !negotiated && bound_session != Some(request_header.session_id) {
+            // Unnegotiated connections serve exactly the bound session.
+            // Refuse to dispatch any other session_id: close without a
+            // reply (fail closed), without creating pending state or
+            // reaching the password check, like other framing errors.
+            return;
         }
         if request_header.flags & qid_network::tacacs::FLAG_UNENCRYPTED != 0 {
             return;
@@ -2193,5 +2206,97 @@ mod tests {
         .await;
         let reply = parse_tacacs_authorization_reply(&clear).unwrap();
         assert_eq!(reply.status, qid_network::tacacs::AUTHOR_STATUS_PASS_ADD);
+    }
+
+    #[tokio::test]
+    async fn without_negotiation_mid_auth_second_session_closes() {
+        let repo = test_repo_with_user("no-bind", "alice", "alice-pass").await;
+        add_user(&repo, "bob", "bob-pass").await;
+        let (addr, _shutdown) = start_tacacs(repo.clone()).await;
+        let mut stream = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .unwrap()
+            .unwrap();
+        let session_a = 0x7000_0001;
+        let session_b = 0x7000_0002;
+        // Session A leaves a pending password challenge: no flag, so the
+        // connection is bound to A.
+        let (_reply_header, clear) = roundtrip(
+            &mut stream,
+            &authen_header(session_a, 1, 0),
+            ascii_start("alice"),
+        )
+        .await;
+        let reply = parse_tacacs_authentication_reply(&clear).unwrap();
+        assert_eq!(reply.status, qid_network::tacacs::AUTHEN_STATUS_GETPASS);
+        // Session B interleaves before A ends: refused without a reply as B.
+        // A wrong password would increment bob's counter if dispatched.
+        write_request(
+            &mut stream,
+            &authen_header(session_b, 1, 0),
+            pap_start("bob", "wrong-pass"),
+        )
+        .await;
+        expect_closed(
+            &mut stream,
+            "second session_id mid-auth without negotiation must close without reply",
+        )
+        .await;
+        let bob = repo
+            .get_user_by_id("bob")
+            .await
+            .unwrap()
+            .expect("seeded user exists");
+        assert_eq!(
+            bob.failed_login_attempts, 0,
+            "refused session B must never reach the password check"
+        );
+    }
+
+    #[tokio::test]
+    async fn negotiated_mid_auth_interleave_proceeds() {
+        let repo = test_repo_with_user("bound-negotiated", "alice", "alice-pass").await;
+        add_user(&repo, "bob", "bob-pass").await;
+        let (addr, _shutdown) = start_tacacs(repo).await;
+        let mut stream = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .unwrap()
+            .unwrap();
+        let session_a = 0x7000_0011;
+        let session_b = 0x7000_0012;
+        // First request negotiates reuse, so a second session may interleave
+        // while A is still pending (RFC 8907 section 4.3).
+        let (_reply_header, clear) = roundtrip(
+            &mut stream,
+            &authen_header_sc(session_a, 1, 0),
+            ascii_start("alice"),
+        )
+        .await;
+        let reply = parse_tacacs_authentication_reply(&clear).unwrap();
+        assert_eq!(reply.status, qid_network::tacacs::AUTHEN_STATUS_GETPASS);
+        let (_reply_header, clear) = roundtrip(
+            &mut stream,
+            &authen_header(session_b, 1, 0),
+            pap_start("bob", "bob-pass"),
+        )
+        .await;
+        let reply = parse_tacacs_authentication_reply(&clear).unwrap();
+        assert_eq!(
+            reply.status,
+            qid_network::tacacs::AUTHEN_STATUS_PASS,
+            "negotiated session B must proceed while session A is pending"
+        );
+        let (_reply_header, clear) = roundtrip(
+            &mut stream,
+            &authen_header(session_a, 3, 0),
+            ascii_continue("alice-pass"),
+        )
+        .await;
+        let reply = parse_tacacs_authentication_reply(&clear).unwrap();
+        assert_eq!(
+            reply.status,
+            qid_network::tacacs::AUTHEN_STATUS_PASS,
+            "bound session A must still complete after the interleave"
+        );
     }
 }

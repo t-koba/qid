@@ -1602,6 +1602,31 @@ async fn logout_get_without_hint_requires_signed_confirmation() {
     assert_eq!(data.header.typ.as_deref(), Some(typ));
     let mut claims = data.claims;
     assert_eq!(claims.exp.unwrap(), claims.iat.unwrap() + 300);
+    assert_eq!(claims.extra["session_id"], sid);
+    let other = "logout-get-other";
+    create_browser_session(&state, other).await;
+    let response = post_logout(
+        app.clone(),
+        path.clone(),
+        &format!("{cookie_name}={other}"),
+        &format!("confirm_token={token}"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        !state
+            .repo
+            .get_session(other)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+    assert!(captured.lock().unwrap().is_empty());
+
+    let mut changed = claims.clone();
+    changed.extra.insert("session_id".into(), other.into());
+    let wrong_session = state.signer.sign_with_typ(&changed, typ).unwrap();
     let mut forged = token.clone();
     let start = forged.rfind('.').unwrap() + 1;
     forged.replace_range(
@@ -1623,6 +1648,7 @@ async fn logout_get_without_hint_requires_signed_confirmation() {
         expired,
         wrong_type,
         wrong_issuer,
+        wrong_session,
         "malformed".into(),
     ] {
         let response = post_logout(
@@ -1651,6 +1677,16 @@ async fn logout_get_without_hint_requires_signed_confirmation() {
         "https://app.example.com/callback?state=a%26b"
     );
     assert!(state.repo.get_session(sid).await.unwrap().unwrap().revoked);
+    assert_eq!(captured.lock().unwrap().len(), 1);
+
+    let replay = post_logout(
+        app.clone(),
+        path.clone(),
+        &cookie,
+        &format!("confirm_token={token}"),
+    )
+    .await;
+    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
     assert_eq!(captured.lock().unwrap().len(), 1);
 
     // POST behaviour is unchanged: with client_id it still terminates the

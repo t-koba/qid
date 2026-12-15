@@ -13,7 +13,7 @@ use qid_core::{
     config::{OAuthProtocolConfig, OAuthResourceServerConfig, OidcProtocolConfig, ServerPaths},
     error::QidResult,
     jwt::{Audience, JwtClaims},
-    models::{Client, Session},
+    models::Client,
     state::SharedState,
     tenant::RealmId,
     util,
@@ -1120,23 +1120,6 @@ struct BackchannelLogoutRequest {
 
 // Only authoritative local termination is fallible here. RP notifications remain
 // a separate, best-effort phase after these operations succeed.
-async fn terminate_browser_session<S: SessionRepository>(
-    repo: &S,
-    sid: Option<&str>,
-    realm_id: &str,
-    invalidate: impl Fn(&str),
-) -> QidResult<Option<Session>> {
-    let Some(sid) = sid else { return Ok(None) };
-    let session = repo.get_session(sid).await?;
-    if let Some(session) = &session
-        && session.realm_id == realm_id
-        && repo.revoke_session(sid, Some(realm_id)).await?
-    {
-        invalidate(sid);
-    }
-    Ok(session)
-}
-
 async fn terminate_backchannel_sessions<S: SessionRepository>(
     repo: &S,
     realm_id: &str,
@@ -1182,7 +1165,12 @@ struct LogoutPost {
 struct LogoutState {
     state: Option<String>,
     #[serde(skip)]
-    confirmed_issuer: Option<String>,
+    confirmation: Option<LogoutBinding>,
+}
+
+struct LogoutBinding {
+    issuer: String,
+    session_id: Option<String>,
 }
 
 fn logout_confirmation<R: Repository>(
@@ -1191,6 +1179,7 @@ fn logout_confirmation<R: Repository>(
     client_id: &str,
     redirect: Option<&str>,
     round_trip: &LogoutState,
+    session_id: Option<&str>,
 ) -> Response {
     let now = util::now_seconds() as usize;
     let claims = JwtClaims {
@@ -1205,6 +1194,7 @@ fn logout_confirmation<R: Repository>(
             ("client_id".into(), json!(client_id)),
             ("post_logout_redirect_uri".into(), json!(redirect)),
             ("state".into(), json!(round_trip.state)),
+            ("session_id".into(), json!(session_id)),
         ]),
     };
     let Ok(token) = state.signer.sign_with_typ(&claims, LOGOUT_CONFIRMATION_TYP) else {
@@ -1257,7 +1247,10 @@ fn confirmed_logout<R: Repository>(
         },
         LogoutState {
             state: serde_json::from_value(extra.remove("state")?).ok()?,
-            confirmed_issuer: Some(claims.iss?),
+            confirmation: Some(LogoutBinding {
+                issuer: claims.iss?,
+                session_id: serde_json::from_value(extra.remove("session_id")?).ok()?,
+            }),
         },
     ))
 }
@@ -1424,7 +1417,33 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
         return qid_http::error_response(bad_request("OIDC logout is disabled"));
     }
 
-    // RP-Initiated Logout §2: ask before touching the session or notifying RPs.
+    let confirmation = round_trip.as_ref().and_then(|q| q.confirmation.as_ref());
+    if let Some(bound) = confirmation
+        && Some(bound.issuer.as_str()) != logout_issuer.as_deref()
+    {
+        return qid_http::error_response(bad_request("invalid logout confirmation issuer"));
+    }
+    let Some(realm) = state.realm(realm_id) else {
+        return qid_http::error_response(bad_request("logout realm is not available at runtime"));
+    };
+    let cookie_name = &realm.browser_session.cookie_name;
+    let mut session_id = cookie_header
+        .as_deref()
+        .and_then(|c| qid_http::parse_cookie(c, cookie_name));
+    let session = match session_id.as_deref() {
+        Some(sid) => match sessions.get_session(sid).await {
+            Ok(session) => session,
+            Err(error) => return qid_http::error_response(error),
+        },
+        None => None,
+    };
+    let foreign_session = session.as_ref().is_some_and(|s| s.realm_id != realm_id);
+    let mut session = session.filter(|s| s.realm_id == realm_id);
+    if foreign_session {
+        session_id = None;
+    }
+
+    // Bind the prompt and its answer to the same live session, not a stale cookie.
     if form.id_token_hint.is_none()
         && let (Some(query), Some(client_id), Some(issuer)) = (
             &round_trip,
@@ -1432,56 +1451,34 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
             logout_issuer.as_deref(),
         )
     {
-        match query.confirmed_issuer.as_deref() {
-            None => {
-                return logout_confirmation(
-                    state,
-                    issuer,
-                    client_id,
-                    form.post_logout_redirect_uri.as_deref(),
-                    query,
-                );
-            }
-            Some(bound) if bound != issuer => {
-                return qid_http::error_response(bad_request("invalid logout confirmation issuer"));
-            }
-            Some(_) => {}
+        session = session.filter(|s| s.is_active(util::now_seconds()));
+        session_id = session.as_ref().map(|s| s.id.clone());
+        let Some(bound) = confirmation else {
+            return logout_confirmation(
+                state,
+                issuer,
+                client_id,
+                form.post_logout_redirect_uri.as_deref(),
+                query,
+                session_id.as_deref(),
+            );
+        };
+        if bound.session_id != session_id {
+            return qid_http::error_response(bad_request("invalid logout confirmation"));
         }
     }
 
-    let cookie_name = logout_realm_id
-        .as_deref()
-        .and_then(|realm_id| state.realm(realm_id))
-        .map(|realm| realm.browser_session.cookie_name.clone())
-        .ok_or_else(|| bad_request("logout realm is not available at runtime"));
-    let cookie_name = match cookie_name {
-        Ok(cookie_name) => cookie_name,
-        Err(error) => return qid_http::error_response(error),
-    };
-
-    let mut session_id = cookie_header
-        .as_deref()
-        .and_then(|c| qid_http::parse_cookie(c, &cookie_name));
-    let mut foreign_session = false;
-
-    let session =
-        match terminate_browser_session(sessions, session_id.as_deref(), realm_id, |sid| {
-            state.session_cache_delete(sid)
-        })
-        .await
-        {
-            Ok(session) => session,
+    if let Some(session) = &session {
+        match sessions.revoke_session(&session.id, Some(realm_id)).await {
+            Ok(true) => state.session_cache_delete(&session.id),
+            Ok(false) if confirmation.is_some() => {
+                return qid_http::error_response(bad_request("invalid logout confirmation"));
+            }
+            Ok(false) => {}
             Err(error) => return qid_http::error_response(error),
-        };
-    let user_id = session.and_then(|session| {
-        if Some(session.realm_id.as_str()) != logout_realm_id.as_deref() {
-            foreign_session = true;
-            session_id = None;
-            None
-        } else {
-            Some(session.user_id)
         }
-    });
+    }
+    let user_id = session.map(|s| s.user_id);
 
     // Get all clients with logout URIs for OP-initiated logout
     let mut clients_with_logout_uris = Vec::new();

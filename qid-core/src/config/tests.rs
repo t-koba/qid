@@ -5146,6 +5146,111 @@ fn push_policy_is_disabled_positive_and_strict() {
 }
 
 #[test]
+fn auth_ttl_expiry_representational_bound() {
+    // Ten years in seconds stays representable; half of i64::MAX does too.
+    for ttl in [315_360_000u64, (i64::MAX / 2) as u64] {
+        assert!(
+            EmailMagicLinkConfig {
+                ttl_seconds: ttl,
+                ..EmailMagicLinkConfig::default()
+            }
+            .validate()
+            .is_ok(),
+            "email_magic_link {ttl}"
+        );
+        assert!(
+            PasswordResetConfig {
+                ttl_seconds: ttl,
+                ..PasswordResetConfig::default()
+            }
+            .validate()
+            .is_ok(),
+            "password_reset {ttl}"
+        );
+        assert!(
+            EmailVerificationConfig {
+                ttl_seconds: ttl,
+                ..EmailVerificationConfig::default()
+            }
+            .validate()
+            .is_ok(),
+            "email_verification {ttl}"
+        );
+        assert!(
+            PushConfig {
+                ttl_seconds: ttl,
+                ..PushConfig::default()
+            }
+            .validate()
+            .is_ok(),
+            "push {ttl}"
+        );
+        assert!(
+            SmsRecoveryConfig {
+                ttl_seconds: ttl,
+                ..SmsRecoveryConfig::default()
+            }
+            .validate()
+            .is_ok(),
+            "sms_recovery {ttl}"
+        );
+    }
+    // i64::MAX at today's clock always overflows now + ttl, so issuance would
+    // saturate and storage would reject every record: reject at validation.
+    let err = EmailMagicLinkConfig {
+        ttl_seconds: i64::MAX as u64,
+        ..EmailMagicLinkConfig::default()
+    }
+    .validate()
+    .expect_err("email_magic_link i64::MAX");
+    assert!(err.to_string().contains("representable"), "{err}");
+    let err = PasswordResetConfig {
+        ttl_seconds: i64::MAX as u64,
+        ..PasswordResetConfig::default()
+    }
+    .validate()
+    .expect_err("password_reset i64::MAX");
+    assert!(err.to_string().contains("representable"), "{err}");
+    let err = EmailVerificationConfig {
+        ttl_seconds: i64::MAX as u64,
+        ..EmailVerificationConfig::default()
+    }
+    .validate()
+    .expect_err("email_verification i64::MAX");
+    assert!(err.to_string().contains("representable"), "{err}");
+    let err = PushConfig {
+        ttl_seconds: i64::MAX as u64,
+        ..PushConfig::default()
+    }
+    .validate()
+    .expect_err("push i64::MAX");
+    assert!(err.to_string().contains("representable"), "{err}");
+    let err = SmsRecoveryConfig {
+        ttl_seconds: i64::MAX as u64,
+        ..SmsRecoveryConfig::default()
+    }
+    .validate()
+    .expect_err("sms_recovery i64::MAX");
+    assert!(err.to_string().contains("representable"), "{err}");
+    // Zero stays rejected with the positive-only message, and defaults load.
+    assert!(
+        EmailMagicLinkConfig {
+            ttl_seconds: 0,
+            ..EmailMagicLinkConfig::default()
+        }
+        .validate()
+        .expect_err("zero")
+        .to_string()
+        .contains("positive")
+    );
+    assert!(EmailMagicLinkConfig::default().validate().is_ok());
+    assert!(PasswordResetConfig::default().validate().is_ok());
+    assert!(EmailVerificationConfig::default().validate().is_ok());
+    assert!(PushConfig::default().validate().is_ok());
+    assert!(SmsRecoveryConfig::default().validate().is_ok());
+}
+
+#[test]
 fn rebac_budgets_config_defaults_and_validation() {
     let base = r#"
 server:

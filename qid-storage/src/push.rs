@@ -62,8 +62,6 @@ fn login_fields_valid(c: &PushLoginChallenge) -> bool {
         && c.created_at != 0
         && i64::try_from(c.created_at).is_ok()
         && c.expires_at > c.created_at
-        && c.expires_at - c.created_at <= 600
-        && c.resend_admitted_at.len() <= 600
         && c.resend_admitted_at
             .iter()
             .all(|&at| at >= c.created_at && at < c.expires_at && i64::try_from(at).is_ok())

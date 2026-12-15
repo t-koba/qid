@@ -98,7 +98,7 @@ pub struct PushLoginChallenge {
     pub nonce_verifier: String,
     pub browser_binding_verifier: String,
     /// Admitted resend times only; initial issuance is separate immutable storage metadata.
-    /// Strictly increasing, within [created_at, expires_at), at most 600 timestamps.
+    /// Strictly increasing and within [created_at, expires_at).
     #[serde(default)]
     pub resend_admitted_at: Vec<u64>,
     pub created_at: u64,

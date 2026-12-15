@@ -1891,6 +1891,80 @@ async fn sql_push_large_retention_contract() {
     db.cleanup().await;
 }
 
+// Changing-policy retention is caller-controlled: an expired login and
+// registration row older than one day but younger than seven days survives
+// cleanup with the raised seven-day retention and is deleted with the
+// one-day floor retention. The first cleanup proves the raised-window case
+// keeps quota history; the second proves the floor still reclaims it.
+async fn changing_policy_retention_contract(repo: &impl FixtureRepository) {
+    seed(repo).await;
+    let realm: RealmId = "realm".into();
+    let now = 700_000u64;
+    // Both rows are expired at `now` and sit between the two cutoffs:
+    // 604800 retention keeps issued/expired at/after 95_200, while the 86400
+    // floor deletes everything before 613_600.
+    let reg = quota_registration("changing-reg", "owner", 200_000, 201_000);
+    assert!(repo.fixture_registration(&reg, 10, 604_800).await.unwrap());
+    enroll(repo, "changing-device", "owner", 1_000).await;
+    let lg = quota_login(
+        "changing-login",
+        "changing-device",
+        "owner",
+        200_000,
+        200_500,
+    );
+    assert!(repo.fixture_login(&lg, 10, 604_800).await.unwrap());
+    assert_eq!(
+        repo.cleanup_expired_push_records(now, 1000, 604_800)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        repo.get_push_registration(&realm, "owner", "changing-reg")
+            .await
+            .unwrap(),
+        Some(reg.clone())
+    );
+    assert_eq!(stored_login(repo, &lg).await, lg);
+    assert_eq!(
+        repo.cleanup_expired_push_records(now, 1000, 86_400)
+            .await
+            .unwrap(),
+        2
+    );
+    assert!(
+        repo.get_push_registration(&realm, "owner", "changing-reg")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repo.get_push_login(&realm, "owner", "changing-login")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn file_push_changing_policy_retention_contract() {
+    let dir = std::env::temp_dir().join(format!("qid-push-changing-{}", ulid::Ulid::new()));
+    let repo = FileRepository::new(dir.join("store.json").to_str().unwrap())
+        .await
+        .unwrap();
+    repo.migrate().await.unwrap();
+    changing_policy_retention_contract(&repo).await;
+    drop(repo);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[tokio::test]
+async fn sql_push_changing_policy_retention_contract() {
+    let db = IsolatedDb::setup().await;
+    changing_policy_retention_contract(db.repo()).await;
+    db.cleanup().await;
+}
+
 // Deterministic ordering of the two competing transitions: cleanup first makes
 // proof impossible; activation first removes cleanup eligibility, even for an
 // issuance old enough that an unchanged pending row would have been deleted.
@@ -2784,8 +2858,9 @@ fn push_resend_history_shape_is_bounded_and_fail_closed() {
     assert!(crate::push::validate_login_record(&c).is_ok());
     assert!(crate::push::validate_login_issued(&c, c.created_at + 1).is_err());
     assert!(crate::push::validate_login(&c).is_err());
+    // Challenge lifetime is configured policy (ttl_seconds), not a storage cap.
     c.expires_at = c.created_at + 601;
-    assert!(crate::push::validate_login_record(&c).is_err());
+    assert!(crate::push::validate_login_record(&c).is_ok());
 }
 
 // Original issuance ages out before the resend. Cleanup must not erase the

@@ -9,6 +9,14 @@ pub const REFRESH_REUSE_DETECTION_REVOKE_FAMILY: &str = "revoke_family";
 /// credential the product creates is always Argon2id.
 pub const PASSWORD_HASH_ALGORITHM: &str = "argon2id";
 
+/// Whether `now + ttl_seconds` fits the signed storage range for persisted
+/// expiries. Issuance computes `now.saturating_add(ttl)` and storage rejects
+/// expiries that do not fit `i64`, so a ttl accepted here must keep every
+/// issuance representable.
+fn ttl_expiry_representable(ttl_seconds: u64) -> bool {
+    (crate::util::now_seconds() as u128) + (ttl_seconds as u128) <= (i64::MAX as u128)
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct AuthenticationConfig {
@@ -67,6 +75,11 @@ impl EmailMagicLinkConfig {
                 message: "authentication.email_magic_link requires positive ttl_seconds, max_attempts, max_issuances_per_window and issuance_window_seconds".into(),
             });
         }
+        if !ttl_expiry_representable(self.ttl_seconds) {
+            return Err(QidError::Config {
+                message: "authentication.email_magic_link.ttl_seconds is not representable: now + ttl_seconds must fit in i64 (stored expiry bound)".into(),
+            });
+        }
         Ok(())
     }
 }
@@ -98,6 +111,11 @@ impl PasswordResetConfig {
         {
             return Err(QidError::Config {
                 message: "authentication.password_reset requires positive ttl_seconds, max_issuances_per_window and issuance_window_seconds".into(),
+            });
+        }
+        if !ttl_expiry_representable(self.ttl_seconds) {
+            return Err(QidError::Config {
+                message: "authentication.password_reset.ttl_seconds is not representable: now + ttl_seconds must fit in i64 (stored expiry bound)".into(),
             });
         }
         Ok(())
@@ -134,6 +152,11 @@ impl EmailVerificationConfig {
         {
             return Err(QidError::Config {
                 message: "authentication.email_verification requires positive ttl_seconds, max_attempts, max_issuances_per_window and issuance_window_seconds".into(),
+            });
+        }
+        if !ttl_expiry_representable(self.ttl_seconds) {
+            return Err(QidError::Config {
+                message: "authentication.email_verification.ttl_seconds is not representable: now + ttl_seconds must fit in i64 (stored expiry bound)".into(),
             });
         }
         Ok(())
@@ -975,6 +998,11 @@ impl PushConfig {
         {
             return Err(QidError::Config { message: "authentication.mfa.push requires positive ttl_seconds, max_attempts, max_issuances_per_window, issuance_window_seconds, resend_cooldown_seconds, recent_reauth_seconds, max_destination_bytes and max_proof_bytes".into() });
         }
+        if !ttl_expiry_representable(self.ttl_seconds) {
+            return Err(QidError::Config {
+                message: "authentication.mfa.push.ttl_seconds is not representable: now + ttl_seconds must fit in i64 (stored expiry bound)".into(),
+            });
+        }
         Ok(())
     }
 }
@@ -1012,6 +1040,11 @@ impl Default for SmsRecoveryConfig {
 }
 impl SmsRecoveryConfig {
     pub(crate) fn validate(&self) -> QidResult<()> {
+        if !ttl_expiry_representable(self.ttl_seconds) {
+            return Err(QidError::Config {
+                message: "authentication.mfa.sms_recovery.ttl_seconds is not representable: now + ttl_seconds must fit in i64 (stored expiry bound)".into(),
+            });
+        }
         if self.ttl_seconds == 0
             || self.max_attempts == 0
             || self.max_issuances_per_window == 0

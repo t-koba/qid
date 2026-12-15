@@ -417,7 +417,8 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<serde_json::Value> {
                 .iter()
                 .map(|realm| realm.authentication.mfa.push.issuance_window_seconds)
                 .max()
-                .unwrap_or(86_400);
+                .unwrap_or(86_400)
+                .max(86_400);
             let push_deleted = repo
                 .cleanup_expired_push_records(now, limit, retention_seconds)
                 .await?;

@@ -1464,6 +1464,71 @@ async fn authorize_get_prompt_login_ignores_browser_session_cookie() {
 }
 
 #[tokio::test]
+async fn logout_get_redirects_with_hint_audience_and_encoded_state() {
+    let (app, state) = setup().await;
+    let sid = "logout-get";
+    create_browser_session(&state, sid).await;
+    let realm = state.realm("test").unwrap();
+    let cookie = format!("{}={sid}", realm.browser_session.cookie_name);
+    let now = util::now_seconds() as usize;
+    let hint = state
+        .signer
+        .sign(&JwtClaims {
+            iss: Some(realm.issuer.clone()),
+            sub: Some("par-user".into()),
+            aud: Some(Audience::single("par-client")),
+            exp: Some(now + 300),
+            iat: Some(now),
+            nbf: None,
+            jti: None,
+            extra: HashMap::from([("sid".into(), serde_json::json!(sid))]),
+        })
+        .unwrap();
+    let response = get_uri(app, format!("{}?id_token_hint={hint}&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback&state=a%26b%2Bc", state.paths.logout), Some(&cookie)).await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        redirect_location(&response),
+        "https://app.example.com/callback?state=a%26b%2Bc"
+    );
+    assert!(state.repo.get_session(sid).await.unwrap().unwrap().revoked);
+}
+
+#[tokio::test]
+async fn logout_get_accepts_client_id_and_matches_post_errors() {
+    let (app, state) = setup().await;
+    let path = &state.paths.logout;
+    let sid = "logout-mismatch";
+    create_browser_session(&state, sid).await;
+    let cookie = format!(
+        "{}={sid}",
+        state.realm("test").unwrap().browser_session.cookie_name
+    );
+    let get = |params: &str| get_uri(app.clone(), format!("{path}?{params}"), Some(&cookie));
+    assert_eq!(
+        get("client_id=par-client&client_id=par-client")
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    for params in [
+        "",
+        "client_id=par-client&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback%2F",
+    ] {
+        let response = get(params).await;
+        let post = post_form(app.clone(), path, params).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.status(), post.status());
+        assert_eq!(json_body(response).await, json_body(post).await);
+        // Like POST, logout terminates the session before checking the redirect.
+        assert_eq!(
+            state.repo.get_session(sid).await.unwrap().unwrap().revoked,
+            !params.is_empty()
+        );
+    }
+    assert_eq!(get("client_id=par-client").await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn logout_redirect_requires_registered_client_uri() {
     let (app, state) = setup().await;
     let body =

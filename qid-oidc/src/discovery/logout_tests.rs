@@ -421,6 +421,7 @@ async fn browser_logout_with_headers(
             client_id: Some("par-client".into()),
             post_logout_redirect_uri: None,
         },
+        None,
     )
     .await
 }

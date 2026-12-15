@@ -157,7 +157,12 @@ pub fn routes_with_password_attempt_limiter<R: Repository>(
             post(crate::provider::push::complete::<R>),
         )
         .route(&paths.userinfo, get(userinfo))
-        .route(&paths.logout, post(logout))
+        .route(
+            &paths.logout,
+            get(logout_get)
+                .head(|| async { axum::http::StatusCode::METHOD_NOT_ALLOWED })
+                .post(logout),
+        )
         .route(&paths.backchannel_logout, post(backchannel_logout))
         .route(&paths.frontchannel_logout, get(frontchannel_logout))
         .route("/session/check", get(check_session_iframe::<R>))
@@ -1162,13 +1167,46 @@ async fn terminate_backchannel_sessions<S: SessionRepository>(
     Ok(())
 }
 
+// Keep POST's form schema and 307 response unchanged. GET takes parameters
+// only from the query, including the optional RP round-trip state.
+#[derive(Deserialize)]
+struct LogoutState {
+    state: Option<String>,
+}
+
+async fn logout_get<R: Repository>(
+    State(state): State<Arc<SharedState<R>>>,
+    OriginalUri(original_uri): OriginalUri,
+    headers: axum::http::HeaderMap,
+    Query(form): Query<LogoutRequest>,
+    Query(round_trip): Query<LogoutState>,
+) -> Response {
+    logout_with_sessions(
+        &state,
+        state.repo.as_ref(),
+        original_uri,
+        headers,
+        form,
+        Some(round_trip),
+    )
+    .await
+}
+
 async fn logout<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     OriginalUri(original_uri): OriginalUri,
     headers: axum::http::HeaderMap,
     Form(form): Form<LogoutRequest>,
 ) -> Response {
-    logout_with_sessions(&state, state.repo.as_ref(), original_uri, headers, form).await
+    logout_with_sessions(
+        &state,
+        state.repo.as_ref(),
+        original_uri,
+        headers,
+        form,
+        None,
+    )
+    .await
 }
 
 async fn logout_with_sessions<R: Repository, S: SessionRepository>(
@@ -1176,7 +1214,8 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
     sessions: &S,
     original_uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
-    form: LogoutRequest,
+    mut form: LogoutRequest,
+    get_query: Option<LogoutState>,
 ) -> Response {
     let mut logout_realm_id = None;
     let mut logout_issuer = None;
@@ -1210,6 +1249,14 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
                     return qid_http::error_response(bad_request(
                         "id_token_hint aud does not match client_id",
                     ));
+                }
+                // Only an unambiguous audience identifies the redirect client.
+                if get_query.is_some() && form.client_id.is_none() {
+                    form.client_id = match claims.aud.as_ref() {
+                        Some(Audience::Single(id)) => Some(id.clone()),
+                        Some(Audience::Multiple(ids)) if ids.len() == 1 => ids.first().cloned(),
+                        _ => None,
+                    };
                 }
                 // RP-Initiated Logout 1.0 §2.5: if id_token_hint contains a sid claim,
                 // validate it matches the current browser session.
@@ -1335,8 +1382,9 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
         );
     }
 
-    let redirect_uri = match validate_post_logout_redirect_uri(
+    let mut redirect_uri = match validate_post_logout_redirect_uri(
         state,
+        get_query.as_ref().map(|_| realm_id),
         form.client_id.as_deref(),
         form.post_logout_redirect_uri.as_deref(),
     )
@@ -1345,6 +1393,15 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
         Ok(redirect_uri) => redirect_uri,
         Err(err) => return qid_http::error_response(err),
     };
+
+    if let (Some(uri), Some(value)) = (
+        &mut redirect_uri,
+        get_query.as_ref().and_then(|q| q.state.as_deref()),
+    ) {
+        uri.push(if uri.contains('?') { '&' } else { '?' });
+        uri.push_str("state=");
+        uri.push_str(&urlencoding::encode(value));
+    }
 
     // Shared notification phase for RP-initiated and OP-initiated logout:
     // server-side backchannel delivery runs before any redirect or page
@@ -1421,7 +1478,11 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
     // the RP logout pages first via a best-effort completion page.
     let mut resp = if let (Some(_), Some(uri)) = (form.client_id.as_ref(), redirect_uri.as_ref()) {
         if iframes.is_empty() {
-            Redirect::temporary(uri).into_response()
+            let mut response = Redirect::temporary(uri).into_response();
+            if get_query.is_some() {
+                *response.status_mut() = axum::http::StatusCode::FOUND;
+            }
+            response
         } else {
             let target = escape_html_attr(uri);
             let html = format!(
@@ -1637,6 +1698,7 @@ struct FrontchannelLogoutQuery {
 
 async fn validate_post_logout_redirect_uri<R: Repository>(
     state: &SharedState<R>,
+    expected_realm: Option<&str>,
     client_id: Option<&str>,
     redirect_uri: Option<&str>,
 ) -> QidResult<Option<String>> {
@@ -1658,7 +1720,9 @@ async fn validate_post_logout_redirect_uri<R: Repository>(
             found = Some(client);
         }
     }
-    let client = found.ok_or_else(|| bad_request("unknown logout client"))?;
+    let client = found
+        .filter(|client| expected_realm.is_none_or(|realm| client.realm_id == realm))
+        .ok_or_else(|| bad_request("unknown logout client"))?;
     if !client
         .post_logout_redirect_uris
         .iter()

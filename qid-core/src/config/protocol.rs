@@ -2245,10 +2245,20 @@ impl NetworkAaaProtocolConfig {
     }
 
     pub(super) fn validate_accounting_sink_queue_capacity(&self, realm: &str) -> QidResult<()> {
+        // Intrinsic mechanism limit, not policy: Tokio's bounded channel
+        // asserts capacity <= MAX_PERMITS (usize::MAX >> 3) at construction.
+        let max_capacity = (usize::MAX >> 3) as u64;
         if self.accounting_sink_queue_capacity == 0 {
             return Err(QidError::Config {
                 message: format!(
                     "realm {realm} protocols.network_aaa.accounting_sink_queue_capacity must be positive"
+                ),
+            });
+        }
+        if self.accounting_sink_queue_capacity > max_capacity {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {realm} protocols.network_aaa.accounting_sink_queue_capacity must be at most {max_capacity} (the accounting channel's intrinsic maximum)"
                 ),
             });
         }

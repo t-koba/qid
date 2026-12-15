@@ -279,6 +279,36 @@ fn accounting_sink_accepts_positive_overrides() {
 }
 
 #[test]
+fn accounting_sink_rejects_queue_capacity_above_channel_maximum() {
+    let mut config = minimal_config();
+    config.realms[0]
+        .protocols
+        .network_aaa
+        .accounting_sink_queue_capacity = ((usize::MAX >> 3) as u64) + 1;
+    let result = config.validate();
+    assert!(
+        result.is_err(),
+        "capacity above the channel intrinsic maximum must fail validation"
+    );
+    if let Err(error) = result {
+        assert!(
+            error.message().contains("accounting_sink_queue_capacity"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn accounting_sink_accepts_queue_capacity_at_channel_maximum() {
+    let mut config = minimal_config();
+    config.realms[0]
+        .protocols
+        .network_aaa
+        .accounting_sink_queue_capacity = (usize::MAX >> 3) as u64;
+    assert!(config.validate().is_ok());
+}
+
+#[test]
 fn accounting_sink_rejects_zero_queue_capacity() {
     let mut config = minimal_config();
     config.realms[0]

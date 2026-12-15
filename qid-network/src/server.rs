@@ -461,6 +461,9 @@ impl StdoutAccountingLineSink {
     }
 
     fn start(mut writer: impl Write + Send + 'static, capacity: usize, timeout: Duration) -> Self {
+        // Intrinsic Tokio bound: mpsc::channel asserts capacity <=
+        // MAX_PERMITS (usize::MAX >> 3); clamp so construction cannot panic.
+        let capacity = capacity.min(usize::MAX >> 3);
         let (tx, mut rx) = mpsc::channel::<AccountingJob>(capacity);
         tokio::spawn(async move {
             while let Some((mut line, ack)) = rx.recv().await {
@@ -2418,6 +2421,18 @@ mod tests {
         let record = radius_accounting_record(&truncated);
         assert_eq!(record.acct_status_type, None);
         assert_eq!(record.attribute_count, 1);
+    }
+
+    #[tokio::test]
+    async fn accounting_sink_huge_capacity_is_clamped_not_panicked() {
+        // Tokio's channel asserts capacity <= MAX_PERMITS (usize::MAX >> 3);
+        // construction with an out-of-range capacity must clamp, never panic.
+        let sink = StdoutAccountingLineSink::spawned_with(
+            std::io::empty(),
+            usize::MAX,
+            Duration::from_secs(5),
+        );
+        drop(sink);
     }
 
     #[tokio::test]

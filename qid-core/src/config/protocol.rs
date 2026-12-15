@@ -2488,6 +2488,8 @@ pub const DEFAULT_FEDERATION_JWKS_FETCH_CACHE_TTL_SECONDS: u64 = 300;
 pub const DEFAULT_FEDERATION_JWKS_FETCH_REFRESH_COOLDOWN_SECONDS: u64 = 30;
 /// Default bound, in bytes, for an inbound federation provider token/UserInfo response.
 pub const DEFAULT_FEDERATION_PROVIDER_RESPONSE_MAX_BYTES: u64 = 1_048_576;
+/// Default maximum number of statements in a federation trust chain.
+pub const DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH: u64 = 5;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -2560,6 +2562,9 @@ pub struct FederationProtocolConfig {
     /// reader enforces exactly the configured bound.
     #[serde(default = "default_federation_provider_response_max_bytes")]
     pub provider_response_max_bytes: u64,
+    /// Maximum statements including leaf and anchor (positive, default 5).
+    #[serde(default = "default_federation_trust_chain_max_depth")]
+    pub trust_chain_max_depth: u64,
 }
 
 fn default_federation_transaction_ttl_seconds() -> u64 {
@@ -2570,6 +2575,10 @@ fn default_federation_provider_response_max_bytes() -> u64 {
     DEFAULT_FEDERATION_PROVIDER_RESPONSE_MAX_BYTES
 }
 
+fn default_federation_trust_chain_max_depth() -> u64 {
+    DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH
+}
+
 impl Default for FederationProtocolConfig {
     fn default() -> Self {
         Self {
@@ -2578,6 +2587,7 @@ impl Default for FederationProtocolConfig {
             transaction_ttl_seconds: DEFAULT_FEDERATION_TRANSACTION_TTL_SECONDS,
             jwks_fetch: FederationJwksFetchConfig::default(),
             provider_response_max_bytes: DEFAULT_FEDERATION_PROVIDER_RESPONSE_MAX_BYTES,
+            trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         }
     }
 }

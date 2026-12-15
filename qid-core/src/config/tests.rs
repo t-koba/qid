@@ -4903,6 +4903,28 @@ fn federation_jwks_fetch_rejects_invalid_values() {
 }
 
 #[test]
+fn federation_trust_chain_depth_accepts_any_positive_bound() {
+    let mut config = minimal_config();
+    assert_eq!(
+        config.realms[0].protocols.federation.trust_chain_max_depth,
+        5
+    );
+    let parsed: FederationProtocolConfig = serde_json::from_str("{}").unwrap();
+    assert_eq!(parsed.trust_chain_max_depth, 5);
+    config.validate().unwrap();
+    config.realms[0].protocols.federation.trust_chain_max_depth = 0;
+    assert!(
+        config
+            .validate()
+            .unwrap_err()
+            .message()
+            .contains("trust_chain_max_depth must be positive")
+    );
+    config.realms[0].protocols.federation.trust_chain_max_depth = u64::MAX;
+    config.validate().unwrap();
+}
+
+#[test]
 fn federation_provider_response_max_bytes_defaults_and_rejects_invalid_values() {
     let config = minimal_config();
     assert_eq!(

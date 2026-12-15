@@ -174,10 +174,9 @@ pub fn validate_signed_trust_chain(
     signed_chain: &[String],
     anchors: &[TrustAnchor],
     now_epoch_seconds: u64,
+    max_depth: usize,
 ) -> Result<TrustChainValidation, QidError> {
-    if signed_chain.is_empty() {
-        return Err(error("empty_trust_chain", "Trust chain is empty"));
-    }
+    check_chain_depth(signed_chain.len(), max_depth)?;
     // Strict-decode every token unverified first; signature and decode
     // failures below are wrapped as `signed_entity_statement_invalid`
     // while trust-anchor, link and JWKS-binding errors pass through.
@@ -273,7 +272,8 @@ pub fn validate_signed_trust_chain(
     // Structural checks first so existing structural codes win over mark
     // crypto failures; then every mark JWT is verified against the
     // chain-bound keys of its issuer statement.
-    let validation = validate_trust_chain(subject, &verified, anchors, now_epoch_seconds)?;
+    let validation =
+        validate_trust_chain(subject, &verified, anchors, now_epoch_seconds, max_depth)?;
     verify_signed_trust_marks(&verified, anchor, now_epoch_seconds)?;
     Ok(validation)
 }
@@ -838,7 +838,18 @@ pub struct TrustChainValidation {
     pub effective_openid_relying_party: Option<OpenIdRelyingPartyMetadata>,
 }
 
-const MAX_TRUST_CHAIN_DEPTH: usize = 5;
+fn check_chain_depth(depth: usize, max_depth: usize) -> Result<(), QidError> {
+    if depth == 0 {
+        return Err(error("empty_trust_chain", "Trust chain is empty"));
+    }
+    if depth > max_depth {
+        return Err(error(
+            "trust_chain_too_deep",
+            &format!("Trust chain depth {depth} exceeds maximum of {max_depth}"),
+        ));
+    }
+    Ok(())
+}
 
 /// Validate a decoded trust chain structurally (no signatures) in the standard
 /// OpenID Federation chain shape: `chain[0]` is the leaf Entity Configuration
@@ -907,19 +918,9 @@ pub fn validate_trust_chain(
     chain: &[EntityStatement],
     anchors: &[TrustAnchor],
     now_epoch_seconds: u64,
+    max_depth: usize,
 ) -> Result<TrustChainValidation, QidError> {
-    if chain.is_empty() {
-        return Err(error("empty_trust_chain", "Trust chain is empty"));
-    }
-    if chain.len() > MAX_TRUST_CHAIN_DEPTH {
-        return Err(error(
-            "trust_chain_too_deep",
-            &format!(
-                "Trust chain depth {} exceeds maximum of {MAX_TRUST_CHAIN_DEPTH}",
-                chain.len()
-            ),
-        ));
-    }
+    check_chain_depth(chain.len(), max_depth)?;
     // Standard chain shape: `chain[0]` is the leaf Entity Configuration
     // (`iss == sub` == subject), each following statement is a subordinate
     // statement issued by a superior about the entity below, and the last

@@ -2088,6 +2088,14 @@ impl RealmConfig {
                 ),
             });
         }
+        if self.protocols.federation.trust_chain_max_depth == 0 {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {} federation.trust_chain_max_depth must be positive",
+                    self.id
+                ),
+            });
+        }
         for provider in &self.protocols.federation.inbound_providers {
             if !is_stable_provider_id(&provider.id) {
                 return Err(QidError::Config {

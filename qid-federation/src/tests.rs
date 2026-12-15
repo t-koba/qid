@@ -297,6 +297,42 @@ fn inbound_providers() -> Vec<InboundIdentityProvider> {
 }
 
 #[test]
+fn trust_chain_depth_counts_leaf_and_anchor_before_decoding() {
+    let mut chain = full_chain();
+    chain[0].trust_marks.clear();
+    for issuer in ["https://upper.example", "https://lower.example"] {
+        let mut next = chain[2].clone();
+        next.sub = issuer.to_string();
+        chain[2].iss = issuer.to_string();
+        chain.insert(3, next);
+    }
+    let (signer, jwks) = es256_issuer("chain-key");
+    let anchors = [TrustAnchor {
+        entity_id: "https://anchor.example".to_string(),
+        jwks: Some(jwks.clone()),
+        required_trust_marks: vec![],
+        trusted_trust_mark_issuers: vec![],
+        trust_mark_issuer_keys: vec![],
+        allowed_redirect_hosts: vec!["rp.example".to_string()],
+    }];
+    let subject = "https://rp.example";
+    let err = validate_trust_chain(subject, &chain, &anchors, 200, 5).unwrap_err();
+    assert_eq!(federation_error_code(&err), "trust_chain_too_deep");
+    validate_trust_chain(subject, &chain, &anchors, 200, 6).unwrap();
+    let mut signed = chain
+        .iter_mut()
+        .map(|statement| {
+            statement.jwks = Some(jwks.clone());
+            sign_entity_statement(&signer, statement).unwrap()
+        })
+        .collect::<Vec<_>>();
+    validate_signed_trust_chain(subject, &signed, &anchors, 200, 6).unwrap();
+    signed[0].clear();
+    let err = validate_signed_trust_chain(subject, &signed, &anchors, 200, 5).unwrap_err();
+    assert_eq!(federation_error_code(&err), "trust_chain_too_deep");
+}
+
+#[test]
 fn trust_chain_validates_to_anchor_and_enables_client_trust() {
     let chain = full_chain();
     let anchors = vec![TrustAnchor {
@@ -308,7 +344,7 @@ fn trust_chain_validates_to_anchor_and_enables_client_trust() {
         allowed_redirect_hosts: vec!["rp.example".to_string()],
     }];
 
-    let validation = validate_trust_chain("https://rp.example", &chain, &anchors, 200).unwrap();
+    let validation = validate_trust_chain("https://rp.example", &chain, &anchors, 200, 5).unwrap();
 
     assert_eq!(validation.trust_anchor, "https://anchor.example");
     assert!(validation.automatic_client_trust);
@@ -346,7 +382,7 @@ fn trust_chain_rejects_broken_issuer_link() {
         allowed_redirect_hosts: Vec::new(),
     }];
 
-    let err = validate_trust_chain("https://rp.example", &chain, &anchors, 200).unwrap_err();
+    let err = validate_trust_chain("https://rp.example", &chain, &anchors, 200, 5).unwrap_err();
 
     assert_eq!(federation_error_code(&err), "broken_issuer_link");
 }
@@ -372,7 +408,7 @@ fn trust_chain_rejects_leaf_ec_not_self_issued() {
         allowed_redirect_hosts: Vec::new(),
     }];
 
-    let err = match validate_trust_chain("https://rp.example", &chain, &anchors, 200) {
+    let err = match validate_trust_chain("https://rp.example", &chain, &anchors, 200, 5) {
         Ok(_) => panic!("non-self-issued leaf EC must be rejected"),
         Err(err) => err,
     };
@@ -400,7 +436,7 @@ fn trust_chain_checks_authority_hints_only_on_leaf_ec() {
         allowed_redirect_hosts: vec!["rp.example".to_string()],
     }];
 
-    let err = match validate_trust_chain("https://rp.example", &chain, &anchors, 200) {
+    let err = match validate_trust_chain("https://rp.example", &chain, &anchors, 200, 5) {
         Ok(_) => panic!("leaf hint naming another superior must be rejected"),
         Err(err) => err,
     };
@@ -412,7 +448,7 @@ fn trust_chain_checks_authority_hints_only_on_leaf_ec() {
     let mut chain = full_chain();
     chain[1].authority_hints = vec!["https://other.example".to_string()];
     chain[2].authority_hints = vec!["https://other.example".to_string()];
-    match validate_trust_chain("https://rp.example", &chain, &anchors, 200) {
+    match validate_trust_chain("https://rp.example", &chain, &anchors, 200, 5) {
         Ok(_) => {}
         Err(err) => panic!("non-leaf hints must be ignored: {err:?}"),
     }
@@ -433,7 +469,8 @@ fn trust_chain_accepts_single_token_anchor_ec() {
         allowed_redirect_hosts: Vec::new(),
     }];
 
-    let validation = match validate_trust_chain("https://anchor.example", &chain, &anchors, 200) {
+    let validation = match validate_trust_chain("https://anchor.example", &chain, &anchors, 200, 5)
+    {
         Ok(validation) => validation,
         Err(err) => panic!("single-token anchor EC chain must validate: {err:?}"),
     };
@@ -581,7 +618,7 @@ fn trust_chain_applies_anchor_redirect_host_policy() {
         allowed_redirect_hosts: vec!["rp.example".to_string()],
     }];
 
-    let err = validate_trust_chain("https://rp.example", &chain, &anchors, 200).unwrap_err();
+    let err = validate_trust_chain("https://rp.example", &chain, &anchors, 200, 5).unwrap_err();
 
     assert_eq!(federation_error_code(&err), "redirect_host_not_allowed");
 
@@ -602,7 +639,7 @@ fn trust_chain_applies_anchor_redirect_host_policy() {
         anchor_statement_about_intermediate(),
         anchor_ec(),
     ];
-    let validation = validate_trust_chain("https://rp.example", &chain, &anchors, 200).unwrap();
+    let validation = validate_trust_chain("https://rp.example", &chain, &anchors, 200, 5).unwrap();
 
     assert_eq!(
         validation
@@ -643,6 +680,7 @@ fn signed_entity_statement_round_trips_with_bound_jwks_and_rejects_tampering() {
         std::slice::from_ref(&token),
         &anchors,
         now,
+        5,
     )
     .unwrap();
     assert_eq!(validation.trust_anchor, "https://anchor.example");
@@ -650,7 +688,7 @@ fn signed_entity_statement_round_trips_with_bound_jwks_and_rejects_tampering() {
     let mut parts = token.split('.').collect::<Vec<_>>();
     parts[1] = "eyJzdWIiOiJodHRwczovL2V2aWwuZXhhbXBsZSJ9";
     let tampered = parts.join(".");
-    let err = validate_signed_trust_chain("https://anchor.example", &[tampered], &anchors, now)
+    let err = validate_signed_trust_chain("https://anchor.example", &[tampered], &anchors, now, 5)
         .unwrap_err();
     assert_eq!(
         federation_error_code(&err),
@@ -697,7 +735,7 @@ fn signed_trust_chain_validates_and_rejects_tampered_statement() {
     }];
 
     let validation =
-        validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now).unwrap();
+        validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now, 5).unwrap();
 
     assert_eq!(validation.subject, "https://rp.example");
     assert_eq!(validation.trust_anchor, "https://anchor.example");
@@ -718,7 +756,7 @@ fn signed_trust_chain_validates_and_rejects_tampered_statement() {
     let mut token_parts = tampered_chain[0].split('.').collect::<Vec<_>>();
     token_parts[1] = "eyJzdWIiOiJodHRwczovL2V2aWwuZXhhbXBsZSJ9";
     tampered_chain[0] = token_parts.join(".");
-    let err = validate_signed_trust_chain("https://rp.example", &tampered_chain, &anchors, now)
+    let err = validate_signed_trust_chain("https://rp.example", &tampered_chain, &anchors, now, 5)
         .unwrap_err();
     assert_eq!(
         federation_error_code(&err),
@@ -785,7 +823,7 @@ fn signed_trust_chain_verifies_each_statement_with_bound_superior_jwks() {
     }];
 
     let validation =
-        validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now).unwrap();
+        validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now, 5).unwrap();
     assert_eq!(validation.trust_anchor, "https://anchor.example");
     assert!(validation.automatic_client_trust);
 
@@ -801,7 +839,7 @@ fn signed_trust_chain_verifies_each_statement_with_bound_superior_jwks() {
         sign_entity_statement(&anchor_signer, &unbound).unwrap(),
         sign_entity_statement(&anchor_signer, &anchor).unwrap(),
     ];
-    let err = validate_signed_trust_chain("https://rp.example", &unbound_chain, &anchors, now)
+    let err = validate_signed_trust_chain("https://rp.example", &unbound_chain, &anchors, now, 5)
         .unwrap_err();
     assert_eq!(federation_error_code(&err), "entity_statement_missing_jwks");
 
@@ -816,7 +854,7 @@ fn signed_trust_chain_verifies_each_statement_with_bound_superior_jwks() {
         sign_entity_statement(&anchor_signer, &about_intermediate).unwrap(),
         sign_entity_statement(&anchor_signer, &anchor).unwrap(),
     ];
-    let err = validate_signed_trust_chain("https://rp.example", &attacker_chain, &anchors, now)
+    let err = validate_signed_trust_chain("https://rp.example", &attacker_chain, &anchors, now, 5)
         .unwrap_err();
     assert_eq!(
         federation_error_code(&err),
@@ -832,8 +870,9 @@ fn signed_trust_chain_verifies_each_statement_with_bound_superior_jwks() {
         sign_entity_statement(&anchor_signer, &about_intermediate).unwrap(),
         sign_entity_statement(&anchor_signer, &anchor).unwrap(),
     ];
-    let err = validate_signed_trust_chain("https://rp.example", &foreign_leaf_chain, &anchors, now)
-        .unwrap_err();
+    let err =
+        validate_signed_trust_chain("https://rp.example", &foreign_leaf_chain, &anchors, now, 5)
+            .unwrap_err();
     assert_eq!(
         federation_error_code(&err),
         "signed_entity_statement_invalid"
@@ -848,8 +887,8 @@ fn signed_trust_chain_verifies_each_statement_with_bound_superior_jwks() {
         sign_entity_statement(&anchor_signer, &wrong_binding).unwrap(),
         sign_entity_statement(&anchor_signer, &anchor).unwrap(),
     ];
-    let err =
-        validate_signed_trust_chain("https://rp.example", &wrong_chain, &anchors, now).unwrap_err();
+    let err = validate_signed_trust_chain("https://rp.example", &wrong_chain, &anchors, now, 5)
+        .unwrap_err();
     assert_eq!(
         federation_error_code(&err),
         "signed_entity_statement_invalid"
@@ -895,7 +934,7 @@ fn signed_trust_chain_rejects_forged_leaf_ec_with_self_claimed_jwks() {
         trust_mark_issuer_keys: Vec::new(),
         allowed_redirect_hosts: vec!["rp.example".to_string()],
     }];
-    match validate_signed_trust_chain("https://rp.example", &legitimate_chain, &anchors, now) {
+    match validate_signed_trust_chain("https://rp.example", &legitimate_chain, &anchors, now, 5) {
         Ok(_) => {}
         Err(err) => panic!("legitimate direct chain must validate: {err:?}"),
     }
@@ -921,11 +960,11 @@ fn signed_trust_chain_rejects_forged_leaf_ec_with_self_claimed_jwks() {
         sign(&anchor_signer, &about_leaf),
         sign(&anchor_signer, &anchor),
     ];
-    let err = match validate_signed_trust_chain("https://rp.example", &forged_chain, &anchors, now)
-    {
-        Ok(_) => panic!("forged leaf EC with self-claimed jwks must be rejected"),
-        Err(err) => err,
-    };
+    let err =
+        match validate_signed_trust_chain("https://rp.example", &forged_chain, &anchors, now, 5) {
+            Ok(_) => panic!("forged leaf EC with self-claimed jwks must be rejected"),
+            Err(err) => err,
+        };
     assert_eq!(
         federation_error_code(&err),
         "signed_entity_statement_invalid"
@@ -949,8 +988,8 @@ fn signed_trust_chain_rejects_anchor_without_configured_jwks() {
         trust_mark_issuer_keys: Vec::new(),
         allowed_redirect_hosts: Vec::new(),
     }];
-    let err =
-        validate_signed_trust_chain("https://anchor.example", &[token], &anchors, now).unwrap_err();
+    let err = validate_signed_trust_chain("https://anchor.example", &[token], &anchors, now, 5)
+        .unwrap_err();
     assert_eq!(federation_error_code(&err), "trust_anchor_missing_jwks");
 }
 
@@ -970,8 +1009,8 @@ fn signed_trust_chain_rejects_hs256_entity_statements() {
         trust_mark_issuer_keys: Vec::new(),
         allowed_redirect_hosts: Vec::new(),
     }];
-    let err =
-        validate_signed_trust_chain("https://anchor.example", &[token], &anchors, now).unwrap_err();
+    let err = validate_signed_trust_chain("https://anchor.example", &[token], &anchors, now, 5)
+        .unwrap_err();
     assert_eq!(
         federation_error_code(&err),
         "signed_entity_statement_invalid"
@@ -1007,11 +1046,11 @@ fn trust_chain_structural_path_checks_mark_types_and_issuer_membership() {
         allowed_redirect_hosts: vec!["rp.example".to_string()],
     }];
 
-    let err = validate_trust_chain("https://rp.example", &chain, &anchors, 200).unwrap_err();
+    let err = validate_trust_chain("https://rp.example", &chain, &anchors, 200, 5).unwrap_err();
     assert_eq!(federation_error_code(&err), "untrusted_trust_mark_issuer");
 
     let chain = full_chain();
-    let validation = validate_trust_chain("https://rp.example", &chain, &anchors, 200).unwrap();
+    let validation = validate_trust_chain("https://rp.example", &chain, &anchors, 200, 5).unwrap();
     assert!(
         validation
             .trust_marks
@@ -1029,12 +1068,12 @@ fn trust_chain_structural_path_checks_mark_types_and_issuer_membership() {
         None,
     );
     untrusted[0] = attacker_mark;
-    let err = validate_trust_chain("https://rp.example", &untrusted, &anchors, 200).unwrap_err();
+    let err = validate_trust_chain("https://rp.example", &untrusted, &anchors, 200, 5).unwrap_err();
     assert_eq!(federation_error_code(&err), "untrusted_trust_mark_issuer");
 
     let mut missing = chain.clone();
     missing[0].trust_marks[0].trust_mark_type = "https://trust.example/marks/other".to_string();
-    let err = validate_trust_chain("https://rp.example", &missing, &anchors, 200).unwrap_err();
+    let err = validate_trust_chain("https://rp.example", &missing, &anchors, 200, 5).unwrap_err();
     assert_eq!(federation_error_code(&err), "missing_required_trust_mark");
 }
 
@@ -1065,7 +1104,7 @@ fn required_trust_mark_on_superior_does_not_satisfy_subject_gate() {
         allowed_redirect_hosts: vec!["rp.example".to_string()],
     }];
 
-    let result = validate_trust_chain("https://rp.example", &chain, &anchors, 200);
+    let result = validate_trust_chain("https://rp.example", &chain, &anchors, 200, 5);
     assert!(
         result.is_err(),
         "superior-only mark must not satisfy the gate"
@@ -1091,7 +1130,7 @@ fn required_trust_mark_on_subject_leaf_satisfies_gate() {
         allowed_redirect_hosts: vec!["rp.example".to_string()],
     }];
 
-    let result = validate_trust_chain("https://rp.example", &chain, &anchors, 200);
+    let result = validate_trust_chain("https://rp.example", &chain, &anchors, 200, 5);
     assert!(
         result.is_ok(),
         "leaf mark should satisfy the gate: {result:?}"
@@ -1195,7 +1234,7 @@ fn signed_trust_chain_accepts_valid_anchor_issued_mark() {
     let anchors = anchor_requiring_verified_mark(jwks);
 
     let validation =
-        validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now).unwrap();
+        validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now, 5).unwrap();
     assert_eq!(validation.trust_anchor, "https://anchor.example");
     assert!(validation.automatic_client_trust);
 }
@@ -1220,7 +1259,7 @@ fn signed_trust_chain_rejects_subordinate_signed_mark_when_anchor_allowlist_excl
     let mut anchors = anchor_requiring_verified_mark(jwks);
     anchors[0].trusted_trust_mark_issuers = vec!["https://anchor.example".to_string()];
 
-    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now)
+    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now, 5)
         .unwrap_err();
     assert_eq!(federation_error_code(&err), "untrusted_trust_mark_issuer");
 }
@@ -1243,7 +1282,7 @@ fn signed_trust_chain_accepts_subordinate_signed_mark_without_allowlist() {
     let anchors = anchor_requiring_verified_mark(jwks);
 
     let validation =
-        validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now).unwrap();
+        validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now, 5).unwrap();
     assert_eq!(validation.trust_anchor, "https://anchor.example");
 }
 
@@ -1265,7 +1304,7 @@ fn signed_trust_chain_accepts_non_expiring_mark_without_exp() {
     let anchors = anchor_requiring_verified_mark(jwks);
 
     let validation =
-        validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now).unwrap();
+        validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now, 5).unwrap();
     assert_eq!(validation.trust_anchor, "https://anchor.example");
 }
 
@@ -1287,7 +1326,7 @@ fn signed_trust_chain_rejects_attacker_signed_mark() {
     let signed_chain = signed_chain_with_leaf_mark(&signer, &jwks, mark, now);
     let anchors = anchor_requiring_verified_mark(jwks);
 
-    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now)
+    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now, 5)
         .unwrap_err();
     assert_eq!(federation_error_code(&err), "trust_mark_invalid");
 }
@@ -1307,7 +1346,7 @@ fn signed_trust_chain_rejects_expired_mark() {
     let signed_chain = signed_chain_with_leaf_mark(&signer, &jwks, mark, now);
     let anchors = anchor_requiring_verified_mark(jwks);
 
-    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now)
+    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now, 5)
         .unwrap_err();
     assert_eq!(federation_error_code(&err), "trust_mark_expired");
 }
@@ -1340,7 +1379,7 @@ fn signed_trust_chain_rejects_mark_without_iat() {
     let signed_chain = signed_chain_with_leaf_mark(&signer, &jwks, mark, now);
     let anchors = anchor_requiring_verified_mark(jwks);
 
-    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now)
+    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now, 5)
         .unwrap_err();
     assert_eq!(federation_error_code(&err), "trust_mark_invalid");
 }
@@ -1360,7 +1399,7 @@ fn signed_trust_chain_rejects_mark_with_future_iat() {
     let signed_chain = signed_chain_with_leaf_mark(&signer, &jwks, mark, now);
     let anchors = anchor_requiring_verified_mark(jwks);
 
-    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now)
+    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now, 5)
         .unwrap_err();
     assert_eq!(federation_error_code(&err), "trust_mark_invalid");
 }
@@ -1391,7 +1430,7 @@ fn signed_trust_chain_rejects_mark_without_trust_mark_typ() {
     let signed_chain = signed_chain_with_leaf_mark(&signer, &jwks, mark, now);
     let anchors = anchor_requiring_verified_mark(jwks);
 
-    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now)
+    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now, 5)
         .unwrap_err();
     assert_eq!(federation_error_code(&err), "trust_mark_invalid");
 }
@@ -1417,7 +1456,7 @@ fn signed_trust_chain_rejects_outer_trust_mark_type_mismatch() {
     let signed_chain = signed_chain_with_outer_mark(&signer, &jwks, outer, now);
     let anchors = anchor_requiring_verified_mark(jwks);
 
-    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now)
+    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now, 5)
         .unwrap_err();
     assert_eq!(federation_error_code(&err), "trust_mark_type_mismatch");
 }
@@ -1437,7 +1476,7 @@ fn signed_trust_chain_rejects_mark_subject_mismatch() {
     let signed_chain = signed_chain_with_leaf_mark(&signer, &jwks, mark, now);
     let anchors = anchor_requiring_verified_mark(jwks);
 
-    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now)
+    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now, 5)
         .unwrap_err();
     assert_eq!(federation_error_code(&err), "trust_mark_subject_mismatch");
 }
@@ -1487,7 +1526,7 @@ fn signed_trust_chain_rejects_mark_issuer_missing_from_chain() {
         allowed_redirect_hosts: vec!["rp.example".to_string()],
     }];
 
-    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now)
+    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now, 5)
         .unwrap_err();
     assert_eq!(
         federation_error_code(&err),
@@ -1543,7 +1582,7 @@ fn signed_trust_chain_accepts_external_mark_issuer_with_anchor_configured_keys()
     }];
 
     let validation =
-        validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now).unwrap();
+        validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now, 5).unwrap();
     assert!(
         validation
             .trust_marks
@@ -1598,7 +1637,7 @@ fn signed_trust_chain_rejects_external_mark_issuer_without_anchor_trust() {
         allowed_redirect_hosts: vec!["rp.example".to_string()],
     }];
 
-    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now)
+    let err = validate_signed_trust_chain("https://rp.example", &signed_chain, &anchors, now, 5)
         .unwrap_err();
     assert_eq!(federation_error_code(&err), "untrusted_trust_mark_issuer");
 }
@@ -1946,6 +1985,7 @@ async fn federation_route_returns_signed_entity_statement_jwt() {
         std::slice::from_ref(&token),
         &anchors,
         util::now_seconds(),
+        5,
     )
     .unwrap();
     assert_eq!(validation.trust_anchor, "https://id.example.com");
@@ -2837,7 +2877,7 @@ fn validate_policy_chain(
 ) -> Result<OpenIdRelyingPartyMetadata, QidError> {
     let (tokens, anchors, now) = signed_policy_chain(chain);
     Ok(
-        validate_signed_trust_chain("https://rp.example", &tokens, &anchors, now)?
+        validate_signed_trust_chain("https://rp.example", &tokens, &anchors, now, 5)?
             .effective_openid_relying_party
             .unwrap(),
     )

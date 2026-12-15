@@ -715,7 +715,7 @@ Validation rules:
 | `saml` | SAML IdP routes, metadata signing, assertion signing/encryption, SP registration, clock skew. SP signing certificates accept PEM or bare standard base64 DER; encryption certificates require a compact bare standard base64 DER value. |
 | `scim` | SCIM base path, cursor secret, callback host allowlist, [Bulk limits](#scim-bulk-limits), and optional [custom User schemas](#scim-custom-user-schemas). |
 | `fedcm` | FedCM route surface. The `enabled` switch decides whether a realm serves the FedCM routes and appears in the FedCM discovery documents; it is off unless the configuration sets it. |
-| `federation` | Inbound OIDC/SAML/social/Kerberos providers, claim mappings, per-provider `trusted_audiences`, optional per-provider `authorization_response_iss_parameter_supported` (default `false`), `transaction_ttl_seconds` (default 300, must be positive), and `provider_response_max_bytes` (default 1 MiB, any positive value). |
+| `federation` | Inbound OIDC/SAML/social/Kerberos providers, claim mappings, per-provider `trusted_audiences`, optional per-provider `authorization_response_iss_parameter_supported` (default `false`), `transaction_ttl_seconds` (default 300, must be positive), `provider_response_max_bytes` (default 1 MiB, any positive value), and `trust_chain_max_depth` (default 5, positive `u64`). |
 | `directory` | LDAP, Active Directory, CSV HR pulls, and inbound HR webhook bindings; sync filters and attribute mapping apply only to pulls. |
 | `ciam` | Consent, progressive profile, identity proofing, privacy dashboard. |
 | `vc` | Dedicated issuer key reference and credential lifetime ceiling; the deployment serves qid-private VC routes plus OID4VCI `jwt_vc_json` for supported asymmetric issuer signers; `dc+sd-jwt` additionally requires a valid HTTPS `server.public_base_url`. |
@@ -1038,13 +1038,13 @@ Remote fetching is configured per realm under
 | `refresh_cooldown_seconds` | `30` | positive `u64` seconds | Minimum interval between forced refreshes when a cached set misses the token `kid`. Reserving the cooldown entry is fail-closed: if the reservation fails (for example its expiry is unrepresentable), the kid-miss forced refresh is aborted with a refresh error and that verification fails, while the cached set remains available to later requests for already-known keys. Rotation is not blocked for long: once the cached set expires it is refetched without any cooldown reservation. |
 
 Omitting `jwks_fetch` keeps all four defaults; unknown keys are rejected, and
-out-of-range values fail realm validation. Token and UserInfo response size is
-configured separately under
-`realms[].protocols.federation.provider_response_max_bytes`:
+out-of-range values fail realm validation. Provider response and trust-chain limits
+are configured under `realms[].protocols.federation`:
 
 | Field | Default | Valid range | Meaning |
 | --- | --- | --- | --- |
 | `provider_response_max_bytes` | `1048576` (1 MiB) | positive `u64` | Bound for token and UserInfo response bodies; operator policy enforced exactly as configured while streaming. |
+| `trust_chain_max_depth` | `5` | positive `u64` | Maximum statements including leaf and anchor, checked before signed token decoding and during structural validation. The deployment-wide `/federation/v1/trust-chain/validate` uses the first realm’s limit and fails closed if it cannot fit `usize`. `/federation/:realm/discover` routes inbound providers and does not process signed chains. |
 
 An over-limit `Content-Length` is rejected before reading; chunked bodies are
 bounded while streaming. Oversize token bodies fail as `token_exchange_failed`

@@ -1181,6 +1181,19 @@ async fn logout_get<R: Repository>(
     Query(form): Query<LogoutRequest>,
     Query(round_trip): Query<LogoutState>,
 ) -> Response {
+    // RP-Initiated Logout §2: when id_token_hint is omitted the OP must
+    // ask the user whether to log out. This endpoint has no confirmation page,
+    // so a GET without a hint fails closed here, before any session revocation
+    // or RP notification. Reuses the existing missing-realm error shape.
+    if form
+        .id_token_hint
+        .as_deref()
+        .is_none_or(|hint| hint.is_empty())
+    {
+        return qid_http::error_response(bad_request(
+            "logout requires id_token_hint or client_id to determine realm",
+        ));
+    }
     logout_with_sessions(
         &state,
         state.repo.as_ref(),

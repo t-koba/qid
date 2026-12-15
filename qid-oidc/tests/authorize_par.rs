@@ -1494,38 +1494,116 @@ async fn logout_get_redirects_with_hint_audience_and_encoded_state() {
 }
 
 #[tokio::test]
-async fn logout_get_accepts_client_id_and_matches_post_errors() {
-    let (app, state) = setup().await;
-    let path = &state.paths.logout;
-    let sid = "logout-mismatch";
-    create_browser_session(&state, sid).await;
-    let cookie = format!(
-        "{}={sid}",
-        state.realm("test").unwrap().browser_session.cookie_name
+async fn logout_get_requires_hint_and_leaves_session_alive() {
+    // A GET without id_token_hint must fail closed before any session
+    // revocation or RP notification (RP-Initiated Logout §2: the OP must
+    // ask the user whether to log out, and this endpoint has no confirmation
+    // page). A backchannel capture endpoint proves no RP notification is
+    // attempted; default clients register no logout URIs, so this dedicated
+    // notify client stands in for them.
+    let captured: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture_state = captured.clone();
+    let capture_app = Router::new().route(
+        "/bc/:client",
+        axum::routing::post(
+            |axum::extract::Path(client): axum::extract::Path<String>, body: String| async move {
+                capture_state.lock().unwrap().push((client, body));
+            },
+        ),
     );
-    let get = |params: &str| get_uri(app.clone(), format!("{path}?{params}"), Some(&cookie));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (app, state) = setup_with_logout_origins(vec![format!("http://127.0.0.1:{port}")]).await;
+    tokio::spawn(async move {
+        axum::serve(listener, capture_app).await.unwrap();
+    });
+    let mut notify_client = state
+        .repo
+        .get_client_by_client_id(&"test".into(), "par-client")
+        .await
+        .unwrap()
+        .unwrap();
+    notify_client.id = "notify-get-id".to_string();
+    notify_client.client_id = "notify-get".to_string();
+    notify_client.backchannel_logout_uri = Some(format!("http://127.0.0.1:{port}/bc/notify-get"));
+    state.repo.create_client(&notify_client).await.unwrap();
+
+    let path = state.paths.logout.clone();
+    let cookie_name = state
+        .realm("test")
+        .unwrap()
+        .browser_session
+        .cookie_name
+        .clone();
+
+    // Duplicate query parameters are still rejected at extraction, before the
+    // hint guard runs, and leave the session untouched.
+    let sid = "logout-get-dup";
+    create_browser_session(&state, sid).await;
+    let cookie = format!("{cookie_name}={sid}");
     assert_eq!(
-        get("client_id=par-client&client_id=par-client")
-            .await
-            .status(),
+        get_uri(
+            app.clone(),
+            format!("{path}?client_id=par-client&client_id=par-client"),
+            Some(&cookie),
+        )
+        .await
+        .status(),
         StatusCode::BAD_REQUEST
     );
-    for params in [
+    assert!(!state.repo.get_session(sid).await.unwrap().unwrap().revoked);
+
+    // POST with no parameters reports the existing missing-client error; every
+    // GET below without id_token_hint must report that same error shape.
+    let post_empty = post_form(app.clone(), &path, "").await;
+    assert_eq!(post_empty.status(), StatusCode::BAD_REQUEST);
+    let post_empty_body = json_body(post_empty).await;
+    for (index, params) in [
         "",
+        "client_id=par-client",
         "client_id=par-client&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback%2F",
-    ] {
-        let response = get(params).await;
-        let post = post_form(app.clone(), path, params).await;
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sid = format!("logout-get-no-hint-{index}");
+        create_browser_session(&state, &sid).await;
+        let cookie = format!("{cookie_name}={sid}");
+        let response = get_uri(app.clone(), format!("{path}?{params}"), Some(&cookie)).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(response.status(), post.status());
-        assert_eq!(json_body(response).await, json_body(post).await);
-        // Like POST, logout terminates the session before checking the redirect.
-        assert_eq!(
-            state.repo.get_session(sid).await.unwrap().unwrap().revoked,
-            !params.is_empty()
+        // A JSON error, not the frontchannel completion page: no iframe page
+        // is rendered for the rejected GET.
+        let body = json_body(response).await;
+        assert!(!body.to_string().contains("iframe"));
+        if params.is_empty() {
+            assert_eq!(body, post_empty_body);
+        }
+        assert!(
+            !state.repo.get_session(&sid).await.unwrap().unwrap().revoked,
+            "GET without id_token_hint must not revoke the session"
         );
     }
-    assert_eq!(get("client_id=par-client").await.status(), StatusCode::OK);
+    // No backchannel notification was attempted for any rejected GET.
+    assert!(
+        captured.lock().unwrap().is_empty(),
+        "GET without id_token_hint must not notify RPs"
+    );
+
+    // POST behaviour is unchanged: with client_id it still terminates the
+    // browser session before checking the redirect URI.
+    let sid = "logout-post-still-revokes";
+    create_browser_session(&state, sid).await;
+    let cookie = format!("{cookie_name}={sid}");
+    let response = post_logout(
+        app,
+        path,
+        &cookie,
+        "client_id=par-client&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback%2F",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(state.repo.get_session(sid).await.unwrap().unwrap().revoked);
 }
 
 #[tokio::test]

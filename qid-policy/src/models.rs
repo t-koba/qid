@@ -288,13 +288,19 @@ pub struct PolicyBundle {
 impl PolicyBundle {
     /// Distinct concrete action names the bundle can match, sorted: every
     /// rule action except the `*` wildcard, plus actions named by
-    /// `MatchAction` expressions at any nesting depth. Actions referenced
-    /// only inside generic conditions are not enumerated.
+    /// `MatchAction` expressions at any nesting depth, plus `resource.action`
+    /// equality/membership conditions (`equals`/`==`/`contains`/`has` with a
+    /// string value, `in`/`member_of` with a string or string-array value).
+    /// Glob-pattern conditions (`like`/`matches`) name no concrete action
+    /// and are not enumerated.
     pub fn named_actions(&self) -> Vec<String> {
         let mut actions = std::collections::BTreeSet::new();
         for rule in &self.rules {
             if rule.action != "*" {
                 actions.insert(rule.action.clone());
+            }
+            for condition in &rule.conditions {
+                collect_condition_actions(condition, &mut actions);
             }
             if let Some(expression) = rule.expression.as_ref() {
                 collect_expression_actions(expression, &mut actions);
@@ -304,8 +310,54 @@ impl PolicyBundle {
     }
 }
 
-/// Collect actions named by `MatchAction` expressions, recursing through
-/// boolean combinators. Other expression shapes name no action.
+/// Collect actions named by `resource.action` equality/membership
+/// conditions. Only the `resource.action` field (with or without the
+/// `context.` prefix) is enumerated; other fields name no action. Equality
+/// operators (`equals`/`==`/`contains`/`has`) contribute a string value,
+/// membership operators (`in`/`member_of`) contribute a string value or each
+/// string element of an array value. The `*` wildcard and glob patterns
+/// (`like`/`matches`, ordering comparisons, unknown operators) contribute
+/// nothing.
+fn collect_condition_actions(condition: &Condition, into: &mut std::collections::BTreeSet<String>) {
+    let normalized = condition
+        .field
+        .strip_prefix("context.")
+        .unwrap_or(&condition.field);
+    if normalized != "resource.action" {
+        return;
+    }
+    match condition.op.as_str() {
+        "equals" | "==" | "contains" | "has" => {
+            if let Value::String(action) = &condition.value
+                && action != "*"
+            {
+                into.insert(action.clone());
+            }
+        }
+        "in" | "member_of" => match &condition.value {
+            Value::String(action) => {
+                if action != "*" {
+                    into.insert(action.clone());
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    if let Value::String(action) = item
+                        && action != "*"
+                    {
+                        into.insert(action.clone());
+                    }
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+/// Collect actions named by `MatchAction` expressions and `resource.action`
+/// conditions, recursing through boolean combinators. Other expression
+/// shapes name no action.
 fn collect_expression_actions(
     expression: &Expression,
     into: &mut std::collections::BTreeSet<String>,
@@ -327,7 +379,8 @@ fn collect_expression_actions(
             }
         }
         Expression::Not { not } => collect_expression_actions(not, into),
-        Expression::Condition(_) | Expression::InGroup { .. } | Expression::RebacCheck { .. } => {}
+        Expression::Condition(condition) => collect_condition_actions(condition, into),
+        Expression::InGroup { .. } | Expression::RebacCheck { .. } => {}
     }
 }
 
@@ -707,4 +760,139 @@ pub trait RebacEvaluator: Send + Sync {
         subject_namespace: &str,
         subject_id: &str,
     ) -> QidResult<bool>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn bundle(value: serde_json::Value) -> PolicyBundle {
+        serde_json::from_value(value).expect("test bundle must parse")
+    }
+
+    #[test]
+    fn named_actions_enumerates_resource_action_conditions() {
+        let bundle = bundle(json!({
+            "version": "1",
+            "default_decision": "deny",
+            "rules": [
+                {
+                    "name": "equals-condition",
+                    "type": "allow",
+                    "action": "execute",
+                    "conditions": [
+                        {"field": "resource.action", "op": "equals", "value": "read"}
+                    ]
+                },
+                {
+                    "name": "in-array-condition",
+                    "type": "allow",
+                    "action": "*",
+                    "conditions": [
+                        {"field": "resource.action", "op": "in", "value": ["write", "delete"]}
+                    ]
+                },
+                {
+                    "name": "context-prefix-condition",
+                    "type": "allow",
+                    "action": "other",
+                    "conditions": [
+                        {"field": "context.resource.action", "op": "==", "value": "publish"}
+                    ]
+                },
+                {
+                    "name": "nested-expression-conditions",
+                    "type": "allow",
+                    "action": "*",
+                    "expression": {
+                        "and": [
+                            {"field": "resource.action", "op": "equals", "value": "share"},
+                            {"field": "subject_id", "op": "equals", "value": "share"}
+                        ]
+                    }
+                },
+                {
+                    "name": "or-nested-condition",
+                    "type": "allow",
+                    "action": "*",
+                    "expression": {
+                        "or": [
+                            {"field": "context.resource.action", "op": "contains", "value": "audit"},
+                            {"field": "resource.action", "op": "member_of", "value": "archive"}
+                        ]
+                    }
+                },
+                {
+                    "name": "not-nested-condition",
+                    "type": "allow",
+                    "action": "*",
+                    "expression": {
+                        "not": {"field": "resource.action", "op": "has", "value": "review"}
+                    }
+                },
+                {
+                    "name": "export-condition",
+                    "type": "allow",
+                    "action": "*",
+                    "expression": {
+                        "field": "context.resource.action", "op": "equals", "value": "export"
+                    }
+                },
+                {
+                    "name": "wildcard-and-glob-add-nothing",
+                    "type": "allow",
+                    "action": "*",
+                    "conditions": [
+                        {"field": "resource.action", "op": "equals", "value": "*"}
+                    ],
+                    "expression": {
+                        "or": [
+                            {"field": "resource.action", "op": "like", "value": "adm*"},
+                            {"field": "resource.action", "op": "matches", "value": "read*"},
+                            {"field": "resource.action", "op": "equals", "value": "*"},
+                            {"field": "subject_id", "op": "equals", "value": "ignored-field"}
+                        ]
+                    }
+                }
+            ]
+        }));
+        assert_eq!(
+            bundle.named_actions(),
+            vec![
+                "archive".to_string(),
+                "audit".to_string(),
+                "delete".to_string(),
+                "execute".to_string(),
+                "export".to_string(),
+                "other".to_string(),
+                "publish".to_string(),
+                "read".to_string(),
+                "review".to_string(),
+                "share".to_string(),
+                "write".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn named_actions_ignores_unrelated_fields_and_patterns() {
+        let bundle = bundle(json!({
+            "version": "1",
+            "default_decision": "deny",
+            "rules": [
+                {
+                    "name": "unrelated",
+                    "type": "allow",
+                    "action": "*",
+                    "conditions": [
+                        {"field": "subject_id", "op": "equals", "value": "someone"},
+                        {"field": "resource.action", "op": "like", "value": "read*"},
+                        {"field": "resource.action", "op": "lt", "value": 3}
+                    ]
+                }
+            ]
+        }));
+        assert!(bundle.named_actions().is_empty());
+    }
 }

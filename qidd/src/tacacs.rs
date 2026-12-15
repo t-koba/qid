@@ -5,13 +5,11 @@
 //! keyed only by its header `session_id`. The shared secret identifies the
 //! NAS, not a user: any client proving the secret may open a connection. This
 //! listener keeps per-connection state only: pending ASCII logins keyed by
-//! `session_id` and a single `authenticated_user` holding the last PASS
-//! identity on that TCP connection. A same-connection authentication PASS
-//! binds later authorization for that user when present; a connection with no
-//! binding authorizes by realm user existence instead (the asserted user must
-//! exist). A new authentication attempt clears the binding as a fresh login
-//! would. Single-connect (RFC 8907 section 4.3) is always advertised with
-//! `FLAG_SINGLE_CONNECT` on the first reply only; later replies keep flags 0,
+//! `session_id`. Authorization is independent of authentication exchanges
+//! (RFC 8907 section 1): the NAS trusted via the realm shared secret asserts
+//! a user and the asserted user must exist in the realm. Single-connect
+//! (RFC 8907 section 4.3) is always advertised with `FLAG_SINGLE_CONNECT` on
+//! the first reply only; later replies keep flags 0,
 //! and the client's flag is ignored once the first exchanges have passed. The
 //! first header read is untimed so a slow dial-in still connects; once
 //! single-connect is advertised, later header reads use the configured
@@ -118,7 +116,6 @@ async fn handle_connection(
 ) {
     let (mut reader, mut writer) = socket.into_split();
     let mut pending: HashMap<u32, Pending> = HashMap::new();
-    let mut authenticated_user: Option<String> = None;
     let mut first_reply = true;
     // Set once the first reply (which carries FLAG_SINGLE_CONNECT) is sent.
     // The client's SINGLE_CONNECT flag is ignored after the first exchanges
@@ -206,7 +203,6 @@ async fn handle_connection(
                     request_header.session_id,
                     &clear,
                     &mut pending,
-                    &mut authenticated_user,
                     repo,
                     password_contexts,
                     realm_id,
@@ -231,18 +227,11 @@ async fn handle_connection(
                     Ok(request) => request,
                     Err(_) => return,
                 };
-                let (status, arguments) = match authenticated_user.as_deref() {
-                    Some(authenticated) if authenticated == request.user => {
-                        authorization_pass(request, max_priv_lvl)
-                    }
-                    Some(_) => (qid_network::tacacs::AUTHOR_STATUS_FAIL, Vec::new()),
-                    None => {
-                        if tacacs_user_exists(repo, realm_id, &request.user).await {
-                            authorization_pass(request, max_priv_lvl)
-                        } else {
-                            (qid_network::tacacs::AUTHOR_STATUS_FAIL, Vec::new())
-                        }
-                    }
+                let (status, arguments) = if tacacs_user_exists(repo, realm_id, &request.user).await
+                {
+                    authorization_pass(request, max_priv_lvl)
+                } else {
+                    (qid_network::tacacs::AUTHOR_STATUS_FAIL, Vec::new())
                 };
                 let clear_body =
                     match encode_tacacs_authorization_reply(&TacacsAuthorizationReply {
@@ -315,7 +304,6 @@ async fn handle_authentication(
     session_id: u32,
     clear: &[u8],
     pending: &mut HashMap<u32, Pending>,
-    authenticated_user: &mut Option<String>,
     repo: &Arc<AnyRepository>,
     password_contexts: &BTreeMap<String, Arc<dyn PasswordCredentials>>,
     realm_id: &str,
@@ -335,16 +323,13 @@ async fn handle_authentication(
                 })
                 .ok()
             }
-            Err(_) => {
-                *authenticated_user = None;
-                encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
-                    status: qid_network::tacacs::AUTHEN_STATUS_FAIL,
-                    flags: 0,
-                    msg: String::new(),
-                    data: Vec::new(),
-                })
-                .ok()
-            }
+            Err(_) => encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
+                status: qid_network::tacacs::AUTHEN_STATUS_FAIL,
+                flags: 0,
+                msg: String::new(),
+                data: Vec::new(),
+            })
+            .ok(),
         },
         Some(Pending::AwaitingPass(user)) => match parse_tacacs_authentication_continue(clear) {
             Ok(continue_msg) => {
@@ -360,7 +345,6 @@ async fn handle_authentication(
                 )
                 .await
                 {
-                    *authenticated_user = Some(user);
                     encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
                         status: qid_network::tacacs::AUTHEN_STATUS_PASS,
                         flags: 0,
@@ -369,7 +353,6 @@ async fn handle_authentication(
                     })
                     .ok()
                 } else {
-                    *authenticated_user = None;
                     encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
                         status: qid_network::tacacs::AUTHEN_STATUS_FAIL,
                         flags: 0,
@@ -379,24 +362,17 @@ async fn handle_authentication(
                     .ok()
                 }
             }
-            Err(_) => {
-                *authenticated_user = None;
-                encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
-                    status: qid_network::tacacs::AUTHEN_STATUS_FAIL,
-                    flags: 0,
-                    msg: String::new(),
-                    data: Vec::new(),
-                })
-                .ok()
-            }
+            Err(_) => encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
+                status: qid_network::tacacs::AUTHEN_STATUS_FAIL,
+                flags: 0,
+                msg: String::new(),
+                data: Vec::new(),
+            })
+            .ok(),
         },
         None => match parse_tacacs_authentication_start(clear) {
             Ok(start) => match start.authentication_type {
                 t if t == qid_network::tacacs::AUTHEN_TYPE_PAP => {
-                    // A fresh PAP Start begins a new authentication attempt:
-                    // drop any prior identity so a later failure cannot leave
-                    // it behind. A PASS below re-establishes it.
-                    *authenticated_user = None;
                     let password = match String::from_utf8(start.data.clone()) {
                         Ok(password) => password,
                         Err(_) => {
@@ -422,7 +398,6 @@ async fn handle_authentication(
                     )
                     .await
                     {
-                        *authenticated_user = Some(start.user.clone());
                         encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
                             status: qid_network::tacacs::AUTHEN_STATUS_PASS,
                             flags: 0,
@@ -431,7 +406,6 @@ async fn handle_authentication(
                         })
                         .ok()
                     } else {
-                        *authenticated_user = None;
                         encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
                             status: qid_network::tacacs::AUTHEN_STATUS_FAIL,
                             flags: 0,
@@ -462,28 +436,21 @@ async fn handle_authentication(
                         .ok()
                     }
                 }
-                _ => {
-                    *authenticated_user = None;
-                    encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
-                        status: qid_network::tacacs::AUTHEN_STATUS_FAIL,
-                        flags: 0,
-                        msg: String::new(),
-                        data: Vec::new(),
-                    })
-                    .ok()
-                }
+                _ => encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
+                    status: qid_network::tacacs::AUTHEN_STATUS_FAIL,
+                    flags: 0,
+                    msg: String::new(),
+                    data: Vec::new(),
+                })
+                .ok(),
             },
             Err(_) => {
                 // Either a stray CONTINUE for an unknown/completed session_id or a
                 // malformed START. A CONTINUE here means the session has no pending
-                // state, so FAIL only that session and leave the connection binding
-                // (`authenticated_user`) and every other pending session untouched.
-                // A body that is neither START nor CONTINUE is a malformed START,
-                // which clears the binding as before.
+                // state, so FAIL only that session and leave every other pending session
+                // A body that is neither START nor CONTINUE is a malformed START.
                 if parse_tacacs_authentication_continue(clear).is_ok() {
                     pending.remove(&session_id);
-                } else {
-                    *authenticated_user = None;
                 }
                 encode_tacacs_authentication_reply(&TacacsAuthenticationReply {
                     status: qid_network::tacacs::AUTHEN_STATUS_FAIL,
@@ -935,12 +902,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authorization_bound_to_authenticated_user_within_ceiling() {
+    async fn authorization_existing_user_within_ceiling() {
         let repo = test_repo_with_user("author-gate", "dave", "dave-pass").await;
         // Ceiling 15 passes the requested level 7 through unchanged.
         let (addr, _shutdown) = start_tacacs(repo).await;
         // Fresh connection without authentication passes when the asserted user
-        // exists in the realm (no binding yet, so existence authorizes).
+        // exists in the realm.
         let mut fresh = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
             .await
             .unwrap()
@@ -971,8 +938,10 @@ mod tests {
         assert_eq!(reply.status, qid_network::tacacs::AUTHOR_STATUS_PASS_ADD);
         assert!(reply.arguments.contains(&"priv-lvl=7".to_string()));
 
-        // Same connection after PAP authentication passes with priv-lvl clamped
-        // to the ceiling (15 here, so the requested 7 passes through).
+        // Authorization after PAP authentication on the connection passes the
+        // same way: the decision depends only on realm existence, with
+        // priv-lvl clamped to the ceiling (15 here, so the requested 7 passes
+        // through).
         let mut authed = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
             .await
             .unwrap()
@@ -1006,7 +975,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authorization_rejects_other_user() {
+    async fn authorization_passes_for_other_existing_user() {
         let repo = test_repo_with_user("author-user", "alice", "alice-pass").await;
         add_user(&repo, "bob", "bob-pass").await;
         let (addr, _shutdown) = start_tacacs(repo).await;
@@ -1048,11 +1017,11 @@ mod tests {
         )
         .await;
         let reply = parse_tacacs_authorization_reply(&clear).unwrap();
-        assert_eq!(reply.status, qid_network::tacacs::AUTHOR_STATUS_FAIL);
+        assert_eq!(reply.status, qid_network::tacacs::AUTHOR_STATUS_PASS_ADD);
     }
 
     #[tokio::test]
-    async fn failed_authentication_clears_prior_identity() {
+    async fn failed_authentication_does_not_change_authorization() {
         let repo = test_repo_with_user("author-clear", "alice", "alice-pass").await;
         add_user(&repo, "bob", "bob-pass").await;
         let (addr, _shutdown) = start_tacacs(repo).await;
@@ -1069,9 +1038,9 @@ mod tests {
         .await;
         let reply = parse_tacacs_authentication_reply(&clear).unwrap();
         assert_eq!(reply.status, qid_network::tacacs::AUTHEN_STATUS_PASS);
-        // A later failed login as another user drops the prior identity: with no
-        // binding left, authorization falls back to realm existence, so the
-        // existing user now passes (while bound to alice it would fail).
+        // A later failed login as another user does not change authorization:
+        // the decision depends only on realm existence, so both existing
+        // users still pass.
         let (_reply_header, clear) = roundtrip(
             &mut stream,
             &authen_header(session_id, 3, 0),
@@ -1080,32 +1049,38 @@ mod tests {
         .await;
         let reply = parse_tacacs_authentication_reply(&clear).unwrap();
         assert_eq!(reply.status, qid_network::tacacs::AUTHEN_STATUS_FAIL);
-        let author_body = encode_tacacs_authorization_request(&TacacsAuthorizationRequest {
-            authentication_method: qid_network::tacacs::AUTHOR_METH_TACACSPLUS,
-            privilege_level: 1,
-            authentication_type: qid_network::tacacs::AUTHEN_TYPE_PAP,
-            authentication_service: qid_network::tacacs::AUTHEN_SVC_LOGIN,
-            user: "bob".to_string(),
-            port: String::new(),
-            remote_address: String::new(),
-            arguments: vec!["service=shell".to_string()],
-        })
-        .unwrap();
-        let (_reply_header, clear) = roundtrip(
-            &mut stream,
-            &TacacsHeader {
-                version: 0xc1,
-                tacacs_type: TacacsType::Authorization,
-                sequence_number: 5,
-                flags: 0,
-                session_id,
-                length: 0,
-            },
-            author_body,
-        )
-        .await;
-        let reply = parse_tacacs_authorization_reply(&clear).unwrap();
-        assert_eq!(reply.status, qid_network::tacacs::AUTHOR_STATUS_PASS_ADD);
+        for (user, seq) in [("alice", 5u8), ("bob", 7u8)] {
+            let author_body = encode_tacacs_authorization_request(&TacacsAuthorizationRequest {
+                authentication_method: qid_network::tacacs::AUTHOR_METH_TACACSPLUS,
+                privilege_level: 1,
+                authentication_type: qid_network::tacacs::AUTHEN_TYPE_PAP,
+                authentication_service: qid_network::tacacs::AUTHEN_SVC_LOGIN,
+                user: user.to_string(),
+                port: String::new(),
+                remote_address: String::new(),
+                arguments: vec!["service=shell".to_string()],
+            })
+            .unwrap();
+            let (_reply_header, clear) = roundtrip(
+                &mut stream,
+                &TacacsHeader {
+                    version: 0xc1,
+                    tacacs_type: TacacsType::Authorization,
+                    sequence_number: seq,
+                    flags: 0,
+                    session_id,
+                    length: 0,
+                },
+                author_body,
+            )
+            .await;
+            let reply = parse_tacacs_authorization_reply(&clear).unwrap();
+            assert_eq!(
+                reply.status,
+                qid_network::tacacs::AUTHOR_STATUS_PASS_ADD,
+                "authorization for existing user {user} must pass"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1712,7 +1687,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authorization_asserting_different_existing_user_fails() {
+    async fn authorization_asserting_different_existing_user_passes() {
         let repo = test_repo_with_user("different-user", "alice", "alice-pass").await;
         add_user(&repo, "bob", "bob-pass").await;
         let (addr, _shutdown) = start_tacacs(repo).await;
@@ -1743,6 +1718,77 @@ mod tests {
         )
         .await;
         let reply = parse_tacacs_authorization_reply(&clear).unwrap();
-        assert_eq!(reply.status, qid_network::tacacs::AUTHOR_STATUS_FAIL);
+        // Authorization is independent of authentication exchanges: the NAS
+        // trusted via the shared secret asserts an existing realm user, so a
+        // different existing user passes even after authenticating as alice.
+        assert_eq!(reply.status, qid_network::tacacs::AUTHOR_STATUS_PASS_ADD);
+    }
+
+    #[tokio::test]
+    async fn authentication_history_does_not_change_authorization() {
+        let repo = test_repo_with_user("auth-history", "alice", "alice-pass").await;
+        add_user(&repo, "bob", "bob-pass").await;
+        let (addr, _shutdown) = start_tacacs(repo).await;
+        let mut stream = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .unwrap()
+            .unwrap();
+        for (user, password, session_id) in [
+            ("alice", "alice-pass", 0xe100_0001u32),
+            ("bob", "bob-pass", 0xe100_0002u32),
+        ] {
+            let (_reply_header, clear) = roundtrip(
+                &mut stream,
+                &authen_header(session_id, 1, 0),
+                pap_start(user, password),
+            )
+            .await;
+            let reply = parse_tacacs_authentication_reply(&clear).unwrap();
+            assert_eq!(
+                reply.status,
+                qid_network::tacacs::AUTHEN_STATUS_PASS,
+                "PAP login for {user} must pass"
+            );
+        }
+        let (_reply_header, clear) = roundtrip(
+            &mut stream,
+            &TacacsHeader {
+                version: 0xc1,
+                tacacs_type: TacacsType::Authorization,
+                sequence_number: 3,
+                flags: 0,
+                session_id: 0xe100_0003,
+                length: 0,
+            },
+            author_request("alice", 1),
+        )
+        .await;
+        let reply = parse_tacacs_authorization_reply(&clear).unwrap();
+        assert_eq!(reply.status, qid_network::tacacs::AUTHOR_STATUS_PASS_ADD);
+        // A failed authentication attempt on the connection does not change a
+        // following authorization outcome.
+        let (_reply_header, clear) = roundtrip(
+            &mut stream,
+            &authen_header(0xe100_0004, 1, 0),
+            pap_start("bob", "wrong-pass"),
+        )
+        .await;
+        let reply = parse_tacacs_authentication_reply(&clear).unwrap();
+        assert_eq!(reply.status, qid_network::tacacs::AUTHEN_STATUS_FAIL);
+        let (_reply_header, clear) = roundtrip(
+            &mut stream,
+            &TacacsHeader {
+                version: 0xc1,
+                tacacs_type: TacacsType::Authorization,
+                sequence_number: 5,
+                flags: 0,
+                session_id: 0xe100_0005,
+                length: 0,
+            },
+            author_request("alice", 1),
+        )
+        .await;
+        let reply = parse_tacacs_authorization_reply(&clear).unwrap();
+        assert_eq!(reply.status, qid_network::tacacs::AUTHOR_STATUS_PASS_ADD);
     }
 }

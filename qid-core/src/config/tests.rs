@@ -1699,6 +1699,109 @@ fn token_ttl_default_values() {
 }
 
 #[test]
+fn token_ttl_defaults_validate() {
+    TokenTtlConfig::default().validate("corp").unwrap();
+    minimal_config().validate().unwrap();
+}
+
+#[test]
+fn token_ttl_zero_rejected() {
+    fn with_zero(field: &str) -> TokenTtlConfig {
+        let mut ttl = TokenTtlConfig::default();
+        match field {
+            "access_token_ttl_seconds" => ttl.access_token_ttl_seconds = 0,
+            "refresh_token_ttl_seconds" => ttl.refresh_token_ttl_seconds = 0,
+            "id_token_ttl_seconds" => ttl.id_token_ttl_seconds = 0,
+            "auth_code_ttl_seconds" => ttl.auth_code_ttl_seconds = 0,
+            "par_request_ttl_seconds" => ttl.par_request_ttl_seconds = 0,
+            "device_code_ttl_seconds" => ttl.device_code_ttl_seconds = 0,
+            other => panic!("unknown token TTL field {other}"),
+        }
+        ttl
+    }
+    for field in [
+        "access_token_ttl_seconds",
+        "refresh_token_ttl_seconds",
+        "id_token_ttl_seconds",
+        "auth_code_ttl_seconds",
+        "par_request_ttl_seconds",
+        "device_code_ttl_seconds",
+    ] {
+        let err = with_zero(field)
+            .validate("corp")
+            .expect_err(&format!("{field} zero"));
+        assert!(
+            err.message().contains("protocols.oauth.tokens") && err.message().contains("positive"),
+            "{field}: {err}"
+        );
+        let mut config = minimal_config();
+        let tokens = &mut config.realms[0].protocols.oauth.tokens;
+        match field {
+            "access_token_ttl_seconds" => tokens.access_token_ttl_seconds = 0,
+            "refresh_token_ttl_seconds" => tokens.refresh_token_ttl_seconds = 0,
+            "id_token_ttl_seconds" => tokens.id_token_ttl_seconds = 0,
+            "auth_code_ttl_seconds" => tokens.auth_code_ttl_seconds = 0,
+            "par_request_ttl_seconds" => tokens.par_request_ttl_seconds = 0,
+            "device_code_ttl_seconds" => tokens.device_code_ttl_seconds = 0,
+            _ => unreachable!(),
+        }
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.message().contains("protocols.oauth.tokens"),
+            "{field}: {err}"
+        );
+    }
+}
+
+#[test]
+fn token_ttl_expiry_representational_bound() {
+    // Ten years in seconds stays representable, as does half of i64::MAX.
+    for ttl_seconds in [315_360_000u64, (i64::MAX / 2) as u64] {
+        let ttl = TokenTtlConfig {
+            access_token_ttl_seconds: ttl_seconds,
+            refresh_token_ttl_seconds: ttl_seconds,
+            id_token_ttl_seconds: ttl_seconds,
+            auth_code_ttl_seconds: ttl_seconds,
+            par_request_ttl_seconds: ttl_seconds,
+            device_code_ttl_seconds: ttl_seconds,
+            ..TokenTtlConfig::default()
+        };
+        ttl.validate("corp")
+            .unwrap_or_else(|err| panic!("token TTL {ttl_seconds} must validate: {err}"));
+    }
+    // Anything above half the i64 range is rejected, including the boundary
+    // neighbour and i64::MAX itself.
+    for ttl_seconds in [(i64::MAX / 2 + 1) as u64, i64::MAX as u64] {
+        for field in [
+            "access_token_ttl_seconds",
+            "refresh_token_ttl_seconds",
+            "id_token_ttl_seconds",
+            "auth_code_ttl_seconds",
+            "par_request_ttl_seconds",
+            "device_code_ttl_seconds",
+        ] {
+            let mut ttl = TokenTtlConfig::default();
+            match field {
+                "access_token_ttl_seconds" => ttl.access_token_ttl_seconds = ttl_seconds,
+                "refresh_token_ttl_seconds" => ttl.refresh_token_ttl_seconds = ttl_seconds,
+                "id_token_ttl_seconds" => ttl.id_token_ttl_seconds = ttl_seconds,
+                "auth_code_ttl_seconds" => ttl.auth_code_ttl_seconds = ttl_seconds,
+                "par_request_ttl_seconds" => ttl.par_request_ttl_seconds = ttl_seconds,
+                "device_code_ttl_seconds" => ttl.device_code_ttl_seconds = ttl_seconds,
+                _ => unreachable!(),
+            }
+            let err = ttl
+                .validate("corp")
+                .expect_err(&format!("{field} {ttl_seconds}"));
+            assert!(
+                err.message().contains(field) && err.message().contains("representable"),
+                "{field} {ttl_seconds}: {err}"
+            );
+        }
+    }
+}
+
+#[test]
 fn admin_security_config_rejects_unsafe_step_up_and_elevation() {
     let mut config = minimal_config();
     assert!(config.admin.security.require_reason);

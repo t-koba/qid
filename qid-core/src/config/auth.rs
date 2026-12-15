@@ -9,19 +9,6 @@ pub const REFRESH_REUSE_DETECTION_REVOKE_FAMILY: &str = "revoke_family";
 /// credential the product creates is always Argon2id.
 pub const PASSWORD_HASH_ALGORITHM: &str = "argon2id";
 
-/// Largest TTL that keeps `now + ttl_seconds` inside the signed storage range
-/// for any issuance time. Stored expiries are `i64` epoch seconds; halving the
-/// range leaves headroom so `now + ttl_seconds` fits in `i64` whether `now` is
-/// small or near the range end.
-pub(crate) const MAX_REPRESENTABLE_TTL_SECONDS: u64 = (i64::MAX as u64) / 2;
-
-/// Time-independent bound checked at configuration load: a TTL at or below
-/// half the `i64` range keeps every issuance representable. Issuance still
-/// checks `now + ttl_seconds` with checked arithmetic before storage.
-fn ttl_expiry_representable(ttl_seconds: u64) -> bool {
-    ttl_seconds <= MAX_REPRESENTABLE_TTL_SECONDS
-}
-
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct AuthenticationConfig {

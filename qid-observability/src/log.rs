@@ -13,7 +13,7 @@ pub struct LoggingGuard {
 impl LoggingGuard {
     /// Flush completed spans and shut down off the async runtime thread, including
     /// on a current-thread runtime. Export failures never expose collector details.
-    /// Accepted diagnostic logs are then drained within [`LOG_DRAIN_TIMEOUT`];
+    /// Accepted diagnostic logs are then drained within `LOG_DRAIN_TIMEOUT`;
     /// a stalled destination never traps exit.
     pub async fn shutdown(self) -> anyhow::Result<()> {
         #[cfg(feature = "otel-otlp")]

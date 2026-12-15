@@ -1,4 +1,5 @@
 use qid_core::config::ObservabilityConfig;
+use std::io::Write;
 use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
 /// Owns the optional exporter until the daemon stops. Shut down while Tokio is alive.
@@ -34,7 +35,7 @@ impl LoggingGuard {
 pub async fn init_logging(config: &ObservabilityConfig) -> anyhow::Result<LoggingGuard> {
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let (subscriber, guard) = build_subscriber(config, env_filter, std::io::stdout)?;
+    let (subscriber, guard) = build_subscriber(config, env_filter, non_blocking_stdout())?;
     if subscriber.try_init().is_err() {
         guard.shutdown().await?;
         anyhow::bail!("failed to install observability subscriber");
@@ -79,6 +80,69 @@ fn build_subscriber(
         }
         Ok((subscriber, LoggingGuard {}))
     }
+}
+
+/// Lossy non-blocking stdout writer for diagnostic logs.
+///
+/// Tracing (including shutdown-path events) must never block a worker on a
+/// stalled stdout, nor trap process exit: `write` enqueues with `try_send` and
+/// drops the event when the bounded queue is full, always returning success
+/// immediately. A detached OS thread (`qid-log-writer`) drains the queue to the
+/// destination, ignoring write/flush errors. Dropping the writer or exiting
+/// abandons the thread. Accounting records do NOT use this path; they keep
+/// their own bounded sink with per-record acknowledgement.
+#[derive(Clone)]
+struct NonBlockingWriter {
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+}
+
+/// Per-event guard returned by [`NonBlockingWriter`]: buffers one formatted
+/// event, then hands it to the background thread without blocking.
+struct NonBlockingWriterGuard {
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for NonBlockingWriter {
+    type Writer = NonBlockingWriterGuard;
+    fn make_writer(&'a self) -> Self::Writer {
+        NonBlockingWriterGuard {
+            tx: self.tx.clone(),
+        }
+    }
+}
+
+impl Write for NonBlockingWriterGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = self.tx.try_send(buf.to_vec());
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Bounded capacity (events) for the diagnostic log queue; overflow is dropped.
+const NON_BLOCKING_LOG_CAPACITY: usize = 1024;
+
+/// Stdout-backed lossy writer used by [`init_logging`].
+fn non_blocking_stdout() -> NonBlockingWriter {
+    non_blocking(std::io::stdout(), NON_BLOCKING_LOG_CAPACITY)
+}
+
+/// Testable constructor: detached `qid-log-writer` thread drains `rx` into
+/// `writer`, ignoring errors. `capacity` bounds pending events; `try_send`
+/// drops when full so producers never block.
+fn non_blocking(writer: impl Write + Send + 'static, capacity: usize) -> NonBlockingWriter {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(capacity);
+    let _ = std::thread::Builder::new()
+        .name("qid-log-writer".to_string())
+        .spawn(move || {
+            let mut writer = writer;
+            while let Ok(event) = rx.recv() {
+                let _ = writer.write_all(&event).and_then(|()| writer.flush());
+            }
+        });
+    NonBlockingWriter { tx }
 }
 
 #[cfg(test)]

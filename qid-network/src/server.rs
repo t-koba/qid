@@ -25,7 +25,7 @@ use qid_core::{
     error::{QidError, QidResult},
 };
 use std::{io::Write, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use zeroize::Zeroize;
 
 use crate::{
@@ -424,10 +424,89 @@ pub const ACCOUNTING_LINE_QUEUE_CAPACITY: usize = 1024;
 pub const ACCOUNTING_LINE_RECORD_TIMEOUT: Duration = Duration::from_secs(5);
 type AccountingJob = (String, oneshot::Sender<QidResult<()>>);
 
-/// A timeout stops waiting for the flush, not the write: the line may appear later.
+/// Bounded stdout accounting sink fronted by a detached writer thread.
+///
+/// The writer runs on a dedicated OS thread (`qid-accounting-writer`) that blocks
+/// in `Write`/`flush`. Dropping the sink or the Tokio runtime never waits for a
+/// blocked write; process exit abandons the thread. A timeout stops waiting for
+/// the flush, not the write: the line may appear later.
 pub struct StdoutAccountingLineSink {
-    tx: mpsc::Sender<AccountingJob>,
+    queue: std::sync::Arc<AccountingJobQueue>,
     timeout: Duration,
+}
+
+struct AccountingJobQueue {
+    state: std::sync::Mutex<AccountingJobQueueState>,
+    not_empty: std::sync::Condvar,
+}
+
+struct AccountingJobQueueState {
+    jobs: std::collections::VecDeque<AccountingJob>,
+    capacity: usize,
+    closed: bool,
+}
+
+enum AccountingEnqueue {
+    Queued,
+    Full,
+    Closed,
+}
+
+impl AccountingJobQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(AccountingJobQueueState {
+                jobs: std::collections::VecDeque::new(),
+                capacity,
+                closed: false,
+            }),
+            not_empty: std::sync::Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, AccountingJobQueueState> {
+        match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn enqueue(&self, job: AccountingJob) -> AccountingEnqueue {
+        let mut state = self.lock();
+        if state.closed {
+            return AccountingEnqueue::Closed;
+        }
+        if state.jobs.len() >= state.capacity {
+            return AccountingEnqueue::Full;
+        }
+        state.jobs.push_back(job);
+        drop(state);
+        self.not_empty.notify_one();
+        AccountingEnqueue::Queued
+    }
+
+    fn close(&self) {
+        let mut state = self.lock();
+        state.closed = true;
+        drop(state);
+        self.not_empty.notify_all();
+    }
+
+    fn dequeue(&self) -> Option<AccountingJob> {
+        let mut state = self.lock();
+        loop {
+            if let Some(job) = state.jobs.pop_front() {
+                return Some(job);
+            }
+            if state.closed {
+                return None;
+            }
+            state = match self.not_empty.wait(state) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+    }
 }
 
 impl StdoutAccountingLineSink {
@@ -460,15 +539,19 @@ impl StdoutAccountingLineSink {
         Self::start(writer, capacity, timeout)
     }
 
-    fn start(mut writer: impl Write + Send + 'static, capacity: usize, timeout: Duration) -> Self {
-        // Intrinsic Tokio bound: mpsc::channel asserts capacity <=
-        // MAX_PERMITS (usize::MAX >> 3); clamp so construction cannot panic.
-        let capacity = capacity.min(usize::MAX >> 3);
-        let (tx, mut rx) = mpsc::channel::<AccountingJob>(capacity);
-        tokio::spawn(async move {
-            while let Some((mut line, ack)) = rx.recv().await {
-                // A synchronous Write may block indefinitely. Keep it off the executor.
-                let Ok(next) = tokio::task::spawn_blocking(move || {
+    fn start(writer: impl Write + Send + 'static, capacity: usize, timeout: Duration) -> Self {
+        // The historical Tokio MAX_PERMITS clamp stays as the intrinsic
+        // bound; the queue allocates only for jobs actually enqueued, so
+        // any validated capacity is honored exactly and construction
+        // never panics or preallocates.
+        let capacity = capacity.clamp(1, usize::MAX >> 3);
+        let queue = std::sync::Arc::new(AccountingJobQueue::new(capacity));
+        let thread_queue = std::sync::Arc::clone(&queue);
+        let spawned = std::thread::Builder::new()
+            .name("qid-accounting-writer".to_string())
+            .spawn(move || {
+                let mut writer = writer;
+                while let Some((mut line, ack)) = thread_queue.dequeue() {
                     line.push('\n');
                     let result = writer
                         .write_all(line.as_bytes())
@@ -477,16 +560,22 @@ impl StdoutAccountingLineSink {
                             message: format!("accounting sink write or flush failed: {error}"),
                         });
                     let _ = ack.send(result);
-                    writer
-                })
-                .await
-                else {
-                    break;
-                };
-                writer = next;
-            }
-        });
-        Self { tx, timeout }
+                }
+            });
+        // Detach the writer: dropping the sink or the runtime never waits for a
+        // blocked write; process exit abandons the thread. If the OS refuses
+        // the thread, close the queue so `record` reports "queue closed"
+        // instead of hanging.
+        if spawned.is_err() {
+            queue.close();
+        }
+        Self { queue, timeout }
+    }
+}
+
+impl Drop for StdoutAccountingLineSink {
+    fn drop(&mut self) {
+        self.queue.close();
     }
 }
 
@@ -494,15 +583,19 @@ impl AccountingLineSink for StdoutAccountingLineSink {
     fn record(&self, line: String) -> Pin<Box<dyn Future<Output = QidResult<()>> + Send + '_>> {
         Box::pin(async move {
             let (tx, rx) = oneshot::channel();
-            self.tx
-                .try_send((line, tx))
-                .map_err(|error| QidError::Internal {
-                    message: match error {
-                        mpsc::error::TrySendError::Full(_) => "accounting sink queue full",
-                        mpsc::error::TrySendError::Closed(_) => "accounting sink queue closed",
-                    }
-                    .into(),
-                })?;
+            match self.queue.enqueue((line, tx)) {
+                AccountingEnqueue::Queued => {}
+                AccountingEnqueue::Full => {
+                    return Err(QidError::Internal {
+                        message: "accounting sink queue full".into(),
+                    });
+                }
+                AccountingEnqueue::Closed => {
+                    return Err(QidError::Internal {
+                        message: "accounting sink queue closed".into(),
+                    });
+                }
+            }
             tokio::time::timeout(self.timeout, rx)
                 .await
                 .map_err(|_| QidError::Internal {
@@ -2541,6 +2634,88 @@ mod tests {
         *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
         gate.1.notify_all();
         drop(sink);
+    }
+
+    #[test]
+    fn stalled_accounting_writer_does_not_trap_runtime_shutdown() {
+        use std::sync::Condvar;
+        use std::time::Instant;
+        struct StalledWriter {
+            gate: Arc<(Mutex<bool>, Condvar)>,
+            entered: Option<oneshot::Sender<()>>,
+        }
+        impl Write for StalledWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if let Some(entered) = self.entered.take() {
+                    let _ = entered.send(());
+                }
+                let (lock, signal) = &*self.gate;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                // Block until the test opens the gate; bounded so a failed
+                // test cannot leak this thread forever.
+                let (open, _spent) = signal
+                    .wait_timeout_while(guard, Duration::from_secs(5), |open| !*open)
+                    .unwrap_or_else(|e| e.into_inner());
+                if !*open {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => panic!("test runtime build failed: {error}"),
+        };
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let writer = StalledWriter {
+            gate: gate.clone(),
+            entered: Some(entered_tx),
+        };
+        let sink = Arc::new(StdoutAccountingLineSink::spawned_with(
+            writer,
+            1,
+            Duration::from_millis(100),
+        ));
+        runtime.block_on(async {
+            let task_sink = sink.clone();
+            let pending =
+                tokio::spawn(async move { task_sink.record("stalled".to_string()).await });
+            let entered = tokio::time::timeout(Duration::from_secs(2), entered_rx).await;
+            assert!(
+                matches!(entered, Ok(Ok(()))),
+                "writer thread did not block in write"
+            );
+            let outcome = pending.await;
+            assert!(
+                matches!(outcome, Ok(Err(QidError::Internal { ref message })) if message == "accounting sink timed out"),
+                "record did not time out while the writer was stalled: {outcome:?}"
+            );
+        });
+        // Dropping the runtime must not wait for the stalled writer thread,
+        // which lives outside the runtime. The gate stays closed here.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let shutdown_gate = gate.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            drop(runtime);
+            drop(sink);
+            drop(shutdown_gate);
+            let _ = done_tx.send(started.elapsed());
+        });
+        let shutdown = done_rx.recv_timeout(Duration::from_secs(2));
+        assert!(
+            shutdown.is_ok(),
+            "runtime shutdown trapped by stalled stdout writer"
+        );
+        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        gate.1.notify_all();
     }
 
     #[tokio::test]

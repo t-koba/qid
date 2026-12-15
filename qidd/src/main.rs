@@ -42,7 +42,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tracing::{error, info, warn};
 use zeroize::{Zeroize, Zeroizing};
@@ -272,21 +272,34 @@ fn log_and_reject_diagnostic_checks(checks: &[CheckItem], phase: &str) -> anyhow
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
-    tls::startup_guard()?;
+/// Intrinsic bound on waiting for straggler blocking tasks at exit.
+///
+/// After `block_on` returns, `shutdown_timeout` bounds how long runtime teardown
+/// waits for blocking threads before the process exits and abandons them. It
+/// covers only runtime teardown, never request handling.
+const RUNTIME_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
 
-    let config = QidConfig::from_files(&args.config).context("failed to load config")?;
-    // Tonic uses the process default. Select the same provider as native TLS;
-    // dependency feature unification can otherwise enable both ring and AWS-LC.
-    #[cfg(feature = "otel-otlp")]
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let logging = qid_observability::init_logging(&config.observability).await?;
-    let result = run(&args, config).await;
-    // Also flush on startup/serve errors, before the Tokio runtime is dropped.
-    let shutdown_result = logging.shutdown().await;
-    result.and(shutdown_result)
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(async {
+        let args = Args::parse();
+        tls::startup_guard()?;
+
+        let config = QidConfig::from_files(&args.config).context("failed to load config")?;
+        // Tonic uses the process default. Select the same provider as native TLS;
+        // dependency feature unification can otherwise enable both ring and AWS-LC.
+        #[cfg(feature = "otel-otlp")]
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let logging = qid_observability::init_logging(&config.observability).await?;
+        let result = run(&args, config).await;
+        // Also flush on startup/serve errors, before the Tokio runtime is shut down.
+        let shutdown_result = logging.shutdown().await;
+        result.and(shutdown_result)
+    });
+    runtime.shutdown_timeout(Duration::from_secs(RUNTIME_SHUTDOWN_TIMEOUT_SECS));
+    result
 }
 
 async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {

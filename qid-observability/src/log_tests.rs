@@ -21,6 +21,102 @@ async fn unconfigured_export_is_disabled() {
 }
 
 #[test]
+fn non_blocking_writer_drops_when_full_without_blocking() {
+    use std::io::Write as _;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+    use tracing_subscriber::fmt::MakeWriter as _;
+
+    struct GatedDestination {
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        captured: Arc<Mutex<Vec<u8>>>,
+        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+    impl std::io::Write for GatedDestination {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if let Some(entered) = self
+                .entered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = entered.send(());
+            }
+            let (lock, signal) = &*self.gate;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            // Bounded so a failed test cannot leak the background thread forever.
+            let (open, _spent) = signal
+                .wait_timeout_while(guard, Duration::from_secs(5), |open| !*open)
+                .unwrap_or_else(|e| e.into_inner());
+            if !*open {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            self.captured
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let destination = GatedDestination {
+        gate: gate.clone(),
+        captured: captured.clone(),
+        entered: Mutex::new(Some(entered_tx)),
+    };
+    let writer = super::non_blocking(destination, 2);
+    let mut guard = writer.make_writer();
+    let first = guard.write(b"first-event");
+    assert!(
+        matches!(first, Ok(11)),
+        "non-blocking write must succeed promptly"
+    );
+    // Ensure the background thread is stalled inside the destination before
+    // overflowing the bounded queue.
+    let entered = entered_rx.recv_timeout(Duration::from_secs(2));
+    assert!(
+        matches!(entered, Ok(())),
+        "log writer thread did not reach the stalled destination"
+    );
+    // Fill far beyond capacity: every write still returns promptly; overflow is
+    // dropped rather than blocking the caller.
+    for index in 0..16 {
+        let event = format!("overflow-{index}");
+        let expected = event.len();
+        let result = guard.write(event.as_bytes());
+        assert!(
+            matches!(result, Ok(n) if n == expected),
+            "lossy write must return promptly"
+        );
+    }
+    // Open the gate and wait for the first event to be drained through.
+    *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    gate.1.notify_all();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let done = captured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .windows(b"first-event".len())
+            .any(|window| window == b"first-event");
+        if done {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "first log event was not written after the stall cleared"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn invalid_endpoint_is_rejected_without_disclosure() {
     let mut config = ObservabilityConfig::default();
     config.tracing.endpoint = Some("https://user:private-value@localhost?private-value".into());

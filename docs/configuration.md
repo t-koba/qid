@@ -716,7 +716,7 @@ Validation rules:
 | `saml` | SAML IdP routes, metadata signing, assertion signing/encryption, SP registration, clock skew. SP signing certificates accept PEM or bare standard base64 DER; encryption certificates require a compact bare standard base64 DER value. |
 | `scim` | SCIM base path, cursor secret, callback host allowlist, [Bulk limits](#scim-bulk-limits), and optional [custom User schemas](#scim-custom-user-schemas). |
 | `fedcm` | FedCM route surface. The `enabled` switch decides whether a realm serves the FedCM routes and appears in the FedCM discovery documents; it is off unless the configuration sets it. |
-| `federation` | Inbound OIDC/SAML/social/Kerberos providers, claim mappings, per-provider `trusted_audiences`, optional per-provider `authorization_response_iss_parameter_supported` (default `false`), `transaction_ttl_seconds` (default 300, must be positive), and `provider_response_max_bytes` (default 1 MiB, range `1..=16777216`). |
+| `federation` | Inbound OIDC/SAML/social/Kerberos providers, claim mappings, per-provider `trusted_audiences`, optional per-provider `authorization_response_iss_parameter_supported` (default `false`), `transaction_ttl_seconds` (default 300, must be positive), and `provider_response_max_bytes` (default 1 MiB, any positive value). |
 | `directory` | LDAP, Active Directory, CSV HR pulls, and inbound HR webhook bindings; sync filters and attribute mapping apply only to pulls. |
 | `ciam` | Consent, progressive profile, identity proofing, privacy dashboard. |
 | `vc` | Dedicated issuer key reference and credential lifetime ceiling; the deployment serves qid-private VC routes plus OID4VCI `jwt_vc_json` for supported asymmetric issuer signers; `dc+sd-jwt` additionally requires a valid HTTPS `server.public_base_url`. |
@@ -1045,7 +1045,7 @@ configured separately under
 
 | Field | Default | Valid range | Meaning |
 | --- | --- | --- | --- |
-| `provider_response_max_bytes` | `1048576` (1 MiB) | `1..=16777216` (16 MiB) | Bound for token and UserInfo response bodies. |
+| `provider_response_max_bytes` | `1048576` (1 MiB) | positive `u64` | Bound for token and UserInfo response bodies; operator policy enforced exactly as configured while streaming. |
 
 An over-limit `Content-Length` is rejected before reading; chunked bodies are
 bounded while streaming. Oversize token bodies fail as `token_exchange_failed`

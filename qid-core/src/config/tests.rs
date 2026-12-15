@@ -4668,27 +4668,30 @@ fn federation_provider_response_max_bytes_defaults_and_rejects_invalid_values() 
         DEFAULT_FEDERATION_PROVIDER_RESPONSE_MAX_BYTES
     );
 
-    for invalid in [0, 16 * 1024 * 1024 + 1] {
+    let mut invalid = minimal_config();
+    invalid.realms[0]
+        .protocols
+        .federation
+        .provider_response_max_bytes = 0;
+    let message = invalid.validate().unwrap_err().message().to_string();
+    assert!(
+        message.contains("provider_response_max_bytes must be positive"),
+        "unexpected validation result: {message}"
+    );
+
+    // Any positive bound is operator policy: the streaming reader enforces
+    // exactly what is configured, so values above the old 16 MiB ceiling
+    // stay valid.
+    for valid in [16 * 1024 * 1024, 64 * 1024 * 1024, u64::MAX] {
         let mut config = minimal_config();
         config.realms[0]
             .protocols
             .federation
-            .provider_response_max_bytes = invalid;
-        let message = config.validate().unwrap_err().message().to_string();
-        assert!(
-            message.contains("provider_response_max_bytes must be 1..=16777216"),
-            "unexpected validation result: {message}"
-        );
+            .provider_response_max_bytes = valid;
+        config
+            .validate()
+            .expect("operator-selected provider response bounds stay valid");
     }
-
-    let mut boundary = minimal_config();
-    boundary.realms[0]
-        .protocols
-        .federation
-        .provider_response_max_bytes = 16 * 1024 * 1024;
-    boundary
-        .validate()
-        .expect("16 MiB provider responses stay valid");
 
     assert!(
         serde_json::from_value::<FederationProtocolConfig>(

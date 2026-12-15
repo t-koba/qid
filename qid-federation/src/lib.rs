@@ -113,21 +113,29 @@ pub fn sign_entity_statement(
         .map_err(|err| jwt_error("entity_statement_sign_failed", format!("{err}")))
 }
 
-/// Validate a signed trust chain, verifying every entity statement with the
-/// keys its superior bound in a signed statement.
+/// Validate a signed trust chain in the standard OpenID Federation chain
+/// shape: `chain[0]` is the leaf Entity Configuration (`iss == sub` ==
+/// subject, self-signed), `chain[i]` for `i >= 1` is a subordinate
+/// statement issued by a superior about the entity below (`sub` names the
+/// child, `iss` names the issuer), and the last statement is the
+/// trust-anchor Entity Configuration (`iss == sub` == anchor).
 ///
 /// Trust flows top-down from the configured [`TrustAnchor`]: the anchor's
 /// `jwks` is the explicit trust basis verifying the anchor's self-issued
-/// statement, and each verified superior statement's `jwks` claim carries
-/// the keys used to verify the statement issued by that subordinate. No
+/// statement, each subordinate statement is verified with the issuer keys
+/// bound in the next statement's `jwks` claim (which carries its subject's
+/// keys, equal to the issuer by the `iss == sub` link checked first), and
+/// the leaf Entity Configuration is verified with its own `jwks`. No
 /// caller-supplied issuer keys are consulted, so an unbound key can never
-/// substitute for a superior's binding.
+/// substitute for a bound one.
 ///
 /// Each token is first strict-decoded unverified (routing only, never
 /// trusted) and then verified under the same asymmetric-JWKS rules as
 /// inbound broker tokens: only RS256/RS384/RS512, ES256/ES384 and EdDSA
 /// are accepted, HMAC algorithms are rejected fail-closed, `kid` is
-/// required in the header and matched against the superior-bound JWKS, the
+/// required in the header and matched against the chain-bound JWKS (the next
+/// statement's `jwks` for subordinate statements, its own `jwks` for the leaf
+/// Entity Configuration), the
 /// JWKS must contain a `keys` array, and a `typ` header is rejected unless
 /// it is `entity-statement+jwt`. `jsonwebtoken`'s own `exp`/`aud`
 /// enforcement stays disabled because [`validate_trust_chain`] applies the
@@ -187,12 +195,16 @@ pub fn validate_signed_trust_chain(
         ));
     };
     // Verify top-down from the anchor: the loop invariant is that
-    // `verified` holds the verified parent chain in root-first order.
+    // `verified` holds the verified parent chain in root-first order. Each
+    // subordinate statement `Ti` is verified with the issuer keys bound in
+    // the next statement's `jwks` claim, which carries its subject's keys
+    // (equal to `Ti`'s issuer by the link checked first); the leaf Entity
+    // Configuration is verified with its own `jwks` (self-signed).
     let root_index = unverified.len() - 1;
     let mut verified = Vec::with_capacity(unverified.len());
     verified
         .push(verify_with_jwks(&signed_chain[root_index], anchor_jwks).map_err(wrap_signed_error)?);
-    for index in (0..root_index).rev() {
+    for index in (1..root_index).rev() {
         let parent = verified[verified.len() - 1].clone();
         let child = &unverified[index];
         if child.iss != parent.sub {
@@ -213,6 +225,26 @@ pub fn validate_signed_trust_chain(
         verified
             .push(verify_with_jwks(&signed_chain[index], parent_jwks).map_err(wrap_signed_error)?);
     }
+    let leaf_unverified = &unverified[0];
+    if root_index > 0 {
+        let parent = verified[verified.len() - 1].clone();
+        if leaf_unverified.iss != parent.sub {
+            return Err(error(
+                "broken_issuer_link",
+                "Entity statement issuer must match the next authority subject",
+            ));
+        }
+    }
+    let Some(leaf_jwks) = leaf_unverified.jwks.as_ref() else {
+        return Err(error(
+            "entity_statement_missing_jwks",
+            &format!(
+                "Leaf entity configuration for {:?} carries no JWKS to verify its self-issued statement",
+                leaf_unverified.sub
+            ),
+        ));
+    };
+    verified.push(verify_with_jwks(&signed_chain[0], leaf_jwks).map_err(wrap_signed_error)?);
     verified.reverse();
     // Structural checks first so existing structural codes win over mark
     // crypto failures; then every mark JWT is verified against the
@@ -442,7 +474,7 @@ fn decode_unverified(
     Ok((header.alg, header.typ, header.kid, statement))
 }
 
-/// Verify one token against a superior-bound JWKS.
+/// Verify one token against a chain-bound JWKS.
 ///
 /// Keeps the broker verification rules: a `typ` header is rejected unless
 /// it is `entity-statement+jwt`, HMAC algorithms are rejected fail-closed,
@@ -764,7 +796,11 @@ pub struct TrustChainValidation {
 
 const MAX_TRUST_CHAIN_DEPTH: usize = 5;
 
-/// Validate a decoded trust chain structurally (no signatures).
+/// Validate a decoded trust chain structurally (no signatures) in the standard
+/// OpenID Federation chain shape: `chain[0]` is the leaf Entity Configuration
+/// (`iss == sub` == subject), each following statement is a subordinate statement
+/// issued by a superior about the entity below, and the last statement is the
+/// trust-anchor Entity Configuration. Effective metadata comes from `chain[0]`.
 ///
 /// Trust marks are type checks only here: every required mark type must
 /// appear in `{mark.trust_mark_type}` on statements whose `sub` equals the
@@ -840,11 +876,21 @@ pub fn validate_trust_chain(
             ),
         ));
     }
+    // Standard chain shape: `chain[0]` is the leaf Entity Configuration
+    // (`iss == sub` == subject), each following statement is a subordinate
+    // statement issued by a superior about the entity below, and the last
+    // statement is the trust-anchor Entity Configuration.
     let leaf = &chain[0];
     if leaf.sub != subject {
         return Err(error(
             "subject_mismatch",
             "Leaf entity statement subject does not match requested subject",
+        ));
+    }
+    if leaf.iss != leaf.sub {
+        return Err(error(
+            "leaf_ec_not_self_issued",
+            "Leaf entity configuration must be self-issued",
         ));
     }
 
@@ -866,10 +912,19 @@ pub fn validate_trust_chain(
                 "Entity statement issuer must match the next authority subject",
             ));
         }
-        if !child.authority_hints.is_empty() && !child.authority_hints.contains(&parent.sub) {
+    }
+    // Authority hints are checked only on the leaf Entity Configuration:
+    // when non-empty they must name the superior that issued the statement
+    // about the leaf (`chain[1].iss`). Hints on Entity Configurations name
+    // the issuer's own superiors, while subordinate statements carried in a
+    // fetched chain name no authorities of their own, so per-pair hint
+    // checks on the other statements would reject valid chains.
+    if chain.len() > 1 {
+        let superior_iss = &chain[1].iss;
+        if !leaf.authority_hints.is_empty() && !leaf.authority_hints.contains(superior_iss) {
             return Err(error(
                 "missing_authority_hint",
-                "Authority hint does not name the next authority",
+                "Authority hint does not name the issuing superior",
             ));
         }
     }

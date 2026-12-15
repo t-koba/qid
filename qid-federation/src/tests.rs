@@ -13,9 +13,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use tower::ServiceExt;
 
-fn rp_statement() -> EntityStatement {
+/// Leaf Entity Configuration: self-issued (`iss == sub` == subject),
+/// carrying the leaf metadata, the leaf trust mark, and (for signed chains)
+/// the leaf JWKS. `authority_hints` names the superior that issues the
+/// subordinate statement about the leaf; only the leaf EC's hints are
+/// checked during validation.
+fn leaf_ec() -> EntityStatement {
     EntityStatement {
-        iss: "https://intermediate.example".to_string(),
+        iss: "https://rp.example".to_string(),
         sub: "https://rp.example".to_string(),
         iat: 100,
         exp: 1000,
@@ -39,20 +44,61 @@ fn rp_statement() -> EntityStatement {
     }
 }
 
-fn intermediate_statement() -> EntityStatement {
+/// Leaf Entity Configuration for a two-entity chain where the anchor
+/// directly issues the subordinate statement about the leaf.
+fn leaf_ec_under_anchor() -> EntityStatement {
+    let mut leaf = leaf_ec();
+    leaf.authority_hints = vec!["https://anchor.example".to_string()];
+    leaf
+}
+
+/// Subordinate statement the intermediate issues about the leaf: `sub`
+/// names the entity below (`Ti.sub == T(i-1).iss`) and `jwks` carries that
+/// subject's keys. Intermediate statements in fetched chains carry no
+/// authority hints, so none are set here.
+fn intermediate_statement_about_leaf() -> EntityStatement {
+    EntityStatement {
+        iss: "https://intermediate.example".to_string(),
+        sub: "https://rp.example".to_string(),
+        iat: 100,
+        exp: 1000,
+        jwks: None,
+        authority_hints: Vec::new(),
+        metadata: None,
+        trust_marks: Vec::new(),
+    }
+}
+
+/// Subordinate statement the anchor issues about the intermediate.
+fn anchor_statement_about_intermediate() -> EntityStatement {
     EntityStatement {
         iss: "https://anchor.example".to_string(),
         sub: "https://intermediate.example".to_string(),
         iat: 100,
         exp: 1000,
         jwks: None,
-        authority_hints: vec!["https://anchor.example".to_string()],
+        authority_hints: Vec::new(),
         metadata: None,
         trust_marks: Vec::new(),
     }
 }
 
-fn anchor_statement() -> EntityStatement {
+/// Subordinate statement the anchor issues directly about the leaf, for
+/// two-entity chains where the leaf sits directly under the anchor.
+fn anchor_statement_about_leaf() -> EntityStatement {
+    EntityStatement {
+        iss: "https://anchor.example".to_string(),
+        sub: "https://rp.example".to_string(),
+        iat: 100,
+        exp: 1000,
+        jwks: None,
+        authority_hints: Vec::new(),
+        metadata: None,
+        trust_marks: Vec::new(),
+    }
+}
+
+fn anchor_ec() -> EntityStatement {
     EntityStatement {
         iss: "https://anchor.example".to_string(),
         sub: "https://anchor.example".to_string(),
@@ -63,6 +109,28 @@ fn anchor_statement() -> EntityStatement {
         metadata: None,
         trust_marks: Vec::new(),
     }
+}
+
+/// Standard four-statement chain: leaf EC, the intermediate's statement
+/// about the leaf, the anchor's statement about the intermediate, and the
+/// anchor EC.
+fn full_chain() -> Vec<EntityStatement> {
+    vec![
+        leaf_ec(),
+        intermediate_statement_about_leaf(),
+        anchor_statement_about_intermediate(),
+        anchor_ec(),
+    ]
+}
+
+/// Standard three-statement chain with the leaf directly under the anchor:
+/// leaf EC, the anchor's statement about the leaf, and the anchor EC.
+fn direct_chain() -> Vec<EntityStatement> {
+    vec![
+        leaf_ec_under_anchor(),
+        anchor_statement_about_leaf(),
+        anchor_ec(),
+    ]
 }
 
 fn signed_statement() -> EntityStatement {
@@ -217,7 +285,7 @@ fn inbound_providers() -> Vec<InboundIdentityProvider> {
 
 #[test]
 fn trust_chain_validates_to_anchor_and_enables_client_trust() {
-    let chain = vec![rp_statement(), intermediate_statement(), anchor_statement()];
+    let chain = full_chain();
     let anchors = vec![TrustAnchor {
         entity_id: "https://anchor.example".to_string(),
         jwks: None,
@@ -248,7 +316,10 @@ fn trust_chain_validates_to_anchor_and_enables_client_trust() {
 
 #[test]
 fn trust_chain_rejects_broken_issuer_link() {
-    let mut chain = vec![rp_statement(), intermediate_statement(), anchor_statement()];
+    // In the standard shape the subordinate statement about the leaf must
+    // name the leaf (`T1.sub == T0.iss`); naming another entity breaks the
+    // `iss == sub` link with the leaf EC.
+    let mut chain = full_chain();
     chain[1].sub = "https://other.example".to_string();
     let anchors = vec![TrustAnchor {
         entity_id: "https://anchor.example".to_string(),
@@ -262,6 +333,96 @@ fn trust_chain_rejects_broken_issuer_link() {
     let err = validate_trust_chain("https://rp.example", &chain, &anchors, 200).unwrap_err();
 
     assert_eq!(federation_error_code(&err), "broken_issuer_link");
+}
+
+#[test]
+fn trust_chain_rejects_leaf_ec_not_self_issued() {
+    // The leaf must be a self-issued Entity Configuration (`iss == sub`):
+    // a leaf naming another issuer is rejected before any link is checked.
+    let mut leaf = leaf_ec();
+    leaf.iss = "https://anchor.example".to_string();
+    let chain = vec![
+        leaf,
+        intermediate_statement_about_leaf(),
+        anchor_statement_about_intermediate(),
+        anchor_ec(),
+    ];
+    let anchors = vec![TrustAnchor {
+        entity_id: "https://anchor.example".to_string(),
+        jwks: None,
+        required_trust_marks: Vec::new(),
+        trusted_trust_mark_issuers: Vec::new(),
+        trust_mark_issuer_keys: Vec::new(),
+        allowed_redirect_hosts: Vec::new(),
+    }];
+
+    let err = match validate_trust_chain("https://rp.example", &chain, &anchors, 200) {
+        Ok(_) => panic!("non-self-issued leaf EC must be rejected"),
+        Err(err) => err,
+    };
+    assert_eq!(federation_error_code(&err), "leaf_ec_not_self_issued");
+}
+
+#[test]
+fn trust_chain_checks_authority_hints_only_on_leaf_ec() {
+    // The leaf EC's hints must name the superior that issued the statement
+    // about the leaf (`T1.iss`); naming another superior is rejected.
+    let mut leaf = leaf_ec();
+    leaf.authority_hints = vec!["https://other.example".to_string()];
+    let chain = vec![
+        leaf,
+        intermediate_statement_about_leaf(),
+        anchor_statement_about_intermediate(),
+        anchor_ec(),
+    ];
+    let anchors = vec![TrustAnchor {
+        entity_id: "https://anchor.example".to_string(),
+        jwks: None,
+        required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
+        trusted_trust_mark_issuers: Vec::new(),
+        trust_mark_issuer_keys: Vec::new(),
+        allowed_redirect_hosts: vec!["rp.example".to_string()],
+    }];
+
+    let err = match validate_trust_chain("https://rp.example", &chain, &anchors, 200) {
+        Ok(_) => panic!("leaf hint naming another superior must be rejected"),
+        Err(err) => err,
+    };
+    assert_eq!(federation_error_code(&err), "missing_authority_hint");
+
+    // Hints on the other statements are ignored: subordinate statements
+    // carried in a fetched chain name no authorities of their own, so an
+    // unrelated hint there must not fail validation.
+    let mut chain = full_chain();
+    chain[1].authority_hints = vec!["https://other.example".to_string()];
+    chain[2].authority_hints = vec!["https://other.example".to_string()];
+    match validate_trust_chain("https://rp.example", &chain, &anchors, 200) {
+        Ok(_) => {}
+        Err(err) => panic!("non-leaf hints must be ignored: {err:?}"),
+    }
+}
+
+#[test]
+fn trust_chain_accepts_single_token_anchor_ec() {
+    // A single-token chain where the leaf is the trust-anchor EC itself
+    // validates: the leaf is trivially self-issued and there is no superior
+    // to name in authority hints.
+    let chain = vec![anchor_ec()];
+    let anchors = vec![TrustAnchor {
+        entity_id: "https://anchor.example".to_string(),
+        jwks: None,
+        required_trust_marks: Vec::new(),
+        trusted_trust_mark_issuers: Vec::new(),
+        trust_mark_issuer_keys: Vec::new(),
+        allowed_redirect_hosts: Vec::new(),
+    }];
+
+    let validation = match validate_trust_chain("https://anchor.example", &chain, &anchors, 200) {
+        Ok(validation) => validation,
+        Err(err) => panic!("single-token anchor EC chain must validate: {err:?}"),
+    };
+    assert_eq!(validation.trust_anchor, "https://anchor.example");
+    assert!(!validation.automatic_client_trust);
 }
 
 #[test]
@@ -367,7 +528,7 @@ fn metadata_policy_rejects_spoofed_loopback_redirect_uri() {
 
 #[test]
 fn trust_chain_applies_anchor_redirect_host_policy() {
-    let mut rp = rp_statement();
+    let mut rp = leaf_ec();
     let relying_party = rp
         .metadata
         .as_mut()
@@ -377,7 +538,12 @@ fn trust_chain_applies_anchor_redirect_host_policy() {
         .redirect_uris
         .push("https://evil.example/callback".to_string());
     relying_party.grant_types.push("implicit".to_string());
-    let chain = vec![rp, intermediate_statement(), anchor_statement()];
+    let chain = vec![
+        rp,
+        intermediate_statement_about_leaf(),
+        anchor_statement_about_intermediate(),
+        anchor_ec(),
+    ];
     let anchors = vec![TrustAnchor {
         entity_id: "https://anchor.example".to_string(),
         jwks: None,
@@ -391,14 +557,19 @@ fn trust_chain_applies_anchor_redirect_host_policy() {
 
     assert_eq!(federation_error_code(&err), "redirect_host_not_allowed");
 
-    let mut rp = rp_statement();
+    let mut rp = leaf_ec();
     let relying_party = rp
         .metadata
         .as_mut()
         .and_then(|metadata| metadata.openid_relying_party.as_mut())
         .unwrap();
     relying_party.grant_types.push("implicit".to_string());
-    let chain = vec![rp, intermediate_statement(), anchor_statement()];
+    let chain = vec![
+        rp,
+        intermediate_statement_about_leaf(),
+        anchor_statement_about_intermediate(),
+        anchor_ec(),
+    ];
     let validation = validate_trust_chain("https://rp.example", &chain, &anchors, 200).unwrap();
 
     assert_eq!(
@@ -456,17 +627,19 @@ fn signed_entity_statement_round_trips_with_bound_jwks_and_rejects_tampering() {
 fn signed_trust_chain_validates_and_rejects_tampered_statement() {
     let (signer, jwks) = es256_issuer("fed-chain-test");
     let now = util::now_seconds();
-    let mut rp = rp_statement();
-    let mut intermediate = intermediate_statement();
-    let mut anchor = anchor_statement();
-    for statement in [&mut rp, &mut intermediate, &mut anchor] {
+    // Standard direct chain: self-signed leaf EC, the anchor's subordinate
+    // statement about the leaf, and the self-signed anchor EC.
+    let mut leaf = leaf_ec_under_anchor();
+    let mut about_leaf = anchor_statement_about_leaf();
+    let mut anchor = anchor_ec();
+    for statement in [&mut leaf, &mut about_leaf, &mut anchor] {
         statement.iat = now;
         statement.exp = now + 3600;
         statement.jwks = Some(jwks.clone());
     }
     // The leaf mark is issued by the anchor, which is also the mark issuer
     // statement in this single-key chain; mint its JWT with the chain key.
-    rp.trust_marks[0].trust_mark = mint_trust_mark(
+    leaf.trust_marks[0].trust_mark = mint_trust_mark(
         &signer,
         "https://anchor.example",
         "https://rp.example",
@@ -474,7 +647,7 @@ fn signed_trust_chain_validates_and_rejects_tampered_statement() {
         now,
         Some(now + 3600),
     );
-    let chain = [rp, intermediate, anchor];
+    let chain = [leaf, about_leaf, anchor];
     let signed_chain = chain
         .iter()
         .map(|statement| sign_entity_statement(&signer, statement).unwrap())
@@ -493,6 +666,15 @@ fn signed_trust_chain_validates_and_rejects_tampered_statement() {
 
     assert_eq!(validation.subject, "https://rp.example");
     assert_eq!(validation.trust_anchor, "https://anchor.example");
+    // Effective metadata comes from the leaf Entity Configuration.
+    assert_eq!(
+        validation
+            .effective_openid_relying_party
+            .as_ref()
+            .unwrap()
+            .redirect_uris,
+        vec!["https://rp.example/callback"]
+    );
 
     let mut tampered_chain = signed_chain;
     let mut token_parts = tampered_chain[0].split('.').collect::<Vec<_>>();
@@ -508,28 +690,38 @@ fn signed_trust_chain_validates_and_rejects_tampered_statement() {
 
 #[test]
 fn signed_trust_chain_verifies_each_statement_with_bound_superior_jwks() {
-    let (_leaf_signer, leaf_jwks) = es256_issuer("leaf-key");
+    let (leaf_signer, leaf_jwks) = es256_issuer("leaf-key");
     let (intermediate_signer, intermediate_jwks) = es256_issuer("intermediate-key");
     let (anchor_signer, anchor_jwks) = es256_issuer("anchor-key");
     let (attacker_signer, attacker_jwks) = es256_issuer("attacker-key");
     let now = util::now_seconds();
-    let mut rp = rp_statement();
-    let mut intermediate = intermediate_statement();
-    let mut anchor = anchor_statement();
-    for statement in [&mut rp, &mut intermediate, &mut anchor] {
+    // Standard full chain: the self-signed leaf EC, the intermediate's
+    // subordinate statement about the leaf, the anchor's subordinate
+    // statement about the intermediate, and the self-signed anchor EC.
+    // Each statement carries its SUBJECT's keys: the leaf EC and the
+    // intermediate's statement about the leaf both embed the leaf keys, the
+    // anchor's statement about the intermediate embeds the intermediate
+    // keys, and the anchor EC embeds the anchor keys.
+    let mut leaf = leaf_ec();
+    let mut about_leaf = intermediate_statement_about_leaf();
+    let mut about_intermediate = anchor_statement_about_intermediate();
+    let mut anchor = anchor_ec();
+    for statement in [
+        &mut leaf,
+        &mut about_leaf,
+        &mut about_intermediate,
+        &mut anchor,
+    ] {
         statement.iat = now;
         statement.exp = now + 3600;
     }
-    // Each statement carries its SUBJECT's keys: the leaf embeds leaf keys
-    // (unused for verification within this chain), the intermediate
-    // statement embeds the intermediate keys, and the anchor self-statement
-    // embeds the anchor keys.
-    rp.jwks = Some(leaf_jwks);
-    intermediate.jwks = Some(intermediate_jwks.clone());
+    leaf.jwks = Some(leaf_jwks.clone());
+    about_leaf.jwks = Some(leaf_jwks);
+    about_intermediate.jwks = Some(intermediate_jwks.clone());
     anchor.jwks = Some(anchor_jwks.clone());
     // The leaf mark is issued by the anchor; mint its JWT with the anchor key
     // so it verifies against the anchor issuer statement's bound JWKS.
-    rp.trust_marks[0].trust_mark = mint_trust_mark(
+    leaf.trust_marks[0].trust_mark = mint_trust_mark(
         &anchor_signer,
         "https://anchor.example",
         "https://rp.example",
@@ -537,10 +729,12 @@ fn signed_trust_chain_verifies_each_statement_with_bound_superior_jwks() {
         now,
         Some(now + 3600),
     );
-    // Leaf is issued by the intermediate, both upper statements by the anchor.
+    // The leaf EC is self-signed; each subordinate statement is signed by
+    // its issuer (the superior about which the next statement speaks).
     let signed_chain = vec![
-        sign_entity_statement(&intermediate_signer, &rp).unwrap(),
-        sign_entity_statement(&anchor_signer, &intermediate).unwrap(),
+        sign_entity_statement(&leaf_signer, &leaf).unwrap(),
+        sign_entity_statement(&intermediate_signer, &about_leaf).unwrap(),
+        sign_entity_statement(&anchor_signer, &about_intermediate).unwrap(),
         sign_entity_statement(&anchor_signer, &anchor).unwrap(),
     ];
     let anchors = vec![TrustAnchor {
@@ -557,12 +751,15 @@ fn signed_trust_chain_verifies_each_statement_with_bound_superior_jwks() {
     assert_eq!(validation.trust_anchor, "https://anchor.example");
     assert!(validation.automatic_client_trust);
 
-    // A superior statement without a `jwks` binding leaves its subordinate
-    // unverifiable: no caller-supplied keys can fill the gap.
-    let mut unbound = intermediate.clone();
+    // A statement without a `jwks` binding leaves the statement below it
+    // unverifiable: the anchor's statement about the intermediate carries
+    // the intermediate keys that verify the intermediate's statement about
+    // the leaf, and no caller-supplied keys can fill the gap.
+    let mut unbound = about_intermediate.clone();
     unbound.jwks = None;
     let unbound_chain = vec![
-        sign_entity_statement(&intermediate_signer, &rp).unwrap(),
+        sign_entity_statement(&leaf_signer, &leaf).unwrap(),
+        sign_entity_statement(&intermediate_signer, &about_leaf).unwrap(),
         sign_entity_statement(&anchor_signer, &unbound).unwrap(),
         sign_entity_statement(&anchor_signer, &anchor).unwrap(),
     ];
@@ -570,13 +767,15 @@ fn signed_trust_chain_verifies_each_statement_with_bound_superior_jwks() {
         .unwrap_err();
     assert_eq!(federation_error_code(&err), "entity_statement_missing_jwks");
 
-    // An attacker re-signs the leaf with their own key while keeping
-    // `iss` as the intermediate. The attacker key is bound nowhere — there
-    // is no caller key input anymore — so verification fails closed even
-    // though the attacker key itself is well-formed.
+    // An attacker re-signs the intermediate's statement about the leaf with
+    // their own key while keeping `iss` as the intermediate. The attacker
+    // key is bound nowhere — there is no caller key input anymore — so
+    // verification fails closed even though the attacker key itself is
+    // well-formed.
     let attacker_chain = vec![
-        sign_entity_statement(&attacker_signer, &rp).unwrap(),
-        sign_entity_statement(&anchor_signer, &intermediate).unwrap(),
+        sign_entity_statement(&leaf_signer, &leaf).unwrap(),
+        sign_entity_statement(&attacker_signer, &about_leaf).unwrap(),
+        sign_entity_statement(&anchor_signer, &about_intermediate).unwrap(),
         sign_entity_statement(&anchor_signer, &anchor).unwrap(),
     ];
     let err = validate_signed_trust_chain("https://rp.example", &attacker_chain, &anchors, now)
@@ -586,11 +785,28 @@ fn signed_trust_chain_verifies_each_statement_with_bound_superior_jwks() {
         "signed_entity_statement_invalid"
     );
 
+    // A leaf EC signed by a foreign key fails the same way: the leaf is
+    // verified with its own `jwks`, so a signature from any other key is
+    // rejected.
+    let foreign_leaf_chain = vec![
+        sign_entity_statement(&attacker_signer, &leaf).unwrap(),
+        sign_entity_statement(&intermediate_signer, &about_leaf).unwrap(),
+        sign_entity_statement(&anchor_signer, &about_intermediate).unwrap(),
+        sign_entity_statement(&anchor_signer, &anchor).unwrap(),
+    ];
+    let err = validate_signed_trust_chain("https://rp.example", &foreign_leaf_chain, &anchors, now)
+        .unwrap_err();
+    assert_eq!(
+        federation_error_code(&err),
+        "signed_entity_statement_invalid"
+    );
+
     // A superior binding the WRONG keys for its subordinate fails the same way.
-    let mut wrong_binding = intermediate.clone();
+    let mut wrong_binding = about_intermediate.clone();
     wrong_binding.jwks = Some(attacker_jwks);
     let wrong_chain = vec![
-        sign_entity_statement(&intermediate_signer, &rp).unwrap(),
+        sign_entity_statement(&leaf_signer, &leaf).unwrap(),
+        sign_entity_statement(&intermediate_signer, &about_leaf).unwrap(),
         sign_entity_statement(&anchor_signer, &wrong_binding).unwrap(),
         sign_entity_statement(&anchor_signer, &anchor).unwrap(),
     ];
@@ -606,7 +822,7 @@ fn signed_trust_chain_verifies_each_statement_with_bound_superior_jwks() {
 fn signed_trust_chain_rejects_anchor_without_configured_jwks() {
     let (signer, jwks) = es256_issuer("fed-no-anchor-jwks");
     let now = util::now_seconds();
-    let mut anchor = anchor_statement();
+    let mut anchor = anchor_ec();
     anchor.iat = now;
     anchor.exp = now + 3600;
     anchor.jwks = Some(jwks);
@@ -628,7 +844,7 @@ fn signed_trust_chain_rejects_anchor_without_configured_jwks() {
 fn signed_trust_chain_rejects_hs256_entity_statements() {
     let signer = LocalSigner::from_secret("hs-key", b"federation-hs256-secret");
     let now = util::now_seconds();
-    let mut anchor = anchor_statement();
+    let mut anchor = anchor_ec();
     anchor.iat = now;
     anchor.exp = now + 3600;
     let token = sign_entity_statement(&signer, &anchor).unwrap();
@@ -660,9 +876,14 @@ fn trust_chain_structural_path_checks_mark_types_and_issuer_membership() {
     // `trust_mark` string establishes no issuer and fails closed, while
     // a decodable mark naming a trusted issuer passes without any
     // signature check (that is exclusive to the signed path).
-    let mut rp = rp_statement();
+    let mut rp = leaf_ec();
     rp.trust_marks[0].trust_mark = "not-a-jwt".to_string();
-    let chain = vec![rp, intermediate_statement(), anchor_statement()];
+    let chain = vec![
+        rp,
+        intermediate_statement_about_leaf(),
+        anchor_statement_about_intermediate(),
+        anchor_ec(),
+    ];
     let anchors = vec![TrustAnchor {
         entity_id: "https://anchor.example".to_string(),
         jwks: None,
@@ -675,7 +896,7 @@ fn trust_chain_structural_path_checks_mark_types_and_issuer_membership() {
     let err = validate_trust_chain("https://rp.example", &chain, &anchors, 200).unwrap_err();
     assert_eq!(federation_error_code(&err), "untrusted_trust_mark_issuer");
 
-    let chain = vec![rp_statement(), intermediate_statement(), anchor_statement()];
+    let chain = full_chain();
     let validation = validate_trust_chain("https://rp.example", &chain, &anchors, 200).unwrap();
     assert!(
         validation
@@ -684,7 +905,7 @@ fn trust_chain_structural_path_checks_mark_types_and_issuer_membership() {
     );
 
     let mut untrusted = chain.clone();
-    let mut attacker_mark = rp_statement();
+    let mut attacker_mark = leaf_ec();
     attacker_mark.trust_marks[0].trust_mark = mint_trust_mark(
         &es256_issuer("structural-attacker").0,
         "https://attacker.example",
@@ -705,17 +926,22 @@ fn trust_chain_structural_path_checks_mark_types_and_issuer_membership() {
 
 #[test]
 fn required_trust_mark_on_superior_does_not_satisfy_subject_gate() {
-    // Two-entity chain (leaf directly under the anchor): the required mark
-    // type appears only on the superior statement, so the subject gate must
-    // reject with `missing_required_trust_mark`.
-    let mut leaf = rp_statement();
-    leaf.iss = "https://anchor.example".to_string();
-    leaf.authority_hints = vec!["https://anchor.example".to_string()];
+    // Full chain where the required mark type appears only on the anchor's
+    // statement about the intermediate (`T2.sub` is the superior, not the
+    // subject), so the subject gate must reject with
+    // `missing_required_trust_mark`. A mark on `T1` (whose `sub` is the
+    // leaf) would satisfy the gate because it is still about the subject.
+    let mut leaf = leaf_ec();
     let superior_marks = leaf.trust_marks.clone();
     leaf.trust_marks = Vec::new();
-    let mut anchor = anchor_statement();
-    anchor.trust_marks = superior_marks;
-    let chain = vec![leaf, anchor];
+    let mut about_intermediate = anchor_statement_about_intermediate();
+    about_intermediate.trust_marks = superior_marks;
+    let chain = vec![
+        leaf,
+        intermediate_statement_about_leaf(),
+        about_intermediate,
+        anchor_ec(),
+    ];
     let anchors = vec![TrustAnchor {
         entity_id: "https://anchor.example".to_string(),
         jwks: None,
@@ -739,12 +965,9 @@ fn required_trust_mark_on_superior_does_not_satisfy_subject_gate() {
 
 #[test]
 fn required_trust_mark_on_subject_leaf_satisfies_gate() {
-    // Same two-entity chain with the mark on the leaf (`sub` == subject):
+    // Same two-entity chain with the mark on the leaf EC (`sub` == subject):
     // the gate passes and validation succeeds.
-    let mut leaf = rp_statement();
-    leaf.iss = "https://anchor.example".to_string();
-    leaf.authority_hints = vec!["https://anchor.example".to_string()];
-    let chain = vec![leaf, anchor_statement()];
+    let chain = direct_chain();
     let anchors = vec![TrustAnchor {
         entity_id: "https://anchor.example".to_string(),
         jwks: None,
@@ -770,27 +993,33 @@ fn required_trust_mark_on_subject_leaf_satisfies_gate() {
     );
 }
 
-/// Build a three-statement chain whose leaf carries the given trust-mark
-/// JWT, signing every statement with `statement_signer`. Each statement
-/// embeds its subject JWKS so superior bindings verify top-down. The outer
-/// mark always names the verified type; tests that need a type mismatch
-/// rewrite the outer `trust_mark_type` after minting the JWT.
+/// Build a four-statement standard chain whose leaf EC carries the given
+/// trust-mark JWT, signing every statement with `statement_signer`. Each
+/// statement embeds its subject JWKS so superior bindings verify top-down.
+/// The outer mark always names the verified type; tests that need a type
+/// mismatch rewrite the outer `trust_mark_type` after minting the JWT.
 fn signed_chain_with_leaf_mark(
     statement_signer: &LocalSigner,
     statement_jwks: &serde_json::Value,
     mark_jwt: String,
     now: u64,
 ) -> Vec<String> {
-    let mut rp = rp_statement();
-    let mut intermediate = intermediate_statement();
-    let mut anchor = anchor_statement();
-    for statement in [&mut rp, &mut intermediate, &mut anchor] {
+    let mut leaf = leaf_ec();
+    let mut about_leaf = intermediate_statement_about_leaf();
+    let mut about_intermediate = anchor_statement_about_intermediate();
+    let mut anchor = anchor_ec();
+    for statement in [
+        &mut leaf,
+        &mut about_leaf,
+        &mut about_intermediate,
+        &mut anchor,
+    ] {
         statement.iat = now;
         statement.exp = now + 3600;
         statement.jwks = Some(statement_jwks.clone());
     }
-    rp.trust_marks[0].trust_mark = mark_jwt;
-    [rp, intermediate, anchor]
+    leaf.trust_marks[0].trust_mark = mark_jwt;
+    [leaf, about_leaf, about_intermediate, anchor]
         .iter()
         .map(|statement| sign_entity_statement(statement_signer, statement).unwrap())
         .collect()
@@ -804,16 +1033,22 @@ fn signed_chain_with_outer_mark(
     outer_mark: TrustMark,
     now: u64,
 ) -> Vec<String> {
-    let mut rp = rp_statement();
-    let mut intermediate = intermediate_statement();
-    let mut anchor = anchor_statement();
-    for statement in [&mut rp, &mut intermediate, &mut anchor] {
+    let mut leaf = leaf_ec();
+    let mut about_leaf = intermediate_statement_about_leaf();
+    let mut about_intermediate = anchor_statement_about_intermediate();
+    let mut anchor = anchor_ec();
+    for statement in [
+        &mut leaf,
+        &mut about_leaf,
+        &mut about_intermediate,
+        &mut anchor,
+    ] {
         statement.iat = now;
         statement.exp = now + 3600;
         statement.jwks = Some(statement_jwks.clone());
     }
-    rp.trust_marks[0] = outer_mark;
-    [rp, intermediate, anchor]
+    leaf.trust_marks[0] = outer_mark;
+    [leaf, about_leaf, about_intermediate, anchor]
         .iter()
         .map(|statement| sign_entity_statement(statement_signer, statement).unwrap())
         .collect()
@@ -1110,16 +1345,22 @@ fn signed_trust_chain_rejects_mark_issuer_missing_from_chain() {
         now,
         Some(now + 3600),
     );
-    let mut rp = rp_statement();
-    let mut intermediate = intermediate_statement();
-    let mut anchor = anchor_statement();
-    for statement in [&mut rp, &mut intermediate, &mut anchor] {
+    let mut leaf = leaf_ec();
+    let mut about_leaf = intermediate_statement_about_leaf();
+    let mut about_intermediate = anchor_statement_about_intermediate();
+    let mut anchor = anchor_ec();
+    for statement in [
+        &mut leaf,
+        &mut about_leaf,
+        &mut about_intermediate,
+        &mut anchor,
+    ] {
         statement.iat = now;
         statement.exp = now + 3600;
         statement.jwks = Some(jwks.clone());
     }
-    rp.trust_marks[0].trust_mark = mark;
-    let signed_chain = [rp, intermediate, anchor]
+    leaf.trust_marks[0].trust_mark = mark;
+    let signed_chain = [leaf, about_leaf, about_intermediate, anchor]
         .iter()
         .map(|statement| sign_entity_statement(&signer, statement).unwrap())
         .collect::<Vec<_>>();
@@ -1156,16 +1397,22 @@ fn signed_trust_chain_accepts_external_mark_issuer_with_anchor_configured_keys()
         now,
         Some(now + 3600),
     );
-    let mut rp = rp_statement();
-    let mut intermediate = intermediate_statement();
-    let mut anchor_stmt = anchor_statement();
-    for statement in [&mut rp, &mut intermediate, &mut anchor_stmt] {
+    let mut leaf = leaf_ec();
+    let mut about_leaf = intermediate_statement_about_leaf();
+    let mut about_intermediate = anchor_statement_about_intermediate();
+    let mut anchor_stmt = anchor_ec();
+    for statement in [
+        &mut leaf,
+        &mut about_leaf,
+        &mut about_intermediate,
+        &mut anchor_stmt,
+    ] {
         statement.iat = now;
         statement.exp = now + 3600;
         statement.jwks = Some(jwks.clone());
     }
-    rp.trust_marks[0].trust_mark = mark;
-    let signed_chain = [rp, intermediate, anchor_stmt]
+    leaf.trust_marks[0].trust_mark = mark;
+    let signed_chain = [leaf, about_leaf, about_intermediate, anchor_stmt]
         .iter()
         .map(|statement| sign_entity_statement(&signer, statement).unwrap())
         .collect::<Vec<_>>();
@@ -1206,16 +1453,22 @@ fn signed_trust_chain_rejects_external_mark_issuer_without_anchor_trust() {
         now,
         Some(now + 3600),
     );
-    let mut rp = rp_statement();
-    let mut intermediate = intermediate_statement();
-    let mut anchor_stmt = anchor_statement();
-    for statement in [&mut rp, &mut intermediate, &mut anchor_stmt] {
+    let mut leaf = leaf_ec();
+    let mut about_leaf = intermediate_statement_about_leaf();
+    let mut about_intermediate = anchor_statement_about_intermediate();
+    let mut anchor_stmt = anchor_ec();
+    for statement in [
+        &mut leaf,
+        &mut about_leaf,
+        &mut about_intermediate,
+        &mut anchor_stmt,
+    ] {
         statement.iat = now;
         statement.exp = now + 3600;
         statement.jwks = Some(jwks.clone());
     }
-    rp.trust_marks[0].trust_mark = mark;
-    let signed_chain = [rp, intermediate, anchor_stmt]
+    leaf.trust_marks[0].trust_mark = mark;
+    let signed_chain = [leaf, about_leaf, about_intermediate, anchor_stmt]
         .iter()
         .map(|statement| sign_entity_statement(&signer, statement).unwrap())
         .collect::<Vec<_>>();
@@ -1593,21 +1846,23 @@ fn signed_trust_chain_validation_request_body(now: u64) -> serde_json::Value {
     // One test key signs every statement here; every statement embeds that
     // key's JWKS as its subject keys and the anchor config binds the same JWKS.
     let (signer, jwks) = es256_issuer("fed-validation-route");
-    let mut rp = rp_statement();
-    rp.iat = now - 10;
-    rp.exp = now + 1000;
-    rp.jwks = Some(jwks.clone());
-    let mut intermediate = intermediate_statement();
-    intermediate.iat = now - 10;
-    intermediate.exp = now + 1000;
-    intermediate.jwks = Some(jwks.clone());
-    let mut anchor = anchor_statement();
-    anchor.iat = now - 10;
-    anchor.exp = now + 1000;
-    anchor.jwks = Some(jwks.clone());
+    let mut leaf = leaf_ec();
+    let mut about_leaf = intermediate_statement_about_leaf();
+    let mut about_intermediate = anchor_statement_about_intermediate();
+    let mut anchor = anchor_ec();
+    for statement in [
+        &mut leaf,
+        &mut about_leaf,
+        &mut about_intermediate,
+        &mut anchor,
+    ] {
+        statement.iat = now - 10;
+        statement.exp = now + 1000;
+        statement.jwks = Some(jwks.clone());
+    }
     // The leaf mark is issued by the anchor; mint its JWT with the chain key
     // so the route fixture passes signed trust-mark verification.
-    rp.trust_marks[0].trust_mark = mint_trust_mark(
+    leaf.trust_marks[0].trust_mark = mint_trust_mark(
         &signer,
         "https://anchor.example",
         "https://rp.example",
@@ -1615,7 +1870,7 @@ fn signed_trust_chain_validation_request_body(now: u64) -> serde_json::Value {
         now - 10,
         Some(now + 1000),
     );
-    let signed_chain = vec![rp, intermediate, anchor]
+    let signed_chain = vec![leaf, about_leaf, about_intermediate, anchor]
         .into_iter()
         .map(|statement| sign_entity_statement(&signer, &statement).unwrap())
         .collect::<Vec<_>>();

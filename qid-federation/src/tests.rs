@@ -2789,7 +2789,8 @@ fn inbound_kerberos_provider_conversion_carries_keytab_reference() {
             "kerberos_spnego": {
                 "realm": "CORP.EXAMPLE",
                 "service_principal": "HTTP/id.example.com@CORP.EXAMPLE",
-                "keytab_path": "/etc/qid/corp.keytab"
+                "keytab_path": "/etc/qid/corp.keytab",
+                "keytab_max_bytes": 2097152
             }
         }))
         .expect("kerberos provider config must deserialize");
@@ -2807,6 +2808,7 @@ fn inbound_kerberos_provider_conversion_carries_keytab_reference() {
         "HTTP/id.example.com@CORP.EXAMPLE"
     );
     assert_eq!(kerberos.keytab_path, "/etc/qid/corp.keytab");
+    assert_eq!(kerberos.keytab_max_bytes, 2_097_152);
 }
 
 #[test]

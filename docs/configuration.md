@@ -1085,6 +1085,13 @@ kerberos_spnego` (or the `kerberos` alias). It requires an `issuer` and a
 material is not accepted. Configuration loading rejects a provider missing
 this block or any required field.
 
+Each provider can set these limits in `kerberos_spnego`:
+
+| Field | Default | Values | Purpose |
+| --- | --- | --- | --- |
+| `keytab_max_bytes` | `1048576` (1 MiB) | positive `u64` | Bounds keytab file reads and parsing. The reader probes one extra byte to detect oversized files. |
+| `negotiate_token_max_bytes` | `1048576` (1 MiB) | positive `u64` | Bounds the decoded SPNEGO token and determines the encoded size check before base64 decoding. |
+
 Clients authenticate by sending `POST /federation/:realm/spnego/negotiate`
 with `Authorization: Negotiate <base64>` (standard base64, padded or
 unpadded). An optional `idp` query parameter selects the provider by id;

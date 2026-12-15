@@ -2582,14 +2582,31 @@ impl Default for FederationProtocolConfig {
     }
 }
 
+pub const DEFAULT_KERBEROS_KEYTAB_MAX_BYTES: u64 = 1_048_576;
+pub const DEFAULT_KERBEROS_NEGOTIATE_TOKEN_MAX_BYTES: u64 = 1_048_576;
+
+fn default_kerberos_keytab_max_bytes() -> u64 {
+    DEFAULT_KERBEROS_KEYTAB_MAX_BYTES
+}
+
+fn default_kerberos_negotiate_token_max_bytes() -> u64 {
+    DEFAULT_KERBEROS_NEGOTIATE_TOKEN_MAX_BYTES
+}
+
 /// Kerberos/SPNEGO inbound provider settings. Key material is referenced by a
 /// keytab file path only; inline keys are deliberately not accepted.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct KerberosSpnegoConfig {
     pub realm: String,
     pub service_principal: String,
     pub keytab_path: String,
+    /// Maximum keytab file size in bytes.
+    #[serde(default = "default_kerberos_keytab_max_bytes")]
+    pub keytab_max_bytes: u64,
+    /// Maximum decoded HTTP Negotiate token size in bytes.
+    #[serde(default = "default_kerberos_negotiate_token_max_bytes")]
+    pub negotiate_token_max_bytes: u64,
 }
 
 /// Configures an inbound identity provider (OIDC, SAML, Social, etc).

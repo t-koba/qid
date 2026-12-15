@@ -112,8 +112,8 @@ impl Deref for KerberosKeytab {
 
 impl KerberosKeytab {
     /// Load service keys through the strict parser, with path-free errors.
-    pub fn load(path: &Path) -> Result<Self, KerberosAcceptError> {
-        let parsed = load_keytab(path).map_err(|error| match error {
+    pub fn load(path: &Path, max_bytes: u64) -> Result<Self, KerberosAcceptError> {
+        let parsed = load_keytab(path, max_bytes).map_err(|error| match error {
             KeytabError::Unavailable => KerberosAcceptError::KeytabUnavailable,
             _ => KerberosAcceptError::KeytabMalformed,
         })?;
@@ -230,12 +230,13 @@ pub fn accept_with_options(
 /// independent of HTTP: callers decide how to deliver the mutual-auth reply.
 pub fn accept_negotiate_token(
     keytab_path: &Path,
+    keytab_max_bytes: u64,
     expected_service_principal: &str,
     expected_realm: &str,
     replay_cache: Arc<dyn SharedCache>,
     token: &[u8],
 ) -> Result<AcceptedNegotiate, KerberosAcceptError> {
-    let keytab = KerberosKeytab::load(keytab_path)?;
+    let keytab = KerberosKeytab::load(keytab_path, keytab_max_bytes)?;
     let options = build_accept_options(replay_cache);
     accept_with_options(
         &keytab,
@@ -320,11 +321,12 @@ mod tests {
     #[test]
     fn empty_and_garbage_tokens_are_rejected() {
         let keytab = KeytabFile::new();
-        let empty = accept_negotiate_token(keytab.path(), SERVICE, REALM, cache(), &[]);
+        let empty = accept_negotiate_token(keytab.path(), 4096, SERVICE, REALM, cache(), &[]);
         assert_eq!(empty.err(), Some(KerberosAcceptError::TokenDecode));
 
         let garbage = accept_negotiate_token(
             keytab.path(),
+            4096,
             SERVICE,
             REALM,
             cache(),
@@ -334,7 +336,7 @@ mod tests {
 
         // The layered API used by the MIT fixture rejects through the very
         // same sequence without loading a keytab from a path again.
-        let owner = KerberosKeytab::load(keytab.path()).expect("load synthetic keytab");
+        let owner = KerberosKeytab::load(keytab.path(), u64::MAX).expect("load synthetic keytab");
         let direct =
             accept_with_options(&owner, SERVICE, REALM, build_accept_options(cache()), &[]);
         assert_eq!(direct.err(), Some(KerberosAcceptError::TokenDecode));
@@ -353,7 +355,7 @@ mod tests {
         let keytab = KeytabFile::new();
         // The owner has neither Debug nor Clone; only the opaque accepted
         // value below can be formatted, and it holds no key material.
-        let _owner = KerberosKeytab::load(keytab.path()).expect("load synthetic keytab");
+        let _owner = KerberosKeytab::load(keytab.path(), u64::MAX).expect("load synthetic keytab");
         // Key-shaped reply bytes prove that even a token-looking value is
         // never printed by the accepted value's Debug implementation.
         let accepted = AcceptedNegotiate {
@@ -379,7 +381,7 @@ mod tests {
             "qid-kerberos-acceptor-missing-{}",
             ulid::Ulid::new()
         ));
-        let error = accept_negotiate_token(&missing, SERVICE, REALM, cache(), b"token")
+        let error = accept_negotiate_token(&missing, 4096, SERVICE, REALM, cache(), b"token")
             .err()
             .unwrap_or_else(|| panic!("missing keytab must be rejected"));
         assert_eq!(error, KerberosAcceptError::KeytabUnavailable);
@@ -393,6 +395,7 @@ mod tests {
         let keytab = KeytabFile::new();
         let error = accept_negotiate_token(
             keytab.path(),
+            4096,
             SERVICE,
             REALM,
             cache(),

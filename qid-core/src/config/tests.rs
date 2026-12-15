@@ -6057,11 +6057,24 @@ fn config_with_kerberos_provider(kind: &str, kerberos: Option<KerberosSpnegoConf
 }
 
 fn kerberos_spnego_config() -> KerberosSpnegoConfig {
-    KerberosSpnegoConfig {
-        realm: "CORP.EXAMPLE".to_string(),
-        service_principal: "HTTP/id.example.com@CORP.EXAMPLE".to_string(),
-        keytab_path: "/etc/qid/corp.keytab".to_string(),
-    }
+    serde_json::from_value(serde_json::json!({
+        "realm": "CORP.EXAMPLE",
+        "service_principal": "HTTP/id.example.com@CORP.EXAMPLE",
+        "keytab_path": "/etc/qid/corp.keytab"
+    }))
+    .unwrap()
+}
+
+#[test]
+fn kerberos_byte_limits_accept_any_positive_value() {
+    let mut settings = kerberos_spnego_config();
+    assert_eq!(settings.keytab_max_bytes, 1_048_576);
+    assert_eq!(settings.negotiate_token_max_bytes, 1_048_576);
+    settings.keytab_max_bytes = u64::MAX;
+    settings.negotiate_token_max_bytes = u64::MAX;
+    config_with_kerberos_provider("kerberos", Some(settings))
+        .validate()
+        .unwrap();
 }
 
 #[test]
@@ -6139,6 +6152,20 @@ fn inbound_kerberos_provider_rejects_missing_or_blank_settings_at_config_load() 
                 ..kerberos_spnego_config()
             }),
             "requires a non-empty keytab_path",
+        ),
+        (
+            Some(KerberosSpnegoConfig {
+                keytab_max_bytes: 0,
+                ..kerberos_spnego_config()
+            }),
+            "keytab_max_bytes must be positive",
+        ),
+        (
+            Some(KerberosSpnegoConfig {
+                negotiate_token_max_bytes: 0,
+                ..kerberos_spnego_config()
+            }),
+            "negotiate_token_max_bytes must be positive",
         ),
     ];
     for (kerberos, expected) in cases {

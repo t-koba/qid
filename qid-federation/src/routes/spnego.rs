@@ -29,9 +29,6 @@ use super::{
     plan_broker_login, providers_from_config,
 };
 
-/// HTTP token size budget for the fixture; not a Kerberos protocol limit.
-const MAX_NEGOTIATE_TOKEN_BYTES: usize = 1024 * 1024;
-
 /// Accept both padded and unpadded standard base64 Negotiate tokens.
 static NEGOTIATE_BASE64: GeneralPurpose = GeneralPurpose::new(
     &STANDARD,
@@ -71,7 +68,7 @@ fn with_mutual_reply(mut response: Response, reply: Option<Vec<u8>>) -> Response
     response
 }
 
-fn negotiate_token(headers: &HeaderMap) -> Result<Vec<u8>, &'static str> {
+fn negotiate_token(headers: &HeaderMap, max_bytes: u64) -> Result<Vec<u8>, &'static str> {
     let mut values = headers.get_all(AUTHORIZATION).iter();
     let Some(value) = values.next() else {
         return Err("negotiate_required");
@@ -90,13 +87,13 @@ fn negotiate_token(headers: &HeaderMap) -> Result<Vec<u8>, &'static str> {
     }
     // Bound the input before decoding so a large header cannot allocate a
     // proportionally large token.
-    if encoded.len() > MAX_NEGOTIATE_TOKEN_BYTES * 4 / 3 + 4 {
+    if encoded.len() as u128 > u128::from(max_bytes) * 4 / 3 + 4 {
         return Err("invalid_token");
     }
     let token = NEGOTIATE_BASE64
         .decode(encoded.as_bytes())
         .map_err(|_| "invalid_token")?;
-    if token.is_empty() || token.len() > MAX_NEGOTIATE_TOKEN_BYTES {
+    if token.is_empty() || token.len() as u64 > max_bytes {
         return Err("invalid_token");
     }
     Ok(token)
@@ -138,7 +135,7 @@ pub async fn spnego_negotiate<R: Repository>(
         return error_response(StatusCode::BAD_REQUEST, "kerberos_not_configured");
     };
 
-    let token = match negotiate_token(&headers) {
+    let token = match negotiate_token(&headers, kerberos.negotiate_token_max_bytes) {
         Ok(token) => token,
         Err(error) => return reject(error),
     };
@@ -146,6 +143,7 @@ pub async fn spnego_negotiate<R: Repository>(
     // client realm; its errors never leave this module.
     let accepted = match accept_negotiate_token(
         FsPath::new(&kerberos.keytab_path),
+        kerberos.keytab_max_bytes,
         &kerberos.service_principal,
         &kerberos.realm,
         Arc::clone(&state.shared_cache),
@@ -384,7 +382,8 @@ mod tests {
             "negotiate_required"
         );
 
-        let oversized = "A".repeat(MAX_NEGOTIATE_TOKEN_BYTES * 4 / 3 + 5);
+        let size = qid_core::config::DEFAULT_KERBEROS_NEGOTIATE_TOKEN_MAX_BYTES + 1;
+        let oversized = NEGOTIATE_BASE64.encode(vec![0; size as usize]);
         let (status, headers, body) = post(
             &app,
             "/federation/test/spnego/negotiate",
@@ -394,6 +393,18 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(headers[WWW_AUTHENTICATE], "Negotiate");
         assert_eq!(error(&body), "invalid_token");
+
+        let mut providers = kerberos_providers("/nonexistent/absent.keytab");
+        providers[0]["kerberos_spnego"]["negotiate_token_max_bytes"] = size.into();
+        let (app, _dir) = test_app(true, providers).await;
+        let (_, _, body) = post(
+            &app,
+            "/federation/test/spnego/negotiate",
+            Some(&format!("Negotiate {oversized}")),
+        )
+        .await;
+        // The token now reaches the acceptor, which has no keytab.
+        assert_eq!(error(&body), "ticket_rejected");
     }
 
     #[tokio::test]

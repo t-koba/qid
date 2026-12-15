@@ -2166,6 +2166,22 @@ impl RealmConfig {
                         ),
                     });
                 }
+                for (field, limit) in [
+                    ("keytab_max_bytes", kerberos.keytab_max_bytes),
+                    (
+                        "negotiate_token_max_bytes",
+                        kerberos.negotiate_token_max_bytes,
+                    ),
+                ] {
+                    if limit == 0 {
+                        return Err(QidError::Config {
+                            message: format!(
+                                "realm {} inbound Kerberos provider {} {field} must be positive",
+                                self.id, provider.id
+                            ),
+                        });
+                    }
+                }
             }
             if provider.kind.eq_ignore_ascii_case("saml") {
                 for certificate in &provider.saml_signing_certificates {

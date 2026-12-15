@@ -14,9 +14,6 @@ use std::{
 
 use zeroize::Zeroizing;
 
-/// Defensive bound on keytab input; it is not a Kerberos protocol limit.
-pub const MAX_KEYTAB_BYTES: usize = 1024 * 1024;
-
 /// Kerberos encryption types accepted by this strict keytab parser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeytabEnctype {
@@ -142,8 +139,8 @@ impl fmt::Display for KeytabError {
 impl std::error::Error for KeytabError {}
 
 /// Parse a version 2 keytab from memory with strict, bounded validation.
-pub fn parse_keytab(input: &[u8]) -> Result<StrictKeytab, KeytabError> {
-    if input.len() > MAX_KEYTAB_BYTES {
+pub fn parse_keytab(input: &[u8], max_bytes: u64) -> Result<StrictKeytab, KeytabError> {
+    if input.len() as u64 > max_bytes {
         return Err(KeytabError::TooLarge);
     }
     if input.len() < 2 || input[0] != 0x05 || input[1] != 0x02 {
@@ -176,14 +173,14 @@ pub fn parse_keytab(input: &[u8]) -> Result<StrictKeytab, KeytabError> {
 }
 
 /// Read and parse a keytab file without exposing its path in any error.
-pub fn load_keytab(path: &Path) -> Result<StrictKeytab, KeytabError> {
+pub fn load_keytab(path: &Path, max_bytes: u64) -> Result<StrictKeytab, KeytabError> {
     let file = File::open(path).map_err(|_| KeytabError::Unavailable)?;
     let mut bytes = Zeroizing::new(Vec::new());
-    let mut limited: Take<File> = file.take((MAX_KEYTAB_BYTES as u64) + 1);
+    let mut limited: Take<File> = file.take(max_bytes.saturating_add(1));
     limited
         .read_to_end(&mut bytes)
         .map_err(|_| KeytabError::Unavailable)?;
-    parse_keytab(&bytes)
+    parse_keytab(&bytes, max_bytes)
 }
 
 fn parse_entry(input: &[u8]) -> Result<KeytabServiceKey, KeytabError> {
@@ -300,11 +297,12 @@ impl<'a> Cursor<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_KEYTAB_BYTES, parse_keytab};
+    use super::{KeytabError, parse_keytab};
     use krb5::{
         Keytab,
         acceptor::{EncType, ServiceKey},
     };
+    use qid_core::config::DEFAULT_KERBEROS_KEYTAB_MAX_BYTES;
 
     const TEST_KEY: [u8; 16] = [0x5a; 16];
 
@@ -345,7 +343,8 @@ mod tests {
     #[test]
     fn parses_valid_entries_and_skips_a_bounded_hole() {
         let valid = valid_keytab();
-        let parsed = parse_keytab(&valid).unwrap_or_else(|_| panic!("valid fixture rejected"));
+        let parsed = parse_keytab(&valid, DEFAULT_KERBEROS_KEYTAB_MAX_BYTES)
+            .unwrap_or_else(|_| panic!("valid fixture rejected"));
         assert_eq!(parsed.keys().len(), 1);
         let key = &parsed.keys()[0];
         assert_eq!(key.principal, "HTTP/acceptor.qid.test");
@@ -356,7 +355,8 @@ mod tests {
 
         let mut with_hole = vec![0x05, 0x02, 0xff, 0xff, 0xff, 0xff, 0xaa];
         with_hole.extend_from_slice(&valid[2..]);
-        let parsed = parse_keytab(&with_hole).unwrap_or_else(|_| panic!("valid hole rejected"));
+        let parsed = parse_keytab(&with_hole, DEFAULT_KERBEROS_KEYTAB_MAX_BYTES)
+            .unwrap_or_else(|_| panic!("valid hole rejected"));
         assert_eq!(parsed.keys().len(), 1);
     }
 
@@ -365,58 +365,70 @@ mod tests {
         let valid = valid_keytab();
         for end in 0..valid.len() {
             assert!(
-                parse_keytab(&valid[..end]).is_err(),
+                parse_keytab(&valid[..end], DEFAULT_KERBEROS_KEYTAB_MAX_BYTES).is_err(),
                 "accepted truncated length {end}"
             );
         }
 
         let mut min_hole = vec![0x05, 0x02];
         min_hole.extend_from_slice(&i32::MIN.to_be_bytes());
-        assert!(parse_keytab(&min_hole).is_err());
+        assert!(parse_keytab(&min_hole, DEFAULT_KERBEROS_KEYTAB_MAX_BYTES).is_err());
 
         let mut oversized_record = vec![0x05, 0x02];
         oversized_record.extend_from_slice(&i32::MAX.to_be_bytes());
-        assert!(parse_keytab(&oversized_record).is_err());
+        assert!(parse_keytab(&oversized_record, DEFAULT_KERBEROS_KEYTAB_MAX_BYTES).is_err());
 
         let mut empty_record = vec![0x05, 0x02, 0, 0, 0, 0];
-        assert!(parse_keytab(&empty_record).is_err());
+        assert!(parse_keytab(&empty_record, DEFAULT_KERBEROS_KEYTAB_MAX_BYTES).is_err());
         empty_record[5] = 1;
-        assert!(parse_keytab(&empty_record).is_err());
+        assert!(parse_keytab(&empty_record, DEFAULT_KERBEROS_KEYTAB_MAX_BYTES).is_err());
 
-        assert!(parse_keytab(&[0x05, 0x02]).is_err());
+        assert!(parse_keytab(&[0x05, 0x02], DEFAULT_KERBEROS_KEYTAB_MAX_BYTES).is_err());
 
         let mut bad_version = valid.clone();
         bad_version[1] = 1;
-        assert!(parse_keytab(&bad_version).is_err());
+        assert!(parse_keytab(&bad_version, DEFAULT_KERBEROS_KEYTAB_MAX_BYTES).is_err());
 
         let mut bad_utf8 = valid.clone();
         bad_utf8[10] = 0xff;
-        assert!(parse_keytab(&bad_utf8).is_err());
+        assert!(parse_keytab(&bad_utf8, DEFAULT_KERBEROS_KEYTAB_MAX_BYTES).is_err());
 
         let mut unknown_enctype = valid.clone();
         let enctype = enctype_offset(&unknown_enctype)
             .unwrap_or_else(|| panic!("test keytab has no enctype field"));
         unknown_enctype[enctype..enctype + 2].copy_from_slice(&999u16.to_be_bytes());
-        assert!(parse_keytab(&unknown_enctype).is_err());
+        assert!(parse_keytab(&unknown_enctype, DEFAULT_KERBEROS_KEYTAB_MAX_BYTES).is_err());
 
         let mut wrong_key_size = valid.clone();
         let enctype = enctype_offset(&wrong_key_size)
             .unwrap_or_else(|| panic!("test keytab has no enctype field"));
         wrong_key_size[enctype + 2..enctype + 4].copy_from_slice(&15u16.to_be_bytes());
-        assert!(parse_keytab(&wrong_key_size).is_err());
+        assert!(parse_keytab(&wrong_key_size, DEFAULT_KERBEROS_KEYTAB_MAX_BYTES).is_err());
 
         let mut trailing_record_byte = valid;
         trailing_record_byte.push(0);
-        assert!(parse_keytab(&trailing_record_byte).is_err());
+        assert!(parse_keytab(&trailing_record_byte, DEFAULT_KERBEROS_KEYTAB_MAX_BYTES).is_err());
+    }
 
-        let too_large = vec![0; MAX_KEYTAB_BYTES + 1];
-        assert!(parse_keytab(&too_large).is_err());
+    #[test]
+    fn keytab_limit_includes_deleted_records() {
+        let mut bytes = valid_keytab();
+        let limit = DEFAULT_KERBEROS_KEYTAB_MAX_BYTES;
+        let size = limit as usize + 1;
+        let hole = (size - bytes.len() - 4) as i32;
+        bytes.extend_from_slice(&(-hole).to_be_bytes());
+        bytes.resize(size, 0);
+        assert!(matches!(
+            parse_keytab(&bytes, limit),
+            Err(KeytabError::TooLarge)
+        ));
+        assert!(parse_keytab(&bytes, limit + 1).is_ok());
     }
 
     #[test]
     fn debug_output_never_contains_key_material() {
-        let parsed =
-            parse_keytab(&valid_keytab()).unwrap_or_else(|_| panic!("valid fixture rejected"));
+        let parsed = parse_keytab(&valid_keytab(), u64::MAX)
+            .unwrap_or_else(|_| panic!("valid fixture rejected"));
         let key = &parsed.keys()[0];
         let key_debug = format!("{key:?}");
         let keytab_debug = format!("{parsed:?}");

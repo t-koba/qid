@@ -154,6 +154,17 @@ realms:
         # Bound for provider token/UserInfo response bodies; any positive
         # value, enforced with early Content-Length rejection plus streaming.
         # provider_response_max_bytes: 1048576
+        # inbound_providers:
+        #   - id: corp-kerberos
+        #     kind: kerberos_spnego
+        #     issuer: https://id.example.com/kerberos
+        #     enabled: true
+        #     kerberos_spnego:
+        #       realm: CORP.EXAMPLE
+        #       service_principal: HTTP/id.example.com@CORP.EXAMPLE
+        #       keytab_path: /etc/qid/corp.keytab
+        #       keytab_max_bytes: 1048576 # Positive bytes, entire file.
+        #       negotiate_token_max_bytes: 1048576 # Positive bytes after decoding.
     authentication:
       email_magic_link:
         enabled: false # Standalone primary auth, not MFA. Requires notification + HTTPS.

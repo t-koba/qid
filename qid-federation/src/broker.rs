@@ -63,14 +63,7 @@ pub struct ClaimMapping {
     pub required: bool,
 }
 
-/// Kerberos/SPNEGO inbound provider settings. The service key is referenced by
-/// a keytab path only; inline key material is deliberately not accepted.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct KerberosSpnegoConfig {
-    pub realm: String,
-    pub service_principal: String,
-    pub keytab_path: String,
-}
+pub use qid_core::config::KerberosSpnegoConfig;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InboundIdentityProvider {

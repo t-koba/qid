@@ -149,8 +149,11 @@ fn assert_refused(label: &str, result: Result<AcceptedNegotiate, KerberosAcceptE
 #[ignore = "requires disposable MIT realm; run scripts/kerberos/test-mit-spnego.py"]
 async fn mit_spnego_acceptor_proof() -> io::Result<()> {
     let keytab_path = std::env::var_os("QID_MIT_KEYTAB").expect("run the MIT fixture script");
-    let keytab = KerberosKeytab::load(Path::new(&keytab_path))
-        .unwrap_or_else(|_| panic!("load fixture service keytab"));
+    let keytab = KerberosKeytab::load(
+        Path::new(&keytab_path),
+        qid_core::config::DEFAULT_KERBEROS_KEYTAB_MAX_BYTES,
+    )
+    .unwrap_or_else(|_| panic!("load fixture service keytab"));
     // The route reads state.shared_cache for replay; the direct acceptor cases
     // below must share the very same store to prove the route consumed the token.
     let cache = Arc::new(MemoryCache::new());
@@ -332,8 +335,11 @@ async fn mit_spnego_acceptor_proof() -> io::Result<()> {
     // default skew; every other case keeps it.
     let expired_keytab_path =
         std::env::var_os("QID_MIT_EXPIRED_KEYTAB").expect("run the MIT fixture script");
-    let expired_keytab = KerberosKeytab::load(Path::new(&expired_keytab_path))
-        .unwrap_or_else(|_| panic!("load fixture expired-service keytab"));
+    let expired_keytab = KerberosKeytab::load(
+        Path::new(&expired_keytab_path),
+        qid_core::config::DEFAULT_KERBEROS_KEYTAB_MAX_BYTES,
+    )
+    .unwrap_or_else(|_| panic!("load fixture expired-service keytab"));
     let mut expired_peer = MitPeer::new(EXPIRED_SERVICE)?;
     let expired_token = expired_peer.initial()?;
     std::thread::sleep(Duration::from_secs(12));

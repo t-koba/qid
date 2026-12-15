@@ -2034,7 +2034,7 @@ impl Default for RadiusTlsConnectionLimitsConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkAaaProtocolConfig {
     /// Enable RADIUS authentication over UDP.
@@ -2110,6 +2110,8 @@ pub struct NetworkAaaProtocolConfig {
     pub tacacs_plus_bind: Option<String>,
     #[serde(default = "default_tacacs_plus_max_priv_lvl")]
     pub tacacs_plus_max_priv_lvl: u8,
+    #[serde(default = "default_tacacs_plus_single_connect_idle_timeout_seconds")]
+    pub tacacs_plus_single_connect_idle_timeout_seconds: u64,
     #[serde(default)]
     pub directory_authority: bool,
     #[serde(default)]
@@ -2118,6 +2120,53 @@ pub struct NetworkAaaProtocolConfig {
 
 fn default_tacacs_plus_max_priv_lvl() -> u8 {
     1
+}
+
+fn default_tacacs_plus_single_connect_idle_timeout_seconds() -> u64 {
+    300
+}
+
+impl Default for NetworkAaaProtocolConfig {
+    fn default() -> Self {
+        Self {
+            radius: false,
+            radius_authentication_bind: None,
+            radius_udp_duplicate_cache: RadiusUdpDuplicateCacheConfig::default(),
+            radius_tls: false,
+            radius_tls_profile: RadiusTlsProfile::default(),
+            radius_tls_bind: None,
+            radius_tls_certificate_path: None,
+            radius_tls_private_key_path: None,
+            radius_tls_client_ca_path: None,
+            radius_tls_client_fingerprints: Vec::new(),
+            radius_tls_connection_limits: RadiusTlsConnectionLimitsConfig::default(),
+            eap: false,
+            eap_tls: false,
+            eap_tls_session_limits: EapTlsSessionLimitsConfig::default(),
+            eap_tls_client_revocation_mode: EapTlsClientRevocationMode::default(),
+            eap_tls_server_ocsp_mode: EapTlsServerOcspMode::default(),
+            eap_tls_server_ocsp_freshness: EapTlsServerOcspFreshness::default(),
+            eap_tls_certificate_path: None,
+            eap_tls_private_key_path: None,
+            eap_tls_client_ca_path: None,
+            eap_tls_client_crl_paths: Vec::new(),
+            eap_tls_server_ocsp_response_path: None,
+            eap_tls_user_mappings: Vec::new(),
+            capport: false,
+            coa: false,
+            coa_bind: None,
+            coa_tls: false,
+            accounting: false,
+            accounting_bind: None,
+            tacacs_plus: false,
+            tacacs_plus_bind: None,
+            tacacs_plus_max_priv_lvl: default_tacacs_plus_max_priv_lvl(),
+            tacacs_plus_single_connect_idle_timeout_seconds:
+                default_tacacs_plus_single_connect_idle_timeout_seconds(),
+            directory_authority: false,
+            shared_secret: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -2154,6 +2203,20 @@ impl NetworkAaaProtocolConfig {
             return Err(QidError::Config {
                 message: format!(
                     "realm {realm} protocols.network_aaa.tacacs_plus_max_priv_lvl must not exceed 15"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_tacacs_plus_single_connect_idle_timeout(
+        &self,
+        realm: &str,
+    ) -> QidResult<()> {
+        if !(1..=86400).contains(&self.tacacs_plus_single_connect_idle_timeout_seconds) {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {realm} protocols.network_aaa.tacacs_plus_single_connect_idle_timeout_seconds must be within 1..=86400"
                 ),
             });
         }

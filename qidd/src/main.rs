@@ -762,6 +762,9 @@ async fn start_network_aaa_listeners(
             let tacacs_realm = realm.id.clone();
             let tacacs_repo = repo.clone();
             let tacacs_max_priv_lvl = network_aaa.tacacs_plus_max_priv_lvl;
+            let tacacs_single_connect_idle_timeout = std::time::Duration::from_secs(
+                network_aaa.tacacs_plus_single_connect_idle_timeout_seconds,
+            );
             let tacacs_password_policy =
                 qid_session::auth::PasswordPolicy::from_config(&realm.authentication.password);
             tokio::spawn(async move {
@@ -773,6 +776,7 @@ async fn start_network_aaa_listeners(
                     tacacs_repo,
                     password_contexts,
                     tacacs_max_priv_lvl,
+                    tacacs_single_connect_idle_timeout,
                     tacacs_password_policy,
                     rx,
                 )

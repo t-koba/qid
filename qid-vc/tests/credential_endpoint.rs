@@ -1279,7 +1279,7 @@ async fn bearer_consumers_require_their_exact_configured_audience_without_mutati
         // authorize this consumer based on a resource or any other token field.
         let record: AccessToken = serde_json::from_value(serde_json::json!({
             "jti": jti, "family_id": null, "user_id": "vc-user",
-            "client_id": "vc-client", "realm_id": "test", "scopes": ["qid_identity"],
+            "client_id": "vc-client", "client_registration_id": null, "realm_id": "test", "scopes": ["qid_identity"],
             "audience": audiences, "resource": resources, "token_format": "opaque",
             "expires_at": util::now_seconds() + 300, "issued_at": util::now_seconds(),
             "revoked": false

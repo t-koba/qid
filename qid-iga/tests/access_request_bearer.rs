@@ -100,7 +100,7 @@ async fn bearer_access_requests_require_the_realm_audience_and_exact_scope_befor
         let jti = ulid::Ulid::new().to_string();
         let record: AccessToken = serde_json::from_value(serde_json::json!({
             "jti": jti, "family_id": null, "user_id": "user-1",
-            "client_id": "iga-client", "realm_id": "test", "scopes": scopes,
+            "client_id": "iga-client", "client_registration_id": null, "realm_id": "test", "scopes": scopes,
             "audience": audiences, "resource": [AUDIENCE], "token_format": "opaque",
             "expires_at": now_seconds() + 300, "issued_at": now_seconds(), "revoked": false
         }))

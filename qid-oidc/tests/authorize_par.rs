@@ -1494,13 +1494,7 @@ async fn logout_get_redirects_with_hint_audience_and_encoded_state() {
 }
 
 #[tokio::test]
-async fn logout_get_requires_hint_and_leaves_session_alive() {
-    // A GET without id_token_hint must fail closed before any session
-    // revocation or RP notification (RP-Initiated Logout §2: the OP must
-    // ask the user whether to log out, and this endpoint has no confirmation
-    // page). A backchannel capture endpoint proves no RP notification is
-    // attempted; default clients register no logout URIs, so this dedicated
-    // notify client stands in for them.
+async fn logout_get_without_hint_requires_signed_confirmation() {
     let captured: Arc<std::sync::Mutex<Vec<(String, String)>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let capture_state = captured.clone();
@@ -1554,41 +1548,110 @@ async fn logout_get_requires_hint_and_leaves_session_alive() {
     );
     assert!(!state.repo.get_session(sid).await.unwrap().unwrap().revoked);
 
-    // POST with no parameters reports the existing missing-client error; every
-    // GET below without id_token_hint must report that same error shape.
     let post_empty = post_form(app.clone(), &path, "").await;
     assert_eq!(post_empty.status(), StatusCode::BAD_REQUEST);
-    let post_empty_body = json_body(post_empty).await;
-    for (index, params) in [
-        "",
-        "client_id=par-client",
-        "client_id=par-client&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback%2F",
-    ]
-    .iter()
-    .enumerate()
-    {
-        let sid = format!("logout-get-no-hint-{index}");
-        create_browser_session(&state, &sid).await;
-        let cookie = format!("{cookie_name}={sid}");
-        let response = get_uri(app.clone(), format!("{path}?{params}"), Some(&cookie)).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        // A JSON error, not the frontchannel completion page: no iframe page
-        // is rendered for the rejected GET.
-        let body = json_body(response).await;
-        assert!(!body.to_string().contains("iframe"));
-        if params.is_empty() {
-            assert_eq!(body, post_empty_body);
-        }
-        assert!(
-            !state.repo.get_session(&sid).await.unwrap().unwrap().revoked,
-            "GET without id_token_hint must not revoke the session"
-        );
-    }
-    // No backchannel notification was attempted for any rejected GET.
-    assert!(
-        captured.lock().unwrap().is_empty(),
-        "GET without id_token_hint must not notify RPs"
+    let empty = get_uri(app.clone(), path.clone(), Some(&cookie)).await;
+    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(empty).await, json_body(post_empty).await);
+    assert_eq!(
+        get_uri(
+            app.clone(),
+            format!("{path}?client_id=unknown"),
+            Some(&cookie)
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
     );
+
+    let mut token = String::new();
+    for params in [
+        "",
+        "&post_logout_redirect_uri=bogus",
+        "&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback&state=a%26b",
+    ] {
+        let response = get_uri(
+            app.clone(),
+            format!("{path}?client_id=par-client{params}"),
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("text/html")
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let page = std::str::from_utf8(&body).unwrap();
+        assert!(page.contains(&format!(r#"<form method="POST" action="{path}">"#)));
+        token = page
+            .split_once(r#"name="confirm_token" value=""#)
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0
+            .to_owned();
+        assert!(!state.repo.get_session(sid).await.unwrap().unwrap().revoked);
+        assert!(captured.lock().unwrap().is_empty());
+    }
+    let typ = "qid-logout-confirmation+jwt";
+    let data = state.signer.decode_signature_only(&token).unwrap();
+    assert_eq!(data.header.typ.as_deref(), Some(typ));
+    let mut claims = data.claims;
+    assert_eq!(claims.exp.unwrap(), claims.iat.unwrap() + 300);
+    let mut forged = token.clone();
+    let start = forged.rfind('.').unwrap() + 1;
+    forged.replace_range(
+        start..start + 1,
+        if token[start..].starts_with('A') {
+            "B"
+        } else {
+            "A"
+        },
+    );
+    let wrong_type = state.signer.sign(&claims).unwrap();
+    let mut foreign = claims.clone();
+    foreign.iss = Some("https://other.example".into());
+    let wrong_issuer = state.signer.sign_with_typ(&foreign, typ).unwrap();
+    claims.exp = Some(util::now_seconds() as usize - 1);
+    let expired = state.signer.sign_with_typ(&claims, typ).unwrap();
+    for invalid in [
+        forged,
+        expired,
+        wrong_type,
+        wrong_issuer,
+        "malformed".into(),
+    ] {
+        let response = post_logout(
+            app.clone(),
+            path.clone(),
+            &cookie,
+            &format!("confirm_token={invalid}&client_id=par-client"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!state.repo.get_session(sid).await.unwrap().unwrap().revoked);
+        assert!(captured.lock().unwrap().is_empty());
+    }
+    let response = post_logout(
+        app.clone(),
+        path.clone(),
+        &cookie,
+        &format!(
+            "confirm_token={token}&client_id=unknown&post_logout_redirect_uri=bogus&state=changed"
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        redirect_location(&response),
+        "https://app.example.com/callback?state=a%26b"
+    );
+    assert!(state.repo.get_session(sid).await.unwrap().unwrap().revoked);
+    assert_eq!(captured.lock().unwrap().len(), 1);
 
     // POST behaviour is unchanged: with client_id it still terminates the
     // browser session before checking the redirect URI.

@@ -1167,11 +1167,99 @@ async fn terminate_backchannel_sessions<S: SessionRepository>(
     Ok(())
 }
 
-// Keep POST's form schema and 307 response unchanged. GET takes parameters
-// only from the query, including the optional RP round-trip state.
+const LOGOUT_CONFIRMATION_TYP: &str = "qid-logout-confirmation+jwt";
+
+// Direct POST retains its original form and redirect semantics. Confirmation
+// resumes the GET flow, using only the signed round-trip parameters.
+#[derive(Deserialize)]
+struct LogoutPost {
+    confirm_token: Option<String>,
+    #[serde(flatten)]
+    request: LogoutRequest,
+}
+
 #[derive(Deserialize)]
 struct LogoutState {
     state: Option<String>,
+    #[serde(skip)]
+    confirmed_issuer: Option<String>,
+}
+
+fn logout_confirmation<R: Repository>(
+    state: &SharedState<R>,
+    issuer: &str,
+    client_id: &str,
+    redirect: Option<&str>,
+    round_trip: &LogoutState,
+) -> Response {
+    let now = util::now_seconds() as usize;
+    let claims = JwtClaims {
+        iss: Some(issuer.into()),
+        sub: None,
+        aud: None,
+        iat: Some(now),
+        nbf: Some(now),
+        exp: Some(now + 300),
+        jti: Some(ulid::Ulid::new().to_string()),
+        extra: HashMap::from([
+            ("client_id".into(), json!(client_id)),
+            ("post_logout_redirect_uri".into(), json!(redirect)),
+            ("state".into(), json!(round_trip.state)),
+        ]),
+    };
+    let Ok(token) = state.signer.sign_with_typ(&claims, LOGOUT_CONFIRMATION_TYP) else {
+        return qid_http::error_response(internal_error("failed to sign logout confirmation"));
+    };
+    let action = escape_html_attr(&state.paths.logout);
+    let client = escape_html_attr(client_id);
+    let page = format!(
+        r#"<!doctype html><title>Confirm logout</title>
+<p>Logging out of {client} will end your session.</p>
+<form method="POST" action="{action}">
+<input type="hidden" name="confirm_token" value="{token}">
+<button type="submit">Log out</button></form>"#
+    );
+    (
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "frame-ancestors 'none'; base-uri 'none'",
+            ),
+        ],
+        axum::response::Html(page),
+    )
+        .into_response()
+}
+
+fn confirmed_logout<R: Repository>(
+    state: &SharedState<R>,
+    token: &str,
+) -> Option<(LogoutRequest, LogoutState)> {
+    let data = state.signer.decode_signature_only(token).ok()?;
+    let claims = data.claims;
+    let now = util::now_seconds() as usize;
+    if data.header.typ.as_deref() != Some(LOGOUT_CONFIRMATION_TYP)
+        || claims.exp? <= now
+        || claims.nbf? > now
+    {
+        return None;
+    }
+    let mut extra = claims.extra;
+    Some((
+        LogoutRequest {
+            id_token_hint: None,
+            client_id: Some(extra.get("client_id")?.as_str()?.to_owned()),
+            post_logout_redirect_uri: serde_json::from_value(
+                extra.remove("post_logout_redirect_uri")?,
+            )
+            .ok()?,
+        },
+        LogoutState {
+            state: serde_json::from_value(extra.remove("state")?).ok()?,
+            confirmed_issuer: Some(claims.iss?),
+        },
+    ))
 }
 
 async fn logout_get<R: Repository>(
@@ -1181,19 +1269,8 @@ async fn logout_get<R: Repository>(
     Query(form): Query<LogoutRequest>,
     Query(round_trip): Query<LogoutState>,
 ) -> Response {
-    // RP-Initiated Logout §2: when id_token_hint is omitted the OP must
-    // ask the user whether to log out. This endpoint has no confirmation page,
-    // so a GET without a hint fails closed here, before any session revocation
-    // or RP notification. Reuses the existing missing-realm error shape.
-    if form
-        .id_token_hint
-        .as_deref()
-        .is_none_or(|hint| hint.is_empty())
-    {
-        return qid_http::error_response(bad_request(
-            "logout requires id_token_hint or client_id to determine realm",
-        ));
-    }
+    let mut form = form;
+    form.id_token_hint = form.id_token_hint.filter(|hint| !hint.is_empty());
     logout_with_sessions(
         &state,
         state.repo.as_ref(),
@@ -1209,15 +1286,23 @@ async fn logout<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
     OriginalUri(original_uri): OriginalUri,
     headers: axum::http::HeaderMap,
-    Form(form): Form<LogoutRequest>,
+    Form(post): Form<LogoutPost>,
 ) -> Response {
+    let (form, round_trip) = if let Some(token) = post.confirm_token {
+        let Some((form, bound)) = confirmed_logout(&state, &token) else {
+            return qid_http::error_response(bad_request("invalid logout confirmation"));
+        };
+        (form, Some(bound))
+    } else {
+        (post.request, None)
+    };
     logout_with_sessions(
         &state,
         state.repo.as_ref(),
         original_uri,
         headers,
         form,
-        None,
+        round_trip,
     )
     .await
 }
@@ -1228,7 +1313,7 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
     original_uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
     mut form: LogoutRequest,
-    get_query: Option<LogoutState>,
+    round_trip: Option<LogoutState>,
 ) -> Response {
     let mut logout_realm_id = None;
     let mut logout_issuer = None;
@@ -1264,7 +1349,7 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
                     ));
                 }
                 // Only an unambiguous audience identifies the redirect client.
-                if get_query.is_some() && form.client_id.is_none() {
+                if round_trip.is_some() && form.client_id.is_none() {
                     form.client_id = match claims.aud.as_ref() {
                         Some(Audience::Single(id)) => Some(id.clone()),
                         Some(Audience::Multiple(ids)) if ids.len() == 1 => ids.first().cloned(),
@@ -1339,6 +1424,31 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
         return qid_http::error_response(bad_request("OIDC logout is disabled"));
     }
 
+    // RP-Initiated Logout §2: ask before touching the session or notifying RPs.
+    if form.id_token_hint.is_none()
+        && let (Some(query), Some(client_id), Some(issuer)) = (
+            &round_trip,
+            form.client_id.as_deref(),
+            logout_issuer.as_deref(),
+        )
+    {
+        match query.confirmed_issuer.as_deref() {
+            None => {
+                return logout_confirmation(
+                    state,
+                    issuer,
+                    client_id,
+                    form.post_logout_redirect_uri.as_deref(),
+                    query,
+                );
+            }
+            Some(bound) if bound != issuer => {
+                return qid_http::error_response(bad_request("invalid logout confirmation issuer"));
+            }
+            Some(_) => {}
+        }
+    }
+
     let cookie_name = logout_realm_id
         .as_deref()
         .and_then(|realm_id| state.realm(realm_id))
@@ -1397,7 +1507,7 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
 
     let mut redirect_uri = match validate_post_logout_redirect_uri(
         state,
-        get_query.as_ref().map(|_| realm_id),
+        round_trip.as_ref().map(|_| realm_id),
         form.client_id.as_deref(),
         form.post_logout_redirect_uri.as_deref(),
     )
@@ -1409,7 +1519,7 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
 
     if let (Some(uri), Some(value)) = (
         &mut redirect_uri,
-        get_query.as_ref().and_then(|q| q.state.as_deref()),
+        round_trip.as_ref().and_then(|q| q.state.as_deref()),
     ) {
         uri.push(if uri.contains('?') { '&' } else { '?' });
         uri.push_str("state=");
@@ -1492,7 +1602,7 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
     let mut resp = if let (Some(_), Some(uri)) = (form.client_id.as_ref(), redirect_uri.as_ref()) {
         if iframes.is_empty() {
             let mut response = Redirect::temporary(uri).into_response();
-            if get_query.is_some() {
+            if round_trip.is_some() {
                 *response.status_mut() = axum::http::StatusCode::FOUND;
             }
             response

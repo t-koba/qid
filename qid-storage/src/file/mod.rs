@@ -3245,6 +3245,30 @@ impl FileRepository {
         self.save().await
     }
 
+    /// Refuse creation against a client registration that is gone. Callers
+    /// hold the store write lock, so the check and the insert share the same
+    /// critical section as `delete_client`'s sweep: a registration deleted in
+    /// between cannot admit a new grant.
+    pub(super) fn client_registration_live(
+        clients: &HashMap<String, Client>,
+        registration_id: &str,
+        realm_id: &str,
+        client_id: &str,
+    ) -> QidResult<()> {
+        let live = clients
+            .get(registration_id)
+            .is_some_and(|client| client.realm_id == realm_id && client.client_id == client_id);
+        if live {
+            Ok(())
+        } else {
+            Err(crate::ownership::client_registration_conflict(
+                registration_id,
+                client_id,
+                realm_id,
+            ))
+        }
+    }
+
     /// Change one of the store's maps under the shared write lock, then
     /// persist the store.
     async fn map_write<F>(&self, write: F) -> QidResult<()>

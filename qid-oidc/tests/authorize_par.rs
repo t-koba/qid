@@ -730,6 +730,7 @@ async fn store_par_request(
     state
         .repo
         .store_par_request(&ParRequest {
+            client_registration_id: "par-client-id".into(),
             request_uri: request_uri.to_string(),
             client_id: "par-client".to_string(),
             realm_id: "test".to_string(),
@@ -2738,6 +2739,7 @@ async fn a_pushed_authorization_request_satisfies_the_realm_requirement() {
     state
         .repo
         .store_par_request(&ParRequest {
+            client_registration_id: "strict-client-id".into(),
             request_uri: request_uri.to_string(),
             client_id: "strict-client".to_string(),
             realm_id: "strict".to_string(),
@@ -3421,6 +3423,7 @@ async fn issue_pairwise_userinfo_tokens(
     state
         .repo
         .create_authorization_code(&AuthorizationCode {
+            client_registration_id: client.id.clone(),
             id_token_verified_claims: None,
             userinfo_verified_claims: None,
             code_hash: util::sha256_base64url(&code),
@@ -5049,6 +5052,7 @@ async fn a_pushed_request_satisfies_the_per_client_par_flag() {
     state
         .repo
         .store_par_request(&ParRequest {
+            client_registration_id: "par-flagged-id".into(),
             request_uri: request_uri.to_string(),
             client_id: "par-flagged-client".to_string(),
             realm_id: "test".to_string(),
@@ -6035,6 +6039,7 @@ async fn seed_verified_release(state: &Arc<SharedState<SqlRepository>>, grant_id
     state
         .repo
         .store_ciam_consent_grant(&qid_core::models::CiamConsentGrant {
+            client_registration_id: "par-client-id".into(),
             id: grant_id.to_string(),
             realm_id: "test".to_string(),
             user_id: "par-user".to_string(),
@@ -6191,6 +6196,7 @@ async fn verified_claims_partial_consent_omits_unconsented_claim() {
     state
         .repo
         .store_ciam_consent_grant(&qid_core::models::CiamConsentGrant {
+            client_registration_id: "par-client-id".into(),
             id: "grant-partial".to_string(),
             realm_id: "test".to_string(),
             user_id: "par-user".to_string(),

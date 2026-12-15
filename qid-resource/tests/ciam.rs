@@ -160,6 +160,15 @@ async fn json(response: axum::response::Response) -> serde_json::Value {
 #[tokio::test]
 async fn ciam_consent_grant_drives_evaluation_and_privacy_dashboard() {
     let (app, state) = setup().await;
+    state
+        .repo
+        .create_client(&test_helpers::sample_cross_realm_client(
+            "ciam-id",
+            "test",
+            "client-ciam",
+        ))
+        .await
+        .unwrap();
     let cookie = add_session(&state, "user-ciam").await;
     let grant_request = with_cookie(
         Request::builder()
@@ -231,6 +240,15 @@ async fn ciam_consent_grant_drives_evaluation_and_privacy_dashboard() {
 #[tokio::test]
 async fn ciam_consent_grant_id_is_bound_to_owner() {
     let (app, state) = setup().await;
+    state
+        .repo
+        .create_client(&test_helpers::sample_cross_realm_client(
+            "ciam-id",
+            "test",
+            "client-ciam",
+        ))
+        .await
+        .unwrap();
     state
         .repo
         .create_user(&User {

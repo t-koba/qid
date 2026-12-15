@@ -1,8 +1,8 @@
 #![cfg(test)]
 
 use qid_core::models::{
-    AuditEvent, AuthorizationCode, CiamVerificationChallengeRecord, Client, ClientType, Session,
-    TokenFamily, User, default_client_jwks,
+    AuditEvent, AuthorizationCode, CiamVerificationChallengeRecord, Client, Session, TokenFamily,
+    User,
 };
 use qid_core::tenant::{RealmId, TenantId};
 use qid_storage::{
@@ -120,6 +120,7 @@ async fn file_authorization_code_single_use() {
     let repo = setup().await;
     let now = qid_core::util::now_seconds();
     let code = AuthorizationCode {
+        client_registration_id: "client-1".to_string(),
         id_token_verified_claims: None,
         userinfo_verified_claims: None,
         code_hash: "code-hash-1".to_string(),
@@ -143,6 +144,9 @@ async fn file_authorization_code_single_use() {
         session_id: None,
         dpop_jkt: None,
     };
+    repo.create_client(&sample_client("client-1", "test", "client-1"))
+        .await
+        .unwrap();
     repo.create_authorization_code(&code).await.unwrap();
     let loaded = repo
         .get_authorization_code("code-hash-1")
@@ -157,6 +161,7 @@ async fn file_authorization_code_single_use() {
 
 fn test_family(id: &str, hash: &str, issued_at: u64, deadline: Option<u64>) -> TokenFamily {
     TokenFamily {
+        client_registration_id: "client-1".to_string(),
         userinfo_verified_claims: None,
         id: id.to_string(),
         user_id: "user-1".to_string(),
@@ -184,6 +189,9 @@ async fn file_token_family_reuse_detected() {
     let repo = setup().await;
     let now = qid_core::util::now_seconds();
     let family = test_family("tf-1", "hash-v1", now, Some(now + 86_400));
+    repo.create_client(&sample_client("client-1", "test", "client-1"))
+        .await
+        .unwrap();
     repo.create_token_family(&family).await.unwrap();
     let fetched = repo.get_token_family("tf-1").await.unwrap().unwrap();
     assert_eq!(fetched.refresh_expires_at, family.refresh_expires_at);
@@ -409,6 +417,9 @@ async fn file_refresh_rotation_single_winner() {
     let repo = setup().await;
     let now = qid_core::util::now_seconds();
     let family = test_family("tf-race", "hash-v0", now, None);
+    repo.create_client(&sample_client("client-1", "test", "client-1"))
+        .await
+        .unwrap();
     repo.create_token_family(&family).await.unwrap();
     // Both requests read "hash-v0" before either update (barrier after read).
     let r1 = repo.update_token_family_refresh_hash("tf-race", "test", "hash-v0", "hash-v1", 7000);
@@ -446,6 +457,9 @@ async fn file_refresh_rotation_revoked_stays_revoked() {
     let repo = setup().await;
     let now = qid_core::util::now_seconds();
     let family = test_family("tf-revoked", "hash-v0", now, None);
+    repo.create_client(&sample_client("client-1", "test", "client-1"))
+        .await
+        .unwrap();
     repo.create_token_family(&family).await.unwrap();
     repo.revoke_token_family("tf-revoked", &family.realm_id)
         .await
@@ -516,33 +530,7 @@ async fn file_interval_flush_retries_after_transient_failure() {
     );
 }
 
-fn sample_client(id: &str, realm_id: &str, client_id: &str) -> Client {
-    Client {
-        id: id.to_string(),
-        realm_id: realm_id.to_string(),
-        client_id: client_id.to_string(),
-        client_type: ClientType::Public,
-        token_endpoint_auth_method: "none".to_string(),
-        client_secret_hash: None,
-        mtls_certificate_thumbprints: Vec::new(),
-        jwks: default_client_jwks(),
-        redirect_uris: vec!["https://app.example.com/callback".to_string()],
-        grant_types: vec!["authorization_code".to_string()],
-        client_name: None,
-        client_uri: None,
-        logo_uri: None,
-        contacts: Vec::new(),
-        post_logout_redirect_uris: Vec::new(),
-        default_max_age: None,
-        require_auth_time: false,
-        sector_identifier_uri: None,
-        subject_type: None,
-        backchannel_logout_uri: None,
-        frontchannel_logout_uri: None,
-        backchannel_client_notification_endpoint: None,
-        require_pushed_authorization_requests: false,
-    }
-}
+use qid_core::test_helpers::sample_cross_realm_client as sample_client;
 
 /// A client id is answered in one read over the named realms.
 #[tokio::test]
@@ -658,6 +646,11 @@ async fn file_polling_grant_targets_survive_reopen_and_legacy_records_default_em
     })).unwrap();
     assert!(device.resource.is_empty() && device.audience.is_empty());
     assert!(ciba.resource.is_empty() && ciba.audience.is_empty());
+    assert!(device.client_registration_id.is_empty() && ciba.client_registration_id.is_empty());
+    let client = sample_client("record", "test", "client");
+    repo.create_client(&client).await.unwrap();
+    device.client_registration_id = client.id.clone();
+    ciba.client_registration_id = client.id;
     device.resource = vec!["https://api.example.com/bound".into()];
     device.audience = vec!["api://bound".into()];
     ciba.resource = device.resource.clone();
@@ -785,23 +778,27 @@ async fn file_device_user_code_ambiguity_fails_closed_without_changing_legacy_re
     }
     assert_eq!(std::fs::read(&path).unwrap(), legacy_bytes);
 
+    repo.create_client(&sample_client("record", "test", "client"))
+        .await
+        .unwrap();
     let unique: qid_core::models::DeviceAuthorizationGrant =
         serde_json::from_value(serde_json::json!({
-            "device_code_hash": "device-unique",
-            "user_code": "UNIQUE-CODE",
-            "client_id": "client",
-            "realm_id": "test",
-            "scopes": ["read"],
-            "user_id": null,
-            "expires_at": 3000,
-            "approved_at": null,
-            "consumed": false,
-            "last_poll_at": null,
-            "poll_interval_seconds": 5,
-            "created_at": 1,
-            "resource": [],
-            "audience": []
-        }))
+                   "device_code_hash": "device-unique",
+        "client_registration_id": "record",
+                   "user_code": "UNIQUE-CODE",
+                   "client_id": "client",
+                   "realm_id": "test",
+                   "scopes": ["read"],
+                   "user_id": null,
+                   "expires_at": 3000,
+                   "approved_at": null,
+                   "consumed": false,
+                   "last_poll_at": null,
+                   "poll_interval_seconds": 5,
+                   "created_at": 1,
+                   "resource": [],
+                   "audience": []
+               }))
         .unwrap();
     repo.store_device_authorization_grant(&unique)
         .await

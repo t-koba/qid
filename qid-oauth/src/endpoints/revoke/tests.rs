@@ -226,13 +226,21 @@ fn request_with_hint(path: &str, token: &str, hint: Option<&str>) -> Request<Bod
         .unwrap()
 }
 
-async fn seed_families(repo: &impl TokenRepository) {
+async fn seed_families(repo: &(impl TokenRepository + qid_storage::ClientRepository)) {
     for (id, realm, client_id) in [
         ("family", "test", "client"),
         ("foreign-realm", "foreign", "client"),
         ("foreign-client", "test", "other-client"),
     ] {
+        let mut registration = client();
+        if id != "family" {
+            registration.id = id.into();
+            registration.realm_id = realm.into();
+            registration.client_id = client_id.into();
+            repo.create_client(&registration).await.unwrap();
+        }
         repo.create_token_family(&TokenFamily {
+            client_registration_id: registration.id.clone(),
             userinfo_verified_claims: None,
             id: id.into(),
             user_id: "user".into(),

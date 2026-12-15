@@ -1238,7 +1238,7 @@ async fn test_password_credential_crud() {
 }
 
 async fn assert_ciam_repository_round_trip(
-    repo: &(impl RealmRepository + UserRepository + CiamRepository),
+    repo: &(impl RealmRepository + ClientRepository + UserRepository + CiamRepository),
 ) {
     repo.create_realm(
         &"tenant-ciam".into(),
@@ -1261,7 +1261,15 @@ async fn assert_ciam_repository_round_trip(
     .await
     .expect("create CIAM user failed");
 
+    repo.create_client(&sample_cross_realm_client(
+        "client-ciam",
+        "realm-ciam",
+        "client-ciam",
+    ))
+    .await
+    .unwrap();
     let consent = CiamConsentGrant {
+        client_registration_id: "client-ciam".to_string(),
         id: "consent-1".to_string(),
         realm_id: "realm-ciam".to_string(),
         user_id: "user-ciam".to_string(),
@@ -1498,6 +1506,7 @@ impl CiamDeletionFixture {
                 updated_at: 200,
             },
             consent: CiamConsentGrant {
+                client_registration_id: "client".into(),
                 id: format!("consent-{id}"),
                 realm_id: "realm-ciam-delete".into(),
                 user_id: id.into(),
@@ -1675,7 +1684,14 @@ impl CiamDeletionFixture {
 }
 
 async fn assert_ciam_user_deletion(
-    repo: &(impl RealmRepository + UserRepository + CiamRepository + SaasRepository + AuditRepository),
+    repo: &(
+         impl RealmRepository
+         + ClientRepository
+         + UserRepository
+         + CiamRepository
+         + SaasRepository
+         + AuditRepository
+     ),
 ) {
     let realm = RealmId::from("realm-ciam-delete");
     repo.create_realm(
@@ -1684,6 +1700,13 @@ async fn assert_ciam_user_deletion(
         "https://ciam.example.com",
         None,
     )
+    .await
+    .unwrap();
+    repo.create_client(&sample_cross_realm_client(
+        "client",
+        realm.as_str(),
+        "client",
+    ))
     .await
     .unwrap();
     let victim = CiamDeletionFixture::new("victim");
@@ -1907,7 +1930,7 @@ async fn test_sql_ciam_identity_link_user_lifecycle_migration() {
 }
 
 async fn assert_ciam_identity_link_id_binding(
-    repo: &(impl RealmRepository + UserRepository + CiamRepository),
+    repo: &(impl RealmRepository + ClientRepository + UserRepository + CiamRepository),
 ) {
     for realm in ["realm-link", "realm-link-other"] {
         repo.create_realm(
@@ -2047,7 +2070,7 @@ async fn test_file_ciam_identity_link_id_binding() {
 }
 
 async fn assert_ciam_only_verified_subjects_authenticate(
-    repo: &(impl RealmRepository + UserRepository + CiamRepository),
+    repo: &(impl RealmRepository + ClientRepository + UserRepository + CiamRepository),
 ) {
     let realm = RealmId::from("realm-link-trust");
     repo.create_realm(
@@ -2157,7 +2180,7 @@ async fn test_file_ciam_only_verified_subjects_authenticate() {
 }
 
 async fn assert_ciam_verified_subject_concurrent_inserts_are_classified(
-    repo: &(impl RealmRepository + UserRepository + CiamRepository + Clone),
+    repo: &(impl RealmRepository + ClientRepository + UserRepository + CiamRepository + Clone),
 ) {
     const CONTENDERS: usize = 40;
     let realm = RealmId::from("realm-ciam-identity-race");
@@ -2263,7 +2286,7 @@ async fn test_file_ciam_verified_subject_concurrent_insert_classification() {
 }
 
 async fn assert_ciam_progressive_profile_owner_conflict(
-    repo: &(impl RealmRepository + UserRepository + CiamRepository),
+    repo: &(impl RealmRepository + ClientRepository + UserRepository + CiamRepository),
 ) {
     for (realm, user) in [("team_blue", "person"), ("team", "blue_person")] {
         repo.create_realm(
@@ -2356,7 +2379,7 @@ async fn assert_ciam_progressive_profile_owner_conflict(
 }
 
 async fn assert_ciam_progressive_profile_colon_key(
-    repo: &(impl RealmRepository + UserRepository + CiamRepository),
+    repo: &(impl RealmRepository + ClientRepository + UserRepository + CiamRepository),
 ) {
     for (realm, issuer) in [
         ("a:b", "https://first.example.com"),
@@ -2963,7 +2986,13 @@ async fn test_authorization_code_crud() {
     })
     .await
     .unwrap();
+    repo.create_client(&sample_cross_realm_client(
+        "client-1", "realm-ac", "client-1",
+    ))
+    .await
+    .unwrap();
     let code = AuthorizationCode {
+        client_registration_id: "client-1".to_string(),
         id_token_verified_claims: None,
         userinfo_verified_claims: None,
         code_hash: "abc123".to_string(),
@@ -3101,7 +3130,15 @@ async fn test_device_authorization_grant_polling_crud() {
     .await
     .unwrap();
 
+    repo.create_client(&sample_cross_realm_client(
+        "device-client",
+        "realm-device",
+        "device-client",
+    ))
+    .await
+    .unwrap();
     let grant = DeviceAuthorizationGrant {
+        client_registration_id: "device-client".to_string(),
         resource: Vec::new(),
         audience: Vec::new(),
         device_code_hash: "device-code-hash".to_string(),
@@ -3178,7 +3215,15 @@ async fn test_backchannel_authentication_grant_crud() {
     .await
     .unwrap();
 
+    repo.create_client(&sample_cross_realm_client(
+        "ciba-client",
+        "realm-ciba",
+        "ciba-client",
+    ))
+    .await
+    .unwrap();
     let grant = BackchannelAuthenticationGrant {
+        client_registration_id: "ciba-client".to_string(),
         resource: Vec::new(),
         audience: Vec::new(),
         auth_req_id_hash: "auth-req-hash".to_string(),
@@ -3252,6 +3297,7 @@ fn test_family(
     deadline: Option<u64>,
 ) -> qid_core::models::TokenFamily {
     qid_core::models::TokenFamily {
+        client_registration_id: "client-1".to_string(),
         userinfo_verified_claims: None,
         id: id.to_string(),
         user_id: user_id.to_string(),
@@ -3295,6 +3341,11 @@ async fn test_token_family_crud() {
         locked_until: None,
         org: None,
     })
+    .await
+    .unwrap();
+    repo.create_client(&sample_cross_realm_client(
+        "client-1", "realm-tf", "client-1",
+    ))
     .await
     .unwrap();
     let mut family = test_family("tf-1", "user-tf", "realm-tf", "hash1", 1000, Some(4600));
@@ -4991,6 +5042,13 @@ async fn sql_refresh_rotation_single_winner() {
     .await
     .unwrap();
     let now = qid_core::util::now_seconds();
+    repo.create_client(&sample_cross_realm_client(
+        "client-1",
+        "realm-race",
+        "client-1",
+    ))
+    .await
+    .unwrap();
     let family = test_family("tf-race", "user-race", "realm-race", "hash-v0", now, None);
     repo.create_token_family(&family).await.unwrap();
     // Both requests read "hash-v0" before either update (barrier after read).
@@ -5040,6 +5098,13 @@ async fn sql_refresh_rotation_revoked_stays_revoked() {
     .await
     .unwrap();
     let now = qid_core::util::now_seconds();
+    repo.create_client(&sample_cross_realm_client(
+        "client-1",
+        "realm-rev",
+        "client-1",
+    ))
+    .await
+    .unwrap();
     let family = test_family("tf-revoked", "user-rev", "realm-rev", "hash-v0", now, None);
     repo.create_token_family(&family).await.unwrap();
     repo.revoke_token_family("tf-revoked", &family.realm_id)
@@ -5683,6 +5748,12 @@ async fn test_polling_grant_target_migration_defaults_existing_rows() {
     .execute(&pool)
     .await
     .unwrap();
+    for sql in [
+        include_str!("../migrations/20250618000029_ciam_records.sql"),
+        include_str!("../migrations/20261215000001_client_registration_fence.sql"),
+    ] {
+        sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+    }
     let device = repo
         .get_device_authorization_grant("device")
         .await

@@ -266,6 +266,7 @@ pub async fn push_authorization_request<R: Repository>(
     let par_req = ParRequest {
         request_uri: request_uri.clone(),
         client_id: client.client_id,
+        client_registration_id: client.id.clone(),
         realm_id: client.realm_id,
         params_json,
         expires_at: now + ttl_seconds,

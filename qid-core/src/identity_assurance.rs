@@ -260,6 +260,7 @@ mod tests {
             realm_id: "r".into(),
             user_id: "u".into(),
             client_id: "c".into(),
+            client_registration_id: "reg-c".into(),
             granted_claims: permissions.iter().map(|s| s.to_string()).collect(),
             terms_version: None,
             granted_at_epoch_seconds: 1,

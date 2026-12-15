@@ -112,6 +112,7 @@ pub async fn device_authorization<R: Repository>(
         device_code_hash: qid_core::util::sha256_base64url(&device_code),
         user_code: user_code.clone(),
         client_id: client.client_id.clone(),
+        client_registration_id: client.id.clone(),
         realm_id: realm.id.clone(),
         scopes: scope,
         resource,
@@ -494,6 +495,7 @@ pub(crate) async fn device_code_grant<R: Repository>(
         &user,
         &grant.client_id,
         &grant.realm_id,
+        &client.id,
         &scopes,
         TokenIssueClaims {
             audience: Some(&grant.audience),
@@ -737,6 +739,7 @@ mod tests {
         let approved_at = now - 600;
         let device_code = "device-code-with-old-approval";
         let grant = DeviceAuthorizationGrant {
+            client_registration_id: "device-client-id".into(),
             device_code_hash: qid_core::util::sha256_base64url(device_code),
             user_code: "ABCD-EFGH".into(),
             client_id: "device-client".into(),

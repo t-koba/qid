@@ -65,7 +65,7 @@ async fn refresh_rotation_observes_validated_client_realm_and_does_not_revoke_on
         let mut expected = refresh_test_family(
             "rotation-family",
             &user.id,
-            &client.client_id,
+            &client,
             "original-jti",
             &["api"],
             now,

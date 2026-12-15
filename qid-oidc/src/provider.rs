@@ -1308,6 +1308,7 @@ async fn issue_authorization_code<R: Repository>(
         userinfo_verified_claims: selector("userinfo"),
         code_hash,
         client_id: client.client_id.clone(),
+        client_registration_id: client.id.clone(),
         user_id: auth_result.user.id.clone(),
         realm_id: client.realm_id.clone(),
         redirect_uri: req.redirect_uri.clone(),
@@ -1328,7 +1329,14 @@ async fn issue_authorization_code<R: Repository>(
         dpop_jkt: req.dpop_jkt.clone(),
     };
 
-    state.repo.create_authorization_code(&auth_code).await?;
+    if req.cimd {
+        state
+            .repo
+            .create_cimd_authorization_code(&auth_code)
+            .await?;
+    } else {
+        state.repo.create_authorization_code(&auth_code).await?;
+    }
     Ok(code)
 }
 

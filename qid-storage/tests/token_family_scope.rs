@@ -31,7 +31,13 @@ async fn assert_scope(repo: &impl Repository) {
     })
     .await
     .unwrap();
+    repo.create_client(&qid_core::test_helpers::sample_cross_realm_client(
+        "client-b", "b", "client-b",
+    ))
+    .await
+    .unwrap();
     let mut expected = TokenFamily {
+        client_registration_id: "client-b".into(),
         userinfo_verified_claims: Some(
             serde_json::from_str(r#"{"claims":{"private_info":null}}"#).unwrap(),
         ),

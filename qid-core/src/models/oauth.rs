@@ -44,6 +44,12 @@ pub struct AuthorizationCode {
     pub userinfo_verified_claims: Option<VerifiedClaimsSelector>,
     pub code_hash: String,
     pub client_id: String,
+    /// Internal registration identity of the client that created this record
+    /// (`Client.id`; for unregistered CIMD clients, the document URL). Stores refuse
+    /// creation once the named registration is gone; reads never check it,
+    /// so persisted rows written before the fence keep loading.
+    #[serde(default)]
+    pub client_registration_id: String,
     pub user_id: String,
     pub realm_id: String,
     pub redirect_uri: String,
@@ -85,6 +91,12 @@ pub struct TokenFamily {
     pub id: String,
     pub user_id: String,
     pub client_id: String,
+    /// Internal registration identity of the client that created this record
+    /// (`Client.id`, never the reusable public `client_id`). Stores refuse
+    /// creation once the named registration is gone; reads never check it,
+    /// so persisted rows written before the fence keep loading.
+    #[serde(default)]
+    pub client_registration_id: String,
     pub realm_id: String,
     pub current_refresh_hash: String,
     #[serde(default)]
@@ -250,6 +262,12 @@ pub struct Device {
 pub struct ParRequest {
     pub request_uri: String,
     pub client_id: String,
+    /// Internal registration identity of the client that created this record
+    /// (`Client.id`, never the reusable public `client_id`). Stores refuse
+    /// creation once the named registration is gone; reads never check it,
+    /// so persisted rows written before the fence keep loading.
+    #[serde(default)]
+    pub client_registration_id: String,
     pub realm_id: String,
     pub params_json: serde_json::Value,
     pub expires_at: u64,
@@ -263,6 +281,12 @@ pub struct DeviceAuthorizationGrant {
     pub device_code_hash: String,
     pub user_code: String,
     pub client_id: String,
+    /// Internal registration identity of the client that created this record
+    /// (`Client.id`, never the reusable public `client_id`). Stores refuse
+    /// creation once the named registration is gone; reads never check it,
+    /// so persisted rows written before the fence keep loading.
+    #[serde(default)]
+    pub client_registration_id: String,
     pub realm_id: String,
     pub scopes: Vec<String>,
     #[serde(default)]
@@ -289,6 +313,12 @@ pub fn default_device_poll_interval_seconds() -> u64 {
 pub struct BackchannelAuthenticationGrant {
     pub auth_req_id_hash: String,
     pub client_id: String,
+    /// Internal registration identity of the client that created this record
+    /// (`Client.id`, never the reusable public `client_id`). Stores refuse
+    /// creation once the named registration is gone; reads never check it,
+    /// so persisted rows written before the fence keep loading.
+    #[serde(default)]
+    pub client_registration_id: String,
     pub realm_id: String,
     pub login_hint: String,
     pub binding_message: Option<String>,

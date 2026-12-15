@@ -7,6 +7,7 @@ use axum::{
 };
 use qid_core::web::JsonObject;
 use qid_core::{
+    error::QidError,
     models::{CiamConsentGrant, CiamProgressiveProfile},
     state::SharedState,
     tenant::RealmId,
@@ -299,8 +300,23 @@ pub async fn consent_grant<R: Repository>(
     if let Err(e) = session_auth::require_session(&headers, &state, &realm, &req.user_id).await {
         return e;
     }
+    // Bind to the live registration rather than a caller-supplied internal ID.
+    let client = match state
+        .repo
+        .get_client_by_client_id(&RealmId::from(realm.clone()), &req.client_id)
+        .await
+    {
+        Ok(Some(client)) => client,
+        Ok(None) => {
+            return qid_http::error_response(QidError::NotFound {
+                resource: format!("client {}", req.client_id),
+            });
+        }
+        Err(error) => return qid_http::error_response(error),
+    };
     let mut grant = req;
     grant.realm_id = realm;
+    grant.client_registration_id = client.id;
     match state.repo.store_ciam_consent_grant(&grant).await {
         Ok(()) => (StatusCode::CREATED, Json(grant)).into_response(),
         Err(err) => qid_http::error_response(err),

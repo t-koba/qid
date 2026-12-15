@@ -183,11 +183,21 @@ pub(super) async fn complete<F: Future>(future: F) -> F::Output {
 
 pub(super) struct TestFile(pub(super) PathBuf);
 
+// Install the registration in memory so the first persistence operation
+// remains the family write under test.
+async fn family_repo(path: &std::path::Path) -> FileRepository {
+    let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
+    repo.store.write().await.clients.insert(
+        "client".into(),
+        qid_core::test_helpers::sample_cross_realm_client("client", "test", "client"),
+    );
+    repo
+}
 impl TestFile {
     pub(super) async fn new() -> (Self, FileRepository) {
         let dir = std::env::temp_dir().join(format!("qid_rotation_{}", ulid::Ulid::new()));
         let file = Self(dir.join("store.json"));
-        let repo = FileRepository::new(file.0.to_str().unwrap()).await.unwrap();
+        let repo = family_repo(&file.0).await;
         (file, repo)
     }
 
@@ -204,6 +214,7 @@ impl Drop for TestFile {
 
 fn family(id: &str, hash: &str, deadline: Option<u64>) -> TokenFamily {
     TokenFamily {
+        client_registration_id: "client".to_string(),
         userinfo_verified_claims: None,
         id: id.to_string(),
         user_id: "user".to_string(),
@@ -1996,14 +2007,14 @@ async fn stage_cleanup_leaves_live_peer_store_alone() {
     let path_b = path_a.with_added_extension("tmp");
     // Persist A, then persist peer B at A's old stage path and close it.
     {
-        let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
+        let repo_a = family_repo(&path_a).await;
         repo_a
             .create_token_family(&family("a-kept", "h-a", Some(200)))
             .await
             .unwrap();
     }
     {
-        let repo_b = FileRepository::new(path_b.to_str().unwrap()).await.unwrap();
+        let repo_b = family_repo(&path_b).await;
         repo_b
             .create_token_family(&family("b-kept", "h-b", Some(200)))
             .await
@@ -2048,7 +2059,7 @@ async fn stage_cleanup_leaves_live_peer_store_alone() {
     );
     // Live peer: B stays usable while A is open; only its own stage comes
     // and goes, and A's saves no longer collide with B's live file.
-    let repo_b = FileRepository::new(path_b.to_str().unwrap()).await.unwrap();
+    let repo_b = family_repo(&path_b).await;
     repo_b
         .create_token_family(&family("b-next", "h-b2", None))
         .await
@@ -2087,7 +2098,7 @@ async fn store_path_inside_stage_namespace_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path_a = dir.path().join("a.json");
     {
-        let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
+        let repo_a = family_repo(&path_a).await;
         repo_a
             .create_token_family(&family("a-kept", "h-a", Some(200)))
             .await
@@ -2097,9 +2108,7 @@ async fn store_path_inside_stage_namespace_is_refused() {
     // elsewhere and copy its exact file bytes into A's stage artifact slot.
     let seed_path = dir.path().join("seed.json");
     {
-        let seed = FileRepository::new(seed_path.to_str().unwrap())
-            .await
-            .unwrap();
+        let seed = family_repo(&seed_path).await;
         seed.create_token_family(&family("b-kept", "h-b", Some(200)))
             .await
             .unwrap();
@@ -2192,9 +2201,7 @@ async fn store_path_inside_stage_namespace_is_refused() {
     // `x.stage` in a normal directory (parent has no `*.stage` component)
     // still open fine.
     let normal_path = dir.path().join("normal").join("b.json");
-    let repo_normal = FileRepository::new(normal_path.to_str().unwrap())
-        .await
-        .unwrap();
+    let repo_normal = family_repo(&normal_path).await;
     repo_normal
         .create_token_family(&family("n-kept", "h-n", Some(200)))
         .await
@@ -2208,9 +2215,7 @@ async fn store_path_inside_stage_namespace_is_refused() {
     drop(reopened);
 
     let dot_stage_file = dir.path().join("normal").join("x.stage");
-    let repo_dot = FileRepository::new(dot_stage_file.to_str().unwrap())
-        .await
-        .unwrap();
+    let repo_dot = family_repo(&dot_stage_file).await;
     repo_dot
         .create_token_family(&family("x-kept", "h-x", Some(200)))
         .await
@@ -2234,7 +2239,7 @@ async fn stage_recovery_rejects_bare_and_stale_owner_markers() {
     let dir = tempfile::tempdir().unwrap();
     let path_a = dir.path().join("a.json");
     {
-        let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
+        let repo_a = family_repo(&path_a).await;
         repo_a
             .create_token_family(&family("a-kept", "h-a", Some(200)))
             .await
@@ -2242,9 +2247,7 @@ async fn stage_recovery_rejects_bare_and_stale_owner_markers() {
     }
     let seed_path = dir.path().join("seed.json");
     {
-        let seed = FileRepository::new(seed_path.to_str().unwrap())
-            .await
-            .unwrap();
+        let seed = family_repo(&seed_path).await;
         seed.create_token_family(&family("b-kept", "h-b", Some(200)))
             .await
             .unwrap();
@@ -2352,7 +2355,7 @@ async fn stage_recovery_rejects_preexisting_fixed_name_sidecar_directory() {
     let dir = tempfile::tempdir().unwrap();
     let path_a = dir.path().join("a.json");
     {
-        let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
+        let repo_a = family_repo(&path_a).await;
         repo_a
             .create_token_family(&family("a-kept", "h-a", Some(200)))
             .await
@@ -2360,9 +2363,7 @@ async fn stage_recovery_rejects_preexisting_fixed_name_sidecar_directory() {
     }
     let seed_path = dir.path().join("seed.json");
     {
-        let seed = FileRepository::new(seed_path.to_str().unwrap())
-            .await
-            .unwrap();
+        let seed = family_repo(&seed_path).await;
         seed.create_token_family(&family("b-kept", "h-b", Some(200)))
             .await
             .unwrap();
@@ -2447,7 +2448,7 @@ async fn stage_recovery_rejects_preexisting_digest_named_directory() {
     let dir = tempfile::tempdir().unwrap();
     let path_a = dir.path().join("a.json");
     {
-        let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
+        let repo_a = family_repo(&path_a).await;
         repo_a
             .create_token_family(&family("a-kept", "h-a", Some(200)))
             .await
@@ -2455,9 +2456,7 @@ async fn stage_recovery_rejects_preexisting_digest_named_directory() {
     }
     let seed_path = dir.path().join("seed.json");
     {
-        let seed = FileRepository::new(seed_path.to_str().unwrap())
-            .await
-            .unwrap();
+        let seed = family_repo(&seed_path).await;
         seed.create_token_family(&family("b-kept", "h-b", Some(200)))
             .await
             .unwrap();
@@ -4618,7 +4617,7 @@ async fn stage_recovery_temp_only_does_not_authorize() {
     let dir = tempfile::tempdir().unwrap();
     let path_a = dir.path().join("a.json");
     {
-        let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
+        let repo_a = family_repo(&path_a).await;
         repo_a
             .create_token_family(&family("a-kept", "h-a", Some(200)))
             .await
@@ -4626,9 +4625,7 @@ async fn stage_recovery_temp_only_does_not_authorize() {
     }
     let seed_path = dir.path().join("seed.json");
     {
-        let seed = FileRepository::new(seed_path.to_str().unwrap())
-            .await
-            .unwrap();
+        let seed = family_repo(&seed_path).await;
         seed.create_token_family(&family("b-kept", "h-b", Some(200)))
             .await
             .unwrap();
@@ -5005,7 +5002,7 @@ async fn stage_recovery_rejects_padded_versioned_owner_marker() {
     let dir = tempfile::tempdir().unwrap();
     let path_a = dir.path().join("a.json");
     {
-        let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
+        let repo_a = family_repo(&path_a).await;
         repo_a
             .create_token_family(&family("a-kept", "h-a", Some(200)))
             .await
@@ -5013,9 +5010,7 @@ async fn stage_recovery_rejects_padded_versioned_owner_marker() {
     }
     let seed_path = dir.path().join("seed.json");
     {
-        let seed = FileRepository::new(seed_path.to_str().unwrap())
-            .await
-            .unwrap();
+        let seed = family_repo(&seed_path).await;
         seed.create_token_family(&family("b-kept", "h-b", Some(200)))
             .await
             .unwrap();
@@ -5200,7 +5195,7 @@ async fn store_path_symlink_into_stage_namespace_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path_a = dir.path().join("a.json");
     {
-        let repo_a = FileRepository::new(path_a.to_str().unwrap()).await.unwrap();
+        let repo_a = family_repo(&path_a).await;
         repo_a
             .create_token_family(&family("a-kept", "h-a", Some(200)))
             .await
@@ -5211,9 +5206,7 @@ async fn store_path_symlink_into_stage_namespace_is_refused() {
     // through the real stage path.
     let seed_path = dir.path().join("seed.json");
     {
-        let seed = FileRepository::new(seed_path.to_str().unwrap())
-            .await
-            .unwrap();
+        let seed = family_repo(&seed_path).await;
         seed.create_token_family(&family("b-kept", "h-b", Some(200)))
             .await
             .unwrap();
@@ -5317,9 +5310,7 @@ async fn store_path_symlink_into_stage_namespace_is_refused() {
     let alias2 = dir.path().join("alias2");
     std::os::unix::fs::symlink(&normal_dir, &alias2).unwrap();
     let alias2_path = alias2.join("b.json");
-    let repo_alias = FileRepository::new(alias2_path.to_str().unwrap())
-        .await
-        .unwrap();
+    let repo_alias = family_repo(&alias2_path).await;
     repo_alias
         .create_token_family(&family("alias-kept", "h-alias", Some(200)))
         .await

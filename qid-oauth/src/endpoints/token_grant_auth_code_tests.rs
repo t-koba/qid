@@ -89,6 +89,7 @@ async fn authorization_code_grant_observes_validated_owner_and_rejects_stale_wri
         let code = "auth-code-value";
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let mut expected = AuthorizationCode {
+client_registration_id: client.id.clone(),
 id_token_verified_claims: None,
 userinfo_verified_claims: None,
             code_hash: util::sha256_base64url(code),
@@ -189,6 +190,7 @@ async fn failed_verifier_spends_the_authorization_code() {
     let code = "pkce-spend-code";
     let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     let auth_code = AuthorizationCode {
+client_registration_id: client.id.clone(),
 id_token_verified_claims: None,
 userinfo_verified_claims: None,
         code_hash: util::sha256_base64url(code),
@@ -294,6 +296,7 @@ async fn cimd_rejects_stale_grants_and_registration_transitions() {
     let now = util::now_seconds();
     let code = format!("{}test", client_metadata::CODE_PREFIX);
     let mut grant = AuthorizationCode {
+client_registration_id: ID.into(),
 id_token_verified_claims: None,
 userinfo_verified_claims: None,
         code_hash: util::sha256_base64url(&code),
@@ -317,7 +320,7 @@ userinfo_verified_claims: None,
         session_id: None,
         dpop_jkt: None,
     };
-    repo.create_authorization_code(&grant).await.unwrap();
+    repo.create_cimd_authorization_code(&grant).await.unwrap();
     let redeem = |value: &str| {
         client_metadata::with_document(
             state.clone(),
@@ -339,16 +342,18 @@ userinfo_verified_claims: None,
     };
     // The original resource is bound to the code; redemption need not repeat it.
     grant.code_hash = util::sha256_base64url("cimd_ac_implicit");
-    repo.create_authorization_code(&grant).await.unwrap();
+    repo.create_cimd_authorization_code(&grant).await.unwrap();
     assert_eq!(redeem("cimd_ac_implicit").await.status(), 200);
     grant.code_hash = util::sha256_base64url("ac_old");
-    repo.create_authorization_code(&grant).await.unwrap();
+    repo.create_cimd_authorization_code(&grant).await.unwrap();
     assert!(!redeem("ac_old").await.status().is_success());
     grant.code_hash = util::sha256_base64url("cimd_ac_stale");
     grant.scopes.push("write".into());
-    repo.create_authorization_code(&grant).await.unwrap();
+    repo.create_cimd_authorization_code(&grant).await.unwrap();
     assert_eq!(redeem("cimd_ac_stale").await.status(), 400);
     grant.scopes.pop();
+    grant.code_hash = util::sha256_base64url("cimd_ac_old");
+    repo.create_cimd_authorization_code(&grant).await.unwrap();
     let mut registered = refresh_test_client("registered", ID, ClientType::Public, "none");
     registered.grant_types = vec!["authorization_code".into()];
     repo.create_client(&registered).await.unwrap();
@@ -360,8 +365,6 @@ userinfo_verified_claims: None,
         .oauth
         .cimd_clients
         .clear();
-    grant.code_hash = util::sha256_base64url("cimd_ac_old");
-    repo.create_authorization_code(&grant).await.unwrap();
     let req = TokenRequest {
         grant_type: "authorization_code".into(),
         client_id: Some(ID.into()),

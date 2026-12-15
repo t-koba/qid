@@ -19,6 +19,18 @@ use crate::{
     VcRepository, WorkloadRepository,
 };
 
+// SQLite serializes writers. PostgreSQL needs a row lock through the
+// INSERT: deletion takes FOR UPDATE before sweeping grants, so it either
+// sees the committed insert or the insert sees a missing registration.
+macro_rules! fenced_insert {
+    ($repo:expr, $before:literal, $after:literal) => {
+        match $repo.database_kind {
+            SqlDatabaseKind::Postgres => concat!($before, " FOR KEY SHARE", $after),
+            SqlDatabaseKind::Sqlite => concat!($before, $after),
+        }
+    };
+}
+
 mod admin;
 mod audit;
 mod ciam;
@@ -104,6 +116,28 @@ impl SqlRepository {
         .fetch_all(&self.pool)
         .await
         .map_err(storage_to_qid_error)
+    }
+
+    /// Whether the named internal client registration still exists under the
+    /// same realm and public client id. Creation statements check this
+    /// atomically with the insert; this read only classifies a zero-row
+    /// write as a fence refusal or an identity conflict.
+    async fn client_registration_live(
+        &self,
+        registration_id: &str,
+        realm_id: &str,
+        client_id: &str,
+    ) -> QidResult<bool> {
+        let present: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM clients WHERE id = $1 AND realm_id = $2 AND client_id = $3",
+        )
+        .bind(registration_id)
+        .bind(realm_id)
+        .bind(client_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage_to_qid_error)?;
+        Ok(present.is_some())
     }
 
     pub async fn connect(url: &str) -> Result<Self, sqlx::Error> {

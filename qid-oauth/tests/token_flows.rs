@@ -473,6 +473,7 @@ async fn create_user_with_code(
     state
         .repo
         .create_authorization_code(&AuthorizationCode {
+            client_registration_id: "client-test-client".into(),
             id_token_verified_claims: None,
             userinfo_verified_claims: None,
             code_hash: util::sha256_base64url(code),
@@ -3247,6 +3248,7 @@ async fn non_pkce_code_without_redirect_uri_still_rejected() {
     state
         .repo
         .create_authorization_code(&AuthorizationCode {
+            client_registration_id: "client-test-client".into(),
             id_token_verified_claims: None,
             userinfo_verified_claims: None,
             code_hash: util::sha256_base64url(code),
@@ -3932,6 +3934,7 @@ async fn revocation_can_revoke_refresh_token_family() {
     let code = "refresh-revoke-code-123";
     let code_verifier = "d1c2b3a4e5f60718293a4b5c6d7e8f9012345678abc";
     let auth_code = AuthorizationCode {
+        client_registration_id: "client-test-client".into(),
         id_token_verified_claims: None,
         userinfo_verified_claims: None,
         code_hash: util::sha256_base64url(code),
@@ -4244,6 +4247,7 @@ async fn authorization_code_grant_succeeds() {
     let code_challenge = util::sha256_base64url(code_verifier);
 
     let auth_code = AuthorizationCode {
+        client_registration_id: "client-test-client".into(),
         id_token_verified_claims: None,
         userinfo_verified_claims: None,
         code_hash,
@@ -4374,6 +4378,7 @@ async fn authorization_code_grant_wrong_verifier_fails() {
     let code_challenge = util::sha256_base64url(correct_verifier);
 
     let auth_code = AuthorizationCode {
+        client_registration_id: "client-test-client".into(),
         id_token_verified_claims: None,
         userinfo_verified_claims: None,
         code_hash: code_hash.clone(),
@@ -6857,6 +6862,7 @@ async fn authorization_code_used_twice_fails() {
     let challenge = util::sha256_base64url(verifier);
 
     let auth_code = AuthorizationCode {
+        client_registration_id: "client-test-client".into(),
         id_token_verified_claims: None,
         userinfo_verified_claims: None,
         code_hash: code_hash.clone(),
@@ -6921,6 +6927,7 @@ async fn authorization_code_expired_fails() {
     let challenge = util::sha256_base64url(verifier);
 
     let auth_code = AuthorizationCode {
+        client_registration_id: "client-test-client".into(),
         id_token_verified_claims: None,
         userinfo_verified_claims: None,
         code_hash,
@@ -8204,6 +8211,7 @@ async fn ciba_approval_context_returns_bound_target_without_approving() {
     state
         .repo
         .store_backchannel_authentication_grant(&qid_core::models::BackchannelAuthenticationGrant {
+            client_registration_id: "client-ciba-client".into(),
             auth_req_id_hash: util::sha256_base64url(expired_id),
             client_id: "ciba-client".to_string(),
             realm_id: "test".to_string(),
@@ -9713,6 +9721,13 @@ async fn redeem_pairwise_code(
     state
         .repo
         .create_authorization_code(&AuthorizationCode {
+            client_registration_id: state
+                .repo
+                .get_client_by_client_id(&RealmId::from("test"), client_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
             id_token_verified_claims: None,
             userinfo_verified_claims: None,
             code_hash: util::sha256_base64url(&code),
@@ -10264,6 +10279,7 @@ async fn pairwise_ciba_token(
     state
         .repo
         .store_backchannel_authentication_grant(&BackchannelAuthenticationGrant {
+            client_registration_id: "client-ciba-client".into(),
             auth_req_id_hash: util::sha256_base64url("ciba-pairwise-request"),
             client_id: "ciba-client".to_string(),
             realm_id: "test".to_string(),

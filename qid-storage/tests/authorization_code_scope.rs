@@ -10,6 +10,7 @@ use qid_storage::prelude::*;
 
 fn auth_code(hash: &str, realm: &str, client: &str, user: &str, now: u64) -> AuthorizationCode {
     AuthorizationCode {
+        client_registration_id: client.into(),
         id_token_verified_claims: None,
         userinfo_verified_claims: None,
         code_hash: hash.into(),
@@ -77,6 +78,11 @@ async fn assert_scope(repo: &impl Repository, sql: bool) {
             .unwrap()
             .is_none()
     );
+    repo.create_client(&qid_core::test_helpers::sample_cross_realm_client(
+        "client-b", "b", "client-b",
+    ))
+    .await
+    .unwrap();
     let mut expected = auth_code("code-b", "b", "client-b", "user-b", now);
     expected.id_token_verified_claims =
         Some(serde_json::from_str(r#"{"claims":{"private_id":null}}"#).unwrap());

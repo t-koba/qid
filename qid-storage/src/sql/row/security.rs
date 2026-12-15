@@ -201,6 +201,7 @@ impl From<DeviceRow> for Device {
 pub(in crate::sql) struct ParRequestRow {
     request_uri: String,
     client_id: String,
+    client_registration_id: String,
     realm_id: String,
     params_json: String,
     expires_at: i64,
@@ -213,6 +214,7 @@ impl From<ParRequestRow> for ParRequest {
         Self {
             request_uri: row.request_uri,
             client_id: row.client_id,
+            client_registration_id: row.client_registration_id,
             realm_id: row.realm_id,
             params_json: serde_json::from_str(&row.params_json).unwrap_or_default(),
             expires_at: row.expires_at as u64,

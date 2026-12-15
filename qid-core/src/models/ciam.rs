@@ -11,6 +11,12 @@ pub struct CiamConsentGrant {
     pub realm_id: String,
     pub user_id: String,
     pub client_id: String,
+    /// Internal registration identity of the client that created this record
+    /// (`Client.id`, never the reusable public `client_id`). Stores refuse
+    /// creation once the named registration is gone; reads never check it,
+    /// so persisted rows written before the fence keep loading.
+    #[serde(default)]
+    pub client_registration_id: String,
     pub granted_claims: Vec<String>,
     pub terms_version: Option<String>,
     pub granted_at_epoch_seconds: u64,

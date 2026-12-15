@@ -144,6 +144,7 @@ async fn create_backchannel_authentication_grant<R: Repository>(
     let grant = BackchannelAuthenticationGrant {
         auth_req_id_hash: qid_core::util::sha256_base64url(&auth_req_id),
         client_id: req.client_id,
+        client_registration_id: client.id.clone(),
         realm_id: realm.id.clone(),
         login_hint: req.login_hint,
         binding_message: req.binding_message,
@@ -466,6 +467,7 @@ pub(crate) async fn ciba_grant<R: Repository>(
         &user,
         &grant.client_id,
         &grant.realm_id,
+        &client.id,
         &scopes,
         TokenIssueClaims {
             audience: Some(&grant.audience),

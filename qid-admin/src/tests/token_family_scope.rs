@@ -98,7 +98,13 @@ async fn revoke_route_passes_validated_realm_to_storage() {
         .unwrap();
     }
     for (id, realm) in [("target", "target-realm"), ("foreign", "foreign-realm")] {
+        repo.create_client(&qid_core::test_helpers::sample_cross_realm_client(
+            id, realm, "client",
+        ))
+        .await
+        .unwrap();
         repo.create_token_family(&TokenFamily {
+            client_registration_id: id.into(),
             userinfo_verified_claims: None,
             id: id.into(),
             realm_id: realm.into(),

@@ -14,6 +14,22 @@ pub(super) fn ensure_same_binding<T: PartialEq>(
     Ok(())
 }
 
+/// Refuse creation against a client registration that is gone: the named
+/// internal registration (`Client.id`) must still exist under the same realm
+/// and public client id. A recycled public id under a new registration does
+/// not satisfy a record bound to the deleted one.
+pub(super) fn client_registration_conflict(
+    registration_id: &str,
+    client_id: &str,
+    realm_id: &str,
+) -> QidError {
+    QidError::Conflict {
+        message: format!(
+            "client registration {registration_id} for client {client_id} in realm {realm_id} is not registered"
+        ),
+    }
+}
+
 /// Refuse a write the statement itself refused.
 ///
 /// Use after an atomic SQL statement that returns zero rows because a
@@ -45,6 +61,17 @@ pub(super) fn ensure_row_present(
     if rows_affected == 0 {
         return Err(QidError::NotFound {
             resource: resource(),
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn validate_cimd_code(code: &qid_core::models::AuthorizationCode) -> QidResult<()> {
+    if code.client_registration_id != code.client_id
+        || qid_core::oauth::cimd::identifier(&code.client_id).is_none()
+    {
+        return Err(QidError::Conflict {
+            message: "invalid CIMD client identity".into(),
         });
     }
     Ok(())

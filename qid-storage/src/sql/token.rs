@@ -22,6 +22,57 @@ async fn owned_code(db: &SqlRepository, code: &AuthorizationCode) -> QidResult<A
         })
 }
 
+impl SqlRepository {
+    async fn insert_authorization_code(
+        &self,
+        code: &AuthorizationCode,
+        cimd: bool,
+    ) -> QidResult<()> {
+        crate::domain::validate_code_selectors(code)?;
+        // The insert and the registration check form one statement, so a
+        // client deleted between authentication and code creation leaves no
+        // grant behind under a recycled public client id.
+        let result = sqlx::query(
+            fenced_insert!(self, "INSERT INTO authorization_codes (code_hash, client_id, client_registration_id, user_id, realm_id, redirect_uri, state, nonce, auth_time, acr, amr, code_challenge, code_challenge_method, scopes, resource, authorization_details, expires_at, used, created_at, session_id, dpop_jkt, id_token_verified_claims, userinfo_verified_claims) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23 WHERE ($24 = 0 AND EXISTS (SELECT 1 FROM clients WHERE id = $3 AND realm_id = $5 AND client_id = $2", ")) OR ($24 = 1 AND NOT EXISTS (SELECT 1 FROM clients WHERE realm_id = $5 AND client_id = $2))"),
+        )
+        .bind(&code.code_hash)
+        .bind(&code.client_id)
+        .bind(&code.client_registration_id)
+        .bind(&code.user_id)
+        .bind(&code.realm_id)
+        .bind(&code.redirect_uri)
+        .bind(&code.state)
+        .bind(&code.nonce)
+        .bind(code.auth_time.map(|value| value as i64))
+        .bind(&code.acr)
+        .bind(serde_json::to_string(&code.amr).unwrap_or_default())
+        .bind(&code.code_challenge)
+        .bind(&code.code_challenge_method)
+        .bind(serde_json::to_string(&code.scopes).unwrap_or_default())
+        .bind(serde_json::to_string(&code.resource).unwrap_or_default())
+        .bind(code.authorization_details.as_ref().map(|value| value.to_string()))
+        .bind(code.expires_at as i64)
+        .bind(code.used as i64)
+        .bind(code.created_at as i64)
+        .bind(&code.session_id)
+        .bind(&code.dpop_jkt)
+        .bind(encode_selector(&code.id_token_verified_claims)?)
+        .bind(encode_selector(&code.userinfo_verified_claims)?)
+        .bind(i32::from(cimd))
+        .execute(&self.pool)
+        .await
+        .map_err(storage_to_qid_error)?;
+        if result.rows_affected() == 0 {
+            return Err(crate::ownership::client_registration_conflict(
+                &code.client_registration_id,
+                &code.client_id,
+                &code.realm_id,
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl TokenRepository for SqlRepository {
     async fn cleanup_expired_verified_claims_selectors(
@@ -48,38 +99,12 @@ impl TokenRepository for SqlRepository {
     }
 
     async fn create_authorization_code(&self, code: &AuthorizationCode) -> QidResult<()> {
-        crate::domain::validate_code_selectors(code)?;
-        sqlx::query(
-            "INSERT INTO authorization_codes (code_hash, client_id, user_id, realm_id, redirect_uri, state, nonce, auth_time, acr, amr, code_challenge, code_challenge_method, scopes, resource, authorization_details, expires_at, used, created_at, session_id, dpop_jkt, id_token_verified_claims, userinfo_verified_claims) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)",
-        )
-        .bind(&code.code_hash)
-        .bind(&code.client_id)
-        .bind(&code.user_id)
-        .bind(&code.realm_id)
-        .bind(&code.redirect_uri)
-        .bind(&code.state)
-        .bind(&code.nonce)
-        .bind(code.auth_time.map(|value| value as i64))
-        .bind(&code.acr)
-        .bind(serde_json::to_string(&code.amr).unwrap_or_default())
-        .bind(&code.code_challenge)
-        .bind(&code.code_challenge_method)
-        .bind(serde_json::to_string(&code.scopes).unwrap_or_default())
-        .bind(serde_json::to_string(&code.resource).unwrap_or_default())
-        .bind(code.authorization_details.as_ref().map(|value| value.to_string()))
-        .bind(code.expires_at as i64)
-        .bind(code.used as i64)
-        .bind(code.created_at as i64)
-        .bind(&code.session_id)
-        .bind(&code.dpop_jkt)
-        .bind(encode_selector(&code.id_token_verified_claims)?)
-        .bind(encode_selector(&code.userinfo_verified_claims)?)
-        .execute(&self.pool)
-        .await
-        .map_err(storage_to_qid_error)?;
-        Ok(())
+        self.insert_authorization_code(code, false).await
     }
-
+    async fn create_cimd_authorization_code(&self, code: &AuthorizationCode) -> QidResult<()> {
+        crate::ownership::validate_cimd_code(code)?;
+        self.insert_authorization_code(code, true).await
+    }
     async fn get_authorization_code(
         &self,
         code_hash: &str,
@@ -114,12 +139,16 @@ impl TokenRepository for SqlRepository {
 
     async fn create_token_family(&self, family: &TokenFamily) -> QidResult<()> {
         crate::domain::validate_family_selector(family)?;
-        sqlx::query(
-            "INSERT INTO token_families (id, user_id, client_id, realm_id, current_refresh_hash, scopes, auth_time, acr, amr, audience, resource, authorization_details, sender_constraint, issued_at, refresh_expires_at, session_id, pairwise_subject, revoked, userinfo_verified_claims) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
+        // The insert and the registration check form one statement, so a
+        // client deleted between authentication and family creation leaves no
+        // grant behind under a recycled public client id.
+        let result = sqlx::query(
+            fenced_insert!(self, "INSERT INTO token_families (id, user_id, client_id, client_registration_id, realm_id, current_refresh_hash, scopes, auth_time, acr, amr, audience, resource, authorization_details, sender_constraint, issued_at, refresh_expires_at, session_id, pairwise_subject, revoked, userinfo_verified_claims) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20 WHERE EXISTS (SELECT 1 FROM clients WHERE id = $4 AND realm_id = $5 AND client_id = $3", ")"),
         )
         .bind(&family.id)
         .bind(&family.user_id)
         .bind(&family.client_id)
+        .bind(&family.client_registration_id)
         .bind(&family.realm_id)
         .bind(&family.current_refresh_hash)
         .bind(serde_json::to_string(&family.scopes).unwrap_or_default())
@@ -144,6 +173,15 @@ impl TokenRepository for SqlRepository {
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
+        // A duplicate key fails in the statement above; zero inserted rows
+        // mean the named registration was already gone.
+        if result.rows_affected() == 0 {
+            return Err(crate::ownership::client_registration_conflict(
+                &family.client_registration_id,
+                &family.client_id,
+                &family.realm_id,
+            ));
+        }
         Ok(())
     }
 
@@ -292,10 +330,11 @@ impl TokenRepository for SqlRepository {
 
     async fn store_par_request(&self, req: &ParRequest) -> QidResult<()> {
         let result = sqlx::query(
-            "INSERT INTO par_requests (request_uri, client_id, realm_id, params_json, expires_at, used, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (request_uri) DO NOTHING",
+            fenced_insert!(self, "INSERT INTO par_requests (request_uri, client_id, client_registration_id, realm_id, params_json, expires_at, used, created_at) SELECT $1, $2, $3, $4, $5, $6, $7, $8 WHERE EXISTS (SELECT 1 FROM clients WHERE id = $3 AND realm_id = $4 AND client_id = $2", ") ON CONFLICT (request_uri) DO NOTHING"),
         )
         .bind(&req.request_uri)
         .bind(&req.client_id)
+        .bind(&req.client_registration_id)
         .bind(&req.realm_id)
         .bind(req.params_json.to_string())
         .bind(req.expires_at as i64)
@@ -304,6 +343,21 @@ impl TokenRepository for SqlRepository {
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
+        if result.rows_affected() == 0
+            && !self
+                .client_registration_live(
+                    &req.client_registration_id,
+                    &req.realm_id,
+                    &req.client_id,
+                )
+                .await?
+        {
+            return Err(crate::ownership::client_registration_conflict(
+                &req.client_registration_id,
+                &req.client_id,
+                &req.realm_id,
+            ));
+        }
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
             format!("PAR request record ID {} already exists", req.request_uri)
         })
@@ -341,11 +395,12 @@ impl TokenRepository for SqlRepository {
         grant: &DeviceAuthorizationGrant,
     ) -> QidResult<()> {
         let result = sqlx::query(
-            "INSERT INTO device_authorization_grants (device_code_hash, user_code, client_id, realm_id, scopes, user_id, expires_at, approved_at, consumed, last_poll_at, poll_interval_seconds, created_at, resource, audience) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT DO NOTHING",
+            fenced_insert!(self, "INSERT INTO device_authorization_grants (device_code_hash, user_code, client_id, client_registration_id, realm_id, scopes, user_id, expires_at, approved_at, consumed, last_poll_at, poll_interval_seconds, created_at, resource, audience) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15 WHERE EXISTS (SELECT 1 FROM clients WHERE id = $4 AND realm_id = $5 AND client_id = $3", ") ON CONFLICT DO NOTHING"),
         )
         .bind(&grant.device_code_hash)
         .bind(&grant.user_code)
         .bind(&grant.client_id)
+        .bind(&grant.client_registration_id)
         .bind(&grant.realm_id)
         .bind(serde_json::to_string(&grant.scopes).unwrap_or_default())
         .bind(&grant.user_id)
@@ -360,6 +415,21 @@ impl TokenRepository for SqlRepository {
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
+        if result.rows_affected() == 0
+            && !self
+                .client_registration_live(
+                    &grant.client_registration_id,
+                    &grant.realm_id,
+                    &grant.client_id,
+                )
+                .await?
+        {
+            return Err(crate::ownership::client_registration_conflict(
+                &grant.client_registration_id,
+                &grant.client_id,
+                &grant.realm_id,
+            ));
+        }
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
             "device authorization grant device code hash or user code already exists".to_string()
         })
@@ -462,10 +532,11 @@ impl TokenRepository for SqlRepository {
         grant: &BackchannelAuthenticationGrant,
     ) -> QidResult<()> {
         let result = sqlx::query(
-            "INSERT INTO backchannel_authentication_grants (auth_req_id_hash, client_id, realm_id, login_hint, binding_message, scopes, user_id, expires_at, approved_at, consumed, last_poll_at, poll_interval_seconds, created_at, resource, audience) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) ON CONFLICT (auth_req_id_hash) DO NOTHING",
+            fenced_insert!(self, "INSERT INTO backchannel_authentication_grants (auth_req_id_hash, client_id, client_registration_id, realm_id, login_hint, binding_message, scopes, user_id, expires_at, approved_at, consumed, last_poll_at, poll_interval_seconds, created_at, resource, audience) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16 WHERE EXISTS (SELECT 1 FROM clients WHERE id = $3 AND realm_id = $4 AND client_id = $2", ") ON CONFLICT (auth_req_id_hash) DO NOTHING"),
         )
         .bind(&grant.auth_req_id_hash)
         .bind(&grant.client_id)
+        .bind(&grant.client_registration_id)
         .bind(&grant.realm_id)
         .bind(&grant.login_hint)
         .bind(&grant.binding_message)
@@ -482,6 +553,21 @@ impl TokenRepository for SqlRepository {
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
+        if result.rows_affected() == 0
+            && !self
+                .client_registration_live(
+                    &grant.client_registration_id,
+                    &grant.realm_id,
+                    &grant.client_id,
+                )
+                .await?
+        {
+            return Err(crate::ownership::client_registration_conflict(
+                &grant.client_registration_id,
+                &grant.client_id,
+                &grant.realm_id,
+            ));
+        }
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
             format!(
                 "backchannel authentication grant record ID {} already exists",

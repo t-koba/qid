@@ -287,6 +287,7 @@ pub(super) async fn redeem_code<R: Repository>(
         &user,
         &auth_code.client_id,
         &auth_code.realm_id,
+        &client.id,
         &scopes,
         claims,
         sub_override.as_deref(),
@@ -1022,13 +1023,15 @@ mod tests {
     fn refresh_test_family(
         id: &str,
         user_id: &str,
-        client_id: &str,
+        client: &Client,
         refresh_jti: &str,
         scopes: &[&str],
         issued_at: u64,
         deadline: Option<u64>,
     ) -> TokenFamily {
+        let client_id = &client.client_id;
         TokenFamily {
+            client_registration_id: client.id.clone(),
             userinfo_verified_claims: None,
             id: id.to_string(),
             user_id: user_id.to_string(),
@@ -1111,7 +1114,7 @@ mod tests {
         let mut family = refresh_test_family(
             &format!("{tag}-family"),
             &user.id,
-            &client_id,
+            &client,
             &format!("{tag}-jti-1"),
             &["api"],
             issued_at,
@@ -1157,7 +1160,11 @@ mod tests {
         let (_state, repo) = setup_state().await;
         let code_hash = "concurrent-double-spend-hash";
         let now = util::now_seconds();
+        let client =
+            refresh_test_client("client-id-record", "client-id", ClientType::Public, "none");
+        repo.create_client(&client).await.unwrap();
         let auth_code = AuthorizationCode {
+            client_registration_id: client.id.clone(),
             id_token_verified_claims: None,
             userinfo_verified_claims: None,
             code_hash: code_hash.to_string(),
@@ -1211,7 +1218,15 @@ mod tests {
         let (_state, repo) = setup_state().await;
         let request_uri = "urn:ietf:params:oauth:request_uri:concurrent-par";
         let now = util::now_seconds();
+        let client = refresh_test_client(
+            "par-client-record",
+            "par-client",
+            ClientType::Public,
+            "none",
+        );
+        repo.create_client(&client).await.unwrap();
         let par = ParRequest {
+            client_registration_id: client.id.clone(),
             request_uri: request_uri.to_string(),
             client_id: "par-client".to_string(),
             realm_id: "test".to_string(),
@@ -1250,7 +1265,15 @@ mod tests {
         let (_state, repo) = setup_state().await;
         let device_code_hash = "concurrent-device-code-hash";
         let now = util::now_seconds();
+        let client = refresh_test_client(
+            "device-client-record",
+            "device-client",
+            ClientType::Public,
+            "none",
+        );
+        repo.create_client(&client).await.unwrap();
         let grant = DeviceAuthorizationGrant {
+            client_registration_id: client.id.clone(),
             resource: Vec::new(),
             audience: Vec::new(),
             device_code_hash: device_code_hash.to_string(),
@@ -1311,7 +1334,7 @@ mod tests {
         let family = refresh_test_family(
             "reuse-test-family",
             &user.id.clone(),
-            "reuse-client",
+            &client,
             "original-jti",
             &["api"],
             now,
@@ -1360,7 +1383,7 @@ mod tests {
         let mut family = refresh_test_family(
             "dpop-public-family",
             &user.id.clone(),
-            "dpop-public",
+            &public_client,
             "dpop-good-jti",
             &["api"],
             now,
@@ -1402,7 +1425,7 @@ mod tests {
         let mut conf_family = refresh_test_family(
             "dpop-conf-family",
             &user.id.clone(),
-            "dpop-conf",
+            &confidential_client,
             "dpop-conf-jti",
             &["api"],
             now,
@@ -1441,7 +1464,7 @@ mod tests {
         let family = refresh_test_family(
             "scope-file-family",
             &user.id.clone(),
-            "scope-file-client",
+            &client,
             "scope-file-jti-1",
             &["read", "profile"],
             now,
@@ -1492,7 +1515,7 @@ mod tests {
         let legacy = refresh_test_family(
             "scope-legacy-family",
             &user.id.clone(),
-            "scope-file-client",
+            &client,
             "scope-legacy-jti",
             &[],
             now,
@@ -1529,7 +1552,7 @@ mod tests {
         let mut family = refresh_test_family(
             "auth-file-family",
             &user.id.clone(),
-            "auth-file-client",
+            &client,
             "auth-file-jti-1",
             &["openid"],
             now - 3600,
@@ -1568,7 +1591,7 @@ mod tests {
         let legacy = refresh_test_family(
             "auth-legacy-family",
             &user.id.clone(),
-            "auth-file-client",
+            &client,
             "auth-legacy-jti",
             &["openid"],
             now,
@@ -1606,7 +1629,7 @@ mod tests {
         let family = refresh_test_family(
             "owner-family",
             &user.id.clone(),
-            "owner-client",
+            &owner,
             "owner-jti-1",
             &["openid"],
             now,
@@ -1691,7 +1714,15 @@ mod tests {
         let (_state, repo) = setup_state().await;
         let auth_req_id_hash = "concurrent-ciba-hash";
         let now = util::now_seconds();
+        let client = refresh_test_client(
+            "ciba-client-record",
+            "ciba-client",
+            ClientType::Public,
+            "none",
+        );
+        repo.create_client(&client).await.unwrap();
         let grant = BackchannelAuthenticationGrant {
+            client_registration_id: client.id.clone(),
             resource: Vec::new(),
             audience: Vec::new(),
             auth_req_id_hash: auth_req_id_hash.to_string(),
@@ -1878,7 +1909,7 @@ mod tests {
         let mut first = refresh_test_family(
             "s1-family",
             &user.id,
-            "s2-client",
+            &client,
             "s1-jti",
             &["api"],
             now,
@@ -1889,7 +1920,7 @@ mod tests {
         let mut second = refresh_test_family(
             "s2-family",
             &user.id,
-            "s2-client",
+            &client,
             "s2-jti",
             &["api"],
             now,
@@ -1936,6 +1967,7 @@ mod tests {
         seed_linked_session(&repo, "code-sess", &user.id, now + 3600).await;
         let code = "code-sess-code-1";
         repo.create_authorization_code(&AuthorizationCode {
+            client_registration_id: client.id.clone(),
             id_token_verified_claims: None,
             userinfo_verified_claims: None,
             code_hash: util::sha256_base64url(code),
@@ -2010,6 +2042,7 @@ mod tests {
         repo.create_user(&user).await.unwrap();
         let code = "cap-code-1";
         repo.create_authorization_code(&AuthorizationCode {
+            client_registration_id: client.id.clone(),
             id_token_verified_claims: None,
             userinfo_verified_claims: None,
             code_hash: util::sha256_base64url(code),
@@ -2080,6 +2113,7 @@ mod tests {
         repo.create_user(&user).await.unwrap();
         let code = "exp-code-1";
         repo.create_authorization_code(&AuthorizationCode {
+            client_registration_id: client.id.clone(),
             id_token_verified_claims: None,
             userinfo_verified_claims: None,
             code_hash: util::sha256_base64url(code),

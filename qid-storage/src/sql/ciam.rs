@@ -15,15 +15,19 @@ impl CiamRepository for SqlRepository {
     async fn store_ciam_consent_grant(&self, grant: &CiamConsentGrant) -> QidResult<()> {
         grant.validate()?;
         crate::domain::validate_ciam_consent_grant_state(grant)?;
+        // The insert and the registration check form one statement, so a
+        // grant bound to a deleted registration cannot be created under a
+        // recycled public client id.
         let result = sqlx::query(
-            "INSERT INTO ciam_consent_grants (id, realm_id, user_id, client_id, granted_claims_json, terms_version, granted_at_epoch_seconds, revoked) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-             ON CONFLICT(id) DO UPDATE SET granted_claims_json = excluded.granted_claims_json, terms_version = excluded.terms_version, granted_at_epoch_seconds = excluded.granted_at_epoch_seconds, revoked = excluded.revoked \
-             WHERE ciam_consent_grants.realm_id = excluded.realm_id AND ciam_consent_grants.user_id = excluded.user_id AND ciam_consent_grants.client_id = excluded.client_id",
+            fenced_insert!(self, "INSERT INTO ciam_consent_grants (id, realm_id, user_id, client_id, client_registration_id, granted_claims_json, terms_version, granted_at_epoch_seconds, revoked) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9 WHERE EXISTS (SELECT 1 FROM clients WHERE id = $5 AND realm_id = $2 AND client_id = $4", ") \
+             ON CONFLICT(id) DO UPDATE SET client_registration_id = excluded.client_registration_id, granted_claims_json = excluded.granted_claims_json, terms_version = excluded.terms_version, granted_at_epoch_seconds = excluded.granted_at_epoch_seconds, revoked = excluded.revoked \
+             WHERE ciam_consent_grants.realm_id = excluded.realm_id AND ciam_consent_grants.user_id = excluded.user_id AND ciam_consent_grants.client_id = excluded.client_id"),
         )
         .bind(&grant.id)
         .bind(&grant.realm_id)
         .bind(&grant.user_id)
         .bind(&grant.client_id)
+        .bind(&grant.client_registration_id)
         .bind(serde_json::to_string(&grant.granted_claims).unwrap_or_default())
         .bind(&grant.terms_version)
         .bind(grant.granted_at_epoch_seconds as i64)
@@ -31,6 +35,21 @@ impl CiamRepository for SqlRepository {
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
+        if result.rows_affected() == 0
+            && !self
+                .client_registration_live(
+                    &grant.client_registration_id,
+                    &grant.realm_id,
+                    &grant.client_id,
+                )
+                .await?
+        {
+            return Err(crate::ownership::client_registration_conflict(
+                &grant.client_registration_id,
+                &grant.client_id,
+                &grant.realm_id,
+            ));
+        }
         crate::ownership::ensure_upsert_applied(result.rows_affected(), || {
             format!("CIAM consent grant {} belongs to another owner", grant.id)
         })

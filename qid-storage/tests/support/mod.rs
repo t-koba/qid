@@ -5,7 +5,7 @@ use qid_core::error::QidError;
 use qid_core::models::{
     AccessToken, Admin, AdminApproval, AdminElevation, AuditEvent, AuditRetentionConfig,
     AuthorizationCode, BackchannelAuthenticationGrant, CiamBrand, CiamConsentGrant,
-    CiamIdentityLink, CiamProgressiveProfile, CiamVerificationChallengeRecord, Client, ClientType,
+    CiamIdentityLink, CiamProgressiveProfile, CiamVerificationChallengeRecord, Client,
     CustomDomain, DelegatedTenantAdmin, Device, DeviceAuthorizationGrant, FedCmIdentity,
     IgaAccessGrantRecord, IgaAccessRequestRecord, IgaAccessReviewCampaignRecord,
     IgaAccessReviewDecisionRecord, IgaApprovalRecord, IgaCertificationRecord, IgaFindingRecord,
@@ -487,7 +487,7 @@ where
 
 pub async fn assert_ciam_consent_grant_owner_conflict<R>(repo: &R)
 where
-    R: RealmRepository + UserRepository + CiamRepository,
+    R: ClientRepository + RealmRepository + UserRepository + CiamRepository,
 {
     repo.create_realm(
         &"tenant-consent".into(),
@@ -524,7 +524,15 @@ where
         .expect("create consent user failed");
     }
 
+    repo.create_client(&sample_cross_realm_client(
+        "client-consent",
+        "realm-consent",
+        "client-consent",
+    ))
+    .await
+    .unwrap();
     let grant = CiamConsentGrant {
+        client_registration_id: "client-consent".to_string(),
         id: "consent-owner-1".to_string(),
         realm_id: "realm-consent".to_string(),
         user_id: "user-consent".to_string(),
@@ -567,7 +575,14 @@ where
         "cross-user reuse must conflict, got {error:?}"
     );
 
+    let other_realm_client = sample_cross_realm_client(
+        "other-realm-client",
+        "realm-consent-other",
+        &updated.client_id,
+    );
+    repo.create_client(&other_realm_client).await.unwrap();
     let mut cross_realm = updated.clone();
+    cross_realm.client_registration_id = other_realm_client.id;
     cross_realm.realm_id = "realm-consent-other".to_string();
     cross_realm.user_id = "user-consent-realm".to_string();
     cross_realm.granted_claims = vec!["phone".to_string()];
@@ -580,7 +595,11 @@ where
         "cross-realm reuse must conflict, got {error:?}"
     );
 
+    let other_client =
+        sample_cross_realm_client("other-client-id", &updated.realm_id, "client-other");
+    repo.create_client(&other_client).await.unwrap();
     let mut cross_client = updated.clone();
+    cross_client.client_registration_id = other_client.id;
     cross_client.client_id = "client-other".to_string();
     cross_client.granted_claims = vec!["phone".to_string()];
     let error = repo
@@ -744,7 +763,7 @@ where
 
 pub async fn assert_ciam_consent_grant_revoke_idempotent<R>(repo: &R)
 where
-    R: RealmRepository + UserRepository + CiamRepository,
+    R: ClientRepository + RealmRepository + UserRepository + CiamRepository,
 {
     repo.create_realm(
         &"tenant-consent-revoke".into(),
@@ -782,7 +801,15 @@ where
         "unknown consent revoke must create no grant"
     );
 
+    repo.create_client(&sample_cross_realm_client(
+        "client-consent-revoke",
+        "realm-consent-revoke",
+        "client-consent-revoke",
+    ))
+    .await
+    .unwrap();
     let grant = CiamConsentGrant {
+        client_registration_id: "client-consent-revoke".to_string(),
         id: "consent-revoke-1".to_string(),
         realm_id: "realm-consent-revoke".to_string(),
         user_id: "user-consent-revoke".to_string(),
@@ -1120,33 +1147,7 @@ where
     );
 }
 
-pub fn sample_cross_realm_client(id: &str, realm_id: &str, client_id: &str) -> Client {
-    Client {
-        id: id.to_string(),
-        realm_id: realm_id.to_string(),
-        client_id: client_id.to_string(),
-        client_type: ClientType::Public,
-        token_endpoint_auth_method: "none".to_string(),
-        client_secret_hash: None,
-        mtls_certificate_thumbprints: Vec::new(),
-        jwks: qid_core::models::default_client_jwks(),
-        redirect_uris: vec!["https://app.example.com/callback".to_string()],
-        grant_types: vec!["authorization_code".to_string()],
-        client_name: None,
-        client_uri: None,
-        logo_uri: None,
-        contacts: Vec::new(),
-        post_logout_redirect_uris: Vec::new(),
-        default_max_age: None,
-        require_auth_time: false,
-        sector_identifier_uri: None,
-        subject_type: None,
-        backchannel_logout_uri: None,
-        frontchannel_logout_uri: None,
-        backchannel_client_notification_endpoint: None,
-        require_pushed_authorization_requests: false,
-    }
-}
+pub use qid_core::test_helpers::sample_cross_realm_client;
 
 /// WebAuthn record IDs and raw credential IDs are globally unique, so neither
 /// can be reused to attach another authenticator, even for the same user.
@@ -4097,9 +4098,25 @@ where
 
 pub async fn assert_par_request_consumption<R>(repo: &R)
 where
-    R: TokenRepository,
+    R: ClientRepository + RealmRepository + TokenRepository,
 {
+    repo.create_realm(
+        &"tenant".into(),
+        &"realm-par-consumption".into(),
+        "https://fixture.example.com",
+        None,
+    )
+    .await
+    .unwrap();
+    repo.create_client(&sample_cross_realm_client(
+        "client-par-consumption",
+        "realm-par-consumption",
+        "client-par-consumption",
+    ))
+    .await
+    .unwrap();
     let mut expected = ParRequest {
+        client_registration_id: "client-par-consumption".into(),
         request_uri: "urn:par:consumption-contract".into(),
         client_id: "client-par-consumption".into(),
         realm_id: "realm-par-consumption".into(),
@@ -4158,9 +4175,25 @@ where
 
 pub async fn assert_par_request_identity_conflict<R>(repo: &R)
 where
-    R: TokenRepository,
+    R: ClientRepository + RealmRepository + TokenRepository,
 {
+    repo.create_realm(
+        &"tenant".into(),
+        &"realm-par-contract".into(),
+        "https://fixture.example.com",
+        None,
+    )
+    .await
+    .unwrap();
+    repo.create_client(&sample_cross_realm_client(
+        "client-par-contract",
+        "realm-par-contract",
+        "client-par-contract",
+    ))
+    .await
+    .unwrap();
     let initial = ParRequest {
+        client_registration_id: "client-par-contract".into(),
         request_uri: "urn:par:identity-contract".into(),
         client_id: "client-par-contract".into(),
         realm_id: "realm-par-contract".into(),
@@ -4176,7 +4209,23 @@ where
         .await
         .expect("consume initial PAR request");
 
+    repo.create_realm(
+        &"tenant".into(),
+        &"other-realm".into(),
+        "https://other-fixture.example.com",
+        None,
+    )
+    .await
+    .unwrap();
+    repo.create_client(&sample_cross_realm_client(
+        "other-client",
+        "other-realm",
+        "other-client",
+    ))
+    .await
+    .unwrap();
     let duplicate = ParRequest {
+        client_registration_id: "other-client".into(),
         request_uri: initial.request_uri.clone(),
         client_id: "other-client".into(),
         realm_id: "other-realm".into(),
@@ -4214,7 +4263,7 @@ where
 /// incumbent keeps its owner, payload and lifecycle state.
 pub async fn assert_device_authorization_grant_create_only<R>(repo: &R)
 where
-    R: RealmRepository + UserRepository + TokenRepository,
+    R: ClientRepository + RealmRepository + UserRepository + TokenRepository,
 {
     let realm = RealmId("realm-device-contract".to_string());
     repo.create_realm(
@@ -4239,7 +4288,15 @@ where
         .await
         .expect("create device contract user failed");
 
+    repo.create_client(&sample_cross_realm_client(
+        "client-device-contract",
+        "realm-device-contract",
+        "client-device-contract",
+    ))
+    .await
+    .unwrap();
     let incumbent = DeviceAuthorizationGrant {
+        client_registration_id: "client-device-contract".into(),
         resource: vec!["https://api.example.com/device".into()],
         audience: vec!["api://device".into()],
         device_code_hash: "device-code-contract".into(),
@@ -4270,7 +4327,23 @@ where
 
     // A second grant for the same device code hash is refused, even with a
     // changed owner and payload and reset lifecycle fields.
+    repo.create_realm(
+        &"tenant".into(),
+        &"other-realm".into(),
+        "https://other-fixture.example.com",
+        None,
+    )
+    .await
+    .unwrap();
+    repo.create_client(&sample_cross_realm_client(
+        "other-client",
+        "other-realm",
+        "other-client",
+    ))
+    .await
+    .unwrap();
     let duplicate_hash = DeviceAuthorizationGrant {
+        client_registration_id: "other-client".into(),
         resource: Vec::new(),
         audience: Vec::new(),
         device_code_hash: incumbent.device_code_hash.clone(),
@@ -4314,6 +4387,7 @@ where
     // A second grant that carries the incumbent user code under a distinct
     // hash is refused, and the new hash stays absent.
     let duplicate_code = DeviceAuthorizationGrant {
+        client_registration_id: "other-client".into(),
         resource: Vec::new(),
         audience: Vec::new(),
         device_code_hash: "device-code-contract-other".into(),
@@ -4362,7 +4436,7 @@ where
 /// different user conflicts and leaves the first approver and user code intact.
 pub async fn assert_device_authorization_grant_approval_is_one_time<R>(repo: &R)
 where
-    R: RealmRepository + UserRepository + TokenRepository,
+    R: ClientRepository + RealmRepository + UserRepository + TokenRepository,
 {
     let realm = RealmId("realm-device-approval-contract".to_string());
     repo.create_realm(
@@ -4393,7 +4467,15 @@ where
         .await
         .expect("create device approval contract user failed");
     }
+    repo.create_client(&sample_cross_realm_client(
+        "device-approval-contract-client",
+        realm.as_str(),
+        "device-approval-contract-client",
+    ))
+    .await
+    .unwrap();
     let grant = DeviceAuthorizationGrant {
+        client_registration_id: "device-approval-contract-client".into(),
         resource: Vec::new(),
         audience: Vec::new(),
         device_code_hash: "device-approval-contract-hash".into(),
@@ -4440,6 +4522,7 @@ where
     // repository, so an atomic one-time approval must still yield one winner
     // and one conflict regardless of which future is polled first.
     let concurrent_grant = DeviceAuthorizationGrant {
+        client_registration_id: "device-approval-contract-client".into(),
         resource: Vec::new(),
         audience: Vec::new(),
         device_code_hash: "device-approval-contract-concurrent-hash".into(),
@@ -4523,7 +4606,7 @@ where
 /// approval, consumed and poll state.
 pub async fn assert_backchannel_authentication_grant_create_only<R>(repo: &R)
 where
-    R: RealmRepository + UserRepository + TokenRepository,
+    R: ClientRepository + RealmRepository + UserRepository + TokenRepository,
 {
     let realm = RealmId("realm-backchannel-contract".to_string());
     repo.create_realm(
@@ -4548,7 +4631,15 @@ where
         .await
         .expect("create backchannel contract user failed");
 
+    repo.create_client(&sample_cross_realm_client(
+        "client-backchannel-contract",
+        "realm-backchannel-contract",
+        "client-backchannel-contract",
+    ))
+    .await
+    .unwrap();
     let incumbent = BackchannelAuthenticationGrant {
+        client_registration_id: "client-backchannel-contract".into(),
         resource: vec!["https://api.example.com/ciba".into()],
         audience: vec!["api://ciba".into()],
         auth_req_id_hash: "auth-req-contract".into(),
@@ -4584,7 +4675,23 @@ where
 
     // A second grant for the same hash is refused, even with a changed owner
     // and payload and reset lifecycle fields.
+    repo.create_realm(
+        &"tenant".into(),
+        &"other-realm".into(),
+        "https://other-fixture.example.com",
+        None,
+    )
+    .await
+    .unwrap();
+    repo.create_client(&sample_cross_realm_client(
+        "other-client",
+        "other-realm",
+        "other-client",
+    ))
+    .await
+    .unwrap();
     let duplicate = BackchannelAuthenticationGrant {
+        client_registration_id: "other-client".into(),
         resource: Vec::new(),
         audience: Vec::new(),
         auth_req_id_hash: incumbent.auth_req_id_hash.clone(),
@@ -6241,13 +6348,14 @@ where
             .expect("create client for refresh delete contract failed");
     }
 
-    fn family(id: &str, realm: &str, client_id: &str, hash: &str) -> TokenFamily {
+    fn family(id: &str, client: &Client, hash: &str) -> TokenFamily {
         TokenFamily {
+            client_registration_id: client.id.clone(),
             userinfo_verified_claims: Some(serde_json::from_str("{}").unwrap()),
             id: id.into(),
             user_id: "client-delete-refresh-user".into(),
-            client_id: client_id.into(),
-            realm_id: realm.into(),
+            client_id: client.client_id.clone(),
+            realm_id: client.realm_id.clone(),
             current_refresh_hash: hash.into(),
             scopes: vec!["read".into()],
             auth_time: Some(100),
@@ -6265,24 +6373,13 @@ where
         }
     }
 
-    let old_family = family(
-        "client-delete-refresh-old-family",
-        realm.as_str(),
-        "reused-app",
-        "old",
-    );
+    let old_family = family("client-delete-refresh-old-family", &old, "old");
     let neighbour_family = family(
         "client-delete-refresh-neighbour-family",
-        realm.as_str(),
-        "other-app",
+        &neighbour,
         "neighbour",
     );
-    let across_family = family(
-        "client-delete-refresh-across-family",
-        other_realm.as_str(),
-        "reused-app",
-        "across",
-    );
+    let across_family = family("client-delete-refresh-across-family", &across, "across");
     for family in [&old_family, &neighbour_family, &across_family] {
         repo.create_token_family(family)
             .await
@@ -6319,11 +6416,20 @@ where
     repo.delete_client(&realm, &old.id)
         .await
         .expect("delete client registration failed");
+    let stale = family("client-delete-refresh-fresh", &old, "fresh");
+    assert!(matches!(
+        repo.create_token_family(&stale).await,
+        Err(QidError::Conflict { .. })
+    ));
     let replacement =
         sample_cross_realm_client("client-delete-refresh-new", realm.as_str(), "reused-app");
     repo.create_client(&replacement)
         .await
         .expect("recreate client with the same public id failed");
+    assert!(matches!(
+        repo.create_token_family(&stale).await,
+        Err(QidError::Conflict { .. })
+    ));
     assert_eq!(
         repo.get_client_by_client_id(&realm, "reused-app")
             .await
@@ -6362,12 +6468,7 @@ where
     );
 
     // A fresh grant of the same user under the recreated client works.
-    let fresh = family(
-        "client-delete-refresh-fresh",
-        realm.as_str(),
-        "reused-app",
-        "fresh",
-    );
+    let fresh = family("client-delete-refresh-fresh", &replacement, "fresh");
     repo.create_token_family(&fresh)
         .await
         .expect("create fresh family failed");
@@ -6649,14 +6750,15 @@ where
             .expect("create client for pending grant delete contract failed");
     }
 
-    fn code(hash: &str, realm_id: &str, client_id: &str, user_id: &str) -> AuthorizationCode {
+    fn code(hash: &str, client: &Client, user_id: &str) -> AuthorizationCode {
         AuthorizationCode {
+            client_registration_id: client.id.clone(),
             id_token_verified_claims: Some(serde_json::from_str("{}").unwrap()),
             userinfo_verified_claims: Some(serde_json::from_str("{}").unwrap()),
             code_hash: hash.into(),
-            client_id: client_id.into(),
+            client_id: client.client_id.clone(),
             user_id: user_id.into(),
-            realm_id: realm_id.into(),
+            realm_id: client.realm_id.clone(),
             redirect_uri: "https://app.example.com/callback".into(),
             state: None,
             nonce: None,
@@ -6675,17 +6777,13 @@ where
             dpop_jkt: None,
         }
     }
-    fn device(
-        hash: &str,
-        realm_id: &str,
-        client_id: &str,
-        user_id: &str,
-    ) -> DeviceAuthorizationGrant {
+    fn device(hash: &str, client: &Client, user_id: &str) -> DeviceAuthorizationGrant {
         DeviceAuthorizationGrant {
+            client_registration_id: client.id.clone(),
             device_code_hash: hash.into(),
             user_code: hash.into(),
-            client_id: client_id.into(),
-            realm_id: realm_id.into(),
+            client_id: client.client_id.clone(),
+            realm_id: client.realm_id.clone(),
             scopes: vec!["openid".into()],
             resource: Vec::new(),
             audience: Vec::new(),
@@ -6698,16 +6796,12 @@ where
             created_at: 100,
         }
     }
-    fn ciba(
-        hash: &str,
-        realm_id: &str,
-        client_id: &str,
-        user_id: &str,
-    ) -> BackchannelAuthenticationGrant {
+    fn ciba(hash: &str, client: &Client, user_id: &str) -> BackchannelAuthenticationGrant {
         BackchannelAuthenticationGrant {
+            client_registration_id: client.id.clone(),
             auth_req_id_hash: hash.into(),
-            client_id: client_id.into(),
-            realm_id: realm_id.into(),
+            client_id: client.client_id.clone(),
+            realm_id: client.realm_id.clone(),
             login_hint: user_id.into(),
             binding_message: None,
             scopes: vec!["openid".into()],
@@ -6722,11 +6816,12 @@ where
             created_at: 100,
         }
     }
-    fn par(uri: &str, realm_id: &str, client_id: &str) -> ParRequest {
+    fn par(uri: &str, client: &Client) -> ParRequest {
         ParRequest {
+            client_registration_id: client.id.clone(),
             request_uri: uri.into(),
-            client_id: client_id.into(),
-            realm_id: realm_id.into(),
+            client_id: client.client_id.clone(),
+            realm_id: client.realm_id.clone(),
             params_json: serde_json::json!({"scope": "openid"}),
             expires_at: 9_999_999_999,
             used: false,
@@ -6738,77 +6833,56 @@ where
     let old_grants = (
         code(
             "code-client-delete-pending-old",
-            realm.as_str(),
-            "reused-pending-app",
+            &old,
             "client-delete-pending-user",
         ),
         device(
             "device-client-delete-pending-old",
-            realm.as_str(),
-            "reused-pending-app",
+            &old,
             "client-delete-pending-user",
         ),
         ciba(
             "ciba-client-delete-pending-old",
-            realm.as_str(),
-            "reused-pending-app",
+            &old,
             "client-delete-pending-user",
         ),
-        par(
-            "urn:qid:par:client-delete-pending-old",
-            realm.as_str(),
-            "reused-pending-app",
-        ),
+        par("urn:qid:par:client-delete-pending-old", &old),
     );
     let neighbour_grants = (
         code(
             "code-client-delete-pending-neighbour",
-            realm.as_str(),
-            "other-pending-app",
+            &neighbour,
             "client-delete-pending-user",
         ),
         device(
             "device-client-delete-pending-neighbour",
-            realm.as_str(),
-            "other-pending-app",
+            &neighbour,
             "client-delete-pending-user",
         ),
         ciba(
             "ciba-client-delete-pending-neighbour",
-            realm.as_str(),
-            "other-pending-app",
+            &neighbour,
             "client-delete-pending-user",
         ),
-        par(
-            "urn:qid:par:client-delete-pending-neighbour",
-            realm.as_str(),
-            "other-pending-app",
-        ),
+        par("urn:qid:par:client-delete-pending-neighbour", &neighbour),
     );
     let across_grants = (
         code(
             "code-client-delete-pending-across",
-            other_realm.as_str(),
-            "reused-pending-app",
+            &across,
             "client-delete-pending-user-other",
         ),
         device(
             "device-client-delete-pending-across",
-            other_realm.as_str(),
-            "reused-pending-app",
+            &across,
             "client-delete-pending-user-other",
         ),
         ciba(
             "ciba-client-delete-pending-across",
-            other_realm.as_str(),
-            "reused-pending-app",
+            &across,
             "client-delete-pending-user-other",
         ),
-        par(
-            "urn:qid:par:client-delete-pending-across",
-            other_realm.as_str(),
-            "reused-pending-app",
-        ),
+        par("urn:qid:par:client-delete-pending-across", &across),
     );
     for bundle in [&old_grants, &neighbour_grants, &across_grants] {
         repo.create_authorization_code(&bundle.0)
@@ -6893,6 +6967,20 @@ where
     repo.delete_client(&realm, &old.id)
         .await
         .expect("delete client registration failed");
+    let stale_par = par("urn:qid:par:client-delete-pending-fresh", &old);
+    let stale_device = device(
+        "device-client-delete-pending-fresh",
+        &old,
+        "client-delete-pending-user",
+    );
+    assert!(matches!(
+        repo.store_par_request(&stale_par).await,
+        Err(QidError::Conflict { .. })
+    ));
+    assert!(matches!(
+        repo.store_device_authorization_grant(&stale_device).await,
+        Err(QidError::Conflict { .. })
+    ));
     assert_eq!(
         used(repo, &old_grants).await,
         [true; 4],
@@ -6940,30 +7028,31 @@ where
     repo.create_client(&replacement)
         .await
         .expect("recreate client with the same public id failed");
+    assert!(matches!(
+        repo.store_par_request(&stale_par).await,
+        Err(QidError::Conflict { .. })
+    ));
+    assert!(matches!(
+        repo.store_device_authorization_grant(&stale_device).await,
+        Err(QidError::Conflict { .. })
+    ));
     let fresh = (
         code(
             "code-client-delete-pending-fresh",
-            realm.as_str(),
-            "reused-pending-app",
+            &replacement,
             "client-delete-pending-user",
         ),
         device(
             "device-client-delete-pending-fresh",
-            realm.as_str(),
-            "reused-pending-app",
+            &replacement,
             "client-delete-pending-user",
         ),
         ciba(
             "ciba-client-delete-pending-fresh",
-            realm.as_str(),
-            "reused-pending-app",
+            &replacement,
             "client-delete-pending-user",
         ),
-        par(
-            "urn:qid:par:client-delete-pending-fresh",
-            realm.as_str(),
-            "reused-pending-app",
-        ),
+        par("urn:qid:par:client-delete-pending-fresh", &replacement),
     );
     for bundle in [&fresh] {
         repo.create_authorization_code(&bundle.0)

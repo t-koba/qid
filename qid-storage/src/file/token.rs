@@ -61,6 +61,46 @@ impl Store {
     }
 }
 
+impl FileRepository {
+    async fn insert_authorization_code(
+        &self,
+        code: &AuthorizationCode,
+        cimd: bool,
+    ) -> QidResult<()> {
+        crate::domain::validate_code_selectors(code)?;
+        let mut store = self.store.write().await;
+        if cimd {
+            if store
+                .clients
+                .values()
+                .any(|c| c.realm_id == code.realm_id && c.client_id == code.client_id)
+            {
+                return Err(QidError::Conflict {
+                    message: "CIMD client already registered".into(),
+                });
+            }
+        } else {
+            Self::client_registration_live(
+                &store.clients,
+                &code.client_registration_id,
+                &code.realm_id,
+                &code.client_id,
+            )?;
+        }
+        if store.authorization_codes.contains_key(&code.code_hash) {
+            return Err(QidError::Storage {
+                message: format!("duplicate code {}", code.code_hash),
+            });
+        }
+        store.selectors.add_code(code);
+        store
+            .authorization_codes
+            .insert(code.code_hash.clone(), code.clone());
+        drop(store);
+        self.save().await
+    }
+}
+
 #[async_trait]
 impl TokenRepository for FileRepository {
     async fn cleanup_expired_verified_claims_selectors(
@@ -133,21 +173,12 @@ impl TokenRepository for FileRepository {
     }
 
     async fn create_authorization_code(&self, code: &AuthorizationCode) -> QidResult<()> {
-        crate::domain::validate_code_selectors(code)?;
-        let mut store = self.store.write().await;
-        if store.authorization_codes.contains_key(&code.code_hash) {
-            return Err(QidError::Storage {
-                message: format!("duplicate code {}", code.code_hash),
-            });
-        }
-        store.selectors.add_code(code);
-        store
-            .authorization_codes
-            .insert(code.code_hash.clone(), code.clone());
-        drop(store);
-        self.save().await
+        self.insert_authorization_code(code, false).await
     }
-
+    async fn create_cimd_authorization_code(&self, code: &AuthorizationCode) -> QidResult<()> {
+        crate::ownership::validate_cimd_code(code)?;
+        self.insert_authorization_code(code, true).await
+    }
     async fn get_authorization_code(
         &self,
         code_hash: &str,
@@ -189,6 +220,12 @@ impl TokenRepository for FileRepository {
             None
         };
         let mut store = self.store.write().await;
+        Self::client_registration_live(
+            &store.clients,
+            &family.client_registration_id,
+            &family.realm_id,
+            &family.client_id,
+        )?;
         if store.token_families.contains_key(&family.id) {
             return Err(QidError::Storage {
                 message: format!("duplicate family {}", family.id),
@@ -331,7 +368,16 @@ impl TokenRepository for FileRepository {
     }
 
     async fn store_par_request(&self, req: &ParRequest) -> QidResult<()> {
-        self.insert_new(req, |store| &mut store.par_requests).await
+        let mut store = self.store.write().await;
+        Self::client_registration_live(
+            &store.clients,
+            &req.client_registration_id,
+            &req.realm_id,
+            &req.client_id,
+        )?;
+        insert::insert_new_record(&mut store.par_requests, req)?;
+        drop(store);
+        self.save().await
     }
 
     async fn get_par_request(&self, request_uri: &str) -> QidResult<Option<ParRequest>> {
@@ -362,8 +408,16 @@ impl TokenRepository for FileRepository {
         &self,
         grant: &DeviceAuthorizationGrant,
     ) -> QidResult<()> {
-        self.insert_new(grant, |store| &mut store.device_authorization_grants)
-            .await
+        let mut store = self.store.write().await;
+        Self::client_registration_live(
+            &store.clients,
+            &grant.client_registration_id,
+            &grant.realm_id,
+            &grant.client_id,
+        )?;
+        insert::insert_new_record(&mut store.device_authorization_grants, grant)?;
+        drop(store);
+        self.save().await
     }
 
     async fn get_device_authorization_grant(
@@ -455,8 +509,16 @@ impl TokenRepository for FileRepository {
         &self,
         grant: &BackchannelAuthenticationGrant,
     ) -> QidResult<()> {
-        self.insert_new(grant, |store| &mut store.backchannel_authentication_grants)
-            .await
+        let mut store = self.store.write().await;
+        Self::client_registration_live(
+            &store.clients,
+            &grant.client_registration_id,
+            &grant.realm_id,
+            &grant.client_id,
+        )?;
+        insert::insert_new_record(&mut store.backchannel_authentication_grants, grant)?;
+        drop(store);
+        self.save().await
     }
 
     async fn get_backchannel_authentication_grant(

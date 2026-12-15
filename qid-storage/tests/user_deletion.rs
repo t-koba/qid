@@ -17,6 +17,11 @@ async fn seed(repo: &impl Repository) {
     )
     .await
     .unwrap();
+    repo.create_client(&qid_core::test_helpers::sample_cross_realm_client(
+        "client", "realm", "client",
+    ))
+    .await
+    .unwrap();
     for id in ["target", "survivor"] {
         repo.create_user(&User {
             id: id.into(),
@@ -112,6 +117,7 @@ async fn seed(repo: &impl Repository) {
         ("survivor", "survivor", Some("survivor")),
     ] {
         repo.create_authorization_code(&AuthorizationCode {
+            client_registration_id: "client".into(),
             id_token_verified_claims: None,
             userinfo_verified_claims: None,
             code_hash: id.into(),
@@ -138,6 +144,7 @@ async fn seed(repo: &impl Repository) {
         .await
         .unwrap();
         repo.create_token_family(&TokenFamily {
+            client_registration_id: "client".into(),
             userinfo_verified_claims: None,
             id: id.into(),
             user_id: owner.into(),
@@ -202,6 +209,7 @@ async fn seed(repo: &impl Repository) {
     for owner in [Some("target"), Some("survivor"), None] {
         let id = owner.unwrap_or("pending");
         repo.store_device_authorization_grant(&DeviceAuthorizationGrant {
+            client_registration_id: "client".into(),
             resource: Vec::new(),
             audience: Vec::new(),
             device_code_hash: id.into(),
@@ -220,6 +228,7 @@ async fn seed(repo: &impl Repository) {
         .await
         .unwrap();
         repo.store_backchannel_authentication_grant(&BackchannelAuthenticationGrant {
+            client_registration_id: "client".into(),
             resource: Vec::new(),
             audience: Vec::new(),
             auth_req_id_hash: id.into(),
@@ -425,6 +434,7 @@ async fn sql_authentication_ownership_migration_drops_orphans_and_preserves_live
             ('pending', 'client', 'realm', 'hint', NULL, '[]', NULL, 1000, NULL, 0, 100, 120, 10);")
         .execute(&pool).await.unwrap();
     let code = serde_json::to_value(AuthorizationCode {
+        client_registration_id: String::new(),
         id_token_verified_claims: None,
         userinfo_verified_claims: None,
         code_hash: "live".into(),
@@ -483,6 +493,12 @@ async fn sql_authentication_ownership_migration_drops_orphans_and_preserves_live
     .execute(&pool)
     .await
     .unwrap();
+    for sql in [
+        include_str!("../migrations/20250618000029_ciam_records.sql"),
+        include_str!("../migrations/20261215000001_client_registration_fence.sql"),
+    ] {
+        sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+    }
     assert_eq!(
         serde_json::to_value(repo.get_authorization_code("live").await.unwrap()).unwrap(),
         code
@@ -506,7 +522,7 @@ async fn sql_authentication_ownership_migration_drops_orphans_and_preserves_live
             json!({
                 "device_code_hash": id,
                 "user_code": id,
-                "client_id": "client",
+                "client_id": "client", "client_registration_id": "",
                 "realm_id": "realm",
                 "scopes": if live { json!(["openid"]) } else { json!([]) },
                 "resource": [],
@@ -530,7 +546,7 @@ async fn sql_authentication_ownership_migration_drops_orphans_and_preserves_live
             .unwrap(),
             json!({
                 "auth_req_id_hash": id,
-                "client_id": "client",
+                "client_id": "client", "client_registration_id": "",
                 "realm_id": "realm",
                 "login_hint": "hint",
                 "binding_message": if live { Some("binding") } else { None },

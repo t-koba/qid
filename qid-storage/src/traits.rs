@@ -286,6 +286,11 @@ pub trait ClientRepository: Send + Sync + 'static {
     /// are marked used and device and CIBA grants are marked consumed. Records
     /// stay for audit. A missing or foreign ID is a no-op that leaves them live.
     /// Other clients, realms and later grants are unaffected.
+    ///
+    /// Creation of registered-client codes, refresh families, PAR requests,
+    /// device/CIBA grants and CIAM consent checks the same realm, public ID
+    /// and internal `Client.id` at write time. Reusing a public ID does not
+    /// admit writes authenticated against the old registration.
     async fn delete_client(&self, realm_id: &RealmId, id: &str) -> QidResult<()>;
 }
 
@@ -320,6 +325,8 @@ pub trait TokenRepository: Send + Sync + 'static {
         limit: u32,
     ) -> QidResult<u64>;
     async fn create_authorization_code(&self, code: &AuthorizationCode) -> QidResult<()>;
+    /// Only for admitted metadata-document clients, which have no registration.
+    async fn create_cimd_authorization_code(&self, code: &AuthorizationCode) -> QidResult<()>;
     async fn get_authorization_code(&self, code_hash: &str)
     -> QidResult<Option<AuthorizationCode>>;
     async fn mark_authorization_code_used(&self, code: &AuthorizationCode) -> QidResult<()>;

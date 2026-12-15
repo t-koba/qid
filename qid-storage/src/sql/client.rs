@@ -321,13 +321,19 @@ impl ClientRepository for SqlRepository {
         let mut tx = self.pool.begin().await.map_err(storage_to_qid_error)?;
         // Grants carry the public client id, so read it from the registration
         // being removed. A missing or foreign ID changes nothing.
-        let client_id: Option<String> =
-            sqlx::query_scalar("SELECT client_id FROM clients WHERE realm_id = $1 AND id = $2")
-                .bind(realm_id.as_str())
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(storage_to_qid_error)?;
+        let client_id: Option<String> = sqlx::query_scalar(match self.database_kind {
+            SqlDatabaseKind::Postgres => {
+                "SELECT client_id FROM clients WHERE realm_id = $1 AND id = $2 FOR UPDATE"
+            }
+            SqlDatabaseKind::Sqlite => {
+                "SELECT client_id FROM clients WHERE realm_id = $1 AND id = $2"
+            }
+        })
+        .bind(realm_id.as_str())
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage_to_qid_error)?;
         if let Some(client_id) = client_id {
             // Revocation is monotonic and keeps the records for audit history;
             // only this realm's grants under the removed public ID are ended.

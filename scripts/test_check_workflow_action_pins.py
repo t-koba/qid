@@ -1,8 +1,10 @@
 """Regression tests for the workflow action-pinning guard.
 
-Every case goes through check_file(), so both value classification and the
-line-oriented structural layer are covered. The accepted/rejected choices
-made by the checker (comments, quoting, local/docker refs) are asserted here.
+Every case goes through check_file(), so both pin classification and the
+structural block-YAML subset parser are covered. ``uses`` is only consulted
+at the locations GitHub Actions executes (``jobs.<job>.uses`` for reusable
+workflows and ``jobs.<job>.steps[].uses``); anything outside the supported
+subset is an error, never silently accepted.
 """
 
 import importlib.util
@@ -34,6 +36,11 @@ def problem(uses_line):
     return file_verdict("name: demo\njobs:\n  build:\n    steps:\n      - " + uses_line + "\n")
 
 
+def job_problem(uses_line):
+    """Diagnostics for one job-level (reusable workflow) ``uses:`` line."""
+    return file_verdict("name: demo\njobs:\n  call:\n    " + uses_line + "\n")
+
+
 class WorkflowActionPinGuardTests(unittest.TestCase):
     def assert_rejected(self, uses_line):
         self.assertTrue(problem(uses_line), "expected a problem for: " + uses_line)
@@ -50,7 +57,7 @@ class WorkflowActionPinGuardTests(unittest.TestCase):
         for path in files:
             self.assertEqual([], guard.check_file(path), path.name)
             for line in path.read_text(encoding="utf-8").splitlines():
-                if guard.USES_KEY_RE.fullmatch(guard.strip_comment(line.strip())):
+                if "uses:" in line:
                     pinned += 1
         self.assertGreater(pinned, 0)
 
@@ -79,42 +86,52 @@ class WorkflowActionPinGuardTests(unittest.TestCase):
         self.assert_allowed(f"uses: actions/checkout/.github/actions/setup@{SHA}")
 
     def test_malformed_values_rejected(self):
-        for value in ("", "# v7", "*pinned_ref", "|\n        " + SHA, f"{SHA} {SHA}"):
-            with self.subTest(value=value):
-                self.assertTrue(file_verdict(f"name: demo\njobs:\n  build:\n    steps:\n      - uses: {value}\n"))
+        cases = {
+            "uses:": "has no readable value",
+            "uses: # v7": "has no readable value",
+            "uses: *pinned_ref": "aliases",
+            "uses: |": "block scalar",
+            f"uses: {SHA} {SHA}": "owner/repo",
+        }
+        for line, fragment in cases.items():
+            with self.subTest(line=line):
+                verdict = problem(line)
+                self.assertTrue(verdict, "expected a problem for: " + line)
+                self.assertIn(fragment, verdict[0])
 
-    def test_flow_mapping_rejected_independent_of_key_order(self):
-        for uses_entry in (
-            "{ uses: actions/checkout@v7, name: checkout }",
-            "{ name: checkout, uses: actions/checkout@v7 }",
-            "{ name: checkout, 'uses': actions/checkout@v7 }",
-            f"{{ name: checkout, uses: actions/checkout@{SHA} }}",
-        ):
-            with self.subTest(uses_entry=uses_entry):
-                text = (
-                    "name: demo\njobs:\n  build:\n    steps:\n"
-                    f"      - {uses_entry}\n"
-                )
-                verdict = file_verdict(text)
-                self.assertTrue(verdict)
-                self.assertIn("flow-style uses", verdict[0])
-
-    def test_explicit_aliased_and_merged_keys_rejected(self):
-        unsupported = (
-            "      ? uses\n      : actions/checkout@v7\n",
-            "      - { &action uses: actions/checkout@v7 }\n",
-            "      - { *action: actions/checkout@v7 }\n",
-            "      - { <<: *defaults }\n",
-        )
-        for lines in unsupported:
-            with self.subTest(lines=lines):
+    def test_block_scalar_uses_with_indicators_rejected(self):
+        for header in ("uses: |", "uses: |-", "uses: >-", "uses: |+2"):
+            with self.subTest(header=header):
                 verdict = file_verdict(
-                    "name: demo\njobs:\n  build:\n    steps:\n" + lines
+                    "name: demo\njobs:\n  build:\n    steps:\n"
+                    f"      - {header}\n"
+                    f"          actions/checkout@{SHA}\n"
                 )
-                self.assertTrue(verdict)
+                self.assertTrue(verdict, "expected a problem for: " + header)
+                self.assertIn("block scalar", verdict[0])
 
-    def test_quoted_key_is_checked(self):
-        self.assert_rejected('"uses": actions/checkout@v7')
+    # A step ``uses:`` entry is reported with its job/step context.
+    def test_step_context_names_job_and_step(self):
+        verdict = problem("uses: actions/checkout@v7")
+        self.assertEqual(1, len(verdict))
+        self.assertIn("job 'build'", verdict[0])
+        self.assertIn("step 1", verdict[0])
+        self.assertIn("line 5", verdict[0])
+
+    # Reusable-workflow ``uses:`` at job level is checked like step ``uses:``.
+    def test_job_level_uses_unpinned_rejected(self):
+        verdict = job_problem("uses: my-org/reusable@v1")
+        self.assertTrue(verdict)
+        self.assertIn("job 'call'", verdict[0])
+
+    def test_job_level_uses_pinned_allowed(self):
+        text = (
+            "name: demo\njobs:\n  call:\n"
+            f"    uses: my-org/reusable/.github/workflows/x.yml@{SHA}\n"
+            "    with:\n"
+            "      foo: bar\n"
+        )
+        self.assertEqual([], file_verdict(text))
 
     # Comments are annotation only: absent, blank or arbitrary text.
     def test_no_comment_accepted(self):
@@ -151,9 +168,17 @@ class WorkflowActionPinGuardTests(unittest.TestCase):
         self.assert_allowed("uses: './ci/actions/local'")
         self.assert_allowed("uses: 'docker://alpine:3.20'")
 
-    # One diagnostic per problem, including the offending line.
-    # Fail-closed structural subset (auditor finding seq1119): escaped keys,
-    # block scalars, multi-document files and the unclassifiable catch-all.
+    def test_quoted_key_is_checked(self):
+        self.assert_rejected('"uses": actions/checkout@v7')
+        self.assert_rejected("'uses': actions/checkout@v7")
+        # A quoted spelling of the key is still the same key: a pinned ref
+        # behind it is fine.
+        self.assertEqual(
+            [], problem(f'"uses": actions/checkout@{SHA} # v7')
+        )
+
+    # Fail-closed structural subset: escaped keys, flow mappings, anchors,
+    # aliases, tags, merge keys and explicit keys are rejected.
     def test_escaped_double_quoted_key_rejected_even_when_pinned(self):
         for key in ('"us\\u0065s"', '"us\\x65s"', '"\\u0075ses"', '"use\\u0073"'):
             with self.subTest(key=key):
@@ -164,14 +189,6 @@ class WorkflowActionPinGuardTests(unittest.TestCase):
                 self.assertTrue(verdict, "expected a problem for: " + key)
                 self.assertIn("backslash", verdict[0])
 
-    def test_escaped_double_quoted_key_in_flow_rejected(self):
-        verdict = file_verdict(
-            "name: demo\njobs:\n  build:\n    steps:\n"
-            f"      - {{\"us\\u0065s\": actions/checkout@{SHA}}}\n"
-        )
-        self.assertTrue(verdict)
-        self.assertIn("backslash", verdict[0])
-
     def test_single_quoted_backslash_key_is_literal(self):
         # A backslash is literal inside single quotes, so 'us\\x65s' can never
         # read as `uses`: it is a different, inert key.
@@ -181,13 +198,90 @@ class WorkflowActionPinGuardTests(unittest.TestCase):
         )
         self.assertEqual([], verdict)
 
+    def test_flow_mapping_rejected_independent_of_key_order(self):
+        for uses_entry in (
+            "{ uses: actions/checkout@v7, name: checkout }",
+            "{ name: checkout, uses: actions/checkout@v7 }",
+            "{ name: checkout, 'uses': actions/checkout@v7 }",
+            f"{{ name: checkout, uses: actions/checkout@{SHA} }}",
+        ):
+            with self.subTest(uses_entry=uses_entry):
+                text = (
+                    "name: demo\njobs:\n  build:\n    steps:\n"
+                    f"      - {uses_entry}\n"
+                )
+                verdict = file_verdict(text)
+                self.assertTrue(verdict)
+                self.assertIn("flow-style", verdict[0])
+
+    def test_flow_mapping_value_rejected(self):
+        # A flow mapping can never smuggle a `uses` entry past the walk,
+        # pinned or not.
+        for ref in ("actions/checkout@v7", f"actions/checkout@{SHA}"):
+            with self.subTest(ref=ref):
+                verdict = file_verdict(
+                    "name: demo\njobs:\n  build:\n    steps:\n"
+                    f"      - data: {{ uses: {ref} }}\n"
+                )
+                self.assertTrue(verdict)
+                self.assertIn("flow-style", verdict[0])
+
+    def test_bracket_flow_value_with_colon_rejected(self):
+        verdict = file_verdict(
+            "name: demo\njobs:\n  build:\n    steps:\n"
+            "      - data: [uses: actions/checkout@v7]\n"
+        )
+        self.assertTrue(verdict)
+        self.assertIn("flow", verdict[0])
+
+    def test_explicit_aliased_and_merged_keys_rejected(self):
+        unsupported = (
+            "      ? uses\n",
+            "      - { &action uses: actions/checkout@v7 }\n",
+            "      - { *action: actions/checkout@v7 }\n",
+            "      - { <<: *defaults }\n",
+        )
+        for lines in unsupported:
+            with self.subTest(lines=lines):
+                verdict = file_verdict(
+                    "name: demo\njobs:\n  build:\n    steps:\n" + lines
+                )
+                self.assertTrue(verdict)
+
+    def test_merge_key_rejected(self):
+        verdict = file_verdict(
+            "name: demo\njobs:\n  build:\n"
+            "    <<: *defaults\n"
+            "    steps:\n"
+            "      - run: echo hi\n"
+        )
+        self.assertTrue(verdict)
+        self.assertIn("merge", verdict[0])
+
+    def test_anchored_step_rejected_even_when_pinned(self):
+        verdict = problem(f"uses: &pinned actions/checkout@{SHA}")
+        self.assertTrue(verdict)
+        self.assertIn("anchor", verdict[0])
+
+    def test_aliased_step_value_rejected(self):
+        verdict = problem("uses: *pinned")
+        self.assertTrue(verdict)
+        self.assertIn("alias", verdict[0])
+
+    def test_tagged_step_value_rejected(self):
+        verdict = problem("uses: !remote actions/checkout@v7")
+        self.assertTrue(verdict)
+        self.assertIn("tag", verdict[0])
+
+    # Block scalars are opaque: `uses:`-looking lines inside `run: |` (or a
+    # folded `if: >-`) are literal text, never step keys.
     def test_block_scalar_content_is_not_scanned_as_mappings(self):
         text = (
             "name: demo\njobs:\n  build:\n    steps:\n"
             f"      - uses: actions/checkout@{SHA} # v7\n"
             "      - name: script\n"
             "        run: |\n"
-            "          echo uses: actions/checkout@v7\n"
+            "          echo uses: actions/checkout@v4\n"
             "          echo uses:\n"
             '          echo "uses": hi\n'
             "      - name: folded\n"
@@ -196,8 +290,26 @@ class WorkflowActionPinGuardTests(unittest.TestCase):
         )
         self.assertEqual([], file_verdict(text))
 
+    def test_block_scalar_alone_never_counts_as_uses(self):
+        text = (
+            "name: demo\njobs:\n  build:\n    steps:\n"
+            "      - name: script\n"
+            "        run: |\n"
+            "          echo uses: actions/checkout@v4\n"
+        )
+        self.assertEqual([], file_verdict(text))
+
+    def test_uses_inside_comment_is_ignored(self):
+        text = (
+            "name: demo\njobs:\n  build:\n"
+            "    # uses: actions/checkout@v4\n"
+            "    steps:\n"
+            f"      - uses: actions/checkout@{SHA} # uses: actions/checkout@v4\n"
+        )
+        self.assertEqual([], file_verdict(text))
+
     def test_list_item_block_scalar_then_sibling_uses_is_scanned(self):
-        # The block scalar sits on the `- name:` line itself: the sibling
+        # The block scalar sits on the `- name: |` line itself: the sibling
         # `uses:` aligns with the `name` key column (past the list marker),
         # so it ends the block and must be scanned like any other entry.
         template = (
@@ -211,55 +323,38 @@ class WorkflowActionPinGuardTests(unittest.TestCase):
         pinned = file_verdict(template % f"actions/checkout@{SHA}")
         self.assertEqual([], pinned)
 
-    def test_uses_with_block_scalar_value_rejected(self):
-        for header in ("uses: |", "uses: |-", "uses: >-", "uses: |+2"):
-            with self.subTest(header=header):
+    # A bare scalar step is not a mapping; a bare `uses` line is not an entry.
+    def test_scalar_step_is_rejected(self):
+        for item in ("- justastring", "- uses"):
+            with self.subTest(item=item):
                 verdict = file_verdict(
                     "name: demo\njobs:\n  build:\n    steps:\n"
-                    f"      - {header}\n"
-                    f"        actions/checkout@{SHA}\n"
+                    f"      {item}\n"
                 )
-                self.assertTrue(verdict, "expected a problem for: " + header)
-                self.assertIn("block scalar", verdict[0])
+                self.assertTrue(verdict)
+                self.assertIn("must be a mapping", verdict[0])
 
-    def test_bare_uses_head_rejected(self):
-        for lines in (
-            "      - uses\n",
-            "      uses\n",
-            "--- uses: actions/checkout@v7\n",
-        ):
-            with self.subTest(lines=lines):
-                verdict = file_verdict(
-                    "name: demo\njobs:\n  build:\n    steps:\n" + lines
-                )
-                self.assertTrue(verdict, "expected a problem for: " + repr(lines))
-                self.assertIn("unclassifiable", verdict[0])
-
-    def test_uses_word_after_entry_colon_is_plain_value(self):
-        for line in (
-            "run: echo uses: hi",
-            "- run: echo uses: hi",
-            "reuses: foo",
-            "my-uses: foo",
-            "custom_uses: foo",
-        ):
-            with self.subTest(line=line):
-                self.assertEqual(
-                    [],
-                    file_verdict(
-                        "name: demo\njobs:\n  build:\n    steps:\n      "
-                        + line
-                        + "\n"
-                    ),
-                )
-
-    def test_bracket_flow_uses_rejected(self):
+    def test_bare_uses_line_is_rejected(self):
         verdict = file_verdict(
             "name: demo\njobs:\n  build:\n    steps:\n"
-            "      - data: [uses: actions/checkout@v7]\n"
+            "      - run: echo hi\n"
+            "    uses\n"
         )
         self.assertTrue(verdict)
-        self.assertIn("flow-style", verdict[0])
+        self.assertIn("mapping entry", verdict[0])
+
+    # Keys merely containing the word `uses` are plain entries, not the
+    # action key.
+    def test_uses_substring_keys_are_plain_values(self):
+        text = (
+            "name: demo\njobs:\n  build:\n"
+            "    reuses: foo\n"
+            "    my-uses: foo\n"
+            "    custom_uses: foo\n"
+            "    steps:\n"
+            "      - run: echo uses: hi\n"
+        )
+        self.assertEqual([], file_verdict(text))
 
     def test_multi_document_files_scanned_with_same_rules(self):
         ok = (
@@ -281,6 +376,26 @@ class WorkflowActionPinGuardTests(unittest.TestCase):
         self.assertEqual(1, len(verdict))
         self.assertIn("line 11", verdict[0])
 
+    def test_document_end_with_trailing_content_rejected(self):
+        verdict = file_verdict("name: demo\n...\n... trailing\n")
+        self.assertTrue(verdict)
+        self.assertIn("trailing content", verdict[0])
+
+    def test_content_after_document_end_rejected(self):
+        verdict = file_verdict(
+            "name: a\njobs:\n  b:\n    steps:\n"
+            "      - run: echo hi\n"
+            "...\n"
+            "name: c\n"
+        )
+        self.assertTrue(verdict)
+        self.assertIn("document end", verdict[0])
+
+    def test_directive_rejected(self):
+        verdict = file_verdict("%YAML 1.2\nname: demo\n")
+        self.assertTrue(verdict)
+        self.assertIn("directive", verdict[0])
+
     def test_each_bad_entry_gets_its_own_diagnostic(self):
         text = (
             "name: demo\njobs:\n  build:\n    steps:\n"
@@ -295,13 +410,49 @@ class WorkflowActionPinGuardTests(unittest.TestCase):
     def test_workflow_without_uses_entries_allowed(self):
         self.assertEqual([], file_verdict("name: demo\njobs:\n  build:\n    runs-on: ubuntu-latest\n"))
 
+    # Shape errors: steps must be lists of mappings, jobs and the top level
+    # must be mappings.
+    def test_steps_must_be_a_list(self):
+        verdict = file_verdict(
+            "name: demo\njobs:\n  build:\n    steps: justastring\n"
+        )
+        self.assertTrue(verdict)
+        self.assertIn("must be a list", verdict[0])
+
+    def test_job_must_be_a_mapping(self):
+        verdict = file_verdict("name: demo\njobs:\n  build: hello\n")
+        self.assertTrue(verdict)
+        self.assertIn("job 'build' must be a mapping", verdict[0])
+
+    def test_jobs_must_be_a_mapping(self):
+        verdict = file_verdict("name: demo\njobs: [a]\n")
+        self.assertTrue(verdict)
+        self.assertIn("'jobs' must be a mapping", verdict[0])
+
+    def test_top_level_must_be_a_mapping(self):
+        verdict = file_verdict("- just\n- a\n")
+        self.assertTrue(verdict)
+        self.assertIn("top-level", verdict[0])
+
     # The supported subset is positively defined: lines belonging to no
-    # recognized production are reported instead of silently accepted, so
-    # a green run proves every line was classified.
+    # recognized production are reported instead of being silently accepted,
+    # so a green run proves every line was classified.
     def test_bare_scalar_line_outside_subset_rejected(self):
         verdict = file_verdict("name: demo\njobs:\n  build:\n    just some words\n")
         self.assertTrue(
-            any("outside the supported workflow subset" in item for item in verdict),
+            any("mapping entry" in item for item in verdict),
+            verdict,
+        )
+
+    def test_more_indented_text_outside_subset_rejected(self):
+        text = (
+            "name: demo\njobs:\n  build:\n    steps:\n"
+            "      - run: echo hello\n"
+            "          wrapped continuation text\n"
+        )
+        verdict = file_verdict(text)
+        self.assertTrue(
+            any("inconsistent indentation" in item for item in verdict),
             verdict,
         )
 
@@ -312,31 +463,58 @@ class WorkflowActionPinGuardTests(unittest.TestCase):
             verdict,
         )
 
-    def test_no_space_mapping_outside_list_item_rejected(self):
+    def test_no_space_mapping_outside_subset_rejected(self):
         verdict = file_verdict("name: demo\njobs:\n  build:\n    runs-on:ubuntu-latest\n")
         self.assertTrue(
-            any("outside the supported workflow subset" in item for item in verdict),
+            any("mapping entry" in item for item in verdict),
             verdict,
         )
 
-    def test_continuation_of_plain_value_and_nested_entries_allowed(self):
+    def test_duplicate_mapping_key_rejected(self):
+        verdict = file_verdict(
+            "name: demo\njobs:\n  build:\n    steps:\n"
+            "      - run: echo a\n"
+            "        run: echo b\n"
+        )
+        self.assertTrue(verdict)
+        self.assertIn("duplicate", verdict[0])
+
+    def test_inconsistent_indentation_rejected(self):
+        verdict = file_verdict(
+            "name: demo\njobs:\n  build:\n    steps:\n"
+            "      - run: echo a\n"
+            "       badly: indented\n"
+        )
+        self.assertTrue(verdict)
+        self.assertIn("inconsistent", verdict[0])
+
+    def test_multi_line_quoted_value_rejected(self):
+        verdict = file_verdict(
+            "name: demo\njobs:\n  build:\n    steps:\n"
+            '      - run: "echo hello\n'
+            '        world"\n'
+        )
+        self.assertTrue(verdict)
+        self.assertIn("multi-line", verdict[0])
+
+    def test_nested_mapping_entries_allowed(self):
         text = (
             "name: demo\njobs:\n  build:\n    steps:\n"
-            "      - run: echo hello\n"
-            "          wrapped continuation text\n"
             "      - with:\n"
             "          args: first\n"
         )
         self.assertEqual([], file_verdict(text))
 
-    def test_unpinned_uses_on_flow_continuation_line_rejected(self):
+    def test_unterminated_flow_sequence_rejected(self):
         text = (
             "name: demo\njobs:\n  build:\n    steps:\n"
             "      - with:\n"
             "          args: [first,\n"
             "            uses: actions/checkout@v4]\n"
         )
-        self.assertTrue(file_verdict(text))
+        verdict = file_verdict(text)
+        self.assertTrue(verdict)
+        self.assertIn("flow sequence", verdict[0])
 
 
 if __name__ == "__main__":

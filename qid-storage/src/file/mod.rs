@@ -840,8 +840,10 @@ fn stage_owner_sidecar_journal_owner_legacy_content(expected_owner: &std::ffi::O
 /// synced.
 ///
 /// Stable validation hashes complete records, tolerating only a torn hex
-/// tail. A previous interrupted publication may also authenticate a strict
-/// nonempty record prefix (`StaleInterrupted`). An empty stable digest never
+/// tail. A stable marker matching only a strict record-boundary prefix of
+/// the journal is a mismatch and refuses without mutation: records beyond
+/// the stable marker are recovered only via a matching pending intent
+/// (owner + base-prefix digest + exact suffix). An empty stable digest never
 /// authorizes additional complete records. New appends publish a pending
 /// intent first, binding even the first record to its exact suffix.
 fn stage_owner_sidecar_journal_owner_content(
@@ -937,20 +939,18 @@ fn stage_sidecar_journal_tail_is_genuine_torn(tail: &[u8]) -> bool {
 
 /// Ownership state of the attempts-journal sidecar marker relative to
 /// the journal beside it.
+///
+/// A stable marker must authenticate the journal's complete prefix exactly;
+/// records beyond the stable marker are recovered only via a matching
+/// pending intent (owner + base-prefix digest + exact suffix). An unexplained
+/// extension refuses without rewriting the marker, modifying the journal, or
+/// retiring temps.
 enum StageSidecarJournalMarker {
     /// Marker authenticates the journal's complete prefix exactly
     /// (including the legacy-marker-with-absent-journal case).
     Valid,
     /// No marker exists.
     Absent,
-    /// The marker authenticates a strict nonempty record-boundary prefix of the
-    /// journal and every complete line parses as a record: a previous
-    /// writer appended complete record(s) and synced them, then crashed
-    /// before republishing the marker. This is qid-owned interrupted
-    /// publication, adoptable by republishing the marker for the full
-    /// current complete prefix (see
-    /// `adopt_stale_stage_sidecar_journal_marker`).
-    StaleInterrupted,
     /// A well-formed pending append intent for this owner: the marker
     /// binds the exact pre-append complete-prefix digest plus the exact
     /// intended 64-hex suffix. Gated callers recover it via
@@ -963,54 +963,16 @@ enum StageSidecarJournalMarker {
     },
 }
 
-/// Whether `marker` is a stale-but-ours interrupted publication: it
-/// exactly equals the expected content for some strict nonempty record-boundary
-/// prefix of the complete journal, and the whole complete journal parses
-/// as records (so the suffix beyond the authenticated prefix is complete
-/// qid-shaped records, never foreign text). Any other mismatch is a
-/// foreign occupant and stays refused without mutation.
-fn stage_sidecar_journal_marker_is_stale_interrupted(
-    marker_bytes: &[u8],
-    expected_owner: &std::ffi::OsStr,
-    journal_bytes: &[u8],
-    complete_len: usize,
-    stage_dir: &std::path::Path,
-) -> bool {
-    let complete = &journal_bytes[..complete_len];
-    if parse_stage_sidecar_journal_bytes(complete, stage_dir).is_err() {
-        return false;
-    }
-    // The empty prefix is deliberately not a boundary: its marker
-    // authenticates no records (it is the initial state of every fresh
-    // sidecar), so additional complete records require a pending
-    // intent, not an empty stable marker.
-    let mut offset = 0usize;
-    for line in complete.split_inclusive(|byte| *byte == b'\n') {
-        offset += line.len();
-        if offset < complete_len
-            && marker_bytes
-                == stage_owner_sidecar_journal_owner_content(expected_owner, &complete[..offset])
-                    .as_bytes()
-        {
-            return true;
-        }
-    }
-    false
-}
-
 /// Validate the journal's independent owner marker without following links.
 ///
 /// The marker authenticates the exact journal bytes (see
 /// `stage_owner_sidecar_journal_owner_content`): a v2 marker must exactly
 /// equal the expected content for the journal's complete prefix, otherwise
 /// the journal is refused WITHOUT mutation (no truncate, no retirement).
-/// One mismatch is recoverable by construction: a marker authenticating a
-/// strict nonempty record-boundary prefix while the remaining complete lines parse
-/// as records is an interrupted append (`StaleInterrupted`); gated callers
-/// adopt it by republishing the marker for the full current prefix
-/// (`adopt_stale_stage_sidecar_journal_marker`) instead of refusing the
-/// store's own files forever. The journal bytes are never modified by
-/// adoption.
+/// Records beyond the stable marker are recovered only via a matching pending
+/// intent (owner + base-prefix digest + exact suffix); an unexplained extension
+/// refuses without rewriting the marker, modifying the journal, or retiring
+/// temps.
 /// A complete journal hashes its full bytes; a journal with a genuine torn
 /// hex tail (`stage_sidecar_journal_tail_is_genuine_torn`) hashes only its
 /// complete-line prefix. Any digest mismatch, any non-hex/overlong tail,
@@ -1131,14 +1093,6 @@ fn stage_sidecar_journal_owner_marker_state(
     let expected = stage_owner_sidecar_journal_owner_content(expected_owner, complete);
     if bytes == expected.as_bytes() {
         Ok(StageSidecarJournalMarker::Valid)
-    } else if stage_sidecar_journal_marker_is_stale_interrupted(
-        &bytes,
-        expected_owner,
-        &journal_bytes,
-        complete_len,
-        stage_dir,
-    ) {
-        Ok(StageSidecarJournalMarker::StaleInterrupted)
     } else {
         Err(ambiguous_stage_owner_err(stage_dir))
     }
@@ -1239,14 +1193,6 @@ fn stage_sidecar_journal_owner_marker_state(
     let expected = stage_owner_sidecar_journal_owner_content(expected_owner, complete);
     if bytes == expected.as_bytes() {
         Ok(StageSidecarJournalMarker::Valid)
-    } else if stage_sidecar_journal_marker_is_stale_interrupted(
-        &bytes,
-        expected_owner,
-        &journal_bytes,
-        complete_len,
-        stage_dir,
-    ) {
-        Ok(StageSidecarJournalMarker::StaleInterrupted)
     } else {
         Err(ambiguous_stage_owner_err(stage_dir))
     }
@@ -1264,10 +1210,6 @@ fn ensure_stage_sidecar_journal_owner_marker(
 ) -> std::io::Result<()> {
     match stage_sidecar_journal_owner_marker_state(sidecar_path, expected_owner, stage_dir) {
         Ok(StageSidecarJournalMarker::Valid) => return Ok(()),
-        Ok(StageSidecarJournalMarker::StaleInterrupted) => {
-            adopt_stale_stage_sidecar_journal_marker(sidecar_path, expected_owner, stage_dir)?;
-            return Ok(());
-        }
         Ok(StageSidecarJournalMarker::Pending {
             base_digest_hex,
             suffix_hex,
@@ -1325,14 +1267,6 @@ fn ensure_stage_sidecar_journal_owner_marker(
                     stage_dir,
                 )? {
                     StageSidecarJournalMarker::Valid => return Ok(()),
-                    StageSidecarJournalMarker::StaleInterrupted => {
-                        adopt_stale_stage_sidecar_journal_marker(
-                            sidecar_path,
-                            expected_owner,
-                            stage_dir,
-                        )?;
-                        return Ok(());
-                    }
                     StageSidecarJournalMarker::Pending {
                         base_digest_hex,
                         suffix_hex,
@@ -1590,47 +1524,6 @@ fn parse_stage_sidecar_journal_bytes(
     Ok(suffixes)
 }
 
-/// Adopt an interrupted journal publication: republish the owner marker
-/// for the journal's current complete prefix. Only called when the
-/// marker state is `StaleInterrupted` (the marker authenticates a strict
-/// record-boundary prefix and the suffix parses as complete records), so
-/// the rewrite binds exactly the bytes the interrupted writer synced.
-/// The journal itself is never modified here.
-fn adopt_stale_stage_sidecar_journal_marker(
-    sidecar_path: &std::path::Path,
-    expected_owner: &std::ffi::OsStr,
-    stage_dir: &std::path::Path,
-) -> std::io::Result<()> {
-    let journal_path = sidecar_path.join(stage_owner_sidecar_journal_name());
-    match std::fs::symlink_metadata(&journal_path) {
-        Ok(meta) if meta.file_type().is_file() => {}
-        _ => return Err(ambiguous_stage_owner_err(stage_dir)),
-    }
-    let mut journal =
-        std::fs::File::open(&journal_path).map_err(|_| ambiguous_stage_owner_err(stage_dir))?;
-    let mut bytes = Vec::new();
-    use std::io::Read as _;
-    if std::io::Read::by_ref(&mut journal)
-        .take(STAGE_SIDECAR_JOURNAL_READ_CAP + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-        || bytes.len() as u64 > STAGE_SIDECAR_JOURNAL_READ_CAP
-    {
-        return Err(ambiguous_stage_owner_err(stage_dir));
-    }
-    let complete_len = stage_sidecar_journal_complete_len(&bytes) as usize;
-    let tail = &bytes[complete_len..];
-    if !tail.is_empty() && !stage_sidecar_journal_tail_is_genuine_torn(tail) {
-        return Err(ambiguous_stage_owner_err(stage_dir));
-    }
-    rewrite_stage_sidecar_journal_owner_marker(
-        sidecar_path,
-        expected_owner,
-        &bytes[..complete_len],
-        stage_dir,
-    )
-}
-
 /// Length of the complete-line prefix of journal bytes: bytes up to and
 /// including the final `'\n'`, or 0 when there is no `'\n'`. Empty or
 /// newline-terminated content is already complete, so the result is the full
@@ -1760,9 +1653,6 @@ fn stage_sidecar_journal_suffixes(
                 _ => return Err(ambiguous_stage_owner_err(stage_dir)),
             }
         }
-        StageSidecarJournalMarker::StaleInterrupted => {
-            adopt_stale_stage_sidecar_journal_marker(sidecar_path, expected_owner, stage_dir)?;
-        }
         StageSidecarJournalMarker::Pending {
             base_digest_hex,
             suffix_hex,
@@ -1834,9 +1724,6 @@ fn stage_sidecar_journal_suffixes(
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashSet::new()),
             _ => return Err(ambiguous_stage_owner_err(stage_dir)),
         },
-        StageSidecarJournalMarker::StaleInterrupted => {
-            adopt_stale_stage_sidecar_journal_marker(sidecar_path, expected_owner, stage_dir)?;
-        }
         StageSidecarJournalMarker::Pending {
             base_digest_hex,
             suffix_hex,

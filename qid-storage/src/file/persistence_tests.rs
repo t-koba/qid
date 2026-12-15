@@ -3043,18 +3043,20 @@ async fn stage_journal_owner_marker_binds_exact_journal_bytes() {
 }
 
 #[tokio::test]
-async fn stage_journal_owner_marker_adopts_interrupted_append() {
-    // A writer that appended a complete record, synced the journal, and
-    // crashed before republishing the marker leaves the marker
-    // authenticating the prior complete prefix beside newer complete
-    // records. The next gated save adopts that interrupted publication
-    // (marker republished for the full current prefix, journal bytes
-    // untouched) instead of refusing the store's own files forever. A
-    // record-shaped prefix beside a foreign (unparseable) complete line
-    // is not an interrupted append and still refuses without mutation.
-    // An empty marker is not evidence for a first append; a peer may have
-    // created both a valid-looking journal record and matching attempt temp.
-    for label in ["interrupted append", "first append", "foreign suffix line"] {
+async fn stage_journal_owner_marker_rejects_unexplained_extension() {
+    // Records beyond the stable marker are recovered only via a matching
+    // pending intent (owner + base-prefix digest + exact suffix). A stable
+    // marker authenticating only a strict nonempty prefix beside extra
+    // complete records is an unexplained extension: the writer always
+    // publishes a pending intent before every append, so this state is
+    // unreachable by the current writer and refuses without rewriting the
+    // marker, modifying the journal, or retiring temps. The empty marker
+    // (first append) and a foreign suffix line refuse the same way.
+    for label in [
+        "unexplained extension",
+        "first append",
+        "foreign suffix line",
+    ] {
         let (file, repo) = TestFile::new().await;
         repo.create_token_family(&family("reclaim-kept", "h", Some(200)))
             .await
@@ -3068,28 +3070,34 @@ async fn stage_journal_owner_marker_adopts_interrupted_append() {
         let _ = std::fs::remove_dir_all(&sidecar_path);
         std::fs::create_dir_all(&sidecar_path).unwrap();
         let first = format!("{}\n", "a".repeat(64));
+        let second = format!("{}\n", "b".repeat(64));
         let journal_bytes = match label {
-            "interrupted append" => format!("{first}{}\n", "b".repeat(64)),
+            "unexplained extension" => format!("{first}{second}"),
             "first append" => first.clone(),
             _ => format!("{first}not-a-record\n"),
         };
         std::fs::write(&journal_path, &journal_bytes).unwrap();
-        let peer_temp_path = sidecar_path.join(format!(
-            "{}{}",
-            stage_owner_sidecar_attempt_temp_prefix(),
-            "a".repeat(64)
-        ));
-        if label == "first append" {
-            std::fs::write(&peer_temp_path, b"peer-owned temp").unwrap();
+        // Plant an attempt temp matching the unexplained record, like the
+        // first-append case plants: neither may be retired on refusal.
+        let planted_temp = match label {
+            "unexplained extension" => Some(sidecar_path.join(format!(
+                "{}{}",
+                stage_owner_sidecar_attempt_temp_prefix(),
+                "b".repeat(64)
+            ))),
+            "first append" => Some(sidecar_path.join(format!(
+                "{}{}",
+                stage_owner_sidecar_attempt_temp_prefix(),
+                "a".repeat(64)
+            ))),
+            _ => None,
+        };
+        if let Some(path) = &planted_temp {
+            std::fs::write(path, b"peer-owned temp").unwrap();
         }
-        // Marker still authenticates only the first complete record, as
-        // the later-append crash left it.
-        // "first append" carries the initial empty-prefix marker the
-        // ensure step publishes before any record exists. It
-        // authenticates no records, so it refuses like a foreign
-        // occupant: an interruption after the very first append fails
-        // closed for operator recovery instead of adopting bytes the
-        // marker never bound.
+        // Marker still authenticates only the seeded prefix: the nonempty
+        // prefix for the extension/foreign cases, the initial empty prefix
+        // for the first-append case (which authenticates no records).
         let seeded_prefix: &[u8] = if label == "first append" {
             b""
         } else {
@@ -3098,66 +3106,38 @@ async fn stage_journal_owner_marker_adopts_interrupted_append() {
         seed_stage_journal_owner_marker(&sidecar_path, file.0.file_name().unwrap(), seeded_prefix);
         let marker_before =
             std::fs::read(sidecar_path.join(stage_owner_sidecar_journal_owner_name())).unwrap();
-        if label == "interrupted append" {
-            // Adoption itself: state is the interrupted-publication case,
-            // and adopting republishes the marker without touching the
-            // journal bytes (later save lifecycle may rewrite both).
-            assert!(matches!(
-                stage_sidecar_journal_owner_marker_state(
-                    &sidecar_path,
-                    file.0.file_name().unwrap(),
-                    &stage_dir,
-                ),
-                Ok(StageSidecarJournalMarker::StaleInterrupted)
-            ));
-            adopt_stale_stage_sidecar_journal_marker(
+        assert!(
+            stage_sidecar_journal_owner_marker_state(
                 &sidecar_path,
                 file.0.file_name().unwrap(),
                 &stage_dir,
             )
-            .unwrap();
-            assert_eq!(
-                std::fs::read(&journal_path).unwrap(),
-                journal_bytes.as_bytes(),
-                "adoption must not change journal bytes"
-            );
-            assert_eq!(
-                std::fs::read(sidecar_path.join(stage_owner_sidecar_journal_owner_name())).unwrap(),
-                stage_owner_sidecar_journal_owner_content(
-                    file.0.file_name().unwrap(),
-                    journal_bytes.as_bytes(),
-                )
-                .as_bytes(),
-                "adoption republishes the marker for the full current prefix"
-            );
-        }
+            .is_err(),
+            "{label}: unexplained journal extension must be a marker mismatch"
+        );
         let result = repo
-            .create_token_family(&family("adopted-next", "h2", None))
+            .create_token_family(&family("rejected-next", "h2", None))
             .await;
-        if label == "interrupted append" {
-            result.unwrap();
-        } else {
-            assert!(
-                result.is_err(),
-                "{label}: unauthenticated journal must refuse without mutation, got {result:?}"
-            );
+        assert!(
+            result.is_err(),
+            "{label}: unauthenticated journal must refuse without mutation, got {result:?}"
+        );
+        assert_eq!(
+            std::fs::read(&journal_path).unwrap(),
+            journal_bytes.as_bytes(),
+            "refused save must preserve the journal byte-identical"
+        );
+        assert_eq!(
+            std::fs::read(sidecar_path.join(stage_owner_sidecar_journal_owner_name())).unwrap(),
+            marker_before,
+            "refused save must not rewrite the marker"
+        );
+        if let Some(path) = &planted_temp {
             assert_eq!(
-                std::fs::read(&journal_path).unwrap(),
-                journal_bytes.as_bytes(),
-                "refused save must preserve the journal byte-identical"
+                std::fs::read(path).unwrap(),
+                b"peer-owned temp",
+                "{label}: unexplained extension must not authorize retiring a temp"
             );
-            assert_eq!(
-                std::fs::read(sidecar_path.join(stage_owner_sidecar_journal_owner_name())).unwrap(),
-                marker_before,
-                "refused save must not rewrite the marker"
-            );
-            if label == "first append" {
-                assert_eq!(
-                    std::fs::read(&peer_temp_path).unwrap(),
-                    b"peer-owned temp",
-                    "empty-prefix marker must not authorize retiring a peer temp"
-                );
-            }
         }
         drop(repo);
     }
@@ -5967,6 +5947,168 @@ async fn stage_pending_intent_first_record_finalizes() {
     );
     let after = std::fs::read(&journal_path).unwrap();
     assert_journal_is_single_valid_record(&after, "pending first finalize");
+    assert!(
+        !stage_file.exists(),
+        "successful save must not strand a stage file"
+    );
+    drop(repo);
+}
+
+#[tokio::test]
+async fn stage_pending_intent_nonempty_base_finalizes() {
+    // Pending for a nonempty base plus the fully synced intended record:
+    // recovery finalizes to the stable marker for the full bytes, and a
+    // gated save through the same state succeeds with no pending left.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("pending-nonempty-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let stage_file = stage_dir.join("current.tmp");
+    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
+    let journal_path = sidecar_path.join("attempts");
+    let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+    std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+    let _ = std::fs::remove_dir_all(&sidecar_path);
+    std::fs::create_dir_all(&sidecar_path).unwrap();
+    let base = format!("{}\n", "a".repeat(64));
+    let suffix = "b".repeat(64);
+    let journal_bytes = format!("{base}{suffix}\n");
+    std::fs::write(&journal_path, &journal_bytes).unwrap();
+    seed_stage_journal_owner_pending_marker(
+        &sidecar_path,
+        file.0.file_name().unwrap(),
+        base.as_bytes(),
+        &suffix,
+    );
+    assert!(matches!(
+        stage_sidecar_journal_owner_marker_state(
+            &sidecar_path,
+            file.0.file_name().unwrap(),
+            &stage_dir,
+        ),
+        Ok(StageSidecarJournalMarker::Pending { .. })
+    ));
+    recover_pending_stage_sidecar_journal(
+        &sidecar_path,
+        file.0.file_name().unwrap(),
+        &qid_core::util::sha256_hex(base.as_bytes()),
+        &suffix,
+        &stage_dir,
+    )
+    .expect("nonempty-base pending must finalize");
+    assert_eq!(
+        std::fs::read(&journal_path).unwrap(),
+        journal_bytes.as_bytes(),
+        "finalize must not change journal bytes"
+    );
+    assert_eq!(
+        std::fs::read(&marker_path).unwrap(),
+        stage_owner_sidecar_journal_owner_content(
+            file.0.file_name().unwrap(),
+            journal_bytes.as_bytes(),
+        )
+        .as_bytes(),
+        "finalize must publish the stable marker for the full bytes"
+    );
+    seed_stage_journal_owner_pending_marker(
+        &sidecar_path,
+        file.0.file_name().unwrap(),
+        base.as_bytes(),
+        &suffix,
+    );
+    repo.create_token_family(&family("pending-nonempty-next", "h2", None))
+        .await
+        .expect("gated save through nonempty finalized record must succeed");
+    assert_eq!(
+        std::fs::read(&inner_path).unwrap(),
+        versioned.as_bytes(),
+        "inner marker must hold exact versioned bytes"
+    );
+    let marker_after = std::fs::read(&marker_path).unwrap();
+    assert!(
+        !marker_after.starts_with(stage_owner_sidecar_journal_owner_pending_magic().as_bytes()),
+        "no pending state may accumulate, got {marker_after:?}"
+    );
+    let after = std::fs::read(&journal_path).unwrap();
+    assert_journal_is_single_valid_record(&after, "pending nonempty finalize");
+    assert!(
+        !stage_file.exists(),
+        "successful save must not strand a stage file"
+    );
+    drop(repo);
+}
+
+#[tokio::test]
+async fn stage_pending_intent_nonempty_base_rolls_back() {
+    // Pending for a nonempty base whose record was never written: the
+    // journal still equals the base, so recovery truncates nothing and
+    // restores the stable base marker, and the next save succeeds.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("pending-nonempty-rb-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let stage_file = stage_dir.join("current.tmp");
+    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
+    let journal_path = sidecar_path.join("attempts");
+    let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+    std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+    let _ = std::fs::remove_dir_all(&sidecar_path);
+    std::fs::create_dir_all(&sidecar_path).unwrap();
+    let base = format!("{}\n", "a".repeat(64));
+    let suffix = "b".repeat(64);
+    std::fs::write(&journal_path, &base).unwrap();
+    seed_stage_journal_owner_pending_marker(
+        &sidecar_path,
+        file.0.file_name().unwrap(),
+        base.as_bytes(),
+        &suffix,
+    );
+    recover_pending_stage_sidecar_journal(
+        &sidecar_path,
+        file.0.file_name().unwrap(),
+        &qid_core::util::sha256_hex(base.as_bytes()),
+        &suffix,
+        &stage_dir,
+    )
+    .expect("nonempty-base pending must roll back");
+    assert_eq!(
+        std::fs::read(&journal_path).unwrap(),
+        base.as_bytes(),
+        "rollback must keep the base prefix byte-identical"
+    );
+    assert_eq!(
+        std::fs::read(&marker_path).unwrap(),
+        stage_owner_sidecar_journal_owner_content(file.0.file_name().unwrap(), base.as_bytes())
+            .as_bytes(),
+        "rollback must restore the stable base marker"
+    );
+    std::fs::write(&journal_path, &base).unwrap();
+    seed_stage_journal_owner_pending_marker(
+        &sidecar_path,
+        file.0.file_name().unwrap(),
+        base.as_bytes(),
+        &suffix,
+    );
+    repo.create_token_family(&family("pending-nonempty-rb-next", "h2", None))
+        .await
+        .expect("gated save through nonempty rollback must succeed");
+    assert_eq!(
+        std::fs::read(&inner_path).unwrap(),
+        versioned.as_bytes(),
+        "inner marker must hold exact versioned bytes"
+    );
+    let after = std::fs::read(&journal_path).unwrap();
+    assert_journal_is_single_valid_record(&after, "pending nonempty rollback");
     assert!(
         !stage_file.exists(),
         "successful save must not strand a stage file"

@@ -14,47 +14,44 @@ use std::{
 use tokio::net::UdpSocket;
 
 struct CapturingSink {
-    records: std::sync::Mutex<Vec<qid_network::server::RadiusAccountingRecord>>,
+    records: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl CapturingSink {
     fn new() -> Self {
         Self {
-            records: std::sync::Mutex::new(Vec::new()),
+            records: Arc::default(),
         }
     }
 }
 
-impl qid_network::server::RadiusAccountingSink for CapturingSink {
+impl qid_network::server::AccountingLineSink for CapturingSink {
     fn record(
         &self,
-        record: &qid_network::server::RadiusAccountingRecord,
-    ) -> Result<(), qid_core::error::QidError> {
-        let mut records = self
-            .records
+        line: String,
+    ) -> std::pin::Pin<Box<dyn Future<Output = qid_core::QidResult<()>> + Send + '_>> {
+        self.records
             .lock()
-            .map_err(|_| qid_core::error::QidError::Internal {
-                message: "test sink lock poisoned".to_string(),
-            })?;
-        records.push(record.clone());
-        Ok(())
+            .unwrap_or_else(|e| e.into_inner())
+            .push(line);
+        Box::pin(std::future::ready(Ok(())))
     }
 }
 
 struct FailingSink;
 
-impl qid_network::server::RadiusAccountingSink for FailingSink {
+impl qid_network::server::AccountingLineSink for FailingSink {
     fn record(
         &self,
-        _record: &qid_network::server::RadiusAccountingRecord,
-    ) -> Result<(), qid_core::error::QidError> {
-        Err(qid_core::error::QidError::Internal {
-            message: "test sink failure".to_string(),
-        })
+        _: String,
+    ) -> std::pin::Pin<Box<dyn Future<Output = qid_core::QidResult<()>> + Send + '_>> {
+        Box::pin(std::future::ready(Err(qid_core::QidError::Internal {
+            message: "test sink failure".into(),
+        })))
     }
 }
 
-fn accepting_sink() -> std::sync::Arc<dyn qid_network::server::RadiusAccountingSink> {
+fn accepting_sink() -> std::sync::Arc<dyn qid_network::server::AccountingLineSink> {
     std::sync::Arc::new(CapturingSink::new())
 }
 
@@ -666,7 +663,7 @@ async fn accounting_sink_accepts_and_records_before_response() {
     let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let peer = receiver.local_addr().unwrap();
     let sink = std::sync::Arc::new(CapturingSink::new());
-    let sink_dyn: std::sync::Arc<dyn server::RadiusAccountingSink> = sink.clone();
+    let sink_dyn: std::sync::Arc<dyn server::AccountingLineSink> = sink.clone();
     server::handle_radius_accounting_request(&sender, peer, wire(ACCOUNTING), SECRET, sink_dyn)
         .await
         .unwrap();
@@ -681,8 +678,10 @@ async fn accounting_sink_accepts_and_records_before_response() {
     );
     let records = sink.records.lock().unwrap();
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0].acct_session_id.as_deref(), Some("sess"));
-    assert_eq!(records[0].attribute_count, 2);
+    let value: serde_json::Value =
+        serde_json::from_str(&records[0]).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+    assert_eq!(value["acct_session_id"], "sess");
+    assert_eq!(value["attribute_count"], 2);
 }
 
 #[tokio::test]
@@ -690,8 +689,7 @@ async fn accounting_sink_failure_withholds_datagram() {
     let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let peer = receiver.local_addr().unwrap();
-    let failing: std::sync::Arc<dyn server::RadiusAccountingSink> =
-        std::sync::Arc::new(FailingSink);
+    let failing: std::sync::Arc<dyn server::AccountingLineSink> = std::sync::Arc::new(FailingSink);
     assert!(matches!(
         server::handle_radius_accounting_request(&sender, peer, wire(ACCOUNTING), SECRET, failing)
             .await,

@@ -31,6 +31,7 @@ pub mod radius_tls;
 pub mod radius_udp;
 pub mod radius_v11;
 pub mod server;
+pub use server::{AccountingLineSink, StdoutAccountingLineSink};
 #[cfg(feature = "radius-tls")]
 pub mod tls_crl;
 

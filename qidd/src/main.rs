@@ -623,6 +623,8 @@ async fn start_network_aaa_listeners(
         return Ok(Vec::new());
     }
 
+    let sink: Arc<dyn qid_network::AccountingLineSink> =
+        Arc::new(qid_network::StdoutAccountingLineSink::stdout());
     let mut shutdown_senders = Vec::new();
     for realm in &config.realms {
         let network_aaa = &realm.protocols.network_aaa;
@@ -726,8 +728,7 @@ async fn start_network_aaa_listeners(
             let (accounting_tx, accounting_rx) = oneshot::channel();
             shutdown_senders.push(accounting_tx);
             let accounting_realm = realm.id.clone();
-            let accounting_sink: std::sync::Arc<dyn qid_network::server::RadiusAccountingSink> =
-                std::sync::Arc::new(qid_network::server::StdoutRadiusAccountingSink::stdout());
+            let accounting_sink = sink.clone();
             tokio::spawn(async move {
                 info!(realm = %accounting_realm, bind = %accounting_bind, "starting RADIUS accounting listener");
                 if let Err(error) = qid_network::server::run_radius_accounting_server_with_socket(
@@ -770,6 +771,7 @@ async fn start_network_aaa_listeners(
             );
             let tacacs_password_policy =
                 qid_session::auth::PasswordPolicy::from_config(&realm.authentication.password);
+            let accounting_sink = sink.clone();
             tokio::spawn(async move {
                 info!(realm = %tacacs_realm, bind = %bind, "starting TACACS+ listener");
                 tacacs::serve_tacacs(
@@ -781,8 +783,7 @@ async fn start_network_aaa_listeners(
                     tacacs_max_priv_lvl,
                     tacacs_single_connect_idle_timeout,
                     tacacs_password_policy,
-                    Arc::new(tacacs::StdoutTacacsAccountingSink::stdout())
-                        as Arc<dyn tacacs::TacacsAccountingSink>,
+                    accounting_sink,
                     rx,
                 )
                 .await;
@@ -868,8 +869,7 @@ async fn start_network_aaa_listeners(
             };
             let accounting_enabled = network_aaa.accounting;
             let coa_tls_enabled = network_aaa.coa_tls;
-            let accounting_sink: std::sync::Arc<dyn qid_network::server::RadiusAccountingSink> =
-                std::sync::Arc::new(qid_network::server::StdoutRadiusAccountingSink::stdout());
+            let accounting_sink = sink.clone();
             tokio::spawn(async move {
                 info!(realm = %tls_realm, bind = %tls_bind, "starting RADIUS/TLS listener");
                 if let Err(error) = radius_eap_tls::serve_radsec(

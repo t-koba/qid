@@ -12,7 +12,10 @@
 //!   packets and responds with Access-Accept/Reject.
 //! * **Accounting** — `run_radius_accounting_server` listens for
 //!   Accounting-Request (code 4) packets and responds with
-//!   Accounting-Response (code 5) after packet authenticator validation.
+//!   Accounting-Response (code 5) after validation and a successful accounting flush.
+//!   RADIUS and TACACS+ share a bounded async stdout queue and one writer.
+//!   Overload, write failure or per-record timeout prevents success; there is
+//!   no persistence beyond the stdout line.
 //! * **CoA** — `run_radius_coa_server` listens for CoA-Request / Disconnect-
 //!   Request (RFC 5176), validates authenticators, and returns NAKs with
 //!   Error-Cause 406 because qid has no session-action handler.
@@ -21,7 +24,8 @@ use qid_core::{
     config::RadiusUdpDuplicateCacheConfig,
     error::{QidError, QidResult},
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::{io::Write, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
+use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroize;
 
 use crate::{
@@ -401,69 +405,111 @@ fn rendered_accounting_attributes(record: &RadiusAccountingRecord) -> Vec<(u8, S
         .collect()
 }
 
-/// Accepted accounting sink: a validated record is accepted by the sink
-/// before any success response is sent. Sink failure withholds the ACK.
-pub trait RadiusAccountingSink: Send + Sync {
-    fn record(&self, record: &RadiusAccountingRecord) -> QidResult<()>;
+/// Accept one rendered record (without a trailing newline) before replying.
+pub trait AccountingLineSink: Send + Sync {
+    fn record(&self, line: String) -> Pin<Box<dyn Future<Output = QidResult<()>> + Send + '_>>;
 }
 
-/// Production sink that synchronously writes one JSON line per record plus
-/// `'\n'` to the configured writer and flushes. The JSON object carries
-/// `user_name`, `acct_status_type`, `acct_session_id`, `proxy_state_count`,
-/// `attribute_count`, and `attributes` rendered by
-/// [`rendered_accounting_attributes`]. Output is independent of
-/// tracing/`RUST_LOG` filtering; no records are persisted beyond the stdout
-/// line and the operator owns stdout durability/filtering.
-#[derive(Clone)]
-pub struct StdoutRadiusAccountingSink {
-    writer: Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>>,
+pub const ACCOUNTING_LINE_QUEUE_CAPACITY: usize = 1024;
+pub const ACCOUNTING_LINE_RECORD_TIMEOUT: Duration = Duration::from_secs(5);
+type AccountingJob = (String, oneshot::Sender<QidResult<()>>);
+
+/// A timeout stops waiting for the flush, not the write: the line may appear later.
+pub struct StdoutAccountingLineSink {
+    tx: mpsc::Sender<AccountingJob>,
+    timeout: Duration,
 }
 
-impl StdoutRadiusAccountingSink {
-    /// Production constructor: writes to the process stdout lock.
+impl StdoutAccountingLineSink {
     pub fn stdout() -> Self {
-        Self {
-            writer: Arc::new(std::sync::Mutex::new(Box::new(std::io::stdout()))),
-        }
+        Self::spawned(std::io::stdout())
     }
 
-    /// Test injection: share an arbitrary writer behind `Arc<Mutex<...>>`.
-    pub fn with_writer(writer: Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>>) -> Self {
-        Self { writer }
+    pub fn spawned(writer: impl Write + Send + 'static) -> Self {
+        Self::start(
+            writer,
+            ACCOUNTING_LINE_QUEUE_CAPACITY,
+            ACCOUNTING_LINE_RECORD_TIMEOUT,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawned_with(
+        writer: impl Write + Send + 'static,
+        capacity: usize,
+        timeout: Duration,
+    ) -> Self {
+        Self::start(writer, capacity, timeout)
+    }
+
+    fn start(mut writer: impl Write + Send + 'static, capacity: usize, timeout: Duration) -> Self {
+        let (tx, mut rx) = mpsc::channel::<AccountingJob>(capacity);
+        tokio::spawn(async move {
+            while let Some((mut line, ack)) = rx.recv().await {
+                // A synchronous Write may block indefinitely. Keep it off the executor.
+                let Ok(next) = tokio::task::spawn_blocking(move || {
+                    line.push('\n');
+                    let result = writer
+                        .write_all(line.as_bytes())
+                        .and_then(|_| writer.flush())
+                        .map_err(|error| QidError::Internal {
+                            message: format!("accounting sink write or flush failed: {error}"),
+                        });
+                    let _ = ack.send(result);
+                    writer
+                })
+                .await
+                else {
+                    break;
+                };
+                writer = next;
+            }
+        });
+        Self { tx, timeout }
     }
 }
 
-impl RadiusAccountingSink for StdoutRadiusAccountingSink {
-    fn record(&self, record: &RadiusAccountingRecord) -> QidResult<()> {
-        let attributes: Vec<serde_json::Value> = rendered_accounting_attributes(record)
+impl AccountingLineSink for StdoutAccountingLineSink {
+    fn record(&self, line: String) -> Pin<Box<dyn Future<Output = QidResult<()>> + Send + '_>> {
+        Box::pin(async move {
+            let (tx, rx) = oneshot::channel();
+            self.tx
+                .try_send((line, tx))
+                .map_err(|error| QidError::Internal {
+                    message: match error {
+                        mpsc::error::TrySendError::Full(_) => "accounting sink queue full",
+                        mpsc::error::TrySendError::Closed(_) => "accounting sink queue closed",
+                    }
+                    .into(),
+                })?;
+            tokio::time::timeout(self.timeout, rx)
+                .await
+                .map_err(|_| QidError::Internal {
+                    message: "accounting sink timed out".into(),
+                })?
+                .map_err(|_| QidError::Internal {
+                    message: "accounting sink writer dropped".into(),
+                })?
+        })
+    }
+}
+
+impl RadiusAccountingRecord {
+    /// Render the same JSON fields and opaque-attribute summaries on all transports.
+    pub fn line(&self) -> String {
+        let attributes: Vec<serde_json::Value> = rendered_accounting_attributes(self)
             .into_iter()
             .map(|(kind, value)| serde_json::json!({ "type": kind, "value": value }))
             .collect();
-        let payload = serde_json::json!({
-            "user_name": record.user_name,
-            "acct_status_type": record.acct_status_type,
-            "acct_session_id": record.acct_session_id,
-            "proxy_state_count": record.proxy_state_count,
-            "attribute_count": record.attribute_count,
+        serde_json::json!({
+            "user_name": self.user_name,
+            "acct_status_type": self.acct_status_type,
+            "acct_session_id": self.acct_session_id,
+            "proxy_state_count": self.proxy_state_count,
+            "attribute_count": self.attribute_count,
             "attributes": attributes,
-        });
-        let mut line = serde_json::to_string(&payload).map_err(|error| QidError::Internal {
-            message: format!("RADIUS accounting sink serialization failed: {error}"),
-        })?;
-        line.push('\n');
-        let mut writer = self.writer.lock().map_err(|_| QidError::Internal {
-            message: "RADIUS accounting sink writer is poisoned".to_string(),
-        })?;
-        use std::io::Write as _;
-        writer
-            .write_all(line.as_bytes())
-            .map_err(|error| QidError::Internal {
-                message: format!("RADIUS accounting sink write failed: {error}"),
-            })?;
-        writer.flush().map_err(|error| QidError::Internal {
-            message: format!("RADIUS accounting sink flush failed: {error}"),
-        })?;
-        Ok(())
+        })
+        .to_string()
     }
 }
 
@@ -471,10 +517,10 @@ impl RadiusAccountingSink for StdoutRadiusAccountingSink {
 /// Validates the request authenticator, accepts the record via the accounting
 /// sink, and returns the encoded Accounting-Response (code 5). Sink failure
 /// withholds the response.
-pub fn build_radius_accounting_response(
+pub async fn build_radius_accounting_response(
     request_bytes: &[u8],
     shared_secret: &[u8],
-    sink: &dyn RadiusAccountingSink,
+    sink: &dyn AccountingLineSink,
 ) -> QidResult<Vec<u8>> {
     let (request, wire) = parse_radius_packet_with_wire(request_bytes)?;
     if request.code != RadiusCode::AccountingRequest {
@@ -495,7 +541,7 @@ pub fn build_radius_accounting_response(
     }
     verify_signed_request(shared_secret, wire, &request)?;
     let record = radius_accounting_record(&request.attributes);
-    sink.record(&record)?;
+    sink.record(record.line()).await?;
     // Build Accounting-Response. RFC 2866 \u00a72.1: Proxy-State attributes
     // are copied to the response unchanged and in order so a proxy can
     // route the response back to the originating NAS.
@@ -518,9 +564,10 @@ pub async fn handle_radius_accounting_request(
     peer: std::net::SocketAddr,
     request_bytes: Vec<u8>,
     shared_secret: &[u8],
-    sink: Arc<dyn RadiusAccountingSink>,
+    sink: Arc<dyn AccountingLineSink>,
 ) -> QidResult<()> {
-    let encoded = build_radius_accounting_response(&request_bytes, shared_secret, sink.as_ref())?;
+    let encoded =
+        build_radius_accounting_response(&request_bytes, shared_secret, sink.as_ref()).await?;
     socket
         .send_to(&encoded, peer)
         .await
@@ -1040,7 +1087,7 @@ pub async fn run_radius_server_with_socket_and_cache_config(
 pub async fn run_radius_accounting_server(
     bind_addr: std::net::SocketAddr,
     shared_secret: Vec<u8>,
-    sink: Arc<dyn RadiusAccountingSink>,
+    sink: Arc<dyn AccountingLineSink>,
     shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> QidResult<()> {
     let socket = tokio::net::UdpSocket::bind(bind_addr)
@@ -1054,7 +1101,7 @@ pub async fn run_radius_accounting_server(
 pub async fn run_radius_accounting_server_with_socket(
     socket: tokio::net::UdpSocket,
     shared_secret: Vec<u8>,
-    sink: Arc<dyn RadiusAccountingSink>,
+    sink: Arc<dyn AccountingLineSink>,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> QidResult<()> {
     let socket = Arc::new(socket);
@@ -1130,31 +1177,40 @@ mod tests {
     use std::sync::Mutex;
 
     struct CapturingSink {
-        records: Mutex<Vec<RadiusAccountingRecord>>,
+        records: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl CapturingSink {
         fn new() -> Self {
             Self {
-                records: Mutex::new(Vec::new()),
+                records: Arc::default(),
             }
         }
     }
 
-    impl RadiusAccountingSink for CapturingSink {
-        fn record(&self, record: &RadiusAccountingRecord) -> QidResult<()> {
-            self.records.lock().unwrap().push(record.clone());
-            Ok(())
+    impl AccountingLineSink for CapturingSink {
+        fn record(
+            &self,
+            line: String,
+        ) -> std::pin::Pin<Box<dyn Future<Output = qid_core::QidResult<()>> + Send + '_>> {
+            self.records
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(line);
+            Box::pin(std::future::ready(Ok(())))
         }
     }
 
     struct FailingSink;
 
-    impl RadiusAccountingSink for FailingSink {
-        fn record(&self, _record: &RadiusAccountingRecord) -> QidResult<()> {
-            Err(QidError::Internal {
-                message: "test sink failure".to_string(),
-            })
+    impl AccountingLineSink for FailingSink {
+        fn record(
+            &self,
+            _: String,
+        ) -> std::pin::Pin<Box<dyn Future<Output = qid_core::QidResult<()>> + Send + '_>> {
+            Box::pin(std::future::ready(Err(qid_core::QidError::Internal {
+                message: "test sink failure".into(),
+            })))
         }
     }
 
@@ -1883,8 +1939,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn accounting_response_builder_round_trips_with_request_authenticator() -> QidResult<()> {
+    #[tokio::test]
+    async fn accounting_response_builder_round_trips_with_request_authenticator() -> QidResult<()> {
         let request = signed_accounting_request(
             7,
             vec![RadiusAttribute {
@@ -1895,7 +1951,7 @@ mod tests {
         let (request_packet, _) = parse_radius_packet_with_wire(&request)?;
         let request_authenticator = request_packet.authenticator;
         let sink = CapturingSink::new();
-        let answer = build_radius_accounting_response(&request, TEST_SECRET, &sink)?;
+        let answer = build_radius_accounting_response(&request, TEST_SECRET, &sink).await?;
         let (response, wire) = parse_radius_packet_with_wire(&answer)?;
         assert_eq!(response.code, RadiusCode::AccountingResponse);
         assert_eq!(response.identifier, 7);
@@ -1907,8 +1963,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn accounting_response_builder_copies_proxy_state_in_order() {
+    #[tokio::test]
+    async fn accounting_response_builder_copies_proxy_state_in_order() {
         // Two Proxy-State attributes with distinct values (plus an
         // unrelated attribute between them): the response must carry
         // exactly the two Proxy-State values, in request order, and its
@@ -1934,7 +1990,9 @@ mod tests {
         let (request_packet, _) = parse_radius_packet_with_wire(&request).unwrap();
         let request_authenticator = request_packet.authenticator;
         let sink = CapturingSink::new();
-        let response = build_radius_accounting_response(&request, TEST_SECRET, &sink).unwrap();
+        let response = build_radius_accounting_response(&request, TEST_SECRET, &sink)
+            .await
+            .unwrap();
         let (parsed, wire) = parse_radius_packet_with_wire(&response).unwrap();
         assert_eq!(parsed.code, RadiusCode::AccountingResponse);
         assert_eq!(parsed.identifier, 9);
@@ -1956,8 +2014,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn accounting_response_builder_rejects_invalid_requests() -> QidResult<()> {
+    #[tokio::test]
+    async fn accounting_response_builder_rejects_invalid_requests() -> QidResult<()> {
         let request = signed_accounting_request(
             7,
             vec![RadiusAttribute {
@@ -1966,7 +2024,9 @@ mod tests {
             }],
         )?;
         let sink = CapturingSink::new();
-        let error = build_radius_accounting_response(&request, b"wrong secret", &sink).unwrap_err();
+        let error = build_radius_accounting_response(&request, b"wrong secret", &sink)
+            .await
+            .unwrap_err();
         assert!(
             matches!(&error, QidError::Unauthorized { message }
                 if message == "RADIUS request authenticator mismatch"),
@@ -1989,14 +2049,18 @@ mod tests {
         // its presence before the MD5 check.
         let authenticator = radius_authenticator(TEST_SECRET, &with_mac, &[0; 16]);
         with_mac[4..20].copy_from_slice(&authenticator);
-        let error = build_radius_accounting_response(&with_mac, TEST_SECRET, &sink).unwrap_err();
+        let error = build_radius_accounting_response(&with_mac, TEST_SECRET, &sink)
+            .await
+            .unwrap_err();
         assert!(
             matches!(&error, QidError::BadRequest { message }
                 if message == "Message-Authenticator is not permitted in Accounting-Request"),
             "unexpected error: {error:?}"
         );
         let access = signed_access_request(None)?;
-        let error = build_radius_accounting_response(&access, TEST_SECRET, &sink).unwrap_err();
+        let error = build_radius_accounting_response(&access, TEST_SECRET, &sink)
+            .await
+            .unwrap_err();
         assert!(
             matches!(&error, QidError::BadRequest { message }
                 if message == "not an Accounting-Request packet"),
@@ -2338,8 +2402,8 @@ mod tests {
         assert_eq!(record.attribute_count, 1);
     }
 
-    #[test]
-    fn accounting_sink_receives_record_before_response() -> QidResult<()> {
+    #[tokio::test]
+    async fn accounting_sink_receives_record_before_response() -> QidResult<()> {
         let request = signed_accounting_request(
             7,
             vec![
@@ -2354,18 +2418,20 @@ mod tests {
             ],
         )?;
         let sink = CapturingSink::new();
-        let answer = build_radius_accounting_response(&request, TEST_SECRET, &sink)?;
+        let answer = build_radius_accounting_response(&request, TEST_SECRET, &sink).await?;
         let records = sink.records.lock().unwrap();
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].user_name.as_deref(), Some("alice"));
-        assert_eq!(records[0].acct_session_id.as_deref(), Some("sess-1"));
+        let value: serde_json::Value =
+            serde_json::from_str(&records[0]).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+        assert_eq!(value["user_name"], "alice");
+        assert_eq!(value["acct_session_id"], "sess-1");
         let (response, _) = parse_radius_packet_with_wire(&answer)?;
         assert_eq!(response.code, RadiusCode::AccountingResponse);
         Ok(())
     }
 
-    #[test]
-    fn accounting_sink_failure_withholds_response() -> QidResult<()> {
+    #[tokio::test]
+    async fn accounting_sink_failure_withholds_response() -> QidResult<()> {
         let request = signed_accounting_request(
             7,
             vec![RadiusAttribute {
@@ -2374,13 +2440,78 @@ mod tests {
             }],
         )?;
         let sink = FailingSink;
-        let error = build_radius_accounting_response(&request, TEST_SECRET, &sink).unwrap_err();
+        let error = build_radius_accounting_response(&request, TEST_SECRET, &sink)
+            .await
+            .unwrap_err();
         assert!(matches!(error, QidError::Internal { .. }));
         Ok(())
     }
 
-    #[test]
-    fn stdout_sink_writes_one_flushed_json_line() -> QidResult<()> {
+    #[tokio::test]
+    async fn blocked_writer_times_out_and_rejects_overflow() {
+        use std::sync::Condvar;
+        struct GatedWriter {
+            gate: Arc<(Mutex<bool>, Condvar)>,
+            entered: Option<oneshot::Sender<()>>,
+        }
+        impl Write for GatedWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if let Some(entered) = self.entered.take() {
+                    let _ = entered.send(());
+                }
+                let (lock, signal) = &*self.gate;
+                let open = lock.lock().unwrap_or_else(|e| e.into_inner());
+                // Bound cleanup even if the executor stalls or an assertion fails.
+                let (open, _) = signal
+                    .wait_timeout_while(open, Duration::from_secs(1), |open| !*open)
+                    .unwrap_or_else(|e| e.into_inner());
+                if !*open {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (entered, started) = oneshot::channel();
+        let writer = GatedWriter {
+            gate: gate.clone(),
+            entered: Some(entered),
+        };
+        let sink = Arc::new(StdoutAccountingLineSink::spawned_with(
+            writer,
+            1,
+            Duration::from_millis(100),
+        ));
+        let first = sink.clone();
+        let blocked = tokio::spawn(async move { first.record("A".into()).await });
+        assert!(started.await.is_ok());
+        let mut queued = sink.record("B".into());
+        tokio::select! {
+            biased;
+            result = &mut queued => panic!("queued record completed early: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        let overflow =
+            tokio::time::timeout(Duration::from_millis(50), sink.record("C".into())).await;
+        assert!(
+            matches!(overflow, Ok(Err(QidError::Internal { message })) if message == "accounting sink queue full")
+        );
+        assert!(
+            matches!(blocked.await, Ok(Err(QidError::Internal { message })) if message == "accounting sink timed out")
+        );
+        assert!(
+            matches!(queued.await, Err(QidError::Internal { message }) if message == "accounting sink timed out")
+        );
+        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        gate.1.notify_all();
+        drop(sink);
+    }
+
+    #[tokio::test]
+    async fn stdout_sink_writes_one_flushed_json_line() -> QidResult<()> {
         let record = radius_accounting_record(&[
             RadiusAttribute {
                 kind: attrs::USER_NAME,
@@ -2392,12 +2523,10 @@ mod tests {
             },
         ]);
         let shared = std::sync::Arc::new(Mutex::new(Vec::<u8>::new()));
-        let writer: std::sync::Arc<Mutex<Box<dyn std::io::Write + Send>>> =
-            std::sync::Arc::new(Mutex::new(Box::new(VecWriter {
-                shared: std::sync::Arc::clone(&shared),
-            })));
-        let sink = StdoutRadiusAccountingSink::with_writer(writer);
-        sink.record(&record)?;
+        let sink = StdoutAccountingLineSink::spawned(VecWriter {
+            shared: shared.clone(),
+        });
+        sink.record(record.line()).await?;
         let bytes = shared.lock().unwrap().clone();
         assert_eq!(bytes.iter().filter(|b| **b == b'\n').count(), 1);
         assert!(bytes.ends_with(b"\n"));
@@ -2411,17 +2540,15 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn stdout_sink_write_failure_returns_internal() {
+    #[tokio::test]
+    async fn stdout_sink_write_failure_returns_internal() {
         let record = radius_accounting_record(&[RadiusAttribute {
             kind: attrs::USER_NAME,
             value: b"alice",
         }]);
-        let writer: std::sync::Arc<Mutex<Box<dyn std::io::Write + Send>>> =
-            std::sync::Arc::new(Mutex::new(Box::new(FailingWriter)));
-        let sink = StdoutRadiusAccountingSink::with_writer(writer);
+        let sink = StdoutAccountingLineSink::spawned(FailingWriter);
         assert!(matches!(
-            sink.record(&record),
+            sink.record(record.line()).await,
             Err(QidError::Internal { .. })
         ));
     }

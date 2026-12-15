@@ -8,20 +8,6 @@ use tokio::{net::UdpSocket, process::Command, time::timeout};
 
 const SECRET: &str = "synthetic-radius-fixture-secret";
 
-#[derive(Default)]
-struct VecSink(Vec<u8>);
-
-impl std::io::Write for VecSink {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 #[ignore = "Linux CI installs the pinned pyrad client before running this test"]
 async fn independent_pyrad_client() -> Result<(), Box<dyn std::error::Error>> {
@@ -99,12 +85,8 @@ async fn serve_fixture(socket: &UdpSocket) -> io::Result<()> {
                 .await
             }
             AccountingRequest => {
-                let sink: std::sync::Arc<dyn server::RadiusAccountingSink> =
-                    std::sync::Arc::new(server::StdoutRadiusAccountingSink::with_writer(
-                        std::sync::Arc::new(std::sync::Mutex::new(
-                            Box::new(VecSink::default()) as Box<dyn std::io::Write + Send>
-                        )),
-                    ));
+                let sink =
+                    std::sync::Arc::new(server::StdoutAccountingLineSink::spawned(io::sink()));
                 server::handle_radius_accounting_request(socket, peer, request, secret, sink).await
             }
             CoARequest | DisconnectRequest => {

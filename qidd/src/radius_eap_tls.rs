@@ -17,7 +17,7 @@ use qid_network::{
     radius_udp::{DATAGRAM_BUFFER_LEN, DuplicateRequestKey, RadiusUdpDuplicateCache},
     radius_v11::parse_radius_v11_packet,
     server::{
-        RadiusAccessAuthorizer, RadiusAccessRequestContext, RadiusAccountingSink,
+        AccountingLineSink, RadiusAccessAuthorizer, RadiusAccessRequestContext,
         build_radius_accounting_response, build_radius_coa_response, encode_radius_response,
         encode_radius_v11_response, handle_radius_access_request_bytes_with_authorizer,
         handle_radius_v11_access_request_with_authorizer, preserve_radius_proxy_state,
@@ -67,7 +67,7 @@ pub(super) async fn serve_radsec(
     coa_tls: bool,
     non_eap: RadiusAccessAuthorizer,
     eap: Option<mpsc::Sender<RadSecEapRequest>>,
-    accounting_sink: Arc<dyn RadiusAccountingSink>,
+    accounting_sink: Arc<dyn AccountingLineSink>,
     shutdown: oneshot::Receiver<()>,
 ) -> QidResult<()> {
     let legacy_secret = match (config.profile, legacy_secret) {
@@ -107,6 +107,7 @@ pub(super) async fn serve_radsec(
                         secret,
                         accounting_sink.as_ref(),
                     )
+                    .await
                     .map(Some);
                 }
                 match legacy_secret.as_deref() {
@@ -162,7 +163,7 @@ async fn handle_radius_v11_request(
     non_eap: RadiusAccessAuthorizer,
     eap: Option<mpsc::Sender<RadSecEapRequest>>,
     accounting_enabled: bool,
-    accounting_sink: &dyn RadiusAccountingSink,
+    accounting_sink: &dyn AccountingLineSink,
 ) -> QidResult<Option<Vec<u8>>> {
     use RadiusV11ErrorCause::{InvalidRequest, ResourcesUnavailable, UnsupportedService};
 
@@ -188,7 +189,7 @@ async fn handle_radius_v11_request(
         RadiusCode::AccountingRequest => {
             if accounting_enabled {
                 let record = radius_accounting_record(&packet.attributes);
-                if let Err(error) = accounting_sink.record(&record) {
+                if let Err(error) = accounting_sink.record(record.line()).await {
                     tracing::debug!(
                         %error,
                         "RADIUS/1.1 accounting sink rejected the record; returning Protocol-Error"

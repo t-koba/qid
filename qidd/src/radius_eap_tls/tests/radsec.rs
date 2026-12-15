@@ -11,28 +11,26 @@ use super::*;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn accepting_accounting_sink() -> std::sync::Arc<dyn qid_network::server::RadiusAccountingSink> {
-    std::sync::Arc::new(
-        qid_network::server::StdoutRadiusAccountingSink::with_writer(std::sync::Arc::new(
-            std::sync::Mutex::new(Box::new(std::io::sink()) as Box<dyn std::io::Write + Send>),
-        )),
-    )
+fn accepting_accounting_sink() -> std::sync::Arc<dyn qid_network::server::AccountingLineSink> {
+    std::sync::Arc::new(qid_network::StdoutAccountingLineSink::spawned(
+        std::io::sink(),
+    ))
 }
 
 struct FailingAccountingSink;
 
-impl qid_network::server::RadiusAccountingSink for FailingAccountingSink {
+impl qid_network::server::AccountingLineSink for FailingAccountingSink {
     fn record(
         &self,
-        _record: &qid_network::server::RadiusAccountingRecord,
-    ) -> qid_core::QidResult<()> {
-        Err(qid_core::QidError::Internal {
-            message: "test accounting sink failure".to_string(),
-        })
+        _: String,
+    ) -> std::pin::Pin<Box<dyn Future<Output = qid_core::QidResult<()>> + Send + '_>> {
+        Box::pin(std::future::ready(Err(qid_core::QidError::Internal {
+            message: "test sink failure".into(),
+        })))
     }
 }
 
-fn failing_accounting_sink() -> std::sync::Arc<dyn qid_network::server::RadiusAccountingSink> {
+fn failing_accounting_sink() -> std::sync::Arc<dyn qid_network::server::AccountingLineSink> {
     std::sync::Arc::new(FailingAccountingSink)
 }
 

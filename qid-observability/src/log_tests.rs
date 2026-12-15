@@ -116,6 +116,144 @@ fn non_blocking_writer_drops_when_full_without_blocking() {
     }
 }
 
+#[tokio::test]
+async fn flush_barrier_reports_drained_lines_in_order() {
+    use std::io::Write as _;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tracing_subscriber::fmt::MakeWriter as _;
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer = super::non_blocking(Capture(captured.clone()), 16);
+    let mut guard = writer.make_writer();
+    guard.write_all(b"line-one\n").unwrap();
+    guard.write_all(b"line-two\n").unwrap();
+    guard.write_all(b"line-three\n").unwrap();
+    assert!(
+        writer.flush(Duration::from_secs(2)).await,
+        "drain barrier did not complete on a healthy destination"
+    );
+    let bytes = captured.lock().unwrap().clone();
+    assert_eq!(bytes, b"line-one\nline-two\nline-three\n");
+}
+
+#[tokio::test]
+async fn flush_barrier_times_out_on_stalled_destination() {
+    use std::io::Write as _;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+    use tracing_subscriber::fmt::MakeWriter as _;
+
+    struct GatedDestination {
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+    impl std::io::Write for GatedDestination {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if let Some(entered) = self
+                .entered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = entered.send(());
+            }
+            let (lock, signal) = &*self.gate;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (open, _spent) = signal
+                .wait_timeout_while(guard, Duration::from_secs(5), |open| !*open)
+                .unwrap_or_else(|e| e.into_inner());
+            if !*open {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let destination = GatedDestination {
+        gate: gate.clone(),
+        entered: Mutex::new(Some(entered_tx)),
+    };
+    let writer = super::non_blocking(destination, 2);
+    let mut guard = writer.make_writer();
+    guard.write_all(b"stalled-one\n").unwrap();
+    let entered = entered_rx.recv_timeout(Duration::from_secs(2));
+    assert!(
+        matches!(entered, Ok(())),
+        "log writer thread did not reach the stalled destination"
+    );
+    // Fill the bounded queue behind the stalled write; all writes stay prompt.
+    guard.write_all(b"stalled-two\n").unwrap();
+    guard.write_all(b"stalled-three\n").unwrap();
+    let start = Instant::now();
+    let drained = writer.flush(Duration::from_millis(100)).await;
+    let elapsed = start.elapsed();
+    assert!(
+        !drained,
+        "barrier must time out while the destination is stalled"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "timed-out barrier must return within its bound"
+    );
+    *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    gate.1.notify_all();
+    assert!(
+        writer.flush(Duration::from_secs(2)).await,
+        "barrier did not complete after the stall cleared"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_drains_accepted_lines() {
+    use std::io::Write as _;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::fmt::MakeWriter as _;
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer = super::non_blocking(Capture(captured.clone()), 16);
+    let mut guard_writer = writer.make_writer();
+    guard_writer.write_all(b"shutdown-line\n").unwrap();
+    drop(guard_writer);
+    let guard = LoggingGuard {
+        #[cfg(feature = "otel-otlp")]
+        provider: None,
+        log_writer: Some(writer),
+    };
+    guard.shutdown().await.unwrap();
+    let bytes = captured.lock().unwrap().clone();
+    assert_eq!(bytes, b"shutdown-line\n");
+}
+
 #[test]
 fn invalid_endpoint_is_rejected_without_disclosure() {
     let mut config = ObservabilityConfig::default();

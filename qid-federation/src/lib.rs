@@ -3,6 +3,7 @@
 
 use qid_core::{QidError, jwt::JwtClaims};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 mod broker;
@@ -66,26 +67,30 @@ pub struct TrustMark {
     pub trust_mark: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FederationMetadata {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openid_provider: Option<OpenIdProviderMetadata>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openid_relying_party: Option<OpenIdRelyingPartyMetadata>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OpenIdProviderMetadata {
-    pub issuer: String,
-    pub jwks_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_uri: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OpenIdRelyingPartyMetadata {
-    #[serde(default)]
-    pub redirect_uris: Vec<String>,
-    #[serde(default)]
-    pub grant_types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_uris: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_types: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -102,6 +107,19 @@ pub struct EntityStatement {
     pub trust_marks: Vec<TrustMark>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwks: Option<serde_json::Value>,
+    /// Subordinate metadata policy by entity type, parameter and operator.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_policy"
+    )]
+    pub metadata_policy: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metadata_policy_crit: Vec<String>,
+}
+
+fn deserialize_policy<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 pub fn sign_entity_statement(
@@ -719,7 +737,16 @@ fn entity_statement_claims(statement: &EntityStatement) -> Result<JwtClaims, Qid
     if let Some(jwks) = &statement.jwks {
         extra.insert("jwks".to_string(), jwks.clone());
     }
+    if let Some(policy) = &statement.metadata_policy {
+        extra.insert("metadata_policy".to_string(), policy.clone());
+    }
 
+    if !statement.metadata_policy_crit.is_empty() {
+        extra.insert(
+            "metadata_policy_crit".into(),
+            serde_json::json!(statement.metadata_policy_crit),
+        );
+    }
     Ok(JwtClaims {
         iss: Some(statement.iss.clone()),
         sub: Some(statement.sub.clone()),
@@ -772,6 +799,15 @@ fn entity_statement_from_claims(claims: &JwtClaims) -> Result<EntityStatement, Q
         None | Some(serde_json::Value::Null) => None,
         Some(value) => Some(value.clone()),
     };
+    let metadata_policy = claims.extra.get("metadata_policy").cloned();
+    let metadata_policy_crit = claims
+        .extra
+        .get("metadata_policy_crit")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| invalid_policy())?
+        .unwrap_or_default();
 
     Ok(EntityStatement {
         iss,
@@ -782,6 +818,8 @@ fn entity_statement_from_claims(claims: &JwtClaims) -> Result<EntityStatement, Q
         metadata,
         trust_marks,
         jwks,
+        metadata_policy,
+        metadata_policy_crit,
     })
 }
 
@@ -971,22 +1009,16 @@ pub fn validate_trust_chain(
     }
     validate_trust_mark_issuers(chain, anchor)?;
 
-    let effective_openid_relying_party = leaf
-        .metadata
+    let effective_openid_relying_party = apply_superior_metadata_policies(chain)?
+        .openid_relying_party
         .as_ref()
-        .and_then(|metadata| metadata.openid_relying_party.as_ref())
         .map(|rp| apply_metadata_policy(rp, &anchor.allowed_redirect_hosts))
         .transpose()?;
+    // Local filtering has already stripped weak grants.
     let automatic_client_trust = effective_openid_relying_party
         .as_ref()
-        .map(|rp| {
-            !rp.redirect_uris.is_empty()
-                && !rp
-                    .grant_types
-                    .iter()
-                    .any(|grant| grant == "implicit" || grant == "password")
-        })
-        .unwrap_or(false);
+        .and_then(|rp| rp.redirect_uris.as_ref())
+        .is_some_and(|uris| !uris.is_empty());
 
     Ok(TrustChainValidation {
         subject: subject.to_string(),
@@ -1001,6 +1033,187 @@ pub fn validate_trust_chain(
     })
 }
 
+#[derive(Default)]
+struct ParameterPolicy<'a> {
+    value: Option<&'a Value>,
+    default: Option<&'a Value>,
+    subset: Option<HashSet<&'a str>>,
+    essential: bool,
+}
+
+fn invalid_policy() -> QidError {
+    error(
+        "metadata_policy_invalid",
+        "Invalid metadata policy structure, parameter or operator value",
+    )
+}
+
+fn supported_operator(name: &str) -> bool {
+    matches!(name, "value" | "default" | "subset_of" | "essential")
+}
+
+impl<'a> ParameterPolicy<'a> {
+    fn merge(
+        &mut self,
+        entity: &str,
+        claim: &str,
+        operator: &str,
+        operand: &'a Value,
+    ) -> Result<(), QidError> {
+        let array = match (entity, claim) {
+            ("openid_relying_party", "redirect_uris" | "grant_types") => true,
+            ("openid_relying_party", "scope") | ("openid_provider", "issuer" | "jwks_uri") => false,
+            _ => return Err(invalid_policy()),
+        };
+        match operator {
+            "value" | "default" => {
+                let valid = if array {
+                    operand
+                        .as_array()
+                        .is_some_and(|items| items.iter().all(Value::is_string))
+                } else {
+                    operand.is_string()
+                };
+                if operator == "value" {
+                    if (!valid && !operand.is_null())
+                        || self.value.is_some_and(|previous| previous != operand)
+                    {
+                        return Err(invalid_policy());
+                    }
+                    self.value = Some(operand);
+                } else if valid {
+                    self.default = Some(operand);
+                } else {
+                    return Err(invalid_policy());
+                }
+            }
+            "subset_of" if array || claim == "scope" => {
+                let allowed = operand
+                    .as_array()
+                    .ok_or_else(invalid_policy)?
+                    .iter()
+                    .map(Value::as_str)
+                    .collect::<Option<HashSet<_>>>()
+                    .ok_or_else(invalid_policy)?;
+                if let Some(current) = &mut self.subset {
+                    current.retain(|item| allowed.contains(item));
+                } else {
+                    self.subset = Some(allowed);
+                }
+            }
+            "essential" => self.essential |= operand.as_bool().ok_or_else(invalid_policy)?,
+            _ => return Err(invalid_policy()),
+        }
+        Ok(())
+    }
+
+    fn apply(
+        self,
+        parameters: &mut serde_json::Map<String, Value>,
+        claim: &str,
+    ) -> Result<(), QidError> {
+        match self.value {
+            Some(Value::Null) if self.essential => return Err(invalid_policy()),
+            Some(Value::Null) => {
+                parameters.remove(claim);
+            }
+            Some(value) => {
+                parameters.insert(claim.into(), value.clone());
+            }
+            None => {}
+        }
+        if let Some(default) = self.default {
+            parameters.entry(claim).or_insert_with(|| default.clone());
+        }
+        if let (Some(allowed), Some(current)) = (self.subset, parameters.get_mut(claim)) {
+            match current {
+                Value::String(scope) if claim == "scope" => {
+                    *scope = scope
+                        .split(' ')
+                        .filter(|s| !s.is_empty() && allowed.contains(s))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                }
+                Value::Array(items) => {
+                    items.retain(|item| item.as_str().is_some_and(|s| allowed.contains(s)))
+                }
+                _ => return Err(invalid_policy()),
+            }
+        }
+        if self.essential && !parameters.contains_key(claim) {
+            return Err(error(
+                "metadata_policy_essential_missing",
+                &format!("Missing essential metadata parameter {claim}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// OpenID Federation Final §6.1.4: check critical names chain-wide, but
+/// resolve policies only from subordinate statements, most superior first.
+fn apply_superior_metadata_policies(
+    chain: &[EntityStatement],
+) -> Result<FederationMetadata, QidError> {
+    for name in chain.iter().flat_map(|s| &s.metadata_policy_crit) {
+        if !supported_operator(name) {
+            return Err(error(
+                "metadata_policy_unknown_operator",
+                &format!("Unsupported critical metadata operator {name}"),
+            ));
+        }
+    }
+    let subordinates = match chain {
+        [_, inner @ .., _] => inner,
+        _ => &[],
+    };
+    let leaf = chain[0].metadata.as_ref();
+    let overlay = subordinates.first().and_then(|s| s.metadata.as_ref());
+    if overlay.is_none() && subordinates.iter().all(|s| s.metadata_policy.is_none()) {
+        return Ok(leaf.cloned().unwrap_or_default());
+    }
+    let mut metadata = serde_json::to_value(leaf.unwrap_or(&FederationMetadata::default()))
+        .map_err(|_| invalid_policy())?;
+    // Only the immediate superior describes this subject. Preserve omitted
+    // parameters when applying its overlay, including explicit empty arrays.
+    if let Some(overlay) = overlay {
+        let overlay = serde_json::to_value(overlay).map_err(|_| invalid_policy())?;
+        for (entity, fields) in overlay.as_object().ok_or_else(invalid_policy)? {
+            for (claim, value) in fields.as_object().ok_or_else(invalid_policy)? {
+                metadata[entity][claim] = value.clone();
+            }
+        }
+    }
+    let mut resolved = std::collections::BTreeMap::new();
+    for policy in subordinates
+        .iter()
+        .rev()
+        .filter_map(|s| s.metadata_policy.as_ref())
+    {
+        for (entity, claims) in policy.as_object().ok_or_else(invalid_policy)? {
+            for (claim, operators) in claims.as_object().ok_or_else(invalid_policy)? {
+                for (operator, operand) in operators.as_object().ok_or_else(invalid_policy)? {
+                    if metadata.get(entity).is_some() && supported_operator(operator) {
+                        resolved
+                            .entry((entity, claim))
+                            .or_insert_with(ParameterPolicy::default)
+                            .merge(entity, claim, operator, operand)?;
+                    }
+                }
+            }
+        }
+    }
+    for ((entity, claim), policy) in resolved {
+        policy.apply(
+            metadata[entity]
+                .as_object_mut()
+                .ok_or_else(invalid_policy)?,
+            claim,
+        )?;
+    }
+    serde_json::from_value(metadata).map_err(|_| invalid_policy())
+}
+
 pub fn apply_metadata_policy(
     metadata: &OpenIdRelyingPartyMetadata,
     allowed_redirect_hosts: &[String],
@@ -1009,8 +1222,7 @@ pub fn apply_metadata_policy(
         .iter()
         .map(|host| host.to_ascii_lowercase())
         .collect();
-    let mut redirect_uris = Vec::new();
-    for redirect_uri in &metadata.redirect_uris {
+    for redirect_uri in metadata.redirect_uris.iter().flatten() {
         let parsed = match qid_core::oauth::validate_redirect_uri_url(redirect_uri) {
             Ok(parsed) => parsed,
             Err(reason) => {
@@ -1035,15 +1247,13 @@ pub fn apply_metadata_policy(
                 ));
             }
         }
-        redirect_uris.push(redirect_uri.clone());
     }
 
-    let mut grant_types = metadata.grant_types.clone();
-    grant_types.retain(|grant| grant != "implicit" && grant != "password");
-    Ok(OpenIdRelyingPartyMetadata {
-        redirect_uris,
-        grant_types,
-    })
+    let mut filtered = metadata.clone();
+    if let Some(grants) = &mut filtered.grant_types {
+        grants.retain(|grant| grant != "implicit" && grant != "password");
+    }
+    Ok(filtered)
 }
 
 fn error(code: &str, message: &str) -> QidError {

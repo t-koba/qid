@@ -25,12 +25,15 @@ fn leaf_ec() -> EntityStatement {
         iat: 100,
         exp: 1000,
         jwks: None,
+        metadata_policy: None,
+        metadata_policy_crit: vec![],
         authority_hints: vec!["https://intermediate.example".to_string()],
         metadata: Some(FederationMetadata {
             openid_provider: None,
             openid_relying_party: Some(OpenIdRelyingPartyMetadata {
-                redirect_uris: vec!["https://rp.example/callback".to_string()],
-                grant_types: vec!["authorization_code".to_string()],
+ scope: None,
+                redirect_uris: Some(vec!["https://rp.example/callback".to_string()]),
+                grant_types: Some(vec!["authorization_code".to_string()]),
             }),
         }),
         trust_marks: vec![TrustMark {
@@ -63,6 +66,8 @@ fn intermediate_statement_about_leaf() -> EntityStatement {
         iat: 100,
         exp: 1000,
         jwks: None,
+        metadata_policy: None,
+        metadata_policy_crit: vec![],
         authority_hints: Vec::new(),
         metadata: None,
         trust_marks: Vec::new(),
@@ -77,6 +82,8 @@ fn anchor_statement_about_intermediate() -> EntityStatement {
         iat: 100,
         exp: 1000,
         jwks: None,
+        metadata_policy: None,
+        metadata_policy_crit: vec![],
         authority_hints: Vec::new(),
         metadata: None,
         trust_marks: Vec::new(),
@@ -92,6 +99,8 @@ fn anchor_statement_about_leaf() -> EntityStatement {
         iat: 100,
         exp: 1000,
         jwks: None,
+        metadata_policy: None,
+        metadata_policy_crit: vec![],
         authority_hints: Vec::new(),
         metadata: None,
         trust_marks: Vec::new(),
@@ -105,6 +114,8 @@ fn anchor_ec() -> EntityStatement {
         iat: 100,
         exp: 1000,
         jwks: None,
+        metadata_policy: None,
+        metadata_policy_crit: vec![],
         authority_hints: Vec::new(),
         metadata: None,
         trust_marks: Vec::new(),
@@ -141,11 +152,13 @@ fn signed_statement() -> EntityStatement {
         iat: now,
         exp: now + 3600,
         jwks: None,
+        metadata_policy: None,
+        metadata_policy_crit: vec![],
         authority_hints: Vec::new(),
         metadata: Some(FederationMetadata {
             openid_provider: Some(OpenIdProviderMetadata {
-                issuer: "https://anchor.example".to_string(),
-                jwks_uri: "https://anchor.example/jwks".to_string(),
+                issuer: Some("https://anchor.example".to_string()),
+                jwks_uri: Some("https://anchor.example/jwks".to_string()),
             }),
             openid_relying_party: None,
         }),
@@ -304,7 +317,10 @@ fn trust_chain_validates_to_anchor_and_enables_client_trust() {
             .effective_openid_relying_party
             .as_ref()
             .unwrap()
-            .redirect_uris,
+            .redirect_uris
+            .as_ref()
+            .unwrap()
+            .as_slice(),
         vec!["https://rp.example/callback"]
     );
     assert!(
@@ -428,17 +444,18 @@ fn trust_chain_accepts_single_token_anchor_ec() {
 #[test]
 fn metadata_policy_rejects_untrusted_redirect_host_and_strips_weak_grants() {
     let metadata = OpenIdRelyingPartyMetadata {
-        redirect_uris: vec!["https://rp.example/callback".to_string()],
-        grant_types: vec![
+        scope: None,
+        redirect_uris: Some(vec!["https://rp.example/callback".to_string()]),
+        grant_types: Some(vec![
             "authorization_code".to_string(),
             "implicit".to_string(),
             "password".to_string(),
-        ],
+        ]),
     };
 
     let filtered = apply_metadata_policy(&metadata, &["rp.example".to_string()]).unwrap();
 
-    assert_eq!(filtered.grant_types, vec!["authorization_code"]);
+    assert_eq!(filtered.grant_types.unwrap(), vec!["authorization_code"]);
     assert!(apply_metadata_policy(&metadata, &["other.example".to_string()]).is_err());
 }
 
@@ -450,8 +467,9 @@ fn metadata_policy_matches_parsed_redirect_hosts_and_preserves_uris() {
         "https://RP.EXAMPLE/cb",
     ];
     let metadata = OpenIdRelyingPartyMetadata {
-        redirect_uris: uris.iter().map(|uri| uri.to_string()).collect(),
-        grant_types: vec!["authorization_code".to_string()],
+        scope: None,
+        redirect_uris: Some(uris.iter().map(|uri| uri.to_string()).collect()),
+        grant_types: Some(vec!["authorization_code".to_string()]),
     };
 
     for allow_host in ["rp.example", "RP.EXAMPLE"] {
@@ -484,8 +502,9 @@ fn shared_redirect_uri_validator_rejects_userinfo() {
 fn metadata_policy_delegates_redirect_uri_userinfo_validation() {
     for uri in ["https://user@rp.example/cb", "https://@rp.example/cb"] {
         let metadata = OpenIdRelyingPartyMetadata {
-            redirect_uris: vec![uri.to_string()],
-            grant_types: vec!["authorization_code".to_string()],
+            scope: None,
+            redirect_uris: Some(vec![uri.to_string()]),
+            grant_types: Some(vec!["authorization_code".to_string()]),
         };
         let err = apply_metadata_policy(&metadata, &["rp.example".to_string()]).unwrap_err();
         assert_eq!(federation_error_code(&err), "invalid_redirect_uri", "{uri}");
@@ -501,27 +520,30 @@ fn metadata_policy_rejects_spoofed_loopback_redirect_uri() {
         "https://rp.example/cb#fragment",
     ] {
         let metadata = OpenIdRelyingPartyMetadata {
-            redirect_uris: vec![uri.to_string()],
-            grant_types: vec!["authorization_code".to_string()],
+            scope: None,
+            redirect_uris: Some(vec![uri.to_string()]),
+            grant_types: Some(vec!["authorization_code".to_string()]),
         };
         assert!(apply_metadata_policy(&metadata, &[]).is_err(), "{uri}");
     }
 
     let metadata = OpenIdRelyingPartyMetadata {
-        redirect_uris: vec![
+        scope: None,
+        redirect_uris: Some(vec![
             "http://localhost:3000/cb".to_string(),
             "http://127.0.0.1:8080/cb".to_string(),
             "http://[::1]/cb".to_string(),
             "HTTPS://rp.example/cb".to_string(),
-        ],
-        grant_types: vec!["authorization_code".to_string()],
+        ]),
+        grant_types: Some(vec!["authorization_code".to_string()]),
     };
     let filtered = apply_metadata_policy(&metadata, &[]).unwrap();
     assert_eq!(filtered.redirect_uris, metadata.redirect_uris);
 
     let metadata = OpenIdRelyingPartyMetadata {
-        redirect_uris: vec!["https://rp.example@evil.example/cb".to_string()],
-        grant_types: vec!["authorization_code".to_string()],
+        scope: None,
+        redirect_uris: Some(vec!["https://rp.example@evil.example/cb".to_string()]),
+        grant_types: Some(vec!["authorization_code".to_string()]),
     };
     assert!(apply_metadata_policy(&metadata, &["rp.example".to_string()]).is_err());
 }
@@ -536,8 +558,14 @@ fn trust_chain_applies_anchor_redirect_host_policy() {
         .unwrap();
     relying_party
         .redirect_uris
+        .as_mut()
+        .unwrap()
         .push("https://evil.example/callback".to_string());
-    relying_party.grant_types.push("implicit".to_string());
+    relying_party
+        .grant_types
+        .as_mut()
+        .unwrap()
+        .push("implicit".to_string());
     let chain = vec![
         rp,
         intermediate_statement_about_leaf(),
@@ -563,7 +591,11 @@ fn trust_chain_applies_anchor_redirect_host_policy() {
         .as_mut()
         .and_then(|metadata| metadata.openid_relying_party.as_mut())
         .unwrap();
-    relying_party.grant_types.push("implicit".to_string());
+    relying_party
+        .grant_types
+        .as_mut()
+        .unwrap()
+        .push("implicit".to_string());
     let chain = vec![
         rp,
         intermediate_statement_about_leaf(),
@@ -576,7 +608,10 @@ fn trust_chain_applies_anchor_redirect_host_policy() {
         validation
             .effective_openid_relying_party
             .unwrap()
-            .grant_types,
+            .grant_types
+            .as_ref()
+            .unwrap()
+            .as_slice(),
         vec!["authorization_code"]
     );
 }
@@ -672,7 +707,10 @@ fn signed_trust_chain_validates_and_rejects_tampered_statement() {
             .effective_openid_relying_party
             .as_ref()
             .unwrap()
-            .redirect_uris,
+            .redirect_uris
+            .as_ref()
+            .unwrap()
+            .as_slice(),
         vec!["https://rp.example/callback"]
     );
 
@@ -873,8 +911,9 @@ fn signed_trust_chain_rejects_forged_leaf_ec_with_self_claimed_jwks() {
     forged_leaf.metadata = Some(FederationMetadata {
         openid_provider: None,
         openid_relying_party: Some(OpenIdRelyingPartyMetadata {
-            redirect_uris: vec!["https://rp.example/attacker-callback".to_string()],
-            grant_types: vec!["authorization_code".to_string()],
+            scope: None,
+            redirect_uris: Some(vec!["https://rp.example/attacker-callback".to_string()]),
+            grant_types: Some(vec!["authorization_code".to_string()]),
         }),
     });
     let forged_chain = vec![
@@ -2759,4 +2798,174 @@ fn inbound_broker_rejects_unstable_social_aliases_and_keeps_case_insensitive_rou
     .unwrap();
     assert_eq!(route.provider_id, "google-social");
     assert_eq!(route.reason, "social_provider");
+}
+
+/// Sign a four-statement fixture with a common test key.
+fn signed_policy_chain(mut chain: Vec<EntityStatement>) -> (Vec<String>, Vec<TrustAnchor>, u64) {
+    let (signer, jwks) = es256_issuer("fed-policy-test");
+    let now = util::now_seconds();
+    for statement in &mut chain {
+        statement.iat = now;
+        statement.exp = now + 3600;
+        statement.jwks = Some(jwks.clone());
+    }
+    chain[0].trust_marks[0].trust_mark = mint_trust_mark(
+        &signer,
+        "https://anchor.example",
+        "https://rp.example",
+        "https://trust.example/marks/verified",
+        now,
+        Some(now + 3600),
+    );
+    let signed_chain = chain
+        .iter()
+        .map(|statement| sign_entity_statement(&signer, statement).unwrap())
+        .collect::<Vec<_>>();
+    let anchors = vec![TrustAnchor {
+        entity_id: "https://anchor.example".to_string(),
+        jwks: Some(jwks),
+        required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
+        trusted_trust_mark_issuers: Vec::new(),
+        trust_mark_issuer_keys: Vec::new(),
+        allowed_redirect_hosts: vec!["rp.example".to_string()],
+    }];
+    (signed_chain, anchors, now)
+}
+
+fn validate_policy_chain(
+    chain: Vec<EntityStatement>,
+) -> Result<OpenIdRelyingPartyMetadata, QidError> {
+    let (tokens, anchors, now) = signed_policy_chain(chain);
+    Ok(
+        validate_signed_trust_chain("https://rp.example", &tokens, &anchors, now)?
+            .effective_openid_relying_party
+            .unwrap(),
+    )
+}
+
+fn rp_policy(parameters: Value) -> Option<Value> {
+    Some(serde_json::json!({"openid_relying_party": parameters}))
+}
+
+#[test]
+fn signed_policy_value_merges_only_when_equal_and_null_removes() {
+    let mut chain = full_chain();
+    chain[2].metadata_policy = rp_policy(serde_json::json!({
+        "redirect_uris": {"value": ["https://rp.example/new"]},
+        "grant_types": {"value": null}
+    }));
+    chain[1].metadata_policy = chain[2].metadata_policy.clone();
+    let effective = validate_policy_chain(chain.clone()).unwrap();
+    assert_eq!(effective.redirect_uris.unwrap(), ["https://rp.example/new"]);
+    assert!(effective.grant_types.is_none());
+    chain[1].metadata_policy =
+        rp_policy(serde_json::json!({"redirect_uris":{"value":["https://rp.example/other"]}}));
+    let err = validate_policy_chain(chain).unwrap_err();
+    assert_eq!(federation_error_code(&err), "metadata_policy_invalid");
+}
+
+#[test]
+fn signed_policy_checks_redirect_host_after_value() {
+    let mut chain = full_chain();
+    chain[1].metadata_policy =
+        rp_policy(serde_json::json!({"redirect_uris":{"value":["https://evil.example/cb"]}}));
+    let err = validate_policy_chain(chain).unwrap_err();
+    assert_eq!(federation_error_code(&err), "redirect_host_not_allowed");
+}
+
+#[test]
+fn signed_policy_noncritical_operators_are_ignored_but_critical_names_apply_chain_wide() {
+    let mut chain = full_chain();
+    chain[1].metadata_policy = rp_policy(serde_json::json!({"grant_types":{
+        "one_of": [], "extension": true, "value":["refresh_token"]
+    }}));
+    chain[2].metadata_policy_crit = vec!["value".into()];
+    assert_eq!(
+        validate_policy_chain(chain.clone())
+            .unwrap()
+            .grant_types
+            .unwrap(),
+        ["refresh_token"]
+    );
+    for (index, name) in ["add", "extension", "one_of", "superset_of"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut critical = chain.clone();
+        critical[index].metadata_policy_crit.push(name.into());
+        let err = validate_policy_chain(critical).unwrap_err();
+        assert_eq!(
+            federation_error_code(&err),
+            "metadata_policy_unknown_operator"
+        );
+    }
+}
+
+#[test]
+fn signed_policy_overlays_subject_then_intersects_subsets_and_preserves_empty_arrays() {
+    let mut chain = full_chain();
+    chain[1].metadata = Some(
+        serde_json::from_value(serde_json::json!({"openid_relying_party":{
+            "scope":"openid email profile offline_access", "grant_types":[]
+        }}))
+        .unwrap(),
+    );
+    chain[2].metadata_policy = rp_policy(serde_json::json!({
+        "scope":{"subset_of":["openid","email","profile"]},
+        "grant_types":{"default":["refresh_token"],"essential":true}
+    }));
+    chain[1].metadata_policy = rp_policy(serde_json::json!({
+        "scope":{"subset_of":["profile","openid","offline_access"]}
+    }));
+    let rp = validate_policy_chain(chain).unwrap();
+    assert_eq!(rp.scope.as_deref(), Some("openid profile"));
+    assert_eq!(rp.redirect_uris.unwrap(), ["https://rp.example/callback"]);
+    assert!(rp.grant_types.unwrap().is_empty());
+}
+
+#[test]
+fn signed_policy_nearest_default_wins_and_essential_is_checked_last() {
+    let mut chain = full_chain();
+    chain[3].metadata_policy = rp_policy(serde_json::json!({"scope":{"value":"ignored"}}));
+    chain[1].metadata_policy = rp_policy(serde_json::json!({"scope":{"essential":false}}));
+    assert!(
+        validate_policy_chain(chain.clone())
+            .unwrap()
+            .scope
+            .is_none()
+    );
+    chain[2].metadata_policy = rp_policy(serde_json::json!({"scope":{"essential":true}}));
+    let err = validate_policy_chain(chain.clone()).unwrap_err();
+    assert_eq!(
+        federation_error_code(&err),
+        "metadata_policy_essential_missing"
+    );
+    chain[2].metadata_policy =
+        rp_policy(serde_json::json!({"scope":{"essential":true,"default":"openid"}}));
+    chain[1].metadata_policy = rp_policy(serde_json::json!({
+        "scope":{"default":"profile"},"grant_types":{"subset_of":[],"essential":true}
+    }));
+    let rp = validate_policy_chain(chain).unwrap();
+    assert_eq!(rp.scope.as_deref(), Some("profile"));
+    assert!(rp.grant_types.unwrap().is_empty());
+}
+
+#[test]
+fn signed_policy_rejects_invalid_shapes_types_and_null_essential_combination() {
+    use serde_json::json;
+    for policy in [
+        Some(Value::Null),
+        Some(json!([])),
+        rp_policy(json!({"scope":false})),
+        rp_policy(json!({"scope":{"essential":1}})),
+        rp_policy(json!({"grant_types":{"subset_of":"code"}})),
+        rp_policy(json!({"scope":{"value":[]}})),
+        rp_policy(json!({"grant_types":{"default":[1]}})),
+        rp_policy(json!({"scope":{"value":null,"essential":true,"default":"openid"}})),
+    ] {
+        let mut chain = full_chain();
+        chain[1].metadata_policy = policy;
+        let err = validate_policy_chain(chain).unwrap_err();
+        assert_eq!(federation_error_code(&err), "metadata_policy_invalid");
+    }
 }

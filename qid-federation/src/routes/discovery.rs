@@ -39,12 +39,17 @@ pub async fn entity_statement<R: Repository>(State(state): State<Arc<SharedState
         jwks,
         metadata: Some(FederationMetadata {
             openid_provider: Some(OpenIdProviderMetadata {
-                issuer,
-                jwks_uri: format!("{}/jwks", state.plan.public_base_url.trim_end_matches('/')),
+                issuer: Some(issuer),
+                jwks_uri: Some(format!(
+                    "{}/jwks",
+                    state.plan.public_base_url.trim_end_matches('/')
+                )),
             }),
             openid_relying_party: None,
         }),
         trust_marks: Vec::new(),
+        metadata_policy: None,
+        metadata_policy_crit: vec![],
     };
 
     match sign_entity_statement(state.signer.as_ref(), &statement) {

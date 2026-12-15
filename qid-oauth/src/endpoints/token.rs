@@ -1047,6 +1047,7 @@ async fn advanced_subject_grant<R: Repository>(
             verified_claims: None,
         },
         pairwise_subject.as_deref(),
+        &client.id,
     )
     .await?;
     Ok(TokenResponse {

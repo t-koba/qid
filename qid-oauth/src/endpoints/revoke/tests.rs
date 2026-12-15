@@ -121,6 +121,7 @@ async fn fixture() -> (TestFile, Arc<SharedState<AnyRepository>>) {
             family_id: None,
             realm_id: realm.into(),
             client_id: client_id.into(),
+            client_registration_id: "".into(),
             user_id: "user".into(),
             scopes: vec!["read".into()],
             audience: vec!["api".into()],

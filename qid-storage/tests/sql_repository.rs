@@ -3431,6 +3431,7 @@ async fn test_access_token_crud() {
         family_id: None,
         user_id: "user-at".to_string(),
         client_id: "client-1".to_string(),
+        client_registration_id: "".to_string(),
         realm_id: "realm-at".to_string(),
         scopes: vec!["api".to_string()],
         audience: vec!["client-1".to_string()],

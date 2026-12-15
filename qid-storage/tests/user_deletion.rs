@@ -186,6 +186,7 @@ async fn seed(repo: &impl Repository) {
             family_id: family.map(Into::into),
             user_id: owner.into(),
             client_id: "client".into(),
+            client_registration_id: "client".into(),
             realm_id: "realm".into(),
             scopes: vec![],
             audience: vec![],

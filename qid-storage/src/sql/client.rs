@@ -339,7 +339,6 @@ impl ClientRepository for SqlRepository {
             // only this realm's grants under the removed public ID are ended.
             for statement in [
                 "UPDATE token_families SET revoked = 1, userinfo_verified_claims = NULL WHERE realm_id = $1 AND client_id = $2",
-                "UPDATE access_tokens SET revoked = 1 WHERE realm_id = $1 AND client_id = $2",
                 "UPDATE authorization_codes SET used = 1, id_token_verified_claims = NULL, userinfo_verified_claims = NULL WHERE realm_id = $1 AND client_id = $2",
                 "UPDATE device_authorization_grants SET consumed = 1 WHERE realm_id = $1 AND client_id = $2",
                 "UPDATE backchannel_authentication_grants SET consumed = 1 WHERE realm_id = $1 AND client_id = $2",
@@ -352,6 +351,22 @@ impl ClientRepository for SqlRepository {
                     .await
                     .map_err(storage_to_qid_error)?;
             }
+            // Access tokens name their registration exactly when fenced, so
+            // only the deleted registration's tokens end. Pre-fence legacy
+            // rows carry no registration and keep the realm+client sweep;
+            // CIMD '' rows sharing the public id are revoked with them (CIMD
+            // code creation is already refused while a registered client holds
+            // that id, so overlap is legacy/transitional only). A recreated
+            // public id under a new registration is unaffected.
+            sqlx::query(
+                "UPDATE access_tokens SET revoked = 1 WHERE realm_id = $1 AND client_id = $2 AND (client_registration_id = $3 OR client_registration_id = '')",
+            )
+            .bind(realm_id.as_str())
+            .bind(&client_id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_to_qid_error)?;
         }
         sqlx::query("DELETE FROM clients WHERE realm_id = $1 AND id = $2")
             .bind(realm_id.as_str())

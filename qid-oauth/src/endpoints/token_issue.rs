@@ -141,6 +141,7 @@ pub async fn issue_token_pair<R: Repository>(
         family_id: Some(family_id.clone()),
         user_id: user.id.clone(),
         client_id: client_id.to_string(),
+        client_registration_id: family.client_registration_id.clone(),
         realm_id: realm_id.to_string(),
         pairwise_subject: pairwise_subject.map(ToOwned::to_owned),
         scopes: scopes.to_vec(),
@@ -307,6 +308,7 @@ pub async fn issue_access_token<R: Repository>(
     scopes: &[String],
     claims: TokenIssueClaims<'_>,
     pairwise_subject: Option<&str>,
+    client_registration_id: &str,
 ) -> QidResult<(String, u64)> {
     let now = qid_core::util::now_seconds();
     let access_jti = generate_jti();
@@ -317,6 +319,7 @@ pub async fn issue_access_token<R: Repository>(
         family_id: None,
         user_id: user.id.clone(),
         client_id: client_id.to_string(),
+        client_registration_id: client_registration_id.to_string(),
         realm_id: realm_id.to_string(),
         pairwise_subject: pairwise_subject.map(ToOwned::to_owned),
         scopes: scopes.to_vec(),

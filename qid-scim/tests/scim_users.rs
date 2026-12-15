@@ -4077,6 +4077,7 @@ async fn scim_lifecycle_mutations_do_not_touch_login_records() {
         family_id: None,
         user_id: "login-user-1".to_string(),
         client_id: "client-1".to_string(),
+        client_registration_id: "".to_string(),
         realm_id: "corp".to_string(),
         scopes: vec!["openid".to_string()],
         audience: vec![],

@@ -143,6 +143,13 @@ pub struct AccessToken {
     pub family_id: Option<String>,
     pub user_id: String,
     pub client_id: String,
+    /// Internal registration identity of the client that created this record
+    /// (`Client.id`, never the reusable public `client_id`). Stores refuse
+    /// creation once the named registration is gone; empty for CIMD-issued
+    /// and legacy rows, which skip the registered-client fence (see
+    /// `crate::oauth::client_registration_matches`).
+    #[serde(default)]
+    pub client_registration_id: String,
     pub realm_id: String,
     /// Pairwise subject established when this access token was issued.
     #[serde(default, skip_serializing_if = "Option::is_none")]

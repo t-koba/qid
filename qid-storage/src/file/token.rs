@@ -344,6 +344,19 @@ impl TokenRepository for FileRepository {
 
     async fn create_access_token(&self, token: &AccessToken) -> QidResult<()> {
         let mut store = self.store.write().await;
+        // Non-empty registrations are fenced like the other grants: the check
+        // shares this locked section with `delete_client`'s sweep, so a
+        // registration deleted in between cannot admit a new access token.
+        // Empty registrations (CIMD-issued and pre-fence legacy rows) keep
+        // the existing unfenced insert.
+        if !token.client_registration_id.is_empty() {
+            Self::client_registration_live(
+                &store.clients,
+                &token.client_registration_id,
+                &token.realm_id,
+                &token.client_id,
+            )?;
+        }
         if store.access_tokens.contains_key(&token.jti) {
             return Err(QidError::Storage {
                 message: format!("duplicate token {}", token.jti),

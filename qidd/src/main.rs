@@ -2848,6 +2848,7 @@ mod tests {
             family_id: None,
             user_id: "test-user".into(),
             client_id: "test-client".into(),
+            client_registration_id: "".into(),
             realm_id: realm_id.into(),
             pairwise_subject: None,
             scopes: scopes.iter().map(|scope| (*scope).into()).collect(),

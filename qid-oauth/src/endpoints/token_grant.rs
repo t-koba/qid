@@ -211,6 +211,10 @@ pub(super) async fn redeem_code<R: Repository>(
         verified_claims: None,
     };
     if cimd {
+        // CIMD-issued access tokens keep the empty registration: the
+        // registered-client EXISTS fence must not apply to '' records, and the
+        // CIMD absence check already ran at authorization-code creation and
+        // redemption. Stores persist '' rows unfenced.
         let (access_token, expires_in) = issue_access_token(
             state,
             &issuer,
@@ -220,6 +224,7 @@ pub(super) async fn redeem_code<R: Repository>(
             &scopes,
             claims,
             sub_override.as_deref(),
+            "",
         )
         .await?;
         log_token_issued(&auth_code.realm_id, &user.id);
@@ -483,6 +488,7 @@ pub async fn client_credentials_grant<R: Repository>(
             verified_claims: None,
         },
         pairwise_subject.as_deref(),
+        &client.id,
     )
     .await?;
 
@@ -808,6 +814,7 @@ pub async fn refresh_token_grant<R: Repository>(
         family_id: Some(family.id.clone()),
         user_id: family.user_id.clone(),
         client_id: family.client_id.clone(),
+        client_registration_id: family.client_registration_id.clone(),
         realm_id: family.realm_id.clone(),
         pairwise_subject,
         scopes: scopes.clone(),

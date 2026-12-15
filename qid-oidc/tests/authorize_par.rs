@@ -2271,6 +2271,7 @@ async fn ssf_requires_scoped_metadata_and_signed_set_events() {
             family_id: None,
             user_id: "ssf-admin".to_string(),
             client_id: "ssf-admin-client".to_string(),
+            client_registration_id: "".to_string(),
             realm_id: "test".to_string(),
             pairwise_subject: None,
             scopes: vec!["ssf.manage".to_string()],
@@ -3406,6 +3407,7 @@ async fn issue_userinfo_token(
         &["openid".into(), "email".into(), "profile".into()],
         claims,
         None,
+        "",
     )
     .await
     .unwrap();

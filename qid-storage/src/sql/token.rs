@@ -279,13 +279,51 @@ impl TokenRepository for SqlRepository {
     }
 
     async fn create_access_token(&self, token: &AccessToken) -> QidResult<()> {
-        sqlx::query(
-            "INSERT INTO access_tokens (jti, family_id, user_id, client_id, realm_id, scopes, audience, resource, authorization_details, cnf, auth_time, acr, amr, nonce, sender_constraint, pairwise_subject, token_format, expires_at, revoked, issued_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",
+        // Empty registrations (CIMD-issued and pre-fence legacy rows) keep the
+        // existing unfenced insert: the CIMD path is fenced transitively by
+        // the authorization-code creation/consumption checks, so the
+        // registered-client EXISTS fence must not apply to '' records.
+        if token.client_registration_id.is_empty() {
+            sqlx::query(
+                "INSERT INTO access_tokens (jti, family_id, user_id, client_id, client_registration_id, realm_id, scopes, audience, resource, authorization_details, cnf, auth_time, acr, amr, nonce, sender_constraint, pairwise_subject, token_format, expires_at, revoked, issued_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)",
+            )
+            .bind(&token.jti)
+            .bind(&token.family_id)
+            .bind(&token.user_id)
+            .bind(&token.client_id)
+            .bind(&token.client_registration_id)
+            .bind(&token.realm_id)
+            .bind(serde_json::to_string(&token.scopes).unwrap_or_default())
+            .bind(serde_json::to_string(&token.audience).unwrap_or_default())
+            .bind(serde_json::to_string(&token.resource).unwrap_or_default())
+            .bind(token.authorization_details.as_ref().map(|value| value.to_string()))
+            .bind(token.cnf.as_ref().map(|value| value.to_string()))
+            .bind(token.auth_time.map(|value| value as i64))
+            .bind(&token.acr)
+            .bind(serde_json::to_string(&token.amr).unwrap_or_default())
+            .bind(&token.nonce)
+            .bind(token.sender_constraint.as_ref().map(|value| value.to_string()))
+            .bind(&token.pairwise_subject)
+            .bind(token_format_to_str(token.token_format))
+            .bind(token.expires_at as i64)
+            .bind(token.revoked as i64)
+            .bind(token.issued_at as i64)
+            .execute(&self.pool)
+            .await
+            .map_err(storage_to_qid_error)?;
+            return Ok(());
+        }
+        // The insert and the registration check form one statement, so a
+        // client deleted between authentication and access-token creation
+        // leaves no token behind under a recycled public client id.
+        let result = sqlx::query(
+            fenced_insert!(self, "INSERT INTO access_tokens (jti, family_id, user_id, client_id, client_registration_id, realm_id, scopes, audience, resource, authorization_details, cnf, auth_time, acr, amr, nonce, sender_constraint, pairwise_subject, token_format, expires_at, revoked, issued_at) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21 WHERE EXISTS (SELECT 1 FROM clients WHERE id = $5 AND realm_id = $6 AND client_id = $4", ")"),
         )
         .bind(&token.jti)
         .bind(&token.family_id)
         .bind(&token.user_id)
         .bind(&token.client_id)
+        .bind(&token.client_registration_id)
         .bind(&token.realm_id)
         .bind(serde_json::to_string(&token.scopes).unwrap_or_default())
         .bind(serde_json::to_string(&token.audience).unwrap_or_default())
@@ -305,6 +343,15 @@ impl TokenRepository for SqlRepository {
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;
+        // A duplicate key fails in the statement above; zero inserted rows
+        // mean the named registration was already gone.
+        if result.rows_affected() == 0 {
+            return Err(crate::ownership::client_registration_conflict(
+                &token.client_registration_id,
+                &token.client_id,
+                &token.realm_id,
+            ));
+        }
         Ok(())
     }
 

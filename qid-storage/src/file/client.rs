@@ -258,8 +258,18 @@ impl ClientRepository for FileRepository {
                     }
                 }
                 for token in store.access_tokens.values_mut() {
-                    token.revoked |=
-                        token.realm_id == realm_id.as_str() && token.client_id == client_id;
+                    // Fenced rows name their registration exactly, so only the
+                    // deleted registration's tokens end. Pre-fence legacy rows
+                    // carry no registration and keep the realm+client sweep;
+                    // CIMD '' rows sharing the public id are revoked with them
+                    // (CIMD code creation is already refused while a registered
+                    // client holds that id, so overlap is legacy/transitional
+                    // only). A recreated public id under a new registration is
+                    // unaffected.
+                    token.revoked |= token.realm_id == realm_id.as_str()
+                        && token.client_id == client_id
+                        && (token.client_registration_id == id
+                            || token.client_registration_id.is_empty());
                 }
                 for code in store.authorization_codes.values_mut() {
                     if code.realm_id == realm_id.as_str() && code.client_id == client_id {

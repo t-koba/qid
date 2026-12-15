@@ -626,8 +626,9 @@ fn ambiguous_stage_owner_message(stage_dir: &std::path::Path) -> String {
 /// construction and fails closed. A crash-interrupted inner publication
 /// instead strands only journaled `owner.tmp-<hex>` attempt temps (the
 /// journal record is synced before the temp is created, so every temp this
-/// writer created has a journal line; a torn journal tail without a newline
-/// is dropped because its temp was never created), which the next save on
+/// writer created has a journal line; an unterminated tail beside a stable
+/// marker is an unexplained extension and refuses without mutation (only
+/// pending-intent recovery rolls a torn prefix back), which the next save on
 /// this publish path removes by journal membership (after the bounded
 /// enumeration passes fully) and replaces with a fresh publication (seq953:
 /// journaled retirees never exhaust the foreign-clutter bound, so repeated
@@ -792,8 +793,8 @@ fn stage_sidecar_attempt_suffix(name: &std::ffi::OsStr) -> Option<String> {
 ///
 /// Ownership of attempt temps is established here, not in their content:
 /// before creating each `owner.tmp-<64 hex>` attempt temp, the publisher
-/// repairs any torn tail, durably publishes a pending intent inside
-/// `attempts-owner` for the repaired prefix plus the fresh suffix, then
+/// requires a tail-free journal, durably publishes a pending intent inside
+/// `attempts-owner` for the complete prefix plus the fresh suffix, then
 /// appends the temp's suffix plus `'\n'` in one write and syncs it (see
 /// `journal_stage_sidecar_attempt`). Only pattern entries whose suffix is
 /// recorded here are ever removed (see
@@ -801,8 +802,9 @@ fn stage_sidecar_attempt_suffix(name: &std::ffi::OsStr) -> Option<String> {
 /// consult the journal. Lifecycle invariant (seq957): every ensure-dir pass
 /// truncates the journal to zero after enumeration+retirement passes and
 /// before journaling the new attempt, and appends happen nowhere else, so
-/// journal content is always at most one complete record (plus a torn tail
-/// under 65 bytes) after any sequence of writer crashes; the pending intent
+/// journal content is always at most one complete record after any sequence
+/// of writer crashes (an unterminated tail exists only beside its pending
+/// intent until recovery rolls it back); the pending intent
 /// lives inside `attempts-owner`, never as an extra file, and is replaced
 /// by the stable marker once the record is durable, so no pending state
 /// accumulates. The 128 KiB read cap therefore only ever rejects
@@ -839,8 +841,8 @@ fn stage_owner_sidecar_journal_owner_legacy_content(expected_owner: &std::ffi::O
 /// `sha256_hex` of the exact journal complete-prefix bytes this writer last
 /// synced.
 ///
-/// Stable validation hashes complete records, tolerating only a torn hex
-/// tail. A stable marker matching only a strict record-boundary prefix of
+/// Stable validation hashes the full journal bytes with no tail tolerated:
+/// any bytes beyond the stable marker (complete records or a partial tail)
 /// the journal is a mismatch and refuses without mutation: records beyond
 /// the stable marker are recovered only via a matching pending intent
 /// (owner + base-prefix digest + exact suffix). An empty stable digest never
@@ -922,31 +924,16 @@ fn parse_stage_sidecar_pending_marker(
     Ok(Some((base_digest.to_owned(), suffix.to_owned())))
 }
 
-/// Whether an unterminated journal tail could be a genuine torn append.
-///
-/// Only the bytes this writer can emit mid-append qualify: `1..=64`
-/// lowercase hex chars (a strict prefix of one `64`-hex + `'\n'` record,
-/// so `< 65` bytes and no `'\n'`). Empty is not torn (it is complete);
-/// anything else (non-hex, overlong) is foreign and fails closed, even when
-/// the complete prefix digest matches.
-fn stage_sidecar_journal_tail_is_genuine_torn(tail: &[u8]) -> bool {
-    !tail.is_empty()
-        && tail.len() < 65
-        && tail
-            .iter()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 /// Ownership state of the attempts-journal sidecar marker relative to
 /// the journal beside it.
 ///
-/// A stable marker must authenticate the journal's complete prefix exactly;
-/// records beyond the stable marker are recovered only via a matching
-/// pending intent (owner + base-prefix digest + exact suffix). An unexplained
-/// extension refuses without rewriting the marker, modifying the journal, or
-/// retiring temps.
+/// A stable marker must authenticate the full journal bytes exactly with no
+/// tail tolerated; any bytes beyond the stable marker (complete records or
+/// a partial tail) are recovered only via a matching pending intent (owner +
+/// base-prefix digest + exact suffix). An unexplained extension refuses
+/// without rewriting the marker, modifying the journal, or retiring temps.
 enum StageSidecarJournalMarker {
-    /// Marker authenticates the journal's complete prefix exactly
+    /// Marker authenticates the full journal bytes exactly (no tail)
     /// (including the legacy-marker-with-absent-journal case).
     Valid,
     /// No marker exists.
@@ -973,9 +960,9 @@ enum StageSidecarJournalMarker {
 /// intent (owner + base-prefix digest + exact suffix); an unexplained extension
 /// refuses without rewriting the marker, modifying the journal, or retiring
 /// temps.
-/// A complete journal hashes its full bytes; a journal with a genuine torn
-/// hex tail (`stage_sidecar_journal_tail_is_genuine_torn`) hashes only its
-/// complete-line prefix. Any digest mismatch, any non-hex/overlong tail,
+/// The journal must end at a record boundary: any trailing tail bytes
+/// (even a genuine-looking torn hex prefix) refuse without mutation.
+/// Any digest mismatch, any trailing tail bytes,
 /// any over-cap/symlink/non-regular journal, or any foreign/padded marker
 /// fails closed and preserves the journal byte-identical. A legacy v1
 /// marker beside any journal occupant fails closed; only legacy with no
@@ -1085,8 +1072,7 @@ fn stage_sidecar_journal_owner_marker_state(
             }
         };
     let complete_len = stage_sidecar_journal_complete_len(&journal_bytes) as usize;
-    let tail = &journal_bytes[complete_len..];
-    if !tail.is_empty() && !stage_sidecar_journal_tail_is_genuine_torn(tail) {
+    if journal_bytes.len() != complete_len {
         return Err(ambiguous_stage_owner_err(stage_dir));
     }
     let complete = &journal_bytes[..complete_len];
@@ -1185,8 +1171,7 @@ fn stage_sidecar_journal_owner_marker_state(
         },
     };
     let complete_len = stage_sidecar_journal_complete_len(&journal_bytes) as usize;
-    let tail = &journal_bytes[complete_len..];
-    if !tail.is_empty() && !stage_sidecar_journal_tail_is_genuine_torn(tail) {
+    if journal_bytes.len() != complete_len {
         return Err(ambiguous_stage_owner_err(stage_dir));
     }
     let complete = &journal_bytes[..complete_len];
@@ -1488,13 +1473,13 @@ fn recover_pending_stage_sidecar_journal(
 /// `cap + 1` bytes and refusing anything longer keeps the bound exact.
 const STAGE_SIDECAR_JOURNAL_READ_CAP: u64 = 128 * 1024;
 
-/// Parse journal bytes into the set of journaled attempt suffixes.
+/// Parse marker-gated journal bytes into the set of journaled attempt suffixes.
 ///
 /// Every COMPLETE line (terminated by `'\n'`) must be exactly 64 lowercase
-/// hex chars; anything else is malformed and the caller fails closed. A
-/// final unterminated tail (content not ending in `'\n'`) is a torn append:
-/// it is dropped silently because the journal line is written in one write
-/// before the temp is created, so a torn tail's temp was never created. An
+/// hex chars; anything else is malformed and the caller fails closed.
+/// Callers pass bytes that already passed the marker gate: stable validation
+/// refuses any unterminated tail without mutation and pending recovery rolls
+/// a torn prefix back first, so gated input ends at a record boundary. An
 /// empty file is the empty set.
 fn parse_stage_sidecar_journal_bytes(
     bytes: &[u8],
@@ -1527,9 +1512,10 @@ fn parse_stage_sidecar_journal_bytes(
 /// Length of the complete-line prefix of journal bytes: bytes up to and
 /// including the final `'\n'`, or 0 when there is no `'\n'`. Empty or
 /// newline-terminated content is already complete, so the result is the full
-/// length. Used by the journal append repair (seq955): a crash mid-append
-/// leaves an unterminated torn tail whose temp was never created, so the
-/// next append first truncates to this length before writing its record.
+/// length. Marker validation refuses any tail without mutation; only
+/// pending-intent recovery may roll a strict torn prefix back to this
+/// length (a crash mid-append leaves an unterminated tail whose temp was
+/// never created).
 fn stage_sidecar_journal_complete_len(bytes: &[u8]) -> u64 {
     if bytes.is_empty() || bytes[bytes.len() - 1] == b'\n' {
         return bytes.len() as u64;
@@ -1541,7 +1527,7 @@ fn stage_sidecar_journal_complete_len(bytes: &[u8]) -> u64 {
 }
 
 // Test seam: lets ordering/failure tests observe durability barriers
-// (retirement dir sync, journal truncate/append, torn-tail repair, and the
+// (retirement dir sync, journal truncate/append, and the
 // pending-marker-before-append order).
 // Exists solely so tests can observe the barriers; it is a no-op in
 // non-test builds, and power-loss resurrection itself is not simulated.
@@ -1770,13 +1756,12 @@ fn stage_sidecar_journal_suffixes(
 /// Append one attempt suffix to the journal, establishing ownership BEFORE
 /// the temp is created. The caller must not create the temp when this fails.
 ///
-/// The append first repairs a torn tail (seq955): the existing content is
+/// The append requires a tail-free journal: the existing content is
 /// read bounded (`STAGE_SIDECAR_JOURNAL_READ_CAP + 1`, over-cap fails
-/// closed as today) and the file is truncated to the end of the last
-/// complete line before the new record is written at that offset and synced.
-/// A crash mid-append leaves an unterminated tail; concatenating the next
-/// record onto it would create a malformed over-long line that wedges the
-/// NEXT pass, so the repair must happen before every append. The repaired
+/// closed as today) and any trailing tail bytes refuse without mutation.
+/// A crash mid-append leaves an unterminated tail attributable only via
+/// its pending intent, recovered inside `ensure` before this append runs;
+/// a tail beside a stable marker is an unexplained extension. The complete
 /// prefix plus the fresh suffix is then durably published as a pending
 /// intent inside `attempts-owner` (file plus dir synced) BEFORE the record
 /// write; the suffix plus `'\n'` is written in ONE `write_all`, the file
@@ -1787,7 +1772,8 @@ fn stage_sidecar_journal_suffixes(
 ///
 /// Unix opens `attempts` with `O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC`
 /// relative to the pinned container dirfd (read+write so the current
-/// content/length can be repaired, not append-only): an existing symlink
+/// content can be verified before appending, not append-only): an existing
+/// symlink
 /// journal fails closed (never followed). Other platforms check with
 /// `symlink_metadata` that an existing occupant (if any) is a regular file
 /// before opening read+write+create (best effort; unix never follows).
@@ -1832,44 +1818,17 @@ fn journal_stage_sidecar_attempt(
             return Err(ambiguous_stage_owner_err(stage_dir));
         }
         let complete_len = stage_sidecar_journal_complete_len(&bytes);
-        // Fail closed WITHOUT mutation on a foreign tail: only a genuine
-        // torn hex tail after a digest-matching prefix may be repaired.
-        // `ensure` already verified the digest for these bytes (stable under
-        // the save lock); re-check the tail shape here before truncating so
-        // a foreign non-hex/overlong tail is preserved byte-identical.
-        {
-            let complete_usize = complete_len as usize;
-            let tail = &bytes[complete_usize..];
-            if !tail.is_empty() && !stage_sidecar_journal_tail_is_genuine_torn(tail) {
-                return Err(ambiguous_stage_owner_err(stage_dir));
-            }
-        }
-        if journal.set_len(complete_len).is_err() {
+        // Stable validation already refused any tail before this point
+        // (`ensure_stage_sidecar_journal_owner_marker` runs first under the
+        // save lock, and a stable marker with trailing bytes is a mismatch).
+        // A tail here is an unexplained extension: refuse without mutation.
+        // Only pending-intent recovery may truncate, and it ran inside
+        // `ensure` when a pending marker was present.
+        if complete_len as usize != bytes.len() {
             return Err(ambiguous_stage_owner_err(stage_dir));
         }
-        if complete_len < bytes.len() as u64 {
-            // Torn-tail truncation shortened the file: sync the truncation
-            // before writing the new record, so a power-loss-resurrected
-            // torn tail cannot overwrite the record region.
-            // seq963 seam: fail-closed hook for the torn-tail repair sync
-            // lives inside this branch at the sync it guards, so an injected
-            // failure short-circuits exactly where a sync_all failure would,
-            // before any record write. The ensure-dir pass truncates the
-            // journal to zero before this append runs, so a seeded torn tail
-            // never reaches this branch through a full save; the branch is
-            // reachable via fresh-container retry appends and is exercised
-            // directly by helper-level tests. No-op outside test builds.
-            // Repair preserves the complete prefix, so its digest is
-            // unchanged and needs no marker rewrite.
-            if stage_sync_test_event("torn_tail_sync", sidecar_path).is_err() {
-                return Err(ambiguous_stage_owner_err(stage_dir));
-            }
-            if journal.sync_all().is_err() {
-                return Err(ambiguous_stage_owner_err(stage_dir));
-            }
-        }
         // Exact-record intent: durably publish the pending marker for the
-        // repaired complete prefix plus this suffix BEFORE the record write,
+        // complete prefix plus this suffix BEFORE the record write,
         // so a crash at any point below is attributable and recoverable.
         // The marker sync (file plus dir) precedes the journal write; the
         // stable marker below follows the journal+dir syncs.
@@ -1897,7 +1856,7 @@ fn journal_stage_sidecar_attempt(
         if journal.sync_all().is_err() {
             return Err(ambiguous_stage_owner_err(stage_dir));
         }
-        // New complete prefix is the repaired prefix plus the fresh record.
+        // New complete prefix is the previous prefix plus the fresh record.
         // Compute without re-reading (stable under the save lock).
         let mut new_complete = bytes[..complete_len as usize].to_vec();
         new_complete.extend_from_slice(format!("{suffix_hex}\n").as_bytes());
@@ -1919,13 +1878,12 @@ fn journal_stage_sidecar_attempt(
 /// Append one attempt suffix to the journal, establishing ownership BEFORE
 /// the temp is created. The caller must not create the temp when this fails.
 ///
-/// The append first repairs a torn tail (seq955): the existing content is
+/// The append requires a tail-free journal: the existing content is
 /// read bounded (`STAGE_SIDECAR_JOURNAL_READ_CAP + 1`, over-cap fails
-/// closed as today) and the file is truncated to the end of the last
-/// complete line before the new record is written at that offset and synced.
-/// A crash mid-append leaves an unterminated tail; concatenating the next
-/// record onto it would create a malformed over-long line that wedges the
-/// NEXT pass, so the repair must happen before every append. The repaired
+/// closed as today) and any trailing tail bytes refuse without mutation.
+/// A crash mid-append leaves an unterminated tail attributable only via
+/// its pending intent, recovered inside `ensure` before this append runs;
+/// a tail beside a stable marker is an unexplained extension. The complete
 /// prefix plus the fresh suffix is then durably published as a pending
 /// intent inside `attempts-owner` BEFORE the record write; the suffix plus
 /// `'\n'` is written in ONE `write_all` and the file is synced, so a
@@ -1974,41 +1932,17 @@ fn journal_stage_sidecar_attempt(
         return Err(ambiguous_stage_owner_err(stage_dir));
     }
     let complete_len = stage_sidecar_journal_complete_len(&bytes);
-    // Fail closed WITHOUT mutation on a foreign tail: only a genuine torn
-    // hex tail after a digest-matching prefix may be repaired.
-    {
-        let complete_usize = complete_len as usize;
-        let tail = &bytes[complete_usize..];
-        if !tail.is_empty() && !stage_sidecar_journal_tail_is_genuine_torn(tail) {
-            return Err(ambiguous_stage_owner_err(stage_dir));
-        }
-    }
-    if journal.set_len(complete_len).is_err() {
+    // Stable validation already refused any tail before this point
+    // (`ensure_stage_sidecar_journal_owner_marker` runs first under the save
+    // lock, and a stable marker with trailing bytes is a mismatch). A tail
+    // here is an unexplained extension: refuse without mutation. Only
+    // pending-intent recovery may truncate, and it ran inside `ensure` when
+    // a pending marker was present.
+    if complete_len as usize != bytes.len() {
         return Err(ambiguous_stage_owner_err(stage_dir));
     }
-    if complete_len < bytes.len() as u64 {
-        // Torn-tail truncation shortened the file: sync the truncation
-        // before writing the new record, so a power-loss-resurrected torn
-        // tail cannot overwrite the record region.
-        // seq963 seam (mirrors the unix branch): fail-closed hook for the
-        // torn-tail repair sync lives inside this branch at the sync it
-        // guards, so an injected failure short-circuits exactly where a
-        // sync_all failure would, before any record write. The ensure-dir
-        // pass truncates the journal to zero before this append runs, so a
-        // seeded torn tail never reaches this branch through a full save;
-        // the branch is reachable via fresh-container retry appends and is
-        // exercised directly by helper-level tests. No-op outside test
-        // builds.
-        // Repair preserves the complete prefix, so its digest is unchanged.
-        if stage_sync_test_event("torn_tail_sync", sidecar_path).is_err() {
-            return Err(ambiguous_stage_owner_err(stage_dir));
-        }
-        if journal.sync_all().is_err() {
-            return Err(ambiguous_stage_owner_err(stage_dir));
-        }
-    }
     // Exact-record intent: durably publish the pending marker for the
-    // repaired complete prefix plus this suffix BEFORE the record write.
+    // complete prefix plus this suffix BEFORE the record write.
     publish_pending_stage_sidecar_journal_marker(
         sidecar_path,
         expected_owner,
@@ -2061,8 +1995,9 @@ fn journal_stage_sidecar_attempt(
 /// and no temp is created until the new record is appended+synced. Every
 /// ensure-dir pass therefore truncates before it appends exactly one record,
 /// and appends happen nowhere else, so journal content is always at most one
-/// complete record (plus a torn tail under 65 bytes) after any sequence of
-/// writer crashes; the 128 KiB read cap therefore only ever rejects
+/// complete record after any sequence of writer crashes (a torn tail exists
+/// only beside its pending intent until recovery rolls it back); the 128 KiB
+/// read cap therefore only ever rejects
 /// foreign/oversized journals.
 ///
 /// Unix pins the container dirfd and addresses `attempts` relative to it

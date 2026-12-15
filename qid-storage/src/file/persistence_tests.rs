@@ -4148,10 +4148,13 @@ async fn stage_legacy_save_refuses_malformed_journal_seq953() {
 }
 
 #[tokio::test]
-async fn stage_legacy_save_tolerates_torn_journal_tail_seq953() {
-    // A trailing partial segment without '\n' is a torn append: its temp was
-    // never created (the journal line is written before the temp), so it is
-    // dropped silently and the complete lines still retire.
+async fn stage_legacy_save_refuses_torn_journal_tail_seq953() {
+    // A trailing partial segment without '\n' beside a STABLE marker is an
+    // unexplained extension: a pending intent always precedes any byte
+    // write, so the current writer could not have left it. The save refuses
+    // without mutation: the journal (including the tail) stays
+    // byte-identical, the marker is unchanged, and the journaled temp is
+    // not retired.
     let (file, repo) = TestFile::new().await;
     repo.create_token_family(&family("torn953-kept", "h", Some(200)))
         .await
@@ -4162,55 +4165,71 @@ async fn stage_legacy_save_tolerates_torn_journal_tail_seq953() {
     let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
     let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let journal_path = sidecar_path.join("attempts");
+    let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
     let suffix = "a".repeat(64);
     let temp_path = sidecar_path.join(format!("owner.tmp-{suffix}"));
     let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
-    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
     std::fs::write(&owner_path, basename.as_bytes()).unwrap();
     let _ = std::fs::remove_dir_all(&sidecar_path);
     std::fs::create_dir_all(&sidecar_path).unwrap();
-    std::fs::write(&journal_path, format!("{suffix}\nabc")).unwrap();
+    let seeded_journal = format!("{suffix}\nabc");
+    std::fs::write(&journal_path, &seeded_journal).unwrap();
     seed_stage_journal_owner_marker(
         &sidecar_path,
         file.0.file_name().unwrap(),
         format!("{suffix}\n").as_bytes(),
     );
     std::fs::write(&temp_path, b"").unwrap();
+    let seeded_marker = std::fs::read(&marker_path).unwrap();
     assert!(
         !inner_path.exists(),
         "seq953 precondition: no inner marker yet"
     );
-    repo.create_token_family(&family("torn953-next", "h2", None))
+    assert!(
+        stage_sidecar_journal_owner_marker_state(
+            &sidecar_path,
+            file.0.file_name().unwrap(),
+            &stage_dir,
+        )
+        .is_err(),
+        "seq953: stable marker with a torn tail must not validate"
+    );
+    let error = repo
+        .create_token_family(&family("torn953-next", "h2", None))
         .await
-        .expect("seq953: torn journal tail must be tolerated");
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("ambiguous store stage file"),
+        "seq953: torn tail under a stable marker must fail closed, got {error:?}"
+    );
     assert_eq!(
-        std::fs::read(&inner_path).unwrap(),
-        versioned.as_bytes(),
-        "seq953: inner marker must hold exact versioned bytes"
+        std::fs::read(&journal_path).unwrap(),
+        seeded_journal.as_bytes(),
+        "seq953: journal including the torn tail must survive byte-identical"
+    );
+    assert_eq!(
+        std::fs::read(&marker_path).unwrap(),
+        seeded_marker,
+        "seq953: stable marker must survive unchanged"
     );
     assert!(
-        !temp_path.exists(),
-        "seq953: journaled temp must be retired despite the torn tail"
+        temp_path.exists(),
+        "seq953: refused save must not retire the journaled temp"
     );
-    let mut inner_names: Vec<String> = std::fs::read_dir(&sidecar_path)
-        .unwrap()
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
-    inner_names.sort();
-    assert_eq!(
-        inner_names,
-        vec![
-            "attempts".to_string(),
-            "attempts-owner".to_string(),
-            "owner".to_string()
-        ],
-        "seq953: only the inner marker and its journal metadata may remain, got {inner_names:?}"
+    assert!(
+        !inner_path.exists(),
+        "seq953: refused save must not create an inner marker"
     );
     assert!(
         !stage_file.exists(),
-        "seq953: successful save must not strand a stage file"
+        "seq953: refused save must not strand a stage file"
     );
+    assert_eq!(
+        std::fs::read(&owner_path).unwrap(),
+        basename.as_bytes(),
+        "seq953: legacy owner must survive byte-identical"
+    );
+    drop(repo);
 }
 
 /// Assert the seq957 journal invariant: exactly one complete valid record
@@ -4236,15 +4255,14 @@ fn assert_journal_is_single_valid_record(journal: &[u8], context: &str) {
 }
 
 #[tokio::test]
-async fn stage_legacy_save_repairs_torn_tail_seq955() {
-    // seq955: a crash mid-append leaves an unterminated torn tail. The next
-    // append must repair it first (truncate to the end of the last complete
-    // line) instead of concatenating onto it, which would create a malformed
-    // over-long line wedging the NEXT pass.
+async fn stage_legacy_save_refuses_torn_tail_seq955() {
+    // A torn tail beside a STABLE marker is an unexplained extension (a
+    // pending intent always precedes any byte write), so both seeds refuse
+    // without mutation: the journal (including the tail) stays
+    // byte-identical, the marker is unchanged, and no temp is retired.
     //
-    // Case one: the journal holds ONLY a torn tail (no complete line). The
-    // legacy save must succeed, publish the inner marker, and leave exactly
-    // one valid record behind.
+    // Case one: the journal holds ONLY a torn tail (no complete line) with
+    // the stable marker for the empty set.
     {
         let (file, repo) = TestFile::new().await;
         repo.create_token_family(&family("torn955-kept", "h", Some(200)))
@@ -4256,52 +4274,58 @@ async fn stage_legacy_save_repairs_torn_tail_seq955() {
         let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
         let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
         let journal_path = sidecar_path.join("attempts");
+        let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
         let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
-        let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
         std::fs::write(&owner_path, basename.as_bytes()).unwrap();
         let _ = std::fs::remove_dir_all(&sidecar_path);
         std::fs::create_dir_all(&sidecar_path).unwrap();
         std::fs::write(&journal_path, b"abc").unwrap();
         seed_stage_journal_owner_marker(&sidecar_path, file.0.file_name().unwrap(), b"");
+        let seeded_marker = std::fs::read(&marker_path).unwrap();
         assert!(
             !inner_path.exists(),
             "seq955 precondition: no inner marker yet"
         );
-        repo.create_token_family(&family("torn955-next", "h2", None))
-            .await
-            .expect("seq955: torn-tail-only journal must be repaired");
-        assert_eq!(
-            std::fs::read(&inner_path).unwrap(),
-            versioned.as_bytes(),
-            "seq955: inner marker must hold exact versioned bytes"
+        assert!(
+            stage_sidecar_journal_owner_marker_state(
+                &sidecar_path,
+                file.0.file_name().unwrap(),
+                &stage_dir,
+            )
+            .is_err(),
+            "seq955: stable empty marker with a torn-only journal must not validate"
         );
-        let after = std::fs::read(&journal_path).unwrap();
-        assert_journal_is_single_valid_record(&after, "seq955 torn-only");
-        // Every line is a valid 64-hex record; in particular no 67-byte
-        // line from concatenating the 3-byte tail with a fresh record.
-        for line in after.split(|byte| *byte == b'\n') {
-            if line.is_empty() {
-                continue;
-            }
-            assert_eq!(
-                line.len(),
-                64,
-                "seq955: every journal line must be 64 hex chars, got {line:?}"
-            );
-            assert!(
-                line.iter()
-                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
-                "seq955: every journal line must be lowercase hex, got {line:?}"
-            );
-        }
+        let error = repo
+            .create_token_family(&family("torn955-next", "h2", None))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("ambiguous store stage file"),
+            "seq955: torn-only journal under a stable marker must fail closed, got {error:?}"
+        );
+        assert_eq!(
+            std::fs::read(&journal_path).unwrap(),
+            b"abc",
+            "seq955: torn-only journal must survive byte-identical"
+        );
+        assert_eq!(
+            std::fs::read(&marker_path).unwrap(),
+            seeded_marker,
+            "seq955: stable marker must survive unchanged"
+        );
+        assert!(
+            !inner_path.exists(),
+            "seq955: refused save must not create an inner marker"
+        );
         assert!(
             !stage_file.exists(),
-            "seq955: successful save must not strand a stage file"
+            "seq955: refused save must not strand a stage file"
         );
+        drop(repo);
     }
-    // Case two (stronger): one complete journaled line plus a torn tail,
-    // with the journaled attempt's (empty) temp present. The save must
-    // succeed, retire the journaled temp, and leave only valid lines.
+    // Case two: one complete journaled line plus a torn tail, with the
+    // journaled attempt's (empty) temp present. The save refuses; the temp
+    // is not retired and the journal keeps the tail.
     {
         let (file, repo) = TestFile::new().await;
         repo.create_token_family(&family("torn955b-kept", "h", Some(200)))
@@ -4313,51 +4337,66 @@ async fn stage_legacy_save_repairs_torn_tail_seq955() {
         let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
         let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
         let journal_path = sidecar_path.join("attempts");
+        let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
         let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
-        let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
         std::fs::write(&owner_path, basename.as_bytes()).unwrap();
         let _ = std::fs::remove_dir_all(&sidecar_path);
         std::fs::create_dir_all(&sidecar_path).unwrap();
         let suffix = "b".repeat(64);
         let temp_path = sidecar_path.join(format!("owner.tmp-{suffix}"));
-        std::fs::write(&journal_path, format!("{suffix}\nabc")).unwrap();
+        let seeded_journal = format!("{suffix}\nabc");
+        std::fs::write(&journal_path, &seeded_journal).unwrap();
         seed_stage_journal_owner_marker(
             &sidecar_path,
             file.0.file_name().unwrap(),
             format!("{suffix}\n").as_bytes(),
         );
         std::fs::write(&temp_path, b"").unwrap();
+        let seeded_marker = std::fs::read(&marker_path).unwrap();
         assert!(
             !inner_path.exists(),
             "seq955 precondition: no inner marker yet"
         );
-        repo.create_token_family(&family("torn955b-next", "h2", None))
+        assert!(
+            stage_sidecar_journal_owner_marker_state(
+                &sidecar_path,
+                file.0.file_name().unwrap(),
+                &stage_dir,
+            )
+            .is_err(),
+            "seq955: stable marker with a torn tail must not validate"
+        );
+        let error = repo
+            .create_token_family(&family("torn955b-next", "h2", None))
             .await
-            .expect("seq955: valid line plus torn tail must be repaired");
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("ambiguous store stage file"),
+            "seq955: valid line plus torn tail under a stable marker must fail closed, got {error:?}"
+        );
         assert_eq!(
-            std::fs::read(&inner_path).unwrap(),
-            versioned.as_bytes(),
-            "seq955: inner marker must hold exact versioned bytes"
+            std::fs::read(&journal_path).unwrap(),
+            seeded_journal.as_bytes(),
+            "seq955: journal including the torn tail must survive byte-identical"
+        );
+        assert_eq!(
+            std::fs::read(&marker_path).unwrap(),
+            seeded_marker,
+            "seq955: stable marker must survive unchanged"
         );
         assert!(
-            !temp_path.exists(),
-            "seq955: journaled temp must be retired despite the torn tail"
+            temp_path.exists(),
+            "seq955: refused save must not retire the journaled temp"
         );
-        let after = std::fs::read(&journal_path).unwrap();
-        assert_journal_is_single_valid_record(&after, "seq955 valid+torn");
-        // The exact single-record shape above proves the torn tail is gone:
-        // concatenating it would leave a 68-byte (or still-seeded) record.
-        // (A substring search for the torn bytes would be flaky here: the
-        // fresh random hex record may itself contain "abc".)
-        assert_ne!(
-            &after[..64],
-            suffix.as_bytes(),
-            "seq955: repaired journal must hold the fresh record, not the seeded one"
+        assert!(
+            !inner_path.exists(),
+            "seq955: refused save must not create an inner marker"
         );
         assert!(
             !stage_file.exists(),
-            "seq955: successful save must not strand a stage file"
+            "seq955: refused save must not strand a stage file"
         );
+        drop(repo);
     }
 }
 
@@ -5664,30 +5703,40 @@ async fn stage_sidecar_retire_dir_sync_failure_is_fail_closed_seq961() {
 }
 
 #[tokio::test]
-async fn stage_sidecar_journal_torn_tail_sync_failure_seq963() {
-    // seq963: exercise the torn-tail repair branch of
-    // `journal_stage_sidecar_attempt` directly with a real torn tail. Seed
-    // one complete 64-hex line plus an unterminated tail, arm the
-    // `torn_tail_sync` injection at the truncation sync, and require
-    // fail-stop before any record write: the journal must hold exactly the
-    // complete prefix (set_len truncation applied, no new record appended)
-    // and no `journal_append` may be recorded.
+async fn stage_sidecar_journal_torn_tail_refuses_without_mutation_seq963() {
+    // seq963: a torn tail beside a STABLE marker is unreachable for the
+    // current writer (a pending intent always precedes any byte write), so
+    // the gated append refuses without mutation: the seeded bytes
+    // (complete line plus tail) stay byte-identical, the marker is
+    // unchanged, and no record is appended. There is no repair branch left
+    // to fail inside: only pending-intent recovery may truncate.
     let (file, _repo) = TestFile::new().await;
     let stage_dir = file.0.with_added_extension("stage");
     let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
     let journal_path = sidecar_path.join("attempts");
+    let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
     let valid = "a".repeat(64);
     let fresh = "b".repeat(64);
     let _ = std::fs::remove_dir_all(&sidecar_path);
     std::fs::create_dir_all(&sidecar_path).unwrap();
-    std::fs::write(&journal_path, format!("{valid}\nabc")).unwrap();
+    let seeded = format!("{valid}\nabc");
+    std::fs::write(&journal_path, &seeded).unwrap();
     seed_stage_journal_owner_marker(
         &sidecar_path,
         file.0.file_name().unwrap(),
         format!("{valid}\n").as_bytes(),
     );
+    let seeded_marker = std::fs::read(&marker_path).unwrap();
     stage_sync_test_clear(&sidecar_path);
-    stage_sync_test_fail_next(&sidecar_path, "torn_tail_sync");
+    assert!(
+        stage_sidecar_journal_owner_marker_state(
+            &sidecar_path,
+            file.0.file_name().unwrap(),
+            &stage_dir,
+        )
+        .is_err(),
+        "seq963: stable marker with a torn tail must not validate"
+    );
     let error = journal_stage_sidecar_attempt(
         &sidecar_path,
         file.0.file_name().unwrap(),
@@ -5697,99 +5746,79 @@ async fn stage_sidecar_journal_torn_tail_sync_failure_seq963() {
     .unwrap_err();
     assert!(
         error.to_string().contains("ambiguous store stage file"),
-        "seq963: failed torn-tail sync must fail closed, got {error:?}"
+        "seq963: torn tail under a stable marker must fail closed, got {error:?}"
     );
     let events = stage_sync_test_events(&sidecar_path);
     assert!(
-        events.contains(&"torn_tail_sync"),
-        "seq963: torn-tail branch must be entered, got {events:?}"
-    );
-    assert!(
         !events.contains(&"journal_append"),
-        "seq963: failed torn-tail sync must stop before the record write, got {events:?}"
-    );
-    let after = std::fs::read(&journal_path).unwrap();
-    assert_eq!(
-        after,
-        format!("{valid}\n").as_bytes(),
-        "seq963: journal must hold exactly the complete prefix with no record written"
+        "seq963: refused append must not record a write, got {events:?}"
     );
     assert_eq!(
-        after.len(),
-        65,
-        "seq963: journal must be exactly one 65-byte record, got {} bytes: {after:?}",
-        after.len()
+        std::fs::read(&journal_path).unwrap(),
+        seeded.as_bytes(),
+        "seq963: journal including the torn tail must survive byte-identical"
+    );
+    assert_eq!(
+        std::fs::read(&marker_path).unwrap(),
+        seeded_marker,
+        "seq963: stable marker must survive unchanged"
     );
     stage_sync_test_clear(&sidecar_path);
 }
 
 #[tokio::test]
-async fn stage_sidecar_journal_torn_tail_append_repairs_seq963() {
-    // seq963: the same torn-tail seed without injection must repair and
-    // append: the journal ends as the valid line plus the fresh suffix line
-    // (130 bytes, both 64-hex lines), and the `torn_tail_sync` event proves
-    // the truncation branch was entered (reachability).
+async fn stage_sidecar_journal_torn_only_tail_append_refuses_seq963() {
+    // seq963: a torn-only journal (no complete line) beside the stable
+    // marker for the empty set is likewise an unexplained extension and
+    // refuses without mutation: the tail stays byte-identical, the marker
+    // is unchanged, and no record is appended.
     let (file, _repo) = TestFile::new().await;
     let stage_dir = file.0.with_added_extension("stage");
     let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
     let journal_path = sidecar_path.join("attempts");
-    let valid = "c".repeat(64);
+    let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
     let fresh = "d".repeat(64);
     let _ = std::fs::remove_dir_all(&sidecar_path);
     std::fs::create_dir_all(&sidecar_path).unwrap();
-    std::fs::write(&journal_path, format!("{valid}\nabc")).unwrap();
-    seed_stage_journal_owner_marker(
-        &sidecar_path,
-        file.0.file_name().unwrap(),
-        format!("{valid}\n").as_bytes(),
-    );
+    std::fs::write(&journal_path, b"abc").unwrap();
+    seed_stage_journal_owner_marker(&sidecar_path, file.0.file_name().unwrap(), b"");
+    let seeded_marker = std::fs::read(&marker_path).unwrap();
     stage_sync_test_clear(&sidecar_path);
-    journal_stage_sidecar_attempt(
+    assert!(
+        stage_sidecar_journal_owner_marker_state(
+            &sidecar_path,
+            file.0.file_name().unwrap(),
+            &stage_dir,
+        )
+        .is_err(),
+        "seq963: stable empty marker with a torn-only journal must not validate"
+    );
+    let error = journal_stage_sidecar_attempt(
         &sidecar_path,
         file.0.file_name().unwrap(),
         &fresh,
         &stage_dir,
     )
-    .expect("seq963: torn-tail repair append must succeed");
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("ambiguous store stage file"),
+        "seq963: torn-only journal under a stable marker must fail closed, got {error:?}"
+    );
     let events = stage_sync_test_events(&sidecar_path);
     assert!(
-        events.contains(&"torn_tail_sync"),
-        "seq963: repair path must enter the truncation branch, got {events:?}"
-    );
-    assert!(
-        events.contains(&"journal_append"),
-        "seq963: successful repair must record the append, got {events:?}"
-    );
-    let after = std::fs::read(&journal_path).unwrap();
-    assert_eq!(
-        after,
-        format!("{valid}\n{fresh}\n").as_bytes(),
-        "seq963: journal must hold the valid line plus the fresh record"
+        !events.contains(&"journal_append"),
+        "seq963: refused append must not record a write, got {events:?}"
     );
     assert_eq!(
-        after.len(),
-        130,
-        "seq963: journal must be exactly two 65-byte records, got {} bytes: {after:?}",
-        after.len()
+        std::fs::read(&journal_path).unwrap(),
+        b"abc",
+        "seq963: torn-only journal must survive byte-identical"
     );
-    for line in after
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-    {
-        assert_eq!(
-            line.len(),
-            64,
-            "seq963: every journal line must be 64 hex chars, got {line:?}"
-        );
-        assert!(
-            line.iter()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
-            "seq963: every journal line must be lowercase hex, got {line:?}"
-        );
-    }
-    // The exact two-record equality above proves the torn tail is gone;
-    // a substring search for the torn bytes would be flaky because a
-    // random hex record may itself contain "abc".
+    assert_eq!(
+        std::fs::read(&marker_path).unwrap(),
+        seeded_marker,
+        "seq963: stable marker must survive unchanged"
+    );
     stage_sync_test_clear(&sidecar_path);
 }
 
@@ -6173,6 +6202,91 @@ async fn stage_pending_intent_torn_prefix_rolls_back() {
     );
     let after = std::fs::read(&journal_path).unwrap();
     assert_journal_is_single_valid_record(&after, "pending torn rollback");
+    assert!(
+        !stage_file.exists(),
+        "successful save must not strand a stage file"
+    );
+    drop(repo);
+}
+
+#[tokio::test]
+async fn stage_pending_intent_nonempty_base_torn_prefix_rolls_back() {
+    // Pending for a nonempty base with only a strict torn prefix of the
+    // intended record on disk (crash mid-record, no newline): recovery
+    // truncates back to the base and restores the stable base marker, and
+    // the next save succeeds.
+    let (file, repo) = TestFile::new().await;
+    repo.create_token_family(&family("pending-nonempty-torn-kept", "h", Some(200)))
+        .await
+        .unwrap();
+    let stage_dir = file.0.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let stage_file = stage_dir.join("current.tmp");
+    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
+    let journal_path = sidecar_path.join("attempts");
+    let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
+    let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
+    let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
+    std::fs::write(&owner_path, basename.as_bytes()).unwrap();
+    let _ = std::fs::remove_dir_all(&sidecar_path);
+    std::fs::create_dir_all(&sidecar_path).unwrap();
+    let base = format!("{}\n", "a".repeat(64));
+    let suffix = "b".repeat(64);
+    let torn = &suffix[..10];
+    let seeded = format!("{base}{torn}");
+    std::fs::write(&journal_path, &seeded).unwrap();
+    seed_stage_journal_owner_pending_marker(
+        &sidecar_path,
+        file.0.file_name().unwrap(),
+        base.as_bytes(),
+        &suffix,
+    );
+    assert!(matches!(
+        stage_sidecar_journal_owner_marker_state(
+            &sidecar_path,
+            file.0.file_name().unwrap(),
+            &stage_dir,
+        ),
+        Ok(StageSidecarJournalMarker::Pending { .. })
+    ));
+    recover_pending_stage_sidecar_journal(
+        &sidecar_path,
+        file.0.file_name().unwrap(),
+        &qid_core::util::sha256_hex(base.as_bytes()),
+        &suffix,
+        &stage_dir,
+    )
+    .expect("nonempty-base torn pending prefix must roll back");
+    assert_eq!(
+        std::fs::read(&journal_path).unwrap(),
+        base.as_bytes(),
+        "rollback must truncate back to the base prefix"
+    );
+    assert_eq!(
+        std::fs::read(&marker_path).unwrap(),
+        stage_owner_sidecar_journal_owner_content(file.0.file_name().unwrap(), base.as_bytes())
+            .as_bytes(),
+        "rollback must restore the stable base marker"
+    );
+    // Re-seed the torn state to exercise the gated save path end to end.
+    std::fs::write(&journal_path, &seeded).unwrap();
+    seed_stage_journal_owner_pending_marker(
+        &sidecar_path,
+        file.0.file_name().unwrap(),
+        base.as_bytes(),
+        &suffix,
+    );
+    repo.create_token_family(&family("pending-nonempty-torn-next", "h2", None))
+        .await
+        .expect("gated save through nonempty torn pending must succeed");
+    assert_eq!(
+        std::fs::read(&inner_path).unwrap(),
+        versioned.as_bytes(),
+        "inner marker must hold exact versioned bytes"
+    );
+    let after = std::fs::read(&journal_path).unwrap();
+    assert_journal_is_single_valid_record(&after, "pending nonempty torn rollback");
     assert!(
         !stage_file.exists(),
         "successful save must not strand a stage file"

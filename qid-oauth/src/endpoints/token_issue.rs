@@ -30,9 +30,7 @@ pub struct TokenIssueClaims<'a> {
     /// Access token issued alongside the id_token. When present, the id_token
     /// receives an `at_hash` claim per OIDC Core §3.1.3.7 / §3.3.2.11.
     pub access_token: Option<&'a str>,
-    /// Upper bound for the access token `exp` (RFC 10017 refresh family
-    /// deadline). Rotation passes the family deadline; other flows leave it
-    /// absent and use the realm access TTL.
+    /// Optional upper bound for standalone access-token issuance.
     pub access_expires_at: Option<u64>,
     /// Originating browser session, when the issuance was authorized in one.
     /// Persisted with the family; refresh fails closed once it ends.
@@ -95,22 +93,15 @@ pub async fn issue_token_pair<R: Repository>(
     let family_id = generate_jti();
     // RFC 10017 section 6.3.2.3: the family carries its initial refresh
     // expiration; later TTL changes must not extend existing grants.
-    let refresh_expires_at = checked_token_expiry(
-        now,
-        token_ttl(state, realm_id).refresh_token_ttl_seconds,
-        "refresh token",
-    )?;
+    let ttl = token_ttl(state, realm_id);
+    let refresh_expires_at =
+        checked_token_expiry(now, ttl.refresh_token_ttl_seconds, "refresh token")?;
     let access_expires_at = checked_capped_token_expiry(
         now,
-        token_ttl(state, realm_id).access_token_ttl_seconds,
+        ttl.access_token_ttl_seconds,
         refresh_expires_at,
         "access token",
     )?;
-    let access_claims = TokenIssueClaims {
-        access_expires_at: Some(refresh_expires_at),
-        verified_claims: None,
-        ..claims
-    };
 
     let family = TokenFamily {
         userinfo_verified_claims,
@@ -154,31 +145,22 @@ pub async fn issue_token_pair<R: Repository>(
         amr: token_amr(claims),
         nonce: claims.nonce.map(ToOwned::to_owned),
         sender_constraint: claims.cnf.cloned(),
-        token_format: token_ttl(state, realm_id).access_token_format,
+        token_format: ttl.access_token_format,
         expires_at: access_expires_at,
         revoked: false,
         issued_at: now,
     };
     state.repo.create_access_token(&access_token).await?;
 
-    let access = format_access_token(
-        state,
-        issuer,
-        &access_jti,
-        user,
-        client_id,
-        realm_id,
-        scopes,
-        access_claims,
-    )?;
-    let (refresh, refresh_token_expires_at) = sign_refresh_token(
+    let access = format_access_token(state, issuer, &access_token, claims)?;
+    let refresh = sign_refresh_token(
         state,
         issuer,
         &refresh_jti,
         user,
         client_id,
-        realm_id,
         Some(&family_id),
+        now,
         refresh_expires_at,
     )?;
 
@@ -190,7 +172,7 @@ pub async fn issue_token_pair<R: Repository>(
         access_jti,
         refresh_jti,
         expires_in: access_expires_at.saturating_sub(now),
-        refresh_token_expires_at,
+        refresh_token_expires_at: refresh_expires_at,
         authorization_expires_at: refresh_expires_at,
     })
 }
@@ -199,26 +181,18 @@ pub fn generate_jti() -> String {
     format!("oat_{}", ulid::Ulid::new())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "token issuance keeps protocol context explicit at call sites"
-)]
 pub fn sign_access_token<R: Repository>(
     state: &SharedState<R>,
     issuer: &str,
-    jti: &str,
-    user: &User,
-    client_id: &str,
-    realm_id: &str,
-    scopes: &[String],
+    token: &AccessToken,
     claims: TokenIssueClaims<'_>,
 ) -> QidResult<String> {
-    let now = qid_core::util::now_seconds();
+    let client_id = &token.client_id;
     let token_type = access_token_type_for_cnf(claims.cnf);
     let mut extra = HashMap::new();
     extra.insert(
         "scope".to_string(),
-        serde_json::Value::String(scopes.join(" ")),
+        serde_json::Value::String(token.scopes.join(" ")),
     );
     extra.insert(
         "client_id".to_string(),
@@ -265,17 +239,12 @@ pub fn sign_access_token<R: Repository>(
     let audiences = token_audience(client_id, claims);
     let claims = JwtClaims {
         iss: Some(issuer.to_string()),
-        sub: Some(user.id.clone()),
+        sub: Some(token.user_id.clone()),
         aud: Audience::from_values(audiences),
-        exp: Some(checked_capped_token_expiry(
-            now,
-            token_ttl(state, realm_id).access_token_ttl_seconds,
-            claims.access_expires_at.unwrap_or(u64::MAX),
-            "access token",
-        )? as usize),
-        nbf: Some(now as usize),
-        iat: Some(now as usize),
-        jti: Some(jti.to_string()),
+        exp: Some(token.expires_at as usize),
+        nbf: Some(token.issued_at as usize),
+        iat: Some(token.issued_at as usize),
+        jti: Some(token.jti.clone()),
         extra,
     };
 
@@ -312,10 +281,16 @@ pub async fn issue_access_token<R: Repository>(
 ) -> QidResult<(String, u64)> {
     let now = qid_core::util::now_seconds();
     let access_jti = generate_jti();
-    let expires_in = token_ttl(state, realm_id).access_token_ttl_seconds;
+    let ttl = token_ttl(state, realm_id);
+    let expires_at = match claims.access_expires_at {
+        Some(cap) => {
+            checked_capped_token_expiry(now, ttl.access_token_ttl_seconds, cap, "access token")?
+        }
+        None => checked_token_expiry(now, ttl.access_token_ttl_seconds, "access token")?,
+    };
 
     let access_token = AccessToken {
-        jti: access_jti.clone(),
+        jti: access_jti,
         family_id: None,
         user_id: user.id.clone(),
         client_id: client_id.to_string(),
@@ -332,45 +307,26 @@ pub async fn issue_access_token<R: Repository>(
         amr: token_amr(claims),
         nonce: claims.nonce.map(ToOwned::to_owned),
         sender_constraint: claims.cnf.cloned(),
-        token_format: token_ttl(state, realm_id).access_token_format,
-        expires_at: checked_token_expiry(now, expires_in, "access token")?,
+        token_format: ttl.access_token_format,
+        expires_at,
         revoked: false,
         issued_at: now,
     };
     state.repo.create_access_token(&access_token).await?;
 
-    let access = format_access_token(
-        state,
-        issuer,
-        &access_jti,
-        user,
-        client_id,
-        realm_id,
-        scopes,
-        claims,
-    )?;
-    Ok((access, expires_in))
+    let access = format_access_token(state, issuer, &access_token, claims)?;
+    Ok((access, expires_at.saturating_sub(now)))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "token issuance keeps protocol context explicit at call sites"
-)]
 pub fn format_access_token<R: Repository>(
     state: &SharedState<R>,
     issuer: &str,
-    jti: &str,
-    user: &User,
-    client_id: &str,
-    realm_id: &str,
-    scopes: &[String],
+    token: &AccessToken,
     claims: TokenIssueClaims<'_>,
 ) -> QidResult<String> {
-    match token_ttl(state, realm_id).access_token_format {
-        TokenFormat::Jwt => sign_access_token(
-            state, issuer, jti, user, client_id, realm_id, scopes, claims,
-        ),
-        TokenFormat::Opaque => Ok(encode_opaque_access_token(jti)),
+    match token.token_format {
+        TokenFormat::Jwt => sign_access_token(state, issuer, token, claims),
+        TokenFormat::Opaque => Ok(encode_opaque_access_token(&token.jti)),
     }
 }
 
@@ -392,17 +348,10 @@ pub fn sign_refresh_token<R: Repository>(
     jti: &str,
     user: &User,
     client_id: &str,
-    realm_id: &str,
     family_id: Option<&str>,
-    refresh_expires_at: u64,
-) -> QidResult<(String, u64)> {
-    let now = qid_core::util::now_seconds();
-    let expires_at = checked_capped_token_expiry(
-        now,
-        token_ttl(state, realm_id).refresh_token_ttl_seconds,
-        refresh_expires_at,
-        "refresh token",
-    )?;
+    now: u64,
+    expires_at: u64,
+) -> QidResult<String> {
     let mut extra = HashMap::new();
     if let Some(fid) = family_id {
         extra.insert(
@@ -421,10 +370,9 @@ pub fn sign_refresh_token<R: Repository>(
         extra,
     };
 
-    let signed = state.signer.sign(&claims).map_err(|e| QidError::Crypto {
+    state.signer.sign(&claims).map_err(|e| QidError::Crypto {
         message: format!("failed to sign refresh token: {e}"),
-    })?;
-    Ok((signed, expires_at))
+    })
 }
 
 #[expect(

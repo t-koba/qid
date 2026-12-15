@@ -785,7 +785,19 @@ pub async fn refresh_token_grant<R: Repository>(
         resolved
     };
 
-    let new_access_jti = generate_jti();
+    let ttl = token_ttl(state, &family.realm_id);
+    let access_expires_at = checked_capped_token_expiry(
+        now,
+        ttl.access_token_ttl_seconds,
+        refresh_deadline,
+        "access token",
+    )?;
+    let signed_refresh_exp = checked_capped_token_expiry(
+        now,
+        ttl.refresh_token_ttl_seconds,
+        refresh_deadline,
+        "refresh token",
+    )?;
     let new_refresh_jti = generate_jti();
     let new_hash = qid_core::util::sha256_base64url(&new_refresh_jti);
     // Atomically consume the presented refresh hash before issuing anything:
@@ -818,7 +830,7 @@ pub async fn refresh_token_grant<R: Repository>(
     }
 
     let access_token = AccessToken {
-        jti: new_access_jti.clone(),
+        jti: generate_jti(),
         family_id: Some(family.id.clone()),
         user_id: family.user_id.clone(),
         client_id: family.client_id.clone(),
@@ -835,13 +847,8 @@ pub async fn refresh_token_grant<R: Repository>(
         amr: family.amr.clone(),
         nonce: None,
         sender_constraint: cnf.cloned().or(family.sender_constraint.clone()),
-        token_format: token_ttl(state, &family.realm_id).access_token_format,
-        expires_at: checked_capped_token_expiry(
-            now,
-            token_ttl(state, &family.realm_id).access_token_ttl_seconds,
-            refresh_deadline,
-            "access token",
-        )?,
+        token_format: ttl.access_token_format,
+        expires_at: access_expires_at,
         revoked: false,
         issued_at: now,
     };
@@ -850,11 +857,7 @@ pub async fn refresh_token_grant<R: Repository>(
     let access = format_access_token(
         state,
         &issuer,
-        &new_access_jti,
-        &user,
-        &family.client_id,
-        &family.realm_id,
-        &scopes,
+        &access_token,
         TokenIssueClaims {
             audience: Some(&family_audience),
             resource: Some(&family.resource),
@@ -863,24 +866,18 @@ pub async fn refresh_token_grant<R: Repository>(
             auth_time: family.auth_time,
             acr: family.acr.as_deref(),
             amr: Some(&family.amr),
-            nonce: None,
-            act: None,
-            authorization_code: None,
-            access_token: None,
-            access_expires_at: Some(refresh_deadline),
-            session_id: None,
-            verified_claims: None,
+            ..Default::default()
         },
     )?;
-    let (refresh, signed_refresh_exp) = sign_refresh_token(
+    let refresh = sign_refresh_token(
         state,
         &issuer,
         &new_refresh_jti,
         &user,
         &family.client_id,
-        &family.realm_id,
         Some(&family.id),
-        refresh_deadline,
+        now,
+        signed_refresh_exp,
     )?;
 
     let response_cnf = cnf.or(family.sender_constraint.as_ref());
@@ -896,9 +893,7 @@ pub async fn refresh_token_grant<R: Repository>(
     Ok(TokenResponse {
         access_token: access,
         token_type: access_token_type_for_cnf(response_cnf).to_string(),
-        expires_in: refresh_deadline
-            .saturating_sub(now)
-            .min(token_ttl(state, &family.realm_id).access_token_ttl_seconds),
+        expires_in: access_expires_at.saturating_sub(now),
         refresh_token: Some(refresh),
         refresh_token_timeout: Some(refresh_token_timeout),
         authorization_expires_in: Some(authorization_expires_in),
@@ -1166,6 +1161,31 @@ mod tests {
         cnf: Option<&serde_json::Value>,
     ) -> QidResult<TokenResponse> {
         refresh_token_grant(state, &refresh_req(token, scope), client, cnf).await
+    }
+
+    async fn assert_access_lifetime(
+        state: &SharedState<FileRepository>,
+        response: &TokenResponse,
+    ) -> u64 {
+        let claims = state
+            .signer
+            .decode_signature_only(&response.access_token)
+            .unwrap()
+            .claims;
+        let stored = state
+            .repo
+            .get_access_token(claims.jti.as_deref().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claims.iat, Some(stored.issued_at as usize));
+        assert_eq!(claims.exp, Some(stored.expires_at as usize));
+        assert_eq!(stored.expires_at, stored.issued_at + response.expires_in);
+        if let Some(refresh) = &response.refresh_token {
+            let refresh = state.signer.decode_signature_only(refresh).unwrap().claims;
+            assert_eq!(refresh.iat, claims.iat);
+        }
+        stored.expires_at
     }
 
     fn decode_exp(state: &std::sync::Arc<SharedState<FileRepository>>, token: &str) -> usize {
@@ -1736,9 +1756,7 @@ mod tests {
             Some("https://id.example.com/realms/realm-b"),
             "token issuer should be realm-b, not the first realm"
         );
-        let jti = token_data.claims.jti.as_deref().unwrap();
-        let stored = repo.get_access_token(jti).await.unwrap().unwrap();
-        assert_eq!(stored.expires_at, stored.issued_at + 123);
+        assert_access_lifetime(&state, &resp).await;
     }
 
     #[tokio::test]
@@ -1844,7 +1862,7 @@ mod tests {
         let after_refresh = util::now_seconds();
         let refresh_token = rotated.refresh_token.as_ref().unwrap();
         assert_eq!(decode_exp(&state, refresh_token), deadline as usize);
-        assert_eq!(decode_exp(&state, &rotated.access_token), deadline as usize);
+        assert_eq!(assert_access_lifetime(&state, &rotated).await, deadline);
         assert!(
             before_refresh <= after_refresh && after_refresh < deadline,
             "refresh must complete within the measured validity interval"
@@ -2124,7 +2142,7 @@ mod tests {
         .await;
         let deadline = stored.refresh_expires_at.unwrap();
         assert_eq!(deadline, stored.issued_at + 3600);
-        assert_eq!(decode_exp(&state, &issued.access_token), deadline as usize);
+        assert_eq!(assert_access_lifetime(&state, &issued).await, deadline);
     }
 
     #[tokio::test]
@@ -2217,7 +2235,7 @@ mod tests {
             decode_exp(&state, issued.refresh_token.as_ref().unwrap()),
             deadline as usize
         );
-        let _ = now;
+        assert_access_lifetime(&state, &issued).await;
     }
 
     #[tokio::test]
@@ -2267,6 +2285,7 @@ mod tests {
             .await
             .unwrap();
         let after = util::now_seconds();
+        assert_access_lifetime(&state, &rotated).await;
         // Response-time sampling can legitimately report TTL minus the
         // measured elapsed seconds; bound rather than exact-match.
         let timeout = rotated.refresh_token_timeout.unwrap();

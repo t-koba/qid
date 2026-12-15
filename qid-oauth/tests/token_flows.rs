@@ -9115,63 +9115,53 @@ async fn challenge_defaults_to_phr_and_reflects_explicit_acr_values() {
         org: None,
     };
     state.repo.create_user(&challenge_user).await.unwrap();
-    for (jti, acr, amr) in [
+    let [password_token, phr_token] = [
         ("challenge-password", "urn:qid:acr:password", vec!["pwd"]),
         ("challenge-phr", "phr", vec!["webauthn"]),
-    ] {
-        let now = util::now_seconds();
-        state
-            .repo
-            .create_access_token(&AccessToken {
-                jti: jti.to_string(),
-                family_id: None,
-                user_id: "challenge-user".to_string(),
-                client_id: "test-client".to_string(),
-                client_registration_id: Some("client-test-client".into()),
-                realm_id: "test".to_string(),
-                scopes: Vec::new(),
-                audience: Vec::new(),
-                resource: Vec::new(),
-                authorization_details: None,
-                cnf: None,
-                auth_time: None,
-                acr: Some(acr.to_string()),
-                amr: amr.into_iter().map(str::to_string).collect(),
-                nonce: None,
-                sender_constraint: None,
-                pairwise_subject: None,
-                token_format: TokenFormat::Jwt,
-                expires_at: now + 300,
-                revoked: false,
-                issued_at: now,
-            })
-            .await
-            .unwrap();
+    ]
+    .map(|(jti, acr, amr)| {
+        let now = util::now_seconds() - 60;
+        AccessToken {
+            jti: jti.to_string(),
+            family_id: None,
+            user_id: "challenge-user".to_string(),
+            client_id: "test-client".to_string(),
+            client_registration_id: Some("client-test-client".into()),
+            realm_id: "test".to_string(),
+            scopes: Vec::new(),
+            audience: Vec::new(),
+            resource: Vec::new(),
+            authorization_details: None,
+            cnf: None,
+            auth_time: None,
+            acr: Some(acr.to_string()),
+            amr: amr.into_iter().map(str::to_string).collect(),
+            nonce: None,
+            sender_constraint: None,
+            pairwise_subject: None,
+            token_format: TokenFormat::Jwt,
+            expires_at: now + 300,
+            revoked: false,
+            issued_at: now,
+        }
+    });
+    for token in [&password_token, &phr_token] {
+        state.repo.create_access_token(token).await.unwrap();
     }
-    // Present formatted JWTs: the challenge must decode the token to its
-    // stored JTI rather than treating the raw JTI as the token itself.
-    let password_token = qid_oauth::endpoints::sign_access_token(
-        &state,
-        "https://id.example.com",
-        "challenge-password",
-        &challenge_user,
-        "test-client",
-        "test",
-        &[],
-        qid_oauth::endpoints::TokenIssueClaims::default(),
-    )
-    .unwrap();
-    let phr_token = qid_oauth::endpoints::sign_access_token(
-        &state,
-        "https://id.example.com",
-        "challenge-phr",
-        &challenge_user,
-        "test-client",
-        "test",
-        &[],
-        qid_oauth::endpoints::TokenIssueClaims::default(),
-    )
-    .unwrap();
+    // Present formatted JWTs: the challenge must decode the stored JTI.
+    let [password_token, phr_token] = [password_token, phr_token].map(|token| {
+        let signed = qid_oauth::endpoints::sign_access_token(
+            &state,
+            "https://id.example.com",
+            &token,
+            Default::default(),
+        )
+        .unwrap();
+        let claims = state.signer.decode_signature_only(&signed).unwrap().claims;
+        assert_eq!(claims.iat, Some(token.issued_at as usize));
+        assert_eq!(claims.exp, Some(token.expires_at as usize));
+        signed
+    });
 
     let (status, body) = post_json(
         app.clone(),

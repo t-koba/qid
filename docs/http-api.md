@@ -1936,6 +1936,13 @@ a hard byte-memory ceiling because tuple fields are not size-limited. See
 
 ## Directory, risk, SSF, VC
 
+`POST /ssf/stream` and its realm variant accept an optional boolean
+`outbound_transmission`, returned in each stream representation. Omitting it
+sets it to `false`, even when replacing a stream: inbound SET verification
+still applies, but the stream receives no fan-out. To receive CAEP
+`session-revoked` events, request that event, set `outbound_transmission` to
+`true` and supply an HTTPS delivery URL. SCIM subscriptions are separate.
+
 Directory provider list/detail routes require the `x-qid-admin-session-id`
 header and a valid admin elevation with an allowed directory/admin role. The
 requested realm must be specified when multiple realms are configured, and it

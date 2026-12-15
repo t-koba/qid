@@ -104,6 +104,17 @@ HAVING COUNT(*) > 1;
 
 Treat the resulting user IDs as sensitive operational data. Use a reviewed recovery process with the account owner to resolve each ambiguity before retrying migrations; do not choose a credential by row order or timestamps, and do not export or log secret values.
 
+### SSF stream upgrades
+
+SQL migration `20261215000004` sets `outbound_transmission` to `0` for all
+existing streams. For file storage, stop qid and back up the store before
+upgrading. Old objects in the top-level `ssf_streams` map have no
+`outbound_transmission` member. Add `"outbound_transmission": false` to each
+object alongside `events_requested`, preserving the map keys and other fields.
+The file store requires this boolean and will not load records missing it.
+Use `true` only for reviewed destinations intended to receive outbound SETs.
+For SQL, re-register those streams with the same IDs and the flag set to `true`.
+
 ## Shared Cache
 
 Set `ops.cache.kind` to `redis` or `valkey` for every multi-instance deployment. Redis-compatible endpoints must support Lua scripts and `SET ... KEEPTTL` (Redis 6.0+). The shared cache backs DPoP and JWT assertion replay guards, PEP decision cache entries, browser session cache entries, and the password account-plus-realm admission budgets. `kind: disabled` is only appropriate for single-process deployments.

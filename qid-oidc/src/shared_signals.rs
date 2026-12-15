@@ -61,6 +61,8 @@ pub struct SsfStream {
     pub stream_id: String,
     pub delivery: DeliveryMethod,
     pub events_requested: Vec<String>,
+    #[serde(default)]
+    pub outbound_transmission: bool,
     pub transmitter_issuer: String,
     pub transmitter_jwks: JwkSet,
     pub transmitter_alg: String,
@@ -206,7 +208,8 @@ async fn publish_session_revoked<R: Repository>(
     }
     let client = set_client()?;
     for stream in streams {
-        if stream.status != "active"
+        if !stream.outbound_transmission
+            || stream.status != "active"
             || !stream
                 .events_requested
                 .iter()
@@ -545,10 +548,11 @@ async fn create_stream_response<R: Repository>(
         }
     }
     let DeliveryMethod::HttpPost { url, .. } = &payload.delivery;
-    if payload
-        .events_requested
-        .iter()
-        .any(|ty| ty == SESSION_REVOKED)
+    if payload.outbound_transmission
+        && payload
+            .events_requested
+            .iter()
+            .any(|ty| ty == SESSION_REVOKED)
         && qid_core::oauth::cimd::parse_https(url).is_none()
     {
         return qid_http::error_response(bad_request(
@@ -576,6 +580,7 @@ async fn create_stream_response<R: Repository>(
             .unwrap_or_else(|| ulid::Ulid::new().to_string()),
         delivery: payload.delivery,
         events_requested: payload.events_requested,
+        outbound_transmission: payload.outbound_transmission,
         transmitter_issuer: payload.transmitter_issuer,
         transmitter_jwks: payload.transmitter_jwks,
         transmitter_alg: payload.transmitter_alg,
@@ -599,6 +604,8 @@ pub struct SsfCreateStreamRequest {
     pub delivery: DeliveryMethod,
     #[serde(default)]
     pub events_requested: Vec<String>,
+    #[serde(default)]
+    pub outbound_transmission: bool,
     pub transmitter_issuer: String,
     pub transmitter_jwks: JwkSet,
     #[serde(default = "default_set_alg")]
@@ -623,6 +630,7 @@ fn stream_to_record(stream: &SsfStream, now: u64) -> QidResult<SsfStreamRecord> 
             internal_error(format!("failed to serialize SSF stream delivery: {error}"))
         })?,
         events_requested: stream.events_requested.clone(),
+        outbound_transmission: stream.outbound_transmission,
         transmitter_issuer: stream.transmitter_issuer.clone(),
         transmitter_jwks_json: serde_json::to_value(&stream.transmitter_jwks).map_err(|error| {
             internal_error(format!("failed to serialize SSF stream JWKS: {error}"))
@@ -641,6 +649,7 @@ fn record_to_stream(record: SsfStreamRecord) -> Option<SsfStream> {
         stream_id: record.stream_id,
         delivery: serde_json::from_value(record.delivery_json).ok()?,
         events_requested: record.events_requested,
+        outbound_transmission: record.outbound_transmission,
         transmitter_issuer: record.transmitter_issuer,
         transmitter_jwks: serde_json::from_value(record.transmitter_jwks_json).ok()?,
         transmitter_alg: record.transmitter_alg,

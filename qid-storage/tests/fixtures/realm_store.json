@@ -31,7 +31,7 @@
   "custom_domains": {"realm-record": {"id": "realm-record", "realm_id": "realm", "tenant_id": "tenant", "hostname": "realm.example.com", "certificate_ref": "test", "verified": false}},
   "ciam_brands": {"realm-record": {"id": "realm-record", "realm_id": "realm", "tenant_id": "tenant", "display_name": "test", "primary_color": "#123456", "active": true}},
   "app_catalog_entries": {"realm-record": {"id": "realm-record", "realm_id": "realm", "tenant_id": "tenant", "display_name": "test", "category": "test", "scim_enabled": true}},
-  "ssf_streams": {"realm\u001ftest": {"realm_id": "realm", "stream_id": "test", "delivery_json": {}, "events_requested": [], "transmitter_issuer": "https://example.com", "transmitter_jwks_json": {"keys": []}, "transmitter_alg": "ES256", "audience": "test", "status": "enabled", "created_at": 1, "updated_at": 1}},
+  "ssf_streams": {"realm\u001ftest": {"realm_id": "realm", "stream_id": "test", "delivery_json": {}, "events_requested": [], "outbound_transmission": false, "transmitter_issuer": "https://example.com", "transmitter_jwks_json": {"keys": []}, "transmitter_alg": "ES256", "audience": "test", "status": "enabled", "created_at": 1, "updated_at": 1}},
   "realm_issuers": {"realm": "https://realm.example.com"},
   "realm_tenants": {"realm": "tenant"},
   "ssf_set_replay": {"realm\u001fhttps://example.com\u001ftest\u001fjti": 900},

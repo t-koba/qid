@@ -1910,6 +1910,7 @@ async fn logout_sends_caep_only_to_active_session_revoked_streams() {
     for (id, status, event, path) in [
         ("failed", "active", EVENT, "fail"),
         ("inactive", "paused", EVENT, "events"),
+        ("inbound", "active", EVENT, "events?inbound"),
         (
             "other",
             "active",
@@ -1920,6 +1921,7 @@ async fn logout_sends_caep_only_to_active_session_revoked_streams() {
     ] {
         state.repo.upsert_ssf_stream(&qid_storage::SsfStreamRecord {
             realm_id: "caep".into(), stream_id: id.into(), status: status.into(),
+            outbound_transmission: id != "inbound",
             events_requested: vec![event.into()],
             delivery_json: serde_json::json!({"delivery_method":"http_post", "url":format!("{origin}/{path}")}),
             transmitter_issuer: "https://peer.example.com".into(), transmitter_alg: "ES256".into(),
@@ -2571,7 +2573,7 @@ async fn ssf_requires_scoped_metadata_and_signed_set_events() {
         "stream_id": stream_id,
         "delivery": {
             "delivery_method": "http_post",
-            "url": "https://receiver.example.com/ssf"
+            "url": "http://receiver.example.com/ssf"
         },
         "events_requested": [
             "https://schemas.openid.net/secevent/caep/event-type/session-revoked"
@@ -2727,21 +2729,34 @@ async fn ssf_requires_scoped_metadata_and_signed_set_events() {
                 .is_none()
         );
     }
-    let authenticated_create = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/realms/test/ssf/stream")
-                .header("content-type", "application/json")
-                .header("authorization", format!("Bearer {admin_token}"))
-                .header("x-qid-admin-session-id", "ssf-elevation")
-                .body(Body::from(stream_request.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(authenticated_create.status(), StatusCode::CREATED);
+    let mut outbound = stream_request.clone();
+    outbound["outbound_transmission"] = true.into();
+    for (payload, expected) in [
+        (&outbound, StatusCode::BAD_REQUEST),
+        (&stream_request, StatusCode::CREATED),
+    ] {
+        let authenticated_create = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/realms/test/ssf/stream")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {admin_token}"))
+                    .header("x-qid-admin-session-id", "ssf-elevation")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authenticated_create.status(), expected);
+        if expected == StatusCode::CREATED {
+            assert_eq!(
+                json_body(authenticated_create).await["outbound_transmission"],
+                false
+            );
+        }
+    }
 
     state
         .repo

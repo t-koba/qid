@@ -7008,3 +7008,20 @@ async fn read_only_connect_rejects_unknown_mode_values_as_config() {
         Err(err) => panic!("mode=memory&mode=typo must be a config error, got: {err:?}"),
     }
 }
+
+#[tokio::test]
+async fn existing_ssf_streams_migrate_as_inbound_only() {
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+    for sql in [
+        include_str!("../migrations/20250628000001_ssf_streams.sql"),
+        "INSERT INTO ssf_streams VALUES ('realm', 'peer', '{}', '[]', 'https://peer.example.com', '{}', 'ES256', 'receiver', 'active', 1, 1)",
+        include_str!("../migrations/20261215000004_ssf_outbound_transmission.sql"),
+    ] {
+        sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+    }
+    let outbound: i32 = sqlx::query_scalar("SELECT outbound_transmission FROM ssf_streams")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbound, 0);
+}

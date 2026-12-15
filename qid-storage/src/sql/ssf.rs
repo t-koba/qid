@@ -8,6 +8,7 @@ struct SsfStreamRow {
     stream_id: String,
     delivery_json: String,
     events_requested_json: String,
+    outbound_transmission: i32,
     transmitter_issuer: String,
     transmitter_jwks_json: String,
     transmitter_alg: String,
@@ -25,6 +26,7 @@ impl SsfStreamRow {
             delivery_json: serde_json::from_str(&self.delivery_json)
                 .unwrap_or(serde_json::Value::Null),
             events_requested: serde_json::from_str(&self.events_requested_json).unwrap_or_default(),
+            outbound_transmission: self.outbound_transmission == 1,
             transmitter_issuer: self.transmitter_issuer,
             transmitter_jwks_json: serde_json::from_str(&self.transmitter_jwks_json)
                 .unwrap_or(serde_json::Value::Null),
@@ -42,11 +44,12 @@ impl SsfRepository for SqlRepository {
     async fn upsert_ssf_stream(&self, stream: &SsfStreamRecord) -> QidResult<()> {
         sqlx::query(
             "INSERT INTO ssf_streams \
-             (realm_id, stream_id, delivery_json, events_requested_json, transmitter_issuer, transmitter_jwks_json, transmitter_alg, audience, status, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+             (realm_id, stream_id, delivery_json, events_requested_json, transmitter_issuer, transmitter_jwks_json, transmitter_alg, audience, status, created_at, updated_at, outbound_transmission) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
              ON CONFLICT(realm_id, stream_id) DO UPDATE SET \
              delivery_json = excluded.delivery_json, \
              events_requested_json = excluded.events_requested_json, \
+             outbound_transmission = excluded.outbound_transmission, \
              transmitter_issuer = excluded.transmitter_issuer, \
              transmitter_jwks_json = excluded.transmitter_jwks_json, \
              transmitter_alg = excluded.transmitter_alg, \
@@ -65,6 +68,7 @@ impl SsfRepository for SqlRepository {
         .bind(&stream.status)
         .bind(stream.created_at as i64)
         .bind(stream.updated_at as i64)
+        .bind(i32::from(stream.outbound_transmission))
         .execute(&self.pool)
         .await
         .map_err(storage_to_qid_error)?;

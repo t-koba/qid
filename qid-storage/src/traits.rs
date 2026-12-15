@@ -19,6 +19,7 @@ pub struct SsfStreamRecord {
     pub stream_id: String,
     pub delivery_json: serde_json::Value,
     pub events_requested: Vec<String>,
+    pub outbound_transmission: bool,
     pub transmitter_issuer: String,
     pub transmitter_jwks_json: serde_json::Value,
     pub transmitter_alg: String,

@@ -5107,6 +5107,7 @@ where
     .expect("create SSF stream owner B realm failed");
 
     let stream_a = SsfStreamRecord {
+        outbound_transmission: true,
         realm_id: realm_a.0.clone(),
         stream_id: "shared-stream-id".to_string(),
         delivery_json: serde_json::json!({"url": "https://owner-a.example.com/ssf"}),
@@ -5147,6 +5148,7 @@ where
     );
 
     let updated_a = SsfStreamRecord {
+        outbound_transmission: false,
         audience: "owner-a-updated".to_string(),
         status: "disabled".to_string(),
         updated_at: 2,

@@ -935,6 +935,14 @@ fn validate_csv_directory_provider(
             ),
         });
     }
+    if connection.max_file_bytes == 0 {
+        return Err(QidError::Config {
+            message: format!(
+                "provider {} of realm {realm_id} max_file_bytes must be positive",
+                provider.id
+            ),
+        });
+    }
     if provider.sync.deactivate_missing == Some(true) {
         return Err(QidError::Config {
             message: format!(

@@ -44,16 +44,18 @@ fn csv_hr_stops_at_the_record_ceiling_without_parsing_the_tail() {
     }
 }
 
+const DEFAULT_BYTES: usize = 8 * 1024 * 1024;
+
 #[test]
 fn csv_hr_public_parser_enforces_the_byte_ceiling() {
     let mut content = HEADER.to_string();
-    content.push_str(&" ".repeat(MAX_CSV_HR_FILE_BYTES - content.len()));
+    content.push_str(&" ".repeat(DEFAULT_BYTES - content.len()));
     assert!(parse_csv_hr_records(&content).unwrap().is_empty());
     content.push(' ');
     let err = parse_csv_hr_records(&content).expect_err("one byte too many");
     assert!(matches!(err, QidError::BadRequest { .. }));
     assert!(err.message().contains("bytes"));
-    let multibyte = "é".repeat(MAX_CSV_HR_FILE_BYTES / 2 + 1);
+    let multibyte = "é".repeat(DEFAULT_BYTES / 2 + 1);
     assert!(
         parse_csv_hr_records(&multibyte)
             .unwrap_err()
@@ -66,49 +68,43 @@ fn csv_hr_public_parser_enforces_the_byte_ceiling() {
 async fn csv_hr_file_reads_are_bounded_and_reject_invalid_utf8() {
     let path = std::env::temp_dir().join(format!("qid-csv-bounds-{}", ulid::Ulid::new()));
     let path_str = path.to_str().unwrap();
-    // A sparse oversized file needs no large allocation by this test or the reader.
-    let file = std::fs::File::create(&path).unwrap();
-    file.set_len((2 * MAX_CSV_HR_FILE_BYTES) as u64).unwrap();
-    drop(file);
-    let err = read_csv_hr_records(path_str, None)
+    let mut content = HEADER.as_bytes().to_vec();
+    content.resize(DEFAULT_BYTES + 1, b' ');
+    std::fs::write(&path, content).unwrap();
+    let err = read_csv_hr_records(path_str, None, DEFAULT_BYTES as u64)
         .await
-        .expect_err("bounded read");
+        .expect_err("one byte too many");
     assert!(matches!(err, QidError::BadRequest { .. }));
-    assert!(err.message().contains("bytes"));
-    let mut content = HEADER.to_string();
-    content.push_str(&" ".repeat(MAX_CSV_HR_FILE_BYTES - content.len()));
-    std::fs::write(&path, &content).unwrap();
+    assert!(err.message().contains("8388608 bytes"));
     assert!(
-        read_csv_hr_records(path_str, None)
+        read_csv_hr_records(path_str, None, DEFAULT_BYTES as u64 + 1)
             .await
             .unwrap()
             .is_empty()
     );
-    content.push(' ');
-    std::fs::write(&path, &content).unwrap();
-    let err = read_csv_hr_records(path_str, None)
-        .await
-        .expect_err("one byte too many");
-    assert!(matches!(err, QidError::BadRequest { .. }));
-    assert!(err.message().contains("bytes"));
+    let err = read_csv_hr_records(path_str, None, 1024).await.unwrap_err();
+    assert!(err.message().contains("1024 bytes"));
     std::fs::write(&path, [0xff]).unwrap();
-    let err = read_csv_hr_records(path_str, None)
+    let err = read_csv_hr_records(path_str, None, 1024)
         .await
         .expect_err("invalid UTF-8");
     assert!(matches!(err, QidError::BadRequest { .. }));
     assert!(err.message().contains("UTF-8"));
     std::fs::write(&path, format!("{HEADER}hr-1,,,,,joiner\nhr-2,,,,,mover")).unwrap();
-    let err = read_csv_hr_records(path_str, Some(1))
+    let err = read_csv_hr_records(path_str, Some(1), 1024)
         .await
         .expect_err("configured ceiling");
     assert!(err.message().contains("more than 1 records"));
     assert_eq!(
-        read_csv_hr_records(path_str, Some(2)).await.unwrap().len(),
+        read_csv_hr_records(path_str, Some(2), u64::MAX)
+            .await
+            .unwrap()
+            .len(),
         2
     );
     std::fs::remove_file(&path).unwrap();
     assert!(matches!(
-        read_csv_hr_records(path_str, None).await,
+        read_csv_hr_records(path_str, None, 1024).await,
         Err(QidError::Internal { .. })
     ));
 }

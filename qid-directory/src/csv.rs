@@ -20,24 +20,24 @@ use qid_core::{
 
 use crate::types::{HrRecord, LifecycleEvent};
 
-/// The most bytes a CSV HR source may hold, so one sync cannot allocate an
-/// unbounded file into memory.
-pub const MAX_CSV_HR_FILE_BYTES: usize = qid_core::config::DEFAULT_HR_MAX_REQUEST_BYTES;
-
 /// Read and parse the CSV HR source at `path`, bounding the source size and
 /// the record count (`max_entries` is the configured ceiling, the default
 /// search ceiling applies when it is unset).
-pub async fn read_csv_hr_records(path: &str, max_entries: Option<u32>) -> QidResult<Vec<HrRecord>> {
+pub async fn read_csv_hr_records(
+    path: &str,
+    max_entries: Option<u32>,
+    max_bytes: u64,
+) -> QidResult<Vec<HrRecord>> {
     let read_error = |e| QidError::Internal {
         message: format!("failed to read CSV file {path}: {e}"),
     };
     let file = tokio::fs::File::open(path).await.map_err(read_error)?;
     let mut bytes = Vec::new();
-    file.take((MAX_CSV_HR_FILE_BYTES + 1) as u64)
+    file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .await
         .map_err(read_error)?;
-    check_csv_size(bytes.len())?;
+    check_csv_size(bytes.len(), max_bytes)?;
     let content = std::str::from_utf8(&bytes).map_err(|e| QidError::BadRequest {
         message: format!("CSV file {path} is not valid UTF-8: {e}"),
     })?;
@@ -45,22 +45,25 @@ pub async fn read_csv_hr_records(path: &str, max_entries: Option<u32>) -> QidRes
     parse_csv_hr_records_with_limit(content, ceiling)
 }
 
-/// Parse CSV HR content with the default record ceiling.
+/// Parse CSV HR content with the default byte and record ceilings.
 pub fn parse_csv_hr_records(content: &str) -> QidResult<Vec<HrRecord>> {
+    check_csv_size(
+        content.len(),
+        qid_core::config::DEFAULT_HR_MAX_REQUEST_BYTES as u64,
+    )?;
     parse_csv_hr_records_with_limit(content, MAX_DIRECTORY_SEARCH_ENTRIES as usize)
 }
 
-fn check_csv_size(bytes: usize) -> QidResult<()> {
-    if bytes > MAX_CSV_HR_FILE_BYTES {
+fn check_csv_size(bytes: usize, max_bytes: u64) -> QidResult<()> {
+    if bytes as u64 > max_bytes {
         return Err(QidError::BadRequest {
-            message: format!("CSV source holds more than {MAX_CSV_HR_FILE_BYTES} bytes"),
+            message: format!("CSV source holds more than {max_bytes} bytes"),
         });
     }
     Ok(())
 }
 
 fn parse_csv_hr_records_with_limit(content: &str, max_records: usize) -> QidResult<Vec<HrRecord>> {
-    check_csv_size(content.len())?;
     if content.contains('\0') {
         return Err(QidError::BadRequest {
             message: "CSV content contains a NUL byte".to_string(),

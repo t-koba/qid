@@ -2734,6 +2734,9 @@ pub struct DirectoryConnectionConfig {
     /// objects than the default raises it.
     #[serde(default)]
     pub max_entries: Option<u32>,
+    /// Maximum CSV source file size in bytes. LDAP and AD ignore this setting.
+    #[serde(default = "default_max_file_bytes")]
+    pub max_file_bytes: u64,
     #[serde(default)]
     pub tls_insecure_skip_verify: bool,
 }
@@ -2809,6 +2812,10 @@ pub fn valid_bind_dn(dn: &str) -> QidResult<()> {
     Ok(())
 }
 
+fn default_max_file_bytes() -> u64 {
+    DEFAULT_HR_MAX_REQUEST_BYTES as u64
+}
+
 impl Default for DirectoryConnectionConfig {
     fn default() -> Self {
         Self {
@@ -2819,6 +2826,7 @@ impl Default for DirectoryConnectionConfig {
             connect_timeout_seconds: Some(10),
             page_size: None,
             max_entries: None,
+            max_file_bytes: default_max_file_bytes(),
             tls_insecure_skip_verify: false,
         }
     }

@@ -1125,6 +1125,7 @@ An LDAP or Active Directory provider's `connection` holds:
 | `connect_timeout_seconds` | The timeout in seconds for the bind, the search and the unbind. Defaults to 10; the connect itself is not bounded by it. |
 | `page_size` | The page size an RFC 2696 paged search requests. Must be in 1..=2147483647 (the LDAP INTEGER range the paged-results control can carry); out-of-range values are rejected when the configuration loads. |
 | `max_entries` | The most entries one directory search or CSV batch may collect. Defaults to 1,000,000; must be positive, and zero is rejected when the configuration loads. |
+| `max_file_bytes` | Maximum CSV source file size in bytes. Must be a positive `u64`; defaults to `8388608` (8 MiB). LDAP and AD ignore it. |
 | `tls_insecure_skip_verify` | Skip the TLS certificate verification. This disables the server name check as well as the chain check, so it applies to the whole connection. |
 
 For a realm whose directory is enabled, every provider, enabled or not, needs a
@@ -1164,7 +1165,7 @@ optional `username` column names the user when present and non-blank, otherwise
 (commas and line breaks inside quotes are data, `""` is an escaped quote).
 Quotes may open only at field start, and after a closing quote only a comma,
 record terminator, or EOF is allowed. Input must be valid UTF-8. The source is
-bounded to 8 MiB and the whole file is validated before any write, so a
+bounded by `connection.max_file_bytes` and the whole file is validated before any write, so a
 rejected row writes nothing; joiner/mover/leaver lifecycle, duplicate-ID
 preflight, and mover-clear semantics stay owned by the HR importer.
 
@@ -1334,8 +1335,8 @@ protocols:
           max_records: 1000000
 ```
 
-`webhook.max_request_bytes` defaults to 8 MiB (8,388,608 bytes), the same
-ceiling as CSV HR files; it must be positive. The raw body is bounded
+`webhook.max_request_bytes` defaults to 8 MiB (8,388,608 bytes), independent of
+the CSV file limit; it must be positive. The raw body is bounded
 before JSON parsing. `webhook.max_records` defaults to
 `MAX_DIRECTORY_SEARCH_ENTRIES` (1,000,000) and must be positive,
 checked before preflight.

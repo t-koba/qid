@@ -4253,6 +4253,32 @@ fn a_csv_directory_provider_rejects_snapshot_deactivation() {
 }
 
 #[test]
+fn csv_file_byte_limit_defaults_to_eight_mib_and_accepts_positive_u64() {
+    let connection: DirectoryConnectionConfig =
+        serde_json::from_str(r#"{"url":"hr.csv"}"#).unwrap();
+    assert_eq!(connection.max_file_bytes, 8 * 1024 * 1024);
+    assert_eq!(
+        connection.max_file_bytes,
+        DirectoryConnectionConfig::default().max_file_bytes
+    );
+    let mut config = minimal_config();
+    let mut provider = csv_provider("hr.csv");
+    provider.connection.max_file_bytes = u64::MAX;
+    config.realms[0].protocols.directory.providers = vec![provider];
+    config.validate().unwrap();
+    config.realms[0].protocols.directory.providers[0]
+        .connection
+        .max_file_bytes = 0;
+    assert!(
+        config
+            .validate()
+            .unwrap_err()
+            .message()
+            .contains("max_file_bytes")
+    );
+}
+
+#[test]
 fn a_csv_directory_provider_keeps_a_settable_record_ceiling() {
     let mut config = minimal_config();
     let mut provider = csv_provider("/var/lib/qid/hr/workforce.csv");

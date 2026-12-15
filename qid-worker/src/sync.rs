@@ -234,6 +234,7 @@ async fn run_csv_directory_sync_job(
     let records = qid_directory::csv::read_csv_hr_records(
         provider.connection.url.trim(),
         provider.connection.max_entries,
+        provider.connection.max_file_bytes,
     )
     .await
     .map_err(directory_fetch_error)?;

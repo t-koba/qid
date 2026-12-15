@@ -518,16 +518,9 @@ fn default_hsts_max_age_seconds() -> u64 {
 
 impl HstsConfig {
     pub(crate) fn validate(&self) -> QidResult<()> {
-        // Disabled HSTS emits nothing, so its bound is unused; an enabled
-        // policy with `max-age=0` would delete the deployment's HSTS
-        // instead of stating it, so it is a configuration error.
-        if self.enabled && self.max_age_seconds == 0 {
-            return Err(QidError::Config {
-                message:
-                    "server.hsts.max_age_seconds must be greater than zero when HSTS is enabled"
-                        .to_string(),
-            });
-        }
+        // An enabled policy with `max-age=0` is the RFC 6797 section 6.1.1
+        // removal signal, so zero is valid; the middleware emits
+        // `max-age=0` for it. Disabled HSTS emits nothing.
         Ok(())
     }
 }

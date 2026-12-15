@@ -7361,16 +7361,15 @@ fn pep_registration_auth_and_assertion_ttls_must_be_positive() {
 }
 
 #[test]
-fn hsts_requires_a_positive_max_age_when_enabled() {
+fn hsts_allows_zero_max_age_as_removal_signal() {
     let mut config = minimal_config();
     config.validate().expect("defaults are valid");
+    // RFC 6797 section 6.1.1: enabled with `max-age=0` removes the stored
+    // policy, so it is valid configuration.
     config.server.hsts.max_age_seconds = 0;
-    let err = config.validate().unwrap_err();
-    assert!(
-        err.message().contains("server.hsts.max_age_seconds"),
-        "{}",
-        err.message()
-    );
+    config
+        .validate()
+        .expect("enabled HSTS with max_age_seconds=0 is the removal signal");
     let mut config = minimal_config();
     config.server.hsts.enabled = false;
     config.server.hsts.max_age_seconds = 0;

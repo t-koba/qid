@@ -1741,6 +1741,19 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn hsts_zero_max_age_emits_removal_header() {
+        // RFC 6797 section 6.1.1: `max-age=0` removes the stored policy.
+        let config = HstsConfig {
+            enabled: true,
+            max_age_seconds: 0,
+            include_subdomains: false,
+            preload: false,
+        };
+        let res = hsts_get(config, "/health").await;
+        assert_eq!(hsts_value(&res), "max-age=0");
+    }
+
     #[test]
     fn effective_hsts_config_follows_public_scheme() {
         use qid_core::config::effective_hsts_config;

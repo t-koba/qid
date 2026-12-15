@@ -555,6 +555,13 @@ impl BrowserSessionConfig {
                 ),
             });
         }
+        if self.idle_timeout_minutes == 0 || self.absolute_timeout_hours == 0 {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {realm_id} sessions.browser.idle_timeout_minutes and absolute_timeout_hours must be positive"
+                ),
+            });
+        }
         Ok(())
     }
 }
@@ -696,11 +703,40 @@ fn default_pep_auth_clock_skew_seconds() -> u64 {
     30
 }
 
+impl PepRegistrationAuthConfig {
+    pub(crate) fn validate(&self, realm_id: &str, registration_name: &str) -> QidResult<()> {
+        // `clock_skew_seconds` is intentionally unconstrained: zero means
+        // strict (no future tolerance) and any value is caller-selected
+        // policy; consumers compare with saturating arithmetic.
+        if self.token_max_age_seconds == 0 {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {realm_id} PEP registration {registration_name} auth.token_max_age_seconds must be positive"
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ProxyAssertionConfig {
     #[serde(default = "default_assertion_ttl_seconds")]
     pub ttl_seconds: u64,
+}
+
+impl ProxyAssertionConfig {
+    pub(crate) fn validate(&self, realm_id: &str, registration_name: &str) -> QidResult<()> {
+        if self.ttl_seconds == 0 {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {realm_id} PEP registration {registration_name} assertion ttl_seconds must be positive"
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 impl Default for ProxyAssertionConfig {

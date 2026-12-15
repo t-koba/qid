@@ -169,6 +169,36 @@ impl Default for StorageCacheConfig {
 }
 
 impl StorageCacheConfig {
+    fn validate(&self) -> QidResult<()> {
+        match self.kind.as_str() {
+            "disabled" => Ok(()),
+            "redis" | "valkey" => {
+                if self.key_prefix.trim().is_empty() {
+                    return Err(QidError::Config {
+                        message: "storage.cache.key_prefix must not be empty".to_string(),
+                    });
+                }
+                if self.ttl_seconds == 0 {
+                    return Err(QidError::Config {
+                        message: "storage.cache.ttl_seconds must be greater than zero".to_string(),
+                    });
+                }
+                if self.resolve_endpoints()?.is_empty() {
+                    return Err(QidError::Config {
+                        message: format!(
+                            "storage.cache.kind={} requires endpoints or url_env",
+                            self.kind
+                        ),
+                    });
+                }
+                Ok(())
+            }
+            other => Err(QidError::Config {
+                message: format!("unsupported storage.cache.kind: {other}"),
+            }),
+        }
+    }
+
     /// Resolve the cache endpoints from explicit configuration or, when no
     /// endpoints are configured, from `url_env`. A configured but unusable
     /// environment source fails instead of yielding an empty endpoint list.
@@ -196,7 +226,8 @@ impl StorageCacheConfig {
 
 impl StorageConfig {
     pub(crate) fn validate(&self) -> QidResult<()> {
-        self.file.validate()
+        self.file.validate()?;
+        self.cache.validate()
     }
 }
 

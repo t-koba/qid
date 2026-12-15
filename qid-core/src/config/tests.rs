@@ -7278,3 +7278,213 @@ fn aauth_subject_secret_file_accepts_relative_parent_paths_without_reading() {
         !std::path::Path::new("../secrets/ps-subject.bin").exists() || config.validate().is_ok()
     );
 }
+
+#[test]
+fn browser_session_timeouts_must_be_positive() {
+    let mut config = minimal_config();
+    config.validate().expect("defaults are valid");
+    config.realms[0].sessions.browser.idle_timeout_minutes = 0;
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message()
+            .contains("sessions.browser.idle_timeout_minutes"),
+        "{}",
+        err.message()
+    );
+    let mut config = minimal_config();
+    config.realms[0].sessions.browser.absolute_timeout_hours = 0;
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message().contains("sessions.browser")
+            && err.message().contains("absolute_timeout_hours"),
+        "{}",
+        err.message()
+    );
+}
+
+#[test]
+fn pep_registration_auth_and_assertion_ttls_must_be_positive() {
+    fn registration() -> PepRegistrationConfig {
+        PepRegistrationConfig {
+            name: "egress-main".to_string(),
+            audience: Some("urn:qid:pep:qpx:corp/egress-main".to_string()),
+            capabilities: Vec::new(),
+            assertion: ProxyAssertionConfig::default(),
+            decision: PepDecisionConfig::default(),
+            auth: PepRegistrationAuthConfig::default(),
+        }
+    }
+    let mut config = minimal_config();
+    config.realms[0].pep_registrations.registrations = vec![registration()];
+    config.validate().expect("defaults are valid");
+    // Zero clock skew stays allowed: it means strict, no future tolerance.
+    config.realms[0].pep_registrations.registrations[0]
+        .auth
+        .clock_skew_seconds = 0;
+    config
+        .validate()
+        .expect("zero clock skew is strict, not an error");
+
+    let mut config = minimal_config();
+    config.realms[0].pep_registrations.registrations = vec![registration()];
+    config.realms[0].pep_registrations.registrations[0]
+        .auth
+        .token_max_age_seconds = 0;
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message().contains("auth.token_max_age_seconds"),
+        "{}",
+        err.message()
+    );
+
+    let mut config = minimal_config();
+    config.realms[0].pep_registrations.registrations = vec![registration()];
+    config.realms[0].pep_registrations.registrations[0]
+        .assertion
+        .ttl_seconds = 0;
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message().contains("assertion ttl_seconds"),
+        "{}",
+        err.message()
+    );
+
+    // Above any former ceiling is operator policy, not a product limit.
+    let mut config = minimal_config();
+    config.realms[0].pep_registrations.registrations = vec![registration()];
+    config.realms[0].pep_registrations.registrations[0]
+        .assertion
+        .ttl_seconds = 301;
+    config
+        .validate()
+        .expect("ttl above the former ceiling is valid");
+}
+
+#[test]
+fn hsts_requires_a_positive_max_age_when_enabled() {
+    let mut config = minimal_config();
+    config.validate().expect("defaults are valid");
+    config.server.hsts.max_age_seconds = 0;
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message().contains("server.hsts.max_age_seconds"),
+        "{}",
+        err.message()
+    );
+    let mut config = minimal_config();
+    config.server.hsts.enabled = false;
+    config.server.hsts.max_age_seconds = 0;
+    config
+        .validate()
+        .expect("disabled HSTS emits nothing, so its bound is unused");
+}
+
+#[test]
+fn storage_cache_requires_bounds_when_enabled() {
+    let mut config = minimal_config();
+    config.validate().expect("disabled cache is valid");
+    config.storage.cache.kind = "redis".to_string();
+    config.storage.cache.endpoints = Vec::new();
+    let err = config.validate().unwrap_err();
+    assert!(err.message().contains("storage.cache"), "{}", err.message());
+    let mut config = minimal_config();
+    config.storage.cache.kind = "redis".to_string();
+    config.storage.cache.endpoints = vec!["redis://127.0.0.1:6379".to_string()];
+    config.storage.cache.ttl_seconds = 0;
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message().contains("storage.cache.ttl_seconds"),
+        "{}",
+        err.message()
+    );
+    let mut config = minimal_config();
+    config.storage.cache.kind = "redis".to_string();
+    config.storage.cache.endpoints = vec!["redis://127.0.0.1:6379".to_string()];
+    config
+        .validate()
+        .expect("enabled cache with endpoints and positive ttl is valid");
+    let mut config = minimal_config();
+    config.storage.cache.kind = "memcached".to_string();
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message().contains("unsupported storage.cache.kind"),
+        "{}",
+        err.message()
+    );
+}
+
+#[test]
+fn saml_decrypt_rate_limits_reject_zero_when_set() {
+    let mut config = minimal_config();
+    config.validate().expect("defaults are valid");
+    config.realms[0]
+        .protocols
+        .saml
+        .decrypt_rate_limit_max_attempts = Some(0);
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message().contains("decrypt_rate_limit_max_attempts"),
+        "{}",
+        err.message()
+    );
+    let mut config = minimal_config();
+    config.realms[0]
+        .protocols
+        .saml
+        .decrypt_rate_limit_window_seconds = Some(0);
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message().contains("decrypt_rate_limit_window_seconds"),
+        "{}",
+        err.message()
+    );
+}
+
+#[test]
+fn vc_max_credential_lifetime_must_be_positive() {
+    let mut config = minimal_config();
+    config.validate().expect("defaults are valid");
+    config.realms[0]
+        .protocols
+        .vc
+        .max_credential_lifetime_seconds = 0;
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message().contains("max_credential_lifetime_seconds"),
+        "{}",
+        err.message()
+    );
+}
+
+#[test]
+fn ldap_connect_timeout_must_be_positive_when_set() {
+    let mut config = minimal_config();
+    config.realms[0].protocols.directory.providers = vec![DirectoryProviderConfig {
+        webhook: None,
+        id: "ldap-main".to_string(),
+        provider_type: "ldap".to_string(),
+        enabled: true,
+        connection: DirectoryConnectionConfig {
+            url: "ldaps://dir.example.com".to_string(),
+            ..DirectoryConnectionConfig::default()
+        },
+        sync: DirectorySyncConfig::default(),
+        attribute_mapping: DirectoryAttributeMapping::default(),
+    }];
+    config.validate().expect("default connect timeout is valid");
+    config.realms[0].protocols.directory.providers[0]
+        .connection
+        .connect_timeout_seconds = Some(0);
+    let err = config.validate().unwrap_err();
+    assert!(
+        err.message().contains("connect_timeout_seconds"),
+        "{}",
+        err.message()
+    );
+    config.realms[0].protocols.directory.providers[0]
+        .connection
+        .connect_timeout_seconds = None;
+    config
+        .validate()
+        .expect("unset connect timeout falls back to the default");
+}

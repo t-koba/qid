@@ -33,8 +33,8 @@ impl<R: Repository> SessionCacheInvalidator for SharedState<R> {
 pub struct SessionManager<R: SessionRepository + ?Sized> {
     repo: Arc<R>,
     cache: Option<Arc<dyn SessionCacheInvalidator>>,
-    idle_timeout_seconds: u64,
-    absolute_timeout_seconds: u64,
+    idle_timeout_minutes: u64,
+    absolute_timeout_hours: u64,
 }
 
 impl<R: SessionRepository + ?Sized> SessionManager<R> {
@@ -66,9 +66,27 @@ impl<R: SessionRepository + ?Sized> SessionManager<R> {
         Self {
             repo,
             cache: None,
-            idle_timeout_seconds: idle_timeout_minutes * 60,
-            absolute_timeout_seconds: absolute_timeout_hours * 60 * 60,
+            idle_timeout_minutes,
+            absolute_timeout_hours,
         }
+    }
+
+    fn expiry_bounds(&self, now: u64) -> QidResult<(u64, u64)> {
+        let idle = self
+            .idle_timeout_minutes
+            .checked_mul(60)
+            .and_then(|seconds| now.checked_add(seconds))
+            .ok_or_else(|| qid_core::error::QidError::Internal {
+                message: "browser session idle expiry is not representable".to_string(),
+            })?;
+        let absolute = self
+            .absolute_timeout_hours
+            .checked_mul(3600)
+            .and_then(|seconds| now.checked_add(seconds))
+            .ok_or_else(|| qid_core::error::QidError::Internal {
+                message: "browser session absolute expiry is not representable".to_string(),
+            })?;
+        Ok((idle, absolute))
     }
 
     pub async fn create(
@@ -79,6 +97,7 @@ impl<R: SessionRepository + ?Sized> SessionManager<R> {
         amr: &[String],
     ) -> QidResult<Session> {
         let now = qid_core::util::now_seconds();
+        let (idle_expires_at, absolute_expires_at) = self.expiry_bounds(now)?;
         let session = Session {
             id: generate_session_id(),
             realm_id: realm_id.to_string(),
@@ -86,8 +105,8 @@ impl<R: SessionRepository + ?Sized> SessionManager<R> {
             auth_time: now,
             acr: Some(acr.to_string()),
             amr: amr.to_vec(),
-            idle_expires_at: now + self.idle_timeout_seconds,
-            absolute_expires_at: now + self.absolute_timeout_seconds,
+            idle_expires_at,
+            absolute_expires_at,
             revoked: false,
             created_at: now,
             cnf: None,

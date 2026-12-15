@@ -208,7 +208,12 @@ impl<R: Repository> Authenticator<R> {
     ) -> QidResult<()> {
         user.failed_login_attempts += 1;
         if user.failed_login_attempts >= self.policy.max_failed_attempts {
-            user.locked_until = Some(now + self.policy.lockout_duration_seconds);
+            user.locked_until = Some(
+                now.checked_add(self.policy.lockout_duration_seconds)
+                    .ok_or_else(|| QidError::Internal {
+                        message: "password lockout expiry is not representable".to_string(),
+                    })?,
+            );
         }
         self.failure_budget.record_failure(
             realm_id.as_str(),

@@ -474,6 +474,7 @@ impl ServerConfig {
             message: format!("server.public_base_url must be a valid URL: {e}"),
         })?;
         self.cors.validate()?;
+        self.hsts.validate()?;
         self.http_message_signatures.validate()?;
         self.paths.validate(&self.public_base_url)?;
         self.quic.validate()?;
@@ -513,6 +514,22 @@ impl Default for HstsConfig {
 
 fn default_hsts_max_age_seconds() -> u64 {
     31_536_000
+}
+
+impl HstsConfig {
+    pub(crate) fn validate(&self) -> QidResult<()> {
+        // Disabled HSTS emits nothing, so its bound is unused; an enabled
+        // policy with `max-age=0` would delete the deployment's HSTS
+        // instead of stating it, so it is a configuration error.
+        if self.enabled && self.max_age_seconds == 0 {
+            return Err(QidError::Config {
+                message:
+                    "server.hsts.max_age_seconds must be greater than zero when HSTS is enabled"
+                        .to_string(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Derive the effective HSTS policy from the deployment public scheme.

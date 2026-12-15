@@ -66,7 +66,8 @@ async fn issue<R: Repository>(
         acr: session.acr.clone(),
         amr: session.amr.clone(),
         elevation_expires_at: now
-            .saturating_add(security.max_elevation_seconds)
+            .checked_add(security.max_elevation_seconds)
+            .ok_or_else(invalid)?
             .min(session.idle_expires_at)
             .min(session.absolute_expires_at),
         created_at: now,

@@ -449,7 +449,7 @@ pub fn validate_saml_bearer_assertion(
         });
     }
     if let Some(not_before) = epoch(conditions_node, "NotBefore")?
-        && not_before > now_epoch + clock_skew_seconds
+        && not_before > now_epoch.saturating_add(clock_skew_seconds)
     {
         return Err(QidError::BadRequest {
             message: "SAML bearer Assertion is not yet valid".into(),

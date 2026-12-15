@@ -806,6 +806,17 @@ fn validate_directory_providers(config: &QidConfig) -> QidResult<()> {
                     ),
                 });
             }
+            if connection
+                .connect_timeout_seconds
+                .is_some_and(|seconds| seconds == 0)
+            {
+                return Err(QidError::Config {
+                    message: format!(
+                        "provider {} of realm {} connection.connect_timeout_seconds must be positive",
+                        provider.id, realm.id
+                    ),
+                });
+            }
             let dn = connection.bind_dn.as_deref();
             let password = connection.bind_password.as_deref();
             bind_credentials(dn, password).map_err(|error| QidError::Config {
@@ -1992,6 +2003,32 @@ impl RealmConfig {
                 });
             }
         }
+        if self
+            .protocols
+            .saml
+            .decrypt_rate_limit_max_attempts
+            .is_some_and(|max| max == 0)
+        {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {} protocols.saml.decrypt_rate_limit_max_attempts must be positive",
+                    self.id
+                ),
+            });
+        }
+        if self
+            .protocols
+            .saml
+            .decrypt_rate_limit_window_seconds
+            .is_some_and(|window| window == 0)
+        {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {} protocols.saml.decrypt_rate_limit_window_seconds must be positive",
+                    self.id
+                ),
+            });
+        }
         if self.protocols.saml.enabled
             && self
                 .protocols
@@ -2246,14 +2283,10 @@ impl RealmConfig {
                     ),
                 });
             }
-            if registration.assertion.ttl_seconds > 300 {
-                return Err(QidError::Config {
-                    message: format!(
-                        "realm {} PEP registration {} assertion ttl_seconds must not exceed 300 (got {})",
-                        self.id, registration.name, registration.assertion.ttl_seconds
-                    ),
-                });
-            }
+            registration
+                .assertion
+                .validate(&self.id, &registration.name)?;
+            registration.auth.validate(&self.id, &registration.name)?;
             if !matches!(registration.auth.active_method, PepAuthMethod::BearerJwt) {
                 return Err(QidError::Config {
                     message: format!(
@@ -2315,6 +2348,14 @@ impl RealmConfig {
             return Err(QidError::Config {
                 message: format!(
                     "realm {} must enable at least one authentication method (passkeys or password)",
+                    self.id
+                ),
+            });
+        }
+        if self.protocols.vc.max_credential_lifetime_seconds == 0 {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {} protocols.vc.max_credential_lifetime_seconds must be positive",
                     self.id
                 ),
             });

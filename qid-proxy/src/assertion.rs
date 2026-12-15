@@ -215,7 +215,9 @@ async fn do_issue_assertion_with_device_repo<R: Repository, D: DeviceRepository>
         })?;
 
     let ttl = edge_config.assertion.ttl_seconds;
-    let exp = now + ttl;
+    let exp = now.checked_add(ttl).ok_or_else(|| QidError::Internal {
+        message: "PEP assertion expiry is not representable".to_string(),
+    })?;
     let audience = assertion_audience(edge_config, edge_name)?;
     let subject_context =
         assertion_subject_context(state.repo.as_ref(), realm_id, &user, now).await?;

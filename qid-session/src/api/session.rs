@@ -25,8 +25,16 @@ pub async fn session_refresh<R: Repository>(
         Err(response) => return response,
     };
 
-    let new_idle =
-        qid_core::util::now_seconds() + realm_config.browser_session.idle_timeout_minutes * 60;
+    let Some(new_idle) = realm_config
+        .browser_session
+        .idle_timeout_minutes
+        .checked_mul(60)
+        .and_then(|seconds| qid_core::util::now_seconds().checked_add(seconds))
+    else {
+        return qid_http::error_response(QidError::Internal {
+            message: "browser session idle expiry is not representable".to_string(),
+        });
+    };
     match state
         .repo
         .update_session_idle_expiry(&session_id, new_idle, Some(realm.as_str()))

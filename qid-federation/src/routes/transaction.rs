@@ -117,6 +117,9 @@ pub(crate) async fn start<R: Repository>(
     let verifier = util::sha256_base64url(secret.as_bytes());
     let jti = ulid::Ulid::new().to_string();
     let now = util::now_seconds();
+    let Some(expires_at) = now.checked_add(ttl) else {
+        return internal_error("transaction proof expiry is not representable");
+    };
 
     let mut extra = HashMap::new();
     extra.insert(REALM_CLAIM.to_string(), serde_json::json!(realm));
@@ -143,7 +146,7 @@ pub(crate) async fn start<R: Repository>(
         iss: Some(realm_config.issuer.clone()),
         sub: None,
         aud: Some(Audience::single(AUDIENCE)),
-        exp: Some(now.saturating_add(ttl) as usize),
+        exp: Some(expires_at as usize),
         nbf: Some(now as usize),
         iat: Some(now as usize),
         jti: Some(jti.clone()),

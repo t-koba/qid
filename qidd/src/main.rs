@@ -781,6 +781,8 @@ async fn start_network_aaa_listeners(
                     tacacs_max_priv_lvl,
                     tacacs_single_connect_idle_timeout,
                     tacacs_password_policy,
+                    Arc::new(tacacs::StdoutTacacsAccountingSink::stdout())
+                        as Arc<dyn tacacs::TacacsAccountingSink>,
                     rx,
                 )
                 .await;

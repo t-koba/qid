@@ -17,7 +17,8 @@
 //!
 //! Served subset: PAP and ASCII authentication against realm users,
 //! authorization as above with `priv-lvl` clamped to the configured ceiling,
-//! and accounting logged before a success reply. Unencrypted-flag packets are
+//! and accounting accepted by the accounting sink before a success reply.
+//! Unencrypted-flag packets are
 //! dropped and unknown packet types close the connection.
 
 use std::collections::{BTreeMap, HashMap};
@@ -27,13 +28,14 @@ use std::time::Duration;
 use qid_core::state::PasswordCredentials;
 use qid_core::tenant::RealmId;
 use qid_core::throttle::FailureBudget;
+use qid_core::{QidError, QidResult};
 use qid_network::{
-    TacacsAccountingReply, TacacsAuthenticationReply, TacacsAuthorizationReply,
-    TacacsAuthorizationRequest, TacacsHeader, TacacsType, encode_tacacs_accounting_reply,
-    encode_tacacs_authentication_reply, encode_tacacs_authorization_reply, encode_tacacs_header,
-    parse_tacacs_accounting_request, parse_tacacs_authentication_continue,
-    parse_tacacs_authentication_start, parse_tacacs_authorization_request, tacacs_deobfuscate_body,
-    tacacs_obfuscate_body,
+    TacacsAccountingReply, TacacsAccountingRequest, TacacsAuthenticationReply,
+    TacacsAuthorizationReply, TacacsAuthorizationRequest, TacacsHeader, TacacsType,
+    encode_tacacs_accounting_reply, encode_tacacs_authentication_reply,
+    encode_tacacs_authorization_reply, encode_tacacs_header, parse_tacacs_accounting_request,
+    parse_tacacs_authentication_continue, parse_tacacs_authentication_start,
+    parse_tacacs_authorization_request, tacacs_deobfuscate_body, tacacs_obfuscate_body,
 };
 use qid_session::auth::{Authenticator, PasswordPolicy};
 use qid_storage::AnyRepository;
@@ -43,6 +45,72 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 const REPLY_VERSION: u8 = 0xc1;
+
+/// Accepted accounting sink: a validated record is accepted by the sink
+/// before any success reply is sent. Sink failure answers ERROR.
+pub trait TacacsAccountingSink: Send + Sync {
+    fn record(&self, realm: &str, request: &TacacsAccountingRequest) -> QidResult<()>;
+}
+
+/// Production sink that synchronously writes one JSON line per record plus
+/// `'\\n'` to the configured writer and flushes. The JSON object carries
+/// `realm`, `user`, `arguments`, `flags`, `authen_method`, `priv_lvl`,
+/// `authen_type`, `authen_service`, `port` and `remote_address`. Output is
+/// independent of tracing/`RUST_LOG` filtering; no records are persisted
+/// beyond the stdout line and the operator owns stdout durability/filtering.
+#[derive(Clone)]
+pub struct StdoutTacacsAccountingSink {
+    writer: Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>>,
+}
+
+impl StdoutTacacsAccountingSink {
+    /// Production constructor: writes to the process stdout lock.
+    pub fn stdout() -> Self {
+        Self {
+            writer: Arc::new(std::sync::Mutex::new(Box::new(std::io::stdout()))),
+        }
+    }
+
+    /// Test injection: share an arbitrary writer behind `Arc<Mutex<...>>`.
+    #[cfg(test)]
+    pub fn with_writer(writer: Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>>) -> Self {
+        Self { writer }
+    }
+}
+
+impl TacacsAccountingSink for StdoutTacacsAccountingSink {
+    fn record(&self, realm: &str, request: &TacacsAccountingRequest) -> QidResult<()> {
+        let payload = serde_json::json!({
+            "realm": realm,
+            "user": request.user,
+            "arguments": request.arguments,
+            "flags": request.flags,
+            "authen_method": request.authentication_method,
+            "priv_lvl": request.privilege_level,
+            "authen_type": request.authentication_type,
+            "authen_service": request.authentication_service,
+            "port": request.port,
+            "remote_address": request.remote_address,
+        });
+        let mut line = serde_json::to_string(&payload).map_err(|error| QidError::Internal {
+            message: format!("TACACS+ accounting sink serialization failed: {error}"),
+        })?;
+        line.push('\n');
+        let mut writer = self.writer.lock().map_err(|_| QidError::Internal {
+            message: "TACACS+ accounting sink writer is poisoned".to_string(),
+        })?;
+        use std::io::Write as _;
+        writer
+            .write_all(line.as_bytes())
+            .map_err(|error| QidError::Internal {
+                message: format!("TACACS+ accounting sink write failed: {error}"),
+            })?;
+        writer.flush().map_err(|error| QidError::Internal {
+            message: format!("TACACS+ accounting sink flush failed: {error}"),
+        })?;
+        Ok(())
+    }
+}
 
 enum Pending {
     AwaitingUser,
@@ -64,6 +132,7 @@ pub async fn serve_tacacs(
     max_priv_lvl: u8,
     single_connect_idle_timeout: Duration,
     password_policy: PasswordPolicy,
+    accounting_sink: Arc<dyn TacacsAccountingSink>,
     mut shutdown: oneshot::Receiver<()>,
 ) {
     let secret: Arc<[u8]> = Arc::from(secret);
@@ -83,6 +152,7 @@ pub async fn serve_tacacs(
                 let repo = Arc::clone(&repo);
                 let password_contexts = password_contexts.clone();
                 let failure_budget = Arc::clone(&failure_budget);
+                let accounting_sink = Arc::clone(&accounting_sink);
                 tokio::spawn(async move {
                     handle_connection(
                         socket,
@@ -94,6 +164,7 @@ pub async fn serve_tacacs(
                         single_connect_idle_timeout,
                         password_policy,
                         &failure_budget,
+                        &accounting_sink,
                     )
                     .await;
                 });
@@ -113,6 +184,7 @@ async fn handle_connection(
     single_connect_idle_timeout: Duration,
     password_policy: PasswordPolicy,
     failure_budget: &Arc<FailureBudget>,
+    accounting_sink: &Arc<dyn TacacsAccountingSink>,
 ) {
     let (mut reader, mut writer) = socket.into_split();
     let mut pending: HashMap<u32, Pending> = HashMap::new();
@@ -257,14 +329,12 @@ async fn handle_connection(
                     Ok(request) => request,
                     Err(_) => return,
                 };
-                tracing::info!(
-                    realm = %realm_id,
-                    user = %request.user,
-                    arguments = ?request.arguments,
-                    "TACACS+ accounting request"
-                );
+                let status = match accounting_sink.record(realm_id, &request) {
+                    Ok(()) => qid_network::tacacs::ACCT_STATUS_SUCCESS,
+                    Err(_) => qid_network::tacacs::ACCT_STATUS_ERROR,
+                };
                 let clear_body = match encode_tacacs_accounting_reply(&TacacsAccountingReply {
-                    status: qid_network::tacacs::ACCT_STATUS_SUCCESS,
+                    status,
                     server_msg: String::new(),
                     data: Vec::new(),
                 }) {
@@ -684,17 +754,60 @@ mod tests {
         start_tacacs_with_max(repo, 15).await
     }
 
+    /// Accepting sink that captures every accepted record for assertions.
+    #[derive(Default)]
+    struct CapturingTacacsSink {
+        records: std::sync::Mutex<Vec<(String, TacacsAccountingRequest)>>,
+    }
+
+    impl TacacsAccountingSink for CapturingTacacsSink {
+        fn record(
+            &self,
+            realm: &str,
+            request: &TacacsAccountingRequest,
+        ) -> qid_core::QidResult<()> {
+            match self.records.lock() {
+                Ok(mut records) => {
+                    records.push((realm.to_string(), request.clone()));
+                    Ok(())
+                }
+                Err(_) => Err(qid_core::QidError::Internal {
+                    message: "capturing TACACS+ sink is poisoned".to_string(),
+                }),
+            }
+        }
+    }
+
+    struct FailingTacacsSink;
+
+    impl TacacsAccountingSink for FailingTacacsSink {
+        fn record(
+            &self,
+            _realm: &str,
+            _request: &TacacsAccountingRequest,
+        ) -> qid_core::QidResult<()> {
+            Err(qid_core::QidError::Internal {
+                message: "injected TACACS+ sink failure".to_string(),
+            })
+        }
+    }
+
+    fn accepting_sink() -> Arc<dyn TacacsAccountingSink> {
+        Arc::new(CapturingTacacsSink::default())
+    }
+
     async fn start_tacacs_with_max(
         repo: Arc<AnyRepository>,
         max_priv_lvl: u8,
     ) -> (std::net::SocketAddr, oneshot::Sender<()>) {
-        start_tacacs_with_policy(repo, max_priv_lvl, test_password_policy()).await
+        start_tacacs_with_policy(repo, max_priv_lvl, test_password_policy(), accepting_sink()).await
     }
 
     async fn start_tacacs_with_policy(
         repo: Arc<AnyRepository>,
         max_priv_lvl: u8,
         policy: PasswordPolicy,
+        sink: Arc<dyn TacacsAccountingSink>,
     ) -> (std::net::SocketAddr, oneshot::Sender<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -708,6 +821,7 @@ mod tests {
             max_priv_lvl,
             Duration::from_secs(300),
             policy,
+            sink,
             rx,
         ));
         (addr, tx)
@@ -1326,7 +1440,8 @@ mod tests {
     async fn repeated_failures_lock_the_account() {
         let repo = test_repo_with_user("lock-count", "alice", "alice-pass").await;
         let policy = test_password_policy();
-        let (addr, _shutdown) = start_tacacs_with_policy(repo.clone(), 15, policy).await;
+        let (addr, _shutdown) =
+            start_tacacs_with_policy(repo.clone(), 15, policy, accepting_sink()).await;
         let mut stream = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
             .await
             .unwrap()
@@ -1383,6 +1498,183 @@ mod tests {
         let (_reply_header, clear) = roundtrip(&mut stream, &header, body).await;
         let reply = parse_tacacs_accounting_reply(&clear).unwrap();
         assert_eq!(reply.status, qid_network::tacacs::ACCT_STATUS_SUCCESS);
+    }
+
+    /// Shared accounting request body for the sink-behavior tests below.
+    /// Returns the encoded body without `unwrap`/`expect` so the new tests
+    /// stay within the workspace clippy gates.
+    fn accounting_test_body(user: &str, arguments: Vec<String>) -> Vec<u8> {
+        match encode_tacacs_accounting_request(&TacacsAccountingRequest {
+            flags: qid_network::tacacs::ACCT_FLAG_START,
+            authentication_method: qid_network::tacacs::AUTHOR_METH_TACACSPLUS,
+            privilege_level: 1,
+            authentication_type: qid_network::tacacs::AUTHEN_TYPE_PAP,
+            authentication_service: qid_network::tacacs::AUTHEN_SVC_LOGIN,
+            user: user.to_string(),
+            port: String::new(),
+            remote_address: String::new(),
+            arguments,
+        }) {
+            Ok(body) => body,
+            Err(error) => panic!("accounting test body must encode: {error:?}"),
+        }
+    }
+
+    fn accounting_test_header() -> TacacsHeader {
+        TacacsHeader {
+            version: 0xc1,
+            tacacs_type: TacacsType::Accounting,
+            sequence_number: 1,
+            flags: 0,
+            session_id: 0x9999_aaab,
+            length: 0,
+        }
+    }
+
+    async fn accounting_test_stream(addr: std::net::SocketAddr) -> TcpStream {
+        match tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => panic!("accounting test stream must connect: {error:?}"),
+            Err(_) => panic!("accounting test stream must connect before timeout"),
+        }
+    }
+
+    fn accounting_test_reply_status(clear: &[u8]) -> u8 {
+        match parse_tacacs_accounting_reply(clear) {
+            Ok(reply) => reply.status,
+            Err(error) => panic!("accounting test reply must parse: {error:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn accounting_sink_capture_replies_success() {
+        let repo = test_repo_with_user("acct-sink-ok", "erin", "erin-pass").await;
+        let sink = Arc::new(CapturingTacacsSink::default());
+        let (addr, _shutdown) = start_tacacs_with_policy(
+            repo,
+            15,
+            test_password_policy(),
+            Arc::clone(&sink) as Arc<dyn TacacsAccountingSink>,
+        )
+        .await;
+        let mut stream = accounting_test_stream(addr).await;
+        let body = accounting_test_body("erin", vec!["task-id=1".to_string()]);
+        let (_reply_header, clear) = roundtrip(&mut stream, &accounting_test_header(), body).await;
+        assert_eq!(
+            accounting_test_reply_status(&clear),
+            qid_network::tacacs::ACCT_STATUS_SUCCESS
+        );
+        let records = match sink.records.lock() {
+            Ok(records) => records,
+            Err(_) => panic!("captured TACACS+ records must be readable"),
+        };
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0, "corp");
+        assert_eq!(records[0].1.user, "erin");
+        assert_eq!(records[0].1.arguments, vec!["task-id=1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn accounting_sink_failure_replies_error() {
+        let repo = test_repo_with_user("acct-sink-err", "erin", "erin-pass").await;
+        let sink: Arc<dyn TacacsAccountingSink> = Arc::new(FailingTacacsSink);
+        let (addr, _shutdown) =
+            start_tacacs_with_policy(repo, 15, test_password_policy(), sink).await;
+        let mut stream = accounting_test_stream(addr).await;
+        let body = accounting_test_body("erin", vec!["task-id=1".to_string()]);
+        let (_reply_header, clear) = roundtrip(&mut stream, &accounting_test_header(), body).await;
+        assert_eq!(
+            accounting_test_reply_status(&clear),
+            qid_network::tacacs::ACCT_STATUS_ERROR
+        );
+    }
+
+    #[tokio::test]
+    async fn stdout_sink_writes_one_flushed_json_line() {
+        struct SharedVec(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for SharedVec {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                match self.0.lock() {
+                    Ok(mut out) => {
+                        out.extend_from_slice(bytes);
+                        Ok(bytes.len())
+                    }
+                    Err(_) => Err(std::io::Error::other("shared vec is poisoned")),
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let out = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let writer: Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>> =
+            Arc::new(std::sync::Mutex::new(Box::new(SharedVec(Arc::clone(&out)))));
+        let sink = StdoutTacacsAccountingSink::with_writer(writer);
+        let request = TacacsAccountingRequest {
+            flags: qid_network::tacacs::ACCT_FLAG_START,
+            authentication_method: qid_network::tacacs::AUTHOR_METH_TACACSPLUS,
+            privilege_level: 1,
+            authentication_type: qid_network::tacacs::AUTHEN_TYPE_PAP,
+            authentication_service: qid_network::tacacs::AUTHEN_SVC_LOGIN,
+            user: "erin".to_string(),
+            port: "tty0".to_string(),
+            remote_address: "10.0.0.1".to_string(),
+            arguments: vec!["task-id=1".to_string()],
+        };
+        match sink.record("corp", &request) {
+            Ok(()) => {}
+            Err(error) => panic!("stdout sink must accept the record: {error:?}"),
+        }
+        drop(sink);
+        let bytes = match out.lock() {
+            Ok(out) => out.clone(),
+            Err(_) => panic!("shared vec must be readable"),
+        };
+        assert_eq!(bytes.iter().filter(|b| **b == b'\n').count(), 1);
+        let line = match std::str::from_utf8(&bytes) {
+            Ok(line) => line.trim_end_matches('\n'),
+            Err(_) => panic!("sink line must be UTF-8"),
+        };
+        let value: serde_json::Value = match serde_json::from_str(line) {
+            Ok(value) => value,
+            Err(error) => panic!("sink line must be JSON: {error:?}"),
+        };
+        assert_eq!(value["realm"], serde_json::json!("corp"));
+        assert_eq!(value["user"], serde_json::json!("erin"));
+        assert_eq!(value["arguments"], serde_json::json!(["task-id=1"]));
+        assert_eq!(
+            value["flags"],
+            serde_json::json!(qid_network::tacacs::ACCT_FLAG_START)
+        );
+        assert_eq!(
+            value["authen_method"],
+            serde_json::json!(qid_network::tacacs::AUTHOR_METH_TACACSPLUS)
+        );
+        assert_eq!(value["priv_lvl"], serde_json::json!(1));
+        assert_eq!(
+            value["authen_type"],
+            serde_json::json!(qid_network::tacacs::AUTHEN_TYPE_PAP)
+        );
+        assert_eq!(
+            value["authen_service"],
+            serde_json::json!(qid_network::tacacs::AUTHEN_SVC_LOGIN)
+        );
+        assert_eq!(value["port"], serde_json::json!("tty0"));
+        assert_eq!(value["remote_address"], serde_json::json!("10.0.0.1"));
+        // A failing writer surfaces an error instead of silently dropping.
+        struct FailingWriter;
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("injected write failure"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let failing: Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>> =
+            Arc::new(std::sync::Mutex::new(Box::new(FailingWriter)));
+        let failing_sink = StdoutTacacsAccountingSink::with_writer(failing);
+        assert!(failing_sink.record("corp", &request).is_err());
     }
 
     #[tokio::test]

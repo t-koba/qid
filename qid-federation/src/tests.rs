@@ -2924,7 +2924,7 @@ fn signed_policy_overlays_subject_then_intersects_subsets_and_preserves_empty_ar
 }
 
 #[test]
-fn signed_policy_nearest_default_wins_and_essential_is_checked_last() {
+fn signed_policy_defaults_merge_only_when_equal_and_essential_is_checked_last() {
     let mut chain = full_chain();
     chain[3].metadata_policy = rp_policy(serde_json::json!({"scope":{"value":"ignored"}}));
     chain[1].metadata_policy = rp_policy(serde_json::json!({"scope":{"essential":false}}));
@@ -2943,11 +2943,69 @@ fn signed_policy_nearest_default_wins_and_essential_is_checked_last() {
     chain[2].metadata_policy =
         rp_policy(serde_json::json!({"scope":{"essential":true,"default":"openid"}}));
     chain[1].metadata_policy = rp_policy(serde_json::json!({
-        "scope":{"default":"profile"},"grant_types":{"subset_of":[],"essential":true}
+        "scope":{"default":"openid"},"grant_types":{"subset_of":[],"essential":true}
     }));
     let rp = validate_policy_chain(chain).unwrap();
-    assert_eq!(rp.scope.as_deref(), Some("profile"));
+    assert_eq!(rp.scope.as_deref(), Some("openid"));
     assert!(rp.grant_types.unwrap().is_empty());
+}
+
+#[test]
+fn signed_policy_conflicting_defaults_are_rejected() {
+    let mut chain = full_chain();
+    chain[0]
+        .metadata
+        .as_mut()
+        .unwrap()
+        .openid_relying_party
+        .as_mut()
+        .unwrap()
+        .grant_types = None;
+    chain[2].metadata_policy =
+        rp_policy(serde_json::json!({"grant_types":{"default":["authorization_code"]}}));
+    chain[1].metadata_policy =
+        rp_policy(serde_json::json!({"grant_types":{"default":["client_credentials"]}}));
+    let err = validate_policy_chain(chain.clone()).unwrap_err();
+    assert_eq!(federation_error_code(&err), "metadata_policy_invalid");
+    chain[1].metadata_policy =
+        rp_policy(serde_json::json!({"grant_types":{"default":["authorization_code"]}}));
+    let rp = validate_policy_chain(chain).unwrap();
+    assert_eq!(rp.grant_types.unwrap(), ["authorization_code"]);
+}
+
+#[test]
+fn signed_policy_value_must_be_within_subset_of() {
+    let mut chain = full_chain();
+    chain[1].metadata_policy = rp_policy(
+        serde_json::json!({"grant_types":{"value":["authorization_code"],"subset_of":["client_credentials"]}}),
+    );
+    let err = validate_policy_chain(chain.clone()).unwrap_err();
+    assert_eq!(federation_error_code(&err), "metadata_policy_invalid");
+    let mut chain = full_chain();
+    chain[2].metadata_policy =
+        rp_policy(serde_json::json!({"grant_types":{"value":["authorization_code"]}}));
+    chain[1].metadata_policy =
+        rp_policy(serde_json::json!({"grant_types":{"subset_of":["client_credentials"]}}));
+    let err = validate_policy_chain(chain.clone()).unwrap_err();
+    assert_eq!(federation_error_code(&err), "metadata_policy_invalid");
+    let mut chain = full_chain();
+    chain[2].metadata_policy =
+        rp_policy(serde_json::json!({"grant_types":{"subset_of":["client_credentials"]}}));
+    chain[1].metadata_policy =
+        rp_policy(serde_json::json!({"grant_types":{"value":["authorization_code"]}}));
+    let err = validate_policy_chain(chain).unwrap_err();
+    assert_eq!(federation_error_code(&err), "metadata_policy_invalid");
+    let mut chain = full_chain();
+    chain[1].metadata_policy = rp_policy(
+        serde_json::json!({"grant_types":{"value":["authorization_code"],"subset_of":["authorization_code","client_credentials"]}}),
+    );
+    let rp = validate_policy_chain(chain.clone()).unwrap();
+    assert_eq!(rp.grant_types.unwrap(), ["authorization_code"]);
+    let mut chain = full_chain();
+    chain[1].metadata_policy =
+        rp_policy(serde_json::json!({"scope":{"value":"openid email","subset_of":["openid"]}}));
+    let err = validate_policy_chain(chain).unwrap_err();
+    assert_eq!(federation_error_code(&err), "metadata_policy_invalid");
 }
 
 #[test]

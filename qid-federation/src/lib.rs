@@ -1082,6 +1082,9 @@ impl<'a> ParameterPolicy<'a> {
                     }
                     self.value = Some(operand);
                 } else if valid {
+                    if self.default.is_some_and(|previous| previous != operand) {
+                        return Err(invalid_policy());
+                    }
                     self.default = Some(operand);
                 } else {
                     return Err(invalid_policy());
@@ -1112,6 +1115,26 @@ impl<'a> ParameterPolicy<'a> {
         parameters: &mut serde_json::Map<String, Value>,
         claim: &str,
     ) -> Result<(), QidError> {
+        if let (Some(value), Some(allowed)) = (self.value, &self.subset)
+            && !value.is_null()
+        {
+            let compatible = match value {
+                Value::String(scope) if claim == "scope" => scope
+                    .split(' ')
+                    .filter(|item| !item.is_empty())
+                    .all(|item| allowed.contains(item)),
+                Value::Array(items) => items
+                    .iter()
+                    .map(|item| item.as_str().ok_or_else(invalid_policy))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .all(|item| allowed.contains(item)),
+                _ => return Err(invalid_policy()),
+            };
+            if !compatible {
+                return Err(invalid_policy());
+            }
+        }
         match self.value {
             Some(Value::Null) if self.essential => return Err(invalid_policy()),
             Some(Value::Null) => {

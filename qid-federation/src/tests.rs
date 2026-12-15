@@ -3039,6 +3039,25 @@ fn signed_policy_one_of_intersects_provider_issuer_choices() {
 }
 
 #[test]
+fn signed_policy_rejects_one_of_on_omitted_arrays() {
+    let mut chain = full_chain();
+    let rp = chain[0]
+        .metadata
+        .as_mut()
+        .unwrap()
+        .openid_relying_party
+        .as_mut()
+        .unwrap();
+    rp.grant_types = None;
+    rp.redirect_uris = None;
+    for claim in ["grant_types", "redirect_uris"] {
+        chain[2].metadata_policy = rp_policy(serde_json::json!({(claim): {"one_of": ["a"]}}));
+        let err = validate_policy_chain(chain.clone()).unwrap_err();
+        assert_eq!(federation_error_code(&err), "metadata_policy_invalid");
+    }
+}
+
+#[test]
 fn signed_policy_rejects_one_of_on_scope_even_for_a_matching_string() {
     use serde_json::json;
     let mut chain = full_chain();

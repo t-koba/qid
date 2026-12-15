@@ -1088,14 +1088,17 @@ impl<'a> ParameterPolicy<'a> {
         operator: &str,
         operand: &'a Value,
     ) -> Result<(), QidError> {
-        let array = match (entity, claim) {
+        let json_array = match (entity, claim) {
             ("openid_relying_party", "redirect_uris" | "grant_types") => true,
             ("openid_relying_party", "scope") | ("openid_provider", "issuer" | "jwks_uri") => false,
             _ => return Err(invalid_policy()),
         };
+        // Federation §§6.1.3.1.8 and 6.1.3.1.4: scope is array-typed
+        // despite its string encoding, and one_of is scalar-only.
+        let array = json_array || claim == "scope";
         match operator {
             "value" | "default" => {
-                let valid = if array {
+                let valid = if json_array {
                     operand
                         .as_array()
                         .is_some_and(|items| items.iter().all(Value::is_string))
@@ -1118,7 +1121,7 @@ impl<'a> ParameterPolicy<'a> {
                     return Err(invalid_policy());
                 }
             }
-            "add" if array || claim == "scope" => {
+            "add" if array => {
                 let items = string_array(operand)?;
                 let add = self.add.get_or_insert_with(Vec::new);
                 // Preserve superior-first order; deduplicate with the leaf at application.
@@ -1128,7 +1131,7 @@ impl<'a> ParameterPolicy<'a> {
                     add.extend(items);
                 }
             }
-            "one_of" | "subset_of" if operator == "one_of" || array || claim == "scope" => {
+            "one_of" | "subset_of" if array == (operator == "subset_of") => {
                 let mut allowed: HashSet<_> = string_array(operand)?.into_iter().collect();
                 let target = if operator == "one_of" {
                     &mut self.one
@@ -1143,7 +1146,7 @@ impl<'a> ParameterPolicy<'a> {
                 }
                 *target = Some(allowed);
             }
-            "superset_of" if array || claim == "scope" => {
+            "superset_of" if array => {
                 self.superset
                     .get_or_insert_with(HashSet::new)
                     .extend(string_array(operand)?);
@@ -1159,9 +1162,7 @@ impl<'a> ParameterPolicy<'a> {
             return Err(invalid_policy());
         }
         if let Some(one) = &self.one {
-            // Federation §§6.1.3.1.8 and 6.1.3.1.4: scope is an array; one_of is scalar-only.
-            if claim == "scope"
-                || self.add.is_some()
+            if self.add.is_some()
                 || self.subset.is_some()
                 || self.superset.is_some()
                 || self

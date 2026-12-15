@@ -1565,6 +1565,7 @@ async fn logout_get_without_hint_requires_signed_confirmation() {
     );
 
     let mut token = String::new();
+    let mut last_page = String::new();
     for params in [
         "",
         "&post_logout_redirect_uri=bogus",
@@ -1594,6 +1595,7 @@ async fn logout_get_without_hint_requires_signed_confirmation() {
             .unwrap()
             .0
             .to_owned();
+        last_page = page.to_owned();
         assert!(!state.repo.get_session(sid).await.unwrap().unwrap().revoked);
         assert!(captured.lock().unwrap().is_empty());
     }
@@ -1602,7 +1604,24 @@ async fn logout_get_without_hint_requires_signed_confirmation() {
     assert_eq!(data.header.typ.as_deref(), Some(typ));
     let mut claims = data.claims;
     assert_eq!(claims.exp.unwrap(), claims.iat.unwrap() + 300);
-    assert_eq!(claims.extra["session_id"], sid);
+    let expected_hash = util::sha256_base64url(sid.as_bytes());
+    assert_eq!(claims.extra["session_id_hash"], expected_hash);
+    assert!(!claims.extra.contains_key("session_id"));
+    // The raw session credential must appear neither in the rendered page
+    // nor in the decoded token payload; only its hash is bound.
+    assert!(
+        !last_page.contains(sid),
+        "confirmation page must not leak the raw session id"
+    );
+    assert!(
+        !last_page.contains(&cookie),
+        "confirmation page must not leak the cookie value"
+    );
+    let payload = serde_json::to_string(&claims.extra).unwrap();
+    assert!(
+        !payload.contains(sid),
+        "confirmation token must not carry the raw session id"
+    );
     let other = "logout-get-other";
     create_browser_session(&state, other).await;
     let response = post_logout(
@@ -1625,7 +1644,10 @@ async fn logout_get_without_hint_requires_signed_confirmation() {
     assert!(captured.lock().unwrap().is_empty());
 
     let mut changed = claims.clone();
-    changed.extra.insert("session_id".into(), other.into());
+    changed.extra.insert(
+        "session_id_hash".into(),
+        util::sha256_base64url(other.as_bytes()).into(),
+    );
     let wrong_session = state.signer.sign_with_typ(&changed, typ).unwrap();
     let mut forged = token.clone();
     let start = forged.rfind('.').unwrap() + 1;

@@ -1170,7 +1170,16 @@ struct LogoutState {
 
 struct LogoutBinding {
     issuer: String,
-    session_id: Option<String>,
+    session_id_hash: Option<String>,
+}
+
+/// SHA-256 of the session id, base64url-encoded without padding.
+///
+/// The confirmation token binds to this hash so it never carries the raw
+/// session credential (the `HttpOnly` cookie value). Same encoding as the
+/// DPoP `jkt` thumbprint via [`util::sha256_base64url`].
+fn session_id_hash(id: &str) -> String {
+    util::sha256_base64url(id.as_bytes())
 }
 
 fn logout_confirmation<R: Repository>(
@@ -1179,7 +1188,7 @@ fn logout_confirmation<R: Repository>(
     client_id: &str,
     redirect: Option<&str>,
     round_trip: &LogoutState,
-    session_id: Option<&str>,
+    session_id_hash: Option<&str>,
 ) -> Response {
     let now = util::now_seconds() as usize;
     let claims = JwtClaims {
@@ -1194,7 +1203,7 @@ fn logout_confirmation<R: Repository>(
             ("client_id".into(), json!(client_id)),
             ("post_logout_redirect_uri".into(), json!(redirect)),
             ("state".into(), json!(round_trip.state)),
-            ("session_id".into(), json!(session_id)),
+            ("session_id_hash".into(), json!(session_id_hash)),
         ]),
     };
     let Ok(token) = state.signer.sign_with_typ(&claims, LOGOUT_CONFIRMATION_TYP) else {
@@ -1249,7 +1258,7 @@ fn confirmed_logout<R: Repository>(
             state: serde_json::from_value(extra.remove("state")?).ok()?,
             confirmation: Some(LogoutBinding {
                 issuer: claims.iss?,
-                session_id: serde_json::from_value(extra.remove("session_id")?).ok()?,
+                session_id_hash: serde_json::from_value(extra.remove("session_id_hash")?).ok()?,
             }),
         },
     ))
@@ -1453,6 +1462,7 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
     {
         session = session.filter(|s| s.is_active(util::now_seconds()));
         session_id = session.as_ref().map(|s| s.id.clone());
+        let current_hash = session_id.as_deref().map(session_id_hash);
         let Some(bound) = confirmation else {
             return logout_confirmation(
                 state,
@@ -1460,10 +1470,10 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
                 client_id,
                 form.post_logout_redirect_uri.as_deref(),
                 query,
-                session_id.as_deref(),
+                current_hash.as_deref(),
             );
         };
-        if bound.session_id != session_id {
+        if bound.session_id_hash != current_hash {
             return qid_http::error_response(bad_request("invalid logout confirmation"));
         }
     }

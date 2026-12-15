@@ -1,6 +1,9 @@
 use anyhow::{Context, ensure};
 use clap::{Parser, Subcommand};
-use qid_core::{config::QidConfig, util::now_seconds};
+use qid_core::{
+    config::{PushConfig, QidConfig},
+    util::now_seconds,
+};
 use qid_ops::{KeyPurpose, KeyRotationPlan, KeyRotationRequirement, KeyringInventoryRecord};
 use qid_storage::AnyRepository;
 use qid_worker::{
@@ -412,13 +415,12 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<serde_json::Value> {
                 PushRepository, TokenRepository,
             };
             let now = now_seconds();
-            let retention_seconds = config
-                .realms
-                .iter()
-                .map(|realm| realm.authentication.mfa.push.issuance_window_seconds)
-                .max()
-                .unwrap_or(86_400)
-                .max(86_400);
+            let retention_seconds = push_retention_seconds(
+                config
+                    .realms
+                    .iter()
+                    .map(|realm| &realm.authentication.mfa.push),
+            );
             let push_deleted = repo
                 .cleanup_expired_push_records(now, limit, retention_seconds)
                 .await?;
@@ -830,6 +832,17 @@ fn verify_worm_files(
         report.error.as_deref().unwrap_or("invalid archive")
     );
     Ok(serde_json::json!({"command": "audit_worm_verify", "report": report}))
+}
+
+fn push_retention_seconds<'a>(policies: impl Iterator<Item = &'a PushConfig>) -> u64 {
+    const DEFAULT_FLOOR: u64 = 86_400;
+    policies
+        .map(|push| {
+            push.issuance_window_seconds
+                .max(push.retention_seconds.unwrap_or(DEFAULT_FLOOR))
+        })
+        .max()
+        .unwrap_or(DEFAULT_FLOOR)
 }
 
 fn open_config(config_path: &Path) -> anyhow::Result<QidConfig> {

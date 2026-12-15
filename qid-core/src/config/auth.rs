@@ -993,6 +993,8 @@ pub struct PushConfig {
     /// Realm + user + purpose budget, shared by every device.
     pub max_issuances_per_window: u32,
     pub issuance_window_seconds: u64,
+    /// Independent quota-history floor for cleanup, in seconds.
+    pub retention_seconds: Option<u64>,
     pub resend_cooldown_seconds: u64,
     pub recent_reauth_seconds: u64,
     pub max_destination_bytes: usize,
@@ -1006,6 +1008,7 @@ impl Default for PushConfig {
             max_attempts: 5,
             max_issuances_per_window: 5,
             issuance_window_seconds: 3600,
+            retention_seconds: None,
             resend_cooldown_seconds: 30,
             recent_reauth_seconds: 300,
             max_destination_bytes: 1024,
@@ -1019,12 +1022,13 @@ impl PushConfig {
             || self.max_attempts == 0
             || self.max_issuances_per_window == 0
             || self.issuance_window_seconds == 0
+            || self.retention_seconds == Some(0)
             || self.resend_cooldown_seconds == 0
             || self.recent_reauth_seconds == 0
             || self.max_destination_bytes == 0
             || self.max_proof_bytes == 0
         {
-            return Err(QidError::Config { message: "authentication.mfa.push requires positive ttl_seconds, max_attempts, max_issuances_per_window, issuance_window_seconds, resend_cooldown_seconds, recent_reauth_seconds, max_destination_bytes and max_proof_bytes".into() });
+            return Err(QidError::Config { message: "authentication.mfa.push requires positive ttl_seconds, max_attempts, max_issuances_per_window, issuance_window_seconds, retention_seconds (if set), resend_cooldown_seconds, recent_reauth_seconds, max_destination_bytes and max_proof_bytes".into() });
         }
         if !ttl_expiry_representable(self.ttl_seconds) {
             return Err(QidError::Config {

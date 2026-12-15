@@ -5271,6 +5271,7 @@ fn vc_profile_requires_issuer_key_reference_without_capability_switches() {
 fn push_policy_is_disabled_positive_and_strict() {
     let defaults: AuthenticationConfig = serde_json::from_str("{}").unwrap();
     assert!(!defaults.mfa.push.enabled);
+    assert_eq!(defaults.mfa.push.retention_seconds, None);
     assert_eq!(defaults.mfa.push.resend_cooldown_seconds, 30);
     assert_eq!(defaults.mfa.push, PushConfig::default());
     let policy: PushConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
@@ -5291,6 +5292,7 @@ fn push_policy_is_disabled_positive_and_strict() {
         "max_attempts",
         "max_issuances_per_window",
         "issuance_window_seconds",
+        "retention_seconds",
         "resend_cooldown_seconds",
         "recent_reauth_seconds",
         "max_destination_bytes",

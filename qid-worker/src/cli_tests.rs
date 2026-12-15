@@ -5,6 +5,25 @@ use qid_core::{
 };
 use qid_storage::prelude::*;
 
+#[test]
+fn push_retention_resolves_each_realm_before_taking_the_maximum() {
+    let default = PushConfig::default();
+    let mut staged = PushConfig {
+        retention_seconds: Some(60),
+        ..Default::default()
+    };
+    assert_eq!(push_retention_seconds([&staged].into_iter()), 3600);
+    assert_eq!(
+        push_retention_seconds([&default, &staged].into_iter()),
+        86_400
+    );
+    staged.retention_seconds = Some(604_800);
+    assert_eq!(
+        push_retention_seconds([&staged, &default].into_iter()),
+        604_800
+    );
+}
+
 fn temp_dir(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("qid-worker-cli-{name}-{}", ulid::Ulid::new()))
 }

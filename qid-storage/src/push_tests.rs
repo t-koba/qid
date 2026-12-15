@@ -1891,42 +1891,34 @@ async fn sql_push_large_retention_contract() {
     db.cleanup().await;
 }
 
-// Changing-policy retention is caller-controlled: an expired login and
-// registration row older than one day but younger than seven days survives
-// cleanup with the raised seven-day retention and is deleted with the
-// one-day floor retention. The first cleanup proves the raised-window case
-// keeps quota history; the second proves the floor still reclaims it.
 async fn changing_policy_retention_contract(repo: &impl FixtureRepository) {
     seed(repo).await;
     let realm: RealmId = "realm".into();
     let now = 700_000u64;
-    // Both rows are expired at `now` and sit between the two cutoffs:
-    // 604800 retention keeps issued/expired at/after 95_200, while the 86400
-    // floor deletes everything before 613_600.
-    let reg = quota_registration("changing-reg", "owner", 200_000, 201_000);
-    assert!(repo.fixture_registration(&reg, 10, 604_800).await.unwrap());
+    let day = 86_400;
+    let week = 7 * day;
+    let issued = now - 2 * day;
+    let reg = quota_registration("changing-reg", "owner", issued, issued + 1000);
+    assert!(repo.fixture_registration(&reg, 1, day).await.unwrap());
     enroll(repo, "changing-device", "owner", 1_000).await;
     let lg = quota_login(
         "changing-login",
         "changing-device",
         "owner",
-        200_000,
-        200_500,
+        issued,
+        issued + 500,
     );
-    assert!(repo.fixture_login(&lg, 10, 604_800).await.unwrap());
-    assert_eq!(
-        repo.cleanup_expired_push_records(now, 1000, 604_800)
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        repo.get_push_registration(&realm, "owner", "changing-reg")
-            .await
-            .unwrap(),
-        Some(reg.clone())
-    );
-    assert_eq!(stored_login(repo, &lg).await, lg);
+    assert!(repo.fixture_login(&lg, 1, day).await.unwrap());
+
+    // Stage a week of history before widening the one-day issuance window.
+    repo.cleanup_expired_push_records(now, 1000, week)
+        .await
+        .unwrap();
+    let next_reg = quota_registration("next-reg", "owner", now, now + 1000);
+    let next_login = quota_login("next-login", "changing-device", "owner", now, now + 500);
+    assert!(!repo.fixture_registration(&next_reg, 1, week).await.unwrap());
+    assert!(!repo.fixture_login(&next_login, 1, week).await.unwrap());
+
     assert_eq!(
         repo.cleanup_expired_push_records(now, 1000, 86_400)
             .await

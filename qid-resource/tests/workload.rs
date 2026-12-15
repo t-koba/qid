@@ -894,6 +894,35 @@ async fn post_csr(app: &axum::Router, token: &str, pem: &str) -> axum::response:
 }
 
 #[tokio::test]
+async fn csr_issuance_honors_a_lifetime_over_one_day() {
+    use x509_parser::prelude::*;
+    // Deployment policy may set X.509 lifetimes above one day; issuance
+    // (including the post-signing record validation) must honor it rather
+    // than failing on a product-imposed ceiling.
+    let (app, _state, token) = setup_with_workload_policy(WorkloadProtocolConfig {
+        x509_default_ttl_seconds: 90_000,
+        x509_min_ttl_seconds: 60,
+        x509_max_ttl_seconds: 172_800,
+        ..Default::default()
+    })
+    .await;
+    let (_key, csr) = spoofed_csr();
+    let response = post_csr(&app, &token, &csr.pem().unwrap()).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = json(response).await;
+    let cert: WorkloadCertificate = serde_json::from_value(body["certificate"].clone()).unwrap();
+    assert_eq!(cert.not_after - cert.not_before, 90_000);
+    let chain: Vec<_> = Pem::iter_from_buffer(cert.certificate_pem.as_bytes())
+        .map(Result::unwrap)
+        .collect();
+    let (_, leaf) = parse_x509_certificate(&chain[0].contents).unwrap();
+    assert_eq!(
+        leaf.validity().not_after.timestamp() - leaf.validity().not_before.timestamp(),
+        90_000
+    );
+}
+
+#[tokio::test]
 async fn csr_issuance_uses_only_authenticated_identity_and_policy() {
     use x509_parser::{extensions::GeneralName, prelude::*};
     let (app, state, token) = setup_with_workload_ca().await;

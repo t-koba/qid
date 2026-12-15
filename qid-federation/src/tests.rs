@@ -2874,12 +2874,14 @@ fn signed_policy_checks_redirect_host_after_value() {
 }
 
 #[test]
-fn signed_policy_noncritical_operators_are_ignored_but_critical_names_apply_chain_wide() {
+fn signed_policy_noncritical_extensions_are_ignored_but_critical_names_apply_chain_wide() {
     let mut chain = full_chain();
     chain[1].metadata_policy = rp_policy(serde_json::json!({"grant_types":{
-        "one_of": [], "extension": true, "value":["refresh_token"]
+        "extension": true, "value":["refresh_token"]
     }}));
-    chain[2].metadata_policy_crit = vec!["value".into()];
+    chain[2].metadata_policy_crit = ["value", "add", "one_of", "superset_of"]
+        .map(String::from)
+        .to_vec();
     assert_eq!(
         validate_policy_chain(chain.clone())
             .unwrap()
@@ -2887,7 +2889,7 @@ fn signed_policy_noncritical_operators_are_ignored_but_critical_names_apply_chai
             .unwrap(),
         ["refresh_token"]
     );
-    for (index, name) in ["add", "extension", "one_of", "superset_of"]
+    for (index, name) in ["unused", "extension", "unused", "extension"]
         .into_iter()
         .enumerate()
     {
@@ -2898,6 +2900,112 @@ fn signed_policy_noncritical_operators_are_ignored_but_critical_names_apply_chai
             federation_error_code(&err),
             "metadata_policy_unknown_operator"
         );
+    }
+}
+
+#[test]
+fn signed_policy_add_unions_in_order_before_default() {
+    use serde_json::json;
+    let mut chain = full_chain();
+    chain[2].metadata_policy = rp_policy(json!({
+        "grant_types":{"add":["refresh_token","authorization_code"]},
+        "scope":{"add":["openid","email"],"default":"ignored"}
+    }));
+    chain[1].metadata_policy = rp_policy(json!({
+        "grant_types":{"add":["refresh_token","client_credentials"]},
+        "scope":{"add":["email","profile"],"superset_of":["profile"]}
+    }));
+    let rp = validate_policy_chain(chain.clone()).unwrap();
+    assert_eq!(
+        rp.grant_types.unwrap(),
+        ["authorization_code", "refresh_token", "client_credentials"]
+    );
+    assert_eq!(rp.scope.as_deref(), Some("openid email profile"));
+    let leaf = chain[0]
+        .metadata
+        .as_mut()
+        .unwrap()
+        .openid_relying_party
+        .as_mut()
+        .unwrap();
+    leaf.grant_types = None;
+    leaf.scope = Some("phone openid".into());
+    let rp = validate_policy_chain(chain).unwrap();
+    assert_eq!(
+        rp.grant_types.unwrap(),
+        ["refresh_token", "authorization_code", "client_credentials"]
+    );
+    assert_eq!(rp.scope.as_deref(), Some("phone openid email profile"));
+}
+
+#[test]
+fn signed_policy_one_of_intersects_literal_choices_even_when_absent() {
+    use serde_json::json;
+    let mut chain = full_chain();
+    chain[2].metadata_policy = rp_policy(json!({"scope":{"one_of":["openid email","phone"]}}));
+    for (policy, valid) in [
+        (json!({"one_of":["openid email","profile"]}), true),
+        (
+            json!({"one_of":["openid email"],"default":"openid email"}),
+            true,
+        ),
+        (
+            json!({"one_of":["openid email","profile"],"default":"profile"}),
+            false,
+        ),
+        (json!({"one_of":["profile"]}), false),
+    ] {
+        chain[1].metadata_policy = rp_policy(json!({"scope":policy}));
+        let result = validate_policy_chain(chain.clone());
+        if valid {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                federation_error_code(&result.unwrap_err()),
+                "metadata_policy_invalid"
+            );
+        }
+    }
+}
+
+#[test]
+fn signed_policy_superset_unions_requirements_for_present_parameters() {
+    use serde_json::json;
+    let mut chain = full_chain();
+    chain[2].metadata_policy = rp_policy(json!({
+        "scope":{"superset_of":["openid"]},
+        "grant_types":{"superset_of":["authorization_code"]}
+    }));
+    validate_policy_chain(chain.clone()).unwrap();
+    chain[1].metadata_policy = rp_policy(json!({"grant_types":{"superset_of":["refresh_token"]}}));
+    for grants in [["authorization_code"], ["refresh_token"]] {
+        chain[1].metadata = Some(
+            serde_json::from_value(json!({"openid_relying_party":{"grant_types":grants}})).unwrap(),
+        );
+        let err = validate_policy_chain(chain.clone()).unwrap_err();
+        assert_eq!(federation_error_code(&err), "metadata_policy_invalid");
+    }
+}
+
+#[test]
+fn signed_policy_rejects_incompatible_resolved_operators() {
+    use serde_json::json;
+    for (upper, lower) in [
+        (json!({"one_of":["a"]}), json!({"subset_of":["a"]})),
+        (json!({"one_of":["a"]}), json!({"add":["a"]})),
+        (json!({"one_of":["a"]}), json!({"superset_of":[]})),
+        (json!({"one_of":["a"]}), json!({"value":"b"})),
+        (json!({"add":["a"]}), json!({"value":null})),
+        (json!({"add":["a"]}), json!({"value":"b"})),
+        (json!({"add":["a"]}), json!({"subset_of":["b"]})),
+        (json!({"superset_of":["a"]}), json!({"subset_of":["b"]})),
+        (json!({"superset_of":["a"]}), json!({"value":"b"})),
+    ] {
+        let mut chain = full_chain();
+        chain[2].metadata_policy = rp_policy(json!({"scope":upper}));
+        chain[1].metadata_policy = rp_policy(json!({"scope":lower}));
+        let err = validate_policy_chain(chain).unwrap_err();
+        assert_eq!(federation_error_code(&err), "metadata_policy_invalid");
     }
 }
 
@@ -3016,6 +3124,9 @@ fn signed_policy_rejects_invalid_shapes_types_and_null_essential_combination() {
         Some(json!([])),
         rp_policy(json!({"scope":false})),
         rp_policy(json!({"scope":{"essential":1}})),
+        rp_policy(json!({"scope":{"add":"openid"}})),
+        rp_policy(json!({"scope":{"one_of":true}})),
+        rp_policy(json!({"scope":{"superset_of":null}})),
         rp_policy(json!({"grant_types":{"subset_of":"code"}})),
         rp_policy(json!({"scope":{"value":[]}})),
         rp_policy(json!({"grant_types":{"default":[1]}})),

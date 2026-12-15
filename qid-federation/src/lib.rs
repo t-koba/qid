@@ -1037,7 +1037,10 @@ pub fn validate_trust_chain(
 struct ParameterPolicy<'a> {
     value: Option<&'a Value>,
     default: Option<&'a Value>,
+    add: Option<Vec<&'a str>>,
+    one: Option<HashSet<&'a str>>,
     subset: Option<HashSet<&'a str>>,
+    superset: Option<HashSet<&'a str>>,
     essential: bool,
 }
 
@@ -1049,7 +1052,32 @@ fn invalid_policy() -> QidError {
 }
 
 fn supported_operator(name: &str) -> bool {
-    matches!(name, "value" | "default" | "subset_of" | "essential")
+    matches!(
+        name,
+        "value" | "add" | "default" | "one_of" | "subset_of" | "superset_of" | "essential"
+    )
+}
+
+fn string_array(value: &Value) -> Result<Vec<&str>, QidError> {
+    value
+        .as_array()
+        .ok_or_else(invalid_policy)?
+        .iter()
+        .map(|item| item.as_str().ok_or_else(invalid_policy))
+        .collect()
+}
+
+// Set operations split scope on spaces; one_of compares the whole string.
+fn scope_tokens(scope: &str) -> impl Iterator<Item = &str> {
+    scope.split(' ').filter(|s| !s.is_empty())
+}
+
+fn parameter_items<'a>(claim: &str, value: &'a Value) -> Result<Vec<&'a str>, QidError> {
+    if claim == "scope" {
+        Ok(scope_tokens(value.as_str().ok_or_else(invalid_policy)?).collect())
+    } else {
+        string_array(value)
+    }
 }
 
 impl<'a> ParameterPolicy<'a> {
@@ -1090,22 +1118,86 @@ impl<'a> ParameterPolicy<'a> {
                     return Err(invalid_policy());
                 }
             }
-            "subset_of" if array || claim == "scope" => {
-                let allowed = operand
-                    .as_array()
-                    .ok_or_else(invalid_policy)?
-                    .iter()
-                    .map(Value::as_str)
-                    .collect::<Option<HashSet<_>>>()
-                    .ok_or_else(invalid_policy)?;
-                if let Some(current) = &mut self.subset {
-                    current.retain(|item| allowed.contains(item));
+            "add" if array || claim == "scope" => {
+                let items = string_array(operand)?;
+                let add = self.add.get_or_insert_with(Vec::new);
+                // Preserve superior-first order; deduplicate with the leaf at application.
+                if claim == "scope" {
+                    add.extend(items.into_iter().flat_map(scope_tokens));
                 } else {
-                    self.subset = Some(allowed);
+                    add.extend(items);
                 }
+            }
+            "one_of" | "subset_of" if operator == "one_of" || array || claim == "scope" => {
+                let mut allowed: HashSet<_> = string_array(operand)?.into_iter().collect();
+                let target = if operator == "one_of" {
+                    &mut self.one
+                } else {
+                    &mut self.subset
+                };
+                if let Some(current) = target {
+                    allowed.retain(|item| current.contains(item));
+                    if operator == "one_of" && allowed.is_empty() {
+                        return Err(invalid_policy());
+                    }
+                }
+                *target = Some(allowed);
+            }
+            "superset_of" if array || claim == "scope" => {
+                self.superset
+                    .get_or_insert_with(HashSet::new)
+                    .extend(string_array(operand)?);
             }
             "essential" => self.essential |= operand.as_bool().ok_or_else(invalid_policy)?,
             _ => return Err(invalid_policy()),
+        }
+        Ok(())
+    }
+
+    fn validate(&self, claim: &str) -> Result<(), QidError> {
+        if self.value.is_some_and(Value::is_null) && self.essential {
+            return Err(invalid_policy());
+        }
+        if let Some(one) = &self.one {
+            if self.add.is_some()
+                || self.subset.is_some()
+                || self.superset.is_some()
+                || self
+                    .value
+                    .is_some_and(|v| !v.as_str().is_some_and(|s| one.contains(s)))
+            {
+                return Err(invalid_policy());
+            }
+        } else {
+            let contains_required = |items: &HashSet<&str>| {
+                self.add.iter().flatten().all(|s| items.contains(s))
+                    && self
+                        .superset
+                        .as_ref()
+                        .is_none_or(|required| required.is_subset(items))
+            };
+            if self
+                .subset
+                .as_ref()
+                .is_some_and(|allowed| !contains_required(allowed))
+            {
+                return Err(invalid_policy());
+            }
+            if let Some(value) = self.value
+                && (self.add.is_some()
+                    || self.superset.is_some()
+                    || (self.subset.is_some() && !value.is_null()))
+            {
+                let assigned = parameter_items(claim, value)?.into_iter().collect();
+                if !contains_required(&assigned)
+                    || self
+                        .subset
+                        .as_ref()
+                        .is_some_and(|allowed| !assigned.is_subset(allowed))
+                {
+                    return Err(invalid_policy());
+                }
+            }
         }
         Ok(())
     }
@@ -1115,28 +1207,8 @@ impl<'a> ParameterPolicy<'a> {
         parameters: &mut serde_json::Map<String, Value>,
         claim: &str,
     ) -> Result<(), QidError> {
-        if let (Some(value), Some(allowed)) = (self.value, &self.subset)
-            && !value.is_null()
-        {
-            let compatible = match value {
-                Value::String(scope) if claim == "scope" => scope
-                    .split(' ')
-                    .filter(|item| !item.is_empty())
-                    .all(|item| allowed.contains(item)),
-                Value::Array(items) => items
-                    .iter()
-                    .map(|item| item.as_str().ok_or_else(invalid_policy))
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into_iter()
-                    .all(|item| allowed.contains(item)),
-                _ => return Err(invalid_policy()),
-            };
-            if !compatible {
-                return Err(invalid_policy());
-            }
-        }
+        self.validate(claim)?;
         match self.value {
-            Some(Value::Null) if self.essential => return Err(invalid_policy()),
             Some(Value::Null) => {
                 parameters.remove(claim);
             }
@@ -1145,22 +1217,52 @@ impl<'a> ParameterPolicy<'a> {
             }
             None => {}
         }
+        if let Some(add) = self.add {
+            let mut items = parameters
+                .get(claim)
+                .map(|v| parameter_items(claim, v))
+                .transpose()?
+                .unwrap_or_default();
+            items.extend(add);
+            let mut seen = HashSet::new();
+            items.retain(|s| seen.insert(*s));
+            parameters.insert(
+                claim.into(),
+                if claim == "scope" {
+                    Value::String(items.join(" "))
+                } else {
+                    Value::from(items)
+                },
+            );
+        }
         if let Some(default) = self.default {
             parameters.entry(claim).or_insert_with(|| default.clone());
         }
-        if let (Some(allowed), Some(current)) = (self.subset, parameters.get_mut(claim)) {
-            match current {
-                Value::String(scope) if claim == "scope" => {
-                    *scope = scope
-                        .split(' ')
-                        .filter(|s| !s.is_empty() && allowed.contains(s))
-                        .collect::<Vec<_>>()
-                        .join(" ");
+        if let Some(current) = parameters.get_mut(claim) {
+            if let Some(one) = self.one
+                && !current.as_str().is_some_and(|s| one.contains(s))
+            {
+                return Err(invalid_policy());
+            }
+            if let Some(allowed) = self.subset {
+                match current {
+                    Value::String(scope) if claim == "scope" => {
+                        *scope = scope_tokens(scope)
+                            .filter(|s| allowed.contains(s))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                    }
+                    Value::Array(items) => {
+                        items.retain(|item| item.as_str().is_some_and(|s| allowed.contains(s)))
+                    }
+                    _ => return Err(invalid_policy()),
                 }
-                Value::Array(items) => {
-                    items.retain(|item| item.as_str().is_some_and(|s| allowed.contains(s)))
+            }
+            if let Some(required) = self.superset {
+                let present = parameter_items(claim, current)?.into_iter().collect();
+                if !required.is_subset(&present) {
+                    return Err(invalid_policy());
                 }
-                _ => return Err(invalid_policy()),
             }
         }
         if self.essential && !parameters.contains_key(claim) {

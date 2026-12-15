@@ -786,8 +786,8 @@ fn signed_trust_chain_verifies_each_statement_with_bound_superior_jwks() {
     );
 
     // A leaf EC signed by a foreign key fails the same way: the leaf is
-    // verified with its own `jwks`, so a signature from any other key is
-    // rejected.
+    // verified with the superior-bound subject keys, so a signature from
+    // any other key is rejected.
     let foreign_leaf_chain = vec![
         sign_entity_statement(&attacker_signer, &leaf).unwrap(),
         sign_entity_statement(&intermediate_signer, &about_leaf).unwrap(),
@@ -812,6 +812,81 @@ fn signed_trust_chain_verifies_each_statement_with_bound_superior_jwks() {
     ];
     let err =
         validate_signed_trust_chain("https://rp.example", &wrong_chain, &anchors, now).unwrap_err();
+    assert_eq!(
+        federation_error_code(&err),
+        "signed_entity_statement_invalid"
+    );
+}
+
+#[test]
+fn signed_trust_chain_rejects_forged_leaf_ec_with_self_claimed_jwks() {
+    let (leaf_signer, leaf_jwks) = es256_issuer("direct-leaf-key");
+    let (anchor_signer, anchor_jwks) = es256_issuer("direct-anchor-key");
+    let (attacker_signer, attacker_jwks) = es256_issuer("direct-attacker-key");
+    let now = util::now_seconds();
+    let sign = |signer: &LocalSigner, statement: &EntityStatement| -> String {
+        match sign_entity_statement(signer, statement) {
+            Ok(token) => token,
+            Err(err) => panic!("test statement must sign: {err:?}"),
+        }
+    };
+    // Legitimate direct chain: leaf EC under the anchor. Each statement
+    // carries its subject's keys, so the leaf EC `jwks` equals the
+    // superior-bound keys in the anchor's statement about the leaf.
+    let mut leaf = leaf_ec_under_anchor();
+    let mut about_leaf = anchor_statement_about_leaf();
+    let mut anchor = anchor_ec();
+    for statement in [&mut leaf, &mut about_leaf, &mut anchor] {
+        statement.iat = now;
+        statement.exp = now + 3600;
+        statement.trust_marks.clear();
+    }
+    leaf.jwks = Some(leaf_jwks.clone());
+    about_leaf.jwks = Some(leaf_jwks.clone());
+    anchor.jwks = Some(anchor_jwks.clone());
+    let legitimate_chain = vec![
+        sign(&leaf_signer, &leaf),
+        sign(&anchor_signer, &about_leaf),
+        sign(&anchor_signer, &anchor),
+    ];
+    let anchors = vec![TrustAnchor {
+        entity_id: "https://anchor.example".to_string(),
+        jwks: Some(anchor_jwks.clone()),
+        required_trust_marks: Vec::new(),
+        trusted_trust_mark_issuers: Vec::new(),
+        trust_mark_issuer_keys: Vec::new(),
+        allowed_redirect_hosts: vec!["rp.example".to_string()],
+    }];
+    match validate_signed_trust_chain("https://rp.example", &legitimate_chain, &anchors, now) {
+        Ok(_) => {}
+        Err(err) => panic!("legitimate direct chain must validate: {err:?}"),
+    }
+    // Forged leaf EC: self-issued (`iss == sub` == leaf) but signed by the
+    // attacker with attacker `jwks` and different metadata. The authentic
+    // superior statement about the leaf still binds the legitimate leaf
+    // keys, so verification with those superior-bound keys must fail.
+    let mut forged_leaf = leaf_ec_under_anchor();
+    forged_leaf.iat = now;
+    forged_leaf.exp = now + 3600;
+    forged_leaf.trust_marks.clear();
+    forged_leaf.jwks = Some(attacker_jwks);
+    forged_leaf.metadata = Some(FederationMetadata {
+        openid_provider: None,
+        openid_relying_party: Some(OpenIdRelyingPartyMetadata {
+            redirect_uris: vec!["https://rp.example/attacker-callback".to_string()],
+            grant_types: vec!["authorization_code".to_string()],
+        }),
+    });
+    let forged_chain = vec![
+        sign(&attacker_signer, &forged_leaf),
+        sign(&anchor_signer, &about_leaf),
+        sign(&anchor_signer, &anchor),
+    ];
+    let err = match validate_signed_trust_chain("https://rp.example", &forged_chain, &anchors, now)
+    {
+        Ok(_) => panic!("forged leaf EC with self-claimed jwks must be rejected"),
+        Err(err) => err,
+    };
     assert_eq!(
         federation_error_code(&err),
         "signed_entity_statement_invalid"

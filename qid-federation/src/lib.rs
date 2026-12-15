@@ -120,22 +120,23 @@ pub fn sign_entity_statement(
 /// child, `iss` names the issuer), and the last statement is the
 /// trust-anchor Entity Configuration (`iss == sub` == anchor).
 ///
-/// Trust flows top-down from the configured [`TrustAnchor`]: the anchor's
-/// `jwks` is the explicit trust basis verifying the anchor's self-issued
-/// statement, each subordinate statement is verified with the issuer keys
-/// bound in the next statement's `jwks` claim (which carries its subject's
-/// keys, equal to the issuer by the `iss == sub` link checked first), and
-/// the leaf Entity Configuration is verified with its own `jwks`. No
-/// caller-supplied issuer keys are consulted, so an unbound key can never
-/// substitute for a bound one.
+/// Trust flows top-down from the configured [`TrustAnchor`]: the anchor EC
+/// is verified with the configured anchor `jwks`, each subordinate
+/// statement is verified with the issuer keys bound in the next statement's
+/// `jwks` claim (which carries its subject's keys, equal to the issuer by
+/// the `iss == sub` link checked first), and the leaf Entity Configuration
+/// is verified with the subject keys bound by its superior's statement
+/// (the `jwks` in the statement about the leaf). No caller-supplied issuer
+/// keys are consulted, so an unbound key can never substitute for a bound
+/// one.
 ///
 /// Each token is first strict-decoded unverified (routing only, never
 /// trusted) and then verified under the same asymmetric-JWKS rules as
 /// inbound broker tokens: only RS256/RS384/RS512, ES256/ES384 and EdDSA
 /// are accepted, HMAC algorithms are rejected fail-closed, `kid` is
 /// required in the header and matched against the chain-bound JWKS (the next
-/// statement's `jwks` for subordinate statements, its own `jwks` for the leaf
-/// Entity Configuration), the
+/// statement's `jwks` for subordinate statements, the superior-bound subject
+/// keys for the leaf Entity Configuration), the
 /// JWKS must contain a `keys` array, and a `typ` header is rejected unless
 /// it is `entity-statement+jwt`. `jsonwebtoken`'s own `exp`/`aud`
 /// enforcement stays disabled because [`validate_trust_chain`] applies the
@@ -199,7 +200,8 @@ pub fn validate_signed_trust_chain(
     // subordinate statement `Ti` is verified with the issuer keys bound in
     // the next statement's `jwks` claim, which carries its subject's keys
     // (equal to `Ti`'s issuer by the link checked first); the leaf Entity
-    // Configuration is verified with its own `jwks` (self-signed).
+    // Configuration is verified with the superior-bound subject keys (the
+    // verified `T1` `jwks` claim), never with self-claimed keys.
     let root_index = unverified.len() - 1;
     let mut verified = Vec::with_capacity(unverified.len());
     verified
@@ -225,8 +227,11 @@ pub fn validate_signed_trust_chain(
         verified
             .push(verify_with_jwks(&signed_chain[index], parent_jwks).map_err(wrap_signed_error)?);
     }
-    let leaf_unverified = &unverified[0];
-    if root_index > 0 {
+    if root_index == 0 {
+        // Single-token chain: token 0 is the anchor EC already verified
+        // with the configured anchor keys; do not verify it again.
+    } else {
+        let leaf_unverified = &unverified[0];
         let parent = verified[verified.len() - 1].clone();
         if leaf_unverified.iss != parent.sub {
             return Err(error(
@@ -234,17 +239,18 @@ pub fn validate_signed_trust_chain(
                 "Entity statement issuer must match the next authority subject",
             ));
         }
+        let Some(superior_jwks) = parent.jwks.as_ref() else {
+            return Err(error(
+                "entity_statement_missing_jwks",
+                &format!(
+                    "Entity statement for {:?} carries no JWKS to verify its subordinate",
+                    parent.sub
+                ),
+            ));
+        };
+        verified
+            .push(verify_with_jwks(&signed_chain[0], superior_jwks).map_err(wrap_signed_error)?);
     }
-    let Some(leaf_jwks) = leaf_unverified.jwks.as_ref() else {
-        return Err(error(
-            "entity_statement_missing_jwks",
-            &format!(
-                "Leaf entity configuration for {:?} carries no JWKS to verify its self-issued statement",
-                leaf_unverified.sub
-            ),
-        ));
-    };
-    verified.push(verify_with_jwks(&signed_chain[0], leaf_jwks).map_err(wrap_signed_error)?);
     verified.reverse();
     // Structural checks first so existing structural codes win over mark
     // crypto failures; then every mark JWT is verified against the

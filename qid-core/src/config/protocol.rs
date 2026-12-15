@@ -2234,10 +2234,13 @@ impl NetworkAaaProtocolConfig {
         &self,
         realm: &str,
     ) -> QidResult<()> {
-        if !(1..=86400).contains(&self.tacacs_plus_single_connect_idle_timeout_seconds) {
+        // Deployment policy (how long a NAS may pause between exchanges on
+        // one single-connect connection): any positive value is enforced
+        // exactly as configured; there is no format ceiling.
+        if self.tacacs_plus_single_connect_idle_timeout_seconds == 0 {
             return Err(QidError::Config {
                 message: format!(
-                    "realm {realm} protocols.network_aaa.tacacs_plus_single_connect_idle_timeout_seconds must be within 1..=86400"
+                    "realm {realm} protocols.network_aaa.tacacs_plus_single_connect_idle_timeout_seconds must be positive"
                 ),
             });
         }

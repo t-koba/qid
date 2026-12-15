@@ -294,6 +294,17 @@ pub trait ClientRepository: Send + Sync + 'static {
     async fn delete_client(&self, realm_id: &RealmId, id: &str) -> QidResult<()>;
 }
 
+pub(crate) fn publish_session_revoked(realm_id: String, user_id: String, session_id: &str) {
+    use qid_core::event::{Event, EventBus, EventKind, GLOBAL_EVENT_BUS};
+    GLOBAL_EVENT_BUS.publish(Event {
+        kind: EventKind::SessionRevoked,
+        realm_id: Some(realm_id),
+        tenant_id: None,
+        payload: serde_json::json!({"user_id": user_id, "session_id": session_id}),
+        timestamp: qid_core::util::now_seconds(),
+    });
+}
+
 #[async_trait]
 pub trait SessionRepository: Send + Sync + 'static {
     async fn create_session(&self, session: &Session) -> QidResult<()>;

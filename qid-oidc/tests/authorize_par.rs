@@ -1742,6 +1742,108 @@ async fn logout_backchannel_does_not_follow_redirect() {
 }
 
 #[tokio::test]
+async fn logout_sends_caep_only_to_active_session_revoked_streams() {
+    const EVENT: &str = "https://schemas.openid.net/secevent/caep/event-type/session-revoked";
+    // Isolate this process-wide subscriber from other logout tests.
+    let mut config = test_helpers::test_config();
+    config.realms[0].id = "caep".into();
+    config.realms[0].issuer = "https://id.example.com/realms/caep".into();
+    let (app, state) = setup_with_config(config).await;
+    let issuer = &state.config.realms[0].issuer;
+    state
+        .repo
+        .create_realm(&"tenant-1".into(), &"caep".into(), issuer, None)
+        .await
+        .unwrap();
+    let mut client = state
+        .repo
+        .get_client_by_client_id(&"test".into(), "par-client")
+        .await
+        .unwrap()
+        .unwrap();
+    client.realm_id = "caep".into();
+    client.id = "caep-client-id".into();
+    client.client_id = "caep-client".into();
+    state.repo.create_client(&client).await.unwrap();
+    seed_ssf_source(&state.repo, "caep", "caep-user", "caep-session").await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let receiver = Router::new()
+        .route(
+            "/events",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap, body: String| async move {
+                    tx.send((headers, body)).unwrap();
+                    StatusCode::ACCEPTED
+                },
+            ),
+        )
+        .route(
+            "/fail",
+            axum::routing::post(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, receiver).await.unwrap() });
+    // SQL lists by stream ID: exercise exclusions and a failed POST before success.
+    let now = util::now_seconds();
+    for (id, status, event, path) in [
+        ("failed", "active", EVENT, "fail"),
+        ("inactive", "paused", EVENT, "events"),
+        (
+            "other",
+            "active",
+            "https://schemas.openid.net/secevent/caep/event-type/credential-change",
+            "events",
+        ),
+        ("wanted", "active", EVENT, "events"),
+    ] {
+        state.repo.upsert_ssf_stream(&qid_storage::SsfStreamRecord {
+            realm_id: "caep".into(), stream_id: id.into(), status: status.into(),
+            events_requested: vec![event.into()],
+            delivery_json: serde_json::json!({"delivery_method":"http_post", "url":format!("{origin}/{path}")}),
+            transmitter_issuer: "https://peer.example.com".into(), transmitter_alg: "ES256".into(),
+            transmitter_jwks_json: serde_json::json!({"keys":[]}), audience: "receiver".into(),
+            created_at: now, updated_at: now,
+        }).await.unwrap();
+    }
+    qid_oidc::shared_signals::install_caep_session_revoked_publisher(state.clone());
+    let response = post_logout(
+        app,
+        state.paths.logout.clone(),
+        "__Host-qid=caep-session",
+        "client_id=caep-client",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        !state
+            .repo
+            .revoke_session("caep-session", Some("caep"))
+            .await
+            .unwrap()
+    );
+    let (headers, body) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    server.abort();
+    assert_eq!(headers["content-type"], "application/secevent+jwt");
+    let token = state.signer.decode_with_aud(&body, "receiver").unwrap();
+    assert_eq!(token.header.typ.as_deref(), Some("secevent+jwt"));
+    let claims = token.claims;
+    assert_eq!(claims.iss.as_ref(), Some(issuer));
+    assert_eq!(claims.sub.as_deref(), Some("caep-user"));
+    assert_eq!(claims.extra["stream_id"], "wanted");
+    let revoked = &claims.extra["events"][EVENT];
+    assert_eq!(
+        revoked["subject"],
+        serde_json::json!({"format":"iss_sub","iss":issuer,"sub":"caep-user"})
+    );
+    assert_eq!(revoked["id"], "caep-session");
+    assert!(revoked["initiated_at"].as_u64().unwrap() >= now);
+}
+
+#[tokio::test]
 async fn scim_set_delivery_does_not_follow_redirect() {
     use qid_core::event::{Event, EventBus, EventKind, GLOBAL_EVENT_BUS};
     use std::sync::atomic::{AtomicUsize, Ordering};

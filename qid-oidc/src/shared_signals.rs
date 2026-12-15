@@ -1,4 +1,4 @@
-//! Shared Signals Framework (SSF) receiver.
+//! Shared Signals Framework (SSF) receiver and SET publishers.
 //!
 //! Implements a minimal RFC 8417 Security Event Token (SET) ingestion
 //! endpoint and a stream configuration endpoint per the OpenID Shared
@@ -68,8 +68,9 @@ pub struct SsfStream {
     pub status: String,
 }
 
+const SESSION_REVOKED: &str = "https://schemas.openid.net/secevent/caep/event-type/session-revoked";
 const CAEP_EVENT_TYPES: &[&str] = &[
-    "https://schemas.openid.net/secevent/caep/event-type/session-revoked",
+    SESSION_REVOKED,
     "https://schemas.openid.net/secevent/caep/event-type/token-claims-change",
     "https://schemas.openid.net/secevent/caep/event-type/credential-change",
     "https://schemas.openid.net/secevent/caep/event-type/device-compliance-change",
@@ -144,11 +145,7 @@ async fn publish_scim_set_event<R: Repository>(
     if subscriptions.is_empty() {
         return Ok(());
     }
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| internal_error("SCIM SET client build failed"))?;
-    let now = util::now_seconds();
+    let client = set_client()?;
     for subscription in subscriptions {
         if !subscription.enabled
             || !subscription
@@ -158,49 +155,162 @@ async fn publish_scim_set_event<R: Repository>(
         {
             continue;
         }
-        let mut extra = std::collections::HashMap::new();
-        extra.insert(
-            "stream_id".to_string(),
-            serde_json::Value::String(subscription.id.clone()),
-        );
-        extra.insert(
-            "events".to_string(),
-            serde_json::json!({
-                event_type: {
-                    "realm_id": realm_id.clone(),
-                    "event": event.payload.clone(),
-                }
-            }),
-        );
-        let token = state
-            .signer
-            .sign_with_typ(
-                &JwtClaims {
-                    iss: Some(realm.issuer.clone()),
-                    sub: Some("qid-scim".to_string()),
-                    aud: Some(Audience::single(subscription.callback_url.clone())),
-                    exp: Some((now + 300) as usize),
-                    nbf: Some(now as usize),
-                    iat: Some(now as usize),
-                    jti: Some(ulid::Ulid::new().to_string()),
-                    extra,
-                },
-                "secevent+jwt",
-            )
-            .map_err(|error| internal_error(format!("failed to sign SCIM SET: {error}")))?;
-        let response = client
-            .post(&subscription.callback_url)
-            .header(reqwest::header::CONTENT_TYPE, "application/secevent+jwt")
-            .body(token)
-            .send()
-            .await
-            .map_err(|error| internal_error(format!("SCIM SET delivery failed: {error}")))?;
-        if !response.status().is_success() {
-            return Err(internal_error(format!(
-                "SCIM SET receiver returned non-success status {}",
-                response.status()
-            )));
+        send_set(&state, &client, &subscription.callback_url, SetClaims {
+            issuer: &realm.issuer, subject: "qid-scim", audience: &subscription.callback_url,
+            stream_id: subscription.id,
+            events: serde_json::json!({event_type: {"realm_id": realm_id, "event": event.payload}}),
+        }).await?;
+    }
+    Ok(())
+}
+
+pub fn install_caep_session_revoked_publisher<R: Repository + 'static>(state: Arc<SharedState<R>>) {
+    GLOBAL_EVENT_BUS.subscribe(move |event| {
+        if event.kind != EventKind::SessionRevoked {
+            return;
         }
+        let state = state.clone();
+        let event = event.clone();
+        tokio::spawn(async move {
+            if let Err(error) = publish_session_revoked(&state, event).await {
+                tracing::warn!("CAEP SET publication failed: {}", error.message());
+            }
+        });
+    });
+}
+
+async fn publish_session_revoked<R: Repository>(
+    state: &SharedState<R>,
+    event: Event,
+) -> QidResult<()> {
+    let Some(realm_id) = event.realm_id.as_deref() else {
+        return Ok(());
+    };
+    let Some(realm) = state.config.realms.iter().find(|r| r.id == realm_id) else {
+        return Ok(());
+    };
+    let subject = event.payload["user_id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| bad_request("CAEP session revocation missing user_id"))?;
+    let mut revoked = serde_json::json!({
+        "subject": {"format":"iss_sub", "iss":realm.issuer, "sub":subject},
+        "initiated_at": event.timestamp,
+        "reason": "session_revoked",
+    });
+    if let Some(id) = event.payload["session_id"].as_str() {
+        revoked["id"] = id.into();
+    }
+    let streams = state.repo.list_ssf_streams(realm_id).await?;
+    if streams.is_empty() {
+        return Ok(());
+    }
+    let client = set_client()?;
+    for stream in streams {
+        if stream.status != "active"
+            || !stream
+                .events_requested
+                .iter()
+                .any(|ty| ty == SESSION_REVOKED)
+        {
+            continue;
+        }
+        let Ok(DeliveryMethod::HttpPost { url, .. }) = serde_json::from_value(stream.delivery_json)
+        else {
+            tracing::warn!(stream_id = %stream.stream_id, "Invalid CAEP SET delivery method");
+            continue;
+        };
+        // Stored streams may predate outbound delivery. Never transmit over remote plaintext.
+        if !reqwest::Url::parse(&url).is_ok_and(|u| {
+            u.username().is_empty()
+                && u.password().is_none()
+                && u.fragment().is_none()
+                && (u.scheme() == "https"
+                    || (u.scheme() == "http"
+                        && u.host_str().is_some_and(|host| {
+                            host.trim_matches(['[', ']'])
+                                .parse::<std::net::IpAddr>()
+                                .is_ok_and(|ip| ip.is_loopback())
+                        })))
+        }) {
+            tracing::warn!(stream_id = %stream.stream_id, "Invalid CAEP SET destination");
+            continue;
+        }
+        // Unlike SCIM subscriptions, independent SSF streams must survive a failed delivery.
+        if let Err(error) = send_set(
+            state,
+            &client,
+            &url,
+            SetClaims {
+                issuer: &realm.issuer,
+                subject,
+                audience: &stream.audience,
+                stream_id: stream.stream_id.clone(),
+                events: serde_json::json!({SESSION_REVOKED: revoked}),
+            },
+        )
+        .await
+        {
+            tracing::warn!(stream_id = %stream.stream_id, "CAEP SET failed: {}", error.message());
+        }
+    }
+    Ok(())
+}
+
+fn set_client() -> QidResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| internal_error("SET client build failed"))
+}
+
+struct SetClaims<'a> {
+    issuer: &'a str,
+    subject: &'a str,
+    audience: &'a str,
+    stream_id: String,
+    events: serde_json::Value,
+}
+
+async fn send_set<R: Repository>(
+    state: &SharedState<R>,
+    client: &reqwest::Client,
+    url: &str,
+    claims: SetClaims<'_>,
+) -> QidResult<()> {
+    let now = util::now_seconds() as usize;
+    let token = state
+        .signer
+        .sign_with_typ(
+            &JwtClaims {
+                iss: Some(claims.issuer.into()),
+                sub: Some(claims.subject.into()),
+                aud: Some(Audience::single(claims.audience.to_owned())),
+                exp: Some(now + 300),
+                nbf: Some(now),
+                iat: Some(now),
+                jti: Some(ulid::Ulid::new().to_string()),
+                extra: [
+                    ("stream_id".into(), claims.stream_id.into()),
+                    ("events".into(), claims.events),
+                ]
+                .into(),
+            },
+            "secevent+jwt",
+        )
+        .map_err(|error| internal_error(format!("failed to sign SET: {error}")))?;
+    let response = client
+        .post(url)
+        .header(reqwest::header::CONTENT_TYPE, "application/secevent+jwt")
+        .body(token)
+        .send()
+        .await
+        .map_err(|error| internal_error(format!("SET delivery failed: {}", error.without_url())))?;
+    if !response.status().is_success() {
+        return Err(internal_error(format!(
+            "SET receiver returned non-success status {}",
+            response.status()
+        )));
     }
     Ok(())
 }
@@ -428,6 +538,17 @@ async fn create_stream_response<R: Repository>(
                 "unknown SSF event type requested: {event_type}"
             )));
         }
+    }
+    let DeliveryMethod::HttpPost { url, .. } = &payload.delivery;
+    if payload
+        .events_requested
+        .iter()
+        .any(|ty| ty == SESSION_REVOKED)
+        && qid_core::oauth::cimd::parse_https(url).is_none()
+    {
+        return qid_http::error_response(bad_request(
+            "CAEP session-revoked delivery requires an HTTPS URL",
+        ));
     }
     if payload.transmitter_issuer.trim().is_empty() {
         return qid_http::error_response(bad_request(

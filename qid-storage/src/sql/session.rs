@@ -65,17 +65,20 @@ impl SessionRepository for SqlRepository {
     }
 
     async fn revoke_session(&self, id: &str, realm_scope: Option<&str>) -> QidResult<bool> {
-        let rows = sqlx::query(
-            "UPDATE sessions SET revoked = 1 WHERE id = $1 AND revoked = 0 AND ($2 IS NULL OR realm_id = $3)",
+        let revoked: Option<(String, String)> = sqlx::query_as(
+            "UPDATE sessions SET revoked = 1 WHERE id = $1 AND revoked = 0 AND ($2 IS NULL OR realm_id = $3) RETURNING realm_id, user_id",
         )
         .bind(id)
         .bind(realm_scope)
         .bind(realm_scope)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await
-        .map_err(storage_to_qid_error)?
-        .rows_affected();
-        Ok(rows > 0)
+        .map_err(storage_to_qid_error)?;
+        let Some((realm_id, user_id)) = revoked else {
+            return Ok(false);
+        };
+        crate::traits::publish_session_revoked(realm_id, user_id, id);
+        Ok(true)
     }
 
     async fn list_sessions(

@@ -49,8 +49,11 @@ impl SessionRepository for FileRepository {
             return Ok(false);
         }
         session.revoked = true;
+        let realm_id = session.realm_id.clone();
+        let user_id = session.user_id.clone();
         drop(store);
         self.save().await?;
+        crate::traits::publish_session_revoked(realm_id, user_id, id);
         Ok(true)
     }
 

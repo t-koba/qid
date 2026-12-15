@@ -1042,6 +1042,7 @@ fn merge_optional_protocol_routes(
     }
     if surfaces.ssf {
         qid_oidc::shared_signals::install_scim_set_publisher(state.clone());
+        qid_oidc::shared_signals::install_caep_session_revoked_publisher(state.clone());
         app = app.merge(qid_oidc::shared_signals::ssf_routes::<AnyRepository>());
     }
     app

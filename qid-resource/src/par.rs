@@ -627,10 +627,9 @@ fn verify_par_private_key_jwt<R: Repository>(
             });
         }
     }
-    if !state
-        .realm(&client.realm_id)
-        .is_some_and(|realm| audience_matches(payload.get("aud"), &realm.issuer))
-    {
+    if !state.realm(&client.realm_id).is_some_and(|realm| {
+        qid_oauth::dpop::client_assertion_audience_matches(payload.get("aud"), &realm.issuer)
+    }) {
         return Err(QidError::Unauthorized {
             message: "PAR client_assertion audience mismatch".to_string(),
         });
@@ -757,16 +756,6 @@ fn verify_registered_jwk_signature(
             last_error.unwrap_or_else(|| "no usable client key".to_string())
         ),
     })
-}
-
-fn audience_matches(aud: Option<&serde_json::Value>, expected: &str) -> bool {
-    match aud {
-        Some(serde_json::Value::String(value)) => value == expected,
-        Some(serde_json::Value::Array(values)) => {
-            values.len() == 1 && values[0].as_str() == Some(expected)
-        }
-        _ => false,
-    }
 }
 
 fn extract_basic_client_auth(

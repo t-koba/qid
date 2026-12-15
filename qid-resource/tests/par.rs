@@ -180,50 +180,65 @@ async fn par_private_key_jwt_requires_only_the_client_realm_issuer() {
     for (i, (client_id, aud, status)) in [
         (
             "jwt-client",
-            serde_json::json!("https://id.example.com"),
+            Some(serde_json::json!("https://id.example.com")),
             StatusCode::CREATED,
         ),
         (
             "jwt-client",
-            serde_json::json!(["https://id.example.com"]),
+            Some(serde_json::json!(["https://id.example.com"])),
             StatusCode::CREATED,
         ),
         (
             "jwt-client",
-            serde_json::json!("https://id.example.com/oauth2/par"),
+            Some(serde_json::json!("https://id.example.com/oauth2/par")),
             StatusCode::UNAUTHORIZED,
         ),
         (
             "jwt-client",
-            serde_json::json!(["https://id.example.com", "https://attacker.example"]),
+            Some(serde_json::json!([
+                "https://id.example.com",
+                "https://attacker.example"
+            ])),
             StatusCode::UNAUTHORIZED,
         ),
         (
             "jwt-client",
-            serde_json::json!(["https://id.example.com", "https://id.example.com"]),
+            Some(serde_json::json!([
+                "https://id.example.com",
+                "https://id.example.com"
+            ])),
             StatusCode::UNAUTHORIZED,
         ),
         (
             "other-jwt-client",
-            serde_json::json!("https://id.example.com"),
+            Some(serde_json::json!("https://id.example.com")),
             StatusCode::UNAUTHORIZED,
         ),
         (
             "other-jwt-client",
-            serde_json::json!("https://other.example.com/realm/"),
+            Some(serde_json::json!("https://other.example.com/realm/")),
             StatusCode::CREATED,
         ),
         (
             "other-jwt-client",
-            serde_json::json!("https://other.example.com/realm"),
+            Some(serde_json::json!("https://other.example.com/realm")),
             StatusCode::UNAUTHORIZED,
         ),
+        (
+            "jwt-client",
+            Some(serde_json::json!("https://id.example.com/oauth2/token")),
+            StatusCode::UNAUTHORIZED,
+        ),
+        ("jwt-client", None, StatusCode::UNAUTHORIZED),
     ]
     .into_iter()
     .enumerate()
     {
         let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256"}"#);
-        let payload = serde_json::json!({"iss":client_id,"sub":client_id,"aud":aud,"exp":qid_core::util::now_seconds()+300,"jti":format!("par-aud-{i}")});
+        let mut payload = serde_json::json!({"iss":client_id,"sub":client_id,"exp":qid_core::util::now_seconds()+300,"jti":format!("par-aud-{i}")});
+        if let Some(aud) = aud {
+            payload["aud"] = aud;
+        }
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(serde_json::to_vec(&payload).unwrap());
         let input = format!("{header}.{payload}");

@@ -90,7 +90,7 @@ This guide records qid's current standards and protocol support boundaries. A he
 
 ### [RFC 7523](https://www.rfc-editor.org/rfc/rfc7523.html) §2.2, [RFC 10070](https://www.rfc-editor.org/rfc/rfc10070.html)
 
-- **Status:** Implemented for client authentication; no broader conformance claimed. `private_key_jwt` assertions at the token endpoint and pushed authorization requests must use exactly the realm issuer as `aud` (string or one-element array); endpoint URLs, foreign issuers, and multi-value arrays are rejected, following final RFC 10070 while OpenID Connect Core 1.0 still says the audience SHOULD be the token endpoint URL. Migration and error behavior are in [http-api.md](http-api.md#migrating-private_key_jwt-client-assertions); revisit when the Core/CIBA errata publish the matching update.
+- **Status:** Implemented for client authentication; no broader conformance claimed. `private_key_jwt` assertions at the token, pushed authorization request (PAR), and device authorization endpoints must use exactly the realm issuer as `aud` (string or one-element array); endpoint URLs, foreign issuers, and multi-value arrays are rejected, following final RFC 10070 while OpenID Connect Core 1.0 still says the audience SHOULD be the token endpoint URL. Coordinate the rollout with older clients that use endpoint audiences; see [http-api.md](http-api.md#migrating-private_key_jwt-client-assertions); revisit when the Core/CIBA errata publish the matching update.
 
 ## Bearer assertion and token exchange (RFC 7522 / RFC 7523 / RFC 8693 / RFC 10070)
 

@@ -352,14 +352,21 @@ fn build_client_assertion(client_id: &str, jti: &str) -> String {
         .expect("client assertion signing failed")
 }
 
-fn build_audience_assertion(client_id: &str, jti: &str, audience: serde_json::Value) -> String {
+fn build_audience_assertion(
+    client_id: &str,
+    jti: &str,
+    audience: Option<serde_json::Value>,
+) -> String {
     use p256::{
         ecdsa::{Signature, SigningKey, signature::Signer},
         pkcs8::DecodePrivateKey,
     };
     let (pem, _) = dpop_private_pem_and_jwk();
     let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256"}"#);
-    let payload = serde_json::json!({"iss":client_id,"sub":client_id,"aud":audience,"exp":util::now_seconds()+300,"jti":jti});
+    let mut payload = serde_json::json!({"iss":client_id,"sub":client_id,"exp":util::now_seconds()+300,"jti":jti});
+    if let Some(aud) = audience {
+        payload["aud"] = aud;
+    }
     let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(serde_json::to_vec(&payload).unwrap());
     let input = format!("{header}.{payload}");
@@ -775,44 +782,51 @@ async fn private_key_jwt_requires_only_the_client_realm_issuer() {
     for (i, (client, aud, status)) in [
         (
             "pkjwt-client",
-            serde_json::json!("https://id.example.com"),
+            Some(serde_json::json!("https://id.example.com")),
             StatusCode::OK,
         ),
         (
             "pkjwt-client",
-            serde_json::json!(["https://id.example.com"]),
+            Some(serde_json::json!(["https://id.example.com"])),
             StatusCode::OK,
         ),
         (
             "pkjwt-client",
-            serde_json::json!("https://id.example.com/oauth2/token"),
+            Some(serde_json::json!("https://id.example.com/oauth2/token")),
             StatusCode::UNAUTHORIZED,
         ),
         (
             "pkjwt-client",
-            serde_json::json!(["https://id.example.com", "https://attacker.example"]),
+            Some(serde_json::json!([
+                "https://id.example.com",
+                "https://attacker.example"
+            ])),
             StatusCode::UNAUTHORIZED,
         ),
         (
             "pkjwt-client",
-            serde_json::json!(["https://id.example.com", "https://id.example.com"]),
+            Some(serde_json::json!([
+                "https://id.example.com",
+                "https://id.example.com"
+            ])),
             StatusCode::UNAUTHORIZED,
         ),
         (
             "other-pkjwt",
-            serde_json::json!("https://id.example.com"),
+            Some(serde_json::json!("https://id.example.com")),
             StatusCode::UNAUTHORIZED,
         ),
         (
             "other-pkjwt",
-            serde_json::json!("https://other.example.com/realm/"),
+            Some(serde_json::json!("https://other.example.com/realm/")),
             StatusCode::OK,
         ),
         (
             "other-pkjwt",
-            serde_json::json!("https://other.example.com/realm"),
+            Some(serde_json::json!("https://other.example.com/realm")),
             StatusCode::UNAUTHORIZED,
         ),
+        ("pkjwt-client", None, StatusCode::UNAUTHORIZED),
     ]
     .into_iter()
     .enumerate()
@@ -6066,10 +6080,32 @@ async fn device_authorization_accepts_private_key_jwt_only_when_realm_enables_it
     client.grant_types = vec!["urn:ietf:params:oauth:grant-type:device_code".to_string()];
     state.repo.create_client(&client).await.unwrap();
 
-    let assertion = build_client_assertion("device-pkjwt", "device-pkjwt-1");
-    let body = format!(
-        "client_id=device-pkjwt&scope=api&client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer&client_assertion={assertion}"
-    );
+    let request_body = |assertion: String| {
+        format!(
+            "client_id=device-pkjwt&scope=api&client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer&client_assertion={assertion}"
+        )
+    };
+    for (i, aud) in [
+        None,
+        Some(serde_json::json!("https://id.example.com/oauth2/token")),
+        Some(serde_json::json!([
+            "https://id.example.com",
+            "https://other.example"
+        ])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let assertion = build_audience_assertion("device-pkjwt", &format!("device-aud-{i}"), aud);
+        let response = post_form(
+            app.clone(),
+            &state.paths.device_authorization,
+            request_body(assertion),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "case {i}");
+    }
+    let body = request_body(build_client_assertion("device-pkjwt", "device-pkjwt-1"));
     let response = post_form(app.clone(), &state.paths.device_authorization, body.clone()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let json = json_body(response).await;

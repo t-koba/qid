@@ -68,8 +68,7 @@ pub(crate) fn extract_private_key_jwt_at(
         });
     }
 
-    // Validate aud == issuer
-    if !audience_matches(payload.get("aud"), issuer) {
+    if !client_assertion_audience_matches(payload.get("aud"), issuer) {
         return Err(QidError::BadRequest {
             message: format!("client_assertion aud mismatch: expected '{issuer}'"),
         });
@@ -109,7 +108,8 @@ pub(crate) fn extract_private_key_jwt_at(
     Ok(())
 }
 
-fn audience_matches(aud: Option<&serde_json::Value>, issuer: &str) -> bool {
+/// RFC 10070: only the realm issuer may appear in a client assertion, unlike a grant.
+pub fn client_assertion_audience_matches(aud: Option<&serde_json::Value>, issuer: &str) -> bool {
     match aud {
         Some(serde_json::Value::String(value)) => value == issuer,
         Some(serde_json::Value::Array(values)) => {

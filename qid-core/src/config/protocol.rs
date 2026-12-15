@@ -2483,12 +2483,6 @@ pub const DEFAULT_FEDERATION_JWKS_FETCH_MAX_RESPONSE_BYTES: u64 = 1_048_576;
 /// Default TTL, in seconds, for a fetched remote provider JWKS in the shared cache.
 /// Zero disables caching.
 pub const DEFAULT_FEDERATION_JWKS_FETCH_CACHE_TTL_SECONDS: u64 = 300;
-/// Largest timeout, in seconds, accepted for a remote provider JWKS fetch.
-pub const MAX_FEDERATION_JWKS_FETCH_TIMEOUT_SECONDS: u64 = 60;
-/// Largest response, in bytes, accepted for a remote provider JWKS fetch (16 MiB).
-pub const MAX_FEDERATION_JWKS_FETCH_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
-/// Largest cache TTL, in seconds, accepted for a fetched remote provider JWKS.
-pub const MAX_FEDERATION_JWKS_FETCH_CACHE_TTL_SECONDS: u64 = 86400;
 /// Default minimum interval, in seconds, between remote JWKS refreshes on a cached kid miss.
 pub const DEFAULT_FEDERATION_JWKS_FETCH_REFRESH_COOLDOWN_SECONDS: u64 = 30;
 /// Default bound, in bytes, for an inbound federation provider token/UserInfo response.
@@ -2497,14 +2491,17 @@ pub const DEFAULT_FEDERATION_PROVIDER_RESPONSE_MAX_BYTES: u64 = 1_048_576;
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FederationJwksFetchConfig {
-    /// Timeout, in seconds, for the remote JWKS HTTP fetch. Range 1..=60.
+    /// Timeout, in seconds, for the remote JWKS HTTP fetch. Any positive
+    /// `u64` is accepted and enforced as configured.
     #[serde(default = "default_federation_jwks_fetch_timeout_seconds")]
     pub timeout_seconds: u64,
-    /// Bound, in bytes, for the remote JWKS HTTP response body. Range 1..=16 MiB.
+    /// Bound, in bytes, for the remote JWKS HTTP response body. Any positive
+    /// `u64` is accepted; enforcement saturates to `usize`.
     #[serde(default = "default_federation_jwks_fetch_max_response_bytes")]
     pub max_response_bytes: u64,
-    /// TTL, in seconds, for the fetched JWKS in the shared cache. Zero disables
-    /// caching; otherwise range 1..=86400.
+    /// TTL, in seconds, for the fetched JWKS in the shared cache. Zero
+    /// disables caching; any positive `u64` is accepted (cache writes are
+    /// best-effort, so an unrepresentable deadline only forces a refetch).
     #[serde(default = "default_federation_jwks_fetch_cache_ttl_seconds")]
     pub cache_ttl_seconds: u64,
     /// Minimum interval, in seconds, between forced refreshes when a cached

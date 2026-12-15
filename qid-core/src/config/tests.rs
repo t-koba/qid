@@ -4670,28 +4670,12 @@ fn federation_jwks_fetch_rejects_invalid_values() {
         (
             (Box::new(|fetch: &mut FederationJwksFetchConfig| fetch.timeout_seconds = 0)
                 as Box<dyn Fn(&mut FederationJwksFetchConfig)>),
-            "timeout_seconds must be 1..=60",
-        ),
-        (
-            (Box::new(|fetch: &mut FederationJwksFetchConfig| fetch.timeout_seconds = 61)
-                as Box<dyn Fn(&mut FederationJwksFetchConfig)>),
-            "timeout_seconds must be 1..=60",
+            "timeout_seconds must be positive",
         ),
         (
             (Box::new(|fetch: &mut FederationJwksFetchConfig| fetch.max_response_bytes = 0)
                 as Box<dyn Fn(&mut FederationJwksFetchConfig)>),
-            "max_response_bytes must be 1..=16777216",
-        ),
-        (
-            (Box::new(|fetch: &mut FederationJwksFetchConfig| {
-                fetch.max_response_bytes = 16 * 1024 * 1024 + 1
-            }) as Box<dyn Fn(&mut FederationJwksFetchConfig)>),
-            "max_response_bytes must be 1..=16777216",
-        ),
-        (
-            (Box::new(|fetch: &mut FederationJwksFetchConfig| fetch.cache_ttl_seconds = 86401)
-                as Box<dyn Fn(&mut FederationJwksFetchConfig)>),
-            "cache_ttl_seconds must be 0..=86400",
+            "max_response_bytes must be positive",
         ),
         (
             (Box::new(|fetch: &mut FederationJwksFetchConfig| fetch.refresh_cooldown_seconds = 0)
@@ -4721,17 +4705,17 @@ fn federation_jwks_fetch_rejects_invalid_values() {
         .protocols
         .federation
         .jwks_fetch
-        .timeout_seconds = 60;
+        .timeout_seconds = 61;
     boundary.realms[0]
         .protocols
         .federation
         .jwks_fetch
-        .max_response_bytes = 16 * 1024 * 1024;
+        .max_response_bytes = 16 * 1024 * 1024 + 1;
     boundary.realms[0]
         .protocols
         .federation
         .jwks_fetch
-        .cache_ttl_seconds = 86400;
+        .cache_ttl_seconds = 86401;
     boundary.realms[0]
         .protocols
         .federation

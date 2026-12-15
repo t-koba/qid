@@ -6,6 +6,7 @@ use crate::{
     config::{OAuthResourceServerConfig, RealmConfig},
     error::{QidError, QidResult},
     jwt::JwtClaims,
+    models::Client,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -44,6 +45,21 @@ pub struct AuthorizeRequest {
 /// Grant types qid can redeem at the token endpoint. Registration and static
 /// client configuration share this set so that every configured grant is
 /// redeemable.
+/// Use-side binding of a persisted grant to the live client registration.
+///
+/// Every grant stores the internal registration identity (`Client.id`) that
+/// created it. A surviving record may only be consumed for the registration
+/// it names: deletion plus public-ID reuse must not let the new registration
+/// redeem the old one. An empty registration (rows written before the fence)
+/// never matches, so legacy records fail closed. CIMD codes use
+/// document-identity semantics (`client_registration_id` is the document URL,
+/// which is also the ephemeral client's id), so the same equality keeps
+/// registered-client authentication from redeeming a CIMD code and CIMD
+/// document authentication from redeeming a registered-client code.
+pub fn client_registration_matches(record_registration_id: &str, client: &Client) -> bool {
+    !record_registration_id.is_empty() && record_registration_id == client.id
+}
+
 pub fn is_supported_grant_type(grant_type: &str) -> bool {
     matches!(
         grant_type,
@@ -360,8 +376,8 @@ fn validate_scopes_per_target(
 #[cfg(test)]
 mod tests {
     use super::{
-        RedirectUriError, reject_sender_constrained_bearer_token, validate_authorization_details,
-        validate_redirect_uri,
+        RedirectUriError, client_registration_matches, reject_sender_constrained_bearer_token,
+        validate_authorization_details, validate_redirect_uri,
     };
     use crate::config::{
         OAuthProtocolConfig, OAuthResourceServerConfig, ProtocolConfig, RealmConfig,
@@ -732,6 +748,53 @@ mod tests {
                 "cnf-bearing token must fail closed as a bearer credential"
             );
         }
+    }
+
+    fn registration_client(id: &str, client_id: &str) -> crate::models::Client {
+        crate::models::Client {
+            id: id.to_string(),
+            realm_id: "test".to_string(),
+            client_id: client_id.to_string(),
+            client_type: crate::models::ClientType::Public,
+            token_endpoint_auth_method: "none".to_string(),
+            client_secret_hash: None,
+            mtls_certificate_thumbprints: Vec::new(),
+            jwks: serde_json::json!({ "keys": [] }),
+            redirect_uris: Vec::new(),
+            grant_types: Vec::new(),
+            client_name: None,
+            client_uri: None,
+            logo_uri: None,
+            contacts: Vec::new(),
+            post_logout_redirect_uris: Vec::new(),
+            default_max_age: None,
+            require_auth_time: false,
+            sector_identifier_uri: None,
+            subject_type: None,
+            backchannel_logout_uri: None,
+            frontchannel_logout_uri: None,
+            backchannel_client_notification_endpoint: None,
+            require_pushed_authorization_requests: false,
+        }
+    }
+
+    #[test]
+    fn registration_binds_grant_to_live_registration() {
+        let live = registration_client("reg-new", "public-id");
+        // The creating registration may consume its own record.
+        assert!(client_registration_matches("reg-new", &live));
+        // A recycled public id under a new registration does not satisfy a
+        // record bound to the deleted one, and legacy rows without a
+        // registration never match, even for the original public client.
+        assert!(!client_registration_matches("reg-old", &live));
+        assert!(!client_registration_matches("", &live));
+        // CIMD codes use document-identity semantics: the ephemeral client's
+        // id is the document URL, so the same equality separates the flows.
+        let document = "https://rp.example/client?version=1";
+        let cimd = registration_client(document, document);
+        assert!(client_registration_matches(document, &cimd));
+        assert!(!client_registration_matches(document, &live));
+        assert!(!client_registration_matches("reg-new", &cimd));
     }
 
     fn realm_with_resource_servers(

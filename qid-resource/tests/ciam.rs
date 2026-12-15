@@ -2262,3 +2262,92 @@ async fn password_screening_refusals_preserve_reset_proof_and_old_credential_for
         );
     }
 }
+
+#[tokio::test]
+async fn ciam_consent_evaluate_ignores_recycled_registration_grants() {
+    let (app, state) = setup().await;
+    state
+        .repo
+        .create_client(&test_helpers::sample_cross_realm_client(
+            "ciam-id-a",
+            "test",
+            "client-reuse",
+        ))
+        .await
+        .unwrap();
+    let cookie = add_session(&state, "user-ciam").await;
+    let grant_request = with_cookie(
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/test/ciam/consent/grants")
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                r#"{
+                    "id":"consent-reuse-1",
+                    "realm_id":"ignored",
+                    "user_id":"user-ciam",
+                    "client_id":"client-reuse",
+                    "granted_claims":["email"],
+                    "terms_version":"2026-06",
+                    "granted_at_epoch_seconds":1800000000,
+                    "revoked":false
+                }"#,
+            ))
+            .unwrap(),
+        &cookie,
+    );
+    let grant_response = app.clone().oneshot(grant_request).await.unwrap();
+    assert_eq!(grant_response.status(), StatusCode::CREATED);
+
+    // Control: the creating registration's grant counts.
+    let evaluate = || {
+        with_cookie(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/test/ciam/consent/evaluate")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    r#"{
+                        "user_id":"user-ciam",
+                        "client_id":"client-reuse",
+                        "requested_claims":["sub","email"],
+                        "granted_claims":[],
+                        "sensitive_claims":["email"]
+                    }"#,
+                ))
+                .unwrap(),
+            &cookie,
+        )
+    };
+    let evaluated = json(app.clone().oneshot(evaluate()).await.unwrap()).await;
+    assert_eq!(
+        evaluated["evaluation"]["released_claims"],
+        serde_json::json!(["email", "sub"])
+    );
+
+    // Deletion plus public-ID reuse starts without consent: the surviving
+    // grant names the deleted registration and must not count.
+    state
+        .repo
+        .delete_client(&RealmId("test".to_string()), "ciam-id-a")
+        .await
+        .unwrap();
+    state
+        .repo
+        .create_client(&test_helpers::sample_cross_realm_client(
+            "ciam-id-b",
+            "test",
+            "client-reuse",
+        ))
+        .await
+        .unwrap();
+    let reevaluated = json(app.clone().oneshot(evaluate()).await.unwrap()).await;
+    assert_eq!(
+        reevaluated["evaluation"]["released_claims"],
+        serde_json::json!(["sub"])
+    );
+    assert_eq!(
+        reevaluated["evaluation"]["denied_claims"],
+        serde_json::json!(["email"])
+    );
+}

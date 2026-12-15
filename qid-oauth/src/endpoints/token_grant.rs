@@ -82,6 +82,7 @@ pub(super) async fn redeem_code<R: Repository>(
         || !redirect_uri_matches
         || auth_code.client_id != client.client_id
         || auth_code.realm_id != client.realm_id
+        || !qid_core::oauth::client_registration_matches(&auth_code.client_registration_id, client)
     {
         return Err(QidError::Unauthorized {
             message: "invalid code".to_string(),
@@ -259,7 +260,12 @@ pub(super) async fn redeem_code<R: Repository>(
                 Some(auth_code.client_id.as_str()),
             )
             .await
-            .ok()?;
+            .ok()?
+            .into_iter()
+            .filter(|grant| {
+                qid_core::oauth::client_registration_matches(&grant.client_registration_id, client)
+            })
+            .collect::<Vec<_>>();
         let allowed_frameworks: Vec<&str> = policy
             .allowed_frameworks
             .iter()
@@ -564,6 +570,10 @@ pub async fn refresh_token_grant<R: Repository>(
         })?;
     if family.client_id != authenticated_client.client_id
         || family.realm_id != authenticated_client.realm_id
+        || !qid_core::oauth::client_registration_matches(
+            &family.client_registration_id,
+            authenticated_client,
+        )
     {
         return Err(QidError::Unauthorized {
             message: "refresh token was not issued to authenticated client".to_string(),
@@ -896,6 +906,7 @@ mod tests {
     include!("token_grant_rotation_tests.rs");
     include!("token_grant_auth_code_tests.rs");
     include!("token_grant_service_account_tests.rs");
+    include!("token_grant_registration_tests.rs");
     use std::collections::HashMap;
     use std::sync::Arc;
 

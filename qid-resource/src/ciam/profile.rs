@@ -249,11 +249,28 @@ pub async fn consent_evaluate<R: Repository>(
             .await
         {
             Ok(grants) => {
-                let granted = grants
-                    .into_iter()
-                    .filter(|grant| !grant.revoked)
-                    .flat_map(|grant| grant.granted_claims)
-                    .collect::<BTreeSet<_>>();
+                // Only the live registration's grants count: a recycled public
+                // ID under a new registration starts without consent, and
+                // legacy rows without a registration never count.
+                let live = state
+                    .repo
+                    .get_client_by_client_id(&RealmId(realm.clone()), &req.client_id)
+                    .await;
+                let granted = match live {
+                    Ok(Some(client)) => grants
+                        .into_iter()
+                        .filter(|grant| {
+                            !grant.revoked
+                                && qid_core::oauth::client_registration_matches(
+                                    &grant.client_registration_id,
+                                    &client,
+                                )
+                        })
+                        .flat_map(|grant| grant.granted_claims)
+                        .collect::<BTreeSet<_>>(),
+                    Ok(None) => BTreeSet::new(),
+                    Err(err) => return qid_http::error_response(err),
+                };
                 effective.granted_claims.extend(granted);
             }
             Err(err) => return qid_http::error_response(err),

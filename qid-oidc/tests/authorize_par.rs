@@ -6968,3 +6968,90 @@ async fn mtls_qid_side_assertion_contract_round_trip_and_mismatch_reject() {
     assert_eq!(denied["error"], "invalid_token");
     assert!(denied.get("sub").is_none());
 }
+
+#[tokio::test]
+async fn reregistered_client_cannot_consume_deleted_par_request() {
+    let (app, state) = setup().await;
+    let request_uri = "urn:ietf:params:oauth:request_uri:reuse-par";
+    store_par_request(
+        &state,
+        request_uri,
+        serde_json::json!({
+            "client_id": "par-client",
+            "response_type": "code",
+            "redirect_uri": "https://app.example.com/callback",
+            "scope": "openid profile",
+            "state": "state-from-par",
+            "code_challenge": util::sha256_base64url(PKCE_VERIFIER),
+            "code_challenge_method": "S256",
+        }),
+    )
+    .await;
+
+    // Control: the creating registration resolves its own pushed request.
+    let challenge = get_json(
+        app.clone(),
+        format!(
+            "{}?request_uri={}",
+            state.paths.authorize,
+            urlencoding::encode(request_uri)
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(challenge["client_id"], "par-client");
+
+    // Deletion ends the pushed request; recreating the public id under a
+    // new registration must not revive it.
+    state
+        .repo
+        .delete_client(
+            &qid_core::tenant::RealmId("test".to_string()),
+            "par-client-id",
+        )
+        .await
+        .unwrap();
+    state
+        .repo
+        .create_client(&Client {
+            id: "par-client-id-2".to_string(),
+            realm_id: "test".to_string(),
+            client_id: "par-client".to_string(),
+            client_type: ClientType::Public,
+            token_endpoint_auth_method: "none".to_string(),
+            client_secret_hash: None,
+            mtls_certificate_thumbprints: Vec::new(),
+            jwks: qid_core::models::default_client_jwks(),
+            redirect_uris: vec!["https://app.example.com/callback".to_string()],
+            grant_types: vec!["authorization_code".to_string()],
+            client_name: None,
+            client_uri: None,
+            logo_uri: None,
+            contacts: Vec::new(),
+            post_logout_redirect_uris: vec!["https://app.example.com/callback".to_string()],
+            default_max_age: None,
+            require_auth_time: false,
+            sector_identifier_uri: None,
+            subject_type: None,
+            backchannel_logout_uri: None,
+            frontchannel_logout_uri: None,
+            backchannel_client_notification_endpoint: None,
+            require_pushed_authorization_requests: false,
+        })
+        .await
+        .unwrap();
+    // The deletion sweep already marks the pushed request used; the
+    // registration check is the second layer. Either way the endpoint
+    // refuses it as an invalid PAR, without consuming anything new.
+    let refused = get_uri(
+        app,
+        format!(
+            "{}?request_uri={}",
+            state.paths.authorize,
+            urlencoding::encode(request_uri)
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+}

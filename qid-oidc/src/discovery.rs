@@ -1052,6 +1052,9 @@ async fn userinfo_verified_claims<R: Repository>(
         .await
         .ok()?
         .filter(|client| client.realm_id == realm.id && client.client_id == decoded.client_id)?;
+    if !qid_core::oauth::client_registration_matches(&family.client_registration_id, &client) {
+        return None;
+    }
     let policy =
         qid_core::identity_assurance::release_policy(realm, &client, &family.scopes, false)?;
     let narrowed = qid_core::identity_assurance::select(selector.0, policy)?;
@@ -1068,7 +1071,12 @@ async fn userinfo_verified_claims<R: Repository>(
             Some(decoded.client_id.as_str()),
         )
         .await
-        .ok()?;
+        .ok()?
+        .into_iter()
+        .filter(|grant| {
+            qid_core::oauth::client_registration_matches(&grant.client_registration_id, &client)
+        })
+        .collect::<Vec<_>>();
     let allowed_frameworks: Vec<&str> = policy
         .allowed_frameworks
         .iter()

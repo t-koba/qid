@@ -46,8 +46,10 @@ pub struct AuthorizationCode {
     pub client_id: String,
     /// Internal registration identity of the client that created this record
     /// (`Client.id`; for unregistered CIMD clients, the document URL). Stores refuse
-    /// creation once the named registration is gone; reads never check it,
-    /// so persisted rows written before the fence keep loading.
+    /// creation once the named registration is gone; consumption requires
+    /// it to equal the live client's id (see
+    /// `crate::oauth::client_registration_matches`), so legacy rows without
+    /// one fail closed.
     #[serde(default)]
     pub client_registration_id: String,
     pub user_id: String,
@@ -93,8 +95,10 @@ pub struct TokenFamily {
     pub client_id: String,
     /// Internal registration identity of the client that created this record
     /// (`Client.id`, never the reusable public `client_id`). Stores refuse
-    /// creation once the named registration is gone; reads never check it,
-    /// so persisted rows written before the fence keep loading.
+    /// creation once the named registration is gone; consumption requires
+    /// it to equal the live client's id (see
+    /// `crate::oauth::client_registration_matches`), so legacy rows without
+    /// one fail closed.
     #[serde(default)]
     pub client_registration_id: String,
     pub realm_id: String,
@@ -264,8 +268,10 @@ pub struct ParRequest {
     pub client_id: String,
     /// Internal registration identity of the client that created this record
     /// (`Client.id`, never the reusable public `client_id`). Stores refuse
-    /// creation once the named registration is gone; reads never check it,
-    /// so persisted rows written before the fence keep loading.
+    /// creation once the named registration is gone; consumption requires
+    /// it to equal the live client's id (see
+    /// `crate::oauth::client_registration_matches`), so legacy rows without
+    /// one fail closed.
     #[serde(default)]
     pub client_registration_id: String,
     pub realm_id: String,
@@ -283,8 +289,10 @@ pub struct DeviceAuthorizationGrant {
     pub client_id: String,
     /// Internal registration identity of the client that created this record
     /// (`Client.id`, never the reusable public `client_id`). Stores refuse
-    /// creation once the named registration is gone; reads never check it,
-    /// so persisted rows written before the fence keep loading.
+    /// creation once the named registration is gone; consumption requires
+    /// it to equal the live client's id (see
+    /// `crate::oauth::client_registration_matches`), so legacy rows without
+    /// one fail closed.
     #[serde(default)]
     pub client_registration_id: String,
     pub realm_id: String,
@@ -315,8 +323,10 @@ pub struct BackchannelAuthenticationGrant {
     pub client_id: String,
     /// Internal registration identity of the client that created this record
     /// (`Client.id`, never the reusable public `client_id`). Stores refuse
-    /// creation once the named registration is gone; reads never check it,
-    /// so persisted rows written before the fence keep loading.
+    /// creation once the named registration is gone; consumption requires
+    /// it to equal the live client's id (see
+    /// `crate::oauth::client_registration_matches`), so legacy rows without
+    /// one fail closed.
     #[serde(default)]
     pub client_registration_id: String,
     pub realm_id: String,

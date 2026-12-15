@@ -13,8 +13,10 @@ pub struct CiamConsentGrant {
     pub client_id: String,
     /// Internal registration identity of the client that created this record
     /// (`Client.id`, never the reusable public `client_id`). Stores refuse
-    /// creation once the named registration is gone; reads never check it,
-    /// so persisted rows written before the fence keep loading.
+    /// creation once the named registration is gone; consumption requires
+    /// it to equal the live client's id (see
+    /// `crate::oauth::client_registration_matches`), so legacy rows without
+    /// one fail closed.
     #[serde(default)]
     pub client_registration_id: String,
     pub granted_claims: Vec<String>,

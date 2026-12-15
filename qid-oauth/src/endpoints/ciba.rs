@@ -455,6 +455,11 @@ pub(crate) async fn ciba_grant<R: Repository>(
         .ok_or_else(|| QidError::NotFound {
             resource: format!("client {}", grant.client_id),
         })?;
+    if !qid_core::oauth::client_registration_matches(&grant.client_registration_id, &client) {
+        return Err(QidError::Unauthorized {
+            message: "client_id does not match auth_req_id".to_string(),
+        });
+    }
     let sub_override = super::token::pairwise_sub_override(realm_config, &client, &user.id)?;
     state
         .repo

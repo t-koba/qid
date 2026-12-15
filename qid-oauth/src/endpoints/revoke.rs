@@ -185,7 +185,10 @@ async fn revoke_refresh_token_family_if_owned<R: Repository>(
     let Some(family) = state.repo.get_token_family(family_id).await? else {
         return Ok(false);
     };
-    if family.client_id != client.client_id || family.realm_id != client.realm_id {
+    if family.client_id != client.client_id
+        || family.realm_id != client.realm_id
+        || !qid_core::oauth::client_registration_matches(&family.client_registration_id, client)
+    {
         return Ok(false);
     }
     let repo = &*state.repo;

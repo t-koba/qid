@@ -484,6 +484,11 @@ pub(crate) async fn device_code_grant<R: Repository>(
         .ok_or_else(|| QidError::NotFound {
             resource: format!("client {}", grant.client_id),
         })?;
+    if !qid_core::oauth::client_registration_matches(&grant.client_registration_id, &client) {
+        return Err(QidError::Unauthorized {
+            message: "client_id does not match device_code".to_string(),
+        });
+    }
     let pairwise_subject = super::token::pairwise_sub_override(realm_config, &client, &user.id)?;
     state
         .repo
@@ -1010,5 +1015,227 @@ mod tests {
                 assert_eq!(token["scope"], "api");
             }
         }
+    }
+
+    fn reuse_test_client(id: &str, client_id: &str) -> Client {
+        Client {
+            id: id.to_string(),
+            realm_id: "test".to_string(),
+            client_id: client_id.to_string(),
+            client_type: ClientType::Public,
+            token_endpoint_auth_method: "none".to_string(),
+            client_secret_hash: None,
+            mtls_certificate_thumbprints: Vec::new(),
+            jwks: serde_json::json!({"keys": []}),
+            redirect_uris: Vec::new(),
+            grant_types: vec![
+                "urn:ietf:params:oauth:grant-type:device_code".into(),
+                "urn:openid:params:grant-type:ciba".into(),
+            ],
+            client_name: None,
+            client_uri: None,
+            logo_uri: None,
+            contacts: Vec::new(),
+            post_logout_redirect_uris: Vec::new(),
+            default_max_age: None,
+            require_auth_time: false,
+            sector_identifier_uri: None,
+            subject_type: None,
+            backchannel_logout_uri: None,
+            frontchannel_logout_uri: None,
+            backchannel_client_notification_endpoint: None,
+            require_pushed_authorization_requests: false,
+        }
+    }
+
+    async fn reuse_test_state() -> (Arc<SharedState<FileRepository>>, Arc<FileRepository>) {
+        let dir = TestDirectory(
+            std::env::temp_dir().join(format!("qid_device_reuse_{}", ulid::Ulid::new())),
+        );
+        let repo = Arc::new(
+            FileRepository::new(dir.0.join("store.json").to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        repo.migrate().await.unwrap();
+        let mut config = test_helpers::test_config();
+        config.realms[0]
+            .protocols
+            .oauth
+            .device_authorization
+            .enabled = true;
+        config.realms[0].protocols.oauth.ciba.enabled = true;
+        repo.create_realm(
+            &"tenant".into(),
+            &"test".into(),
+            &config.realms[0].issuer,
+            None,
+        )
+        .await
+        .unwrap();
+        repo.create_user(&User {
+            id: "reuse-user".into(),
+            realm_id: "test".into(),
+            email: None,
+            email_verified: false,
+            display_name: None,
+            failed_login_attempts: 0,
+            locked_until: None,
+            org: None,
+        })
+        .await
+        .unwrap();
+        let state = Arc::new(
+            SharedState::new(
+                config,
+                repo.clone(),
+                Arc::new(LocalSigner::from_secret("test", b"test-secret-for-tests")),
+                serde_json::json!({"keys": []}),
+            )
+            .unwrap(),
+        );
+        (state, repo)
+    }
+
+    #[tokio::test]
+    async fn reregistered_client_cannot_redeem_deleted_device_grant() {
+        let (state, repo) = reuse_test_state().await;
+        repo.create_client(&reuse_test_client("reg-a", "reuse-client"))
+            .await
+            .unwrap();
+        let now = qid_core::util::now_seconds();
+        let device_code = "reuse-device-code";
+        repo.store_device_authorization_grant(&DeviceAuthorizationGrant {
+            client_registration_id: "reg-a".into(),
+            device_code_hash: qid_core::util::sha256_base64url(device_code),
+            user_code: "ABCD-EFGH".into(),
+            client_id: "reuse-client".into(),
+            realm_id: "test".into(),
+            scopes: vec![],
+            resource: vec![],
+            audience: vec![],
+            user_id: Some("reuse-user".into()),
+            expires_at: now + 600,
+            approved_at: Some(now),
+            consumed: false,
+            last_poll_at: None,
+            poll_interval_seconds: 5,
+            created_at: now,
+        })
+        .await
+        .unwrap();
+        // Control: the creating registration redeems its approved grant.
+        device_code_grant(
+            &state,
+            &TokenRequest {
+                grant_type: "urn:ietf:params:oauth:grant-type:device_code".into(),
+                client_id: Some("reuse-client".into()),
+                device_code: Some(device_code.into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let device_code = "reuse-device-code-2";
+        repo.store_device_authorization_grant(&DeviceAuthorizationGrant {
+            client_registration_id: "reg-a".into(),
+            device_code_hash: qid_core::util::sha256_base64url(device_code),
+            user_code: "IJKL-MNOP".into(),
+            client_id: "reuse-client".into(),
+            realm_id: "test".into(),
+            scopes: vec![],
+            resource: vec![],
+            audience: vec![],
+            user_id: Some("reuse-user".into()),
+            expires_at: now + 600,
+            approved_at: Some(now),
+            consumed: false,
+            last_poll_at: None,
+            poll_interval_seconds: 5,
+            created_at: now,
+        })
+        .await
+        .unwrap();
+        repo.delete_client(&RealmId::from("test"), "reg-a")
+            .await
+            .unwrap();
+        repo.create_client(&reuse_test_client("reg-b", "reuse-client"))
+            .await
+            .unwrap();
+        // The deletion sweep already consumes the grant; the registration
+        // check is the second layer. Either way redemption stays refused.
+        let error = device_code_grant(
+            &state,
+            &TokenRequest {
+                grant_type: "urn:ietf:params:oauth:grant-type:device_code".into(),
+                client_id: Some("reuse-client".into()),
+                device_code: Some(device_code.into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("recreated registration must not redeem the deleted device grant");
+        assert!(
+            matches!(error, QidError::Unauthorized { .. }),
+            "device grant reuse must stay unauthorized, got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reregistered_client_cannot_redeem_deleted_ciba_grant() {
+        use qid_core::models::BackchannelAuthenticationGrant;
+        let (state, repo) = reuse_test_state().await;
+        repo.create_client(&reuse_test_client("reg-a", "reuse-client"))
+            .await
+            .unwrap();
+        let now = qid_core::util::now_seconds();
+        let auth_req_id = "reuse-auth-req-id";
+        repo.store_backchannel_authentication_grant(&BackchannelAuthenticationGrant {
+            client_registration_id: "reg-a".into(),
+            auth_req_id_hash: qid_core::util::sha256_base64url(auth_req_id),
+            client_id: "reuse-client".into(),
+            realm_id: "test".into(),
+            login_hint: "reuse-user".into(),
+            binding_message: None,
+            scopes: vec![],
+            resource: vec![],
+            audience: vec![],
+            user_id: Some("reuse-user".into()),
+            expires_at: now + 600,
+            approved_at: Some(now),
+            consumed: false,
+            last_poll_at: None,
+            poll_interval_seconds: 5,
+            created_at: now,
+        })
+        .await
+        .unwrap();
+        repo.delete_client(&RealmId::from("test"), "reg-a")
+            .await
+            .unwrap();
+        repo.create_client(&reuse_test_client("reg-b", "reuse-client"))
+            .await
+            .unwrap();
+        // The deletion sweep already consumes the grant; the registration
+        // check is the second layer. Either way redemption stays refused.
+        let error = super::super::ciba_grant(
+            &state,
+            &TokenRequest {
+                grant_type: "urn:openid:params:grant-type:ciba".into(),
+                client_id: Some("reuse-client".into()),
+                auth_req_id: Some(auth_req_id.into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("recreated registration must not redeem the deleted CIBA grant");
+        assert!(
+            matches!(error, QidError::Unauthorized { .. }),
+            "CIBA grant reuse must stay unauthorized, got {error:?}"
+        );
     }
 }

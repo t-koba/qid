@@ -637,15 +637,18 @@ async fn resolve_authorize_request<R: Repository>(
     }
 
     require_authorize_fields(&merged)?;
-    if consume_par {
-        state.repo.mark_par_request_used(request_uri).await?;
-    }
     let client = match client {
         Some(client) => client,
         None => resolve_client_by_id(state, &merged.client_id)
             .await?
             .ok_or_else(|| bad_request("client_id required"))?,
     };
+    if !qid_core::oauth::client_registration_matches(&par.client_registration_id, &client) {
+        return Err(unauthorized("request_uri client mismatch"));
+    }
+    if consume_par {
+        state.repo.mark_par_request_used(request_uri).await?;
+    }
     Ok((merged, client))
 }
 

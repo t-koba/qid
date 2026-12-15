@@ -395,3 +395,46 @@ async fn revoke_route_hints_preserve_empty_success_without_writes_for_invalid_to
         }
     }
 }
+
+#[tokio::test]
+async fn revoke_ignores_family_of_recycled_public_client_id() {
+    let (_file, state) = fixture().await;
+    let repo = &*state.repo;
+    seed_families(repo).await;
+    // Deletion ends the family under the old registration; recreating the
+    // public id under a new registration must not act on it again.
+    repo.delete_client(&qid_core::tenant::RealmId("test".into()), "client-record")
+        .await
+        .unwrap();
+    let mut registration = client();
+    registration.id = "client-record-2".into();
+    repo.create_client(&registration).await.unwrap();
+    assert!(take_family_revokes().is_empty());
+    let token = signed_token(&state, "refresh-jti", Some("family"), "client");
+    let response = crate::routes(&state.paths, state.config.server.max_dcr_request_bytes)
+        .with_state(state.clone())
+        .oneshot(request_with_hint(
+            &state.paths.revoke,
+            &token,
+            Some("refresh_token"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert!(
+        axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // The new registration is not the family's owner, so the endpoint
+    // performs no family write at all.
+    assert!(take_family_revokes().is_empty());
+    assert!(
+        repo.get_token_family("family")
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+}

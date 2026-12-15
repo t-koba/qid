@@ -482,6 +482,12 @@ impl ServerConfig {
                     .to_string(),
             });
         }
+        if usize::try_from(self.dcr_registration_access_token_ttl_seconds).is_err() {
+            return Err(QidError::Config {
+                message: "server.dcr_registration_access_token_ttl_seconds must fit the expiry claim representation (usize)"
+                    .to_string(),
+            });
+        }
         if self.http_message_signatures.enabled
             && self.http_message_signatures.require_content_digest
             && self.max_dcr_request_bytes > CONTENT_DIGEST_MAX_BODY_BYTES

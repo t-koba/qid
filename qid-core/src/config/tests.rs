@@ -924,6 +924,23 @@ fn server_dcr_registration_access_token_ttl_defaults_and_rejects_zero() {
             .contains("server.dcr_registration_access_token_ttl_seconds must be positive"),
         "{err}"
     );
+
+    let mut config = minimal_config();
+    config.server.dcr_registration_access_token_ttl_seconds = usize::MAX as u64;
+    assert!(config.validate().is_ok());
+
+    if (usize::MAX as u64) < u64::MAX {
+        let mut config = minimal_config();
+        config.server.dcr_registration_access_token_ttl_seconds =
+            (usize::MAX as u64).saturating_add(1);
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.message().contains(
+                "server.dcr_registration_access_token_ttl_seconds must fit the expiry claim representation (usize)"
+            ),
+            "{err}"
+        );
+    }
 }
 
 #[test]

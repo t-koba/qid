@@ -1585,7 +1585,9 @@ fn stage_sync_test_events(sidecar: &std::path::Path) -> Vec<&'static str> {
         .collect()
 }
 
+// Only the cfg(unix) persistence tests arm a one-shot sync failure.
 #[cfg(test)]
+#[cfg(unix)]
 fn stage_sync_test_fail_next(sidecar: &std::path::Path, name: &'static str) {
     stage_sync_test_state()
         .lock()

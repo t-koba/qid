@@ -4645,6 +4645,66 @@ fn federation_jwks_fetch_rejects_invalid_values() {
 }
 
 #[test]
+fn federation_provider_response_max_bytes_defaults_and_rejects_invalid_values() {
+    let config = minimal_config();
+    assert_eq!(
+        config.realms[0]
+            .protocols
+            .federation
+            .provider_response_max_bytes,
+        DEFAULT_FEDERATION_PROVIDER_RESPONSE_MAX_BYTES
+    );
+    assert_eq!(
+        config.realms[0]
+            .protocols
+            .federation
+            .provider_response_max_bytes,
+        1_048_576,
+        "documented federation provider response bound is 1 MiB"
+    );
+    let parsed: FederationProtocolConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert_eq!(
+        parsed.provider_response_max_bytes,
+        DEFAULT_FEDERATION_PROVIDER_RESPONSE_MAX_BYTES
+    );
+
+    for invalid in [0, 16 * 1024 * 1024 + 1] {
+        let mut config = minimal_config();
+        config.realms[0]
+            .protocols
+            .federation
+            .provider_response_max_bytes = invalid;
+        let message = config.validate().unwrap_err().message().to_string();
+        assert!(
+            message.contains("provider_response_max_bytes must be 1..=16777216"),
+            "unexpected validation result: {message}"
+        );
+    }
+
+    let mut boundary = minimal_config();
+    boundary.realms[0]
+        .protocols
+        .federation
+        .provider_response_max_bytes = 16 * 1024 * 1024;
+    boundary
+        .validate()
+        .expect("16 MiB provider responses stay valid");
+
+    assert!(
+        serde_json::from_value::<FederationProtocolConfig>(
+            serde_json::json!({"provider_response_max_bytes": "large"})
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<FederationProtocolConfig>(
+            serde_json::json!({"unknown_key": true})
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn inbound_provider_authorization_response_iss_parameter_defaults_false_and_deserializes_true() {
     let defaults: InboundProviderConfig = serde_json::from_value(serde_json::json!({
         "id": "default-oidc",

@@ -27,13 +27,50 @@ fn provider_http_client() -> Result<reqwest::Client, QidError> {
         })
 }
 
+/// Read a provider token/UserInfo body with an early `Content-Length`
+/// rejection followed by streaming `chunk` reads bounded by `max`.
+async fn read_bounded_provider_body(
+    response: reqwest::Response,
+    max_response_bytes: u64,
+    kind: &str,
+) -> Result<Vec<u8>, QidError> {
+    if let Some(declared) = response.content_length()
+        && declared > max_response_bytes
+    {
+        return Err(QidError::BadRequest {
+            message: format!("{kind} response exceeds {max_response_bytes} bytes"),
+        });
+    }
+    let max = usize::try_from(max_response_bytes).unwrap_or(usize::MAX);
+    let mut body: Vec<u8> = Vec::new();
+    let mut stream = response;
+    loop {
+        let chunk = stream.chunk().await.map_err(|e| QidError::BadRequest {
+            message: format!("{kind} response read failed: {e}"),
+        })?;
+        let Some(bytes) = chunk else { break };
+        if body.len().saturating_add(bytes.len()) > max {
+            return Err(QidError::BadRequest {
+                message: format!("{kind} response exceeds {max_response_bytes} bytes"),
+            });
+        }
+        body.extend_from_slice(&bytes);
+    }
+    Ok(body)
+}
+
 /// Exchange an authorization code for tokens at the external provider's token endpoint.
+///
+/// `provider_response_max_bytes` bounds the response body with an early
+/// `Content-Length` rejection and streaming `chunk` reads. The client keeps
+/// the shared 30-second timeout and refuses to follow redirects.
 pub async fn exchange_code_for_tokens(
     token_url: &str,
     client_id: &str,
     client_secret: &str,
     code: &str,
     redirect_uri: &str,
+    provider_response_max_bytes: u64,
 ) -> Result<serde_json::Value, QidError> {
     let client = provider_http_client()?;
     let params = [
@@ -52,9 +89,8 @@ pub async fn exchange_code_for_tokens(
             message: format!("token exchange request failed: {e}"),
         })?;
     let status = resp.status();
-    let bytes = resp.bytes().await.map_err(|e| QidError::BadRequest {
-        message: format!("token exchange response read failed: {e}"),
-    })?;
+    let bytes =
+        read_bounded_provider_body(resp, provider_response_max_bytes, "token exchange").await?;
     let body = parse_response_body(&bytes).map_err(|e| QidError::BadRequest {
         message: format!("token exchange response parse failed: {e}"),
     })?;
@@ -72,9 +108,14 @@ pub async fn exchange_code_for_tokens(
 }
 
 /// Fetch user claims from the userinfo endpoint using an access token.
+///
+/// `provider_response_max_bytes` bounds the response body with an early
+/// `Content-Length` rejection and streaming `chunk` reads. The client keeps
+/// the shared 30-second timeout and refuses to follow redirects.
 pub async fn fetch_userinfo(
     userinfo_url: &str,
     access_token: &str,
+    provider_response_max_bytes: u64,
 ) -> Result<serde_json::Value, QidError> {
     let client = provider_http_client()?;
     let resp = client
@@ -86,9 +127,7 @@ pub async fn fetch_userinfo(
             message: format!("userinfo request failed: {e}"),
         })?;
     let status = resp.status();
-    let bytes = resp.bytes().await.map_err(|e| QidError::BadRequest {
-        message: format!("userinfo response read failed: {e}"),
-    })?;
+    let bytes = read_bounded_provider_body(resp, provider_response_max_bytes, "userinfo").await?;
     let body = parse_response_body(&bytes).map_err(|e| QidError::BadRequest {
         message: format!("userinfo response parse failed: {e}"),
     })?;
@@ -109,6 +148,7 @@ async fn extract_claims_from_userinfo(
     token_response: &serde_json::Value,
     userinfo_url: Option<&str>,
     expected_issuer: &str,
+    provider_response_max_bytes: u64,
 ) -> Result<ExternalIdentityClaims, QidError> {
     let access_token = token_response
         .get("access_token")
@@ -119,7 +159,7 @@ async fn extract_claims_from_userinfo(
     let userinfo_url = userinfo_url.ok_or_else(|| QidError::BadRequest {
         message: "userinfo_url required when ID token is not available".to_string(),
     })?;
-    let userinfo = fetch_userinfo(userinfo_url, access_token).await?;
+    let userinfo = fetch_userinfo(userinfo_url, access_token, provider_response_max_bytes).await?;
     let sub = extract_oidc_subject(&userinfo, "userinfo")?;
     let claims = userinfo
         .as_object()
@@ -163,6 +203,7 @@ pub(crate) async fn resolve_claims_from_token_response<R: Repository>(
     provider: &InboundIdentityProvider,
     token_response: &serde_json::Value,
     jwks_fetch: &qid_core::config::FederationJwksFetchConfig,
+    provider_response_max_bytes: u64,
 ) -> Result<ExternalIdentityClaims, ResolveClaimsError> {
     if let Some(id_token_value) = token_response.get("id_token") {
         let id_token = id_token_value.as_str().ok_or_else(|| {
@@ -188,6 +229,7 @@ pub(crate) async fn resolve_claims_from_token_response<R: Repository>(
         token_response,
         provider.userinfo_url.as_deref(),
         &provider.issuer,
+        provider_response_max_bytes,
     )
     .await
     .map_err(ResolveClaimsError::Extraction)
@@ -359,6 +401,10 @@ async fn oidc_inbound_callback_inner<R: Repository>(
         client_secret,
         &params.code,
         &redirect_uri,
+        realm_config
+            .protocols
+            .federation
+            .provider_response_max_bytes,
     )
     .await
     {
@@ -384,6 +430,10 @@ async fn oidc_inbound_callback_inner<R: Repository>(
         &provider,
         &token_resp,
         &realm_config.protocols.federation.jwks_fetch,
+        realm_config
+            .protocols
+            .federation
+            .provider_response_max_bytes,
     )
     .await
     {
@@ -527,15 +577,20 @@ mod tests {
                 "client-secret",
                 "authorization-code",
                 "http://qid.test/callback",
+                1_048_576,
             )
             .await
             .is_err(),
             "a token endpoint 307 must fail instead of forwarding its request body"
         );
         assert!(
-            fetch_userinfo(&format!("{provider_url}/userinfo"), "access-token")
-                .await
-                .is_err(),
+            fetch_userinfo(
+                &format!("{provider_url}/userinfo"),
+                "access-token",
+                1_048_576
+            )
+            .await
+            .is_err(),
             "a UserInfo 308 must fail instead of forwarding its bearer token"
         );
 
@@ -546,6 +601,174 @@ mod tests {
             0,
             "redirect target must never receive a code-exchange body or bearer token"
         );
+    }
+
+    async fn oversized_json_stub(
+        path: &str,
+        padding_len: usize,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let body = serde_json::json!({
+            "access_token": "stub-access-token",
+            "sub": "user-123",
+            "padding": "p".repeat(padding_len),
+        });
+        let route = path.to_string();
+        let app = if route == "/token" {
+            Router::new().route(
+                "/token",
+                post(move || {
+                    let body = body.clone();
+                    async move { axum::Json(body) }
+                }),
+            )
+        } else {
+            Router::new().route(
+                "/userinfo",
+                get(move || {
+                    let body = body.clone();
+                    async move { axum::Json(body) }
+                }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("oversized stub listener");
+        let address = listener.local_addr().expect("oversized stub address");
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{address}"), task)
+    }
+
+    /// Small raw loopback server that answers with a `Transfer-Encoding:
+    /// chunked` body and no `Content-Length`, so the bound can only be
+    /// enforced while streaming `chunk`s.
+    async fn chunked_stub(chunks: Vec<Vec<u8>>) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("chunked stub listener");
+        let address = listener.local_addr().expect("chunked stub address");
+        let task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut request = vec![0u8; 8192];
+            let _ = socket.read(&mut request).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+                )
+                .await;
+            for chunk in chunks {
+                let header = format!("{:X}\r\n", chunk.len());
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&chunk).await;
+                let _ = socket.write_all(b"\r\n").await;
+            }
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+        });
+        (format!("http://{address}"), task)
+    }
+
+    #[tokio::test]
+    async fn provider_token_response_over_bound_fails_before_parsing() {
+        let (base_url, server) = oversized_json_stub("/token", 512).await;
+        let error = exchange_code_for_tokens(
+            &format!("{base_url}/token"),
+            "client-id",
+            "client-secret",
+            "authorization-code",
+            "http://qid.test/callback",
+            64,
+        )
+        .await
+        .expect_err("an oversized token body must fail");
+        assert!(
+            error.to_string().contains("exceeds 64 bytes"),
+            "oversize must report its bound: {error}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn provider_userinfo_response_over_bound_fails_before_parsing() {
+        let (base_url, server) = oversized_json_stub("/userinfo", 512).await;
+        let error = fetch_userinfo(&format!("{base_url}/userinfo"), "access-token", 64)
+            .await
+            .expect_err("an oversized UserInfo body must fail");
+        assert!(
+            error.to_string().contains("exceeds 64 bytes"),
+            "oversize must report its bound: {error}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn provider_chunked_token_response_over_bound_fails_while_streaming() {
+        let prefix = br#"{"access_token":"#.to_vec();
+        let filler = vec![b'p'; 48];
+        let suffix = br#"","sub":"user-123"}"#.to_vec();
+        let (base_url, server) = chunked_stub(vec![prefix, filler, suffix]).await;
+        let error = exchange_code_for_tokens(
+            &format!("{base_url}/token"),
+            "client-id",
+            "client-secret",
+            "authorization-code",
+            "http://qid.test/callback",
+            64,
+        )
+        .await
+        .expect_err("a chunked token body over the bound must fail while streaming");
+        assert!(
+            error.to_string().contains("exceeds 64 bytes"),
+            "streamed oversize must report its bound: {error}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn provider_chunked_userinfo_response_over_bound_fails_while_streaming() {
+        let prefix = br#"{"sub":"#.to_vec();
+        let filler = vec![b'u'; 48];
+        let suffix = br#""}"#.to_vec();
+        let (base_url, server) = chunked_stub(vec![prefix, filler, suffix]).await;
+        let error = fetch_userinfo(&format!("{base_url}/userinfo"), "access-token", 16)
+            .await
+            .expect_err("a chunked UserInfo body over the bound must fail while streaming");
+        assert!(
+            error.to_string().contains("exceeds 16 bytes"),
+            "streamed oversize must report its bound: {error}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc_callback_rejects_oversized_token_response_before_identity_effects() {
+        let (base_url, server) = tx_test::provider_stub().await;
+        let mut fixture = tx_test::fixture("corp-oidc", "oidc", &base_url).await;
+        Arc::get_mut(&mut fixture.state)
+            .expect("fixture state is unique")
+            .config
+            .realms[0]
+            .protocols
+            .federation
+            .provider_response_max_bytes = 1;
+        let (proof, cookie) = tx_test::issue_transaction(&fixture.state, "test", "corp-oidc").await;
+
+        let (status, body) = routed_callback(
+            &fixture.state,
+            "/oidc/callback",
+            Some(&proof),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"], "token_exchange_failed");
+        tx_test::assert_no_identity_effects(&fixture, "corp-oidc").await;
+
+        server.abort();
     }
 
     fn callback_headers(cookie: Option<&str>) -> HeaderMap {
@@ -1187,6 +1410,10 @@ mod tests {
                 .protocols
                 .federation
                 .jwks_fetch,
+            fixture.state.config.realms[0]
+                .protocols
+                .federation
+                .provider_response_max_bytes,
         )
         .await;
         assert!(

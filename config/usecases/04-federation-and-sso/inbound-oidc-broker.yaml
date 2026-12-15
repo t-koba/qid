@@ -45,6 +45,9 @@ realms:
           max_response_bytes: 1048576
           cache_ttl_seconds: 300
           refresh_cooldown_seconds: 30
+        # Bound for provider token/UserInfo bodies (30s no-redirect client,
+        # early Content-Length rejection plus streaming; chunked still bounded).
+        provider_response_max_bytes: 1048576
         inbound_providers:
           - id: partner-oidc
             kind: oidc

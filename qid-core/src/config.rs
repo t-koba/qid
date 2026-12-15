@@ -2046,6 +2046,17 @@ impl RealmConfig {
                 ),
             });
         }
+        let provider_max = self.protocols.federation.provider_response_max_bytes;
+        if provider_max == 0
+            || provider_max > crate::config::protocol::MAX_FEDERATION_PROVIDER_RESPONSE_MAX_BYTES
+        {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {} federation.provider_response_max_bytes must be 1..=16777216",
+                    self.id
+                ),
+            });
+        }
         for provider in &self.protocols.federation.inbound_providers {
             if !is_stable_provider_id(&provider.id) {
                 return Err(QidError::Config {

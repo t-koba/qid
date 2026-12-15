@@ -716,7 +716,7 @@ Validation rules:
 | `saml` | SAML IdP routes, metadata signing, assertion signing/encryption, SP registration, clock skew. SP signing certificates accept PEM or bare standard base64 DER; encryption certificates require a compact bare standard base64 DER value. |
 | `scim` | SCIM base path, cursor secret, callback host allowlist, [Bulk limits](#scim-bulk-limits), and optional [custom User schemas](#scim-custom-user-schemas). |
 | `fedcm` | FedCM route surface. The `enabled` switch decides whether a realm serves the FedCM routes and appears in the FedCM discovery documents; it is off unless the configuration sets it. |
-| `federation` | Inbound OIDC/SAML/social/Kerberos providers, claim mappings, per-provider `trusted_audiences`, optional per-provider `authorization_response_iss_parameter_supported` (default `false`), and `transaction_ttl_seconds` (default 300, must be positive). |
+| `federation` | Inbound OIDC/SAML/social/Kerberos providers, claim mappings, per-provider `trusted_audiences`, optional per-provider `authorization_response_iss_parameter_supported` (default `false`), `transaction_ttl_seconds` (default 300, must be positive), and `provider_response_max_bytes` (default 1 MiB, range `1..=16777216`). |
 | `directory` | LDAP, Active Directory, CSV HR pulls, and inbound HR webhook bindings; sync filters and attribute mapping apply only to pulls. |
 | `ciam` | Consent, progressive profile, identity proofing, privacy dashboard. |
 | `vc` | Dedicated issuer key reference and credential lifetime ceiling; the deployment serves qid-private VC routes plus OID4VCI `jwt_vc_json` for supported asymmetric issuer signers; `dc+sd-jwt` additionally requires a valid HTTPS `server.public_base_url`. |
@@ -1039,8 +1039,20 @@ Remote fetching is configured per realm under
 | `refresh_cooldown_seconds` | `30` | positive `u64` seconds | Minimum interval between forced refreshes when a cached set misses the token `kid`; an unrepresentable cache TTL fails the refresh closed. |
 
 Omitting `jwks_fetch` keeps all four defaults; unknown keys are rejected, and
-out-of-range values fail realm validation. Both OIDC (`/federation/:realm/oidc/callback`)
-and social (`/federation/:realm/social/:provider/callback` and
+out-of-range values fail realm validation. Token and UserInfo response size is
+configured separately under
+`realms[].protocols.federation.provider_response_max_bytes`:
+
+| Field | Default | Valid range | Meaning |
+| --- | --- | --- | --- |
+| `provider_response_max_bytes` | `1048576` (1 MiB) | `1..=16777216` (16 MiB) | Bound for token and UserInfo response bodies. |
+
+An over-limit `Content-Length` is rejected before reading; chunked bodies are
+bounded while streaming. Oversize token bodies fail as `token_exchange_failed`
+and oversize UserInfo bodies fail as `claim_extraction_failed`, both before any
+link/user/audit writes. The 30-second provider client does not follow redirects.
+Both OIDC (`/federation/:realm/oidc/callback`) and social
+(`/federation/:realm/social/:provider/callback` and
 `/federation/:realm/social/id/:provider/callback`) callbacks share the same
 async resolution/verification helper: verification failures return
 `id_token_verification_failed` before any link/user/audit writes and never

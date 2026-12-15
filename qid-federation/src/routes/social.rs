@@ -209,6 +209,10 @@ async fn social_login_callback_inner<R: Repository>(
         client_secret,
         &params.code,
         &redirect_uri,
+        realm_config
+            .protocols
+            .federation
+            .provider_response_max_bytes,
     )
     .await
     {
@@ -234,6 +238,10 @@ async fn social_login_callback_inner<R: Repository>(
         &provider,
         &token_resp,
         &realm_config.protocols.federation.jwks_fetch,
+        realm_config
+            .protocols
+            .federation
+            .provider_response_max_bytes,
     )
     .await
     {

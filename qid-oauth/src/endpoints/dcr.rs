@@ -1699,9 +1699,9 @@ mod tests {
         )
     }
 
-    async fn dcr_management_status_and_body(
+    async fn dcr_management_status_and_body<R: Repository>(
         app: &Router,
-        state: &Arc<SharedState<SqlRepository>>,
+        state: &Arc<SharedState<R>>,
         method: Method,
         client_id: &str,
         auth: Option<String>,
@@ -1727,8 +1727,8 @@ mod tests {
         (status, json)
     }
 
-    async fn assert_dcr_disabled_management_hides_existence(
-        state: &Arc<SharedState<SqlRepository>>,
+    async fn assert_dcr_disabled_management_hides_existence<R: Repository>(
+        state: &Arc<SharedState<R>>,
     ) {
         const PUBLIC_ID: &str = "dcr-disabled-client";
         const MISSING_ID: &str = "dcr-disabled-missing";
@@ -1848,116 +1848,7 @@ mod tests {
         .await
         .unwrap();
         let state = dcr_disabled_state(repo.clone());
-        let app = crate::routes(&state.paths, state.config.server.max_dcr_request_bytes)
-            .with_state(state.clone());
-        const PUBLIC_ID: &str = "dcr-disabled-client";
-        const MISSING_ID: &str = "dcr-disabled-missing";
-        const ISSUER: &str = "https://id.example.com";
-        let client = dcr_binding_client("disabled-client-record", PUBLIC_ID, "disabled");
-        state.repo.create_client(&client).await.unwrap();
-        let rat = sign_dcr_registration_access_token(
-            &state,
-            ISSUER,
-            PUBLIC_ID,
-            &client.id,
-            &dcr_registration_client_uri(&state, PUBLIC_ID),
-        )
-        .unwrap();
-        use http_body_util::BodyExt as _;
-        use tower::ServiceExt as _;
-        async fn call(
-            app: &axum::Router,
-            state: &Arc<SharedState<FileRepository>>,
-            method: Method,
-            client_id: &str,
-            auth: Option<String>,
-            body: Option<String>,
-        ) -> (StatusCode, serde_json::Value) {
-            let path = state
-                .paths
-                .dynamic_client_registration_management
-                .replace(":client_id", client_id);
-            let mut builder = Request::builder().method(method).uri(&path);
-            if let Some(auth) = auth {
-                builder = builder.header(AUTHORIZATION, auth);
-            }
-            if body.is_some() {
-                builder = builder.header(CONTENT_TYPE, "application/json");
-            }
-            let request = builder.body(Body::from(body.unwrap_or_default())).unwrap();
-            let response = app.clone().oneshot(request).await.unwrap();
-            let status = response.status();
-            let bytes = response.into_body().collect().await.unwrap().to_bytes();
-            (status, serde_json::from_slice(&bytes).unwrap())
-        }
-        let put_body = serde_json::json!({
-            "redirect_uris": ["https://client.example.com/cb"],
-            "grant_types": ["authorization_code"],
-            "token_endpoint_auth_method": "none",
-        })
-        .to_string();
-        for (method, body) in [
-            (Method::GET, None),
-            (Method::PUT, Some(put_body.clone())),
-            (Method::DELETE, None),
-        ] {
-            let (existing_status, existing_body) =
-                call(&app, &state, method.clone(), PUBLIC_ID, None, body.clone()).await;
-            let (missing_status, missing_body) =
-                call(&app, &state, method.clone(), MISSING_ID, None, body.clone()).await;
-            assert_eq!(existing_status, StatusCode::UNAUTHORIZED, "{method}");
-            assert_eq!(missing_status, StatusCode::UNAUTHORIZED, "{method}");
-            assert_eq!(existing_body, missing_body, "{method}");
-            let (existing_bad_status, existing_bad_body) = call(
-                &app,
-                &state,
-                method.clone(),
-                PUBLIC_ID,
-                Some("Bearer invalid-token".to_string()),
-                body.clone(),
-            )
-            .await;
-            let (missing_bad_status, missing_bad_body) = call(
-                &app,
-                &state,
-                method.clone(),
-                MISSING_ID,
-                Some("Bearer invalid-token".to_string()),
-                body.clone(),
-            )
-            .await;
-            assert_eq!(existing_bad_status, StatusCode::UNAUTHORIZED, "{method}");
-            assert_eq!(missing_bad_status, StatusCode::UNAUTHORIZED, "{method}");
-            assert_eq!(existing_bad_body, missing_bad_body, "{method}");
-            assert_eq!(existing_bad_body, existing_body, "{method}");
-            let (mismatched_status, mismatched_body) = call(
-                &app,
-                &state,
-                method.clone(),
-                MISSING_ID,
-                Some(format!("Bearer {rat}")),
-                body.clone(),
-            )
-            .await;
-            assert_eq!(mismatched_status, StatusCode::UNAUTHORIZED, "{method}");
-            assert_eq!(mismatched_body, missing_body, "{method}");
-            let (valid_status, valid_body) = call(
-                &app,
-                &state,
-                method.clone(),
-                PUBLIC_ID,
-                Some(format!("Bearer {rat}")),
-                body.clone(),
-            )
-            .await;
-            assert_eq!(valid_status, StatusCode::BAD_REQUEST, "{method}");
-            assert!(
-                valid_body
-                    .to_string()
-                    .contains("dynamic client registration is disabled"),
-                "{method}: {valid_body}"
-            );
-        }
+        assert_dcr_disabled_management_hides_existence(&state).await;
         let _ = std::fs::remove_file(&path);
     }
 

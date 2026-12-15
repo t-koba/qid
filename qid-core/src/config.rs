@@ -1716,6 +1716,8 @@ impl RealmConfig {
         network_aaa.validate_eap_tls_session_limits(&self.id)?;
         network_aaa.validate_tacacs_plus_max_priv_lvl(&self.id)?;
         network_aaa.validate_tacacs_plus_single_connect_idle_timeout(&self.id)?;
+        network_aaa.validate_accounting_sink_queue_capacity(&self.id)?;
+        network_aaa.validate_accounting_sink_record_timeout_seconds(&self.id)?;
         network_aaa.validate_coa_tls(&self.id)?;
         network_aaa.eap_tls_users_by_fingerprint(&self.id)?;
         if self.id.trim().is_empty() {

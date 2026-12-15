@@ -623,11 +623,14 @@ async fn start_network_aaa_listeners(
         return Ok(Vec::new());
     }
 
-    let sink: Arc<dyn qid_network::AccountingLineSink> =
-        Arc::new(qid_network::StdoutAccountingLineSink::stdout());
     let mut shutdown_senders = Vec::new();
     for realm in &config.realms {
         let network_aaa = &realm.protocols.network_aaa;
+        let sink: Arc<dyn qid_network::AccountingLineSink> =
+            Arc::new(qid_network::StdoutAccountingLineSink::stdout_with(
+                usize::try_from(network_aaa.accounting_sink_queue_capacity).unwrap_or(usize::MAX),
+                std::time::Duration::from_secs(network_aaa.accounting_sink_record_timeout_seconds),
+            ));
         if !(network_aaa.radius || network_aaa.radius_tls) {
             anyhow::bail!(
                 "profile network-aaa requires an authentication transport for realm {}",

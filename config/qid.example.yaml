@@ -134,6 +134,11 @@ realms:
               - payments-gateway
             high_risk: true
             require_sender_constraint: true
+      # network_aaa:
+        # Bounded async accounting sink (shared stdout writer, one task).
+        # Any positive value; old files without these keys load with defaults.
+        # accounting_sink_queue_capacity: 1024
+        # accounting_sink_record_timeout_seconds: 5
       federation:
         enabled: true
         # Positive TTL for browser-bound inbound callback proofs; default 300.

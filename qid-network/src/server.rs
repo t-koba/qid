@@ -410,7 +410,17 @@ pub trait AccountingLineSink: Send + Sync {
     fn record(&self, line: String) -> Pin<Box<dyn Future<Output = QidResult<()>> + Send + '_>>;
 }
 
+/// Default accounting sink queue capacity (lines).
+///
+/// Paired with `qid_core::config::NetworkAaaProtocolConfig::accounting_sink_queue_capacity`
+/// (default 1024): qid-core cannot depend on qid-network, so keep both defaults in sync.
+/// Deployment policy lives in config; these consts only serve `stdout()`.
 pub const ACCOUNTING_LINE_QUEUE_CAPACITY: usize = 1024;
+/// Default accounting sink per-record timeout.
+///
+/// Paired with `qid_core::config::NetworkAaaProtocolConfig::accounting_sink_record_timeout_seconds`
+/// (default 5s): qid-core cannot depend on qid-network, so keep both defaults in sync.
+/// Deployment policy lives in config; this const only serves `stdout()`.
 pub const ACCOUNTING_LINE_RECORD_TIMEOUT: Duration = Duration::from_secs(5);
 type AccountingJob = (String, oneshot::Sender<QidResult<()>>);
 
@@ -422,7 +432,15 @@ pub struct StdoutAccountingLineSink {
 
 impl StdoutAccountingLineSink {
     pub fn stdout() -> Self {
-        Self::spawned(std::io::stdout())
+        Self::stdout_with(
+            ACCOUNTING_LINE_QUEUE_CAPACITY,
+            ACCOUNTING_LINE_RECORD_TIMEOUT,
+        )
+    }
+
+    /// Build a stdout sink with operator-configured queue capacity and per-record timeout.
+    pub fn stdout_with(capacity: usize, timeout: Duration) -> Self {
+        Self::start(std::io::stdout(), capacity, timeout)
     }
 
     pub fn spawned(writer: impl Write + Send + 'static) -> Self {

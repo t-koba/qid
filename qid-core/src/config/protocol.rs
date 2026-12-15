@@ -2112,6 +2112,16 @@ pub struct NetworkAaaProtocolConfig {
     pub tacacs_plus_max_priv_lvl: u8,
     #[serde(default = "default_tacacs_plus_single_connect_idle_timeout_seconds")]
     pub tacacs_plus_single_connect_idle_timeout_seconds: u64,
+    /// Bounded async accounting sink queue capacity (lines). Paired with
+    /// `qid_network::server::ACCOUNTING_LINE_QUEUE_CAPACITY`: qid-core cannot
+    /// depend on qid-network, so keep both defaults in sync (1024).
+    #[serde(default = "default_accounting_sink_queue_capacity")]
+    pub accounting_sink_queue_capacity: u64,
+    /// Per-record accounting sink timeout (seconds). Paired with
+    /// `qid_network::server::ACCOUNTING_LINE_RECORD_TIMEOUT`: qid-core cannot
+    /// depend on qid-network, so keep both defaults in sync (5s).
+    #[serde(default = "default_accounting_sink_record_timeout_seconds")]
+    pub accounting_sink_record_timeout_seconds: u64,
     #[serde(default)]
     pub directory_authority: bool,
     #[serde(default)]
@@ -2124,6 +2134,14 @@ fn default_tacacs_plus_max_priv_lvl() -> u8 {
 
 fn default_tacacs_plus_single_connect_idle_timeout_seconds() -> u64 {
     300
+}
+
+fn default_accounting_sink_queue_capacity() -> u64 {
+    1024
+}
+
+fn default_accounting_sink_record_timeout_seconds() -> u64 {
+    5
 }
 
 impl Default for NetworkAaaProtocolConfig {
@@ -2163,6 +2181,9 @@ impl Default for NetworkAaaProtocolConfig {
             tacacs_plus_max_priv_lvl: default_tacacs_plus_max_priv_lvl(),
             tacacs_plus_single_connect_idle_timeout_seconds:
                 default_tacacs_plus_single_connect_idle_timeout_seconds(),
+            accounting_sink_queue_capacity: default_accounting_sink_queue_capacity(),
+            accounting_sink_record_timeout_seconds: default_accounting_sink_record_timeout_seconds(
+            ),
             directory_authority: false,
             shared_secret: None,
         }
@@ -2217,6 +2238,31 @@ impl NetworkAaaProtocolConfig {
             return Err(QidError::Config {
                 message: format!(
                     "realm {realm} protocols.network_aaa.tacacs_plus_single_connect_idle_timeout_seconds must be within 1..=86400"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_accounting_sink_queue_capacity(&self, realm: &str) -> QidResult<()> {
+        if self.accounting_sink_queue_capacity == 0 {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {realm} protocols.network_aaa.accounting_sink_queue_capacity must be positive"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_accounting_sink_record_timeout_seconds(
+        &self,
+        realm: &str,
+    ) -> QidResult<()> {
+        if self.accounting_sink_record_timeout_seconds == 0 {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {realm} protocols.network_aaa.accounting_sink_record_timeout_seconds must be positive"
                 ),
             });
         }

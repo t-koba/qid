@@ -767,7 +767,8 @@ const MAX_TRUST_CHAIN_DEPTH: usize = 5;
 /// Validate a decoded trust chain structurally (no signatures).
 ///
 /// Trust marks are type checks only here: every required mark type must
-/// appear in `{mark.trust_mark_type}` across the chain. Issuer trust is not
+/// appear in `{mark.trust_mark_type}` on statements whose `sub` equals the
+/// requested subject. Issuer trust is not
 /// decided here; it is enforced on the signed path only, where each
 /// `trust_mark` JWT is verified against chain-bound issuer keys in
 /// [`validate_signed_trust_chain`].
@@ -891,6 +892,7 @@ pub fn validate_trust_chain(
 
     let trust_marks = chain
         .iter()
+        .filter(|statement| statement.sub == subject)
         .flat_map(|statement| {
             statement
                 .trust_marks

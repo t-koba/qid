@@ -703,6 +703,73 @@ fn trust_chain_structural_path_checks_mark_types_and_issuer_membership() {
     assert_eq!(federation_error_code(&err), "missing_required_trust_mark");
 }
 
+#[test]
+fn required_trust_mark_on_superior_does_not_satisfy_subject_gate() {
+    // Two-entity chain (leaf directly under the anchor): the required mark
+    // type appears only on the superior statement, so the subject gate must
+    // reject with `missing_required_trust_mark`.
+    let mut leaf = rp_statement();
+    leaf.iss = "https://anchor.example".to_string();
+    leaf.authority_hints = vec!["https://anchor.example".to_string()];
+    let superior_marks = leaf.trust_marks.clone();
+    leaf.trust_marks = Vec::new();
+    let mut anchor = anchor_statement();
+    anchor.trust_marks = superior_marks;
+    let chain = vec![leaf, anchor];
+    let anchors = vec![TrustAnchor {
+        entity_id: "https://anchor.example".to_string(),
+        jwks: None,
+        required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
+        trusted_trust_mark_issuers: Vec::new(),
+        trust_mark_issuer_keys: Vec::new(),
+        allowed_redirect_hosts: vec!["rp.example".to_string()],
+    }];
+
+    let result = validate_trust_chain("https://rp.example", &chain, &anchors, 200);
+    assert!(
+        result.is_err(),
+        "superior-only mark must not satisfy the gate"
+    );
+    let err = match result {
+        Ok(_) => panic!("superior-only mark must not satisfy the gate"),
+        Err(err) => err,
+    };
+    assert_eq!(federation_error_code(&err), "missing_required_trust_mark");
+}
+
+#[test]
+fn required_trust_mark_on_subject_leaf_satisfies_gate() {
+    // Same two-entity chain with the mark on the leaf (`sub` == subject):
+    // the gate passes and validation succeeds.
+    let mut leaf = rp_statement();
+    leaf.iss = "https://anchor.example".to_string();
+    leaf.authority_hints = vec!["https://anchor.example".to_string()];
+    let chain = vec![leaf, anchor_statement()];
+    let anchors = vec![TrustAnchor {
+        entity_id: "https://anchor.example".to_string(),
+        jwks: None,
+        required_trust_marks: vec!["https://trust.example/marks/verified".to_string()],
+        trusted_trust_mark_issuers: Vec::new(),
+        trust_mark_issuer_keys: Vec::new(),
+        allowed_redirect_hosts: vec!["rp.example".to_string()],
+    }];
+
+    let result = validate_trust_chain("https://rp.example", &chain, &anchors, 200);
+    assert!(
+        result.is_ok(),
+        "leaf mark should satisfy the gate: {result:?}"
+    );
+    let validation = match result {
+        Ok(validation) => validation,
+        Err(err) => panic!("leaf mark should satisfy the gate: {err:?}"),
+    };
+    assert!(
+        validation
+            .trust_marks
+            .contains(&"https://trust.example/marks/verified".to_string())
+    );
+}
+
 /// Build a three-statement chain whose leaf carries the given trust-mark
 /// JWT, signing every statement with `statement_signer`. Each statement
 /// embeds its subject JWKS so superior bindings verify top-down. The outer

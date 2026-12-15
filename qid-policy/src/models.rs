@@ -287,8 +287,8 @@ pub struct PolicyBundle {
 
 impl PolicyBundle {
     /// Distinct concrete action names the bundle can match, sorted: every
-    /// rule action except the `*` wildcard, plus actions named by
-    /// `MatchAction` expressions at any nesting depth, plus `resource.action`
+    /// rule action and nested `MatchAction` except the `*` wildcard,
+    /// plus literal `resource.action` values (including `*`) from
     /// equality/membership conditions (`equals`/`==`/`contains`/`has` with a
     /// string value, `in`/`member_of` with a string or string-array value).
     /// Glob-pattern conditions (`like`/`matches`) name no concrete action
@@ -315,9 +315,7 @@ impl PolicyBundle {
 /// `context.` prefix) is enumerated; other fields name no action. Equality
 /// operators (`equals`/`==`/`contains`/`has`) contribute a string value,
 /// membership operators (`in`/`member_of`) contribute a string value or each
-/// string element of an array value. The `*` wildcard and glob patterns
-/// (`like`/`matches`, ordering comparisons, unknown operators) contribute
-/// nothing.
+/// string element of an array value. Other operators contribute nothing.
 fn collect_condition_actions(condition: &Condition, into: &mut std::collections::BTreeSet<String>) {
     let normalized = condition
         .field
@@ -326,31 +324,13 @@ fn collect_condition_actions(condition: &Condition, into: &mut std::collections:
     if normalized != "resource.action" {
         return;
     }
-    match condition.op.as_str() {
-        "equals" | "==" | "contains" | "has" => {
-            if let Value::String(action) = &condition.value
-                && action != "*"
-            {
-                into.insert(action.clone());
-            }
+    match (condition.op.as_str(), &condition.value) {
+        ("equals" | "==" | "contains" | "has" | "in" | "member_of", Value::String(action)) => {
+            into.insert(action.clone());
         }
-        "in" | "member_of" => match &condition.value {
-            Value::String(action) => {
-                if action != "*" {
-                    into.insert(action.clone());
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    if let Value::String(action) = item
-                        && action != "*"
-                    {
-                        into.insert(action.clone());
-                    }
-                }
-            }
-            _ => {}
-        },
+        ("in" | "member_of", Value::Array(items)) => {
+            into.extend(items.iter().filter_map(Value::as_str).map(str::to_owned));
+        }
         _ => {}
     }
 }
@@ -840,7 +820,7 @@ mod tests {
                     }
                 },
                 {
-                    "name": "wildcard-and-glob-add-nothing",
+                    "name": "literal-star-and-globs",
                     "type": "allow",
                     "action": "*",
                     "conditions": [
@@ -860,6 +840,7 @@ mod tests {
         assert_eq!(
             bundle.named_actions(),
             vec![
+                "*".to_string(),
                 "archive".to_string(),
                 "audit".to_string(),
                 "delete".to_string(),
@@ -883,6 +864,7 @@ mod tests {
             "rules": [
                 {
                     "name": "unrelated",
+                    "expression": {"action": "*"},
                     "type": "allow",
                     "action": "*",
                     "conditions": [

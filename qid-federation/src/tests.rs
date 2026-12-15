@@ -2939,6 +2939,43 @@ fn signed_policy_add_unions_in_order_before_default() {
 }
 
 #[test]
+fn signed_policy_one_of_intersects_provider_issuer_choices() {
+    use serde_json::json;
+    let issuer = "https://rp.example";
+    let other = "https://other.example";
+    let policy = |operators: Value| Some(json!({"openid_provider":{"issuer":operators}}));
+    let mut chain = full_chain();
+    let provider = |issuer| {
+        Some(OpenIdProviderMetadata {
+            issuer,
+            jwks_uri: None,
+        })
+    };
+    chain[0].metadata.as_mut().unwrap().openid_provider = provider(Some(issuer.into()));
+    chain[2].metadata_policy = policy(json!({"one_of":[issuer,"https://upper.example"]}));
+    chain[1].metadata_policy = policy(json!({"one_of":[other,issuer]}));
+    validate_policy_chain(chain.clone()).unwrap();
+
+    chain[0].metadata.as_mut().unwrap().openid_provider = provider(None);
+    chain[1].metadata_policy = policy(json!({"one_of":[other,issuer],"default":issuer}));
+    validate_policy_chain(chain.clone()).unwrap();
+    let resolved = apply_superior_metadata_policies(&chain).unwrap();
+    assert_eq!(
+        resolved.openid_provider.unwrap().issuer.as_deref(),
+        Some(issuer)
+    );
+
+    for operators in [
+        json!({"one_of":[other,issuer],"default":other}),
+        json!({"one_of":[other]}),
+    ] {
+        chain[1].metadata_policy = policy(operators);
+        let err = validate_policy_chain(chain.clone()).unwrap_err();
+        assert_eq!(federation_error_code(&err), "metadata_policy_invalid");
+    }
+}
+
+#[test]
 fn signed_policy_rejects_one_of_on_scope_even_for_a_matching_string() {
     use serde_json::json;
     let mut chain = full_chain();

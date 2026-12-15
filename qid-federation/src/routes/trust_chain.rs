@@ -51,12 +51,7 @@ pub(crate) async fn handle_trust_chain_validation<R: AuditRepository>(
     req: TrustChainValidationRequest,
     now: u64,
 ) -> Response {
-    // This deployment-wide endpoint has no realm selector. Use the first realm.
-    let Some(max_depth) =
-        state.config.realms.first().and_then(|realm| {
-            usize::try_from(realm.protocols.federation.trust_chain_max_depth).ok()
-        })
-    else {
+    let Ok(max_depth) = usize::try_from(state.config.server.trust_chain_max_depth) else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": "server_error", "error_description": "Trust chain depth limit unavailable"})),

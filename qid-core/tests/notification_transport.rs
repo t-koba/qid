@@ -54,6 +54,7 @@ fn test_state() -> qid_core::state::SharedState<()> {
             hsts: Default::default(),
             quic: Default::default(),
             max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
+            trust_chain_max_depth: qid_core::config::DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),

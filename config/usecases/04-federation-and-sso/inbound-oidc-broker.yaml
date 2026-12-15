@@ -18,6 +18,7 @@ crypto:
         max_age_days: 90
 
 server:
+  trust_chain_max_depth: 5 # Deployment-wide statement count including leaf and anchor.
   listen: "0.0.0.0:8443"
   public_base_url: "https://id.example.com"
 
@@ -48,8 +49,6 @@ realms:
         # Bound for provider token/UserInfo bodies (30s no-redirect client,
         # early Content-Length rejection plus streaming; chunked still bounded).
         provider_response_max_bytes: 1048576
-        # Positive statement count including leaf and anchor (first realm for validation).
-        trust_chain_max_depth: 5
         inbound_providers:
           - id: partner-oidc
             kind: oidc

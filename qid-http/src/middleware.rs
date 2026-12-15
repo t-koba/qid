@@ -2376,6 +2376,7 @@ mod tests {
             hsts: Default::default(),
             quic: Default::default(),
             max_dcr_request_bytes: BUDGET,
+            trust_chain_max_depth: qid_core::config::DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         };
         let assembly = HttpMessageSignatureConfig::for_server_config(&server);
         assert_eq!(assembly.max_body_bytes, CONTENT_DIGEST_MAX_BODY_BYTES);

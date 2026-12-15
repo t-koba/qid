@@ -317,6 +317,12 @@ pub const DEFAULT_MAX_DCR_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 /// verification is required, so configuration load rejects that combination.
 pub const CONTENT_DIGEST_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+/// Default maximum number of statements in a federation trust chain.
+pub const DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH: u64 = 5;
+
+fn default_federation_trust_chain_max_depth() -> u64 {
+    DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH
+}
 fn default_max_dcr_request_bytes() -> usize {
     DEFAULT_MAX_DCR_REQUEST_BYTES
 }
@@ -342,6 +348,9 @@ pub struct ServerConfig {
     pub quic: QuicConfig,
     #[serde(default = "default_max_dcr_request_bytes")]
     pub max_dcr_request_bytes: usize,
+    /// Maximum statements including leaf and anchor (positive, default 5).
+    #[serde(default = "default_federation_trust_chain_max_depth")]
+    pub trust_chain_max_depth: u64,
 }
 
 /// Optional server notification transport. Absent means no transport is
@@ -449,6 +458,11 @@ impl ServerNotificationConfig {
 
 impl ServerConfig {
     pub(crate) fn validate(&self) -> QidResult<()> {
+        if self.trust_chain_max_depth == 0 {
+            return Err(QidError::Config {
+                message: "server.trust_chain_max_depth must be positive".to_string(),
+            });
+        }
         if self.max_dcr_request_bytes == 0 {
             return Err(QidError::Config {
                 message: "server.max_dcr_request_bytes must be positive".to_string(),

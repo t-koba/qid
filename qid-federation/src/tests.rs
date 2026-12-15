@@ -2060,43 +2060,64 @@ async fn trust_chain_validation_route_validates_signed_chain_and_records_audit()
         "fed-validation-test",
         b"federation-validation-secret",
     ));
-    let state = Arc::new(
-        SharedState::new(
-            test_helpers::test_config(),
-            repo.clone(),
-            signer.clone(),
-            serde_json::json!({}),
-        )
-        .unwrap(),
-    );
-    let now = util::now_seconds();
-    let request_body = signed_trust_chain_validation_request_body(now);
-    let app = federation_routes::<FileRepository>().with_state(state);
-    let request = Request::builder()
-        .method(Method::POST)
-        .uri("/federation/v1/trust-chain/validate")
-        .header("content-type", "application/json")
-        .body(Body::from(request_body.to_string()))
-        .unwrap();
+    let mut config = test_helpers::test_config();
+    let mut other = config.realms[0].clone();
+    other.id = "other".into();
+    other.issuer = "https://other.example.com".into();
+    other.protocols.federation.transaction_ttl_seconds = 60;
+    config.realms.push(other);
+    let request_body = signed_trust_chain_validation_request_body(util::now_seconds());
+    for _ in 0..2 {
+        config.realms.reverse();
+        for (depth, expected) in [(2, StatusCode::BAD_REQUEST), (6, StatusCode::OK)] {
+            config.server.trust_chain_max_depth = depth;
+            let state = Arc::new(
+                SharedState::new(
+                    config.clone(),
+                    repo.clone(),
+                    signer.clone(),
+                    serde_json::json!({}),
+                )
+                .unwrap(),
+            );
+            let app = federation_routes::<FileRepository>().with_state(state);
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("/federation/v1/trust-chain/validate")
+                .header("content-type", "application/json")
+                .body(Body::from(request_body.to_string()))
+                .unwrap();
 
-    let response = app.oneshot(request).await.unwrap();
+            let response = app.oneshot(request).await.unwrap();
 
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(body["validation"]["trust_anchor"], "https://anchor.example");
-    assert_eq!(body["validation"]["automatic_client_trust"], true);
+            assert_eq!(response.status(), expected);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            if expected == StatusCode::BAD_REQUEST {
+                assert_eq!(body["error"], "trust_chain_too_deep");
+                continue;
+            }
+            assert_eq!(body["validation"]["trust_anchor"], "https://anchor.example");
+            assert_eq!(body["validation"]["automatic_client_trust"], true);
+        }
+    }
     let audit_events = repo
         .list_audit_events(None, 10)
         .await
         .expect("list audit events failed");
-    assert_eq!(audit_events.len(), 1);
-    assert_eq!(audit_events[0].action, "federation.trust_chain.validate");
-    assert_eq!(audit_events[0].actor, "federation-api");
-    assert_eq!(
-        audit_events[0].metadata_json["trust_anchor"],
-        "https://anchor.example"
-    );
+    assert_eq!(audit_events.len(), 4);
+    let validated: Vec<_> = audit_events
+        .iter()
+        .filter(|e| e.action == "federation.trust_chain.validate")
+        .collect();
+    assert_eq!(validated.len(), 2);
+    for event in validated {
+        assert_eq!(event.actor, "federation-api");
+        assert_eq!(
+            event.metadata_json["trust_anchor"],
+            "https://anchor.example"
+        );
+    }
 }
 
 #[tokio::test]

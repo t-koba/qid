@@ -410,6 +410,7 @@ Important subkeys:
 - `cors.allowed_origins`: absolute HTTP(S) origins or `*`.
 - `cors.allow_credentials`: cannot be combined with wildcard origin.
 - `paths`: configurable canonical paths for health, discovery, OAuth, session auth, WebAuthn, PEP, logout, CAPPORT details, and related endpoints.
+- `trust_chain_max_depth`: deployment-wide maximum statements including leaf and anchor for `/federation/v1/trust-chain/validate` (positive `u64`, default 5). Checked before signed token decoding and during structural validation. Validation fails closed if the limit cannot fit `usize`. `/federation/:realm/discover` routes inbound providers and does not process signed chains.
 - `max_dcr_request_bytes`: maximum dynamic client registration request body in bytes; default 2097152 (2 MiB, matching axum's previous default); must be positive; requests over the limit are rejected before parsing. On signed routes the same limit also bounds the HTTP message signature layer's first content-digest read+hash, so oversized signed bodies are rejected with HTTP 413 before signature verification and never reach parsing. Values above 16 MiB (16777216) are rejected at load when HTTP message signatures are enabled with `require_content_digest`, because the content-digest verifier buffers request bodies up to that limit; lower the DCR limit or disable digest requirement to use a larger value.
 - `quic`: opt-in QUIC listener, disabled by default. When `enabled`, `bind` (default `[::]:4433`) must be a valid socket address, `certificate_path` and `private_key_path` must point at readable certificate/key material, and `max_bidi_streams` must be positive. `qidd` only serves QUIC when built with its `quic` cargo feature; otherwise enabling `server.quic` fails startup. This remains a helper-level transport: it accepts and drains bidirectional streams and makes no mdoc/OID4VP interoperability claim.
 - `hsts`: controls the `Strict-Transport-Security` response header. Defaults are `enabled: true`, `max_age_seconds: 31536000` (one year), `include_subdomains: true`, and `preload: false`. The header carries `max-age=<seconds>` plus `includeSubDomains` and `preload` when those flags are set. qid sends it only when `server.public_base_url` uses `https`; an `http` public URL disables it regardless of `enabled`. `preload` is an operator opt-in that still requires submission to browser preload lists.
@@ -715,7 +716,7 @@ Validation rules:
 | `saml` | SAML IdP routes, metadata signing, assertion signing/encryption, SP registration, clock skew. SP signing certificates accept PEM or bare standard base64 DER; encryption certificates require a compact bare standard base64 DER value. |
 | `scim` | SCIM base path, cursor secret, callback host allowlist, [Bulk limits](#scim-bulk-limits), and optional [custom User schemas](#scim-custom-user-schemas). |
 | `fedcm` | FedCM route surface. The `enabled` switch decides whether a realm serves the FedCM routes and appears in the FedCM discovery documents; it is off unless the configuration sets it. |
-| `federation` | Inbound OIDC/SAML/social/Kerberos providers, claim mappings, per-provider `trusted_audiences`, optional per-provider `authorization_response_iss_parameter_supported` (default `false`), `transaction_ttl_seconds` (default 300, must be positive), `provider_response_max_bytes` (default 1 MiB, any positive value), and `trust_chain_max_depth` (default 5, positive `u64`). |
+| `federation` | Inbound OIDC/SAML/social/Kerberos providers, claim mappings, per-provider `trusted_audiences`, optional per-provider `authorization_response_iss_parameter_supported` (default `false`), `transaction_ttl_seconds` (default 300, must be positive), and `provider_response_max_bytes` (default 1 MiB, any positive value). |
 | `directory` | LDAP, Active Directory, CSV HR pulls, and inbound HR webhook bindings; sync filters and attribute mapping apply only to pulls. |
 | `ciam` | Consent, progressive profile, identity proofing, privacy dashboard. |
 | `vc` | Dedicated issuer key reference and credential lifetime ceiling; the deployment serves qid-private VC routes plus OID4VCI `jwt_vc_json` for supported asymmetric issuer signers; `dc+sd-jwt` additionally requires a valid HTTPS `server.public_base_url`. |
@@ -1038,13 +1039,12 @@ Remote fetching is configured per realm under
 | `refresh_cooldown_seconds` | `30` | positive `u64` seconds | Minimum interval between forced refreshes when a cached set misses the token `kid`. Reserving the cooldown entry is fail-closed: if the reservation fails (for example its expiry is unrepresentable), the kid-miss forced refresh is aborted with a refresh error and that verification fails, while the cached set remains available to later requests for already-known keys. Rotation is not blocked for long: once the cached set expires it is refetched without any cooldown reservation. |
 
 Omitting `jwks_fetch` keeps all four defaults; unknown keys are rejected, and
-out-of-range values fail realm validation. Provider response and trust-chain limits
-are configured under `realms[].protocols.federation`:
+out-of-range values fail realm validation. The provider response limit
+is configured under `realms[].protocols.federation`:
 
 | Field | Default | Valid range | Meaning |
 | --- | --- | --- | --- |
 | `provider_response_max_bytes` | `1048576` (1 MiB) | positive `u64` | Bound for token and UserInfo response bodies; operator policy enforced exactly as configured while streaming. |
-| `trust_chain_max_depth` | `5` | positive `u64` | Maximum statements including leaf and anchor, checked before signed token decoding and during structural validation. The deployment-wide `/federation/v1/trust-chain/validate` uses the first realm’s limit and fails closed if it cannot fit `usize`. `/federation/:realm/discover` routes inbound providers and does not process signed chains. |
 
 An over-limit `Content-Length` is rejected before reading; chunked bodies are
 bounded while streaming. Oversize token bodies fail as `token_exchange_failed`

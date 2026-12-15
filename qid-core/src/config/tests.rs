@@ -15,6 +15,7 @@ fn minimal_config() -> QidConfig {
             notification: None,
             quic: Default::default(),
             max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
+            trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
@@ -839,6 +840,7 @@ fn test_minimal_config_validation() {
             notification: None,
             quic: Default::default(),
             max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
+            trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
@@ -1242,6 +1244,7 @@ fn test_duplicate_realm_rejected() {
             notification: None,
             quic: Default::default(),
             max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
+            trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
@@ -1303,6 +1306,7 @@ fn test_config_validation_no_realms() {
             notification: None,
             quic: Default::default(),
             max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
+            trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
@@ -1332,6 +1336,7 @@ fn test_issuer_url_validation() {
             notification: None,
             quic: Default::default(),
             max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
+            trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
@@ -1443,6 +1448,7 @@ fn ops_config_rejects_incomplete_cache_and_multi_region() {
             notification: None,
             quic: Default::default(),
             max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
+            trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
@@ -2513,6 +2519,7 @@ fn saml_service_provider_config_validates_trust_material() {
             notification: None,
             quic: Default::default(),
             max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
+            trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
@@ -2597,6 +2604,7 @@ fn saml_service_provider_config_rejects_duplicates_and_missing_encryption() {
             notification: None,
             quic: Default::default(),
             max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
+            trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         },
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
@@ -4905,14 +4913,20 @@ fn federation_jwks_fetch_rejects_invalid_values() {
 #[test]
 fn federation_trust_chain_depth_accepts_any_positive_bound() {
     let mut config = minimal_config();
-    assert_eq!(
-        config.realms[0].protocols.federation.trust_chain_max_depth,
-        5
+    assert_eq!(config.server.trust_chain_max_depth, 5);
+    let err = serde_json::from_str::<FederationProtocolConfig>(r#"{"trust_chain_max_depth":2}"#)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("unknown field `trust_chain_max_depth`")
     );
-    let parsed: FederationProtocolConfig = serde_json::from_str("{}").unwrap();
+    let parsed: ServerConfig = serde_json::from_str(
+        r#"{"listen":"127.0.0.1:8080","public_base_url":"https://id.example.com"}"#,
+    )
+    .unwrap();
     assert_eq!(parsed.trust_chain_max_depth, 5);
     config.validate().unwrap();
-    config.realms[0].protocols.federation.trust_chain_max_depth = 0;
+    config.server.trust_chain_max_depth = 0;
     assert!(
         config
             .validate()
@@ -4920,7 +4934,7 @@ fn federation_trust_chain_depth_accepts_any_positive_bound() {
             .message()
             .contains("trust_chain_max_depth must be positive")
     );
-    config.realms[0].protocols.federation.trust_chain_max_depth = u64::MAX;
+    config.server.trust_chain_max_depth = u64::MAX;
     config.validate().unwrap();
 }
 

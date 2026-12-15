@@ -118,7 +118,7 @@ pub async fn prepare<R: Repository>(
         browser_binding_verifier,
         resend_admitted_at: Vec::new(),
         created_at: now,
-        expires_at: now + policy.ttl_seconds,
+        expires_at: now.saturating_add(policy.ttl_seconds),
         max_attempts: policy.max_attempts,
         attempt_count: 0,
         decision: None,
@@ -218,7 +218,7 @@ pub async fn record_decision<R: Repository>(
         )
         .await?
         .ok_or_else(invalid)?;
-    let proof = if req.proof.len() <= policy.max_proof_bytes.div_ceil(3) * 4 {
+    let proof = if req.proof.len() <= policy.max_proof_bytes.div_ceil(3).saturating_mul(4) {
         URL_SAFE_NO_PAD.decode(&req.proof).ok()
     } else {
         None

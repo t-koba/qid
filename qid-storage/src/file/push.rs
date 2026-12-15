@@ -381,8 +381,13 @@ impl PushRepository for FileRepository {
         )
         .await
     }
-    async fn cleanup_expired_push_records(&self, now: u64, limit: u32) -> QidResult<u64> {
-        let cutoff = state::cleanup_cutoff(now, limit)?;
+    async fn cleanup_expired_push_records(
+        &self,
+        now: u64,
+        limit: u32,
+        retention_seconds: u64,
+    ) -> QidResult<u64> {
+        let cutoff = state::cleanup_cutoff(now, limit, retention_seconds)?;
         let repo = self.clone();
         tokio::spawn(async move {
             let save_guard = repo.save_lock.lock().await;

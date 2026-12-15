@@ -253,7 +253,7 @@ pub(crate) fn password_reset_window_start(
 ) -> QidResult<u64> {
     token.validate()?;
     if max_issuances == 0
-        || !(1..=86400).contains(&window_seconds)
+        || window_seconds == 0
         || [
             Some(token.created_at_epoch_seconds),
             Some(token.expires_at_epoch_seconds),
@@ -289,7 +289,7 @@ pub(crate) fn delivery_challenge_window_start(
         || challenge.attempt_count != 0
         || challenge.consumed_at_epoch_seconds.is_some()
         || max_issuances == 0
-        || !(1..=86400).contains(&window_seconds)
+        || window_seconds == 0
         || i64::try_from(challenge.created_at_epoch_seconds).is_err()
         || i64::try_from(challenge.expires_at_epoch_seconds).is_err()
     {

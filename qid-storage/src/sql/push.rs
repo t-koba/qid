@@ -366,8 +366,13 @@ impl PushRepository for SqlRepository {
         )
         .await
     }
-    async fn cleanup_expired_push_records(&self, now: u64, limit: u32) -> QidResult<u64> {
-        let cutoff = state::cleanup_cutoff(now, limit)?;
+    async fn cleanup_expired_push_records(
+        &self,
+        now: u64,
+        limit: u32,
+        retention_seconds: u64,
+    ) -> QidResult<u64> {
+        let cutoff = state::cleanup_cutoff(now, limit, retention_seconds)?;
         let mut tx = self.begin_push_write().await?;
         if self.database_kind == SqlDatabaseKind::Postgres {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")

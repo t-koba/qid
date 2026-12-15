@@ -116,7 +116,7 @@ pub async fn verification_issue<R: Repository>(
         purpose: "email_verification".into(),
         code_hash: String::new(),
         attempt_count: 0,
-        expires_at_epoch_seconds: now + policy.ttl_seconds,
+        expires_at_epoch_seconds: now.saturating_add(policy.ttl_seconds),
         consumed_at_epoch_seconds: None,
         created_at_epoch_seconds: now,
     };

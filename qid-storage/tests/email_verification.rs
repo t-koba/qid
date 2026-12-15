@@ -587,7 +587,7 @@ async fn issuance_contract(repo: &impl Repository) {
         );
         assert!(missing(repo, &invalid.id).await);
     }
-    for (cap, window) in [(0, 10), (1, 0), (1, 86401)] {
+    for (cap, window) in [(0, 10), (1, 0)] {
         let budget = issuance("test", "owner", "owner@example.com", "invalid-budget", 3000);
         assert!(
             repo.try_issue_email_challenge(&budget, cap, window)
@@ -616,6 +616,9 @@ async fn issuance_contract(repo: &impl Repository) {
     spent.id = "larger-budget-spent".into();
     assert!(!issue(repo, &spent, 2, 10).await);
     assert!(missing(repo, &spent.id).await);
+    // A window beyond one day is admissible; only a zero budget is rejected.
+    let wide = issuance("test", "owner", "owner@example.com", "wide-window", 200_000);
+    assert!(issue(repo, &wide, 1, 86_401).await);
 }
 
 #[tokio::test]

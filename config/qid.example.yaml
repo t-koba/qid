@@ -12,7 +12,7 @@ server:
   # notification:
   #   provider: https://notifications.example.com/deliver
   #   timeout_seconds: 10
-  #   max_concurrent_deliveries: 16 # Process-local delivery tasks, range 1..1024.
+  #   max_concurrent_deliveries: 16 # Process-local delivery tasks, positive.
   paths:
     health: /health
     ready: /ready
@@ -156,19 +156,19 @@ realms:
     authentication:
       email_magic_link:
         enabled: false # Standalone primary auth, not MFA. Requires notification + HTTPS.
-        ttl_seconds: 600 # Range 1..3600; use the same browser and explicitly confirm.
-        max_attempts: 5 # Range 1..20.
-        max_issuances_per_window: 5 # Range 1..100; includes failed deliveries.
-        issuance_window_seconds: 3600 # Range 1..86400.
+        ttl_seconds: 600 # Positive seconds; use the same browser and explicitly confirm.
+        max_attempts: 5 # Positive; attempts counted server-side.
+        max_issuances_per_window: 5 # Positive; includes failed deliveries.
+        issuance_window_seconds: 3600 # Positive seconds.
       password_reset:
-        ttl_seconds: 900 # Server-derived expiry; range 1..1800.
+        ttl_seconds: 900 # Server-derived expiry; positive seconds.
         max_issuances_per_window: 5 # Per realm/user, includes failed deliveries.
-        issuance_window_seconds: 3600 # Rolling window, range 1..86400.
+        issuance_window_seconds: 3600 # Rolling window, positive seconds.
       email_verification:
-        ttl_seconds: 600 # Session-bound challenge expiry; range 1..3600.
+        ttl_seconds: 600 # Session-bound challenge expiry; positive seconds.
         max_attempts: 5 # Positive; attempts counted server-side.
         max_issuances_per_window: 5 # Per realm/user/purpose, includes failed deliveries.
-        issuance_window_seconds: 3600 # Rolling window, range 1..86400.
+        issuance_window_seconds: 3600 # Rolling window, positive seconds.
       passkeys:
         enabled: true
         rp_id: "id.example.com"

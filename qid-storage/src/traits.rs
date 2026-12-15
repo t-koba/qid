@@ -1558,7 +1558,7 @@ pub trait CiamRepository: Send + Sync + 'static {
     /// at or after `created_at.saturating_sub(window_seconds - 1)`, including
     /// consumed, expired, failed-delivery and newer records (clock rollback).
     /// Server-authored creation/expiry must fit i64; max_issuances must be positive
-    /// and window_seconds must be 1..=86400, as for password-reset admission.
+    /// and window_seconds must be positive, as for password-reset admission.
     /// `email_magic_link` needs the digest-pair proof and verified email;
     /// `email_verification` forbids the proof and needs the same email unverified.
     /// False without writing on suppression/ineligibility; duplicates are Conflict.
@@ -2252,7 +2252,7 @@ pub trait PushRepository: Send + Sync + 'static {
     /// and persisted separately from lifecycle creation/expiry. Requires
     /// `created_at <= admitted_at < expires_at`; creation is never quota authority. `true` means inserted; `false`
     /// means suppressed with no write. Invalid shape, budget (`max_issuances`
-    /// must be positive, `window_seconds` 1..=86400) or timestamps that do not
+    /// and `window_seconds` must be positive) or timestamps that do not
     /// fit signed storage are `BadRequest`; duplicate IDs and missing accounts
     /// are `Conflict`, never suppression. These are the only issuance entry points.
     async fn try_issue_push_registration(
@@ -2293,15 +2293,22 @@ pub trait PushRepository: Send + Sync + 'static {
         window_seconds: u64,
         cooldown_seconds: u64,
     ) -> QidResult<Option<PushLoginChallenge>>;
-    /// Delete at most `limit` expired rows that no admissible quota window can
-    /// still count, and return the number deleted. Pending registrations require
-    /// expiry and `issued_at < now - 86400`; login rows require immutable
-    /// `expires_at < now - 86400`. Equality is retained. Never deletes enrolled or revoked
-    /// authenticator rows. `limit` must be in 1..=1000 (a hard per-call bound);
-    /// `now` must fit signed storage. A future independent worker may schedule
-    /// periodic calls; scheduling lives outside qid-storage and qid-worker is
-    /// untouched by this slice.
-    async fn cleanup_expired_push_records(&self, now: u64, limit: u32) -> QidResult<u64>;
+    /// Delete at most `limit` expired rows older than the retention horizon and
+    /// return the number deleted. Pending registrations require expiry and
+    /// `issued_at < now - retention_seconds`; login rows require immutable
+    /// `expires_at < now - retention_seconds`. Equality is retained. Never deletes
+    /// enrolled or revoked authenticator rows. `limit` must be in 1..=1000
+    /// (a hard per-call bound); `now` must fit signed storage and
+    /// `retention_seconds` must be positive. Callers pass the largest configured
+    /// issuance window, so rows younger than the retention are never deleted.
+    /// A future independent worker may schedule periodic calls; scheduling lives
+    /// outside qid-storage and qid-worker is untouched by this slice.
+    async fn cleanup_expired_push_records(
+        &self,
+        now: u64,
+        limit: u32,
+        retention_seconds: u64,
+    ) -> QidResult<u64>;
 }
 
 /// OIDC-owned immutable validated request context, not proof of authentication.

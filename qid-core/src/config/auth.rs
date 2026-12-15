@@ -58,13 +58,13 @@ impl Default for EmailMagicLinkConfig {
 
 impl EmailMagicLinkConfig {
     pub(crate) fn validate(&self) -> QidResult<()> {
-        if !(1..=3600).contains(&self.ttl_seconds)
-            || !(1..=20).contains(&self.max_attempts)
-            || !(1..=100).contains(&self.max_issuances_per_window)
-            || !(1..=86400).contains(&self.issuance_window_seconds)
+        if self.ttl_seconds == 0
+            || self.max_attempts == 0
+            || self.max_issuances_per_window == 0
+            || self.issuance_window_seconds == 0
         {
             return Err(QidError::Config {
-                message: "authentication.email_magic_link requires ttl_seconds in 1..=3600, max_attempts in 1..=20, max_issuances_per_window in 1..=100 and issuance_window_seconds in 1..=86400".into(),
+                message: "authentication.email_magic_link requires positive ttl_seconds, max_attempts, max_issuances_per_window and issuance_window_seconds".into(),
             });
         }
         Ok(())
@@ -92,12 +92,12 @@ impl Default for PasswordResetConfig {
 
 impl PasswordResetConfig {
     pub(crate) fn validate(&self) -> QidResult<()> {
-        if !(1..=1800).contains(&self.ttl_seconds)
+        if self.ttl_seconds == 0
             || self.max_issuances_per_window == 0
-            || !(1..=86400).contains(&self.issuance_window_seconds)
+            || self.issuance_window_seconds == 0
         {
             return Err(QidError::Config {
-                message: "authentication.password_reset requires ttl_seconds in 1..=1800, positive max_issuances_per_window and issuance_window_seconds in 1..=86400".into(),
+                message: "authentication.password_reset requires positive ttl_seconds, max_issuances_per_window and issuance_window_seconds".into(),
             });
         }
         Ok(())
@@ -127,11 +127,13 @@ impl Default for EmailVerificationConfig {
 
 impl EmailVerificationConfig {
     pub(crate) fn validate(&self) -> QidResult<()> {
-        let issuance_ok = (1..=100).contains(&self.max_issuances_per_window)
-            && (1..=86400).contains(&self.issuance_window_seconds);
-        if !(1..=3600).contains(&self.ttl_seconds) || self.max_attempts == 0 || !issuance_ok {
+        if self.ttl_seconds == 0
+            || self.max_attempts == 0
+            || self.max_issuances_per_window == 0
+            || self.issuance_window_seconds == 0
+        {
             return Err(QidError::Config {
-                message: "authentication.email_verification requires ttl_seconds in 1..=3600, positive max_attempts, max_issuances_per_window in 1..=100 and issuance_window_seconds in 1..=86400".into(),
+                message: "authentication.email_verification requires positive ttl_seconds, max_attempts, max_issuances_per_window and issuance_window_seconds".into(),
             });
         }
         Ok(())
@@ -441,20 +443,19 @@ impl Default for TotpConfig {
 
 impl TotpConfig {
     /// The TOTP proof policy a realm states. The limit must admit at
-    /// least one proof and stay within the in-memory counter's bound,
-    /// and the window must be a usable positive duration.
+    /// least one proof, and the window must be a usable positive duration.
     pub(crate) fn validate(&self, realm_id: &str) -> QidResult<()> {
-        if !(1..=100).contains(&self.max_failed_attempts) {
+        if self.max_failed_attempts == 0 {
             return Err(QidError::Config {
                 message: format!(
-                    "realm {realm_id} authentication.mfa.totp.max_failed_attempts must be in 1..=100"
+                    "realm {realm_id} authentication.mfa.totp.max_failed_attempts must be positive"
                 ),
             });
         }
-        if !(1..=86400).contains(&self.failed_attempt_window_seconds) {
+        if self.failed_attempt_window_seconds == 0 {
             return Err(QidError::Config {
                 message: format!(
-                    "realm {realm_id} authentication.mfa.totp.failed_attempt_window_seconds must be in 1..=86400"
+                    "realm {realm_id} authentication.mfa.totp.failed_attempt_window_seconds must be positive"
                 ),
             });
         }
@@ -963,16 +964,16 @@ impl Default for PushConfig {
 }
 impl PushConfig {
     pub(crate) fn validate(&self) -> QidResult<()> {
-        if !(1..=600).contains(&self.ttl_seconds)
-            || !(1..=20).contains(&self.max_attempts)
-            || !(1..=100).contains(&self.max_issuances_per_window)
-            || !(1..=86400).contains(&self.issuance_window_seconds)
-            || !(1..=600).contains(&self.resend_cooldown_seconds)
-            || !(1..=900).contains(&self.recent_reauth_seconds)
-            || !(1..=4096).contains(&self.max_destination_bytes)
-            || !(256..=8192).contains(&self.max_proof_bytes)
+        if self.ttl_seconds == 0
+            || self.max_attempts == 0
+            || self.max_issuances_per_window == 0
+            || self.issuance_window_seconds == 0
+            || self.resend_cooldown_seconds == 0
+            || self.recent_reauth_seconds == 0
+            || self.max_destination_bytes == 0
+            || self.max_proof_bytes == 0
         {
-            return Err(QidError::Config { message: "authentication.mfa.push requires ttl_seconds in 1..=600, max_attempts in 1..=20, max_issuances_per_window in 1..=100, issuance_window_seconds in 1..=86400, resend_cooldown_seconds in 1..=600, recent_reauth_seconds in 1..=900, max_destination_bytes in 1..=4096 and max_proof_bytes in 256..=8192".into() });
+            return Err(QidError::Config { message: "authentication.mfa.push requires positive ttl_seconds, max_attempts, max_issuances_per_window, issuance_window_seconds, resend_cooldown_seconds, recent_reauth_seconds, max_destination_bytes and max_proof_bytes".into() });
         }
         Ok(())
     }
@@ -1011,10 +1012,10 @@ impl Default for SmsRecoveryConfig {
 }
 impl SmsRecoveryConfig {
     pub(crate) fn validate(&self) -> QidResult<()> {
-        if !(1..=600).contains(&self.ttl_seconds)
-            || !(1..=20).contains(&self.max_attempts)
-            || !(1..=100).contains(&self.max_issuances_per_window)
-            || !(1..=86400).contains(&self.issuance_window_seconds)
+        if self.ttl_seconds == 0
+            || self.max_attempts == 0
+            || self.max_issuances_per_window == 0
+            || self.issuance_window_seconds == 0
             || self.destinations.iter().any(|(user, phone)| {
                 user.trim().is_empty()
                     || !phone.starts_with('+')
@@ -1022,7 +1023,7 @@ impl SmsRecoveryConfig {
                     || !phone.as_bytes()[1..].iter().all(u8::is_ascii_digit)
             })
         {
-            return Err(QidError::Config { message: "authentication.mfa.sms_recovery requires ttl_seconds in 1..=600, max_attempts in 1..=20, max_issuances_per_window in 1..=100, issuance_window_seconds in 1..=86400 and account-keyed international phone destinations".into() });
+            return Err(QidError::Config { message: "authentication.mfa.sms_recovery requires positive ttl_seconds, max_attempts, max_issuances_per_window and issuance_window_seconds and account-keyed international phone destinations".into() });
         }
         Ok(())
     }

@@ -1406,7 +1406,9 @@ async fn quota_cleanup_contract(repo: &impl FixtureRepository) {
             .unwrap()
     );
     assert_eq!(
-        repo.cleanup_expired_push_records(now, 100).await.unwrap(),
+        repo.cleanup_expired_push_records(now, 100, 86_400)
+            .await
+            .unwrap(),
         3
     );
     assert!(
@@ -1694,13 +1696,17 @@ async fn quota_cleanup_contract(repo: &impl FixtureRepository) {
     // Pending regs qr-1, qr-2, two race winners, qact-b, qr-peer-1, qr-peer-2
     // plus logins l1, ql-consumed, ql-peer-1, ql-expired and ql-denied: 12 rows.
     assert_eq!(
-        repo.cleanup_expired_push_records(now, 100).await.unwrap(),
+        repo.cleanup_expired_push_records(now, 100, 86_400)
+            .await
+            .unwrap(),
         12
     );
     let recent = quota_registration("qc-recent", "peer", 199_000, 300_000);
     assert!(repo.fixture_registration(&recent, 1, 86_400).await.unwrap());
     assert_eq!(
-        repo.cleanup_expired_push_records(now, 100).await.unwrap(),
+        repo.cleanup_expired_push_records(now, 100, 86_400)
+            .await
+            .unwrap(),
         0
     );
     assert!(
@@ -1734,14 +1740,29 @@ async fn quota_cleanup_contract(repo: &impl FixtureRepository) {
         .map(|issued| assert!(issued))
         .unwrap();
     }
-    assert_eq!(repo.cleanup_expired_push_records(now, 2).await.unwrap(), 2);
-    assert_eq!(repo.cleanup_expired_push_records(now, 2).await.unwrap(), 1);
-    assert_eq!(repo.cleanup_expired_push_records(now, 2).await.unwrap(), 0);
+    assert_eq!(
+        repo.cleanup_expired_push_records(now, 2, 86_400)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        repo.cleanup_expired_push_records(now, 2, 86_400)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        repo.cleanup_expired_push_records(now, 2, 86_400)
+            .await
+            .unwrap(),
+        0
+    );
 
     // Invalid budgets and timestamps fail closed, never suppress.
     let bad = quota_registration("qc-bad", "owner", 10_000, 20_000);
     let bad_login = quota_login("qc-bad-login", "qd-1", "owner", 10_000, 10_600);
-    for (max, window) in [(0, 60), (1, 0), (1, 86_401)] {
+    for (max, window) in [(0, 60), (1, 0)] {
         assert!(matches!(
             repo.fixture_registration(&bad, max, window).await,
             Err(QidError::BadRequest { .. })
@@ -1751,6 +1772,13 @@ async fn quota_cleanup_contract(repo: &impl FixtureRepository) {
             Err(QidError::BadRequest { .. })
         ));
     }
+    // Windows beyond one day stay admissible for both budgets: only a zero
+    // window is rejected.
+    let wide = quota_registration("qc-wide", "owner", 300_000, 400_000);
+    assert!(repo.fixture_registration(&wide, 1, 200_000).await.unwrap());
+    enroll(repo, "qc-wide-device", "owner", 1000).await;
+    let wide_login = quota_login("qc-wide-login", "qc-wide-device", "owner", 300_000, 300_600);
+    assert!(repo.fixture_login(&wide_login, 1, 200_000).await.unwrap());
     let mut huge = bad.clone();
     huge.authenticator.created_at = u64::MAX;
     assert!(matches!(
@@ -1758,17 +1786,18 @@ async fn quota_cleanup_contract(repo: &impl FixtureRepository) {
         Err(QidError::BadRequest { .. })
     ));
     assert!(matches!(
-        repo.cleanup_expired_push_records(now, 0).await,
+        repo.cleanup_expired_push_records(now, 0, 86_400).await,
         Err(QidError::BadRequest { .. })
     ));
     for limit in [1001, u32::MAX] {
         assert!(matches!(
-            repo.cleanup_expired_push_records(now, limit).await,
+            repo.cleanup_expired_push_records(now, limit, 86_400).await,
             Err(QidError::BadRequest { .. })
         ));
     }
     assert!(matches!(
-        repo.cleanup_expired_push_records(u64::MAX, 10).await,
+        repo.cleanup_expired_push_records(u64::MAX, 10, 86_400)
+            .await,
         Err(QidError::BadRequest { .. })
     ));
 }
@@ -1791,6 +1820,77 @@ async fn sql_push_quota_cleanup_contract() {
     db.cleanup().await;
 }
 
+// A retention larger than one day keeps younger rows while deleting older
+// ones: the previous fixed 86400 horizon would have deleted both.
+async fn large_retention_contract(repo: &impl FixtureRepository) {
+    seed(repo).await;
+    let realm: RealmId = "realm".into();
+    let now = 200_000u64;
+    let retention = 100_000u64; // cutoff: 100_000
+    // Both windows exceed one day: quota admission stays positive-only.
+    let old = quota_registration("retention-old", "owner", 50_000, 60_000);
+    assert!(repo.fixture_registration(&old, 1, 200_000).await.unwrap());
+    let young = quota_registration("retention-young", "owner", 105_000, 106_000);
+    assert!(repo.fixture_registration(&young, 2, 200_000).await.unwrap());
+    // Only the old row is past the retention. The fixed 86400 horizon
+    // (cutoff 113_600) would have deleted the young row too.
+    assert_eq!(
+        repo.cleanup_expired_push_records(now, 1000, retention)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        repo.get_push_registration(&realm, "owner", "retention-old")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        repo.get_push_registration(&realm, "owner", "retention-young")
+            .await
+            .unwrap(),
+        Some(young.clone())
+    );
+    // Under the old fixed horizon the young row is already expired, so it is
+    // deleted there.
+    assert_eq!(
+        repo.cleanup_expired_push_records(now, 1000, 86_400)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        repo.get_push_registration(&realm, "owner", "retention-young")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // A zero retention is rejected like a zero limit.
+    assert!(matches!(
+        repo.cleanup_expired_push_records(now, 1000, 0).await,
+        Err(QidError::BadRequest { .. })
+    ));
+}
+
+#[tokio::test]
+async fn file_push_large_retention_contract() {
+    let dir = std::env::temp_dir().join(format!("qid-push-retention-{}", ulid::Ulid::new()));
+    let repo = FileRepository::new(dir.join("store.json").to_str().unwrap())
+        .await
+        .unwrap();
+    repo.migrate().await.unwrap();
+    large_retention_contract(&repo).await;
+    drop(repo);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[tokio::test]
+async fn sql_push_large_retention_contract() {
+    let db = IsolatedDb::setup().await;
+    large_retention_contract(db.repo()).await;
+    db.cleanup().await;
+}
+
 // Deterministic ordering of the two competing transitions: cleanup first makes
 // proof impossible; activation first removes cleanup eligibility, even for an
 // issuance old enough that an unchanged pending row would have been deleted.
@@ -1804,7 +1904,12 @@ async fn cleanup_activation_contract(repo: &impl FixtureRepository) {
             .await
             .unwrap()
     );
-    assert_eq!(repo.cleanup_expired_push_records(now, 1).await.unwrap(), 1);
+    assert_eq!(
+        repo.cleanup_expired_push_records(now, 1, 86_400)
+            .await
+            .unwrap(),
+        1
+    );
     assert!(
         !repo
             .attempt_push_registration(&deleted, true, 1500)
@@ -1823,7 +1928,12 @@ async fn cleanup_activation_contract(repo: &impl FixtureRepository) {
             .await
             .unwrap()
     );
-    assert_eq!(repo.cleanup_expired_push_records(now, 1).await.unwrap(), 0);
+    assert_eq!(
+        repo.cleanup_expired_push_records(now, 1, 86_400)
+            .await
+            .unwrap(),
+        0
+    );
     assert!(
         repo.get_push_authenticator(&realm, "owner", "activate-first")
             .await
@@ -1838,7 +1948,7 @@ async fn cleanup_activation_contract(repo: &impl FixtureRepository) {
     assert!(repo.fixture_registration(&racing, 10, 86400).await.unwrap());
     let (activated, deleted) = tokio::join!(
         repo.attempt_push_registration(&racing, true, 1500),
-        repo.cleanup_expired_push_records(now, 1),
+        repo.cleanup_expired_push_records(now, 1, 86_400),
     );
     let activated = activated.unwrap();
     assert_eq!(deleted.unwrap(), u64::from(!activated));
@@ -1878,7 +1988,9 @@ async fn cleanup_activation_contract(repo: &impl FixtureRepository) {
         assert!(repo.fixture_login(&c, 10, 86400).await.unwrap());
     }
     assert_eq!(
-        repo.cleanup_expired_push_records(now, 1000).await.unwrap(),
+        repo.cleanup_expired_push_records(now, 1000, 86_400)
+            .await
+            .unwrap(),
         0
     );
     assert!(
@@ -1908,7 +2020,7 @@ async fn cleanup_activation_contract(repo: &impl FixtureRepository) {
             .unwrap()
     );
     assert_eq!(
-        repo.cleanup_expired_push_records(now + 1, 1000)
+        repo.cleanup_expired_push_records(now + 1, 1000, 86_400)
             .await
             .unwrap(),
         2
@@ -1931,7 +2043,9 @@ async fn cleanup_activation_contract(repo: &impl FixtureRepository) {
             .unwrap()
     );
     assert_eq!(
-        repo.cleanup_expired_push_records(now, 1000).await.unwrap(),
+        repo.cleanup_expired_push_records(now, 1000, 86_400)
+            .await
+            .unwrap(),
         0
     );
     assert_eq!(
@@ -2171,7 +2285,7 @@ async fn delayed_admission_contract(repo: &impl FixtureRepository) {
     );
     assert!(repo.login_at(&old_login, 1, 113598).await.unwrap());
     assert_eq!(
-        repo.cleanup_expired_push_records(200000, 1000)
+        repo.cleanup_expired_push_records(200000, 1000, 86_400)
             .await
             .unwrap(),
         2
@@ -2196,7 +2310,9 @@ async fn delayed_admission_contract(repo: &impl FixtureRepository) {
     // These expired rows must survive cleanup with cutoff 199999 and 200000.
     for now in [286399, 286400] {
         assert_eq!(
-            repo.cleanup_expired_push_records(now, 1000).await.unwrap(),
+            repo.cleanup_expired_push_records(now, 1000, 86_400)
+                .await
+                .unwrap(),
             0
         );
     }
@@ -2215,7 +2331,7 @@ async fn delayed_admission_contract(repo: &impl FixtureRepository) {
     assert!(repo.registration_at(&next, 1, 286400).await.unwrap());
     assert!(repo.login_at(&next_login, 1, 286400).await.unwrap());
     assert_eq!(
-        repo.cleanup_expired_push_records(286501, 1000)
+        repo.cleanup_expired_push_records(286501, 1000, 86_400)
             .await
             .unwrap(),
         2
@@ -2265,7 +2381,7 @@ async fn file_cleanup_restores_only_removed_rows_on_write_failure() {
         let _ = std::fs::remove_dir_all(&stage_block);
         std::fs::write(&stage_block, b"block").unwrap();
         assert!(
-            repo.cleanup_expired_push_records(200000, limit)
+            repo.cleanup_expired_push_records(200000, limit, 86_400)
                 .await
                 .is_err()
         );
@@ -2280,7 +2396,9 @@ async fn file_cleanup_restores_only_removed_rows_on_write_failure() {
         std::fs::remove_file(path.with_added_extension("stage")).unwrap();
     }
     assert_eq!(
-        repo.cleanup_expired_push_records(200000, 2).await.unwrap(),
+        repo.cleanup_expired_push_records(200000, 2, 86_400)
+            .await
+            .unwrap(),
         2
     );
     drop(repo);
@@ -2591,13 +2709,13 @@ async fn resend_contract(repo: &impl FixtureRepository) {
         .unwrap()
         .is_some();
     assert_eq!(
-        repo.cleanup_expired_push_records(86400 + 1600, 1000)
+        repo.cleanup_expired_push_records(86400 + 1600, 1000, 86_400)
             .await
             .unwrap(),
         0
     );
     assert_eq!(
-        repo.cleanup_expired_push_records(86400 + 1601, 1000)
+        repo.cleanup_expired_push_records(86400 + 1601, 1000, 86_400)
             .await
             .unwrap(),
         1 + u64::from(has_race)
@@ -2685,7 +2803,12 @@ async fn resend_retention_contract(repo: &impl FixtureRepository) {
         );
     }
     let now = 87401; // window starts at 1002: initial sends no longer count.
-    assert_eq!(repo.cleanup_expired_push_records(now, 1).await.unwrap(), 0);
+    assert_eq!(
+        repo.cleanup_expired_push_records(now, 1, 86_400)
+            .await
+            .unwrap(),
+        0
+    );
     let next = quota_login(
         "retention-next",
         "retention-device",
@@ -2703,19 +2826,27 @@ async fn resend_retention_contract(repo: &impl FixtureRepository) {
             .unwrap()
     );
     assert_eq!(
-        repo.cleanup_expired_push_records(88000, 1).await.unwrap(),
+        repo.cleanup_expired_push_records(88000, 1, 86_400)
+            .await
+            .unwrap(),
         0
     );
     assert_eq!(
-        repo.cleanup_expired_push_records(88001, 1).await.unwrap(),
+        repo.cleanup_expired_push_records(88001, 1, 86_400)
+            .await
+            .unwrap(),
         1
     );
     assert_eq!(
-        repo.cleanup_expired_push_records(88001, 1).await.unwrap(),
+        repo.cleanup_expired_push_records(88001, 1, 86_400)
+            .await
+            .unwrap(),
         1
     );
     assert_eq!(
-        repo.cleanup_expired_push_records(88001, 1).await.unwrap(),
+        repo.cleanup_expired_push_records(88001, 1, 86_400)
+            .await
+            .unwrap(),
         0
     );
     assert_eq!(stored_login(repo, &next).await, next);

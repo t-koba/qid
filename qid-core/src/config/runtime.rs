@@ -377,9 +377,9 @@ fn default_notification_timeout_seconds() -> u64 {
 
 impl ServerNotificationConfig {
     pub fn validate(&self) -> QidResult<()> {
-        if !(1..=1024).contains(&self.max_concurrent_deliveries) {
+        if self.max_concurrent_deliveries == 0 {
             return Err(QidError::Config {
-                message: "server.notification.max_concurrent_deliveries must be in 1..=1024".into(),
+                message: "server.notification.max_concurrent_deliveries must be positive".into(),
             });
         }
         if self.timeout_seconds == 0 {

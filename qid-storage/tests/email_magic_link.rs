@@ -257,7 +257,7 @@ async fn contract(repo: &impl Repository) {
                 .is_none()
         );
     }
-    for (cap, window) in [(0, 10), (1, 0), (1, 86401)] {
+    for (cap, window) in [(0, 10), (1, 0)] {
         assert!(
             repo.try_issue_email_challenge(&base, cap, window)
                 .await
@@ -298,6 +298,16 @@ async fn contract(repo: &impl Repository) {
     assert!(repo.try_issue_email_challenge(&later, 2, 10).await.unwrap());
     later.id = "larger-budget-spent".into();
     assert!(!repo.try_issue_email_challenge(&later, 2, 10).await.unwrap());
+    // A window beyond one day is admissible; only zero budgets are rejected.
+    let mut wide = base.clone();
+    wide.id = "wide-window".into();
+    wide.created_at_epoch_seconds = 200_000;
+    wide.expires_at_epoch_seconds = 200_100;
+    assert!(
+        repo.try_issue_email_challenge(&wide, 1, 86_401)
+            .await
+            .unwrap()
+    );
 
     // Redemption rejects foreign/inactive records without spending attempts.
     repo.store_ciam_verification_challenge(&base).await.unwrap();

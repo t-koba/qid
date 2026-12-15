@@ -84,7 +84,7 @@ Delivery can arrive out of order; devices must use the newest prompt. There is
 still only one redeemable approval, not one per notification. Resend cannot
 extend expiry, restore attempts, clear a decision or revive a revoked device.
 
-`resend_cooldown_seconds` defaults to 30 (valid 1..=600). Cooldown runs from the
+`resend_cooldown_seconds` defaults to 30 (positive seconds). Cooldown runs from the
 last admitted send, including failed sends, not provider completion. Expired,
 decided, consumed, attempt-exhausted, revoked, wrong-owner/browser/realm,
 cooldown-limited or quota-limited requests are refused without admission. The

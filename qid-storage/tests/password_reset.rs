@@ -439,7 +439,7 @@ async fn issuance_boundaries(repo: &impl Repository) {
             .await
             .unwrap()
     );
-    for (max, window) in [(0, 200), (1, 0), (1, 86401)] {
+    for (max, window) in [(0, 200), (1, 0)] {
         assert!(
             repo.try_issue_password_reset_token(
                 &issuance_token("invalid", "realm", "owner", 500),
@@ -485,6 +485,16 @@ async fn issuance_boundaries(repo: &impl Repository) {
             &issuance_token("next-second", "realm", "owner", 501),
             1,
             1
+        )
+        .await
+        .unwrap()
+    );
+    // A window beyond one day is admissible; only zero budgets are rejected.
+    assert!(
+        repo.try_issue_password_reset_token(
+            &issuance_token("wide-window", "realm", "owner", 200_000),
+            1,
+            86_401
         )
         .await
         .unwrap()

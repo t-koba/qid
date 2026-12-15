@@ -248,12 +248,6 @@ pub(super) fn redeem(
     true
 }
 
-/// Maximum rolling-window and retention horizon for push issuance, in seconds.
-/// Quota windows must lie within this bound, and expiry cleanup only deletes
-/// records strictly older than it, so cleanup can never remove a row that any
-/// admissible quota window still counts.
-pub(super) const MAX_PUSH_WINDOW_SECONDS: u64 = 86_400;
-
 /// Quota purpose stored for registration/authenticator rows. Logins store the
 /// [`PushPurpose`] string instead, so the two issuance budgets never share a key.
 pub(super) const PUSH_REGISTRATION_PURPOSE: &str = "registration";
@@ -264,11 +258,11 @@ pub(super) fn login_purpose_str(purpose: PushPurpose) -> &'static str {
     }
 }
 
-/// Shared bounds for quota admission: `max_issuances` must be positive,
-/// `window_seconds` must fit the retention horizon, and the challenge's
-/// lifecycle must be current at trusted admission time; all timestamps must fit
-/// signed storage (fail closed). Returns the inclusive window start based only
-/// on admission time, never challenge creation.
+/// Shared bounds for quota admission: `max_issuances` and `window_seconds`
+/// must be positive, and the challenge's lifecycle must be current at trusted
+/// admission time; all timestamps must fit signed storage (fail closed).
+/// Returns the inclusive window start based only on admission time, never
+/// challenge creation.
 pub(super) fn quota_window_start(
     created_at: u64,
     expires_at: u64,
@@ -277,7 +271,7 @@ pub(super) fn quota_window_start(
     window_seconds: u64,
 ) -> QidResult<u64> {
     if max_issuances == 0
-        || !(1..=MAX_PUSH_WINDOW_SECONDS).contains(&window_seconds)
+        || window_seconds == 0
         || !live(created_at, expires_at, admitted_at)
         || i64::try_from(admitted_at).is_err()
         || i64::try_from(created_at).is_err()
@@ -290,17 +284,20 @@ pub(super) fn quota_window_start(
     Ok(admitted_at.saturating_sub(window_seconds - 1))
 }
 
-/// Shared bounds for expiry cleanup: `now` must fit signed storage and `limit`
-/// must lie in 1..=1000 (the hard per-call deletion bound). Returns the retention cutoff:
-/// registrations require original issuance before it; logins require immutable
-/// expiry strictly before it to retain all possible resend evidence.
-pub(super) fn cleanup_cutoff(now: u64, limit: u32) -> QidResult<u64> {
-    if !(1..=1000).contains(&limit) || i64::try_from(now).is_err() {
+/// Shared bounds for expiry cleanup: `now` must fit signed storage, `limit`
+/// must lie in 1..=1000 (the hard per-call deletion bound), and
+/// `retention_seconds` must be positive. Returns the retention cutoff
+/// `now.saturating_sub(retention_seconds)`: registrations require original
+/// issuance before it; logins require immutable expiry strictly before it to
+/// retain all possible resend evidence. Rows younger than the retention are
+/// never deleted, so callers pass the largest configured issuance window.
+pub(super) fn cleanup_cutoff(now: u64, limit: u32, retention_seconds: u64) -> QidResult<u64> {
+    if !(1..=1000).contains(&limit) || retention_seconds == 0 || i64::try_from(now).is_err() {
         return Err(QidError::BadRequest {
             message: "invalid push cleanup bound".into(),
         });
     }
-    Ok(now.saturating_sub(MAX_PUSH_WINDOW_SECONDS))
+    Ok(now.saturating_sub(retention_seconds))
 }
 
 /// Production has no clock override. Unit fixtures can choose a per-call instant;

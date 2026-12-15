@@ -3506,10 +3506,9 @@ fn the_totp_attempt_policy_defaults_are_conservative() {
 
 #[test]
 fn a_realm_totp_attempt_policy_outside_its_bounds_is_rejected() {
-    // A realm that admits no TOTP proof at all would refuse every proof, and
-    // an unbounded budget or window is not a policy the product can keep, so
-    // both numbers must stay inside their documented ranges.
-    for (attempts, window) in [(0, 300), (101, 300), (5, 0), (5, 86_401)] {
+    // A realm that admits no TOTP proof at all would refuse every proof, so
+    // both numbers must stay positive; any positive deployment policy loads.
+    for (attempts, window) in [(0, 300), (5, 0)] {
         let mut config = minimal_config();
         config.realms[0].authentication.mfa.totp.enabled = true;
         config.realms[0].authentication.mfa.totp.max_failed_attempts = attempts;
@@ -3526,6 +3525,18 @@ fn a_realm_totp_attempt_policy_outside_its_bounds_is_rejected() {
             message.contains("mfa.totp"),
             "the error names the key: {message}"
         );
+    }
+
+    for (attempts, window) in [(1, 300), (5, 1), (101, 300), (5, 86_401)] {
+        let mut config = minimal_config();
+        config.realms[0].authentication.mfa.totp.enabled = true;
+        config.realms[0].authentication.mfa.totp.max_failed_attempts = attempts;
+        config.realms[0]
+            .authentication
+            .mfa
+            .totp
+            .failed_attempt_window_seconds = window;
+        config.validate().expect("a positive TOTP policy loads");
     }
 
     let mut config = minimal_config();
@@ -4427,7 +4438,13 @@ fn email_verification_policy_defaults_and_bounds() {
         ),
         (600, 5, 5, 3600)
     );
-    for (ttl, attempts, issuances, window) in [(1, 1, 1, 1), (3600, 10, 100, 86400)] {
+    for (ttl, attempts, issuances, window) in [
+        (1, 1, 1, 1),
+        (3600, 10, 100, 86400),
+        (3601, 5, 5, 3600),
+        (600, 5, 101, 3600),
+        (600, 5, 5, 86401),
+    ] {
         config.realms[0].authentication.email_verification = EmailVerificationConfig {
             ttl_seconds: ttl,
             max_attempts: attempts,
@@ -4438,12 +4455,9 @@ fn email_verification_policy_defaults_and_bounds() {
     }
     for (ttl, attempts, issuances, window) in [
         (0, 5, 5, 3600),
-        (3601, 5, 5, 3600),
         (600, 0, 5, 3600),
         (600, 5, 0, 3600),
-        (600, 5, 101, 3600),
         (600, 5, 5, 0),
-        (600, 5, 5, 86401),
     ] {
         config.realms[0].authentication.email_verification = EmailVerificationConfig {
             ttl_seconds: ttl,
@@ -4510,11 +4524,11 @@ fn password_reset_policy_and_notification_capacity_defaults_and_bounds() {
         (900, 5, 3600, true),
         (1, 1, 1, true),
         (1800, u32::MAX, 86400, true),
+        (1801, 5, 3600, true),
+        (900, 5, 86401, true),
         (0, 5, 3600, false),
-        (1801, 5, 3600, false),
         (900, 0, 3600, false),
         (900, 5, 0, false),
-        (900, 5, 86401, false),
     ] {
         config.realms[0].authentication.password_reset = PasswordResetConfig {
             ttl_seconds: ttl,
@@ -4529,7 +4543,8 @@ fn password_reset_policy_and_notification_capacity_defaults_and_bounds() {
         (1, true),
         (16, true),
         (1024, true),
-        (1025, false),
+        (1025, true),
+        (usize::MAX, true),
     ] {
         config
             .server
@@ -4591,14 +4606,25 @@ fn email_magic_link_defaults_validation_and_runtime_policy() {
         assert!(bad.validate().is_err(), "{base}");
     }
     for (ttl, attempts, issuances, window) in [
-        (0, 5, 5, 3600),
         (3601, 5, 5, 3600),
-        (600, 0, 5, 3600),
         (600, 21, 5, 3600),
-        (600, 5, 0, 3600),
         (600, 5, 101, 3600),
-        (600, 5, 5, 0),
         (600, 5, 5, 86401),
+    ] {
+        let policy = EmailMagicLinkConfig {
+            enabled: false,
+            ttl_seconds: ttl,
+            max_attempts: attempts,
+            max_issuances_per_window: issuances,
+            issuance_window_seconds: window,
+        };
+        assert!(policy.validate().is_ok());
+    }
+    for (ttl, attempts, issuances, window) in [
+        (0, 5, 5, 3600),
+        (600, 0, 5, 3600),
+        (600, 5, 0, 3600),
+        (600, 5, 5, 0),
     ] {
         let policy = EmailMagicLinkConfig {
             enabled: false,
@@ -5078,29 +5104,24 @@ fn vc_profile_requires_issuer_key_reference_without_capability_switches() {
 }
 
 #[test]
-fn push_policy_is_disabled_bounded_and_strict() {
+fn push_policy_is_disabled_positive_and_strict() {
     let defaults: AuthenticationConfig = serde_json::from_str("{}").unwrap();
     assert!(!defaults.mfa.push.enabled);
     assert_eq!(defaults.mfa.push.resend_cooldown_seconds, 30);
     assert_eq!(defaults.mfa.push, PushConfig::default());
     let policy: PushConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
     assert!(policy.validate().is_ok());
-    assert!(
-        PushConfig {
-            max_proof_bytes: 256,
-            ..PushConfig::default()
-        }
-        .validate()
-        .is_ok()
-    );
-    assert!(
-        PushConfig {
-            max_proof_bytes: 128,
-            ..PushConfig::default()
-        }
-        .validate()
-        .is_err()
-    );
+    for proof_bytes in [1, 128, 256, 100_000] {
+        assert!(
+            PushConfig {
+                max_proof_bytes: proof_bytes,
+                ..PushConfig::default()
+            }
+            .validate()
+            .is_ok(),
+            "max_proof_bytes={proof_bytes}"
+        );
+    }
     for key in [
         "ttl_seconds",
         "max_attempts",
@@ -5111,11 +5132,14 @@ fn push_policy_is_disabled_bounded_and_strict() {
         "max_destination_bytes",
         "max_proof_bytes",
     ] {
-        for value in [0, 100_000] {
-            let candidate = serde_json::json!({key: value});
-            let policy: PushConfig = serde_json::from_value(candidate).unwrap();
-            assert!(policy.validate().is_err(), "{key}={value}");
-        }
+        let candidate = serde_json::json!({key: 0});
+        let policy: PushConfig = serde_json::from_value(candidate).unwrap();
+        assert!(policy.validate().is_err(), "{key}=0");
+        // Any positive deployment policy loads, including values above the
+        // previously documented ceilings.
+        let candidate = serde_json::json!({key: 100_000});
+        let policy: PushConfig = serde_json::from_value(candidate).unwrap();
+        assert!(policy.validate().is_ok(), "{key}=100000");
     }
     assert!(serde_json::from_str::<MfaConfig>(r#"{"push":{"algorithm":"none"}}"#).is_err());
     assert!(serde_json::from_str::<MfaConfig>(r#"{"require_step_up":true}"#).is_err());
@@ -5611,6 +5635,17 @@ fn sms_recovery_defaults_validation_and_redaction() {
         bad.server.public_base_url = base.into();
         assert!(bad.validate().is_err());
     }
+    // Any positive deployment policy loads, including windows above the
+    // previously documented ceiling.
+    for window in [86401, u64::MAX] {
+        let mut wide = config.clone();
+        wide.realms[0]
+            .authentication
+            .mfa
+            .sms_recovery
+            .issuance_window_seconds = window;
+        assert!(wide.validate().is_ok());
+    }
     for case in [
         "ttl",
         "attempts",
@@ -5625,7 +5660,7 @@ fn sms_recovery_defaults_validation_and_redaction() {
             "ttl" => p.ttl_seconds = 0,
             "attempts" => p.max_attempts = 0,
             "issuances" => p.max_issuances_per_window = 0,
-            "window" => p.issuance_window_seconds = 86401,
+            "window" => p.issuance_window_seconds = 0,
             "destination" => {
                 p.destinations
                     .insert("account".into(), "request supplied phone".into());

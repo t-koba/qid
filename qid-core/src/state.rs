@@ -118,9 +118,13 @@ impl<Repository> SharedState<Repository> {
         config.validate_workload_ca_keys()?;
         let plan = RuntimePlan::from_config(&config)?;
         let paths = config.server.paths.clone();
+        // `max_concurrent_deliveries` is deployment policy with no ceiling, so
+        // clamp it to what the semaphore can represent instead of panicking.
         let delivery_limit = if let Some(notification) = &config.server.notification {
             notification.validate()?;
-            notification.max_concurrent_deliveries
+            notification
+                .max_concurrent_deliveries
+                .min(tokio::sync::Semaphore::MAX_PERMITS)
         } else {
             16
         };

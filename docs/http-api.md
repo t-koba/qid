@@ -1633,8 +1633,8 @@ is only a lookup selector inside the path realm; qid resolves the destination
 from that account's stored email. Unknown fields, including `risk`, `ttl_seconds`
 and caller-selected time/expiry/accounting, are rejected with `400`.
 The realm's `authentication.password_reset` policy sets `ttl_seconds` (default
-900, valid 1–1800), `max_issuances_per_window` (default 5, positive u32), and
-`issuance_window_seconds` (default 3600, valid 1–86400). Creation and expiry are
+900, positive), `max_issuances_per_window` (default 5, positive u32), and
+`issuance_window_seconds` (default 3600, positive). Creation and expiry are
 server-derived. No trusted risk signal exists in this flow, so the persisted
 `risk_json` is always `{}`. A stored email and both `server.notification` and
 a composed transport are required. The reset mail contains the one-time token;
@@ -1662,7 +1662,7 @@ mail is created. These counters persist with the token records, across restart
 (and across instances using the same SQL repository).
 
 `server.notification.max_concurrent_deliveries` bounds background reset tasks
-across realms in one process (default 16, valid 1–1024). Slots are acquired
+across realms in one process (default 16, positive). Slots are acquired
 without waiting before spawning and held through persistence, send and audit.
 With no slot, the request is suppressed without a task, token or budget charge;
 it is not queued for later delivery. This is a process-local resource bound,

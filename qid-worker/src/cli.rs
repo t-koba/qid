@@ -412,7 +412,15 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<serde_json::Value> {
                 PushRepository, TokenRepository,
             };
             let now = now_seconds();
-            let push_deleted = repo.cleanup_expired_push_records(now, limit).await?;
+            let retention_seconds = config
+                .realms
+                .iter()
+                .map(|realm| realm.authentication.mfa.push.issuance_window_seconds)
+                .max()
+                .unwrap_or(86_400);
+            let push_deleted = repo
+                .cleanup_expired_push_records(now, limit, retention_seconds)
+                .await?;
             let oidc_continuations_deleted =
                 repo.cleanup_expired_oidc_continuations(now, limit).await?;
             let ciam_attestations_deleted =

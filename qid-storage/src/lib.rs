@@ -555,7 +555,7 @@ delegate!(PushRepository {
     try_issue_push_registration(&self, challenge: &qid_core::models::PushRegistrationChallenge, max_issuances: u32, window_seconds: u64) -> QidResult<bool>;
     try_issue_push_login(&self, challenge: &qid_core::models::PushLoginChallenge, max_issuances: u32, window_seconds: u64) -> QidResult<bool>;
     try_resend_push_login(&self, expected: &qid_core::models::PushLoginChallenge, binding_verifier: &str, nonce_verifier: &str, max_issuances: u32, window_seconds: u64, cooldown_seconds: u64) -> QidResult<Option<qid_core::models::PushLoginChallenge>>;
-    cleanup_expired_push_records(&self, now: u64, limit: u32) -> QidResult<u64>;
+    cleanup_expired_push_records(&self, now: u64, limit: u32, retention_seconds: u64) -> QidResult<u64>;
 });
 
 delegate!(SamlRepository {

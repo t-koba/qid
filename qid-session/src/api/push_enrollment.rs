@@ -234,7 +234,7 @@ async fn start_inner<R: Repository>(
             revoked_at: None,
         },
         nonce_verifier: sha256_hex(nonce.as_bytes()),
-        expires_at: now + policy.ttl_seconds,
+        expires_at: now.saturating_add(policy.ttl_seconds),
         max_attempts: policy.max_attempts,
         attempt_count: 0,
     };
@@ -322,7 +322,7 @@ async fn finish_inner<R: Repository>(
         .await?
         .ok_or_else(invalid)?;
     let policy = &available(state, realm)?.mfa.push;
-    let proof = (req.proof.len() <= policy.max_proof_bytes.div_ceil(3) * 4)
+    let proof = (req.proof.len() <= policy.max_proof_bytes.div_ceil(3).saturating_mul(4))
         .then(|| URL_SAFE_NO_PAD.decode(&req.proof).ok())
         .flatten();
     let verified = req.nonce.len() == 43

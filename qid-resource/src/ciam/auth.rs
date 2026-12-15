@@ -332,9 +332,9 @@ pub fn issue_password_reset(
             message: "password reset realm and user_id must not be empty".to_string(),
         });
     }
-    if ttl_seconds == 0 || ttl_seconds > 1800 {
+    if ttl_seconds == 0 {
         return Err(QidError::BadRequest {
-            message: "password reset ttl_seconds must be between 1 and 1800".to_string(),
+            message: "password reset ttl_seconds must be positive".to_string(),
         });
     }
     let id = format!("pwdreset_{}", ulid::Ulid::new());

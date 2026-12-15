@@ -367,6 +367,158 @@ async fn dcr_iat_usage_is_atomic_on_postgres_shared_pools() {
     .await;
 }
 
+// Pause the winning repository transaction in an AFTER trigger, before commit.
+// Observe the actual blocker chain, not elapsed time or task scheduling.
+async fn blocked_by(tx: &mut sqlx::PgTransaction<'_>, pid: i32) -> i32 {
+    loop {
+        if let Some(waiter) = sqlx::query_scalar(
+            "SELECT pid FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(pid)
+        .fetch_optional(&mut **tx)
+        .await
+        .unwrap()
+        {
+            return waiter;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+async fn overlap<A, B>(
+    control: &mut PgConnection,
+    first: impl Future<Output = A>,
+    second: impl Future<Output = B>,
+) -> (A, B) {
+    let mut gate = control.begin().await.unwrap();
+    let pid = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtext(current_schema()))",
+    )
+    .fetch_one(&mut *gate)
+    .await
+    .unwrap();
+    tokio::pin!(first, second);
+    let winner = tokio::select! {
+        pid = blocked_by(&mut gate, pid) => pid,
+        _ = &mut first => panic!("first operation finished before the commit barrier"),
+    };
+    tokio::select! {
+        _ = blocked_by(&mut gate, winner) => (),
+        _ = &mut second => panic!("second operation did not wait for the registration lock"),
+    }
+    gate.commit().await.unwrap();
+    tokio::join!(first, second)
+}
+
+#[tokio::test]
+async fn postgres_registration_deletion_serializes_access_token_issuance() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    // Keep the body deadline inside the spawned fixture so teardown runs on timeout.
+    timeout(
+        Duration::from_secs(60),
+        with_postgres_schema(|url| async move {
+            timeout(Duration::from_secs(40), registration_overlap(&url))
+                .await
+                .unwrap_or_else(|_| panic!("registration overlap timed out"));
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("PostgreSQL registration fence fixture timed out"));
+}
+
+async fn registration_overlap(url: &str) {
+    use qid_storage::{TokenRepository, UserRepository};
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let issuer = SqlRepository::connect(url).await.unwrap();
+    issuer.migrate().await.unwrap();
+    let remover = SqlRepository::connect(url).await.unwrap();
+    let mut control = PgConnection::connect(url).await.unwrap();
+    let realm = RealmId::from("realm");
+    issuer
+        .create_realm(&"tenant".into(), &realm, "https://id.example.com", None)
+        .await
+        .unwrap();
+    issuer
+        .create_user(&qid_core::models::User {
+            id: "user".into(),
+            realm_id: "realm".into(),
+            email: None,
+            email_verified: false,
+            display_name: None,
+            failed_login_attempts: 0,
+            locked_until: None,
+            org: None,
+        })
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_advisory_xact_lock(hashtext(current_schema()));
+                RETURN NULL;
+            END; $$;
+            CREATE TRIGGER hold_insert AFTER INSERT ON access_tokens
+                FOR EACH ROW WHEN (NEW.jti = 'insert-first') EXECUTE FUNCTION hold_commit();
+            CREATE TRIGGER hold_delete AFTER DELETE ON clients
+                FOR EACH ROW WHEN (OLD.id = 'delete-first') EXECUTE FUNCTION hold_commit();",
+    )
+    .execute(&mut control)
+    .await
+    .unwrap();
+
+    // Without FOR KEY SHARE, a predicate-only insert could see the uncommitted
+    // deletion's old row and finish before the barrier opens. Without the early
+    // FOR UPDATE, DELETE itself may still wait, but the sweep has missed the insert.
+    for id in ["insert-first", "delete-first"] {
+        issuer.create_client(&client(id)).await.unwrap();
+        let token = serde_json::from_value(serde_json::json!({
+            "jti": id, "user_id": "user", "client_id": id, "client_registration_id": id,
+            "realm_id": "realm", "scopes": ["read"], "expires_at": now_seconds() + 600,
+            "revoked": false, "issued_at": now_seconds(),
+        }))
+        .unwrap();
+        let insert = issuer.create_access_token(&token);
+        let delete = remover.delete_client(&realm, id);
+        let expected = if id == "insert-first" {
+            let (inserted, deleted) = timeout(
+                Duration::from_secs(10),
+                overlap(&mut control, insert, delete),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("insert-first lock chain"));
+            inserted.unwrap();
+            deleted.unwrap();
+            vec![1]
+        } else {
+            let (deleted, inserted) = timeout(
+                Duration::from_secs(10),
+                overlap(&mut control, delete, insert),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("delete-first lock chain"));
+            deleted.unwrap();
+            assert!(matches!(inserted, Err(QidError::Conflict { .. })));
+            vec![]
+        };
+        assert!(issuer.list_clients(&realm).await.unwrap().is_empty());
+        let revoked: Vec<i32> = sqlx::query_scalar(
+            "SELECT revoked::integer FROM access_tokens WHERE client_registration_id = $1",
+        )
+        .bind(id)
+        .fetch_all(&mut control)
+        .await
+        .unwrap();
+        assert_eq!(revoked, expected, "{id}");
+    }
+    control.close().await.unwrap();
+    issuer.close().await;
+    remover.close().await;
+}
+
 async fn with_postgres_schema<F>(test: impl FnOnce(String) -> F)
 where
     F: Future<Output = ()> + Send + 'static,

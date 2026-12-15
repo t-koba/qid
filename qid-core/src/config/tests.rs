@@ -5494,10 +5494,7 @@ fn workload_lifetime_defaults_and_partial_overrides() {
         ("jwt_svid_max_ttl_seconds", u64::MAX),
         ("x509_default_ttl_seconds", 120),
         ("x509_min_ttl_seconds", 1),
-        (
-            "x509_max_ttl_seconds",
-            crate::models::WorkloadCertificate::MAX_LIFETIME_SECONDS,
-        ),
+        ("x509_max_ttl_seconds", 86_401),
     ] {
         let mut config = minimal_config();
         let policy: WorkloadProtocolConfig =
@@ -5537,11 +5534,9 @@ fn workload_lifetime_invalid_bounds_rejected_at_config_validation() {
     config.realms[0].protocols.workload.x509_min_ttl_seconds = 0;
     assert!(config.validate().is_err());
     config.realms[0].protocols.workload.x509_min_ttl_seconds = 60;
-    config.realms[0].protocols.workload.x509_max_ttl_seconds =
-        crate::models::WorkloadCertificate::MAX_LIFETIME_SECONDS + 1;
-    assert!(config.validate().is_err());
-    config.realms[0].protocols.workload.x509_max_ttl_seconds =
-        crate::models::WorkloadCertificate::MAX_LIFETIME_SECONDS;
+    config.realms[0].protocols.workload.x509_max_ttl_seconds = 86_401;
+    config.validate().unwrap();
+    config.realms[0].protocols.workload.x509_max_ttl_seconds = 86_400;
     config.validate().unwrap();
     config.realms[0].protocols.workload.x509_min_ttl_seconds = 3600;
     config.realms[0].protocols.workload.jwt_svid_min_ttl_seconds = 3600;

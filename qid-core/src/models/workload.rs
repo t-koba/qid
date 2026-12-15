@@ -93,8 +93,6 @@ impl TryFrom<WorkloadCertificateWire> for WorkloadCertificate {
 }
 
 impl WorkloadCertificate {
-    pub(crate) const MAX_LIFETIME_SECONDS: u64 = 86_400;
-
     pub fn validate_workload_identity_binding(
         &self,
         workload: Option<(&str, &str)>,
@@ -147,11 +145,6 @@ impl WorkloadCertificate {
         if self.issued_at == 0 || self.not_before == 0 || self.not_after <= self.not_before {
             return Err(QidError::BadRequest {
                 message: "workload certificate validity window is invalid".to_string(),
-            });
-        }
-        if self.not_after.saturating_sub(self.not_before) > Self::MAX_LIFETIME_SECONDS {
-            return Err(QidError::BadRequest {
-                message: "workload certificate lifetime must be at most 86400 seconds".to_string(),
             });
         }
         if self

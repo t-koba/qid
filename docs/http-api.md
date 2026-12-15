@@ -1787,8 +1787,7 @@ and requests are clamped to `jwt_svid_min_ttl_seconds` through
 `jwt_svid_max_ttl_seconds` (defaults 3600, 0 and 86400 respectively).
 Server-generated-key workload certificate requests likewise accept optional
 `ttl_seconds`, using `x509_default_ttl_seconds`, `x509_min_ttl_seconds` and
-`x509_max_ttl_seconds` (defaults 3600, 60 and 3600). The configured X.509
-maximum cannot exceed the existing 86400-second certificate validation ceiling.
+`x509_max_ttl_seconds` (defaults 3600, 60 and 3600).
 X.509-SVID fetch and CSR issuance accept no TTL and use the configured X.509
 default. Unrepresentable expiry timestamps fail issuance rather than wrapping.
 No migration is needed; old configurations preserve these defaults and existing

@@ -320,9 +320,8 @@ that kind's minimum and maximum. X.509 policy covers X.509-SVID fetches,
 server-generated-key certificates and CSR issuance (which accepts no TTL and
 uses the default). Config load requires a positive default and
 `min <= default <= max` for each kind. JWT minimum may be zero, preserving
-explicit-zero requests; X.509 minimum must be positive and its configured
-maximum cannot exceed the existing workload-certificate validation ceiling of
-86400 seconds. JWT settings have no additional product upper cap. Issuance fails
+explicit-zero requests; X.509 minimum must be positive. Neither kind has a
+product upper cap: configured maximums are deployment policy. Issuance fails
 closed if time addition or the target JWT/certificate timestamp representation
 cannot hold the result.
 

@@ -1878,14 +1878,10 @@ impl WorkloadProtocolConfig {
                 self.x509_max_ttl_seconds,
             ),
         ] {
-            let x509_invalid = kind == "x509"
-                && (min == 0 || max > crate::models::WorkloadCertificate::MAX_LIFETIME_SECONDS);
-            if default == 0 || min > default || default > max || x509_invalid {
+            let x509_min_invalid = kind == "x509" && min == 0;
+            if default == 0 || min > default || default > max || x509_min_invalid {
                 let x509_bounds = if kind == "x509" {
-                    format!(
-                        "; X.509 minimum must be positive and maximum must not exceed {} seconds",
-                        crate::models::WorkloadCertificate::MAX_LIFETIME_SECONDS
-                    )
+                    "; X.509 minimum must be positive".to_string()
                 } else {
                     String::new()
                 };

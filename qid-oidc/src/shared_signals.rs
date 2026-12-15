@@ -157,7 +157,7 @@ async fn publish_scim_set_event<R: Repository>(
         }
         send_set(&state, &client, &subscription.callback_url, SetClaims {
             issuer: &realm.issuer, subject: "qid-scim", audience: &subscription.callback_url,
-            stream_id: subscription.id,
+            stream_id: subscription.id, sub_id: None,
             events: serde_json::json!({event_type: {"realm_id": realm_id, "event": event.payload}}),
         }).await?;
     }
@@ -194,8 +194,7 @@ async fn publish_session_revoked<R: Repository>(
         .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| bad_request("CAEP session revocation missing user_id"))?;
     let mut revoked = serde_json::json!({
-        "subject": {"format":"iss_sub", "iss":realm.issuer, "sub":subject},
-        "initiated_at": event.timestamp,
+        "event_timestamp": event.timestamp,
         "reason": "session_revoked",
     });
     if let Some(id) = event.payload["session_id"].as_str() {
@@ -244,6 +243,9 @@ async fn publish_session_revoked<R: Repository>(
             SetClaims {
                 issuer: &realm.issuer,
                 subject,
+                sub_id: Some(
+                    serde_json::json!({"format":"iss_sub", "iss":realm.issuer, "sub":subject}),
+                ),
                 audience: &stream.audience,
                 stream_id: stream.stream_id.clone(),
                 events: serde_json::json!({SESSION_REVOKED: revoked}),
@@ -267,6 +269,7 @@ fn set_client() -> QidResult<reqwest::Client> {
 struct SetClaims<'a> {
     issuer: &'a str,
     subject: &'a str,
+    sub_id: Option<serde_json::Value>,
     audience: &'a str,
     stream_id: String,
     events: serde_json::Value,
@@ -294,7 +297,9 @@ async fn send_set<R: Repository>(
                     ("stream_id".into(), claims.stream_id.into()),
                     ("events".into(), claims.events),
                 ]
-                .into(),
+                .into_iter()
+                .chain(claims.sub_id.map(|id| ("sub_id".into(), id)))
+                .collect(),
             },
             "secevent+jwt",
         )

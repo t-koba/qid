@@ -1806,6 +1806,14 @@ async fn logout_sends_caep_only_to_active_session_revoked_streams() {
             created_at: now, updated_at: now,
         }).await.unwrap();
     }
+    use qid_core::event::{EventBus, EventKind, GLOBAL_EVENT_BUS};
+    let (observed, mut timestamps) = tokio::sync::mpsc::unbounded_channel();
+    GLOBAL_EVENT_BUS.subscribe(move |event| {
+        if event.kind == EventKind::SessionRevoked && event.payload["session_id"] == "caep-session"
+        {
+            let _ = observed.send(event.timestamp);
+        }
+    });
     qid_oidc::shared_signals::install_caep_session_revoked_publisher(state.clone());
     let response = post_logout(
         app,
@@ -1836,11 +1844,14 @@ async fn logout_sends_caep_only_to_active_session_revoked_streams() {
     assert_eq!(claims.extra["stream_id"], "wanted");
     let revoked = &claims.extra["events"][EVENT];
     assert_eq!(
-        revoked["subject"],
+        claims.extra["sub_id"],
         serde_json::json!({"format":"iss_sub","iss":issuer,"sub":"caep-user"})
     );
     assert_eq!(revoked["id"], "caep-session");
-    assert!(revoked["initiated_at"].as_u64().unwrap() >= now);
+    assert_eq!(revoked["event_timestamp"], timestamps.try_recv().unwrap());
+    assert_eq!(revoked["reason"], "session_revoked");
+    assert!(revoked.get("initiated_at").is_none());
+    assert!(revoked.get("subject").is_none());
 }
 
 #[tokio::test]

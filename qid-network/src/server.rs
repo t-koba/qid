@@ -540,11 +540,11 @@ impl StdoutAccountingLineSink {
     }
 
     fn start(writer: impl Write + Send + 'static, capacity: usize, timeout: Duration) -> Self {
-        // The historical Tokio MAX_PERMITS clamp stays as the intrinsic
-        // bound; the queue allocates only for jobs actually enqueued, so
-        // any validated capacity is honored exactly and construction
-        // never panics or preallocates.
-        let capacity = capacity.clamp(1, usize::MAX >> 3);
+        // The queue allocates only for jobs actually enqueued and the
+        // capacity is a logical length cap, so any capacity is honored
+        // exactly and construction never panics or preallocates. Zero
+        // from a direct API caller means a rendezvous queue of one.
+        let capacity = capacity.max(1);
         let queue = std::sync::Arc::new(AccountingJobQueue::new(capacity));
         let thread_queue = std::sync::Arc::clone(&queue);
         let spawned = std::thread::Builder::new()
@@ -2517,9 +2517,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accounting_sink_huge_capacity_is_clamped_not_panicked() {
-        // Tokio's channel asserts capacity <= MAX_PERMITS (usize::MAX >> 3);
-        // construction with an out-of-range capacity must clamp, never panic.
+    async fn accounting_sink_huge_capacity_constructs_without_preallocation() {
+        // The queue grows only with enqueued jobs, so construction with
+        // the largest representable capacity must not allocate for it.
         let sink = StdoutAccountingLineSink::spawned_with(
             std::io::empty(),
             usize::MAX,

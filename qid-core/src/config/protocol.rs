@@ -2248,9 +2248,10 @@ impl NetworkAaaProtocolConfig {
     }
 
     pub(super) fn validate_accounting_sink_queue_capacity(&self, realm: &str) -> QidResult<()> {
-        // Intrinsic mechanism limit, not policy: Tokio's bounded channel
-        // asserts capacity <= MAX_PERMITS (usize::MAX >> 3) at construction.
-        let max_capacity = (usize::MAX >> 3) as u64;
+        // Deployment policy: the queue cap is compared against the live
+        // queue length and allocates only for jobs actually enqueued, so
+        // any positive value is honored exactly. The only mechanism limit
+        // is the platform representation: the value must fit in `usize`.
         if self.accounting_sink_queue_capacity == 0 {
             return Err(QidError::Config {
                 message: format!(
@@ -2258,10 +2259,10 @@ impl NetworkAaaProtocolConfig {
                 ),
             });
         }
-        if self.accounting_sink_queue_capacity > max_capacity {
+        if usize::try_from(self.accounting_sink_queue_capacity).is_err() {
             return Err(QidError::Config {
                 message: format!(
-                    "realm {realm} protocols.network_aaa.accounting_sink_queue_capacity must be at most {max_capacity} (the accounting channel's intrinsic maximum)"
+                    "realm {realm} protocols.network_aaa.accounting_sink_queue_capacity must fit in usize on this platform"
                 ),
             });
         }

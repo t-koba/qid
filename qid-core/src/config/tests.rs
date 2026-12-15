@@ -279,33 +279,29 @@ fn accounting_sink_accepts_positive_overrides() {
 }
 
 #[test]
-fn accounting_sink_rejects_queue_capacity_above_channel_maximum() {
+fn accounting_sink_queue_capacity_is_positive_only() {
     let mut config = minimal_config();
+    // Any positive value is deployment policy: the queue allocates only
+    // for jobs actually enqueued, so the largest representable capacity
+    // is accepted exactly (no channel-construction ceiling).
     config.realms[0]
         .protocols
         .network_aaa
-        .accounting_sink_queue_capacity = ((usize::MAX >> 3) as u64) + 1;
+        .accounting_sink_queue_capacity = usize::MAX as u64;
+    assert!(config.validate().is_ok());
+
+    config.realms[0]
+        .protocols
+        .network_aaa
+        .accounting_sink_queue_capacity = 0;
     let result = config.validate();
-    assert!(
-        result.is_err(),
-        "capacity above the channel intrinsic maximum must fail validation"
-    );
+    assert!(result.is_err(), "zero queue capacity must fail validation");
     if let Err(error) = result {
         assert!(
             error.message().contains("accounting_sink_queue_capacity"),
             "{error}"
         );
     }
-}
-
-#[test]
-fn accounting_sink_accepts_queue_capacity_at_channel_maximum() {
-    let mut config = minimal_config();
-    config.realms[0]
-        .protocols
-        .network_aaa
-        .accounting_sink_queue_capacity = (usize::MAX >> 3) as u64;
-    assert!(config.validate().is_ok());
 }
 
 #[test]

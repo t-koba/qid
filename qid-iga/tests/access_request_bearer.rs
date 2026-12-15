@@ -6,7 +6,7 @@ use axum::{
 };
 use qid_core::{
     config::OAuthResourceServerConfig,
-    models::{AccessToken, Client, ClientType, Session, User},
+    models::{AccessToken, Client, ClientType, Session, TokenFormat, User},
     state::SharedState,
     test_helpers,
     util::now_seconds,
@@ -98,13 +98,30 @@ async fn bearer_access_requests_require_the_realm_audience_and_exact_scope_befor
             SharedState::new(config, repo.clone(), signer, serde_json::json!({})).unwrap(),
         );
         let jti = ulid::Ulid::new().to_string();
-        let record: AccessToken = serde_json::from_value(serde_json::json!({
-            "jti": jti, "family_id": null, "user_id": "user-1",
-            "client_id": "iga-client", "client_registration_id": null, "realm_id": "test", "scopes": scopes,
-            "audience": audiences, "resource": [AUDIENCE], "token_format": "opaque",
-            "expires_at": now_seconds() + 300, "issued_at": now_seconds(), "revoked": false
-        }))
-        .unwrap();
+        let issued_at = now_seconds();
+        let record = AccessToken {
+            jti: jti.clone(),
+            family_id: None,
+            user_id: "user-1".into(),
+            client_id: "iga-client".into(),
+            client_registration_id: None,
+            realm_id: "test".into(),
+            pairwise_subject: None,
+            scopes: scopes.into_iter().map(String::from).collect(),
+            audience: audiences.into_iter().map(String::from).collect(),
+            resource: vec![AUDIENCE.into()],
+            authorization_details: None,
+            cnf: None,
+            auth_time: None,
+            acr: None,
+            amr: vec![],
+            nonce: None,
+            sender_constraint: None,
+            token_format: TokenFormat::Opaque,
+            expires_at: issued_at + 300,
+            revoked: false,
+            issued_at,
+        };
         repo.create_access_token(&record).await.unwrap();
         let app = qid_iga::iga_routes().with_state(state);
         let response = app.oneshot(Request::builder()

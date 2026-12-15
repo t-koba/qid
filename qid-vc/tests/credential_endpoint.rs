@@ -1232,7 +1232,10 @@ async fn single_realm_metadata_path_matches_exact_issuer_identifier() {
 // can assert that no credential or revocation was persisted, not just an error.
 #[tokio::test]
 async fn bearer_consumers_require_their_exact_configured_audience_without_mutation() {
-    use qid_core::{error::QidError, models::AccessToken};
+    use qid_core::{
+        error::QidError,
+        models::{AccessToken, TokenFormat},
+    };
     use qid_storage::FileRepository;
 
     let dir = std::env::temp_dir().join(format!("qid-vc-audience-{}", ulid::Ulid::new()));
@@ -1277,14 +1280,30 @@ async fn bearer_consumers_require_their_exact_configured_audience_without_mutati
         // Explicit stored audiences also cover legacy empty sets, which normal
         // issuance replaces with a client audience. Generic decoding must not
         // authorize this consumer based on a resource or any other token field.
-        let record: AccessToken = serde_json::from_value(serde_json::json!({
-            "jti": jti, "family_id": null, "user_id": "vc-user",
-            "client_id": "vc-client", "client_registration_id": null, "realm_id": "test", "scopes": ["qid_identity"],
-            "audience": audiences, "resource": resources, "token_format": "opaque",
-            "expires_at": util::now_seconds() + 300, "issued_at": util::now_seconds(),
-            "revoked": false
-        }))
-        .unwrap();
+        let issued_at = util::now_seconds();
+        let record = AccessToken {
+            jti: jti.clone(),
+            family_id: None,
+            user_id: "vc-user".into(),
+            client_id: "vc-client".into(),
+            client_registration_id: None,
+            realm_id: "test".into(),
+            pairwise_subject: None,
+            scopes: vec!["qid_identity".into()],
+            audience: audiences.iter().copied().map(String::from).collect(),
+            resource: resources.iter().copied().map(String::from).collect(),
+            authorization_details: None,
+            cnf: None,
+            auth_time: None,
+            acr: None,
+            amr: vec![],
+            nonce: None,
+            sender_constraint: None,
+            token_format: TokenFormat::Opaque,
+            expires_at: issued_at + 300,
+            revoked: false,
+            issued_at,
+        };
         state.repo.create_access_token(&record).await.unwrap();
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(

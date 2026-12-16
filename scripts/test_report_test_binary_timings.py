@@ -186,14 +186,16 @@ class BinaryTimingsTests(unittest.TestCase):
 
         # Put a fake runner's Cargo and tee on PATH; no Rust commands run.
         fake_cargo = """#!/usr/bin/env bash
-printf '%s\\n' "$*" >> "$RUNNER_TEMP/cargo-calls"
+printf '%s\n' "$*" >> "$RUNNER_TEMP/cargo-calls"
+status=$FAKE_CARGO_STATUS
 case "$1" in
   build)
     echo '    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 02s' >&2
     ;;
   test)
+    if [[ " $* " == *" -p qid-storage "* ]]; then status=$FAKE_STORAGE_CARGO_STATUS; fi
     echo '     Running unittests src/lib.rs (target/debug/deps/fixture-ab12)'
-    if [[ "$FAKE_CARGO_STATUS" -eq 0 ]]; then
+    if [[ "$status" -eq 0 ]]; then
       echo 'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.23s'
     else
       echo 'test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.23s'
@@ -203,14 +205,24 @@ case "$1" in
 esac
 echo standard-output
 echo standard-error >&2
-exit "$FAKE_CARGO_STATUS"
+exit "$status"
 """
-        for runner_os, build_cargo, build_tee, test_cargo, test_tee in (
-            ("Linux", 0, 0, 0, 0), ("macOS", 0, 0, 0, 0), ("Other", 0, 0, 0, 0),
-            ("Windows", 0, 0, 0, 0), ("Windows", 0, 0, 17, 0), ("Windows", 0, 0, 0, 23),
-            ("Windows", 19, 24, 0, 0), ("Windows", 0, 24, 0, 0),
-        ):
-            with self.subTest(runner=runner_os, statuses=(build_cargo, build_tee, test_cargo, test_tee)), \
+        cases = (
+            ("Linux", 0, 0, 0, 0, 0, 0),
+            ("macOS", 0, 0, 0, 0, 0, 0),
+            ("Other", 0, 0, 0, 0, 0, 0),
+            ("Windows", 0, 0, 0, 0, 0, 0),
+            ("Windows", 0, 0, 17, 0, 0, 0),
+            ("Windows", 0, 0, 0, 23, 0, 0),
+            ("Windows", 0, 0, 0, 0, 17, 0),
+            ("Windows", 0, 0, 0, 0, 0, 23),
+            ("Windows", 19, 24, 0, 0, 0, 0),
+            ("Windows", 0, 24, 0, 0, 0, 0),
+        )
+        for (runner_os, build_cargo, build_tee, test_cargo, test_tee,
+             storage_cargo, storage_tee) in cases:
+            with self.subTest(runner=runner_os, statuses=(build_cargo, build_tee, test_cargo,
+                                                         test_tee, storage_cargo, storage_tee)), \
                     tempfile.TemporaryDirectory(prefix="timing smoke ") as directory:
                 temp = Path(directory)
                 build_output = temp / "build-output"
@@ -219,17 +231,21 @@ exit "$FAKE_CARGO_STATUS"
                 # The Windows image exposes its preinstalled Python as `python`.
                 (temp / "python").symlink_to(sys.executable)
                 cargo.write_text(fake_cargo, encoding="utf-8")
-                tee.write_text('#!/usr/bin/env bash\n'
-                               f'"{shutil.which("tee")}" "$@" || exit "$?"\n'
-                               'if [[ "$FAKE_TEE_STATUS" -ne 0 ]]; then echo tee-error >&2; fi\n'
-                               'exit "$FAKE_TEE_STATUS"\n', encoding="utf-8")
+                tee.write_text(
+                    '#!/usr/bin/env bash\n'
+                    f'"{shutil.which("tee")}" "$@" || exit "$?"\n'
+                    'tee_status=$FAKE_TEE_STATUS\n'
+                    'for arg in "$@"; do if [[ "$arg" == -a ]]; then tee_status=$FAKE_STORAGE_TEE_STATUS; fi; done\n'
+                    'if [[ "$tee_status" -ne 0 ]]; then echo tee-error >&2; fi\n'
+                    'exit "$tee_status"\n', encoding="utf-8")
                 cargo.chmod(0o755)
                 tee.chmod(0o755)
                 env = dict(os.environ, RUNNER_TEMP=directory, RUNNER_OS=runner_os,
                            PATH=directory + os.pathsep + os.environ["PATH"])
 
                 build = run_step("Build workspace", dict(env, GITHUB_OUTPUT=str(build_output),
-                                 FAKE_CARGO_STATUS=str(build_cargo), FAKE_TEE_STATUS=str(build_tee)))
+                                 FAKE_CARGO_STATUS=str(build_cargo), FAKE_TEE_STATUS=str(build_tee),
+                                 FAKE_STORAGE_CARGO_STATUS="0", FAKE_STORAGE_TEE_STATUS="0"))
                 self.assertEqual(build.returncode, build_cargo or build_tee, build.stderr)
                 self.assertIn("standard-output\n", build.stdout)
                 self.assertIn("standard-error\n", build.stdout + build.stderr)
@@ -237,18 +253,26 @@ exit "$FAKE_CARGO_STATUS"
                 expected_calls = ["build --workspace --all-targets --locked"]
 
                 if build.returncode == 0:
-                    test = run_step("Test workspace", dict(env, GITHUB_OUTPUT=str(test_output),
-                                    FAKE_CARGO_STATUS=str(test_cargo), FAKE_TEE_STATUS=str(test_tee)))
-                    self.assertEqual(test.returncode, test_cargo or test_tee, test.stderr)
+                    test = run_step("Test workspace", dict(
+                        env, GITHUB_OUTPUT=str(test_output), FAKE_CARGO_STATUS=str(test_cargo),
+                        FAKE_TEE_STATUS=str(test_tee), FAKE_STORAGE_CARGO_STATUS=str(storage_cargo),
+                        FAKE_STORAGE_TEE_STATUS=str(storage_tee)))
+                    if runner_os == "Windows":
+                        expected_calls.append("test --workspace --exclude qid-storage --locked")
+                        if not (test_cargo or test_tee):
+                            expected_calls.append("test -p qid-storage --locked -- --test-threads=1")
+                    else:
+                        expected_calls.append("test --workspace --locked")
+                    test_status = test_cargo or test_tee or storage_cargo or storage_tee
+                    self.assertEqual(test.returncode, test_status, test.stderr)
                     self.assertIn("standard-output\nstandard-error\n", test.stdout)
                     self.assertFalse((temp / "workspace-tests.log").exists())
-                    expected_calls.append("test --workspace --locked" + (
-                        "" if runner_os in ("Linux", "macOS") else " -- --test-threads=1"
-                    ))
                     with (temp / "test-binary-timings.csv").open(newline="", encoding="utf-8") as handle:
                         rows = list(csv.DictReader(handle))
-                    self.assertEqual(len(rows), 1)
-                    self.assertEqual(rows[0]["result"], "FAILED" if test_cargo else "ok")
+                    expected_results = ["FAILED" if test_cargo else "ok"]
+                    if runner_os == "Windows" and not (test_cargo or test_tee):
+                        expected_results.append("FAILED" if storage_cargo else "ok")
+                    self.assertEqual([row["result"] for row in rows], expected_results)
 
                 if runner_os == "Windows":
                     report_step = "Report Windows build and test phases"
@@ -270,12 +294,13 @@ exit "$FAKE_CARGO_STATUS"
                         self.assertGreaterEqual(phases.pop("test_command_wall_seconds"), 0)
                     else:
                         self.assertIsNone(phases.pop("test_command_wall_seconds"))
-                    has_csv = not (build.returncode or test_tee)
+                    has_csv = not build.returncode and test.returncode == 0
+                    binary_count = 2 if has_csv else 1
                     self.assertEqual(phases, {
                         "runner_setup_seconds": None,
                         "build_cargo_finished_seconds": None if build.returncode else 62.0,
-                        "test_binary_sum_seconds": 1.23 if has_csv else None,
-                        "test_binary_count": 1 if has_csv else None,
+                        "test_binary_sum_seconds": 1.23 * binary_count if has_csv else None,
+                        "test_binary_count": binary_count if has_csv else None,
                         "runner_cleanup_seconds": None,
                     })
                 else:

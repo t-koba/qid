@@ -69,33 +69,43 @@ jobs:
           set +e
           trap 'rm -f "$RUNNER_TEMP/workspace-tests.log"' EXIT
           test_workspace() {
-            # Keep Windows serial while SQLite cleanup failures remain under investigation.
-            local test_args=() status=(0 0) report_status timing_status=0 python_cmd=python
-            case "$RUNNER_OS" in
-              Linux|macOS) ;;
-              *) test_args=(-- --test-threads=1) ;;
-            esac
+            local test_status=0 report_status timing_status=0 python_cmd=python
+            run_test_command() {
+              local append=$1
+              shift
+              local -a tee_args=() pipeline_status=()
+              if [[ "$append" == true ]]; then tee_args=(-a); fi
+              cargo "$@" 2>&1 | tee "${tee_args[@]}" "$RUNNER_TEMP/workspace-tests.log"
+              pipeline_status=("${PIPESTATUS[@]}")
+              if [[ ${pipeline_status[0]} -ne 0 ]]; then return "${pipeline_status[0]}"; fi
+              return "${pipeline_status[1]}"
+            }
+
             if [[ "$RUNNER_OS" == Windows ]]; then
+              # Keep the SQLite-cleanup-sensitive storage suite serial, not the whole workspace.
               TIMEFORMAT='test_command_wall_seconds=%3R'
               { time {
-                cargo test --workspace --locked "${test_args[@]}" 2>&1 | tee "$RUNNER_TEMP/workspace-tests.log"
-                status=("${PIPESTATUS[@]}")
+                run_test_command false test --workspace --exclude qid-storage --locked
+                test_status=$?
+                if [[ $test_status -eq 0 ]]; then
+                  run_test_command true test -p qid-storage --locked -- --test-threads=1
+                  test_status=$?
+                fi
               } 2>&3; } 3>&2 2>>"$GITHUB_OUTPUT"
               timing_status=$?
             else
-              cargo test --workspace --locked "${test_args[@]}" 2>&1 | tee "$RUNNER_TEMP/workspace-tests.log"
-              status=("${PIPESTATUS[@]}")
+              run_test_command false test --workspace --locked
+              test_status=$?
             fi
             if [[ "$RUNNER_OS" != Windows ]] && command -v python3 >/dev/null 2>&1; then
               python_cmd=python3
             fi
             "$python_cmd" scripts/report-test-binary-timings.py --input "$RUNNER_TEMP/workspace-tests.log" --output "$RUNNER_TEMP/test-binary-timings.csv"
             report_status=$?
-            if [[ "$RUNNER_OS" == Windows && ${status[1]} -eq 0 && $report_status -eq 0 ]]; then
+            if [[ "$RUNNER_OS" == Windows && $test_status -eq 0 && $report_status -eq 0 ]]; then
               echo 'test_csv_available=true' >> "$GITHUB_OUTPUT"
             fi
-            if [[ ${status[0]} -ne 0 ]]; then return "${status[0]}"; fi
-            if [[ ${status[1]} -ne 0 ]]; then return "${status[1]}"; fi
+            if [[ $test_status -ne 0 ]]; then return "$test_status"; fi
             if [[ $timing_status -ne 0 ]]; then return "$timing_status"; fi
             return "$report_status"
           }

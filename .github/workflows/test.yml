@@ -235,13 +235,13 @@ jobs:
           RUSTFLAGS: "-D warnings"
         shell: bash
         run: |
-          test_name=rfc9701_pinned_pyjwt_resource_server
+          test_name=introspection_revocation::rfc9701_pinned_pyjwt_resource_server
           bash ./scripts/check-rust-test-selection.sh "$test_name" \
             -p qid-oauth --locked --offline --test token_flows "$test_name"
       - name: Verify RFC 9701 introspection responses with PyJWT
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo test -p qid-oauth --locked --offline --test token_flows rfc9701_pinned_pyjwt_resource_server -- --ignored --exact --nocapture
+        run: cargo test -p qid-oauth --locked --offline --test token_flows introspection_revocation::rfc9701_pinned_pyjwt_resource_server -- --ignored --exact --nocapture
 
   scim-interop:
     name: SCIM Interop Smoke

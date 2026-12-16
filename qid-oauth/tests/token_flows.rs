@@ -451,6 +451,19 @@ async fn setup_with_oauth(
     setup_with_config(config).await
 }
 
+fn verified_user(id: &str, email: &str) -> User {
+    User {
+        id: id.into(),
+        realm_id: "test".into(),
+        email: Some(email.into()),
+        email_verified: true,
+        display_name: None,
+        failed_login_attempts: 0,
+        locked_until: None,
+        org: None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn create_user_with_code(
     state: &Arc<SharedState<SqlRepository>>,
@@ -466,14 +479,8 @@ async fn create_user_with_code(
     state
         .repo
         .create_user(&User {
-            id: user_id.to_string(),
-            realm_id: "test".to_string(),
-            email: Some(format!("{user_id}@example.com")),
-            email_verified: true,
             display_name: Some(user_id.to_string()),
-            failed_login_attempts: 0,
-            locked_until: None,
-            org: None,
+            ..verified_user(user_id, &format!("{user_id}@example.com"))
         })
         .await
         .unwrap();
@@ -3292,14 +3299,8 @@ async fn non_pkce_code_without_redirect_uri_still_rejected() {
     state
         .repo
         .create_user(&User {
-            id: "omit-nonpkce-user".to_string(),
-            realm_id: "test".to_string(),
-            email: Some("omit-nonpkce-user@example.com".to_string()),
-            email_verified: true,
             display_name: Some("omit-nonpkce-user".to_string()),
-            failed_login_attempts: 0,
-            locked_until: None,
-            org: None,
+            ..verified_user("omit-nonpkce-user", "omit-nonpkce-user@example.com")
         })
         .await
         .unwrap();
@@ -3979,14 +3980,8 @@ async fn revocation_rejects_when_disabled() {
 async fn revocation_can_revoke_refresh_token_family() {
     let (app, token_path, state) = setup().await;
     let user = User {
-        id: "revocation-user".to_string(),
-        realm_id: "test".to_string(),
-        email: Some("revocation@example.com".to_string()),
-        email_verified: true,
         display_name: Some("Revocation User".to_string()),
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
+        ..verified_user("revocation-user", "revocation@example.com")
     };
     state.repo.create_user(&user).await.unwrap();
 
@@ -4289,14 +4284,8 @@ async fn authorization_code_grant_succeeds() {
 
     // Prepare: create a user and an authorization code in the repository.
     let user = User {
-        id: "test-user".to_string(),
-        realm_id: "test".to_string(),
-        email: Some("user@example.com".to_string()),
-        email_verified: true,
         display_name: Some("Test User".to_string()),
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
+        ..verified_user("test-user", "user@example.com")
     };
     state.repo.create_user(&user).await.unwrap();
 
@@ -4419,16 +4408,7 @@ async fn authorization_code_grant_succeeds() {
 async fn authorization_code_grant_wrong_verifier_fails() {
     let (app, token_path, state) = setup().await;
 
-    let user = User {
-        id: "test-user-2".to_string(),
-        realm_id: "test".to_string(),
-        email: Some("user2@example.com".to_string()),
-        email_verified: true,
-        display_name: None,
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
-    };
+    let user = verified_user("test-user-2", "user2@example.com");
     state.repo.create_user(&user).await.unwrap();
 
     let code = "test-auth-code-wrong-vf";
@@ -4510,18 +4490,7 @@ async fn unsupported_grant_type_fails() {
 
 #[tokio::test]
 async fn dynamic_client_registration_creates_client() {
-    let mut config = test_helpers::test_config();
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .enabled = true;
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .allow_open_registration = true;
-    let (app, _, state) = setup_with_config(config).await;
+    let (app, _, state) = setup_with_config(dcr_open_config()).await;
     let path = state.paths.dynamic_client_registration.clone();
 
     let request = Request::builder()
@@ -4545,18 +4514,8 @@ async fn dynamic_client_registration_creates_client() {
 
 #[tokio::test]
 async fn dynamic_client_registration_rejects_oversized_body() {
-    let mut config = test_helpers::test_config();
+    let mut config = dcr_open_config();
     config.server.max_dcr_request_bytes = 1 << 20;
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .enabled = true;
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .allow_open_registration = true;
     let (app, _, state) = setup_with_config(config).await;
     let path = state.paths.dynamic_client_registration.clone();
 
@@ -4582,18 +4541,7 @@ async fn dynamic_client_registration_rejects_oversized_body() {
 
 #[tokio::test]
 async fn dynamic_client_registration_rejects_unsupported_grant_type() {
-    let mut config = test_helpers::test_config();
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .enabled = true;
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .allow_open_registration = true;
-    let (app, _, state) = setup_with_config(config).await;
+    let (app, _, state) = setup_with_config(dcr_open_config()).await;
     let path = state.paths.dynamic_client_registration.clone();
 
     let rejected = Request::builder()
@@ -4709,18 +4657,7 @@ async fn dynamic_client_registration_open_cap_returns_conflict_but_protected_sti
 
 #[tokio::test]
 async fn dynamic_client_registration_management_rejects_unsupported_grant_type() {
-    let mut config = test_helpers::test_config();
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .enabled = true;
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .allow_open_registration = true;
-    let (app, _, state) = setup_with_config(config).await;
+    let (app, _, state) = setup_with_config(dcr_open_config()).await;
     let create_path = state.paths.dynamic_client_registration.clone();
     let create_request = Request::builder()
         .method(Method::POST)
@@ -4801,17 +4738,7 @@ async fn dynamic_client_registration_management_rejects_unsupported_grant_type()
 
 #[tokio::test]
 async fn dynamic_client_registration_refuses_a_client_id_another_realm_holds() {
-    let mut config = test_helpers::test_config();
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .enabled = true;
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .allow_open_registration = true;
+    let mut config = dcr_open_config();
     let mut other = config.realms[0].clone();
     other.id = "other".to_string();
     other.issuer = "https://id.example.com/realms/other".to_string();
@@ -4894,18 +4821,7 @@ async fn dynamic_client_registration_refuses_a_client_id_another_realm_holds() {
 
 #[tokio::test]
 async fn dynamic_client_registration_returns_secret_for_confidential_client() {
-    let mut config = test_helpers::test_config();
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .enabled = true;
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .allow_open_registration = true;
-    let (app, _, state) = setup_with_config(config).await;
+    let (app, _, state) = setup_with_config(dcr_open_config()).await;
     let path = state.paths.dynamic_client_registration.clone();
 
     let request = Request::builder()
@@ -4943,18 +4859,7 @@ async fn dynamic_client_registration_returns_secret_for_confidential_client() {
 
 #[tokio::test]
 async fn dynamic_client_registration_management_updates_client() {
-    let mut config = test_helpers::test_config();
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .enabled = true;
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .allow_open_registration = true;
-    let (app, _, state) = setup_with_config(config).await;
+    let (app, _, state) = setup_with_config(dcr_open_config()).await;
     let create_path = state.paths.dynamic_client_registration.clone();
     let create_request = Request::builder()
         .method(Method::POST)
@@ -5040,11 +4945,23 @@ async fn dynamic_client_registration_management_updates_client() {
     assert!(get_json.get("client_secret").is_none());
 }
 
-fn dcr_open_config() -> QidConfig {
+fn test_config_with_dcr() -> QidConfig {
     let mut config = test_helpers::test_config();
-    let dcr = &mut config.realms[0].protocols.oauth.dynamic_client_registration;
-    dcr.enabled = true;
-    dcr.allow_open_registration = true;
+    config.realms[0]
+        .protocols
+        .oauth
+        .dynamic_client_registration
+        .enabled = true;
+    config
+}
+
+fn dcr_open_config() -> QidConfig {
+    let mut config = test_config_with_dcr();
+    config.realms[0]
+        .protocols
+        .oauth
+        .dynamic_client_registration
+        .allow_open_registration = true;
     config
 }
 
@@ -5211,13 +5128,7 @@ fn dcr_metadata(client_id: &str) -> String {
 
 #[tokio::test]
 async fn dynamic_client_registration_initial_access_token_is_reusable_by_default() {
-    let mut config = test_helpers::test_config();
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .enabled = true;
-    let (app, _, state) = setup_with_config(config).await;
+    let (app, _, state) = setup_with_config(test_config_with_dcr()).await;
     let path = &state.paths.dynamic_client_registration;
     let token = dcr_iat(&state, "default");
     for id in ["default-one", "default-two", "default-three"] {
@@ -5570,18 +5481,7 @@ async fn dynamic_client_registration_metered_jti_shares_quota_across_exp() {
 #[tokio::test]
 async fn dynamic_client_registration_rat_is_bound_to_client_record() {
     const PUBLIC_ID: &str = "dcr-rebound-client";
-    let mut config = test_helpers::test_config();
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .enabled = true;
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .allow_open_registration = true;
-    let (app, _, state) = setup_with_config(config).await;
+    let (app, _, state) = setup_with_config(dcr_open_config()).await;
     let register_path = state.paths.dynamic_client_registration.clone();
     let management_path = state
         .paths
@@ -5739,13 +5639,7 @@ async fn dynamic_client_registration_rat_is_bound_to_client_record() {
 
 #[tokio::test]
 async fn dynamic_client_registration_management_rejects_client_id_mismatch() {
-    let mut config = test_helpers::test_config();
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .enabled = true;
-    let (app, _, state) = setup_with_config(config).await;
+    let (app, _, state) = setup_with_config(test_config_with_dcr()).await;
     let update_path = state
         .paths
         .dynamic_client_registration_management
@@ -5765,18 +5659,7 @@ async fn dynamic_client_registration_management_rejects_client_id_mismatch() {
 
 #[tokio::test]
 async fn dynamic_client_registration_rejects_unsupported_auth_method() {
-    let mut config = test_helpers::test_config();
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .enabled = true;
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .allow_open_registration = true;
-    let (app, _, state) = setup_with_config(config).await;
+    let (app, _, state) = setup_with_config(dcr_open_config()).await;
     let path = state.paths.dynamic_client_registration.clone();
     let request = Request::builder()
         .method(Method::POST)
@@ -5809,18 +5692,7 @@ async fn dynamic_client_registration_is_disabled_by_default() {
 
 #[tokio::test]
 async fn dynamic_client_registration_management_requires_client_auth() {
-    let mut config = test_helpers::test_config();
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .enabled = true;
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .allow_open_registration = true;
-    let (app, _, state) = setup_with_config(config).await;
+    let (app, _, state) = setup_with_config(dcr_open_config()).await;
     let create_request = Request::builder()
         .method(Method::POST)
         .uri(&state.paths.dynamic_client_registration)
@@ -6363,16 +6235,10 @@ async fn device_browser_verification_and_approval_use_grant_realm_feature_flag()
 
     state
         .repo
-        .create_user(&User {
-            id: "device-flag-user".to_string(),
-            realm_id: "test".to_string(),
-            email: Some("device-flag@example.com".to_string()),
-            email_verified: true,
-            display_name: None,
-            failed_login_attempts: 0,
-            locked_until: None,
-            org: None,
-        })
+        .create_user(&verified_user(
+            "device-flag-user",
+            "device-flag@example.com",
+        ))
         .await
         .unwrap();
     let sessions = SessionManager::new(state.repo.clone(), 60, 24);
@@ -6451,16 +6317,7 @@ async fn device_approval_from_a_second_same_realm_session_conflicts() {
     ] {
         state
             .repo
-            .create_user(&User {
-                id: id.to_string(),
-                realm_id: "test".to_string(),
-                email: Some(email.to_string()),
-                email_verified: true,
-                display_name: None,
-                failed_login_attempts: 0,
-                locked_until: None,
-                org: None,
-            })
+            .create_user(&verified_user(id, email))
             .await
             .unwrap();
     }
@@ -6561,14 +6418,8 @@ async fn device_code_grant_requires_approval_then_consumes_code() {
     state
         .repo
         .create_user(&User {
-            id: "device-user".to_string(),
-            realm_id: "test".to_string(),
-            email: Some("device@example.com".to_string()),
-            email_verified: true,
             display_name: Some("Device User".to_string()),
-            failed_login_attempts: 0,
-            locked_until: None,
-            org: None,
+            ..verified_user("device-user", "device@example.com")
         })
         .await
         .unwrap();
@@ -6656,14 +6507,8 @@ async fn ciba_flow_requires_approval_then_consumes_auth_req_id() {
     config.realms[0].protocols.oauth.dpop.enabled = true;
     let (app, token_path, state) = setup_with_config(config).await;
     let user = User {
-        id: "ciba-user".to_string(),
-        realm_id: "test".to_string(),
-        email: Some("ciba@example.com".to_string()),
-        email_verified: true,
         display_name: Some("CIBA User".to_string()),
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
+        ..verified_user("ciba-user", "ciba@example.com")
     };
     state.repo.create_user(&user).await.unwrap();
 
@@ -6847,16 +6692,7 @@ async fn check_ciba_ping_delivery(authorized: bool, redirect: bool) {
     state.repo.update_client(&client).await.unwrap();
     state
         .repo
-        .create_user(&User {
-            id: "ciba-ping-user".to_string(),
-            realm_id: "test".to_string(),
-            email: Some("ciba-ping@example.com".to_string()),
-            email_verified: true,
-            display_name: None,
-            failed_login_attempts: 0,
-            locked_until: None,
-            org: None,
-        })
+        .create_user(&verified_user("ciba-ping-user", "ciba-ping@example.com"))
         .await
         .unwrap();
     let response = post_form(
@@ -6925,16 +6761,7 @@ async fn check_ciba_ping_delivery(authorized: bool, redirect: bool) {
 async fn authorization_code_used_twice_fails() {
     let (app, token_path, state) = setup().await;
 
-    let user = User {
-        id: "test-user-replay".to_string(),
-        realm_id: "test".to_string(),
-        email: Some("replay@example.com".to_string()),
-        email_verified: true,
-        display_name: None,
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
-    };
+    let user = verified_user("test-user-replay", "replay@example.com");
     state.repo.create_user(&user).await.unwrap();
 
     let code = "replay-code";
@@ -6990,16 +6817,7 @@ async fn authorization_code_used_twice_fails() {
 async fn authorization_code_expired_fails() {
     let (app, token_path, state) = setup().await;
 
-    let user = User {
-        id: "user-expired".to_string(),
-        realm_id: "test".to_string(),
-        email: Some("expired@example.com".to_string()),
-        email_verified: true,
-        display_name: None,
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
-    };
+    let user = verified_user("user-expired", "expired@example.com");
     state.repo.create_user(&user).await.unwrap();
 
     let code = "expired-code";
@@ -7619,18 +7437,7 @@ async fn multi_audience_issuance_names_every_resource_server() {
 
 #[tokio::test]
 async fn dynamic_client_registration_defaults_require_par_to_false() {
-    let mut config = test_helpers::test_config();
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .enabled = true;
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .allow_open_registration = true;
-    let (app, _, state) = setup_with_config(config).await;
+    let (app, _, state) = setup_with_config(dcr_open_config()).await;
     let path = state.paths.dynamic_client_registration.clone();
 
     // A request that omits the RFC 9126 metadata registers an opt-out
@@ -7665,17 +7472,7 @@ async fn dynamic_client_registration_defaults_require_par_to_false() {
 
 #[tokio::test]
 async fn dynamic_client_registration_round_trips_require_par() {
-    let mut config = test_helpers::test_config();
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .enabled = true;
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .allow_open_registration = true;
+    let mut config = dcr_open_config();
     config.realms[0].protocols.oauth.par.enabled = true;
     let (app, _, state) = setup_with_config(config).await;
     let create_path = state.paths.dynamic_client_registration.clone();
@@ -7764,18 +7561,7 @@ async fn dynamic_client_registration_round_trips_require_par() {
 
 #[tokio::test]
 async fn dynamic_client_registration_refuses_required_par_when_par_is_disabled() {
-    let mut config = test_helpers::test_config();
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .enabled = true;
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .allow_open_registration = true;
-    let (app, _, state) = setup_with_config(config).await;
+    let (app, _, state) = setup_with_config(dcr_open_config()).await;
     let path = state.paths.dynamic_client_registration.clone();
 
     let rejected_create = Request::builder()
@@ -7872,16 +7658,7 @@ async fn resource_bound_polling_flow(ciba: bool, require_proof: bool) {
     }
     state
         .repo
-        .create_user(&User {
-            id: "bound-user".into(),
-            realm_id: "test".into(),
-            email: Some("bound@example.com".into()),
-            email_verified: true,
-            display_name: None,
-            failed_login_attempts: 0,
-            locked_until: None,
-            org: None,
-        })
+        .create_user(&verified_user("bound-user", "bound@example.com"))
         .await
         .unwrap();
     let initiation_path = if ciba {
@@ -8136,30 +7913,12 @@ async fn ciba_approval_context_returns_bound_target_without_approving() {
     let (app, token_path, state) = setup_with_config(config).await;
     state
         .repo
-        .create_user(&User {
-            id: "context-user".into(),
-            realm_id: "test".into(),
-            email: Some("context-user@example.com".into()),
-            email_verified: true,
-            display_name: None,
-            failed_login_attempts: 0,
-            locked_until: None,
-            org: None,
-        })
+        .create_user(&verified_user("context-user", "context-user@example.com"))
         .await
         .unwrap();
     state
         .repo
-        .create_user(&User {
-            id: "context-other".into(),
-            realm_id: "test".into(),
-            email: Some("context-other@example.com".into()),
-            email_verified: true,
-            display_name: None,
-            failed_login_attempts: 0,
-            locked_until: None,
-            org: None,
-        })
+        .create_user(&verified_user("context-other", "context-other@example.com"))
         .await
         .unwrap();
     let response = post_form(
@@ -8335,16 +8094,7 @@ async fn ciba_approval_context_returns_stored_binding_message() {
     let (app, _, state) = setup_with_config(config).await;
     state
         .repo
-        .create_user(&User {
-            id: "binding-user".into(),
-            realm_id: "test".into(),
-            email: Some("binding-user@example.com".into()),
-            email_verified: true,
-            display_name: None,
-            failed_login_attempts: 0,
-            locked_until: None,
-            org: None,
-        })
+        .create_user(&verified_user("binding-user", "binding-user@example.com"))
         .await
         .unwrap();
     let sessions = SessionManager::new(state.repo.clone(), 15, 1);
@@ -8428,16 +8178,10 @@ async fn unconfigured_resource_targets_are_rejected_without_changing_default_gra
         .unwrap();
     state
         .repo
-        .create_user(&User {
-            id: "unconfigured-resource-user".into(),
-            realm_id: "test".into(),
-            email: Some("unconfigured-resource@example.com".into()),
-            email_verified: true,
-            display_name: None,
-            failed_login_attempts: 0,
-            locked_until: None,
-            org: None,
-        })
+        .create_user(&verified_user(
+            "unconfigured-resource-user",
+            "unconfigured-resource@example.com",
+        ))
         .await
         .unwrap();
 
@@ -8520,16 +8264,7 @@ async fn device_client_mismatch_cannot_redeem_bound_grant() {
     state.repo.create_client(&pkjwt_attacker).await.unwrap();
     state
         .repo
-        .create_user(&User {
-            id: "mismatch-user".into(),
-            realm_id: "test".into(),
-            email: Some("mismatch@example.com".into()),
-            email_verified: true,
-            display_name: None,
-            failed_login_attempts: 0,
-            locked_until: None,
-            org: None,
-        })
+        .create_user(&verified_user("mismatch-user", "mismatch@example.com"))
         .await
         .unwrap();
 
@@ -8653,16 +8388,10 @@ async fn ciba_client_mismatch_cannot_redeem_bound_grant() {
     state.repo.create_client(&attacker).await.unwrap();
     state
         .repo
-        .create_user(&User {
-            id: "mismatch-ciba-user".into(),
-            realm_id: "test".into(),
-            email: Some("mismatch-ciba@example.com".into()),
-            email_verified: true,
-            display_name: None,
-            failed_login_attempts: 0,
-            locked_until: None,
-            org: None,
-        })
+        .create_user(&verified_user(
+            "mismatch-ciba-user",
+            "mismatch-ciba@example.com",
+        ))
         .await
         .unwrap();
 
@@ -8786,16 +8515,10 @@ async fn default_scope_tokenization_flow(ciba: bool) {
     }
     state
         .repo
-        .create_user(&User {
-            id: format!("{client_id}-user"),
-            realm_id: "test".into(),
-            email: Some(format!("{client_id}-user@example.com")),
-            email_verified: true,
-            display_name: None,
-            failed_login_attempts: 0,
-            locked_until: None,
-            org: None,
-        })
+        .create_user(&verified_user(
+            &format!("{client_id}-user"),
+            &format!("{client_id}-user@example.com"),
+        ))
         .await
         .unwrap();
 
@@ -8944,16 +8667,10 @@ async fn mtls_bound_polling_flow(ciba: bool) {
     state.repo.create_client(&client).await.unwrap();
     state
         .repo
-        .create_user(&User {
-            id: format!("{client_id}-user"),
-            realm_id: "test".into(),
-            email: Some(format!("{client_id}-user@example.com")),
-            email_verified: true,
-            display_name: None,
-            failed_login_attempts: 0,
-            locked_until: None,
-            org: None,
-        })
+        .create_user(&verified_user(
+            &format!("{client_id}-user"),
+            &format!("{client_id}-user@example.com"),
+        ))
         .await
         .unwrap();
 
@@ -9141,14 +8858,8 @@ async fn ciba_mtls_polling_binds_registered_thumbprint() {
 async fn challenge_defaults_to_phr_and_reflects_explicit_acr_values() {
     let (app, _token_path, state) = setup().await;
     let challenge_user = User {
-        id: "challenge-user".to_string(),
-        realm_id: "test".to_string(),
-        email: Some("challenge@example.com".to_string()),
-        email_verified: true,
         display_name: Some("Challenge User".to_string()),
-        failed_login_attempts: 0,
-        locked_until: None,
-        org: None,
+        ..verified_user("challenge-user", "challenge@example.com")
     };
     state.repo.create_user(&challenge_user).await.unwrap();
     let [password_token, phr_token] = [
@@ -9259,14 +8970,8 @@ async fn challenge_max_age_uses_stored_auth_time() {
     state
         .repo
         .create_user(&User {
-            id: "challenge-max-age-user".to_string(),
-            realm_id: "test".to_string(),
-            email: Some("challenge-max-age@example.com".to_string()),
-            email_verified: true,
             display_name: Some("Challenge Max Age User".to_string()),
-            failed_login_attempts: 0,
-            locked_until: None,
-            org: None,
+            ..verified_user("challenge-max-age-user", "challenge-max-age@example.com")
         })
         .await
         .unwrap();
@@ -9430,14 +9135,8 @@ async fn challenge_max_age_uses_stored_auth_time() {
 
 #[tokio::test]
 async fn dynamic_client_registration_authorizes_callbacks_on_create_and_update() {
-    let mut config = test_helpers::test_config();
+    let mut config = dcr_open_config();
     let realm = &mut config.realms[0];
-    realm.protocols.oauth.dynamic_client_registration.enabled = true;
-    realm
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .allow_open_registration = true;
     // CIBA remains disabled: callback metadata must still be authorized.
     realm
         .client_callback_destinations
@@ -9574,14 +9273,8 @@ async fn dynamic_client_registration_authorizes_callbacks_on_create_and_update()
 
 #[tokio::test]
 async fn dynamic_client_registration_round_trips_logout_uris() {
-    let mut config = test_helpers::test_config();
+    let mut config = dcr_open_config();
     let realm = &mut config.realms[0];
-    realm.protocols.oauth.dynamic_client_registration.enabled = true;
-    realm
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .allow_open_registration = true;
     realm
         .client_callback_destinations
         .backchannel_logout
@@ -9771,16 +9464,7 @@ async fn pairwise_code_app(config: QidConfig) -> (Router, Arc<SharedState<SqlRep
     let (app, _, state) = setup_with_config(config).await;
     state
         .repo
-        .create_user(&User {
-            id: PAIRWISE_USER.into(),
-            realm_id: "test".into(),
-            email: Some("pairwise-user@example.com".into()),
-            email_verified: true,
-            display_name: None,
-            failed_login_attempts: 0,
-            locked_until: None,
-            org: None,
-        })
+        .create_user(&verified_user(PAIRWISE_USER, "pairwise-user@example.com"))
         .await
         .unwrap();
     (app, state)
@@ -9931,9 +9615,8 @@ async fn public_subject_does_not_require_a_pairwise_binding_or_secret() {
 
 #[tokio::test]
 async fn dynamic_client_registration_checks_pairwise_binding_on_create_and_update() {
-    let mut config = test_helpers::test_config();
+    let mut config = test_config_with_dcr();
     let realm = &mut config.realms[0];
-    realm.protocols.oauth.dynamic_client_registration.enabled = true;
     // Decoy keyed by the public name: it must not authorize any record, even
     // when the requested `client_id` matches it byte-for-byte.
     realm.pairwise_sector_memberships =
@@ -10156,9 +9839,8 @@ async fn dynamic_client_registration_checks_pairwise_binding_on_create_and_updat
 
 #[tokio::test]
 async fn dynamic_client_registration_explicit_pairwise_members_share_the_keyed_subject() {
-    let mut config = test_helpers::test_config();
+    let mut config = test_config_with_dcr();
     let realm = &mut config.realms[0];
-    realm.protocols.oauth.dynamic_client_registration.enabled = true;
     realm.pairwise_subject_secret = Some(qid_core::config::PairwiseSubjectSecret::new(
         PAIRWISE_TEST_SECRET,
     ));
@@ -10340,16 +10022,10 @@ async fn pairwise_ciba_token(
     state.repo.update_client(&client).await.unwrap();
     state
         .repo
-        .create_user(&User {
-            id: "ciba-pairwise-user".to_string(),
-            realm_id: "test".to_string(),
-            email: Some("ciba-pairwise@example.com".to_string()),
-            email_verified: true,
-            display_name: None,
-            failed_login_attempts: 0,
-            locked_until: None,
-            org: None,
-        })
+        .create_user(&verified_user(
+            "ciba-pairwise-user",
+            "ciba-pairwise@example.com",
+        ))
         .await
         .unwrap();
     let now = util::now_seconds();
@@ -10445,12 +10121,7 @@ async fn ciba_pairwise_issuance_requires_a_matching_binding_and_secret() {
 async fn pairwise_membership_does_not_survive_public_id_reuse() {
     // Deleting a pairwise registration and re-registering the same public
     // `client_id` yields a different record `id` that inherits no membership.
-    let mut config = test_helpers::test_config();
-    config.realms[0]
-        .protocols
-        .oauth
-        .dynamic_client_registration
-        .enabled = true;
+    let mut config = test_config_with_dcr();
     config.realms[0].pairwise_subject_secret = Some(qid_core::config::PairwiseSubjectSecret::new(
         PAIRWISE_TEST_SECRET,
     ));

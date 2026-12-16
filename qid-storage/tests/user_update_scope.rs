@@ -185,5 +185,6 @@ async fn legacy_file_email_ambiguity_fails_closed_without_changes() {
             .id,
         second.id
     );
+    drop(repo);
     std::fs::remove_dir_all(dir).unwrap();
 }

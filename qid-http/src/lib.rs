@@ -13,6 +13,7 @@ use std::fmt::Display;
 pub mod middleware;
 pub mod ratelimit;
 pub mod security_headers;
+pub mod signature_syntax;
 
 pub use qid_core::web::sole_header_value;
 

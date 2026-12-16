@@ -8,6 +8,7 @@ use qid_core::error::{QidError, QidResult};
 use qid_crypto::jwk::{ParsedHttpSignaturePublicKey, parse_http_message_signature_public_key};
 
 pub(super) use axum::body::Body;
+#[cfg(test)]
 pub(super) use base64::Engine;
 pub(super) use qid_core::config::CONTENT_DIGEST_MAX_BODY_BYTES;
 
@@ -318,133 +319,69 @@ struct ComponentRef {
 }
 
 pub(super) fn parse_signature_input(input: &str) -> Result<ParsedSignatureInput, String> {
-    // RFC 9421 §4.2 grammar: `sig1=("@method" "@path" ...);alg="hmac-sha256";created=1700000000;expires=1700003600;keyid="..."`
-    let (label_and_components, params) = input
-        .split_once(';')
-        .ok_or_else(|| "Signature-Input must contain a label and parameters".to_string())?;
-    let (label, components_part) = label_and_components.split_once('=').ok_or_else(|| {
-        "Signature-Input label must be followed by covered components".to_string()
-    })?;
-    let signature_params = format!("{};{}", components_part.trim(), params.trim());
-    if label.trim().is_empty() {
-        return Err("Signature-Input label must not be empty".to_string());
+    // Wire syntax is owned by `crate::signature_syntax`; this wrapper only
+    // applies the ingress profile policy (single signature, bare components,
+    // non-negative times, default algorithm) on top of the shared parse.
+    let mut entries = crate::signature_syntax::parse_signature_input(input)
+        .map_err(|error| error.into_message())?;
+    if entries.len() != 1 {
+        return Err("Signature-Input must contain exactly one signature".to_string());
     }
-    let components_str = components_part
-        .trim()
-        .trim_start_matches('(')
-        .trim_end_matches(')')
-        .trim();
-    let mut covered_components = Vec::new();
-    for raw in components_str.split_whitespace() {
-        let trimmed = raw.trim_matches('"');
-        if trimmed.is_empty() {
-            continue;
-        }
-        covered_components.push(ComponentRef {
-            name: trimmed.to_string(),
-        });
-    }
-    let mut algorithm = String::from("hmac-sha256");
-    let mut created = None;
-    let mut expires = None;
-    let mut key_id = None;
-    let mut seen_parameters = std::collections::BTreeSet::new();
-    for param in params.split(';') {
-        let param = param.trim();
-        if param.is_empty() {
-            continue;
-        }
-        let (key, raw_value) = param
-            .split_once('=')
-            .ok_or_else(|| format!("malformed Signature-Input parameter '{param}'"))?;
-        let key = key.trim();
-        let raw_value = raw_value.trim();
-        if matches!(key, "created" | "expires") {
-            let digits = raw_value.strip_prefix('-').unwrap_or(raw_value);
-            if digits.is_empty()
-                || digits.len() > 15
-                || !digits.bytes().all(|byte| byte.is_ascii_digit())
-            {
-                return Err(format!(
-                    "malformed Signature-Input {key} parameter '{raw_value}'"
-                ));
-            }
-        }
-        let value = raw_value.trim_matches('"');
-        if matches!(key, "alg" | "created" | "expires" | "keyid") && !seen_parameters.insert(key) {
-            return Err(format!("duplicate Signature-Input parameter '{key}'"));
-        }
-        match key {
-            "alg" => algorithm = value.to_string(),
-            "created" => {
-                created = Some(value.parse().map_err(|_| {
-                    format!("malformed Signature-Input created parameter '{value}'")
-                })?);
-            }
-            "expires" => {
-                expires = Some(value.parse().map_err(|_| {
-                    format!("malformed Signature-Input expires parameter '{value}'")
-                })?);
-            }
-            "keyid" => key_id = Some(value.to_string()),
-            _ => {}
+    let entry = entries.swap_remove(0);
+    for component in &entry.components {
+        if component.has_parameters {
+            return Err(format!(
+                "unsupported covered component '{}'",
+                component.name
+            ));
         }
     }
+    let created = match entry.created {
+        Some(value) if value < 0 => {
+            return Err(format!(
+                "malformed Signature-Input created parameter '{value}'"
+            ));
+        }
+        Some(value) => Some(value as u64),
+        None => None,
+    };
+    let expires = match entry.expires {
+        Some(value) if value < 0 => {
+            return Err(format!(
+                "malformed Signature-Input expires parameter '{value}'"
+            ));
+        }
+        Some(value) => Some(value as u64),
+        None => None,
+    };
     Ok(ParsedSignatureInput {
-        label: label.trim().to_string(),
-        algorithm,
-        covered_components,
+        label: entry.label,
+        algorithm: entry.alg.unwrap_or_else(|| "hmac-sha256".to_string()),
+        covered_components: entry
+            .components
+            .into_iter()
+            .map(|component| ComponentRef {
+                name: component.name,
+            })
+            .collect(),
         created,
         expires,
-        key_id,
-        signature_params,
+        key_id: entry.keyid,
+        signature_params: entry.params_text,
     })
 }
 
-/// Split one Structured Fields dictionary member into its key and optional
-/// item token. Parameters follow the item (or a bare key) after `;` and never
-/// form part of the key; a bare key is Boolean true and has no item token.
-fn sf_dictionary_member(member: &str) -> (&str, Option<&str>) {
-    let head = member.split(';').next().unwrap_or(member);
-    match head.split_once('=') {
-        Some((key, item)) => (key.trim(), Some(item.trim())),
-        None => (head.trim(), None),
-    }
-}
-
 pub(super) fn parse_signature_header(input: &str, expected_label: &str) -> Result<Vec<u8>, String> {
-    let mut selected = None;
-    for member in input.split(',') {
-        let (label, item) = sf_dictionary_member(member.trim());
-        if label != expected_label {
-            continue;
-        }
-        if selected.is_some() {
-            return Err(format!("duplicate Signature label '{expected_label}'"));
-        }
-        let Some(value) = item.filter(|value| !value.is_empty()) else {
-            return Err(format!("invalid Signature label '{expected_label}' member"));
-        };
-        selected = Some(value);
-    }
-    if let Some(value) = selected {
-        if let Some(encoded) = value.strip_prefix(':').and_then(|v| v.strip_suffix(':')) {
-            return base64::engine::general_purpose::STANDARD
-                .decode(encoded)
-                .map_err(|e| format!("invalid Signature byte sequence encoding: {e}"));
-        }
-        return base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(value)
-            .map_err(|e| format!("invalid signature base64url encoding: {e}"));
-    }
-    if expected_label == "sig1" {
-        return base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(input.trim())
-            .map_err(|e| format!("invalid signature base64url encoding: {e}"));
-    }
-    Err(format!(
-        "Signature header does not contain signature label '{expected_label}'"
-    ))
+    // The shared parser validates every member and rejects duplicates; this
+    // wrapper only selects the entry matching the verified label.
+    let members =
+        crate::signature_syntax::parse_signature(input).map_err(|error| error.into_message())?;
+    let Some(selected) = members.iter().find(|member| member.label == expected_label) else {
+        return Err(format!(
+            "Signature header does not contain signature label '{expected_label}'"
+        ));
+    };
+    Ok(selected.signature.clone())
 }
 
 async fn verify_content_digest_and_rebuild(
@@ -516,30 +453,17 @@ pub(super) fn verify_content_digest_header(headers: &HeaderMap, body: &[u8]) -> 
 }
 
 pub(super) fn parse_content_digest_header(input: &str) -> Result<Vec<u8>, String> {
-    let mut selected = None;
-    for member in input.split(',') {
-        let (algorithm, item) = sf_dictionary_member(member.trim());
-        if !algorithm.eq_ignore_ascii_case("sha-256") {
-            continue;
-        }
-        if selected.is_some() {
-            return Err("duplicate content-digest sha-256 member".to_string());
-        }
-        let Some(value) = item.filter(|value| !value.is_empty()) else {
-            return Err("invalid content-digest sha-256 member".to_string());
-        };
-        selected = Some(value);
-    }
-    if let Some(value) = selected {
-        let encoded = value
-            .strip_prefix(':')
-            .and_then(|v| v.strip_suffix(':'))
-            .unwrap_or(value);
-        return base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .map_err(|e| format!("invalid content-digest sha-256 encoding: {e}"));
-    }
-    Err("content-digest must contain sha-256".to_string())
+    // The shared parser validates every member and rejects duplicates; this
+    // wrapper only selects the `sha-256` entry the ingress profile verifies.
+    let members = crate::signature_syntax::parse_content_digest(input)
+        .map_err(|error| error.into_message())?;
+    let Some(selected) = members
+        .iter()
+        .find(|member| member.algorithm.eq_ignore_ascii_case("sha-256"))
+    else {
+        return Err("content-digest must contain sha-256".to_string());
+    };
+    Ok(selected.digest.clone())
 }
 
 pub(super) fn build_signature_base(

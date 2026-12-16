@@ -32,10 +32,10 @@ use sha2::Digest as _;
 //   Anything structurally malformed (including a missing `created`) is
 //   `invalid_request`, not a cryptographic failure.
 // - `Signature: <label>=:<base64>:` with exactly one entry naming the same
-//   label. Both standard and URL-safe base64 are accepted; undecodable or
+//   label. Only standard-base64 byte sequences are accepted; undecodable or
 //   mislabeled values are `invalid_request`.
 // - The signature base joins one line per covered component (in `Signature-Input`
-//   order) plus a final `@signature-params` line whose value is the verbatim
+//   order) plus a final `@signature-params` line whose value is the canonical
 //   `(...)` inner list and parameters from `Signature-Input`:
 //
 //   ```text
@@ -202,7 +202,7 @@ pub fn extract_signed_request(
 }
 
 /// One parsed `Signature-Input` item: label, covered components in order,
-/// `created`, optional `alg`, and the verbatim `(...)` inner list plus
+/// `created`, optional `alg`, and the canonical `(...)` inner list plus
 /// parameters reused for the `@signature-params` line.
 struct ParsedSignatureInput {
     label: String,
@@ -212,238 +212,42 @@ struct ParsedSignatureInput {
     params_text: String,
 }
 
-fn is_token(value: &str) -> bool {
-    !value.is_empty()
-        && value.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
-}
-
-/// Split on top-level commas: commas inside quotes or parentheses do not split.
-fn split_top_level(value: &str) -> Result<Vec<String>, AauthVerifyError> {
-    let mut items = Vec::new();
-    let mut depth = 0i32;
-    let mut in_quotes = false;
-    let mut escaped = false;
-    let mut start = 0;
-    for (index, byte) in value.bytes().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match byte {
-            b'\\' if in_quotes => escaped = true,
-            b'"' => in_quotes = !in_quotes,
-            b'(' if !in_quotes => depth += 1,
-            b')' if !in_quotes => {
-                depth -= 1;
-                if depth < 0 {
-                    return Err(AauthVerifyError::InvalidRequest);
-                }
-            }
-            b',' if !in_quotes && depth == 0 => {
-                items.push(value[start..index].trim().to_owned());
-                start = index + 1;
-            }
-            _ => {}
-        }
-    }
-    if in_quotes || escaped || depth != 0 {
-        return Err(AauthVerifyError::InvalidRequest);
-    }
-    items.push(value[start..].trim().to_owned());
-    Ok(items)
-}
-
-/// Unquote one `"..."` item, resolving only `\"` and `\\`.
-fn unquote(item: &str) -> Result<String, AauthVerifyError> {
-    let inner = item
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-        .ok_or(AauthVerifyError::InvalidRequest)?;
-    let mut out = String::with_capacity(inner.len());
-    let mut escaped = false;
-    for byte in inner.bytes() {
-        if escaped {
-            match byte {
-                b'"' | b'\\' => out.push(byte as char),
-                _ => return Err(AauthVerifyError::InvalidRequest),
-            }
-            escaped = false;
-        } else if byte == b'\\' {
-            escaped = true;
-        } else {
-            out.push(byte as char);
-        }
-    }
-    if escaped {
-        return Err(AauthVerifyError::InvalidRequest);
-    }
-    Ok(out)
-}
-
-/// Split `;key=value` parameters, respecting quoted values. Duplicate keys and
-/// malformed parameters are `invalid_request`; unknown keys are ignored.
-fn parse_params(remainder: &str) -> Result<(Option<u64>, Option<String>), AauthVerifyError> {
-    let mut created = None;
-    let mut alg = None;
-    let mut rest = remainder.trim();
-    while let Some(params) = rest.strip_prefix(';') {
-        let params = params.trim_start();
-        // Parameter key runs to `=`; the value runs to the next top-level `;`.
-        let equals = params.find('=').ok_or(AauthVerifyError::InvalidRequest)?;
-        let key = params[..equals].trim();
-        if !is_token(key) {
-            return Err(AauthVerifyError::InvalidRequest);
-        }
-        let mut value = params[equals + 1..].trim_start();
-        if value.is_empty() {
-            return Err(AauthVerifyError::InvalidRequest);
-        }
-        let parsed;
-        if let Some(quoted) = value.strip_prefix('"') {
-            let mut escaped = false;
-            let mut end = None;
-            for (index, byte) in quoted.bytes().enumerate() {
-                if escaped {
-                    if !matches!(byte, b'"' | b'\\') {
-                        return Err(AauthVerifyError::InvalidRequest);
-                    }
-                    escaped = false;
-                } else if byte == b'\\' {
-                    escaped = true;
-                } else if byte == b'"' {
-                    end = Some(index);
-                    break;
-                }
-            }
-            let end = end.ok_or(AauthVerifyError::InvalidRequest)?;
-            parsed = unquote(&value[..end + 2])?;
-            // Leave a leading `;` for the next loop iteration, which strips it.
-            value = value[end + 2..].trim_start();
-            if value.is_empty() || value.starts_with(';') {
-                rest = value;
-            } else {
-                return Err(AauthVerifyError::InvalidRequest);
-            }
-        } else {
-            let end = value.find(';').unwrap_or(value.len());
-            parsed = value[..end].trim_end().to_owned();
-            if !is_token(&parsed) {
-                return Err(AauthVerifyError::InvalidRequest);
-            }
-            // Leave a leading `;` for the next loop iteration, which strips it.
-            rest = value[end..].trim_start();
-        }
-        match key {
-            "created" => {
-                if created.is_some() {
-                    return Err(AauthVerifyError::InvalidRequest);
-                }
-                if parsed.is_empty() || !parsed.bytes().all(|byte| byte.is_ascii_digit()) {
-                    return Err(AauthVerifyError::InvalidRequest);
-                }
-                created = Some(
-                    parsed
-                        .parse::<u64>()
-                        .map_err(|_| AauthVerifyError::InvalidRequest)?,
-                );
-            }
-            "alg" => {
-                if alg.is_some() {
-                    return Err(AauthVerifyError::InvalidRequest);
-                }
-                alg = Some(parsed);
-            }
-            _ => {}
-        }
-    }
-    if !rest.is_empty() {
-        return Err(AauthVerifyError::InvalidRequest);
-    }
-    Ok((created, alg))
-}
-
 fn parse_signature_input(value: &str) -> Result<ParsedSignatureInput, AauthVerifyError> {
-    let items = split_top_level(value)?;
-    if items.len() != 1 {
+    // Wire syntax is owned by `qid_http::signature_syntax`; this wrapper
+    // only applies the agent profile policy (exactly one bare-component
+    // label with a non-negative `created`) on top of the shared parse.
+    let members = qid_http::signature_syntax::parse_signature_input(value)
+        .map_err(|_| AauthVerifyError::InvalidRequest)?;
+    if members.len() != 1 {
         // The minimal profile allows exactly one signature label.
         return Err(AauthVerifyError::InvalidRequest);
     }
-    let item = items[0].trim();
-    let (label, rest) = item
-        .split_once('=')
+    let entry = members
+        .into_iter()
+        .next()
         .ok_or(AauthVerifyError::InvalidRequest)?;
-    let label = label.trim();
-    if !is_token(label) {
+    if entry.components.is_empty() {
         return Err(AauthVerifyError::InvalidRequest);
     }
-    let rest = rest.trim_start();
-    if !rest.starts_with('(') {
-        return Err(AauthVerifyError::InvalidRequest);
-    }
-    // Find the matching close parenthesis, honoring quotes and escapes.
-    let mut in_quotes = false;
-    let mut escaped = false;
-    let mut depth = 0i32;
-    let mut close = None;
-    for (index, byte) in rest.bytes().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
+    let mut components = Vec::with_capacity(entry.components.len());
+    for component in entry.components {
+        if component.has_parameters {
+            return Err(AauthVerifyError::InvalidRequest);
         }
-        match byte {
-            b'\\' if in_quotes => escaped = true,
-            b'"' => in_quotes = !in_quotes,
-            b'(' if !in_quotes => depth += 1,
-            b')' if !in_quotes => {
-                depth -= 1;
-                if depth == 0 {
-                    close = Some(index);
-                    break;
-                }
-                if depth < 0 {
-                    return Err(AauthVerifyError::InvalidRequest);
-                }
-            }
-            _ => {}
+        components.push(component.name);
+    }
+    let created = match entry.created {
+        Some(value) if value >= 0 => {
+            u64::try_from(value).map_err(|_| AauthVerifyError::InvalidRequest)?
         }
-    }
-    let close = close.ok_or(AauthVerifyError::InvalidRequest)?;
-    let inner = &rest[1..close];
-    let mut components = Vec::new();
-    for part in inner.split_whitespace() {
-        components.push(unquote(part)?);
-    }
-    if components.is_empty() {
-        return Err(AauthVerifyError::InvalidRequest);
-    }
-    let tail = rest[close + 1..].trim_start();
-    let (created, alg) = parse_params(tail)?;
-    let created = created.ok_or(AauthVerifyError::InvalidRequest)?;
+        _ => return Err(AauthVerifyError::InvalidRequest),
+    };
     Ok(ParsedSignatureInput {
-        label: label.to_owned(),
+        label: entry.label,
         components,
         created,
-        alg,
-        params_text: rest.trim_end().to_owned(),
+        alg: entry.alg,
+        params_text: entry.params_text,
     })
 }
 
@@ -541,32 +345,22 @@ fn key_algorithm(
 /// `invalid_request`; a well-formed but non-matching signature fails later as
 /// `invalid_signature`.
 fn parse_signature(value: &str, label: &str) -> Result<Vec<u8>, AauthVerifyError> {
-    let items = split_top_level(value)?;
-    let mut found = None;
-    for item in &items {
-        let (name, rest) = item
-            .split_once('=')
-            .ok_or(AauthVerifyError::InvalidRequest)?;
-        if name.trim() != label {
-            // The minimal profile carries exactly one signature.
-            return Err(AauthVerifyError::InvalidRequest);
-        }
-        if found.is_some() {
-            return Err(AauthVerifyError::InvalidRequest);
-        }
-        let encoded = rest
-            .trim()
-            .strip_prefix(':')
-            .and_then(|rest| rest.strip_suffix(':'))
-            .filter(|inner| !inner.contains(':'))
-            .ok_or(AauthVerifyError::InvalidRequest)?;
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded))
-            .map_err(|_| AauthVerifyError::InvalidRequest)?;
-        found = Some(decoded);
+    // The shared parser validates the dictionary and rejects duplicates; the
+    // minimal profile additionally requires exactly one entry naming the
+    // `Signature-Input` label, without parameters.
+    let members = qid_http::signature_syntax::parse_signature(value)
+        .map_err(|_| AauthVerifyError::InvalidRequest)?;
+    if members.len() != 1 {
+        return Err(AauthVerifyError::InvalidRequest);
     }
-    found.ok_or(AauthVerifyError::InvalidRequest)
+    let member = members
+        .into_iter()
+        .next()
+        .ok_or(AauthVerifyError::InvalidRequest)?;
+    if member.label != label || member.has_parameters {
+        return Err(AauthVerifyError::InvalidRequest);
+    }
+    Ok(member.signature)
 }
 
 pub(super) fn signature_base(
@@ -685,22 +479,42 @@ where
 
 /// Compare a presented `Content-Digest` header against the raw body bytes.
 ///
-/// The header must be exactly `sha-256=:base64(SHA-256(body)):`; a malformed
-/// shape is `invalid_request`. A well-formed but non-matching digest (bad
+/// The header must be exactly one parameter-free
+/// `sha-256=:base64(SHA-256(body)):` entry; any other malformed shape is
+/// `invalid_request`. A well-formed but non-matching digest (undecodable
 /// base64 or a different hash) is `invalid_signature`, compared in constant
 /// time over the decoded bytes.
 pub(super) fn verify_content_digest(presented: &str, body: &[u8]) -> Result<(), AauthVerifyError> {
-    let encoded = presented
-        .strip_prefix("sha-256=:")
-        .and_then(|rest| rest.strip_suffix(':'))
-        .filter(|inner| !inner.is_empty() && !inner.contains(':'))
+    // The shared parser validates the dictionary; the minimal profile
+    // additionally requires exactly one parameter-free `sha-256` entry.
+    // A well-formed but undecodable digest still fails as `invalid_signature`
+    // (it does not match), while any other malformed shape is
+    // `invalid_request`.
+    let members =
+        qid_http::signature_syntax::parse_content_digest(presented).map_err(|error| match error
+            .kind()
+        {
+            qid_http::signature_syntax::SyntaxErrorKind::Encoding => {
+                AauthVerifyError::InvalidSignature
+            }
+            qid_http::signature_syntax::SyntaxErrorKind::Malformed
+            | qid_http::signature_syntax::SyntaxErrorKind::Duplicate => {
+                AauthVerifyError::InvalidRequest
+            }
+        })?;
+    if members.len() != 1 {
+        return Err(AauthVerifyError::InvalidRequest);
+    }
+    let member = members
+        .into_iter()
+        .next()
         .ok_or(AauthVerifyError::InvalidRequest)?;
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded))
-        .map_err(|_| AauthVerifyError::InvalidSignature)?;
+    if member.algorithm != "sha-256" || member.has_parameters {
+        return Err(AauthVerifyError::InvalidRequest);
+    }
     let expected = sha2::Sha256::digest(body);
-    if decoded.len() != expected.len() || !qid_core::util::constant_time_eq(&decoded, &expected[..])
+    if member.digest.len() != expected.len()
+        || !qid_core::util::constant_time_eq(&member.digest, &expected[..])
     {
         return Err(AauthVerifyError::InvalidSignature);
     }

@@ -25,6 +25,64 @@ mod signing_support {
 
     use super::super::*;
 
+    use qid_storage::SqlRepository;
+    use std::fs;
+    use tokio::sync::OnceCell;
+
+    pub(super) struct TestDirectory(pub(super) std::path::PathBuf);
+
+    impl TestDirectory {
+        pub(super) fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("qid_aauth_{}", ulid::Ulid::new()));
+            fs::create_dir(&path).expect("create isolated AAuth test directory");
+            Self(path)
+        }
+
+        pub(super) async fn repository(&self) -> SqlRepository {
+            // Cache only the closed, unseeded database. Each fixture mutates its own copy.
+            static SCHEMA: OnceCell<Vec<u8>> = OnceCell::const_new();
+            let schema = SCHEMA
+                .get_or_init(|| async {
+                    let dir = TestDirectory::new();
+                    let path = dir.0.join("schema.db");
+                    let repo = SqlRepository::connect(&format!("sqlite:{}", path.display()))
+                        .await
+                        .expect("connect AAuth schema template");
+                    repo.migrate().await.expect("migrate AAuth schema template");
+                    repo.close().await;
+                    for suffix in ["-wal", "-shm", "-journal"] {
+                        assert!(
+                            !dir.0.join(format!("schema.db{suffix}")).exists(),
+                            "AAuth schema template retained a SQLite sidecar"
+                        );
+                    }
+                    fs::read(path).expect("read AAuth schema template")
+                })
+                .await;
+            let path = self.0.join("aauth.db");
+            fs::write(&path, schema).expect("copy AAuth schema template");
+            SqlRepository::connect(&format!("sqlite:{}", path.display()))
+                .await
+                .expect("connect AAuth fixture")
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            // SQLite's worker can briefly retain handles after the pool drops on Windows.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while let Err(error) = fs::remove_dir_all(&self.0) {
+                if !cfg!(windows) || std::time::Instant::now() >= deadline {
+                    if !std::thread::panicking() {
+                        panic!("remove AAuth test directory: {error}");
+                    }
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+
     pub(super) const ISSUER: &str = "https://ps.example.com";
 
     pub(super) fn components() -> [&'static str; 4] {
@@ -190,6 +248,7 @@ mod agent_verify_tests {
     struct Fixture {
         repo: SqlRepository,
         realm: qid_core::tenant::RealmId,
+        _dir: TestDirectory,
     }
 
     fn audit(id: &str, action: &str) -> AuditEvent {
@@ -209,12 +268,8 @@ mod agent_verify_tests {
     }
 
     async fn fixture() -> Fixture {
-        let dir = std::env::temp_dir().join(format!("qid_aauth_verify_{}", ulid::Ulid::new()));
-        std::fs::create_dir(&dir).expect("isolated verifier fixture");
-        let repo = SqlRepository::connect(&format!("sqlite:{}", dir.join("v.db").display()))
-            .await
-            .expect("connect verifier fixture");
-        repo.migrate().await.expect("migrate verifier fixture");
+        let dir = TestDirectory::new();
+        let repo = dir.repository().await;
         repo.create_realm(&"tenant".into(), &"r".into(), "https://r.example.org", None)
             .await
             .expect("realm");
@@ -233,6 +288,7 @@ mod agent_verify_tests {
         Fixture {
             repo,
             realm: qid_core::tenant::RealmId::from("r"),
+            _dir: dir,
         }
     }
 
@@ -1216,6 +1272,7 @@ mod person_token_tests {
         app: axum::Router,
         public_jwk: serde_json::Value,
         private_pem: String,
+        _dir: TestDirectory,
     }
 
     fn enrollment_audit(id: &str) -> AuditEvent {
@@ -1277,18 +1334,14 @@ mod person_token_tests {
         config.realms[0].protocols.aauth.person_server_issuer = Some(ISSUER.to_string());
         config.realms[0].sessions.browser.cookie_name = COOKIE_NAME.to_string();
 
-        let dir = std::env::temp_dir().join(format!("qid_aauth_consent_{}", ulid::Ulid::new()));
-        std::fs::create_dir(&dir).expect("isolated consent fixture");
+        let dir = TestDirectory::new();
         if with_secret {
-            let secret_path = dir.join("ps-subject.bin");
+            let secret_path = dir.0.join("ps-subject.bin");
             std::fs::write(&secret_path, SUBJECT_SECRET).expect("subject secret");
             config.realms[0].protocols.aauth.subject_secret_file =
                 Some(secret_path.to_string_lossy().into_owned());
         }
-        let repo = SqlRepository::connect(&format!("sqlite:{}", dir.join("c.db").display()))
-            .await
-            .expect("connect consent fixture");
-        repo.migrate().await.expect("migrate consent fixture");
+        let repo = dir.repository().await;
         repo.create_realm(
             &"tenant".into(),
             &REALM.into(),
@@ -1355,6 +1408,7 @@ mod person_token_tests {
             app,
             public_jwk,
             private_pem,
+            _dir: dir,
         }
     }
 

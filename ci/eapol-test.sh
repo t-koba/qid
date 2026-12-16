@@ -6,7 +6,7 @@ unpack_peer() (
   if [[ -n "$source" ]]; then
     cp -- "$source" "$work/$archive"
   else
-    curl --fail --silent --show-error --location --proto '=https' --max-time 60 \
+    curl --fail --silent --show-error --location --proto '=https' --max-time 60 --retry 3 --retry-delay 5 --retry-all-errors \
       "$url" -o "$work/$archive"
   fi
   cd "$work"

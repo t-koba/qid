@@ -60,6 +60,8 @@ mod session;
 mod siem;
 mod ssf;
 mod staging;
+#[cfg(all(test, unix))]
+use staging::stage_sync_test_fail_next;
 #[cfg(test)]
 use staging::{
     StageSidecarJournalMarker, ensure_stage_sidecar_journal_owner_marker,
@@ -71,7 +73,7 @@ use staging::{
     stage_owner_sidecar_journal_owner_pending_content,
     stage_owner_sidecar_journal_owner_pending_magic, stage_owner_sidecar_name,
     stage_owner_sidecar_path, stage_sidecar_journal_owner_marker_state, stage_sync_test_clear,
-    stage_sync_test_events, stage_sync_test_fail_next,
+    stage_sync_test_events,
 };
 use staging::{recover_owned_stage, validate_store_path_not_in_stage_namespace};
 mod token;

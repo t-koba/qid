@@ -109,8 +109,10 @@ async fn unscoped_missing_update_retains_backend_semantics() {
 async fn legacy_file_email_ambiguity_fails_closed_without_changes() {
     let dir = std::env::temp_dir().join(format!("qid-user-email-legacy-{}", ulid::Ulid::new()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("store.json");
-    let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
+    let seed_path = dir.join("seed.json");
+    let repo = FileRepository::new(seed_path.to_str().unwrap())
+        .await
+        .unwrap();
     let first = user("first", "a");
     let mut peer = user("peer", "b");
     peer.email.clone_from(&first.email);
@@ -130,10 +132,11 @@ async fn legacy_file_email_ambiguity_fails_closed_without_changes() {
     drop(repo);
     // Simulate legacy data that predates realm/email uniqueness on writes.
     let mut fixture: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(&seed_path).unwrap()).unwrap();
     let second = user("second", "a");
     fixture["users"][&second.id] = serde_json::to_value(&second).unwrap();
     let before = serde_json::to_vec_pretty(&fixture).unwrap();
+    let path = dir.join("store.json");
     std::fs::write(&path, &before).unwrap();
     let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
     assert!(matches!(

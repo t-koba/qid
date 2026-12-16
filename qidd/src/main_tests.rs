@@ -1,3 +1,7 @@
+use super::signing_material::{
+    initialize_signing_material, validate_vc_verifier_signing_material,
+    verifier_leaf_key_matches_jwk,
+};
 use super::*;
 use qid_core::config::{
     AdminConfig, AuthenticationConfig, CorsConfig, CryptoConfig,
@@ -6,8 +10,11 @@ use qid_core::config::{
     ProtocolConfig, RealmConfig, RotationConfig, ServerConfig, ServerPaths, SignerConfig,
     StaticClientConfig, StorageConfig,
 };
+use qid_core::jwt::Signer;
 use qid_core::models::{AccessToken, ClientType, TokenFormat, User};
 use qid_network::server::RadiusAccessRequestContext;
+use serde_json::json;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use tempfile::TempDir;
 

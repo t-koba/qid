@@ -319,6 +319,14 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
     let diagnostics = build_check_report(&config, &plan, primary_config_path);
     log_and_reject_diagnostic_checks(&diagnostics.checks, "preflight")?;
 
+    // Verifier-grade ingress-key preflight before any metrics, storage,
+    // signing or listener side effects; parsed once and reused below.
+    let http_signature_config = if config.server.http_message_signatures.enabled {
+        Some(qid_http::middleware::HttpMessageSignatureConfig::for_server_config(&config.server)?)
+    } else {
+        None
+    };
+
     let password_contexts = qid_crypto::resolve_password_contexts(&config)?;
 
     // Start Prometheus metrics exporter if configured.
@@ -389,9 +397,7 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
     let _policy_engine = NativePolicyEngine::new();
 
     let paths = &config.server.paths;
-    let oauth_router = if config.server.http_message_signatures.enabled {
-        let sig_config =
-            qid_http::middleware::HttpMessageSignatureConfig::for_server_config(&config.server)?;
+    let oauth_router = if let Some(sig_config) = http_signature_config {
         signed_oauth_routes::<AnyRepository>(paths, config.server.max_dcr_request_bytes)
             .route_layer(axum::middleware::from_fn_with_state(
                 sig_config,

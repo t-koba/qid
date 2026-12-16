@@ -2609,3 +2609,49 @@ async fn quic_listener_enabled_with_missing_material_fails_early() {
     let err = start_quic_listener(&config).await.unwrap_err();
     assert!(err.to_string().contains("certificate_path"));
 }
+
+#[tokio::test]
+async fn ingress_key_preflight_fails_before_storage_side_effects() {
+    let state_dir = test_state_dir("ingress-preflight");
+    let db_path = state_dir.path().join("qid.db");
+    let config_path = state_dir.path().join("qid.yaml");
+    std::fs::write(&config_path, "server:\n").expect("config path fixture");
+    assert!(!db_path.exists());
+
+    let mut config = minimal_config();
+    config.server.http_message_signatures.enabled = true;
+    config.server.http_message_signatures.keys =
+        vec![qid_core::config::HttpMessageSignatureKeyConfig {
+            key_id: "bad-ingress".to_string(),
+            shared_secret: None,
+            public_key_jwk: Some(
+                serde_json::json!({
+                    "kty": "OKP",
+                    "crv": "Ed25519",
+                    "x": "AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                })
+                .to_string(),
+            ),
+        }];
+    config.storage.primary.url = Some(format!("sqlite:{}", db_path.display()));
+
+    let args = Args {
+        config: vec![config_path],
+    };
+    let err = run(&args, config)
+        .await
+        .expect_err("invalid ingress key must fail");
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("bad-ingress"),
+        "sanitized key-id error expected: {message}"
+    );
+    assert!(
+        !message.contains("AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        "key material must not leak: {message}"
+    );
+    assert!(
+        !db_path.exists(),
+        "storage side effect must not happen before ingress preflight"
+    );
+}

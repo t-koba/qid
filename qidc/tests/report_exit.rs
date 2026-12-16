@@ -184,3 +184,63 @@ fn rejected_restore_execution_exits_nonzero() {
     assert_eq!(report(&output)["status"], "rejected");
     assert!(!output.status.success());
 }
+
+#[test]
+fn invalid_ingress_keys_fail_closed_without_leaking_material() {
+    // Cryptographically invalid but shape-valid 32-byte coordinates: qid-core
+    // accepts their shape, while the verifier-grade parser must reject them.
+    let ed25519_x = "AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let zero_coordinate = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let cases = [
+        (
+            "bad-ed25519",
+            serde_json::json!({"kty": "OKP", "crv": "Ed25519", "x": ed25519_x}),
+            ed25519_x,
+        ),
+        (
+            "bad-p256",
+            serde_json::json!({
+                "kty": "EC", "crv": "P-256", "x": zero_coordinate, "y": zero_coordinate
+            }),
+            zero_coordinate,
+        ),
+    ];
+
+    for (key_id, jwk, raw_coordinate) in cases {
+        let dir =
+            std::env::temp_dir().join(format!("qidc-check-ingress-{key_id}-{}", ulid::Ulid::new()));
+        std::fs::create_dir(&dir).expect("qidc report exit fixture");
+        let config_path = write_config(
+            &dir,
+            dir.join("store.json")
+                .to_str()
+                .expect("qidc report exit fixture"),
+        );
+        let mut config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&config_path).expect("qidc report exit fixture"),
+        )
+        .expect("qidc report exit fixture");
+        config["server"]["http_message_signatures"] = serde_json::json!({
+            "enabled": true,
+            "keys": [{"key_id": key_id, "public_key_jwk": jwk.to_string()}]
+        });
+        std::fs::write(&config_path, config.to_string()).expect("qidc report exit fixture");
+
+        let output = invoke(&[
+            "--config",
+            config_path.to_str().expect("qidc report exit fixture"),
+            "check",
+        ]);
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "key_id {key_id} must fail");
+        assert!(
+            message.contains(key_id),
+            "key_id {key_id} must be visible: {message}"
+        );
+        assert!(
+            !message.contains(raw_coordinate),
+            "key material must not leak for {key_id}: {message}"
+        );
+        std::fs::remove_dir_all(&dir).expect("qidc report exit cleanup");
+    }
+}

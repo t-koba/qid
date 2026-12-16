@@ -46,6 +46,32 @@ fn report_failed(report: &serde_json::Value) -> bool {
     )
 }
 
+/// Verifier-grade ingress-key preflight for `qidc check`.
+///
+/// `QidConfig::from_files` already ran the JSON/key-shape validation in
+/// `qid-core`; this re-parses each configured public JWK with the same
+/// verifier-grade parser the enforcement path uses and fails closed with a
+/// sanitized `key_id` error. Key material never appears in errors.
+fn check_ingress_signature_keys(config: &QidConfig) -> anyhow::Result<()> {
+    if !config.server.http_message_signatures.enabled {
+        return Ok(());
+    }
+    for key in &config.server.http_message_signatures.keys {
+        if let Some(raw) = key.public_key_jwk.as_deref() {
+            let invalid = || {
+                anyhow::anyhow!(
+                    "server.http_message_signatures.keys key_id '{}' public_key_jwk is not a usable Ed25519/P-256 public key",
+                    key.key_id
+                )
+            };
+            let value: serde_json::Value = serde_json::from_str(raw).map_err(|_| invalid())?;
+            qid_crypto::jwk::parse_http_message_signature_public_key(&value)
+                .map_err(|_| invalid())?;
+        }
+    }
+    Ok(())
+}
+
 fn primary_config_path(config_paths: &[PathBuf]) -> anyhow::Result<&Path> {
     config_paths
         .last()
@@ -117,6 +143,7 @@ async fn main() -> anyhow::Result<()> {
     match args.command {
         Command::Check => {
             let config = load_config(&config_paths).context("config validation failed")?;
+            check_ingress_signature_keys(&config)?;
             let plan = qid_core::plan::RuntimePlan::from_config(&config)
                 .context("runtime plan validation failed")?;
             let report = build_check_report(&config, &plan, primary_config_path(&config_paths)?);

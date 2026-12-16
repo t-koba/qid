@@ -501,33 +501,7 @@ async fn setup_with_config(mut config: QidConfig) -> (Router, Arc<SharedState<Sq
     )
     .await
     .unwrap();
-    repo.create_client(&Client {
-        id: "par-client-id".to_string(),
-        realm_id: "test".to_string(),
-        client_id: "par-client".to_string(),
-        client_type: ClientType::Public,
-        token_endpoint_auth_method: "none".to_string(),
-        client_secret_hash: None,
-        mtls_certificate_thumbprints: Vec::new(),
-        jwks: qid_core::models::default_client_jwks(),
-        redirect_uris: vec!["https://app.example.com/callback".to_string()],
-        grant_types: vec!["authorization_code".to_string()],
-        client_name: None,
-        client_uri: None,
-        logo_uri: None,
-        contacts: Vec::new(),
-        post_logout_redirect_uris: vec!["https://app.example.com/callback".to_string()],
-        default_max_age: None,
-        require_auth_time: false,
-        sector_identifier_uri: None,
-        subject_type: None,
-        backchannel_logout_uri: None,
-        frontchannel_logout_uri: None,
-        backchannel_client_notification_endpoint: None,
-        require_pushed_authorization_requests: false,
-    })
-    .await
-    .unwrap();
+    repo.create_client(&test_client()).await.unwrap();
     repo.create_user(&User {
         id: "par-user".to_string(),
         realm_id: "test".to_string(),
@@ -557,6 +531,38 @@ async fn setup_with_config(mut config: QidConfig) -> (Router, Arc<SharedState<Sq
         ))
         .with_state(state.clone());
     (app, state)
+}
+
+/// Default public `par-client` record for the default test realm.
+///
+/// Sites override only the fields that differ via struct-update syntax,
+/// so the shared tail (metadata, logout URIs, PAR flag) stays in one place.
+fn test_client() -> Client {
+    Client {
+        id: "par-client-id".to_string(),
+        realm_id: "test".to_string(),
+        client_id: "par-client".to_string(),
+        client_type: ClientType::Public,
+        token_endpoint_auth_method: "none".to_string(),
+        client_secret_hash: None,
+        mtls_certificate_thumbprints: Vec::new(),
+        jwks: qid_core::models::default_client_jwks(),
+        redirect_uris: vec!["https://app.example.com/callback".to_string()],
+        grant_types: vec!["authorization_code".to_string()],
+        client_name: None,
+        client_uri: None,
+        logo_uri: None,
+        contacts: Vec::new(),
+        post_logout_redirect_uris: vec!["https://app.example.com/callback".to_string()],
+        default_max_age: None,
+        require_auth_time: false,
+        sector_identifier_uri: None,
+        subject_type: None,
+        backchannel_logout_uri: None,
+        frontchannel_logout_uri: None,
+        backchannel_client_notification_endpoint: None,
+        require_pushed_authorization_requests: false,
+    }
 }
 
 /// Read the redirect `location` header.
@@ -702,6 +708,15 @@ async fn redeem_code(
     json_body(response).await
 }
 
+/// Authorize URL carrying only a PAR `request_uri`.
+fn par_authorize_url(state: &Arc<SharedState<SqlRepository>>, request_uri: &str) -> String {
+    format!(
+        "{}?request_uri={}",
+        state.paths.authorize,
+        urlencoding::encode(request_uri)
+    )
+}
+
 /// GET an authorize URL carrying only a PAR `request_uri`.
 async fn get_par_request(
     app: Router,
@@ -709,16 +724,7 @@ async fn get_par_request(
     request_uri: &str,
     cookie: Option<&str>,
 ) -> axum::response::Response {
-    get_uri(
-        app,
-        format!(
-            "{}?request_uri={}",
-            state.paths.authorize,
-            urlencoding::encode(request_uri)
-        ),
-        cookie,
-    )
-    .await
+    get_uri(app, par_authorize_url(state, request_uri), cookie).await
 }
 
 /// Store a pushed authorization request for `request_uri`.
@@ -2976,26 +2982,13 @@ async fn authorize_consumes_par_request_uri_once_after_successful_login() {
     )
     .await;
 
-    let challenge = get_json(
-        app.clone(),
-        format!(
-            "{}?request_uri={}",
-            state.paths.authorize,
-            urlencoding::encode(request_uri)
-        ),
-        None,
-    )
-    .await;
+    let challenge = get_json(app.clone(), par_authorize_url(&state, request_uri), None).await;
     assert_eq!(challenge["client_id"], "par-client");
     assert_eq!(challenge["state"], "state-from-par");
 
     let post_response = post_form(
         app.clone(),
-        format!(
-            "{}?request_uri={}",
-            state.paths.authorize,
-            urlencoding::encode(request_uri)
-        ),
+        par_authorize_url(&state, request_uri),
         LOGIN_FORM,
     )
     .await;
@@ -3024,16 +3017,7 @@ async fn authorize_consumes_par_request_uri_once_after_successful_login() {
         ])
     );
 
-    let replay_response = get_uri(
-        app,
-        format!(
-            "{}?request_uri={}",
-            state.paths.authorize,
-            urlencoding::encode(request_uri)
-        ),
-        None,
-    )
-    .await;
+    let replay_response = get_uri(app, par_authorize_url(&state, request_uri), None).await;
     assert_eq!(replay_response.status(), StatusCode::UNAUTHORIZED);
 }
 
@@ -3065,26 +3049,9 @@ async fn setup_with_a_par_realm() -> (Router, Arc<SharedState<SqlRepository>>) {
             id: "strict-client-id".to_string(),
             realm_id: "strict".to_string(),
             client_id: "strict-client".to_string(),
-            client_type: ClientType::Public,
-            token_endpoint_auth_method: "none".to_string(),
-            client_secret_hash: None,
-            mtls_certificate_thumbprints: Vec::new(),
-            jwks: qid_core::models::default_client_jwks(),
             redirect_uris: vec!["https://strict.example.com/callback".to_string()],
-            grant_types: vec!["authorization_code".to_string()],
-            client_name: None,
-            client_uri: None,
-            logo_uri: None,
-            contacts: Vec::new(),
             post_logout_redirect_uris: vec!["https://strict.example.com/callback".to_string()],
-            default_max_age: None,
-            require_auth_time: false,
-            sector_identifier_uri: None,
-            subject_type: None,
-            backchannel_logout_uri: None,
-            frontchannel_logout_uri: None,
-            backchannel_client_notification_endpoint: None,
-            require_pushed_authorization_requests: false,
+            ..test_client()
         })
         .await
         .unwrap();
@@ -3152,16 +3119,7 @@ async fn a_pushed_authorization_request_satisfies_the_realm_requirement() {
         .await
         .unwrap();
 
-    let challenge = get_json(
-        app.clone(),
-        format!(
-            "{}?request_uri={}",
-            state.paths.authorize,
-            urlencoding::encode(request_uri)
-        ),
-        None,
-    )
-    .await;
+    let challenge = get_json(app.clone(), par_authorize_url(&state, request_uri), None).await;
     assert_eq!(challenge["client_id"], "strict-client");
 }
 
@@ -3189,27 +3147,9 @@ async fn setup_with_a_duplicate_client_id() -> (Router, Arc<SharedState<SqlRepos
         .create_client(&Client {
             id: "other-client-id".to_string(),
             realm_id: "other".to_string(),
-            client_id: "par-client".to_string(),
-            client_type: ClientType::Public,
-            token_endpoint_auth_method: "none".to_string(),
-            client_secret_hash: None,
-            mtls_certificate_thumbprints: Vec::new(),
-            jwks: qid_core::models::default_client_jwks(),
             redirect_uris: vec!["https://other.example.com/callback".to_string()],
-            grant_types: vec!["authorization_code".to_string()],
-            client_name: None,
-            client_uri: None,
-            logo_uri: None,
-            contacts: Vec::new(),
             post_logout_redirect_uris: Vec::new(),
-            default_max_age: None,
-            require_auth_time: false,
-            sector_identifier_uri: None,
-            subject_type: None,
-            backchannel_logout_uri: None,
-            frontchannel_logout_uri: None,
-            backchannel_client_notification_endpoint: None,
-            require_pushed_authorization_requests: false,
+            ..test_client()
         })
         .await
         .unwrap();
@@ -3277,16 +3217,7 @@ async fn authorize_rejects_invalid_authorization_details_from_par() {
     )
     .await;
 
-    let response = get_uri(
-        app,
-        format!(
-            "{}?request_uri={}",
-            state.paths.authorize,
-            urlencoding::encode(request_uri)
-        ),
-        None,
-    )
-    .await;
+    let response = get_uri(app, par_authorize_url(&state, request_uri), None).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
@@ -5229,26 +5160,7 @@ async fn authorize_refuses_a_client_of_a_realm_the_deployment_does_not_configure
             id: "hidden-client-id".to_string(),
             realm_id: "other".to_string(),
             client_id: "hidden-client".to_string(),
-            client_type: ClientType::Public,
-            token_endpoint_auth_method: "none".to_string(),
-            client_secret_hash: None,
-            mtls_certificate_thumbprints: Vec::new(),
-            jwks: qid_core::models::default_client_jwks(),
-            redirect_uris: vec!["https://app.example.com/callback".to_string()],
-            grant_types: vec!["authorization_code".to_string()],
-            client_name: None,
-            client_uri: None,
-            logo_uri: None,
-            contacts: Vec::new(),
-            post_logout_redirect_uris: vec!["https://app.example.com/callback".to_string()],
-            default_max_age: None,
-            require_auth_time: false,
-            sector_identifier_uri: None,
-            subject_type: None,
-            backchannel_logout_uri: None,
-            frontchannel_logout_uri: None,
-            backchannel_client_notification_endpoint: None,
-            require_pushed_authorization_requests: false,
+            ..test_client()
         })
         .await
         .unwrap();
@@ -5302,27 +5214,7 @@ async fn authorize_refuses_a_client_id_that_names_two_configured_realms() {
         .create_client(&Client {
             id: "par-client-id-b".to_string(),
             realm_id: "realm-b".to_string(),
-            client_id: "par-client".to_string(),
-            client_type: ClientType::Public,
-            token_endpoint_auth_method: "none".to_string(),
-            client_secret_hash: None,
-            mtls_certificate_thumbprints: Vec::new(),
-            jwks: qid_core::models::default_client_jwks(),
-            redirect_uris: vec!["https://app.example.com/callback".to_string()],
-            grant_types: vec!["authorization_code".to_string()],
-            client_name: None,
-            client_uri: None,
-            logo_uri: None,
-            contacts: Vec::new(),
-            post_logout_redirect_uris: vec!["https://app.example.com/callback".to_string()],
-            default_max_age: None,
-            require_auth_time: false,
-            sector_identifier_uri: None,
-            subject_type: None,
-            backchannel_logout_uri: None,
-            frontchannel_logout_uri: None,
-            backchannel_client_notification_endpoint: None,
-            require_pushed_authorization_requests: false,
+            ..test_client()
         })
         .await
         .unwrap();
@@ -5365,28 +5257,11 @@ async fn setup_with_a_per_client_par_flag() -> (Router, Arc<SharedState<SqlRepos
             .repo
             .create_client(&Client {
                 id: id.to_string(),
-                realm_id: "test".to_string(),
                 client_id: client_id.to_string(),
-                client_type: ClientType::Public,
-                token_endpoint_auth_method: "none".to_string(),
-                client_secret_hash: None,
-                mtls_certificate_thumbprints: Vec::new(),
-                jwks: qid_core::models::default_client_jwks(),
                 redirect_uris: vec![callback.to_string()],
-                grant_types: vec!["authorization_code".to_string()],
-                client_name: None,
-                client_uri: None,
-                logo_uri: None,
-                contacts: Vec::new(),
                 post_logout_redirect_uris: vec![callback.to_string()],
-                default_max_age: None,
-                require_auth_time: false,
-                sector_identifier_uri: None,
-                subject_type: None,
-                backchannel_logout_uri: None,
-                frontchannel_logout_uri: None,
-                backchannel_client_notification_endpoint: None,
                 require_pushed_authorization_requests: flagged,
+                ..test_client()
             })
             .await
             .unwrap();
@@ -5466,16 +5341,7 @@ async fn a_pushed_request_satisfies_the_per_client_par_flag() {
         .await
         .unwrap();
 
-    let challenge = get_json(
-        app,
-        format!(
-            "{}?request_uri={}",
-            state.paths.authorize,
-            urlencoding::encode(request_uri)
-        ),
-        None,
-    )
-    .await;
+    let challenge = get_json(app, par_authorize_url(&state, request_uri), None).await;
     assert_eq!(challenge["client_id"], "par-flagged-client");
 }
 
@@ -5549,16 +5415,7 @@ async fn par_rejects_malformed_s256_challenge_before_code_issue() {
         }),
     )
     .await;
-    let response = get_uri(
-        app,
-        format!(
-            "{}?request_uri={}",
-            state.paths.authorize,
-            urlencoding::encode(request_uri)
-        ),
-        None,
-    )
-    .await;
+    let response = get_uri(app, par_authorize_url(&state, request_uri), None).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
@@ -6209,11 +6066,7 @@ async fn par_pushed_dpop_jkt_binds_the_issued_code() {
         }),
     )
     .await;
-    let authorize_url = format!(
-        "{}?request_uri={}",
-        state.paths.authorize,
-        urlencoding::encode(request_uri)
-    );
+    let authorize_url = par_authorize_url(&state, request_uri);
     let code = login_and_extract_code(app.clone(), authorize_url).await;
     let stored = state
         .repo
@@ -6233,16 +6086,7 @@ async fn par_pushed_dpop_jkt_binds_the_issued_code() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(json_body(response).await["token_type"], "DPoP");
-    let replay = get_uri(
-        app,
-        format!(
-            "{}?request_uri={}",
-            state.paths.authorize,
-            urlencoding::encode(request_uri)
-        ),
-        None,
-    )
-    .await;
+    let replay = get_uri(app, par_authorize_url(&state, request_uri), None).await;
     assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
 }
 
@@ -6956,31 +6800,17 @@ async fn bff_server_side_contracts_for_confidential_code_flow() {
         .repo
         .create_client(&Client {
             id: "bff-client-id".to_string(),
-            realm_id: "test".to_string(),
             client_id: "bff-client".to_string(),
             client_type: ClientType::Confidential,
             token_endpoint_auth_method: "client_secret_post".to_string(),
             client_secret_hash: Some(util::client_secret_hash(CLIENT_SECRET)),
-            mtls_certificate_thumbprints: Vec::new(),
-            jwks: qid_core::models::default_client_jwks(),
             redirect_uris: vec![REDIRECT_URI.to_string()],
             grant_types: vec![
                 "authorization_code".to_string(),
                 "refresh_token".to_string(),
             ],
-            client_name: None,
-            client_uri: None,
-            logo_uri: None,
-            contacts: Vec::new(),
             post_logout_redirect_uris: vec![REDIRECT_URI.to_string()],
-            default_max_age: None,
-            require_auth_time: false,
-            sector_identifier_uri: None,
-            subject_type: None,
-            backchannel_logout_uri: None,
-            frontchannel_logout_uri: None,
-            backchannel_client_notification_endpoint: None,
-            require_pushed_authorization_requests: false,
+            ..test_client()
         })
         .await
         .unwrap();
@@ -7228,28 +7058,15 @@ async fn mtls_qid_side_assertion_contract_round_trip_and_mismatch_reject() {
             .repo
             .create_client(&Client {
                 id: id.to_string(),
-                realm_id: "test".to_string(),
                 client_id: client_id.to_string(),
                 client_type: ClientType::Confidential,
                 token_endpoint_auth_method: auth_method.to_string(),
                 client_secret_hash: secret.map(qid_core::util::client_secret_hash),
                 mtls_certificate_thumbprints: thumbprints,
-                jwks: qid_core::models::default_client_jwks(),
                 redirect_uris: Vec::new(),
                 grant_types: vec!["client_credentials".to_string()],
-                client_name: None,
-                client_uri: None,
-                logo_uri: None,
-                contacts: Vec::new(),
                 post_logout_redirect_uris: Vec::new(),
-                default_max_age: None,
-                require_auth_time: false,
-                sector_identifier_uri: None,
-                subject_type: None,
-                backchannel_logout_uri: None,
-                frontchannel_logout_uri: None,
-                backchannel_client_notification_endpoint: None,
-                require_pushed_authorization_requests: false,
+                ..test_client()
             })
             .await
             .unwrap();
@@ -7383,16 +7200,7 @@ async fn reregistered_client_cannot_consume_deleted_par_request() {
     .await;
 
     // Control: the creating registration resolves its own pushed request.
-    let challenge = get_json(
-        app.clone(),
-        format!(
-            "{}?request_uri={}",
-            state.paths.authorize,
-            urlencoding::encode(request_uri)
-        ),
-        None,
-    )
-    .await;
+    let challenge = get_json(app.clone(), par_authorize_url(&state, request_uri), None).await;
     assert_eq!(challenge["client_id"], "par-client");
 
     // Deletion ends the pushed request; recreating the public id under a
@@ -7409,43 +7217,13 @@ async fn reregistered_client_cannot_consume_deleted_par_request() {
         .repo
         .create_client(&Client {
             id: "par-client-id-2".to_string(),
-            realm_id: "test".to_string(),
-            client_id: "par-client".to_string(),
-            client_type: ClientType::Public,
-            token_endpoint_auth_method: "none".to_string(),
-            client_secret_hash: None,
-            mtls_certificate_thumbprints: Vec::new(),
-            jwks: qid_core::models::default_client_jwks(),
-            redirect_uris: vec!["https://app.example.com/callback".to_string()],
-            grant_types: vec!["authorization_code".to_string()],
-            client_name: None,
-            client_uri: None,
-            logo_uri: None,
-            contacts: Vec::new(),
-            post_logout_redirect_uris: vec!["https://app.example.com/callback".to_string()],
-            default_max_age: None,
-            require_auth_time: false,
-            sector_identifier_uri: None,
-            subject_type: None,
-            backchannel_logout_uri: None,
-            frontchannel_logout_uri: None,
-            backchannel_client_notification_endpoint: None,
-            require_pushed_authorization_requests: false,
+            ..test_client()
         })
         .await
         .unwrap();
     // The deletion sweep already marks the pushed request used; the
     // registration check is the second layer. Either way the endpoint
     // refuses it as an invalid PAR, without consuming anything new.
-    let refused = get_uri(
-        app,
-        format!(
-            "{}?request_uri={}",
-            state.paths.authorize,
-            urlencoding::encode(request_uri)
-        ),
-        None,
-    )
-    .await;
+    let refused = get_uri(app, par_authorize_url(&state, request_uri), None).await;
     assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
 }

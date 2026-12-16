@@ -1,24 +1,28 @@
 use super::*;
 
+fn test_server_config() -> ServerConfig {
+    ServerConfig {
+        listen: "0.0.0.0:8443".to_string(),
+        public_base_url: "https://id.example.com".to_string(),
+        tls: None,
+        http_message_signatures: Default::default(),
+        cors: CorsConfig::default(),
+        paths: ServerPaths::default(),
+        hsts: Default::default(),
+        notification: None,
+        quic: Default::default(),
+        max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
+        dcr_registration_access_token_ttl_seconds:
+            DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
+        trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
+    }
+}
+
 fn minimal_config() -> QidConfig {
     QidConfig {
         include: Vec::new(),
         profile: DeploymentProfile::Oidc,
-        server: ServerConfig {
-            listen: "0.0.0.0:8443".to_string(),
-            public_base_url: "https://id.example.com".to_string(),
-            tls: None,
-            http_message_signatures: Default::default(),
-            cors: CorsConfig::default(),
-            paths: ServerPaths::default(),
-            hsts: Default::default(),
-            notification: None,
-            quic: Default::default(),
-            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
-            dcr_registration_access_token_ttl_seconds:
-                DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
-            trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
-        },
+        server: test_server_config(),
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
         crypto: CryptoConfig::default(),
@@ -831,21 +835,7 @@ fn test_minimal_config_validation() {
     let config = QidConfig {
         include: Vec::new(),
         profile: DeploymentProfile::Oidc,
-        server: ServerConfig {
-            listen: "0.0.0.0:8443".to_string(),
-            public_base_url: "https://id.example.com".to_string(),
-            tls: None,
-            http_message_signatures: Default::default(),
-            cors: CorsConfig::default(),
-            paths: ServerPaths::default(),
-            hsts: Default::default(),
-            notification: None,
-            quic: Default::default(),
-            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
-            dcr_registration_access_token_ttl_seconds:
-                DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
-            trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
-        },
+        server: test_server_config(),
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
         crypto: CryptoConfig::default(),
@@ -1274,21 +1264,7 @@ fn test_duplicate_realm_rejected() {
     let config = QidConfig {
         include: Vec::new(),
         profile: DeploymentProfile::Oidc,
-        server: ServerConfig {
-            listen: "0.0.0.0:8443".to_string(),
-            public_base_url: "https://id.example.com".to_string(),
-            tls: None,
-            http_message_signatures: Default::default(),
-            cors: CorsConfig::default(),
-            paths: ServerPaths::default(),
-            hsts: Default::default(),
-            notification: None,
-            quic: Default::default(),
-            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
-            dcr_registration_access_token_ttl_seconds:
-                DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
-            trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
-        },
+        server: test_server_config(),
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
         crypto: CryptoConfig::default(),
@@ -1338,21 +1314,7 @@ fn test_config_validation_no_realms() {
     let config = QidConfig {
         include: Vec::new(),
         profile: DeploymentProfile::Oidc,
-        server: ServerConfig {
-            listen: "0.0.0.0:8443".to_string(),
-            public_base_url: "https://id.example.com".to_string(),
-            tls: None,
-            http_message_signatures: Default::default(),
-            cors: CorsConfig::default(),
-            paths: ServerPaths::default(),
-            hsts: Default::default(),
-            notification: None,
-            quic: Default::default(),
-            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
-            dcr_registration_access_token_ttl_seconds:
-                DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
-            trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
-        },
+        server: test_server_config(),
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
         crypto: CryptoConfig::default(),
@@ -1370,21 +1332,7 @@ fn test_issuer_url_validation() {
     let config = QidConfig {
         include: Vec::new(),
         profile: DeploymentProfile::Oidc,
-        server: ServerConfig {
-            listen: "0.0.0.0:8443".to_string(),
-            public_base_url: "https://id.example.com".to_string(),
-            tls: None,
-            http_message_signatures: Default::default(),
-            cors: CorsConfig::default(),
-            paths: ServerPaths::default(),
-            hsts: Default::default(),
-            notification: None,
-            quic: Default::default(),
-            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
-            dcr_registration_access_token_ttl_seconds:
-                DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
-            trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
-        },
+        server: test_server_config(),
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
         crypto: CryptoConfig::default(),
@@ -1484,21 +1432,7 @@ fn ops_config_rejects_incomplete_cache_and_multi_region() {
     let mut config = QidConfig {
         include: Vec::new(),
         profile: DeploymentProfile::Oidc,
-        server: ServerConfig {
-            listen: "0.0.0.0:8443".to_string(),
-            public_base_url: "https://id.example.com".to_string(),
-            tls: None,
-            http_message_signatures: Default::default(),
-            cors: CorsConfig::default(),
-            paths: ServerPaths::default(),
-            hsts: Default::default(),
-            notification: None,
-            quic: Default::default(),
-            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
-            dcr_registration_access_token_ttl_seconds:
-                DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
-            trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
-        },
+        server: test_server_config(),
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
         crypto: CryptoConfig::default(),
@@ -2557,21 +2491,7 @@ fn saml_service_provider_config_validates_trust_material() {
     let mut config = QidConfig {
         include: Vec::new(),
         profile: DeploymentProfile::Oidc,
-        server: ServerConfig {
-            listen: "0.0.0.0:8443".to_string(),
-            public_base_url: "https://id.example.com".to_string(),
-            tls: None,
-            http_message_signatures: Default::default(),
-            cors: CorsConfig::default(),
-            paths: ServerPaths::default(),
-            hsts: Default::default(),
-            notification: None,
-            quic: Default::default(),
-            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
-            dcr_registration_access_token_ttl_seconds:
-                DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
-            trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
-        },
+        server: test_server_config(),
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
         crypto: CryptoConfig::default(),
@@ -2644,21 +2564,7 @@ fn saml_service_provider_config_rejects_duplicates_and_missing_encryption() {
     let config = QidConfig {
         include: Vec::new(),
         profile: DeploymentProfile::Oidc,
-        server: ServerConfig {
-            listen: "0.0.0.0:8443".to_string(),
-            public_base_url: "https://id.example.com".to_string(),
-            tls: None,
-            http_message_signatures: Default::default(),
-            cors: CorsConfig::default(),
-            paths: ServerPaths::default(),
-            hsts: Default::default(),
-            notification: None,
-            quic: Default::default(),
-            max_dcr_request_bytes: DEFAULT_MAX_DCR_REQUEST_BYTES,
-            dcr_registration_access_token_ttl_seconds:
-                DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
-            trust_chain_max_depth: DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
-        },
+        server: test_server_config(),
         admin: AdminConfig::default(),
         storage: StorageConfig::default(),
         crypto: CryptoConfig::default(),

@@ -65,35 +65,32 @@ mod signing_support {
                 .await
                 .expect("connect AAuth fixture")
         }
+
+        pub(super) fn remove_now(mut self) {
+            let path = std::mem::take(&mut self.0);
+            Self::remove(&path).expect("remove AAuth fixture directory");
+        }
+
+        fn remove(path: &std::path::Path) -> std::io::Result<()> {
+            // SQLite workers can briefly retain file handles on Windows.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                match fs::remove_dir_all(path) {
+                    Err(_) if cfg!(windows) && std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    result => return result,
+                }
+            }
+        }
     }
 
     impl Drop for TestDirectory {
         fn drop(&mut self) {
-            // sqlx workers may hold handles briefly on Windows after pool drop;
-            // cleanup is best-effort housekeeping.
-            if cfg!(windows) {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                loop {
-                    match fs::remove_dir_all(&self.0) {
-                        Ok(()) => break,
-                        Err(error) => {
-                            if !self.0.exists() {
-                                break;
-                            }
-                            if std::time::Instant::now() >= deadline {
-                                if !std::thread::panicking() {
-                                    eprintln!(
-                                        "warning: could not remove AAuth test directory {}: {error}",
-                                        self.0.display()
-                                    );
-                                }
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(25));
-                        }
-                    }
-                }
-            } else if let Err(error) = fs::remove_dir_all(&self.0)
+            // Fixtures normally close their pools and remove explicitly. Cleanup
+            // here is best effort for unwinding, shared handles and the template.
+            if !self.0.as_os_str().is_empty()
+                && let Err(error) = Self::remove(&self.0)
                 && !std::thread::panicking()
             {
                 eprintln!(
@@ -269,7 +266,14 @@ mod agent_verify_tests {
     struct Fixture {
         repo: SqlRepository,
         realm: qid_core::tenant::RealmId,
-        _dir: TestDirectory,
+        dir: TestDirectory,
+    }
+
+    impl Fixture {
+        async fn close(self) {
+            self.repo.close().await;
+            self.dir.remove_now();
+        }
     }
 
     fn audit(id: &str, action: &str) -> AuditEvent {
@@ -309,7 +313,7 @@ mod agent_verify_tests {
         Fixture {
             repo,
             realm: qid_core::tenant::RealmId::from("r"),
-            _dir: dir,
+            dir,
         }
     }
 
@@ -397,6 +401,7 @@ mod agent_verify_tests {
             .await
             .expect("valid ed25519");
         assert_eq!(enrollment.agent_id, "aauth:alice@example.com");
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -424,6 +429,7 @@ mod agent_verify_tests {
         );
         let enrollment = verify(&fixture, &request, NOW).await.expect("valid es256");
         assert_eq!(enrollment.agent_id, "aauth:bob@example.com");
+        fixture.close().await;
     }
 
     /// P-256 order `n` (mirrors `super::P256_ORDER`) for the malleability test.
@@ -543,6 +549,7 @@ mod agent_verify_tests {
         verify(&fixture, &fresh, NOW + 1)
             .await
             .expect("low-S ES256 accepted once");
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -591,6 +598,7 @@ mod agent_verify_tests {
                 Err(AauthVerifyError::InvalidSignature)
             );
         }
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -640,6 +648,7 @@ mod agent_verify_tests {
             verify(&fixture, &stranger, NOW).await,
             Err(AauthVerifyError::UnknownKey)
         );
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -740,6 +749,7 @@ mod agent_verify_tests {
             verify(&fixture, &request, NOW).await,
             Err(AauthVerifyError::InvalidKey)
         );
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -786,6 +796,7 @@ mod agent_verify_tests {
             );
             verify(&fixture, &request, NOW).await.expect("fresh");
         }
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -845,6 +856,7 @@ mod agent_verify_tests {
             Some("EdDSA"),
         );
         verify(&fixture, &again, NOW + 1).await.expect("fresh pair");
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -853,9 +865,8 @@ mod agent_verify_tests {
         // stand in for two daemon instances on one authority: the replay
         // record written by the first verify must reject the same signature
         // on the second handle.
-        let dir = std::env::temp_dir().join(format!("qid_aauth_shared_{}", ulid::Ulid::new()));
-        std::fs::create_dir(&dir).expect("isolated shared-store fixture");
-        let url = format!("sqlite:{}", dir.join("shared.db").display());
+        let dir = TestDirectory::new();
+        let url = format!("sqlite:{}", dir.0.join("shared.db").display());
         let first = SqlRepository::connect(&url)
             .await
             .expect("connect first handle");
@@ -934,6 +945,9 @@ mod agent_verify_tests {
         verify_agent_request(&second, &realm, ISSUER, &other, NOW)
             .await
             .expect("second instance verifies fresh request");
+        first.close().await;
+        second.close().await;
+        dir.remove_now();
     }
 
     #[tokio::test]
@@ -979,6 +993,7 @@ mod agent_verify_tests {
             AauthVerifyError::InvalidInput.header_value(),
             r#"error="invalid_input", required_input=("@method" "@authority" "@path" "signature-key")"#
         );
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -1014,6 +1029,7 @@ mod agent_verify_tests {
             verify(&fixture, &request, NOW).await,
             Err(AauthVerifyError::InvalidRequest)
         );
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -1054,6 +1070,7 @@ mod agent_verify_tests {
             verify(&fixture, &request, NOW).await,
             Err(AauthVerifyError::InvalidKey)
         );
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -1099,6 +1116,7 @@ mod agent_verify_tests {
             verify(&fixture, &request, NOW).await,
             Err(AauthVerifyError::InvalidKey)
         );
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -1170,6 +1188,7 @@ mod agent_verify_tests {
             verify(&fixture, &request, NOW).await,
             Err(AauthVerifyError::InvalidKey)
         );
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -1229,6 +1248,7 @@ mod agent_verify_tests {
                 "{request:?}"
             );
         }
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -1293,7 +1313,22 @@ mod person_token_tests {
         app: axum::Router,
         public_jwk: serde_json::Value,
         private_pem: String,
-        _dir: TestDirectory,
+        dir: TestDirectory,
+    }
+
+    impl ConsentFixture {
+        async fn close(self) {
+            drop(self.app);
+            // If a handler still owns state or the repository, leave cleanup to Drop.
+            if let Some(state) = Arc::into_inner(self.state)
+                && let Some(repo) = Arc::into_inner(state.repo)
+            {
+                repo.close().await;
+                self.dir.remove_now();
+            } else {
+                eprintln!("warning: AAuth fixture still shared at teardown");
+            }
+        }
     }
 
     fn enrollment_audit(id: &str) -> AuditEvent {
@@ -1429,7 +1464,7 @@ mod person_token_tests {
             app,
             public_jwk,
             private_pem,
-            _dir: dir,
+            dir,
         }
     }
 
@@ -1908,6 +1943,7 @@ mod person_token_tests {
         assert_ne!(stored.code_hash, code);
         assert_ne!(stored.code_hash, code.replace('-', ""));
         assert_eq!(stored.expires_at - stored.created_at, 600);
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -1968,6 +2004,7 @@ mod person_token_tests {
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
         assert_eq!(json["error"], "invalid_signature");
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -2043,6 +2080,7 @@ mod person_token_tests {
                 .expect("ascii"),
             "no-store"
         );
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -2118,6 +2156,7 @@ mod person_token_tests {
         .await;
         assert_eq!(status, StatusCode::GONE, "{json}");
         assert_eq!(json["error"], "invalid_code");
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -2262,6 +2301,7 @@ mod person_token_tests {
         )
         .await;
         assert_eq!(status, StatusCode::GONE, "{json}");
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -2376,6 +2416,7 @@ mod person_token_tests {
         .await;
         assert_eq!(status, StatusCode::GONE, "{json}");
         assert_eq!(json["error"], "invalid_code");
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -2434,6 +2475,7 @@ mod person_token_tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{json}");
         assert_eq!(json["error"], "interaction_unavailable");
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -2516,6 +2558,7 @@ mod person_token_tests {
         .await;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert!(headers.get("aauth-requirement").is_some());
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -2569,6 +2612,7 @@ mod person_token_tests {
                 .expect("grant lookup");
             assert!(grant.is_none(), "{resource}");
         }
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -2619,6 +2663,7 @@ mod person_token_tests {
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
         assert_eq!(json["error"], "invalid_request");
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -2651,6 +2696,7 @@ mod person_token_tests {
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
         assert_eq!(json["error"], "invalid_input");
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -2699,6 +2745,7 @@ mod person_token_tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
         assert_eq!(json["error"], "invalid_request");
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -2725,6 +2772,7 @@ mod person_token_tests {
             "no-store"
         );
         assert_person_token(&fixture, &json, &grant, short);
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -2751,6 +2799,7 @@ mod person_token_tests {
             "no-store"
         );
         assert_person_token(&fixture, &json, &grant, long);
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -2788,6 +2837,7 @@ mod person_token_tests {
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{json}");
         assert_eq!(json["error"], "unsupported");
         assert!(json.get("person_token").is_none());
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -2813,6 +2863,7 @@ mod person_token_tests {
             json["person_token_endpoint"],
             format!("{ISSUER}{PERSON_TOKEN_PATH}")
         );
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -3010,6 +3061,7 @@ mod person_token_tests {
             jsonwebtoken::decode::<serde_json::Value>(token, &decoding, &wrong_audience).is_err(),
             "wrong audience must not validate"
         );
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -3037,5 +3089,6 @@ mod person_token_tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+        fixture.close().await;
     }
 }

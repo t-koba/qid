@@ -1170,41 +1170,67 @@ pub async fn run_radius_server_with_socket_and_cache_config(
     shared_secret: Vec<u8>,
     authorizer: RadiusAccessAuthorizer,
     cache_config: RadiusUdpDuplicateCacheConfig,
-    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> QidResult<()> {
-    let socket = Arc::new(socket);
     let cache = Arc::new(RadiusUdpDuplicateCache::new(cache_config)?);
-    let mut buffer = vec![0; DATAGRAM_BUFFER_LEN];
-    loop {
-        tokio::select! {
-            biased;
-            _ = &mut shutdown => return Ok(()),
-            received = socket.recv_from(&mut buffer) => {
-                let (size, peer) = match received {
-                    Ok((size, peer)) if size < buffer.len() => (size, peer),
-                    _ => continue,
-                };
-                let packet = buffer[..size].to_vec();
-                let secret = shared_secret.clone();
-                let socket = socket.clone();
-                let authorizer = authorizer.clone();
-                let cache = cache.clone();
-                tokio::spawn(async move {
-                    let key = DuplicateRequestKey::new(peer, &packet);
-                    if let Ok(response) = cache.get_or_insert_with(key,
+    serve_udp(
+        socket,
+        DATAGRAM_BUFFER_LEN,
+        shutdown,
+        |socket, peer, packet| {
+            let secret = shared_secret.clone();
+            let authorizer = authorizer.clone();
+            let cache = cache.clone();
+            async move {
+                if packet.len() == DATAGRAM_BUFFER_LEN {
+                    return;
+                }
+                let key = DuplicateRequestKey::new(peer, &packet);
+                if let Ok(response) = cache
+                    .get_or_insert_with(
+                        key,
                         handle_radius_access_request_bytes_with_authorizer(
                             &packet,
                             &secret,
                             RadiusAccessRequestContext::Udp(peer),
                             authorizer.as_ref(),
-                        )
-                    ).await {
-                        let _ = socket.send_to(&response, peer).await;
-                    }
-                });
+                        ),
+                    )
+                    .await
+                {
+                    let _ = socket.send_to(&response, peer).await;
+                }
+            }
+        },
+    )
+    .await;
+    Ok(())
+}
+
+async fn serve_udp<Fut>(
+    socket: tokio::net::UdpSocket,
+    buffer_len: usize,
+    mut shutdown: oneshot::Receiver<()>,
+    handle: impl Fn(Arc<tokio::net::UdpSocket>, SocketAddr, Vec<u8>) -> Fut,
+) where
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let socket = Arc::new(socket);
+    let mut buffer = vec![0; buffer_len];
+    let mut handlers = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            _ = handlers.join_next(), if !handlers.is_empty() => {},
+            received = socket.recv_from(&mut buffer) => {
+                if let Ok((size, peer)) = received {
+                    handlers.spawn(handle(socket.clone(), peer, buffer[..size].to_vec()));
+                }
             }
         }
     }
+    while handlers.join_next().await.is_some() {}
 }
 
 /// Start a RADIUS accounting UDP server.  Accepts Accounting-Request
@@ -1228,30 +1254,23 @@ pub async fn run_radius_accounting_server_with_socket(
     socket: tokio::net::UdpSocket,
     shared_secret: Vec<u8>,
     sink: Arc<dyn AccountingLineSink>,
-    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> QidResult<()> {
-    let socket = Arc::new(socket);
-    let mut buffer = vec![0u8; RADIUS_MAX_PACKET_LEN];
-    loop {
-        tokio::select! {
-            biased;
-            _ = &mut shutdown => return Ok(()),
-            received = socket.recv_from(&mut buffer) => {
-                let (size, peer) = match received {
-                    Ok(received) => received,
-                    Err(_) => continue,
-                };
-                let packet = buffer[..size].to_vec();
-                let secret = shared_secret.clone();
-                let socket = socket.clone();
-                let sink = sink.clone();
-                tokio::spawn(async move {
-                    let _ =
-                        handle_radius_accounting_request(&socket, peer, packet, &secret, sink).await;
-                });
+    serve_udp(
+        socket,
+        RADIUS_MAX_PACKET_LEN,
+        shutdown,
+        |socket, peer, packet| {
+            let secret = shared_secret.clone();
+            let sink = sink.clone();
+            async move {
+                let _ =
+                    handle_radius_accounting_request(&socket, peer, packet, &secret, sink).await;
             }
-        }
-    }
+        },
+    )
+    .await;
+    Ok(())
 }
 
 /// Start the opt-in RADIUS CoA / Disconnect UDP listener (RFC 5176).
@@ -1273,28 +1292,21 @@ pub async fn run_radius_coa_server(
 pub async fn run_radius_coa_server_with_socket(
     socket: tokio::net::UdpSocket,
     shared_secret: Vec<u8>,
-    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> QidResult<()> {
-    let socket = Arc::new(socket);
-    let mut buffer = vec![0u8; RADIUS_MAX_PACKET_LEN];
-    loop {
-        tokio::select! {
-            biased;
-            _ = &mut shutdown => return Ok(()),
-            received = socket.recv_from(&mut buffer) => {
-                let (size, peer) = match received {
-                    Ok(received) => received,
-                    Err(_) => continue,
-                };
-                let packet = buffer[..size].to_vec();
-                let secret = shared_secret.clone();
-                let socket = socket.clone();
-                tokio::spawn(async move {
-                    let _ = handle_radius_coa_request(&socket, peer, packet, &secret).await;
-                });
+    serve_udp(
+        socket,
+        RADIUS_MAX_PACKET_LEN,
+        shutdown,
+        |socket, peer, packet| {
+            let secret = shared_secret.clone();
+            async move {
+                let _ = handle_radius_coa_request(&socket, peer, packet, &secret).await;
             }
-        }
-    }
+        },
+    )
+    .await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2087,6 +2099,97 @@ mod tests {
             );
             let mut response_buffer = [0u8; RADIUS_MAX_PACKET_LEN];
             assert!(peer.try_recv(&mut response_buffer).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_shutdown_drains_authorization_and_accounting() {
+        use tokio::{net::UdpSocket, sync::Notify};
+
+        #[derive(Default)]
+        struct Gate {
+            entered: Notify,
+            release: Notify,
+        }
+        impl AccountingLineSink for Gate {
+            fn record(
+                &self,
+                _: String,
+            ) -> Pin<Box<dyn Future<Output = QidResult<()>> + Send + '_>> {
+                Box::pin(async {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                    Ok(())
+                })
+            }
+        }
+
+        for (request, expected) in [
+            (
+                signed_access_request(None).unwrap(),
+                RadiusCode::AccessReject,
+            ),
+            (
+                signed_accounting_request(7, vec![]).unwrap(),
+                RadiusCode::AccountingResponse,
+            ),
+        ] {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            client.connect(socket.local_addr().unwrap()).await.unwrap();
+            let gate = Arc::new(Gate::default());
+            let handler = gate.clone();
+            let (stop, shutdown) = oneshot::channel();
+            let listener = async move {
+                if expected == RadiusCode::AccountingResponse {
+                    run_radius_accounting_server_with_socket(
+                        socket,
+                        TEST_SECRET.to_vec(),
+                        handler,
+                        shutdown,
+                    )
+                    .await
+                } else {
+                    let authorize: RadiusAccessAuthorizer = Arc::new(move |_, _, _| {
+                        let gate = handler.clone();
+                        Box::pin(async move {
+                            gate.entered.notify_one();
+                            gate.release.notified().await;
+                            unconfigured_access_decision().await
+                        })
+                    });
+                    run_radius_server_with_socket(socket, TEST_SECRET.to_vec(), authorize, shutdown)
+                        .await
+                }
+            };
+            tokio::pin!(listener);
+            client.send(&request).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::select! {
+                    _ = &mut listener => panic!("listener exited early"),
+                    _ = gate.entered.notified() => {}
+                }
+                stop.send(()).unwrap();
+                // Poll shutdown before releasing the handler, without a timing race.
+                tokio::select! {
+                    biased;
+                    _ = &mut listener => panic!("listener detached its handler"),
+                    _ = std::future::ready(()) => {}
+                }
+                gate.release.notify_one();
+                listener.await.unwrap();
+                let mut response = [0; RADIUS_MAX_PACKET_LEN];
+                let n = client.recv(&mut response).await.unwrap();
+                assert_eq!(
+                    parse_radius_packet_with_wire(&response[..n])
+                        .unwrap()
+                        .0
+                        .code,
+                    expected
+                );
+            })
+            .await
+            .unwrap();
         }
     }
 

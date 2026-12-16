@@ -331,7 +331,7 @@ impl RadiusEapTls {
         mut radsec: Option<mpsc::Receiver<RadSecEapRequest>>,
         mut shutdown: oneshot::Receiver<()>,
     ) {
-        let socket = if let Some((socket, secret)) = udp {
+        let mut socket = if let Some((socket, secret)) = udp {
             match RadiusUdpDuplicateCache::new(self.udp_cache_config) {
                 Ok(cache) => Some((Arc::new(socket), Arc::new(cache), Arc::<[u8]>::from(secret))),
                 Err(error) => {
@@ -350,11 +350,21 @@ impl RadiusEapTls {
                 0
             }
         ];
+        let mut handlers = tokio::task::JoinSet::new();
+        let mut draining = false;
         loop {
             let expiry = self.coordinator.next_expiry();
             let incoming = tokio::select! {
                 biased;
-                _ = &mut shutdown => return,
+                _ = &mut shutdown, if !draining => {
+                    // RadSec owns all senders. Keep serving admitted requests
+                    // until its connections drain and the channel closes.
+                    if radsec.is_none() { break; }
+                    draining = true;
+                    socket = None;
+                    continue;
+                }
+                _ = handlers.join_next(), if !handlers.is_empty() => continue,
                 _ = async { match expiry {
                     Some(deadline) => sleep_until(deadline).await,
                     None => pending().await,
@@ -382,18 +392,21 @@ impl RadiusEapTls {
             let (socket, cache, secret, size, peer) = match incoming {
                 Incoming::RadSec(Some(request)) => {
                     if !request.reply.is_closed() {
-                        let response = tokio::select! {
-                            biased;
-                            _ = &mut shutdown => return,
-                            response = self.handle_eap(&request.bytes, request.legacy_secret.as_deref(), request.context, &repo) => response,
-                        };
+                        let response = self
+                            .handle_eap(
+                                &request.bytes,
+                                request.legacy_secret.as_deref(),
+                                request.context,
+                                &repo,
+                            )
+                            .await;
                         let _ = request.reply.send(response.map(Zeroizing::new));
                     }
                     continue;
                 }
                 Incoming::RadSec(None) => {
                     if socket.is_none() {
-                        return;
+                        break;
                     }
                     radsec = None;
                     continue;
@@ -407,7 +420,7 @@ impl RadiusEapTls {
             let key = DuplicateRequestKey::new(peer, bytes);
             if let Some(response) = cache.get(&key) {
                 let socket = Arc::clone(socket);
-                tokio::spawn(async move {
+                handlers.spawn(async move {
                     let _ = socket.send_to(&response, peer).await;
                 });
                 continue;
@@ -419,11 +432,7 @@ impl RadiusEapTls {
             if is_eap {
                 // Coordinator state is `&mut` and stays serialized here with
                 // the single `next_expiry` timer above.
-                let response = tokio::select! {
-                    biased;
-                    _ = &mut shutdown => return,
-                    response = self.handle_eap(bytes, Some(secret), context, &repo) => response,
-                };
+                let response = self.handle_eap(bytes, Some(secret), context, &repo).await;
                 if let Some(response) = response {
                     let response = cache.insert(key, response);
                     let _ = socket.send_to(&response, peer).await;
@@ -437,7 +446,7 @@ impl RadiusEapTls {
                 let socket = Arc::clone(socket);
                 let non_eap = Arc::clone(&non_eap);
                 let cache = Arc::clone(cache);
-                tokio::spawn(async move {
+                handlers.spawn(async move {
                     if let Ok(response) = cache
                         .get_or_insert_with(
                             key,
@@ -455,6 +464,7 @@ impl RadiusEapTls {
                 });
             }
         }
+        while handlers.join_next().await.is_some() {}
     }
 
     async fn handle_eap(

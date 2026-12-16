@@ -693,13 +693,14 @@ async fn non_eap_requests_do_not_serialize_the_listener() -> anyhow::Result<()> 
     let server = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let server_addr = server.local_addr()?;
     let (stop, shutdown) = oneshot::channel();
-    let listener = tokio::spawn(runtime.serve(
+    let listener = runtime.serve(
         Some((server, SECRET.to_vec())),
         blocking,
         repo,
         None,
         shutdown,
-    ));
+    );
+    tokio::pin!(listener);
 
     let wire_a = request(10, None, &[]);
     let wire_b = request(11, None, &[]);
@@ -712,38 +713,19 @@ async fn non_eap_requests_do_not_serialize_the_listener() -> anyhow::Result<()> 
             let mut response = vec![0; RADIUS_MAX_PACKET_LEN];
 
             // Keep retransmitting while the test deliberately holds the first
-            // authorizer calls. Start the reply deadline only once they are
-            // released; otherwise a slow runner can spend that deadline in
-            // the synchronization phase and create a false missing-reply
-            // failure after concurrency has already been established.
+            // authorizer calls. Once released, receive the response to an
+            // already-admitted request without sending to the closed listener.
             loop {
-                socket.send(&wire).await?;
                 if release.load(Ordering::SeqCst) {
                     break;
                 }
+                socket.send(&wire).await?;
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
-
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                if tokio::time::Instant::now() >= deadline {
-                    anyhow::bail!(
-                        "request {} received no response before the deadline",
-                        wire[1]
-                    );
-                }
-                socket.send(&wire).await?;
-                let retry =
-                    (tokio::time::Instant::now() + Duration::from_millis(250)).min(deadline);
-                match tokio::time::timeout_at(retry, socket.recv(&mut response)).await {
-                    Ok(Ok(n)) => {
-                        response.truncate(n);
-                        return anyhow::Ok((wire, response));
-                    }
-                    Ok(Err(error)) => return Err(error.into()),
-                    Err(_) => continue,
-                }
-            }
+            let n =
+                tokio::time::timeout(Duration::from_secs(5), socket.recv(&mut response)).await??;
+            response.truncate(n);
+            anyhow::Ok((wire, response))
         }
     };
     let handle_a = tokio::spawn(exchange_once(wire_a));
@@ -754,13 +736,23 @@ async fn non_eap_requests_do_not_serialize_the_listener() -> anyhow::Result<()> 
     // second identifier reaches the authorizer.
     let overlap = tokio::time::timeout(Duration::from_secs(10), async {
         while entered.lock().expect("concurrency test request set").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::select! {
+                biased;
+                _ = &mut listener => panic!("RADIUS listener exited before shutdown"),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
         }
     })
     .await;
-    // Release the blocking authorizer even when the overlap assertion times out.
+    stop.send(()).ok();
+    // Poll the listener through shutdown before releasing its in-flight handlers.
+    // The server must enter its drain phase rather than return and abort them.
+    let draining = tokio::select! {
+        biased;
+        _ = &mut listener => false,
+        _ = std::future::ready(()) => true,
+    };
     release.store(true, Ordering::SeqCst);
-    overlap.context("non-EAP requests were serialized behind the listener loop")?;
 
     for handle in [handle_a, handle_b] {
         let (wire, response) = handle.await??;
@@ -774,7 +766,11 @@ async fn non_eap_requests_do_not_serialize_the_listener() -> anyhow::Result<()> 
         );
     }
 
-    stop.send(()).ok();
-    listener.await?;
+    listener.await;
+    ensure!(
+        draining,
+        "listener returned before in-flight handlers completed"
+    );
+    overlap.context("non-EAP requests were serialized behind the listener loop")?;
     Ok(())
 }

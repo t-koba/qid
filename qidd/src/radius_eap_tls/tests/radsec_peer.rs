@@ -126,9 +126,7 @@ async fn independent_radsec_peer() -> anyhow::Result<()> {
         "expected post-handshake leaf-pin refusal, got:\n{log}"
     );
     println!("unpinned outer leaf: qidd refused the leaf after mutual TLS, before RADIUS");
-    for listener in listeners {
-        let _ = listener.send(());
-    }
+    crate::stop_network_aaa_listeners(listeners).await;
     Ok(())
 }
 

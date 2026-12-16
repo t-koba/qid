@@ -56,9 +56,7 @@ async fn independent_pyrad2_radius_v11_peer() -> anyhow::Result<()> {
             .output(),
     )
     .await;
-    for listener in listeners {
-        listener.send(()).ok();
-    }
+    crate::stop_network_aaa_listeners(listeners).await;
     let output = run
         .context("pyrad2 RADIUS/1.1 peer exceeded its deadline")?
         .context("start the pyrad2 peer")?;

@@ -174,9 +174,7 @@ async fn independent_radius_v11_peer() -> anyhow::Result<()> {
     println!(
         "radius/1.1 peer: pinned FreeRADIUS 3.2.11 cold-start mismatch isolated; established connection mapped Accept with matching keys, unmapped Reject, bounded no-ALPN and TLS 1.2 failures"
     );
-    for listener in listeners {
-        let _ = listener.send(());
-    }
+    crate::stop_network_aaa_listeners(listeners).await;
     Ok(())
 }
 

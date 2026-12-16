@@ -85,9 +85,7 @@ async fn independent_ocsp_peer() -> anyhow::Result<()> {
         .context("production RADIUS listener startup")?;
     peer.run_at("valid qidd staple", bind, true).await?;
     peer.run_with_lost_accept(bind).await?;
-    for listener in listeners {
-        let _ = listener.send(());
-    }
+    crate::stop_network_aaa_listeners(listeners).await;
 
     let realm = &config.realms[0];
     // Keep the peer configuration and fixture server fixed across this matrix.

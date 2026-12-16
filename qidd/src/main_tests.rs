@@ -2419,13 +2419,11 @@ async fn network_aaa_listener_shutdown_releases_udp_bind() {
     let config = network_aaa_config(bind.clone());
     let (_state_dir, repo) = test_repo("network-aaa-shutdown").await;
 
-    let senders = start_network_aaa_listeners(&config, repo)
+    let handles = start_network_aaa_listeners(&config, repo)
         .await
         .expect("network-aaa listener should start");
-    assert_eq!(senders.len(), 1);
-    for sender in senders {
-        let _ = sender.send(());
-    }
+    assert_eq!(handles.len(), 1);
+    stop_network_aaa_listeners(handles).await;
 
     let mut released = false;
     for _ in 0..20 {
@@ -2436,6 +2434,37 @@ async fn network_aaa_listener_shutdown_releases_udp_bind() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     assert!(released, "network-aaa shutdown did not release {bind}");
+}
+
+#[tokio::test]
+async fn network_aaa_shutdown_helper_awaits_listener_tasks() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (_state_dir, repo) = test_repo("network-aaa-shutdown-awaits").await;
+    let finished = Arc::new(AtomicBool::new(false));
+    let flag = finished.clone();
+    let (shutdown, receiver) = oneshot::channel();
+    let task_repo = repo.clone();
+    let task = tokio::spawn(async move {
+        let _ = receiver.await;
+        drop(task_repo);
+        flag.store(true, Ordering::SeqCst);
+    });
+    stop_network_aaa_listeners(vec![NetworkAaaListenerHandle { shutdown, task }]).await;
+    assert!(
+        finished.load(Ordering::SeqCst),
+        "shutdown helper must await the listener task"
+    );
+    assert_eq!(
+        Arc::strong_count(&repo),
+        1,
+        "listener task must release its repository clone before close"
+    );
+    let repo = match Arc::try_unwrap(repo) {
+        Ok(repo) => repo,
+        Err(_) => panic!("repository must be uniquely owned after shutdown"),
+    };
+    repo.close().await.expect("repository should close");
 }
 
 #[tokio::test]

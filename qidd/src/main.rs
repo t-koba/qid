@@ -385,9 +385,17 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
         shared_state = shared_state.with_notification_transport(transport);
     }
     let state: AppState = Arc::new(shared_state);
+    let addr: std::net::SocketAddr =
+        state
+            .plan
+            .listen
+            .parse()
+            .map_err(|e| qid_core::error::QidError::Config {
+                message: format!("invalid listen address {}: {e}", state.plan.listen),
+            })?;
 
     let signal = shutdown_signal().context("failed to install shutdown signal handler")?;
-    let network_aaa_shutdown = start_network_aaa_listeners(&config, repo.clone())
+    let network_aaa_listeners = start_network_aaa_listeners(&config, repo.clone())
         .await
         .context("failed to start network-aaa listeners")?;
 
@@ -454,34 +462,41 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
 
     let app = with_http_middleware(app, &config, state.clone());
 
-    let addr: std::net::SocketAddr =
-        state
-            .plan
-            .listen
-            .parse()
-            .map_err(|e| qid_core::error::QidError::Config {
-                message: format!("invalid listen address {}: {e}", state.plan.listen),
-            })?;
-    let listener = tokio::net::TcpListener::bind(&addr).await.map_err(|e| {
-        qid_core::error::QidError::Internal {
-            message: format!("failed to bind to {addr}: {e}"),
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            stop_network_aaa_listeners(network_aaa_listeners).await;
+            return Err(qid_core::error::QidError::Internal {
+                message: format!("failed to bind to {addr}: {e}"),
+            }
+            .into());
         }
-    })?;
+    };
 
-    let quic_listener = start_quic_listener(&config)
-        .await
-        .context("failed to start QUIC listener")?;
+    let quic_listener = match start_quic_listener(&config).await {
+        Ok(quic_listener) => quic_listener,
+        Err(error) => {
+            stop_network_aaa_listeners(network_aaa_listeners).await;
+            return Err(error.context("failed to start QUIC listener"));
+        }
+    };
 
+    let mut network_aaa_shutdown_senders = Vec::with_capacity(network_aaa_listeners.len());
+    let mut network_aaa_listener_tasks = Vec::with_capacity(network_aaa_listeners.len());
+    for handle in network_aaa_listeners {
+        network_aaa_shutdown_senders.push(handle.shutdown);
+        network_aaa_listener_tasks.push(handle.task);
+    }
     let shutdown = async move {
         signal.await;
-        for sender in network_aaa_shutdown {
+        for sender in network_aaa_shutdown_senders {
             let _ = sender.send(());
         }
         stop_quic_listener(quic_listener).await;
     };
 
-    if let Some(tls) = &config.server.tls {
-        tls::serve_https(tls, listener, app, shutdown).await?;
+    let serve_result: anyhow::Result<()> = if let Some(tls) = &config.server.tls {
+        tls::serve_https(tls, listener, app, shutdown).await
     } else {
         info!(tls = false, "listening without TLS");
         axum::serve(listener, app)
@@ -492,12 +507,22 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
             .await
             .map_err(|e| qid_core::error::QidError::Internal {
                 message: format!("server error: {e}"),
-            })?;
-    }
+            })
+            .map_err(anyhow::Error::from)
+    };
 
-    repo.flush()
+    // The shutdown future signals network-AAA listeners. Join their tasks even
+    // if serving returned with an error, so their repository clones are gone
+    // before storage is closed. Release AppState, require unique ownership, and
+    // let the selected backend flush or close itself.
+    join_network_aaa_listener_tasks(network_aaa_listener_tasks).await;
+    drop(state);
+    let repo = Arc::try_unwrap(repo)
+        .map_err(|_| anyhow::anyhow!("repository references still held during shutdown"))?;
+    repo.close()
         .await
-        .context("failed to flush storage during shutdown")?;
+        .context("failed to close storage during shutdown")?;
+    serve_result?;
 
     Ok(())
 }
@@ -641,15 +666,57 @@ async fn stop_quic_listener(handle: Option<QuicListenerShutdown>) {
     }
 }
 
+/// One network-AAA listener: its shutdown signal plus the task serving it.
+///
+/// The task holds its own repository clone and exits when the shutdown
+/// signal fires (or the sender is dropped); awaiting the task releases that
+/// clone, so all handles must be awaited before the repository is closed.
+#[derive(Debug)]
+struct NetworkAaaListenerHandle {
+    shutdown: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// Signal every listener, then await every task. Tasks are awaited in order;
+/// each one releases its repository clone on exit.
+async fn stop_network_aaa_listeners(handles: Vec<NetworkAaaListenerHandle>) {
+    let mut tasks = Vec::with_capacity(handles.len());
+    for handle in handles {
+        let _ = handle.shutdown.send(());
+        tasks.push(handle.task);
+    }
+    join_network_aaa_listener_tasks(tasks).await;
+}
+
+async fn join_network_aaa_listener_tasks(tasks: Vec<tokio::task::JoinHandle<()>>) {
+    for task in tasks {
+        if let Err(error) = task.await {
+            warn!(%error, "network-AAA listener task failed during shutdown");
+        }
+    }
+}
+
 async fn start_network_aaa_listeners(
     config: &QidConfig,
     repo: Arc<AnyRepository>,
-) -> anyhow::Result<Vec<oneshot::Sender<()>>> {
+) -> anyhow::Result<Vec<NetworkAaaListenerHandle>> {
     if !matches!(config.profile, DeploymentProfile::NetworkAaa) {
         return Ok(Vec::new());
     }
 
-    let mut shutdown_senders = Vec::new();
+    let mut handles = Vec::new();
+    if let Err(error) = start_network_aaa_listeners_inner(config, repo, &mut handles).await {
+        stop_network_aaa_listeners(handles).await;
+        return Err(error);
+    }
+    Ok(handles)
+}
+
+async fn start_network_aaa_listeners_inner(
+    config: &QidConfig,
+    repo: Arc<AnyRepository>,
+    handles: &mut Vec<NetworkAaaListenerHandle>,
+) -> anyhow::Result<()> {
     for realm in &config.realms {
         let network_aaa = &realm.protocols.network_aaa;
         let sink: Arc<dyn qid_network::AccountingLineSink> =
@@ -712,12 +779,11 @@ async fn start_network_aaa_listeners(
         };
         if eap_tls.is_some() || auth_socket.is_some() {
             let (auth_tx, auth_rx) = oneshot::channel();
-            shutdown_senders.push(auth_tx);
             let auth_realm = realm.id.clone();
             let auth_repo = repo.clone();
             let auth_authorizer = authorizer.clone();
             let auth_cache_config = network_aaa.radius_udp_duplicate_cache;
-            tokio::spawn(async move {
+            let auth_task = tokio::spawn(async move {
                 if let Some(eap_tls) = eap_tls {
                     eap_tls
                         .serve(
@@ -742,6 +808,10 @@ async fn start_network_aaa_listeners(
                     tracing::error!(realm = %auth_realm, error = %error, "RADIUS authentication listener stopped");
                 }
             });
+            handles.push(NetworkAaaListenerHandle {
+                shutdown: auth_tx,
+                task: auth_task,
+            });
         }
 
         if network_aaa.accounting {
@@ -760,10 +830,9 @@ async fn start_network_aaa_listeners(
                     )
                 })?;
             let (accounting_tx, accounting_rx) = oneshot::channel();
-            shutdown_senders.push(accounting_tx);
             let accounting_realm = realm.id.clone();
             let accounting_sink = sink.clone();
-            tokio::spawn(async move {
+            let accounting_task = tokio::spawn(async move {
                 info!(realm = %accounting_realm, bind = %accounting_bind, "starting RADIUS accounting listener");
                 if let Err(error) = qid_network::server::run_radius_accounting_server_with_socket(
                     accounting_socket,
@@ -775,6 +844,10 @@ async fn start_network_aaa_listeners(
                 {
                     tracing::error!(realm = %accounting_realm, error = %error, "RADIUS accounting listener stopped");
                 }
+            });
+            handles.push(NetworkAaaListenerHandle {
+                shutdown: accounting_tx,
+                task: accounting_task,
             });
         }
 
@@ -796,7 +869,6 @@ async fn start_network_aaa_listeners(
                     )
                 })?;
             let (tx, rx) = oneshot::channel();
-            shutdown_senders.push(tx);
             let tacacs_realm = realm.id.clone();
             let tacacs_repo = repo.clone();
             let tacacs_max_priv_lvl = network_aaa.tacacs_plus_max_priv_lvl;
@@ -806,7 +878,7 @@ async fn start_network_aaa_listeners(
             let tacacs_password_policy =
                 qid_session::auth::PasswordPolicy::from_config(&realm.authentication.password);
             let accounting_sink = sink.clone();
-            tokio::spawn(async move {
+            let tacacs_task = tokio::spawn(async move {
                 info!(realm = %tacacs_realm, bind = %bind, "starting TACACS+ listener");
                 tacacs::serve_tacacs(
                     listener,
@@ -822,6 +894,10 @@ async fn start_network_aaa_listeners(
                 )
                 .await;
             });
+            handles.push(NetworkAaaListenerHandle {
+                shutdown: tx,
+                task: tacacs_task,
+            });
         }
 
         if network_aaa.coa {
@@ -834,9 +910,8 @@ async fn start_network_aaa_listeners(
                     format!("failed to bind RADIUS CoA listener for realm {}", realm.id)
                 })?;
             let (coa_tx, coa_rx) = oneshot::channel();
-            shutdown_senders.push(coa_tx);
             let coa_realm = realm.id.clone();
-            tokio::spawn(async move {
+            let coa_task = tokio::spawn(async move {
                 info!(realm = %coa_realm, bind = %coa_bind, "starting RADIUS CoA listener");
                 if let Err(error) = qid_network::server::run_radius_coa_server_with_socket(
                     coa_socket, coa_secret, coa_rx,
@@ -845,6 +920,10 @@ async fn start_network_aaa_listeners(
                 {
                     tracing::error!(realm = %coa_realm, error = %error, "RADIUS CoA listener stopped");
                 }
+            });
+            handles.push(NetworkAaaListenerHandle {
+                shutdown: coa_tx,
+                task: coa_task,
             });
         }
 
@@ -878,7 +957,6 @@ async fn start_network_aaa_listeners(
             )
             .await?;
             let (tls_tx, tls_rx) = oneshot::channel();
-            shutdown_senders.push(tls_tx);
             let tls_realm = realm.id.clone();
             let limits = network_aaa.radius_tls_connection_limits;
             let tls_config = qid_network::radius_tls::RadiusTlsServerConfig {
@@ -904,7 +982,7 @@ async fn start_network_aaa_listeners(
             let accounting_enabled = network_aaa.accounting;
             let coa_tls_enabled = network_aaa.coa_tls;
             let accounting_sink = sink.clone();
-            tokio::spawn(async move {
+            let tls_task = tokio::spawn(async move {
                 info!(realm = %tls_realm, bind = %tls_bind, "starting RADIUS/TLS listener");
                 if let Err(error) = radius_eap_tls::serve_radsec(
                     tls_config,
@@ -922,10 +1000,14 @@ async fn start_network_aaa_listeners(
                     tracing::error!(realm = %tls_realm, error = %error, "RADIUS/TLS listener stopped");
                 }
             });
+            handles.push(NetworkAaaListenerHandle {
+                shutdown: tls_tx,
+                task: tls_task,
+            });
         }
     }
 
-    Ok(shutdown_senders)
+    Ok(())
 }
 
 async fn build_radius_authorizer(

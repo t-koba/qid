@@ -294,9 +294,7 @@ async fn radsec_v11_access_uses_neither_a_secret_nor_message_authenticator() -> 
         let response = exchange_tls(&mut stream, &wire).await?;
         assert_eq!(verify_v11(&wire, &response)?.code, code);
     }
-    for listener in listeners {
-        listener.send(()).ok();
-    }
+    crate::stop_network_aaa_listeners(listeners).await;
     Ok(())
 }
 
@@ -359,9 +357,7 @@ async fn radsec_v11_eap_tls_uses_explicit_leaf_mapping_and_raw_mppe_keys() -> an
             async |wire| exchange_tls(&mut stream, wire).await,
         )
         .await?;
-        for listener in listeners {
-            listener.send(()).ok();
-        }
+        crate::stop_network_aaa_listeners(listeners).await;
     }
     Ok(())
 }
@@ -408,9 +404,7 @@ async fn radsec_only_listener_authorizes_eap_tls_without_udp_bind() -> anyhow::R
         exchange_tls(&mut stream, wire).await
     })
     .await?;
-    for listener in listeners {
-        let _ = listener.send(());
-    }
+    crate::stop_network_aaa_listeners(listeners).await;
     Ok(())
 }
 

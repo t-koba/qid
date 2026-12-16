@@ -171,6 +171,18 @@ impl AnyRepository {
             AnyRepository::File(r) => r.flush().await,
         }
     }
+
+    /// Consuming close for deterministic shutdown. Closes the SQL pool or
+    /// flushes and drops the file-backed store.
+    pub async fn close(self) -> QidResult<()> {
+        match self {
+            AnyRepository::Sql(r) => {
+                r.close().await;
+                Ok(())
+            }
+            AnyRepository::File(r) => r.flush().await,
+        }
+    }
 }
 
 macro_rules! delegate {

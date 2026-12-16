@@ -69,16 +69,37 @@ mod signing_support {
 
     impl Drop for TestDirectory {
         fn drop(&mut self) {
-            // SQLite's worker can briefly retain handles after the pool drops on Windows.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-            while let Err(error) = fs::remove_dir_all(&self.0) {
-                if !cfg!(windows) || std::time::Instant::now() >= deadline {
-                    if !std::thread::panicking() {
-                        panic!("remove AAuth test directory: {error}");
+            // sqlx workers may hold handles briefly on Windows after pool drop;
+            // cleanup is best-effort housekeeping.
+            if cfg!(windows) {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                loop {
+                    match fs::remove_dir_all(&self.0) {
+                        Ok(()) => break,
+                        Err(error) => {
+                            if !self.0.exists() {
+                                break;
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                if !std::thread::panicking() {
+                                    eprintln!(
+                                        "warning: could not remove AAuth test directory {}: {error}",
+                                        self.0.display()
+                                    );
+                                }
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
                     }
-                    break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+            } else if let Err(error) = fs::remove_dir_all(&self.0)
+                && !std::thread::panicking()
+            {
+                eprintln!(
+                    "warning: could not remove AAuth test directory {}: {error}",
+                    self.0.display()
+                );
             }
         }
     }

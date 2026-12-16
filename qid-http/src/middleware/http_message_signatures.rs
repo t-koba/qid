@@ -372,7 +372,7 @@ pub(super) fn parse_signature_input(input: &str) -> Result<ParsedSignatureInput,
 }
 
 pub(super) fn parse_signature_header(input: &str, expected_label: &str) -> Result<Vec<u8>, String> {
-    // The shared parser validates every member and rejects duplicates; this
+    // The shared parser applies RFC 8941 last-value-wins; this
     // wrapper only selects the entry matching the verified label.
     let members =
         crate::signature_syntax::parse_signature(input).map_err(|error| error.into_message())?;
@@ -453,7 +453,7 @@ pub(super) fn verify_content_digest_header(headers: &HeaderMap, body: &[u8]) -> 
 }
 
 pub(super) fn parse_content_digest_header(input: &str) -> Result<Vec<u8>, String> {
-    // The shared parser validates every member and rejects duplicates; this
+    // The shared parser applies RFC 8941 last-value-wins; this
     // wrapper only selects the `sha-256` entry the ingress profile verifies.
     let members = crate::signature_syntax::parse_content_digest(input)
         .map_err(|error| error.into_message())?;

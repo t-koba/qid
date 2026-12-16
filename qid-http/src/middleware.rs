@@ -1351,26 +1351,19 @@ mod tests {
     }
 
     #[test]
-    fn signature_input_rejects_duplicate_parameters() {
-        let error = parse_signature_input(
+    fn signature_input_applies_last_value_wins_for_parameters() {
+        // RFC 8941 dictionaries and parameters are last-value-wins.
+        let parsed = crate::signature_syntax::parse_signature_input(
             "sig1=(\"@method\");alg=\"hmac-sha256\";created=1700000000;created=1700000001",
         )
-        .err()
-        .expect("duplicate created must fail closed");
-        assert!(
-            error.contains("duplicate Signature-Input parameter 'created'"),
-            "unexpected error: {error}"
-        );
+        .unwrap();
+        assert_eq!(parsed[0].created, Some(1700000001));
 
-        let error = parse_signature_input(
+        let parsed = crate::signature_syntax::parse_signature_input(
             "sig1=(\"@method\");alg=\"hmac-sha256\";keyid=\"one\";keyid=\"two\"",
         )
-        .err()
-        .expect("duplicate keyid must fail closed");
-        assert!(
-            error.contains("duplicate Signature-Input parameter 'keyid'"),
-            "unexpected error: {error}"
-        );
+        .unwrap();
+        assert_eq!(parsed[0].keyid.as_deref(), Some("two"));
     }
 
     #[test]
@@ -1382,40 +1375,47 @@ mod tests {
 
     #[test]
     fn dictionary_parsers_reject_bare_selected_members() {
-        // A Structured Fields bare member is Boolean true. Parameters may
-        // follow it, but its key is still the selected key and must be counted.
-        for header in [
-            "sig1,sig1=:aGk=:",
-            "sig1=:aGk=:,sig1",
-            "sig1;a=1",
-            "sig1;a=1,sig1=:aGk=:",
-            "sig1=:aGk=:,sig1;a=1",
-        ] {
+        // A Structured Fields bare member is Boolean true. It fails only when
+        // the selected (last, per RFC 8941 last-value-wins) member is bare.
+        for header in ["sig1=:aGk=:,sig1", "sig1;a=1", "sig1=:aGk=:,sig1;a=1"] {
             let Err(error) = parse_signature_header(header, "sig1") else {
                 panic!("bare selected Signature member must fail closed: {header}");
             };
             assert!(
-                error.contains("invalid Signature label 'sig1' member")
-                    || error.contains("duplicate Signature label 'sig1'"),
+                error.contains("invalid Signature label 'sig1' member"),
                 "unexpected error for {header}: {error}"
             );
         }
         for header in [
-            "sha-256,sha-256=:aGk=:",
             "sha-256=:aGk=:,sha-256",
             "sha-256;a=1",
-            "sha-256;a=1,sha-256=:aGk=:",
             "sha-256=:aGk=:,sha-256;a=1",
         ] {
             let Err(error) = parse_content_digest_header(header) else {
                 panic!("bare selected content-digest member must fail closed: {header}");
             };
             assert!(
-                error.contains("invalid content-digest sha-256 member")
-                    || error.contains("duplicate content-digest sha-256 member"),
+                error.contains("invalid content-digest sha-256 member"),
                 "unexpected error for {header}: {error}"
             );
         }
+        // Last-value-wins: a trailing byte sequence selects successfully.
+        assert_eq!(
+            parse_signature_header("sig1,sig1=:aGk=:", "sig1").unwrap(),
+            b"hi"
+        );
+        assert_eq!(
+            parse_signature_header("sig1;a=1,sig1=:aGk=:", "sig1").unwrap(),
+            b"hi"
+        );
+        assert_eq!(
+            parse_content_digest_header("sha-256,sha-256=:aGk=:").unwrap(),
+            b"hi"
+        );
+        assert_eq!(
+            parse_content_digest_header("sha-256;a=1,sha-256=:aGk=:").unwrap(),
+            b"hi"
+        );
     }
 
     #[test]
@@ -1431,24 +1431,20 @@ mod tests {
     }
 
     #[test]
-    fn signature_header_rejects_duplicate_dictionary_label() {
-        let Err(error) = parse_signature_header("sig1=:aGk=:,sig1=:aGk=:", "sig1") else {
-            panic!("duplicate label must fail closed");
-        };
-        assert!(
-            error.contains("duplicate Signature label 'sig1'"),
-            "unexpected error: {error}"
+    fn signature_header_applies_last_value_wins_for_duplicate_label() {
+        // RFC 8941 duplicate dictionary keys are last-value-wins.
+        assert_eq!(
+            parse_signature_header("sig1=:aGk=:,sig1=:aWI=:", "sig1").unwrap(),
+            b"ib"
         );
     }
 
     #[test]
-    fn content_digest_rejects_duplicate_sha256_member() {
-        let Err(error) = parse_content_digest_header("sha-256=:aGk=:,sha-256=:aGk=:") else {
-            panic!("duplicate digest member must fail closed");
-        };
-        assert!(
-            error.contains("duplicate content-digest sha-256 member"),
-            "unexpected error: {error}"
+    fn content_digest_applies_last_value_wins_for_duplicate_member() {
+        // RFC 8941 duplicate dictionary keys are last-value-wins.
+        assert_eq!(
+            parse_content_digest_header("sha-256=:aGk=:,sha-256=:aWI=:").unwrap(),
+            b"ib"
         );
     }
 

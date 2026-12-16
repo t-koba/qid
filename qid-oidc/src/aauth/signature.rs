@@ -345,7 +345,7 @@ fn key_algorithm(
 /// `invalid_request`; a well-formed but non-matching signature fails later as
 /// `invalid_signature`.
 fn parse_signature(value: &str, label: &str) -> Result<Vec<u8>, AauthVerifyError> {
-    // The shared parser validates the dictionary and rejects duplicates; the
+    // The shared parser applies RFC 8941 last-value-wins; the
     // minimal profile additionally requires exactly one entry naming the
     // `Signature-Input` label, without parameters.
     let members = qid_http::signature_syntax::parse_signature(value)
@@ -497,8 +497,7 @@ pub(super) fn verify_content_digest(presented: &str, body: &[u8]) -> Result<(), 
             qid_http::signature_syntax::SyntaxErrorKind::Encoding => {
                 AauthVerifyError::InvalidSignature
             }
-            qid_http::signature_syntax::SyntaxErrorKind::Malformed
-            | qid_http::signature_syntax::SyntaxErrorKind::Duplicate => {
+            qid_http::signature_syntax::SyntaxErrorKind::Malformed => {
                 AauthVerifyError::InvalidRequest
             }
         })?;

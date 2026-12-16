@@ -1,4 +1,5 @@
 use super::*;
+use std::time::{Duration, Instant};
 
 /// Client-certificate revocation policy for EAP-TLS.
 #[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]

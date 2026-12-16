@@ -2020,14 +2020,49 @@ async fn scim_set_delivery_does_not_follow_redirect() {
     let callback_url = format!("http://{}/events", listener.local_addr().unwrap());
     let redirect_task =
         tokio::spawn(async move { axum::serve(listener, redirect_app).await.unwrap() });
+
+    let healthy_requests = Arc::new(AtomicUsize::new(0));
+    let healthy_capture = healthy_requests.clone();
+    let healthy_received = Arc::new(Notify::new());
+    let healthy_signal = healthy_received.clone();
+    let healthy_app = Router::new().route(
+        "/events",
+        axum::routing::post(move |body: String| async move {
+            assert!(
+                !body.is_empty(),
+                "healthy receiver must get the signed SET body"
+            );
+            healthy_capture.fetch_add(1, Ordering::SeqCst);
+            healthy_signal.notify_one();
+            StatusCode::ACCEPTED
+        }),
+    );
+    let healthy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let healthy_callback_url = format!("http://{}/events", healthy_listener.local_addr().unwrap());
+    let healthy_task =
+        tokio::spawn(async move { axum::serve(healthy_listener, healthy_app).await.unwrap() });
     let (_app, state) = setup().await;
     // Insert directly so this local HTTP receiver bypasses callback URL validation.
+    // IDs sort ascending in storage: the failing redirect stays first so the
+    // healthy subscription proves per-subscription isolation.
     state
         .repo
         .upsert_scim_event_subscription(&qid_storage::ScimEventSubscriptionRecord {
             id: "redirect-subscription".to_string(),
             realm_id: "test".to_string(),
             callback_url,
+            event_types: vec!["urn:ietf:params:scim:event:create".to_string()],
+            enabled: true,
+            created_at: util::now_seconds(),
+        })
+        .await
+        .unwrap();
+    state
+        .repo
+        .upsert_scim_event_subscription(&qid_storage::ScimEventSubscriptionRecord {
+            id: "zzz-healthy-subscription".to_string(),
+            realm_id: "test".to_string(),
+            callback_url: healthy_callback_url,
             event_types: vec!["urn:ietf:params:scim:event:create".to_string()],
             enabled: true,
             created_at: util::now_seconds(),
@@ -2046,12 +2081,17 @@ async fn scim_set_delivery_does_not_follow_redirect() {
     tokio::time::timeout(Duration::from_secs(5), receiver_received.notified())
         .await
         .expect("SCIM SET publisher must POST to the redirect receiver");
+    tokio::time::timeout(Duration::from_secs(5), healthy_received.notified())
+        .await
+        .expect("SCIM SET publisher must still deliver to the healthy subscription");
     // Delivery runs in a bus-spawned task. Observe the target with a bounded
     // notification wait, not a sleep that could race the initial POST.
     let _ = tokio::time::timeout(Duration::from_secs(1), target_received.notified()).await;
     redirect_task.abort();
     target_task.abort();
+    healthy_task.abort();
     assert_eq!(receiver_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(healthy_requests.load(Ordering::SeqCst), 1);
     assert_eq!(target_requests.load(Ordering::SeqCst), 0);
 }
 

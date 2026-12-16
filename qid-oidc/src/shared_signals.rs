@@ -157,11 +157,13 @@ async fn publish_scim_set_event<R: Repository>(
         {
             continue;
         }
-        send_set(&state, &client, &subscription.callback_url, SetClaims {
+        if let Err(error) = send_set(&state, &client, &subscription.callback_url, SetClaims {
             issuer: &realm.issuer, subject: "qid-scim", audience: &subscription.callback_url,
-            stream_id: subscription.id, sub_id: None,
+            stream_id: subscription.id.clone(), sub_id: None,
             events: serde_json::json!({event_type: {"realm_id": realm_id, "event": event.payload}}),
-        }).await?;
+        }).await {
+            tracing::warn!(subscription_id = %subscription.id, "SCIM SET failed: {}", error.message());
+        }
     }
     Ok(())
 }

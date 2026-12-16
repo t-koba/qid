@@ -48,9 +48,10 @@ use qid_network::{
 use qid_session::auth::{Authenticator, PasswordPolicy};
 use qid_storage::AnyRepository;
 use qid_storage::prelude::*;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
+use tokio::task::JoinSet;
 
 const REPLY_VERSION: u8 = 0xc1;
 
@@ -63,7 +64,8 @@ enum Pending {
 ///
 /// Mirrors the `serve_radsec` accept style: a single accept loop that spawns
 /// one task per TCP connection. Each connection serves sequential packets
-/// with per-connection authentication state only.
+/// with per-connection authentication state only. On shutdown, socket waits
+/// are interrupted while in-flight request processing drains before return.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_tacacs(
     listener: TcpListener,
@@ -81,10 +83,32 @@ pub async fn serve_tacacs(
     // Per-listener realm budget, separate from the HTTP session limiter.
     // Persistent per-account lockout is still shared through the user record.
     let failure_budget = Arc::new(FailureBudget::new());
+    let (connections_shutdown, connection_shutdown) = watch::channel(false);
+    let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             biased;
-            _ = &mut shutdown => return,
+            _ = &mut shutdown => {
+                // Stop accepting and wake idle network reads without cancelling
+                // repository work in progress. Join every connection first.
+                drop(listener);
+                let _ = connections_shutdown.send(true);
+                while let Some(result) = connections.join_next().await {
+                    if let Err(error) = result
+                        && !error.is_cancelled()
+                    {
+                        tracing::warn!("TACACS+ connection task failed during shutdown");
+                    }
+                }
+                return;
+            }
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(error) = result
+                    && !error.is_cancelled()
+                {
+                    tracing::warn!("TACACS+ connection task failed");
+                }
+            }
             accepted = listener.accept() => {
                 let Ok((socket, _peer)) = accepted else {
                     continue;
@@ -95,7 +119,8 @@ pub async fn serve_tacacs(
                 let password_contexts = password_contexts.clone();
                 let failure_budget = Arc::clone(&failure_budget);
                 let accounting_sink = Arc::clone(&accounting_sink);
-                tokio::spawn(async move {
+                let connection_shutdown = connection_shutdown.clone();
+                connections.spawn(async move {
                     handle_connection(
                         socket,
                         &secret,
@@ -107,11 +132,51 @@ pub async fn serve_tacacs(
                         password_policy,
                         &failure_budget,
                         accounting_sink,
+                        connection_shutdown,
                     )
                     .await;
                 });
             }
         }
+    }
+}
+
+async fn read_exact_or_shutdown<R>(
+    reader: &mut R,
+    buffer: &mut [u8],
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool
+where
+    R: AsyncRead + Unpin,
+{
+    if *shutdown.borrow() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        _ = shutdown.changed() => false,
+        result = reader.read_exact(buffer) => result.is_ok(),
+    }
+}
+
+async fn write_response_or_shutdown<W>(
+    writer: &mut W,
+    response: &[u8],
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool
+where
+    W: AsyncWrite + Unpin,
+{
+    if *shutdown.borrow() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        _ = shutdown.changed() => false,
+        result = async {
+            writer.write_all(response).await?;
+            writer.flush().await
+        } => result.is_ok(),
     }
 }
 
@@ -127,6 +192,7 @@ async fn handle_connection(
     password_policy: PasswordPolicy,
     failure_budget: &Arc<FailureBudget>,
     accounting_sink: Arc<dyn AccountingLineSink>,
+    mut shutdown: watch::Receiver<bool>,
 ) {
     let (mut reader, mut writer) = socket.into_split();
     let mut pending: HashMap<u32, Pending> = HashMap::new();
@@ -148,17 +214,17 @@ async fn handle_connection(
 
     loop {
         let mut header_bytes = [0u8; 12];
-        if single_connect {
-            match tokio::time::timeout(
+        let header_read = if single_connect {
+            tokio::time::timeout(
                 single_connect_idle_timeout,
-                reader.read_exact(&mut header_bytes),
+                read_exact_or_shutdown(&mut reader, &mut header_bytes, &mut shutdown),
             )
             .await
-            {
-                Ok(Ok(_)) => {}
-                _ => return,
-            }
-        } else if reader.read_exact(&mut header_bytes).await.is_err() {
+            .unwrap_or(false)
+        } else {
+            read_exact_or_shutdown(&mut reader, &mut header_bytes, &mut shutdown).await
+        };
+        if !header_read {
             return;
         }
         let request_header = match decode_request_header(&header_bytes) {
@@ -184,7 +250,8 @@ async fn handle_connection(
         }
         let body_len = request_header.length as usize;
         let mut encrypted = vec![0u8; body_len];
-        if body_len > 0 && reader.read_exact(&mut encrypted).await.is_err() {
+        if body_len > 0 && !read_exact_or_shutdown(&mut reader, &mut encrypted, &mut shutdown).await
+        {
             return;
         }
         // Validate the framing with the codec once the full packet is present.
@@ -262,7 +329,7 @@ async fn handle_connection(
                 let Some(wire) = reply_for(wire_body) else {
                     return;
                 };
-                if writer.write_all(&wire).await.is_err() || writer.flush().await.is_err() {
+                if !write_response_or_shutdown(&mut writer, &wire, &mut shutdown).await {
                     return;
                 }
                 first_reply = false;
@@ -295,7 +362,7 @@ async fn handle_connection(
                 let Some(wire) = reply_for(clear_body) else {
                     return;
                 };
-                if writer.write_all(&wire).await.is_err() || writer.flush().await.is_err() {
+                if !write_response_or_shutdown(&mut writer, &wire, &mut shutdown).await {
                     return;
                 }
                 first_reply = false;
@@ -339,7 +406,7 @@ async fn handle_connection(
                 let Some(wire) = reply_for(clear_body) else {
                     return;
                 };
-                if writer.write_all(&wire).await.is_err() || writer.flush().await.is_err() {
+                if !write_response_or_shutdown(&mut writer, &wire, &mut shutdown).await {
                     return;
                 }
                 first_reply = false;
@@ -724,6 +791,35 @@ mod tests {
         PasswordPolicy::from_config(&qid_core::config::PasswordConfig::default())
     }
 
+    struct BlockingPasswordCredentials {
+        started: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+        release: Arc<std::sync::Barrier>,
+    }
+
+    #[async_trait::async_trait]
+    impl PasswordCredentials for BlockingPasswordCredentials {
+        async fn prepare(&self, plaintext: &str) -> qid_core::QidResult<String> {
+            Ok(plaintext.to_string())
+        }
+
+        fn hash(&self, plaintext: &str) -> qid_core::QidResult<String> {
+            Ok(plaintext.to_string())
+        }
+
+        fn verify(&self, _plaintext: &str, _credential: &PasswordCredential) -> (bool, bool) {
+            if let Some(started) = self
+                .started
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+            {
+                let _ = started.send(());
+            }
+            self.release.wait();
+            (false, false)
+        }
+    }
+
     async fn add_user(repo: &Arc<AnyRepository>, user_name: &str, password: &str) {
         repo.create_user(&User {
             id: user_name.to_string(),
@@ -819,6 +915,109 @@ mod tests {
             rx,
         ));
         (addr, tx)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shutdown_drains_idle_and_inflight_connections_before_repository_close() {
+        let dir = tempfile::tempdir().expect("temporary state directory");
+        let store_path = dir.path().join("store.json");
+        let store_path = store_path.to_str().expect("valid store path").to_string();
+        let repo = Arc::new(
+            AnyRepository::connect(&store_path)
+                .await
+                .expect("repository should initialize"),
+        );
+        add_user(&repo, "alice", "correct-horse").await;
+
+        let (started, verify_started) = oneshot::channel();
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let credentials: Arc<dyn PasswordCredentials> = Arc::new(BlockingPasswordCredentials {
+            started: std::sync::Mutex::new(Some(started)),
+            release: Arc::clone(&release),
+        });
+        let mut password_contexts = BTreeMap::new();
+        password_contexts.insert("corp".to_string(), credentials);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown, receiver) = oneshot::channel();
+        let server_repo = Arc::clone(&repo);
+        let server = tokio::spawn(serve_tacacs(
+            listener,
+            SECRET.to_vec(),
+            "corp".to_string(),
+            server_repo,
+            password_contexts,
+            15,
+            Duration::from_secs(300),
+            test_password_policy(),
+            accepting_sink(),
+            receiver,
+        ));
+        let mut active_peer = TcpStream::connect(address).await.unwrap();
+        let mut idle_peer = TcpStream::connect(address).await.unwrap();
+        tokio::time::timeout(IO_TIMEOUT, async {
+            while Arc::strong_count(&repo) < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both connection handlers should start");
+
+        write_request(
+            &mut active_peer,
+            &authen_header(42, 1, 0),
+            pap_start("alice", "wrong-password"),
+        )
+        .await;
+        tokio::time::timeout(IO_TIMEOUT, verify_started)
+            .await
+            .expect("authentication should reach credential verification")
+            .expect("verification start signal should arrive");
+
+        shutdown.send(()).expect("server should still be running");
+        expect_closed(&mut idle_peer, "shutdown should close the idle connection").await;
+        assert!(
+            !server.is_finished(),
+            "shutdown must wait while the active authentication is in progress"
+        );
+        let release_verifier = Arc::clone(&release);
+        tokio::task::spawn_blocking(move || release_verifier.wait())
+            .await
+            .expect("test should release credential verification");
+        tokio::time::timeout(IO_TIMEOUT, server)
+            .await
+            .expect("server should join after authentication finishes")
+            .expect("server task should not panic");
+
+        let user = repo
+            .get_user_by_email(&RealmId::from("corp"), "alice")
+            .await
+            .unwrap()
+            .expect("user should remain stored");
+        assert_eq!(user.failed_login_attempts, 1);
+        assert_eq!(Arc::strong_count(&repo), 1);
+        let repo = match Arc::try_unwrap(repo) {
+            Ok(repo) => repo,
+            Err(_) => panic!("connection handlers must release repository clones on shutdown"),
+        };
+        repo.close()
+            .await
+            .expect("repository should close after active storage work");
+
+        let reopened = AnyRepository::connect(&store_path)
+            .await
+            .expect("repository should reopen after shutdown");
+        let user = reopened
+            .get_user_by_email(&RealmId::from("corp"), "alice")
+            .await
+            .unwrap()
+            .expect("user should remain stored after reopen");
+        assert_eq!(user.failed_login_attempts, 1);
+        reopened
+            .close()
+            .await
+            .expect("reopened repository should close");
     }
 
     fn authen_header(session_id: u32, seq_no: u8, body_len: u32) -> TacacsHeader {

@@ -3026,7 +3026,16 @@ pub struct FileRepository {
     _process_lock: Option<Arc<ProcessLock>>,
     dirty: Arc<AtomicBool>,
     flush_mode: FileFlushMode,
+    // The worker's repository clone is created before this is set, avoiding
+    // a reference cycle while retaining a join handle for explicit close.
+    interval_flush_task: Option<Arc<tokio::sync::Mutex<Option<IntervalFlushTask>>>>,
     read_only: bool,
+}
+
+#[derive(Debug)]
+struct IntervalFlushTask {
+    shutdown: tokio::sync::oneshot::Sender<()>,
+    join: tokio::task::JoinHandle<()>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3279,7 +3288,7 @@ impl FileRepository {
             }
         };
         let needs_save = index_loaded_store(&mut store)?;
-        let repo = Self {
+        let mut repo = Self {
             store: Arc::new(tokio::sync::RwLock::new(store)),
             path: p,
             save_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -3294,21 +3303,33 @@ impl FileRepository {
             _process_lock: Some(Arc::new(process_lock)),
             dirty: Arc::new(AtomicBool::new(false)),
             flush_mode,
+            interval_flush_task: None,
             read_only: false,
         };
         if needs_save {
             repo.save().await?;
         }
         if let FileFlushMode::Interval(interval) = flush_mode {
-            let repo = repo.clone();
-            tokio::spawn(async move {
+            let task_repo = repo.clone();
+            let (shutdown, mut receiver) = tokio::sync::oneshot::channel();
+            let join = tokio::spawn(async move {
                 loop {
-                    tokio::time::sleep(interval).await;
-                    if let Err(error) = repo.flush().await {
-                        tracing::warn!(error = %error, "file repository background flush failed");
+                    tokio::select! {
+                        biased;
+                        _ = &mut receiver => break,
+                        _ = tokio::time::sleep(interval) => {
+                            if let Err(error) = task_repo.flush().await {
+                                tracing::warn!(error = %error, "file repository background flush failed");
+                            }
+                        }
                     }
                 }
             });
+            repo.interval_flush_task =
+                Some(Arc::new(tokio::sync::Mutex::new(Some(IntervalFlushTask {
+                    shutdown,
+                    join,
+                }))));
         }
         Ok(repo)
     }
@@ -3352,6 +3373,7 @@ impl FileRepository {
             _process_lock: None,
             dirty: Arc::new(AtomicBool::new(false)),
             flush_mode: FileFlushMode::Immediate,
+            interval_flush_task: None,
             read_only: true,
         })
     }
@@ -3387,6 +3409,30 @@ impl FileRepository {
             self.dirty.fetch_or(true, Ordering::AcqRel);
         }
         result
+    }
+
+    /// Stop and join the interval flusher before the final persistence pass.
+    pub async fn close(self) -> QidResult<()> {
+        let task = if let Some(worker) = &self.interval_flush_task {
+            worker.lock().await.take()
+        } else {
+            None
+        };
+        let worker_failed = if let Some(task) = task {
+            let _ = task.shutdown.send(());
+            task.join.await.is_err()
+        } else {
+            false
+        };
+        let flush_result = self.flush().await;
+        if worker_failed {
+            flush_result?;
+            Err(QidError::Internal {
+                message: "file repository background flush task failed".into(),
+            })
+        } else {
+            flush_result
+        }
     }
 
     async fn flush_store(&self) -> QidResult<()> {

@@ -173,14 +173,14 @@ impl AnyRepository {
     }
 
     /// Consuming close for deterministic shutdown. Closes the SQL pool or
-    /// flushes and drops the file-backed store.
+    /// joins the file flusher, flushes the store, and releases its process lock.
     pub async fn close(self) -> QidResult<()> {
         match self {
             AnyRepository::Sql(r) => {
                 r.close().await;
                 Ok(())
             }
-            AnyRepository::File(r) => r.flush().await,
+            AnyRepository::File(r) => r.close().await,
         }
     }
 }

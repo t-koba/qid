@@ -6,7 +6,8 @@ use qid_core::models::{
 };
 use qid_core::tenant::{RealmId, TenantId};
 use qid_storage::{
-    FileFlushMode, FileRepository, SiemDeliveryRecord, SiemDeliveryStatus, prelude::*,
+    AnyRepository, FileFlushMode, FileRepository, SiemDeliveryRecord, SiemDeliveryStatus,
+    prelude::*,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -314,6 +315,53 @@ async fn file_user_pages_are_stable() {
 
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].id, "user-b");
+}
+
+#[tokio::test]
+async fn any_repository_close_joins_interval_flusher_and_releases_store_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.json");
+    let path = path.to_str().unwrap().to_string();
+    let flush_mode = FileFlushMode::Interval(Duration::from_secs(3600));
+    let repo = AnyRepository::connect_with_file_flush_mode(&path, flush_mode)
+        .await
+        .unwrap();
+    qid_storage::RealmRepository::create_realm(
+        &repo,
+        &TenantId::from("tenant-1"),
+        &RealmId::from("test"),
+        "https://id.example.com",
+        Some("Test Realm"),
+    )
+    .await
+    .unwrap();
+    repo.create_user(&User {
+        id: "user-close".to_string(),
+        realm_id: "test".to_string(),
+        email: Some("close@example.com".to_string()),
+        email_verified: true,
+        display_name: None,
+        failed_login_attempts: 0,
+        locked_until: None,
+        org: None,
+    })
+    .await
+    .unwrap();
+
+    repo.close().await.unwrap();
+
+    let reopened = AnyRepository::connect_with_file_flush_mode(&path, flush_mode)
+        .await
+        .expect("close should stop the flusher and release the file lock");
+    assert!(
+        reopened
+            .get_user_by_email(&RealmId::from("test"), "close@example.com")
+            .await
+            .unwrap()
+            .is_some(),
+        "close should persist interval-mode writes before reopening"
+    );
+    reopened.close().await.unwrap();
 }
 
 #[tokio::test]

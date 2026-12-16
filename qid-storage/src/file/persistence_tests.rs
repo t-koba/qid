@@ -45,6 +45,14 @@ fn seed_stage_journal_owner_pending_marker(
     .unwrap();
 }
 
+fn stage_paths(file: &std::path::Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let stage_dir = file.with_added_extension("stage");
+    let owner_path = stage_dir.join("owner");
+    let stage_file = stage_dir.join("current.tmp");
+    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.file_name().unwrap());
+    (stage_dir, owner_path, stage_file, sidecar_path)
+}
+
 // Consumed once at the configured persistence stage. No global failpoint or
 // scheduling sleeps: each test controls exactly one pause and optional failure.
 #[derive(Debug)]
@@ -2855,10 +2863,7 @@ async fn stage_legacy_save_refuses_when_sidecar_blocked() {
     repo.create_token_family(&family("blocked-kept", "h", Some(200)))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
-    let stage_file = stage_dir.join("current.tmp");
+    let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
     let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
     std::fs::write(&owner_path, basename.as_bytes()).unwrap();
     // Regular-file blocker.
@@ -3161,10 +3166,7 @@ async fn stage_legacy_save_reclaims_interrupted_inner_publication() {
         repo.create_token_family(&family("reclaim-kept", "h", Some(200)))
             .await
             .unwrap();
-        let stage_dir = file.0.with_added_extension("stage");
-        let owner_path = stage_dir.join("owner");
-        let stage_file = stage_dir.join("current.tmp");
-        let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+        let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
         let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
         let journal_path = sidecar_path.join("attempts");
         let suffix = "a".repeat(64);
@@ -3253,10 +3255,7 @@ async fn stage_legacy_save_reclaims_interrupted_inner_publication() {
         repo.create_token_family(&family("reclaim-kept", "h", Some(200)))
             .await
             .unwrap();
-        let stage_dir = file.0.with_added_extension("stage");
-        let owner_path = stage_dir.join("owner");
-        let stage_file = stage_dir.join("current.tmp");
-        let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+        let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
         let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
         let journal_path = sidecar_path.join("attempts");
         let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
@@ -3342,10 +3341,7 @@ async fn stage_legacy_save_ignores_foreign_pattern_temp_seq948() {
         repo.create_token_family(&family("foreign948-kept", "h", Some(200)))
             .await
             .unwrap();
-        let stage_dir = file.0.with_added_extension("stage");
-        let owner_path = stage_dir.join("owner");
-        let stage_file = stage_dir.join("current.tmp");
-        let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+        let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
         let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
         let temp_path = sidecar_path.join(format!("owner.tmp-{}", "a".repeat(64)));
         let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
@@ -3420,10 +3416,7 @@ async fn stage_legacy_save_ignores_empty_pattern_temp_seq950() {
     repo.create_token_family(&family("empty950-kept", "h", Some(200)))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
     let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let temp_path = sidecar_path.join(format!("owner.tmp-{}", "b".repeat(64)));
     let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
@@ -3495,10 +3488,7 @@ async fn stage_legacy_save_ignores_nonregular_pattern_entries_seq948() {
     repo.create_token_family(&family("nonreg-kept", "h", Some(200)))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
     let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let dir_temp_path = sidecar_path.join(format!("owner.tmp-{}", "d".repeat(64)));
     let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
@@ -3603,10 +3593,7 @@ async fn stage_legacy_save_refuses_foreign_temp() {
         repo.create_token_family(&family("foreign-kept", "h", Some(200)))
             .await
             .unwrap();
-        let stage_dir = file.0.with_added_extension("stage");
-        let owner_path = stage_dir.join("owner");
-        let stage_file = stage_dir.join("current.tmp");
-        let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+        let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
         let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
         let temp_path = sidecar_path.join("owner.tmp");
         let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
@@ -3647,10 +3634,7 @@ async fn stage_legacy_save_refuses_foreign_temp() {
         repo.create_token_family(&family("foreign-kept", "h", Some(200)))
             .await
             .unwrap();
-        let stage_dir = file.0.with_added_extension("stage");
-        let owner_path = stage_dir.join("owner");
-        let stage_file = stage_dir.join("current.tmp");
-        let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+        let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
         let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
         let temp_path = sidecar_path.join("owner.tmp");
         let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
@@ -3702,10 +3686,7 @@ async fn stage_legacy_save_refuses_peer_fixed_name_owner_tmp_seq945() {
         repo.create_token_family(&family("fixed-kept", "h", Some(200)))
             .await
             .unwrap();
-        let stage_dir = file.0.with_added_extension("stage");
-        let owner_path = stage_dir.join("owner");
-        let stage_file = stage_dir.join("current.tmp");
-        let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+        let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
         let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
         let temp_path = sidecar_path.join("owner.tmp");
         let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
@@ -3759,10 +3740,7 @@ async fn stage_legacy_save_refuses_oversized_container() {
         repo.create_token_family(&family("oversized-kept", "h", Some(200)))
             .await
             .unwrap();
-        let stage_dir = file.0.with_added_extension("stage");
-        let owner_path = stage_dir.join("owner");
-        let stage_file = stage_dir.join("current.tmp");
-        let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+        let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
         let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
         let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
         std::fs::write(&owner_path, basename.as_bytes()).unwrap();
@@ -3813,10 +3791,7 @@ async fn stage_legacy_save_refuses_oversized_container() {
         repo.create_token_family(&family("manytemp-kept", "h", Some(200)))
             .await
             .unwrap();
-        let stage_dir = file.0.with_added_extension("stage");
-        let owner_path = stage_dir.join("owner");
-        let stage_file = stage_dir.join("current.tmp");
-        let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+        let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
         let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
         let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
         let versioned = stage_owner_marker_content(file.0.file_name().unwrap());
@@ -3868,10 +3843,7 @@ async fn stage_legacy_save_reclaims_many_journaled_temps_seq953() {
     repo.create_token_family(&family("many953-kept", "h", Some(200)))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
     let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let journal_path = sidecar_path.join("attempts");
     let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
@@ -3963,10 +3935,7 @@ async fn stage_legacy_save_refuses_many_foreign_pattern_temps_seq953() {
     repo.create_token_family(&family("foreign953-kept", "h", Some(200)))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
     let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let journal_path = sidecar_path.join("attempts");
     let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
@@ -4022,10 +3991,7 @@ async fn stage_legacy_save_preserves_unowned_attempts_bytes() {
     repo.create_token_family(&family("unowned-attempts-kept", "h", Some(200)))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
     let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let journal_path = sidecar_path.join(stage_owner_sidecar_journal_name());
     let pattern_path = sidecar_path.join(format!("owner.tmp-{}", "a".repeat(64)));
@@ -4091,10 +4057,7 @@ async fn stage_legacy_save_refuses_malformed_journal_seq953() {
     repo.create_token_family(&family("malformed953-kept", "h", Some(200)))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
     let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let journal_path = sidecar_path.join("attempts");
     let temp_path = sidecar_path.join(format!("owner.tmp-{}", "a".repeat(64)));
@@ -4159,10 +4122,7 @@ async fn stage_legacy_save_refuses_torn_journal_tail_seq953() {
     repo.create_token_family(&family("torn953-kept", "h", Some(200)))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let (stage_dir, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
     let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let journal_path = sidecar_path.join("attempts");
     let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
@@ -4268,10 +4228,7 @@ async fn stage_legacy_save_refuses_torn_tail_seq955() {
         repo.create_token_family(&family("torn955-kept", "h", Some(200)))
             .await
             .unwrap();
-        let stage_dir = file.0.with_added_extension("stage");
-        let owner_path = stage_dir.join("owner");
-        let stage_file = stage_dir.join("current.tmp");
-        let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+        let (stage_dir, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
         let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
         let journal_path = sidecar_path.join("attempts");
         let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
@@ -4331,10 +4288,7 @@ async fn stage_legacy_save_refuses_torn_tail_seq955() {
         repo.create_token_family(&family("torn955b-kept", "h", Some(200)))
             .await
             .unwrap();
-        let stage_dir = file.0.with_added_extension("stage");
-        let owner_path = stage_dir.join("owner");
-        let stage_file = stage_dir.join("current.tmp");
-        let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+        let (stage_dir, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
         let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
         let journal_path = sidecar_path.join("attempts");
         let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
@@ -4411,10 +4365,7 @@ async fn stage_legacy_save_truncates_journal_each_pass_seq957() {
     repo.create_token_family(&family("loop957-kept", "h", Some(200)))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
     let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let journal_path = sidecar_path.join("attempts");
     let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
@@ -4472,10 +4423,7 @@ async fn stage_legacy_save_refuses_oversized_journal_seq957() {
     repo.create_token_family(&family("huge957-kept", "h", Some(200)))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
     let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let journal_path = sidecar_path.join("attempts");
     let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
@@ -4541,10 +4489,7 @@ async fn stage_legacy_save_refuses_pattern_temp_with_peer_entry() {
     repo.create_token_family(&family("peer-kept", "h", Some(200)))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
     let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let temp_path = sidecar_path.join(format!("owner.tmp-{}", "a".repeat(64)));
     let peer_path = sidecar_path.join("peer.txt");
@@ -4613,10 +4558,7 @@ async fn stage_legacy_save_refuses_partial_inner_marker_as_foreign() {
     repo.create_token_family(&family("partial-kept", "h", Some(200)))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
     let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();
     std::fs::write(&owner_path, basename.as_bytes()).unwrap();
@@ -5558,10 +5500,7 @@ async fn stage_sidecar_sync_barrier_order_seq961() {
     repo.create_token_family(&family("order961-kept", "h", Some(200)))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
     let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let journal_path = sidecar_path.join("attempts");
     let suffix = "a".repeat(64);
@@ -5643,10 +5582,7 @@ async fn stage_sidecar_retire_dir_sync_failure_is_fail_closed_seq961() {
     repo.create_token_family(&family("dirsync961-kept", "h", Some(200)))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
     let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let journal_path = sidecar_path.join("attempts");
     let suffix = "a".repeat(64);
@@ -5832,10 +5768,7 @@ async fn stage_pending_intent_before_append_restores_base() {
     repo.create_token_family(&family("pending-base-kept", "h", Some(200)))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let (stage_dir, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
     let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let journal_path = sidecar_path.join("attempts");
     let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
@@ -5892,10 +5825,7 @@ async fn stage_pending_intent_first_record_finalizes() {
     repo.create_token_family(&family("pending-first-kept", "h", Some(200)))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let (stage_dir, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
     let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let journal_path = sidecar_path.join("attempts");
     let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
@@ -5983,10 +5913,7 @@ async fn stage_pending_intent_nonempty_base_finalizes() {
     repo.create_token_family(&family("pending-nonempty-kept", "h", Some(200)))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let (stage_dir, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
     let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let journal_path = sidecar_path.join("attempts");
     let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
@@ -6072,10 +5999,7 @@ async fn stage_pending_intent_nonempty_base_rolls_back() {
     repo.create_token_family(&family("pending-nonempty-rb-kept", "h", Some(200)))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let (stage_dir, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
     let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let journal_path = sidecar_path.join("attempts");
     let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
@@ -6145,10 +6069,7 @@ async fn stage_pending_intent_torn_prefix_rolls_back() {
     repo.create_token_family(&family("pending-torn-kept", "h", Some(200)))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let (stage_dir, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
     let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let journal_path = sidecar_path.join("attempts");
     let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
@@ -6219,10 +6140,7 @@ async fn stage_pending_intent_nonempty_base_torn_prefix_rolls_back() {
     repo.create_token_family(&family("pending-nonempty-torn-kept", "h", Some(200)))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let (stage_dir, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
     let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let journal_path = sidecar_path.join("attempts");
     let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
@@ -6303,10 +6221,7 @@ async fn stage_pending_post_marker_completion_succeeds() {
     repo.create_token_family(&family("pending-done-kept", "h", Some(200)))
         .await
         .unwrap();
-    let stage_dir = file.0.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+    let (stage_dir, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
     let inner_path = stage_owner_sidecar_inner_path(&sidecar_path);
     let journal_path = sidecar_path.join("attempts");
     let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
@@ -6389,10 +6304,7 @@ async fn stage_pending_mismatched_base_fails_closed() {
         repo.create_token_family(&family("pending-bad-kept", "h", Some(200)))
             .await
             .unwrap();
-        let stage_dir = file.0.with_added_extension("stage");
-        let owner_path = stage_dir.join("owner");
-        let stage_file = stage_dir.join("current.tmp");
-        let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.0.file_name().unwrap());
+        let (_, owner_path, stage_file, sidecar_path) = stage_paths(&file.0);
         let journal_path = sidecar_path.join("attempts");
         let marker_path = sidecar_path.join(stage_owner_sidecar_journal_owner_name());
         let basename = file.0.file_name().unwrap().to_string_lossy().into_owned();

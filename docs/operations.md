@@ -268,6 +268,12 @@ failure returns a sanitized error if the daemon was otherwise successful; an
 existing daemon error remains the primary error. Abrupt process termination or
 spans still open at shutdown can lose spans.
 
+Shared Signals SET delivery is best-effort and is not persisted for retry. After
+HTTP and network-AAA listeners stop, qidd unregisters its publishers and gives
+accepted events and in-flight sends up to five seconds to finish before closing
+storage. It cancels remaining delivery tasks when that deadline expires, so
+outbound events still being sent at shutdown can be lost.
+
 HTTP request metrics include:
 
 - `qid_http_requests_total`

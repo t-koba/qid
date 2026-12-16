@@ -488,13 +488,13 @@ async fn logout_sends_caep_only_to_active_session_revoked_streams() {
     }
     use qid_core::event::{EventBus, EventKind, GLOBAL_EVENT_BUS};
     let (observed, mut timestamps) = tokio::sync::mpsc::unbounded_channel();
-    GLOBAL_EVENT_BUS.subscribe(move |event| {
+    let observer_id = GLOBAL_EVENT_BUS.subscribe(move |event| {
         if event.kind == EventKind::SessionRevoked && event.payload["session_id"] == "caep-session"
         {
             let _ = observed.send(event.timestamp);
         }
     });
-    qid_oidc::shared_signals::install_caep_session_revoked_publisher(state.clone());
+    let publisher = qid_oidc::shared_signals::install_caep_session_revoked_publisher(state.clone());
     let response = post_logout(
         app,
         state.paths.logout.clone(),
@@ -514,7 +514,6 @@ async fn logout_sends_caep_only_to_active_session_revoked_streams() {
         .await
         .unwrap()
         .unwrap();
-    server.abort();
     assert_eq!(headers["content-type"], "application/secevent+jwt");
     let token = state.signer.decode_with_aud(&body, "receiver").unwrap();
     assert_eq!(token.header.typ.as_deref(), Some("secevent+jwt"));
@@ -532,6 +531,105 @@ async fn logout_sends_caep_only_to_active_session_revoked_streams() {
     assert_eq!(revoked["reason"], "session_revoked");
     assert!(revoked.get("initiated_at").is_none());
     assert!(revoked.get("subject").is_none());
+    publisher
+        .shutdown_until(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
+        .await;
+    GLOBAL_EVENT_BUS.unsubscribe(observer_id);
+    server.abort();
+}
+
+#[tokio::test]
+async fn caep_shutdown_cancels_a_stalled_delivery_and_unregisters() {
+    use qid_core::event::{Event, EventBus, EventKind, GLOBAL_EVENT_BUS};
+    use std::time::Duration;
+
+    const EVENT: &str = "https://schemas.openid.net/secevent/caep/event-type/session-revoked";
+    let mut config = test_helpers::test_config();
+    config.realms[0].id = "caep-cancel".into();
+    config.realms[0].issuer = "https://id.example.com/realms/caep-cancel".into();
+    let (app, state) = setup_with_config(config).await;
+    state
+        .repo
+        .create_realm(
+            &"tenant-1".into(),
+            &"caep-cancel".into(),
+            "https://id.example.com/realms/caep-cancel",
+            None,
+        )
+        .await
+        .unwrap();
+
+    let (started, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let receiver = Router::new().route(
+        "/events",
+        axum::routing::post(move || {
+            let started = started.clone();
+            async move {
+                let _ = started.send(());
+                std::future::pending::<StatusCode>().await
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/events", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, receiver).await.unwrap() });
+    let now = util::now_seconds();
+    state
+        .repo
+        .upsert_ssf_stream(&qid_storage::SsfStreamRecord {
+            realm_id: "caep-cancel".into(),
+            stream_id: "stalled".into(),
+            status: "active".into(),
+            outbound_transmission: true,
+            events_requested: vec![EVENT.into()],
+            delivery_json: serde_json::json!({"delivery_method":"http_post", "url":url}),
+            transmitter_issuer: "https://peer.example.com".into(),
+            transmitter_alg: "ES256".into(),
+            transmitter_jwks_json: serde_json::json!({"keys":[]}),
+            audience: "receiver".into(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    let publisher = qid_oidc::shared_signals::install_caep_session_revoked_publisher(state.clone());
+    let event = Event {
+        kind: EventKind::SessionRevoked,
+        realm_id: Some("caep-cancel".into()),
+        tenant_id: Some("tenant-1".into()),
+        payload: serde_json::json!({"user_id":"cancel-user", "session_id":"cancel-session"}),
+        timestamp: now,
+    };
+    GLOBAL_EVENT_BUS.publish(event.clone());
+    tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .expect("CAEP delivery must begin")
+        .expect("server request channel must remain open");
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        publisher.shutdown_until(tokio::time::Instant::now() + Duration::from_millis(20)),
+    )
+    .await
+    .expect("shutdown must cancel the stalled delivery after its deadline");
+    GLOBAL_EVENT_BUS.publish(event);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), requests.recv())
+            .await
+            .is_err(),
+        "unregistered publisher must not start another delivery"
+    );
+
+    server.abort();
+    drop(app);
+    let repository = state.repo.clone();
+    drop(state);
+    assert_eq!(
+        std::sync::Arc::strong_count(&repository),
+        1,
+        "publisher worker and delivery tasks must release SharedState"
+    );
 }
 
 #[tokio::test]
@@ -620,7 +718,7 @@ async fn scim_set_delivery_does_not_follow_redirect() {
         })
         .await
         .unwrap();
-    qid_oidc::shared_signals::install_scim_set_publisher(state);
+    let publisher = qid_oidc::shared_signals::install_scim_set_publisher(state);
     GLOBAL_EVENT_BUS.publish(Event {
         kind: EventKind::ScimProvisioned,
         realm_id: Some("test".to_string()),
@@ -635,9 +733,12 @@ async fn scim_set_delivery_does_not_follow_redirect() {
     tokio::time::timeout(Duration::from_secs(5), healthy_received.notified())
         .await
         .expect("SCIM SET publisher must still deliver to the healthy subscription");
-    // Delivery runs in a bus-spawned task. Observe the target with a bounded
-    // notification wait, not a sleep that could race the initial POST.
+    // Observe the target with a bounded notification wait, not a sleep that
+    // could race the initial POST.
     let _ = tokio::time::timeout(Duration::from_secs(1), target_received.notified()).await;
+    publisher
+        .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await;
     redirect_task.abort();
     target_task.abort();
     healthy_task.abort();

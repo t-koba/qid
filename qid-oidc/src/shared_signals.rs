@@ -27,8 +27,15 @@ use qid_crypto::{Jwk, JwkSet};
 use qid_oauth::endpoints::decode_access_token;
 use qid_storage::{SsfStreamRecord, prelude::*};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    sync::Arc,
+};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::{JoinHandle, JoinSet},
+};
 
 const ADMIN_SESSION_ID_HEADER: &str = "x-qid-admin-session-id";
 
@@ -92,25 +99,146 @@ const SCIM_EVENT_TYPES: &[&str] = &[
     "urn:ietf:params:scim:event:delete",
 ];
 
-pub fn install_scim_set_publisher<R: Repository + 'static>(state: Arc<SharedState<R>>) {
-    GLOBAL_EVENT_BUS.subscribe(move |event| {
-        if event.kind != EventKind::ScimProvisioned {
-            return;
+/// Owns a global event-bus registration and all delivery work it admitted.
+///
+/// Dropping unregisters and requests cancellation without waiting. Use
+/// [`PublisherRegistration::shutdown_until`] before closing storage.
+#[must_use = "shut down Shared Signals publishers before closing storage"]
+pub struct PublisherRegistration {
+    subscription_id: Option<usize>,
+    cancel_sender: Option<oneshot::Sender<()>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl PublisherRegistration {
+    fn unsubscribe(&mut self) {
+        if let Some(id) = self.subscription_id.take() {
+            GLOBAL_EVENT_BUS.unsubscribe(id);
         }
-        let Some(realm_id) = event.realm_id.clone() else {
+    }
+
+    /// Stop admission, drain work until the shared shutdown deadline, then
+    /// cancel and join any remaining best-effort deliveries.
+    pub async fn shutdown_until(mut self, deadline: tokio::time::Instant) {
+        self.unsubscribe();
+        let Some(mut worker) = self.worker.take() else {
             return;
         };
-        let Some(event_type) = scim_set_event_type(event) else {
-            return;
-        };
-        let state = state.clone();
-        let event = event.clone();
-        tokio::spawn(async move {
+        let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(budget, &mut worker).await {
+            Ok(Ok(())) => {
+                self.cancel_sender.take();
+            }
+            Ok(Err(error)) => {
+                self.cancel_sender.take();
+                tracing::warn!("Shared Signals publisher worker failed: {error}");
+            }
+            Err(_) => {
+                if let Some(cancel) = self.cancel_sender.take() {
+                    let _ = cancel.send(());
+                }
+                if let Err(error) = worker.await {
+                    tracing::warn!(
+                        "Shared Signals publisher worker failed while cancelling: {error}"
+                    );
+                }
+                tracing::warn!(
+                    "Shared Signals shutdown deadline elapsed; unfinished deliveries cancelled"
+                );
+            }
+        }
+    }
+}
+
+impl Drop for PublisherRegistration {
+    fn drop(&mut self) {
+        self.unsubscribe();
+        if let Some(cancel) = self.cancel_sender.take() {
+            let _ = cancel.send(());
+        }
+    }
+}
+
+fn register_publisher<R, F, Fut>(
+    state: Arc<SharedState<R>>,
+    accepts: fn(&Event) -> bool,
+    publish: F,
+) -> PublisherRegistration
+where
+    R: Repository + 'static,
+    F: Fn(Arc<SharedState<R>>, Event) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let subscription_id = GLOBAL_EVENT_BUS.subscribe(move |event| {
+        if accepts(event) && sender.send(event.clone()).is_err() {
+            tracing::warn!("Shared Signals event could not be queued for publication");
+        }
+    });
+    let (cancel_sender, cancel_receiver) = oneshot::channel();
+    let worker = tokio::spawn(run_publisher(state, receiver, cancel_receiver, publish));
+    PublisherRegistration {
+        subscription_id: Some(subscription_id),
+        cancel_sender: Some(cancel_sender),
+        worker: Some(worker),
+    }
+}
+
+async fn run_publisher<R, F, Fut>(
+    state: Arc<SharedState<R>>,
+    mut receiver: mpsc::UnboundedReceiver<Event>,
+    mut cancel: oneshot::Receiver<()>,
+    publish: F,
+) where
+    R: Repository + 'static,
+    F: Fn(Arc<SharedState<R>>, Event) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let mut deliveries = JoinSet::new();
+    let mut receiving = true;
+    while receiving || !deliveries.is_empty() {
+        tokio::select! {
+            biased;
+            _ = &mut cancel => {
+                deliveries.abort_all();
+                while deliveries.join_next().await.is_some() {}
+                return;
+            }
+            result = deliveries.join_next(), if !deliveries.is_empty() => {
+                if let Some(Err(error)) = result {
+                    tracing::warn!("Shared Signals delivery task failed: {error}");
+                }
+            }
+            event = receiver.recv(), if receiving => match event {
+                Some(event) => {
+                    let state = state.clone();
+                    let publish = publish.clone();
+                    deliveries.spawn(async move { publish(state, event).await; });
+                }
+                None => receiving = false,
+            },
+        }
+    }
+}
+
+pub fn install_scim_set_publisher<R: Repository + 'static>(
+    state: Arc<SharedState<R>>,
+) -> PublisherRegistration {
+    register_publisher(
+        state,
+        |event| event.kind == EventKind::ScimProvisioned,
+        |state, event| async move {
+            let Some(realm_id) = event.realm_id.clone() else {
+                return;
+            };
+            let Some(event_type) = scim_set_event_type(&event) else {
+                return;
+            };
             if let Err(error) = publish_scim_set_event(state, realm_id, event_type, event).await {
                 tracing::warn!("SCIM SET publication failed: {}", error.message());
             }
-        });
-    });
+        },
+    )
 }
 
 fn scim_set_event_type(event: &Event) -> Option<&'static str> {
@@ -168,19 +296,18 @@ async fn publish_scim_set_event<R: Repository>(
     Ok(())
 }
 
-pub fn install_caep_session_revoked_publisher<R: Repository + 'static>(state: Arc<SharedState<R>>) {
-    GLOBAL_EVENT_BUS.subscribe(move |event| {
-        if event.kind != EventKind::SessionRevoked {
-            return;
-        }
-        let state = state.clone();
-        let event = event.clone();
-        tokio::spawn(async move {
+pub fn install_caep_session_revoked_publisher<R: Repository + 'static>(
+    state: Arc<SharedState<R>>,
+) -> PublisherRegistration {
+    register_publisher(
+        state,
+        |event| event.kind == EventKind::SessionRevoked,
+        |state, event| async move {
             if let Err(error) = publish_session_revoked(&state, event).await {
                 tracing::warn!("CAEP SET publication failed: {}", error.message());
             }
-        });
-    });
+        },
+    )
 }
 
 async fn publish_session_revoked<R: Repository>(

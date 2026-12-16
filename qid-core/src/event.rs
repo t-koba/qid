@@ -41,9 +41,10 @@ pub struct Event {
 pub trait EventBus: Send + Sync {
     /// Publish an event to all subscribers.
     fn publish(&self, event: Event);
-    /// Register a callback invoked for every event.
-    /// Returns an ID that can be used to unsubscribe.
+    /// Register a callback invoked for every event. Returns its subscription ID.
     fn subscribe<F: Fn(&Event) + Send + Sync + 'static>(&self, f: F) -> usize;
+    /// Remove a subscription. On success, no callback for this ID is still running.
+    fn unsubscribe(&self, id: usize) -> bool;
 }
 
 /// In-memory event bus backed by a subscriber list.
@@ -85,7 +86,52 @@ impl EventBus for MemoryEventBus {
         subs.push((id, Box::new(f)));
         id
     }
+
+    fn unsubscribe(&self, id: usize) -> bool {
+        let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        let before = subs.len();
+        subs.retain(|(subscriber_id, _)| *subscriber_id != id);
+        subs.len() != before
+    }
 }
 
 /// Global event bus instance for in-process pub/sub.
 pub static GLOBAL_EVENT_BUS: LazyLock<MemoryEventBus> = LazyLock::new(MemoryEventBus::new);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn unsubscribe_prevents_future_callbacks() {
+        let bus = MemoryEventBus::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let id = bus.subscribe(move |_| {
+            observed.fetch_add(1, Ordering::SeqCst);
+        });
+
+        bus.publish(Event {
+            kind: EventKind::SessionRevoked,
+            realm_id: None,
+            tenant_id: None,
+            payload: serde_json::Value::Null,
+            timestamp: 1,
+        });
+        assert!(bus.unsubscribe(id));
+        assert!(!bus.unsubscribe(id));
+        bus.publish(Event {
+            kind: EventKind::SessionRevoked,
+            realm_id: None,
+            tenant_id: None,
+            payload: serde_json::Value::Null,
+            timestamp: 2,
+        });
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}

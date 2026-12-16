@@ -45,6 +45,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
+use tokio::time::Instant as TokioInstant;
 use tracing::{error, info, warn};
 
 mod radius_eap_tls;
@@ -279,11 +280,10 @@ fn log_and_reject_diagnostic_checks(checks: &[CheckItem], phase: &str) -> anyhow
     Ok(())
 }
 
-/// Intrinsic bound on waiting for straggler blocking tasks at exit.
+/// Existing five-second grace period for background work during shutdown.
 ///
-/// After `block_on` returns, `shutdown_timeout` bounds how long runtime teardown
-/// waits for blocking threads before the process exits and abandons them. It
-/// covers only runtime teardown, never request handling.
+/// Shared Signals publishers use it to drain best-effort deliveries before
+/// storage closes; runtime teardown uses the same bound for blocking threads.
 const RUNTIME_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
 
 fn main() -> anyhow::Result<()> {
@@ -487,6 +487,9 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
         network_aaa_shutdown_senders.push(handle.shutdown);
         network_aaa_listener_tasks.push(handle.task);
     }
+    // Route construction must be side-effect free: retain publisher owners
+    // only after every listener started successfully.
+    let shared_signal_publishers = install_shared_signal_publishers(&config, &state);
     let shutdown = async move {
         signal.await;
         for sender in network_aaa_shutdown_senders {
@@ -511,11 +514,15 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
             .map_err(anyhow::Error::from)
     };
 
-    // The shutdown future signals network-AAA listeners. Join their tasks even
-    // if serving returned with an error, so their repository clones are gone
-    // before storage is closed. Release AppState, require unique ownership, and
-    // let the selected backend flush or close itself.
+    // Stop network listeners and publishers even if serving returned with an
+    // error. Their tasks can retain repository state, so join them before
+    // dropping AppState and closing storage.
     join_network_aaa_listener_tasks(network_aaa_listener_tasks).await;
+    let publisher_deadline =
+        TokioInstant::now() + Duration::from_secs(RUNTIME_SHUTDOWN_TIMEOUT_SECS);
+    for publisher in shared_signal_publishers {
+        publisher.shutdown_until(publisher_deadline).await;
+    }
     drop(state);
     let repo = Arc::try_unwrap(repo)
         .map_err(|_| anyhow::anyhow!("repository references still held during shutdown"))?;
@@ -1145,8 +1152,6 @@ fn merge_optional_protocol_routes(
         app = app.merge(qid_resource::par_routes::<AnyRepository>(paths));
     }
     if surfaces.ssf {
-        qid_oidc::shared_signals::install_scim_set_publisher(state.clone());
-        qid_oidc::shared_signals::install_caep_session_revoked_publisher(state.clone());
         app = app.merge(qid_oidc::shared_signals::ssf_routes::<AnyRepository>());
     }
     app
@@ -1350,6 +1355,19 @@ fn optional_protocol_route_surfaces(config: &QidConfig) -> OptionalProtocolRoute
                 .iter()
                 .any(|realm| realm.pep_registrations.enabled),
     }
+}
+
+fn install_shared_signal_publishers(
+    config: &QidConfig,
+    state: &AppState,
+) -> Vec<qid_oidc::shared_signals::PublisherRegistration> {
+    if !optional_protocol_route_surfaces(config).ssf {
+        return Vec::new();
+    }
+    vec![
+        qid_oidc::shared_signals::install_scim_set_publisher(state.clone()),
+        qid_oidc::shared_signals::install_caep_session_revoked_publisher(state.clone()),
+    ]
 }
 
 async fn health_handler() -> &'static str {

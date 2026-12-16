@@ -626,7 +626,10 @@ impl Default for HttpMessageSignaturesConfig {
 #[serde(deny_unknown_fields)]
 pub struct HttpMessageSignatureKeyConfig {
     pub key_id: String,
-    pub shared_secret: String,
+    #[serde(default)]
+    pub shared_secret: Option<String>,
+    #[serde(default)]
+    pub public_key_jwk: Option<String>,
 }
 
 fn default_http_message_signature_max_age_seconds() -> u64 {
@@ -664,12 +667,29 @@ impl HttpMessageSignaturesConfig {
                             .to_string(),
                     });
                 }
-                if key.shared_secret.len() < 32 {
-                    return Err(QidError::Config {
-                        message:
-                            "server.http_message_signatures.keys.shared_secret must be at least 32 bytes"
-                                .to_string(),
-                    });
+                match (key.shared_secret.as_deref(), key.public_key_jwk.as_deref()) {
+                    (Some(secret), None) if secret.len() >= 32 => {}
+                    (Some(_), None) => return Err(QidError::Config {
+                        message: "server.http_message_signatures.keys.shared_secret must be at least 32 bytes".to_string(),
+                    }),
+                    (None, Some(raw)) => {
+                        let valid = serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|jwk| {
+                            let coordinate = |name: &str| jwk[name].as_str().is_some_and(|v| !v.is_empty());
+                            coordinate("x") && match (jwk["kty"].as_str(), jwk["crv"].as_str()) {
+                                (Some("OKP"), Some("Ed25519")) => true,
+                                (Some("EC"), Some("P-256")) => coordinate("y"),
+                                _ => false,
+                            }
+                        });
+                        if !valid {
+                            return Err(QidError::Config {
+                                message: "server.http_message_signatures.keys.public_key_jwk must be an Ed25519 or P-256 public JWK".to_string(),
+                            });
+                        }
+                    }
+                    _ => return Err(QidError::Config {
+                        message: "server.http_message_signatures.keys requires exactly one of shared_secret or public_key_jwk per key".to_string(),
+                    }),
                 }
                 if !key_ids.insert(key.key_id.as_str()) {
                     return Err(QidError::Config {

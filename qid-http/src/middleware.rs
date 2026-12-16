@@ -462,18 +462,17 @@ pub async fn security_headers_middleware(req: Request, next: Next) -> Response {
     response
 }
 
-/// Proprietary HMAC subset inspired by RFC 9421 for edge-pep ingress (not FAPI 2.0 Message Signing). When wired
+/// RFC 9421-inspired ingress subset (not FAPI 2.0 Message Signing). When wired
 /// in, the middleware validates the `Signature` and `Signature-Input`
 /// headers on every incoming request and rejects unsigned or
 /// inappropriately-signed traffic with `401 Unauthorized`.
 #[derive(Debug, Clone)]
 pub struct HttpMessageSignatureConfig {
-    /// HMAC-SHA256 secret used to validate the `@authority`, `@method`,
-    /// `@path`, `@status`, and `content-digest` signature parameters.
+    /// HMAC-SHA256 secret used when no key set is configured.
     pub shared_secret: Vec<u8>,
     /// Optional RFC 9421 keyid bound to this shared secret.
     pub key_id: Option<String>,
-    /// Per-adapter or per-client HMAC keys selected by RFC 9421 keyid.
+    /// HMAC secrets or Ed25519/P-256 public keys selected by RFC 9421 keyid.
     pub keys: Vec<HttpMessageSignatureKey>,
     /// Maximum age, in seconds, between `created` and the local clock.
     /// Requests outside the window are rejected.
@@ -507,7 +506,11 @@ impl HttpMessageSignatureConfig {
                 .iter()
                 .map(|key| HttpMessageSignatureKey {
                     key_id: key.key_id.clone(),
-                    shared_secret: key.shared_secret.clone().into_bytes(),
+                    shared_secret: key.shared_secret.clone().unwrap_or_default().into_bytes(),
+                    public_key_jwk: key
+                        .public_key_jwk
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok()),
                 })
                 .collect(),
             max_age_seconds: sig.max_age_seconds,
@@ -559,6 +562,7 @@ impl Default for HttpMessageSignatureConfig {
 pub struct HttpMessageSignatureKey {
     pub key_id: String,
     pub shared_secret: Vec<u8>,
+    pub public_key_jwk: Option<serde_json::Value>,
 }
 
 /// Read the single Signature-Input and Signature field lines of a request.
@@ -581,8 +585,8 @@ fn read_signature_headers(req: &Request) -> Result<(String, String), String> {
 
 /// Verify the `Signature-Input` and `Signature` headers on every
 /// request. The middleware is intentionally conservative: it only
-/// recognises HMAC-SHA256 signatures over a proprietary subset of
-/// components for edge-pep ingress. Other algorithms are rejected.
+/// recognises HMAC-SHA256, EdDSA (Ed25519) and ES256 signatures over
+/// a subset of RFC 9421 components.
 pub async fn http_message_signatures_layer(
     config: axum::extract::State<HttpMessageSignatureConfig>,
     req: Request,
@@ -642,8 +646,7 @@ enum ContentDigestError {
     TooLarge(String),
 }
 
-/// Verify a single HTTP message signature for the proprietary HMAC-only
-/// edge-pep ingress subset inspired by RFC 9421. Returns `Ok(())` on success
+/// Verify a single HTTP message signature for the ingress subset. Returns `Ok(())` on success
 /// and an `Err(message)` describing the failure otherwise.
 fn verify_http_message_signature(
     req: &Request,
@@ -654,13 +657,20 @@ fn verify_http_message_signature(
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
     let parsed = parse_signature_input(signature_input)?;
-    if !parsed.algorithm.eq_ignore_ascii_case("HMAC-SHA256") {
+    let key = select_http_message_signature_key(config, parsed.key_id.as_deref())?;
+    let allowed = match key {
+        SelectedKeyMaterial::Hmac(_) => parsed.algorithm.eq_ignore_ascii_case("hmac-sha256"),
+        SelectedKeyMaterial::Jwk(jwk) => {
+            (parsed.algorithm.eq_ignore_ascii_case("eddsa") && jwk["kty"] == "OKP")
+                || (parsed.algorithm.eq_ignore_ascii_case("es256") && jwk["kty"] == "EC")
+        }
+    };
+    if !allowed {
         return Err(format!(
             "signature algorithm '{}' is not allowed",
             parsed.algorithm
         ));
     }
-    let signing_secret = select_http_message_signature_secret(config, parsed.key_id.as_deref())?;
     if config.require_content_digest {
         let requires = parsed
             .covered_components
@@ -683,18 +693,34 @@ fn verify_http_message_signature(
     }
     let signature_bytes = parse_signature_header(signature, &parsed.label)?;
     let canonical = build_signature_base(req, &parsed)?;
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(signing_secret).map_err(|e| format!("hmac: {e}"))?;
-    mac.update(canonical.as_bytes());
-    mac.verify_slice(&signature_bytes)
-        .map_err(|_| "HTTP message signature mismatch".to_string())?;
-    Ok(())
+    let mismatch = || "HTTP message signature mismatch".to_string();
+    match key {
+        SelectedKeyMaterial::Hmac(secret) => {
+            let mut mac =
+                Hmac::<Sha256>::new_from_slice(secret).map_err(|e| format!("hmac: {e}"))?;
+            mac.update(canonical.as_bytes());
+            mac.verify_slice(&signature_bytes).map_err(|_| mismatch())
+        }
+        SelectedKeyMaterial::Jwk(jwk) => {
+            let verify = if parsed.algorithm.eq_ignore_ascii_case("eddsa") {
+                qid_crypto::jwk::verify_ed25519_signature
+            } else {
+                qid_crypto::jwk::verify_es256_signature
+            };
+            verify(jwk, canonical.as_bytes(), &signature_bytes).map_err(|_| mismatch())
+        }
+    }
 }
 
-fn select_http_message_signature_secret<'a>(
+enum SelectedKeyMaterial<'a> {
+    Hmac(&'a [u8]),
+    Jwk(&'a serde_json::Value),
+}
+
+fn select_http_message_signature_key<'a>(
     config: &'a HttpMessageSignatureConfig,
     key_id: Option<&str>,
-) -> Result<&'a [u8], String> {
+) -> Result<SelectedKeyMaterial<'a>, String> {
     if !config.keys.is_empty() {
         let key_id = key_id.ok_or_else(|| {
             "HTTP message signature keyid is required for configured key set".to_string()
@@ -704,10 +730,14 @@ fn select_http_message_signature_secret<'a>(
             .iter()
             .find(|key| key.key_id == key_id)
             .ok_or_else(|| "HTTP message signature keyid is not allowed".to_string())?;
-        if key.shared_secret.is_empty() {
-            return Err("HTTP message signature secret is not configured".to_string());
+        if !key.shared_secret.is_empty() {
+            return Ok(SelectedKeyMaterial::Hmac(&key.shared_secret));
         }
-        return Ok(key.shared_secret.as_slice());
+        return key
+            .public_key_jwk
+            .as_ref()
+            .map(SelectedKeyMaterial::Jwk)
+            .ok_or_else(|| "HTTP message signature key is not configured".to_string());
     }
     if let Some(expected_key_id) = config.key_id.as_deref()
         && key_id != Some(expected_key_id)
@@ -717,7 +747,7 @@ fn select_http_message_signature_secret<'a>(
     if config.shared_secret.is_empty() {
         return Err("HTTP message signature secret is not configured".to_string());
     }
-    Ok(config.shared_secret.as_slice())
+    Ok(SelectedKeyMaterial::Hmac(&config.shared_secret))
 }
 
 struct ParsedSignatureInput {
@@ -2050,6 +2080,66 @@ mod tests {
             error.contains("host header is not valid UTF-8"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn http_signature_verifies_public_keys_and_binds_algorithm_to_keyid() {
+        use base64::engine::general_purpose::STANDARD;
+        use ed25519_dalek::{Signer as _, pkcs8::DecodePrivateKey as _};
+        let mut req = axum::http::Request::builder()
+            .uri("https://example.com/path")
+            .header("host", "example.com")
+            .header(
+                "content-digest",
+                "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:",
+            )
+            .body(axum::body::Body::empty())
+            .unwrap();
+        for (alg, pair) in [
+            ("EdDSA", qid_crypto::jwk::generate_eddsa("signer").unwrap()),
+            ("ES256", qid_crypto::jwk::generate_es256("signer").unwrap()),
+        ] {
+            let server = serde_json::from_value(serde_json::json!({
+                "listen": "127.0.0.1:8443", "public_base_url": "https://example.com",
+                "http_message_signatures": {"enabled": true, "keys": [
+                    {"key_id": "mac", "shared_secret": "s".repeat(32)},
+                    {"key_id": "signer", "public_key_jwk": serde_json::to_string(&pair.public_jwk).unwrap()}
+                ]}
+            })).unwrap();
+            let config = HttpMessageSignatureConfig::for_server_config(&server);
+            let input = format!(
+                r#"sig1=("@method" "@authority" "@path" "content-digest");keyid="signer";alg="{alg}";created={}"#,
+                qid_core::util::now_seconds()
+            );
+            let base = build_signature_base(&req, &parse_signature_input(&input).unwrap()).unwrap();
+            let bytes = if alg == "EdDSA" {
+                let key = ed25519_dalek::SigningKey::from_pkcs8_pem(&pair.private_pem).unwrap();
+                key.sign(base.as_bytes()).to_bytes().to_vec()
+            } else {
+                let key = p256::ecdsa::SigningKey::from_pkcs8_pem(&pair.private_pem).unwrap();
+                let sig: p256::ecdsa::Signature = key.sign(base.as_bytes());
+                sig.to_bytes().to_vec()
+            };
+            let signature = format!("sig1=:{}:", STANDARD.encode(bytes));
+            verify_http_message_signature(&req, &input, &signature, &config).unwrap();
+            for wrong in [
+                input.replace("signer", "mac"),
+                input.replace(alg, "hmac-sha256"),
+            ] {
+                assert!(
+                    verify_http_message_signature(&req, &wrong, &signature, &config)
+                        .unwrap_err()
+                        .contains("not allowed")
+                );
+            }
+            *req.method_mut() = axum::http::Method::POST;
+            assert!(
+                verify_http_message_signature(&req, &input, &signature, &config)
+                    .unwrap_err()
+                    .contains("mismatch")
+            );
+            *req.method_mut() = axum::http::Method::GET;
+        }
     }
 
     #[test]

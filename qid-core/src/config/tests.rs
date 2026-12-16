@@ -934,6 +934,53 @@ fn server_dcr_registration_access_token_ttl_defaults_and_rejects_zero() {
 }
 
 #[test]
+fn http_message_signature_keys_require_one_supported_key() {
+    let secret = "s".repeat(32);
+    let ed = r#"{"kty":"OKP","crv":"Ed25519","x":"coordinate"}"#;
+    for (fields, valid) in [
+        (String::new(), false),
+        (format!("shared_secret: {secret}"), true),
+        ("shared_secret: short".into(), false),
+        (format!("public_key_jwk: '{ed}'"), true),
+        (
+            format!("shared_secret: {secret}\n    public_key_jwk: '{ed}'"),
+            false,
+        ),
+        (
+            r#"public_key_jwk: '{"kty":"RSA","crv":"Ed25519","x":"x"}'"#.into(),
+            false,
+        ),
+        (
+            r#"public_key_jwk: '{"kty":"OKP","crv":"Ed25519"}'"#.into(),
+            false,
+        ),
+        (
+            r#"public_key_jwk: '{"kty":"EC","crv":"P-256","x":"x"}'"#.into(),
+            false,
+        ),
+        (
+            r#"public_key_jwk: '{"kty":"EC","crv":"P-256","x":"x","y":"y"}'"#.into(),
+            true,
+        ),
+    ] {
+        let yaml = format!("enabled: true\nkeys:\n  - key_id: signer\n    {fields}");
+        let config: HttpMessageSignaturesConfig =
+            Figment::new().merge(Yaml::string(&yaml)).extract().unwrap();
+        if valid {
+            config.validate().unwrap();
+        } else {
+            assert!(
+                config
+                    .validate()
+                    .unwrap_err()
+                    .message()
+                    .contains("server.http_message_signatures.keys")
+            );
+        }
+    }
+}
+
+#[test]
 fn server_max_dcr_limit_above_content_digest_cap_rejected_with_digest() {
     assert_eq!(CONTENT_DIGEST_MAX_BODY_BYTES, 16 * 1024 * 1024);
     let mut config = minimal_config();

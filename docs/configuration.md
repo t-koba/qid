@@ -407,6 +407,11 @@ Important subkeys:
 - `tls.client_crls`: optional PEM or DER CRLs enforced by the client certificate path verifier. CRLs require `tls.client_ca`, and unknown revocation status fails closed. A CRL past its `nextUpdate` is expired and fails closed. Configure at most one CRL per issuer name: ambiguous same-issuer sets are rejected independent of file order. Atomically replace a CRL during rotation rather than configuring overlapping revisions; distinct-issuer CRLs remain supported.
 - `tls.ocsp_responses`: optional list in server certificate-chain order. Each entry is a path to a non-empty DER OCSP response or `null`; the list cannot exceed the chain length, and omitting it or leaving it empty disables stapling. qid never fetches or substitutes OCSP responses. The default `tls-rustls` listener staples only the leaf via RFC 6066: later entries must be `null`, and populated non-leaf entries fail closed. The opt-in `tls-qid` listener (build with `--no-default-features --features tls-qid`, without `tls-rustls`) instead sends the configured responses in chain order as an RFC 6961 TLS 1.2 `ocsp_multi` multi-response; it requires a P-256 server key and rejects `client_ca` and `client_crls` because it does not authenticate client certificates.
 - `http_message_signatures`: enables RFC 9421-style verification around signed back-channel routes.
+  With `keys` configured, each signature must supply a `keyid` matching a unique, non-empty `key_id` in the list. Each entry needs exactly one of:
+  - `shared_secret`: at least 32 bytes for `alg="hmac-sha256"` (the default when `alg` is omitted).
+  - `public_key_jwk`: a JSON **string** containing an Ed25519 public JWK (`OKP`, `Ed25519`, `x`) for `alg="eddsa"` or a P-256 public JWK (`EC`, `P-256`, `x`, `y`) for `alg="es256"`. Use base64url coordinates and raw 64-byte signatures (ES256 uses `R || S`, not DER).
+
+  Without `keys`, configure `http_message_signatures.shared_secret` for HMAC and optionally pin `http_message_signatures.key_id`. This secret is not a fallback for unknown key IDs in a configured list.
 - `cors.allowed_origins`: absolute HTTP(S) origins or `*`.
 - `cors.allow_credentials`: cannot be combined with wildcard origin.
 - `paths`: configurable canonical paths for health, discovery, OAuth, session auth, WebAuthn, PEP, logout, CAPPORT details, and related endpoints.

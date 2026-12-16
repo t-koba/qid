@@ -742,9 +742,7 @@ async fn start_network_aaa_listeners_inner(
                 .map(|secret| secret.as_bytes().to_vec())
                 .context("network-aaa shared_secret is required for legacy RADIUS")
         };
-        let authorizer = build_radius_authorizer(repo.clone(), &realm.id, network_aaa.eap_tls)
-            .await
-            .with_context(|| format!("failed to build RADIUS authorizer for realm {}", realm.id))?;
+        let authorizer = build_radius_authorizer(repo.clone(), &realm.id, network_aaa.eap_tls);
         let eap_tls = radius_eap_tls::RadiusEapTls::new(realm).with_context(|| {
             format!("failed to configure RADIUS EAP-TLS for realm {}", realm.id)
         })?;
@@ -1010,56 +1008,67 @@ async fn start_network_aaa_listeners_inner(
     Ok(())
 }
 
-async fn build_radius_authorizer(
+fn build_radius_authorizer(
     repo: Arc<AnyRepository>,
     realm_id: &str,
     require_eap_tls: bool,
-) -> anyhow::Result<qid_network::server::RadiusAccessAuthorizer> {
-    let realm = RealmId::from(realm_id);
-    let users = repo.list_users(&realm).await?;
-    let mut allowed_subjects = HashSet::new();
-    for user in users {
-        allowed_subjects.insert(user.id);
-        if let Some(email) = user.email {
-            allowed_subjects.insert(email);
-        }
-    }
+) -> qid_network::server::RadiusAccessAuthorizer {
     use qid_network::server::{RadiusAccessDecision, RadiusAccessRequest, attrs};
-
-    Ok(Arc::new(move |_, user_name, request| {
-        let attributes = request.attributes();
-        if matches!(request, RadiusAccessRequest::Legacy(_))
-            && !attributes
+    let realm = RealmId::from(realm_id);
+    Arc::new(move |_, user_name, request| {
+        let repo = repo.clone();
+        let realm = realm.clone();
+        Box::pin(async move {
+            let attributes = request.attributes();
+            if matches!(request, RadiusAccessRequest::Legacy(_))
+                && !attributes
+                    .iter()
+                    .any(|attr| attr.kind == attrs::MESSAGE_AUTHENTICATOR)
+            {
+                return RadiusAccessDecision::Reject {
+                    reply_message: "RADIUS Access-Request requires Message-Authenticator"
+                        .to_string(),
+                };
+            }
+            let has_eap = attributes
                 .iter()
-                .any(|attr| attr.kind == attrs::MESSAGE_AUTHENTICATOR)
-        {
-            return RadiusAccessDecision::Reject {
-                reply_message: "RADIUS Access-Request requires Message-Authenticator".to_string(),
-            };
-        }
-        let has_eap = attributes
-            .iter()
-            .any(|attr| attr.kind == attrs::EAP_MESSAGE);
-        if has_eap || require_eap_tls {
-            return RadiusAccessDecision::Reject {
-                reply_message: "EAP method authentication is not implemented".to_string(),
-            };
-        }
+                .any(|attr| attr.kind == attrs::EAP_MESSAGE);
+            if has_eap || require_eap_tls {
+                return RadiusAccessDecision::Reject {
+                    reply_message: "EAP method authentication is not implemented".to_string(),
+                };
+            }
 
-        // The transport has verified the legacy Message-Authenticator or a
-        // pinned RADIUS/1.1 TLS leaf. This policy trusts that client to assert
-        // the subject; it does not verify User-Password or another user secret.
-        if allowed_subjects.contains(user_name) {
-            RadiusAccessDecision::Accept {
-                reply_message: "access accepted by directory authority".to_string(),
-                session_timeout_seconds: Some(3600),
+            // The transport has verified the legacy Message-Authenticator or a
+            // pinned RADIUS/1.1 TLS leaf. This policy trusts that client to assert
+            // the subject; it does not verify User-Password or another user secret.
+            let present = match repo.get_user_by_id_in_realm(&realm, user_name).await {
+                Ok(Some(user)) => user.id == user_name,
+                Ok(None) => match repo.get_user_by_email(&realm, user_name).await {
+                    Ok(Some(user)) => user.email.as_deref() == Some(user_name),
+                    Ok(None) => false,
+                    Err(error) => {
+                        warn!(realm = realm.as_str(), %error, "RADIUS email lookup failed; denying access");
+                        false
+                    }
+                },
+                Err(error) => {
+                    warn!(realm = realm.as_str(), %error, "RADIUS user ID lookup failed; denying access");
+                    false
+                }
+            };
+            if present {
+                RadiusAccessDecision::Accept {
+                    reply_message: "access accepted by directory authority".to_string(),
+                    session_timeout_seconds: Some(3600),
+                }
+            } else {
+                RadiusAccessDecision::Reject {
+                    reply_message: "subject is not present in directory authority".to_string(),
+                }
             }
-        } else {
-            RadiusAccessDecision::Reject {
-                reply_message: "subject is not present in directory authority".to_string(),
-            }
-        }
-    }))
+        })
+    })
 }
 
 fn parse_network_bind(

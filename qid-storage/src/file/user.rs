@@ -29,11 +29,9 @@ impl UserRepository for FileRepository {
 
     async fn get_user_by_email(&self, realm_id: &RealmId, email: &str) -> QidResult<Option<User>> {
         let store = self.store.read().await;
-        let matches = store
-            .users
-            .values()
-            .filter(|u| u.realm_id == realm_id.0 && u.email.as_deref() == Some(email));
-        Ok(unique_match(matches, "ambiguous user realm/email identity")?.cloned())
+        let matches = store.user_index.owners(realm_id.as_str(), email);
+        let owner = unique_match(matches, "ambiguous user realm/email identity")?;
+        Ok(owner.and_then(|key| store.users.get(key)).cloned())
     }
 
     async fn list_user_ids_after(
@@ -292,12 +290,13 @@ impl Store {
 fn email_held_by_another<'a>(store: &Store, user: &'a User) -> Option<&'a str> {
     let email = user.email.as_deref()?;
     store
-        .users
-        .values()
-        .any(|stored| {
-            stored.id != user.id
-                && stored.realm_id == user.realm_id
-                && stored.email.as_deref() == Some(email)
+        .user_index
+        .owners(&user.realm_id, email)
+        .any(|key| {
+            store
+                .users
+                .get(key)
+                .is_some_and(|stored| stored.id != user.id)
         })
         .then_some(email)
 }

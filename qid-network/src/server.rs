@@ -77,7 +77,12 @@ impl<'a> RadiusAccessRequest<'a> {
     }
 }
 
-type RadiusAccessCallback<'a> = dyn Fn(RadiusAccessRequestContext, &str, RadiusAccessRequest<'_>) -> RadiusAccessDecision
+type RadiusAccessFuture<'a> = Pin<Box<dyn Future<Output = RadiusAccessDecision> + Send + 'a>>;
+type RadiusAccessCallback<'a> = dyn for<'r> Fn(
+        RadiusAccessRequestContext,
+        &'r str,
+        RadiusAccessRequest<'r>,
+    ) -> RadiusAccessFuture<'r>
     + Send
     + Sync
     + 'a;
@@ -87,7 +92,7 @@ type RadiusAccessCallback<'a> = dyn Fn(RadiusAccessRequestContext, &str, RadiusA
 /// authorization must rely on the authenticated method result instead.
 pub type RadiusAccessAuthorizer = Arc<RadiusAccessCallback<'static>>;
 
-fn unconfigured_access_decision() -> RadiusAccessDecision {
+async fn unconfigured_access_decision() -> RadiusAccessDecision {
     RadiusAccessDecision::Reject {
         reply_message: "RADIUS access policy is not configured".to_string(),
     }
@@ -103,7 +108,7 @@ pub async fn handle_radius_access_request(
     request_bytes: Vec<u8>,
     shared_secret: &[u8],
 ) -> QidResult<()> {
-    let encoded = handle_radius_access_request_bytes(&request_bytes, shared_secret)?;
+    let encoded = handle_radius_access_request_bytes(&request_bytes, shared_secret).await?;
     socket
         .send_to(&encoded, peer)
         .await
@@ -125,7 +130,8 @@ pub async fn handle_radius_access_request_with_authorizer(
         shared_secret,
         RadiusAccessRequestContext::Udp(peer),
         authorizer,
-    )?;
+    )
+    .await?;
     socket
         .send_to(&encoded, peer)
         .await
@@ -136,18 +142,19 @@ pub async fn handle_radius_access_request_with_authorizer(
 }
 
 /// Validate and answer a single RADIUS Access-Request packet.
-pub fn handle_radius_access_request_bytes(
+pub async fn handle_radius_access_request_bytes(
     request_bytes: &[u8],
     shared_secret: &[u8],
 ) -> QidResult<Vec<u8>> {
     process_radius_access_request(request_bytes, shared_secret, |_, _| {
-        unconfigured_access_decision()
+        Box::pin(unconfigured_access_decision())
     })
+    .await
 }
 
 /// Validate and answer a RADIUS Access-Request with its supplied transport context.
 /// The authorizer is called only after Message-Authenticator verification.
-pub fn handle_radius_access_request_bytes_with_authorizer(
+pub async fn handle_radius_access_request_bytes_with_authorizer(
     request_bytes: &[u8],
     shared_secret: &[u8],
     context: RadiusAccessRequestContext,
@@ -156,19 +163,21 @@ pub fn handle_radius_access_request_bytes_with_authorizer(
     process_radius_access_request(request_bytes, shared_secret, |user_name, request| {
         authorizer(context, user_name, RadiusAccessRequest::Legacy(request))
     })
+    .await
 }
 
-fn process_radius_access_request(
+async fn process_radius_access_request(
     request_bytes: &[u8],
     shared_secret: &[u8],
-    authorizer: impl FnOnce(&str, &RadiusPacket<'_>) -> RadiusAccessDecision,
+    authorizer: impl for<'a> FnOnce(&'a str, &'a RadiusPacket<'a>) -> RadiusAccessFuture<'a>,
 ) -> QidResult<Vec<u8>> {
     let (request, _) = verify_radius_access_request(request_bytes, shared_secret)?;
     let (code, mut attributes) = access_response(
         &request.attributes,
         |user_name| authorizer(user_name, &request),
         std::convert::identity,
-    )?;
+    )
+    .await?;
     preserve_radius_proxy_state(&request.attributes, &mut attributes);
     encode_radius_response(
         request.identifier,
@@ -180,7 +189,7 @@ fn process_radius_access_request(
 }
 
 /// Answer a RADIUS/1.1 Access-Request from an authenticated, pinned TLS peer.
-pub fn handle_radius_v11_access_request_with_authorizer(
+pub async fn handle_radius_v11_access_request_with_authorizer(
     mut request: RadiusV11Packet<'_>,
     context: RadiusAccessRequestContext,
     authorizer: &RadiusAccessCallback<'_>,
@@ -194,7 +203,8 @@ pub fn handle_radius_v11_access_request_with_authorizer(
         &request.attributes,
         |user_name| authorizer(context, user_name, RadiusAccessRequest::V11(&request)),
         response_error,
-    )?;
+    )
+    .await?;
     preserve_radius_proxy_state(&request.attributes, &mut attributes);
     encode_radius_v11_response(request.token, code, attributes).map_err(response_error)
 }
@@ -228,9 +238,9 @@ pub fn preserve_radius_proxy_state(
     );
 }
 
-fn access_response(
-    attributes: &[RadiusAttribute<'_>],
-    authorizer: impl FnOnce(&str) -> RadiusAccessDecision,
+async fn access_response<'a>(
+    attributes: &[RadiusAttribute<'a>],
+    authorizer: impl FnOnce(&'a str) -> RadiusAccessFuture<'a>,
     response_error: impl FnOnce(QidError) -> QidError,
 ) -> QidResult<RadiusResponse> {
     let eap_frame = eap_request_frame(attributes)?;
@@ -261,7 +271,9 @@ fn access_response(
         .find(|attr| attr.kind == attrs::USER_NAME)
         .and_then(|attr| std::str::from_utf8(attr.value).ok())
         .unwrap_or("");
-    decide_radius_response(user_name, eap_identifier, authorizer).map_err(response_error)
+    decide_radius_response(user_name, eap_identifier, authorizer)
+        .await
+        .map_err(response_error)
 }
 
 // Shared byte-entry gate: neither policy nor an EAP method sees an unverified request.
@@ -793,17 +805,17 @@ fn parse_complete_eap_frame(eap: &[u8]) -> QidResult<EapFrame> {
 
 type RadiusResponse = (RadiusCode, Vec<(u8, Vec<u8>)>);
 
-fn decide_radius_response(
-    user_name: &str,
+async fn decide_radius_response<'a>(
+    user_name: &'a str,
     eap_identifier: Option<u8>,
-    authorizer: impl FnOnce(&str) -> RadiusAccessDecision,
+    authorizer: impl FnOnce(&'a str) -> RadiusAccessFuture<'a>,
 ) -> QidResult<RadiusResponse> {
     let decision = if user_name.is_empty() && eap_identifier.is_none() {
         RadiusAccessDecision::Reject {
             reply_message: "missing user-name".to_string(),
         }
     } else {
-        authorizer(user_name)
+        authorizer(user_name).await
     };
     let (code, mut attributes, eap_code, reply_message) = match decision {
         RadiusAccessDecision::Accept {
@@ -1130,7 +1142,7 @@ pub async fn run_radius_server(
     run_radius_server_with_socket(
         socket,
         shared_secret,
-        Arc::new(|_, _, _| unconfigured_access_decision()),
+        Arc::new(|_, _, _| Box::pin(unconfigured_access_decision())),
         shutdown,
     )
     .await
@@ -1179,14 +1191,14 @@ pub async fn run_radius_server_with_socket_and_cache_config(
                 let cache = cache.clone();
                 tokio::spawn(async move {
                     let key = DuplicateRequestKey::new(peer, &packet);
-                    if let Ok(response) = cache.get_or_insert_with(key, || {
+                    if let Ok(response) = cache.get_or_insert_with(key,
                         handle_radius_access_request_bytes_with_authorizer(
                             &packet,
                             &secret,
                             RadiusAccessRequestContext::Udp(peer),
                             authorizer.as_ref(),
                         )
-                    }) {
+                    ).await {
                         let _ = socket.send_to(&response, peer).await;
                     }
                 });
@@ -1358,8 +1370,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn radius_v11_access_ignores_message_authenticators_before_policy() -> QidResult<()> {
+    #[tokio::test]
+    async fn radius_v11_access_ignores_message_authenticators_before_policy() -> QidResult<()> {
         use crate::radius_v11::parse_radius_v11_packet;
 
         let context = RadiusAccessRequestContext::Tls {
@@ -1398,12 +1410,13 @@ mod tests {
                     assert!(matches!(request, RadiusAccessRequest::V11(_)));
                     assert_eq!(request.attributes().len(), 1);
                     assert_eq!(request.attributes()[0].kind, attrs::USER_NAME);
-                    RadiusAccessDecision::Accept {
+                    Box::pin(std::future::ready(RadiusAccessDecision::Accept {
                         reply_message: "ok".into(),
                         session_timeout_seconds: None,
-                    }
+                    }))
                 },
-            )?;
+            )
+            .await?;
             let response = parse_radius_v11_packet(&response)?;
             assert_eq!(response.code, RadiusCode::AccessAccept);
             assert_eq!(response.token, token);
@@ -1413,8 +1426,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn access_responses_echo_proxy_state_in_order_for_every_outcome() -> QidResult<()> {
+    #[tokio::test]
+    async fn access_responses_echo_proxy_state_in_order_for_every_outcome() -> QidResult<()> {
         use crate::radius_v11::{RadiusV11Packet, parse_radius_v11_packet};
 
         let challenge = [1, 10, 0, 6, 13, 0x20];
@@ -1475,8 +1488,9 @@ mod tests {
                 &request,
                 TEST_SECRET,
                 TEST_CONTEXT,
-                &|_, _, _| decision.clone(),
-            )?;
+                &|_, _, _| Box::pin(std::future::ready(decision.clone())),
+            )
+            .await?;
             let (response, wire) = parse_radius_packet_with_wire(&answer)?;
             assert_eq!(response.code, expected_code);
             let proxy_state: Vec<_> = response
@@ -1500,8 +1514,9 @@ mod tests {
             let answer = handle_radius_v11_access_request_with_authorizer(
                 request,
                 tls_context,
-                &|_, _, _| decision.clone(),
-            )?;
+                &|_, _, _| Box::pin(std::future::ready(decision.clone())),
+            )
+            .await?;
             let response = parse_radius_v11_packet(&answer)?;
             assert_eq!(response.code, expected_code);
             assert_eq!(response.token, token);
@@ -1558,8 +1573,8 @@ mod tests {
         Ok(wire)
     }
 
-    #[test]
-    fn eap_access_challenge_round_trips_with_state_and_authenticators() -> QidResult<()> {
+    #[tokio::test]
+    async fn eap_access_challenge_round_trips_with_state_and_authenticators() -> QidResult<()> {
         let request = signed_access_request(Some(EAP_RESPONSE))?;
         let eap = [1, 10, 0, 6, 13, 0x20]; // EAP-Request with EAP-TLS Start flag.
         let state = b"opaque state";
@@ -1569,16 +1584,17 @@ mod tests {
             TEST_CONTEXT,
             &|_, user, _| {
                 assert_eq!(user, "alice");
-                RadiusAccessDecision::Challenge {
+                Box::pin(std::future::ready(RadiusAccessDecision::Challenge {
                     attributes: vec![
                         (attrs::EAP_MESSAGE, eap[..2].to_vec()),
                         (attrs::EAP_MESSAGE, eap[2..].to_vec()),
                         (attrs::STATE, state.to_vec()),
                         (attrs::REPLY_MESSAGE, b"not sent with EAP".to_vec()),
                     ],
-                }
+                }))
             },
-        )?;
+        )
+        .await?;
         let (packet, wire) = parse_radius_packet_with_wire(&answer)?;
         assert_eq!(packet.code, RadiusCode::AccessChallenge);
         assert_eq!(packet.identifier, request[1]);
@@ -1611,8 +1627,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn eap_access_request_without_username_reaches_authorizer() -> QidResult<()> {
+    #[tokio::test]
+    async fn eap_access_request_without_username_reaches_authorizer() -> QidResult<()> {
         for attributes in [
             vec![RadiusAttribute {
                 kind: attrs::EAP_MESSAGE,
@@ -1636,11 +1652,12 @@ mod tests {
                 TEST_CONTEXT,
                 &|_, user, _| {
                     assert!(user.is_empty());
-                    RadiusAccessDecision::Challenge {
+                    Box::pin(std::future::ready(RadiusAccessDecision::Challenge {
                         attributes: vec![(attrs::EAP_MESSAGE, vec![1, 9, 0, 6, 13, 0x20])],
-                    }
+                    }))
                 },
-            )?;
+            )
+            .await?;
             let response = crate::parse_radius_packet(&answer)?;
             assert_eq!(response.code, RadiusCode::AccessChallenge);
             assert_eq!(response.attributes[0].kind, attrs::MESSAGE_AUTHENTICATOR);
@@ -1650,8 +1667,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn incoming_eap_message_attributes_must_be_consecutive() -> QidResult<()> {
+    #[tokio::test]
+    async fn incoming_eap_message_attributes_must_be_consecutive() -> QidResult<()> {
         let first = &EAP_RESPONSE[..4];
         let second = &EAP_RESPONSE[4..];
         let consecutive = signed_access_request_with_attributes(vec![
@@ -1674,11 +1691,12 @@ mod tests {
             TEST_CONTEXT,
             &|_, user, _| {
                 assert_eq!(user, "alice");
-                RadiusAccessDecision::Reject {
+                Box::pin(std::future::ready(RadiusAccessDecision::Reject {
                     reply_message: "not authorized".to_string(),
-                }
+                }))
             },
-        )?;
+        )
+        .await?;
         let response = crate::parse_radius_packet(&answer)?;
         assert_eq!(response.code, RadiusCode::AccessReject);
         assert_eq!(response.attributes[0].kind, attrs::MESSAGE_AUTHENTICATOR);
@@ -1704,7 +1722,8 @@ mod tests {
             TEST_SECRET,
             TEST_CONTEXT,
             &|_, _, _| panic!("interleaved EAP attributes must not reach the authorizer"),
-        );
+        )
+        .await;
         assert!(matches!(result, Err(QidError::BadRequest { .. })));
         Ok(())
     }
@@ -1760,17 +1779,20 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn non_eap_access_challenge_preserves_reply_message() -> QidResult<()> {
+    #[tokio::test]
+    async fn non_eap_access_challenge_preserves_reply_message() -> QidResult<()> {
         let request = signed_access_request(None)?;
         let answer = handle_radius_access_request_bytes_with_authorizer(
             &request,
             TEST_SECRET,
             TEST_CONTEXT,
-            &|_, _, _| RadiusAccessDecision::Challenge {
-                attributes: vec![(attrs::REPLY_MESSAGE, b"Enter passcode".to_vec())],
+            &|_, _, _| {
+                Box::pin(std::future::ready(RadiusAccessDecision::Challenge {
+                    attributes: vec![(attrs::REPLY_MESSAGE, b"Enter passcode".to_vec())],
+                }))
             },
-        )?;
+        )
+        .await?;
         let packet = crate::parse_radius_packet(&answer)?;
         assert_eq!(packet.code, RadiusCode::AccessChallenge);
         assert_eq!(packet.attributes.len(), 2);
@@ -1780,8 +1802,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn malformed_access_challenges_fail_closed() -> QidResult<()> {
+    #[tokio::test]
+    async fn malformed_access_challenges_fail_closed() -> QidResult<()> {
         let request = signed_access_request(Some(EAP_RESPONSE))?;
         let eap = |value: &[u8]| (attrs::EAP_MESSAGE, value.to_vec());
         for (case, attributes) in [
@@ -1812,10 +1834,13 @@ mod tests {
                 &request,
                 TEST_SECRET,
                 TEST_CONTEXT,
-                &|_, _, _| RadiusAccessDecision::Challenge {
-                    attributes: attributes.clone(),
+                &|_, _, _| {
+                    Box::pin(std::future::ready(RadiusAccessDecision::Challenge {
+                        attributes: attributes.clone(),
+                    }))
                 },
-            );
+            )
+            .await;
             assert!(matches!(result, Err(QidError::BadRequest { .. })), "{case}");
         }
         let request = signed_access_request(None)?;
@@ -1823,10 +1848,13 @@ mod tests {
             &request,
             TEST_SECRET,
             TEST_CONTEXT,
-            &|_, _, _| RadiusAccessDecision::Challenge {
-                attributes: Vec::new(),
+            &|_, _, _| {
+                Box::pin(std::future::ready(RadiusAccessDecision::Challenge {
+                    attributes: Vec::new(),
+                }))
             },
-        );
+        )
+        .await;
         assert!(
             matches!(result, Err(QidError::BadRequest { .. })),
             "no challenge attributes"
@@ -1834,18 +1862,19 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn empty_username_is_rejected() -> QidResult<()> {
+    #[tokio::test]
+    async fn empty_username_is_rejected() -> QidResult<()> {
         let (code, attributes) = decide_radius_response("", None, |_| {
             panic!("missing user-name must not reach the authorizer")
-        })?;
+        })
+        .await?;
         assert_eq!(code, RadiusCode::AccessReject);
         assert_eq!(attributes[0].0, attrs::REPLY_MESSAGE);
         Ok(())
     }
 
-    #[test]
-    fn eap_request_role_reversal_gets_authenticated_no_preference_nak() -> QidResult<()> {
+    #[tokio::test]
+    async fn eap_request_role_reversal_gets_authenticated_no_preference_nak() -> QidResult<()> {
         let eap_request = [1, 31, 0, 5, 1];
         let request = signed_access_request_with_attributes(vec![RadiusAttribute {
             kind: attrs::EAP_MESSAGE,
@@ -1856,7 +1885,8 @@ mod tests {
             TEST_SECRET,
             TEST_CONTEXT,
             &|_, _, _| panic!("role reversal must not reach the authorizer"),
-        )?;
+        )
+        .await?;
         let (response, wire) = parse_radius_packet_with_wire(&answer)?;
         assert_eq!(response.code, RadiusCode::AccessReject);
         assert_eq!(response.attributes[0].kind, attrs::MESSAGE_AUTHENTICATOR);
@@ -1870,8 +1900,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn eap_outcomes_are_not_valid_access_request_input() -> QidResult<()> {
+    #[tokio::test]
+    async fn eap_outcomes_are_not_valid_access_request_input() -> QidResult<()> {
         for frame in [[3, 31, 0, 4], [4, 31, 0, 4]] {
             let request = signed_access_request_with_attributes(vec![RadiusAttribute {
                 kind: attrs::EAP_MESSAGE,
@@ -1882,18 +1912,21 @@ mod tests {
                 TEST_SECRET,
                 TEST_CONTEXT,
                 &|_, _, _| panic!("EAP outcome must not reach the authorizer"),
-            );
+            )
+            .await;
             assert!(matches!(result, Err(QidError::BadRequest { .. })));
         }
         Ok(())
     }
 
-    #[test]
-    fn named_user_is_rejected_without_authorizer_approval() -> QidResult<()> {
-        let (code, attributes) =
-            decide_radius_response("alice", None, |_| RadiusAccessDecision::Reject {
+    #[tokio::test]
+    async fn named_user_is_rejected_without_authorizer_approval() -> QidResult<()> {
+        let (code, attributes) = decide_radius_response("alice", None, |_| {
+            Box::pin(std::future::ready(RadiusAccessDecision::Reject {
                 reply_message: "not authorized".to_string(),
-            })?;
+            }))
+        })
+        .await?;
         assert_eq!(code, RadiusCode::AccessReject);
         assert!(
             attributes
@@ -1903,13 +1936,15 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn named_user_is_accepted_with_authorizer_approval() -> QidResult<()> {
-        let (code, attributes) =
-            decide_radius_response("alice", None, |_| RadiusAccessDecision::Accept {
+    #[tokio::test]
+    async fn named_user_is_accepted_with_authorizer_approval() -> QidResult<()> {
+        let (code, attributes) = decide_radius_response("alice", None, |_| {
+            Box::pin(std::future::ready(RadiusAccessDecision::Accept {
                 reply_message: "accepted".to_string(),
                 session_timeout_seconds: Some(3600),
-            })?;
+            }))
+        })
+        .await?;
         assert_eq!(code, RadiusCode::AccessAccept);
         assert!(
             attributes
@@ -1919,13 +1954,15 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn session_timeout_encodes_as_four_octet_big_endian() -> QidResult<()> {
-        let (_, attributes) =
-            decide_radius_response("alice", None, |_| RadiusAccessDecision::Accept {
+    #[tokio::test]
+    async fn session_timeout_encodes_as_four_octet_big_endian() -> QidResult<()> {
+        let (_, attributes) = decide_radius_response("alice", None, |_| {
+            Box::pin(std::future::ready(RadiusAccessDecision::Accept {
                 reply_message: "accepted".to_string(),
                 session_timeout_seconds: Some(3600),
-            })?;
+            }))
+        })
+        .await?;
         let value = attributes
             .iter()
             .find(|(kind, _)| *kind == attrs::SESSION_TIMEOUT)

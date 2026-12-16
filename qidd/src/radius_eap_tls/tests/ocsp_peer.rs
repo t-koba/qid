@@ -76,8 +76,7 @@ async fn independent_ocsp_peer() -> anyhow::Result<()> {
     let peer = Peer {
         binary: Path::new(&binary),
         dir,
-        authorizer: crate::build_radius_authorizer(repo.clone(), &config.realms[0].id, true)
-            .await?,
+        authorizer: crate::build_radius_authorizer(repo.clone(), &config.realms[0].id, true),
         repo: repo.clone(),
     };
     let listeners = crate::start_network_aaa_listeners(&config, repo)

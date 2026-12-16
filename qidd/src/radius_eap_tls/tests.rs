@@ -366,7 +366,7 @@ async fn drive_tls(
     let tls = configure(dir.path(), realm, version, mapped)?;
     let db_dir = test_db_dir()?;
     let repo = provision_repo(db_dir.path(), realm).await?;
-    let authorizer = crate::build_radius_authorizer(repo.clone(), &realm.id, true).await?;
+    let authorizer = crate::build_radius_authorizer(repo.clone(), &realm.id, true);
     if storage_error {
         let AnyRepository::Sql(sql) = &*repo else {
             anyhow::bail!("expected SQLite repository")
@@ -595,7 +595,7 @@ async fn disabled_eap_preserves_directory_assertion_and_rejects_eap() -> anyhow:
         .await?,
     );
     provision(&repo).await?;
-    let authorizer = crate::build_radius_authorizer(repo, "corp", false).await?;
+    let authorizer = crate::build_radius_authorizer(repo, "corp", false);
     let context = RadiusAccessRequestContext::Udp(SocketAddr::from(([127, 0, 0, 1], 1812)));
     for (eap, code) in [
         (&[][..], RadiusCode::AccessAccept),
@@ -607,7 +607,8 @@ async fn disabled_eap_preserves_directory_assertion_and_rejects_eap() -> anyhow:
             SECRET,
             context,
             authorizer.as_ref(),
-        )?;
+        )
+        .await?;
         let reply = verify(&wire, &response)?;
         assert_eq!(reply.code, code);
         if eap.is_empty() {
@@ -684,9 +685,9 @@ async fn non_eap_requests_do_not_serialize_the_listener() -> anyhow::Result<()> 
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        RadiusAccessDecision::Reject {
+        Box::pin(std::future::ready(RadiusAccessDecision::Reject {
             reply_message: "blocked".to_string(),
-        }
+        }))
     });
 
     let server = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;

@@ -2500,7 +2500,7 @@ const RADIUS_TEST_CONTEXT: RadiusAccessRequestContext =
 #[tokio::test]
 async fn network_aaa_authorizer_requires_message_authenticator_for_nas_assertions() {
     let (_state_dir, repo) = test_repo("network-aaa-authorizer").await;
-    repo.create_user(&User {
+    let mut user = User {
         id: "user-alice".to_string(),
         realm_id: "corp".to_string(),
         email: Some("alice@example.com".to_string()),
@@ -2509,13 +2509,12 @@ async fn network_aaa_authorizer_requires_message_authenticator_for_nas_assertion
         failed_login_attempts: 0,
         locked_until: None,
         org: None,
-    })
-    .await
-    .expect("user should be stored");
-
-    let authorizer = build_radius_authorizer(repo.clone(), "corp", false)
+    };
+    repo.create_user(&user)
         .await
-        .expect("authorizer should build");
+        .expect("user should be stored");
+
+    let authorizer = build_radius_authorizer(repo.clone(), "corp", false);
     let unauthenticated = qid_network::RadiusPacket {
         code: qid_network::RadiusCode::AccessRequest,
         identifier: 1,
@@ -2527,7 +2526,8 @@ async fn network_aaa_authorizer_requires_message_authenticator_for_nas_assertion
             RADIUS_TEST_CONTEXT,
             "alice@example.com",
             qid_network::server::RadiusAccessRequest::Legacy(&unauthenticated)
-        ),
+        )
+        .await,
         qid_network::server::RadiusAccessDecision::Reject { .. }
     ));
 
@@ -2539,22 +2539,25 @@ async fn network_aaa_authorizer_requires_message_authenticator_for_nas_assertion
         }],
         ..unauthenticated
     };
-    assert!(matches!(
-        authorizer(
-            RADIUS_TEST_CONTEXT,
-            "alice@example.com",
-            qid_network::server::RadiusAccessRequest::Legacy(&request_with_message_authenticator)
-        ),
-        qid_network::server::RadiusAccessDecision::Accept { .. }
-    ));
-    assert!(matches!(
-        authorizer(
-            RADIUS_TEST_CONTEXT,
-            "mallory@example.com",
-            qid_network::server::RadiusAccessRequest::Legacy(&request_with_message_authenticator)
-        ),
-        qid_network::server::RadiusAccessDecision::Reject { .. }
-    ));
+    let accepted = async |name: &str| {
+        matches!(
+            authorizer(
+                RADIUS_TEST_CONTEXT,
+                name,
+                qid_network::server::RadiusAccessRequest::Legacy(
+                    &request_with_message_authenticator
+                )
+            )
+            .await,
+            qid_network::server::RadiusAccessDecision::Accept { .. }
+        )
+    };
+    assert!(accepted("alice@example.com").await);
+    assert!(!accepted("Alice@example.com").await);
+    user.email = Some("renamed@example.com".into());
+    repo.update_user(&user, Some("corp")).await.unwrap();
+    assert!(!accepted("alice@example.com").await);
+    assert!(accepted("renamed@example.com").await);
 }
 
 #[tokio::test]
@@ -2572,9 +2575,7 @@ async fn network_aaa_legacy_authorizer_rejects_eap() {
     })
     .await
     .expect("user should be stored");
-    let authorizer = build_radius_authorizer(repo, "corp", false)
-        .await
-        .expect("authorizer should build");
+    let authorizer = build_radius_authorizer(repo, "corp", false);
     let message_authenticator = [0u8; 16];
     let eap_identity = [2u8, 1, 0, 5, b'a'];
     let request = qid_network::RadiusPacket {
@@ -2597,7 +2598,8 @@ async fn network_aaa_legacy_authorizer_rejects_eap() {
             RADIUS_TEST_CONTEXT,
             "alice@example.com",
             qid_network::server::RadiusAccessRequest::Legacy(&request)
-        ),
+        )
+        .await,
         qid_network::server::RadiusAccessDecision::Reject { .. }
     ));
 }

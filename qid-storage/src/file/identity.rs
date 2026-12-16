@@ -3,38 +3,45 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 type Key = (String, String);
 
-/// Derived under the store lock. Count aliases so removing one ambiguous
-/// legacy record does not hide another record's identifier.
+/// Derived under the store lock. Keep every matching store key so legacy
+/// duplicates remain detectable until the ambiguity is resolved.
 #[derive(Debug, Clone, Default)]
 pub(super) struct IdentityIndex {
     ids: BTreeSet<Key>,
-    aliases: BTreeMap<Key, usize>,
+    aliases: BTreeMap<Key, Vec<String>>,
 }
 
 impl IdentityIndex {
-    fn insert(&mut self, realm: &str, id: &str, alias: Option<&str>) {
+    fn insert(&mut self, owner: &str, realm: &str, id: &str, alias: Option<&str>) {
         if !id.trim().is_empty() {
             self.ids.insert((realm.into(), id.into()));
         }
-        if let Some(value) = alias.filter(|v| !v.trim().is_empty()) {
-            *self
-                .aliases
+        if let Some(value) = alias {
+            self.aliases
                 .entry((realm.into(), value.into()))
-                .or_default() += 1;
+                .or_default()
+                .push(owner.into());
         }
     }
 
-    fn remove(&mut self, realm: String, id: String, alias: Option<String>) {
+    fn remove(&mut self, owner: &str, realm: String, id: String, alias: Option<String>) {
         self.ids.remove(&(realm.clone(), id));
         if let Some(value) = alias {
             let key = (realm, value);
-            if let Some(count) = self.aliases.get_mut(&key) {
-                *count -= 1;
-                if *count == 0 {
+            if let Some(owners) = self.aliases.get_mut(&key) {
+                owners.retain(|key| key != owner);
+                if owners.is_empty() {
                     self.aliases.remove(&key);
                 }
             }
         }
+    }
+
+    pub(super) fn owners(&self, realm: &str, alias: &str) -> impl Iterator<Item = &String> {
+        self.aliases
+            .get(&(realm.into(), alias.into()))
+            .into_iter()
+            .flatten()
     }
 
     pub(super) fn page(
@@ -53,8 +60,9 @@ impl IdentityIndex {
             realm: &str,
             limit: usize,
         ) -> Vec<String> {
-            keys.take(limit)
-                .take_while(|(r, _)| r == realm)
+            keys.take_while(|(r, _)| r == realm)
+                .filter(|(_, value)| !value.trim().is_empty())
+                .take(limit)
                 .map(|(_, value)| value.clone())
                 .collect()
         }
@@ -69,45 +77,45 @@ impl IdentityIndex {
 impl Store {
     pub(super) fn rebuild_identity_indexes(&mut self) {
         self.user_index = IdentityIndex::default();
-        for user in self.users.values() {
+        for (key, user) in &self.users {
             self.user_index
-                .insert(&user.realm_id, &user.id, user.email.as_deref());
+                .insert(key, &user.realm_id, &user.id, user.email.as_deref());
         }
         self.rebuild_service_account_index();
     }
 
     pub(super) fn rebuild_service_account_index(&mut self) {
         self.service_account_index = IdentityIndex::default();
-        for sa in self.service_accounts.values() {
+        for (key, sa) in &self.service_accounts {
             self.service_account_index
-                .insert(&sa.realm_id, &sa.id, Some(&sa.client_id));
+                .insert(key, &sa.realm_id, &sa.id, Some(&sa.client_id));
         }
     }
 
     pub(super) fn put_user(&mut self, user: User) {
         self.remove_user(&user.id);
         self.user_index
-            .insert(&user.realm_id, &user.id, user.email.as_deref());
+            .insert(&user.id, &user.realm_id, &user.id, user.email.as_deref());
         self.users.insert(user.id.clone(), user);
     }
 
     pub(super) fn remove_user(&mut self, id: &str) {
         if let Some(old) = self.users.remove(id) {
-            self.user_index.remove(old.realm_id, old.id, old.email);
+            self.user_index.remove(id, old.realm_id, old.id, old.email);
         }
     }
 
     pub(super) fn put_service_account(&mut self, sa: ServiceAccount) {
         self.remove_service_account(&sa.id);
         self.service_account_index
-            .insert(&sa.realm_id, &sa.id, Some(&sa.client_id));
+            .insert(&sa.id, &sa.realm_id, &sa.id, Some(&sa.client_id));
         self.service_accounts.insert(sa.id.clone(), sa);
     }
 
     pub(super) fn remove_service_account(&mut self, id: &str) {
         if let Some(old) = self.service_accounts.remove(id) {
             self.service_account_index
-                .remove(old.realm_id, old.id, Some(old.client_id));
+                .remove(id, old.realm_id, old.id, Some(old.client_id));
         }
     }
 }

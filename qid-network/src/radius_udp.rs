@@ -113,15 +113,15 @@ impl RadiusUdpDuplicateCache {
     }
 
     /// Reuse an encoded response, or generate it without holding the cache lock.
-    pub fn get_or_insert_with(
+    pub async fn get_or_insert_with(
         &self,
         key: DuplicateRequestKey,
-        generate: impl FnOnce() -> QidResult<Vec<u8>>,
+        generate: impl Future<Output = QidResult<Vec<u8>>>,
     ) -> QidResult<Arc<[u8]>> {
         if let Some(response) = self.get(&key) {
             return Ok(response);
         }
-        Ok(self.insert(key, generate()?))
+        Ok(self.insert(key, generate.await?))
     }
 
     /// Insert before sending. Concurrent completions for the same request use

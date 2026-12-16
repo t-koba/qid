@@ -118,6 +118,7 @@ pub(super) async fn serve_radsec(
                             context,
                             non_eap.as_ref(),
                         )
+                        .await
                         .map(Some)
                     }
                     Some(_) => {
@@ -242,7 +243,8 @@ async fn handle_radius_v11_request(
         };
     }
 
-    match handle_radius_v11_access_request_with_authorizer(packet, context, non_eap.as_ref()) {
+    match handle_radius_v11_access_request_with_authorizer(packet, context, non_eap.as_ref()).await
+    {
         Ok(response) => Ok(Some(response)),
         Err(error) => {
             tracing::debug!(
@@ -436,14 +438,18 @@ impl RadiusEapTls {
                 let non_eap = Arc::clone(&non_eap);
                 let cache = Arc::clone(cache);
                 tokio::spawn(async move {
-                    if let Ok(response) = cache.get_or_insert_with(key, || {
-                        handle_radius_access_request_bytes_with_authorizer(
-                            &packet,
-                            &secret,
-                            context,
-                            non_eap.as_ref(),
+                    if let Ok(response) = cache
+                        .get_or_insert_with(
+                            key,
+                            handle_radius_access_request_bytes_with_authorizer(
+                                &packet,
+                                &secret,
+                                context,
+                                non_eap.as_ref(),
+                            ),
                         )
-                    }) {
+                        .await
+                    {
                         let _ = socket.send_to(&response, peer).await;
                     }
                 });

@@ -65,7 +65,7 @@ async fn serve_fixture(socket: &UdpSocket) -> io::Result<()> {
                         let RadiusAccessRequest::Legacy(request) = request else {
                             panic!("expected legacy UDP request");
                         };
-                        match request.identifier {
+                        Box::pin(std::future::ready(match request.identifier {
                             1 => RadiusAccessDecision::Accept {
                                 reply_message: "fixture accepted".into(),
                                 session_timeout_seconds: None,
@@ -79,7 +79,7 @@ async fn serve_fixture(socket: &UdpSocket) -> io::Result<()> {
                             identifier => {
                                 panic!("unexpected Access-Request identifier {identifier}")
                             }
-                        }
+                        }))
                     },
                 )
                 .await

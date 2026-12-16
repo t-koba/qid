@@ -118,13 +118,23 @@ async fn exchange_tls(
     .await?
 }
 
+fn reject_access() -> RadiusAccessAuthorizer {
+    Arc::new(|_, _, _| {
+        Box::pin(async {
+            RadiusAccessDecision::Reject {
+                reply_message: "test policy".into(),
+            }
+        })
+    })
+}
+
 #[tokio::test]
 async fn radsec_requires_pinned_leaves_and_authorizes_non_eap() -> anyhow::Result<()> {
     let db_dir = test_db_dir()?;
     let mut config = crate::tests::minimal_config();
     let realm = &mut config.realms[0];
     let repo = provision_repo(db_dir.path(), realm).await?;
-    let authorizer = crate::build_radius_authorizer(repo, &realm.id, false).await?;
+    let authorizer = crate::build_radius_authorizer(repo.clone(), &realm.id, false);
     let pki = issue_pki("localhost")?;
     let [Identity(ca, ca_key), _, mapped] = &pki;
     let unmapped = issue_leaf(ca, ca_key, "unmapped", ExtendedKeyUsagePurpose::ClientAuth)?;
@@ -172,6 +182,12 @@ async fn radsec_requires_pinned_leaves_and_authorizes_non_eap() -> anyhow::Resul
     assert_eq!(
         verify(&accept, &exchange_tls(&mut tls13, &accept).await?)?.code,
         RadiusCode::AccessAccept,
+    );
+    repo.delete_user("alice", Some(&realm.id)).await?;
+    let later = request(12, None, &[]);
+    assert_eq!(
+        verify(&later, &exchange_tls(&mut stream, &later).await?)?.code,
+        RadiusCode::AccessReject
     );
     let mut forged = accept;
     *forged.last_mut().context("signed request")? ^= 1;
@@ -416,7 +432,7 @@ async fn radsec_eap_challenge_success_and_replay_are_bound_to_the_tls_leaf() -> 
     let realm = &mut config.realms[0];
     let tls = configure(dir.path(), realm, &TLS13, true)?;
     let repo = provision_repo(db_dir.path(), realm).await?;
-    let authorizer = crate::build_radius_authorizer(repo.clone(), &realm.id, true).await?;
+    let authorizer = crate::build_radius_authorizer(repo.clone(), &realm.id, true);
     let runtime = RadiusEapTls::new(realm)?.context("runtime not configured")?;
     // Outer NAS certificates are distinct from the EAP user certificate.
     let pki = issue_pki("localhost")?;
@@ -510,9 +526,7 @@ async fn radsec_enforces_connection_cap() -> anyhow::Result<()> {
         Some(SECRET.to_vec()),
         false,
         false,
-        Arc::new(|_, _, _| RadiusAccessDecision::Reject {
-            reply_message: "unused".into(),
-        }),
+        reject_access(),
         None,
         accepting_accounting_sink(),
         shutdown,
@@ -544,9 +558,7 @@ async fn radsec_expires_incomplete_tls_handshakes() -> anyhow::Result<()> {
         Some(SECRET.to_vec()),
         false,
         false,
-        Arc::new(|_, _, _| RadiusAccessDecision::Reject {
-            reply_message: "unused".into(),
-        }),
+        reject_access(),
         None,
         accepting_accounting_sink(),
         shutdown,
@@ -587,9 +599,7 @@ async fn radsec_reclaims_stalled_authenticated_streams() -> anyhow::Result<()> {
             Some(SECRET.to_vec()),
             false,
             false,
-            Arc::new(|_, _, _| RadiusAccessDecision::Reject {
-                reply_message: "test policy".into(),
-            }),
+            reject_access(),
             None,
             accepting_accounting_sink(),
             shutdown,
@@ -690,9 +700,7 @@ async fn radsec_accounting_over_tls_respects_enable_flag() -> anyhow::Result<()>
         Some(SECRET.to_vec()),
         true,
         false,
-        Arc::new(|_, _, _| RadiusAccessDecision::Reject {
-            reply_message: "unused".into(),
-        }),
+        reject_access(),
         None,
         accepting_accounting_sink(),
         shutdown,
@@ -712,9 +720,7 @@ async fn radsec_accounting_over_tls_respects_enable_flag() -> anyhow::Result<()>
         Some(SECRET.to_vec()),
         false,
         false,
-        Arc::new(|_, _, _| RadiusAccessDecision::Reject {
-            reply_message: "unused".into(),
-        }),
+        reject_access(),
         None,
         accepting_accounting_sink(),
         shutdown,
@@ -771,9 +777,7 @@ async fn radsec_v11_accounting_respects_enable_flag() -> anyhow::Result<()> {
             None,
             enabled,
             false,
-            Arc::new(|_, _, _| RadiusAccessDecision::Reject {
-                reply_message: "unused".into(),
-            }),
+            reject_access(),
             None,
             accepting_accounting_sink(),
             shutdown,
@@ -889,9 +893,7 @@ async fn radsec_coa_over_tls_respects_enable_flag() -> anyhow::Result<()> {
             Some(SECRET.to_vec()),
             false,
             true,
-            Arc::new(|_, _, _| RadiusAccessDecision::Reject {
-                reply_message: "unused".into(),
-            }),
+            reject_access(),
             None,
             accepting_accounting_sink(),
             shutdown,
@@ -928,9 +930,7 @@ async fn radsec_coa_over_tls_respects_enable_flag() -> anyhow::Result<()> {
             Some(SECRET.to_vec()),
             false,
             false,
-            Arc::new(|_, _, _| RadiusAccessDecision::Reject {
-                reply_message: "unused".into(),
-            }),
+            reject_access(),
             None,
             accepting_accounting_sink(),
             shutdown,
@@ -975,9 +975,7 @@ async fn radsec_v11_coa_returns_unsupported_service() -> anyhow::Result<()> {
             None,
             false,
             false,
-            Arc::new(|_, _, _| RadiusAccessDecision::Reject {
-                reply_message: "unused".into(),
-            }),
+            reject_access(),
             None,
             accepting_accounting_sink(),
             shutdown,
@@ -1014,9 +1012,7 @@ async fn radsec_accounting_sink_failure_withholds_radsec_response() -> anyhow::R
         Some(SECRET.to_vec()),
         true,
         false,
-        Arc::new(|_, _, _| RadiusAccessDecision::Reject {
-            reply_message: "unused".into(),
-        }),
+        reject_access(),
         None,
         failing_accounting_sink(),
         shutdown,
@@ -1053,9 +1049,7 @@ async fn radsec_v11_accounting_sink_failure_returns_506() -> anyhow::Result<()> 
         None,
         true,
         false,
-        Arc::new(|_, _, _| RadiusAccessDecision::Reject {
-            reply_message: "unused".into(),
-        }),
+        reject_access(),
         None,
         failing_accounting_sink(),
         shutdown,

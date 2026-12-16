@@ -172,5 +172,15 @@ async fn legacy_file_email_ambiguity_fails_closed_without_changes() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
     drop(repo);
     assert_eq!(std::fs::read(&path).unwrap(), before);
+    let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
+    repo.delete_user(&first.id, Some("a")).await.unwrap();
+    assert_eq!(
+        repo.get_user_by_email(&"a".into(), "a@example.com")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        second.id
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }

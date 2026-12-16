@@ -409,7 +409,7 @@ Important subkeys:
 - `http_message_signatures`: enables RFC 9421-style verification around signed back-channel routes.
   With `keys` configured, each signature must supply a `keyid` matching a unique, non-empty `key_id` in the list. Each entry needs exactly one of:
   - `shared_secret`: at least 32 bytes for `alg="hmac-sha256"` (the default when `alg` is omitted).
-  - `public_key_jwk`: a JSON **string** containing an Ed25519 public JWK (`OKP`, `Ed25519`, `x`) for `alg="ed25519"` or a P-256 public JWK (`EC`, `P-256`, `x`, `y`) for `alg="ecdsa-p256-sha256"` (the RFC 9421 registered algorithm identifiers). Use base64url coordinates and raw 64-byte signatures (`ecdsa-p256-sha256` uses `R || S`, not DER).
+  - `public_key_jwk`: a JSON **string** containing an Ed25519 public JWK (`OKP`, `Ed25519`, `x`) for `alg="ed25519"` or a P-256 public JWK (`EC`, `P-256`, `x`, `y`) for `alg="ecdsa-p256-sha256"` (the RFC 9421 registered algorithm identifiers). Use base64url coordinates and raw 64-byte signatures (`ecdsa-p256-sha256` uses `R || S`, not DER). The layer parses and validates keys at startup; an unusable public key stops startup with an error naming its `key_id`.
 
   Without `keys`, configure `http_message_signatures.shared_secret` for HMAC and optionally pin `http_message_signatures.key_id`. This secret is not a fallback for unknown key IDs in a configured list.
 - `cors.allowed_origins`: absolute HTTP(S) origins or `*`.

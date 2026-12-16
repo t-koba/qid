@@ -14,7 +14,9 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use http_body_util::BodyExt;
 use qid_core::config::{CONTENT_DIGEST_MAX_BODY_BYTES, CorsConfig, HstsConfig, ServerPaths};
+use qid_core::error::{QidError, QidResult};
 use qid_core::util::has_valid_percent_escapes;
+use qid_crypto::jwk::{ParsedHttpSignaturePublicKey, parse_http_message_signature_public_key};
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 use tracing::{Instrument, info, warn};
 use url::{Origin, Url};
@@ -496,23 +498,29 @@ impl HttpMessageSignatureConfig {
     /// request-byte budget as per-route overrides for both DCR paths.
     /// `qidd` builds its layer through this constructor so the wiring a
     /// deployment runs and the wiring tests exercise cannot drift.
-    pub fn for_server_config(server: &qid_core::config::ServerConfig) -> Self {
+    pub fn for_server_config(server: &qid_core::config::ServerConfig) -> QidResult<Self> {
         let sig = &server.http_message_signatures;
-        Self {
+        Ok(Self {
             shared_secret: sig.shared_secret.clone().unwrap_or_default().into_bytes(),
             key_id: sig.key_id.clone(),
             keys: sig
                 .keys
                 .iter()
-                .map(|key| HttpMessageSignatureKey {
-                    key_id: key.key_id.clone(),
-                    shared_secret: key.shared_secret.clone().unwrap_or_default().into_bytes(),
-                    public_key_jwk: key
-                        .public_key_jwk
-                        .as_deref()
-                        .and_then(|s| serde_json::from_str(s).ok()),
+                .map(|key| {
+                    let public_key = key.public_key_jwk.as_deref().map(|json| {
+                        let invalid = || QidError::Config {
+                            message: format!("server.http_message_signatures.keys key_id '{}' public_key_jwk is not a usable Ed25519/P-256 public key", key.key_id),
+                        };
+                        let jwk = serde_json::from_str(json).map_err(|_| invalid())?;
+                        parse_http_message_signature_public_key(&jwk).map_err(|_| invalid())
+                    }).transpose()?;
+                    Ok(HttpMessageSignatureKey {
+                        key_id: key.key_id.clone(),
+                        shared_secret: key.shared_secret.clone().unwrap_or_default().into_bytes(),
+                        public_key,
+                    })
                 })
-                .collect(),
+                .collect::<QidResult<_>>()?,
             max_age_seconds: sig.max_age_seconds,
             require_content_digest: sig.require_content_digest,
             max_body_bytes: CONTENT_DIGEST_MAX_BODY_BYTES,
@@ -526,7 +534,7 @@ impl HttpMessageSignatureConfig {
                     max_body_bytes: server.max_dcr_request_bytes,
                 },
             ],
-        }
+        })
     }
 }
 
@@ -562,7 +570,7 @@ impl Default for HttpMessageSignatureConfig {
 pub struct HttpMessageSignatureKey {
     pub key_id: String,
     pub shared_secret: Vec<u8>,
-    pub public_key_jwk: Option<serde_json::Value>,
+    pub public_key: Option<ParsedHttpSignaturePublicKey>,
 }
 
 /// Read the single Signature-Input and Signature field lines of a request.
@@ -660,10 +668,8 @@ fn verify_http_message_signature(
     let key = select_http_message_signature_key(config, parsed.key_id.as_deref())?;
     let allowed = match key {
         SelectedKeyMaterial::Hmac(_) => parsed.algorithm.eq_ignore_ascii_case("hmac-sha256"),
-        SelectedKeyMaterial::Jwk(jwk) => {
-            (parsed.algorithm.eq_ignore_ascii_case("ed25519") && jwk["kty"] == "OKP")
-                || (parsed.algorithm.eq_ignore_ascii_case("ecdsa-p256-sha256")
-                    && jwk["kty"] == "EC")
+        SelectedKeyMaterial::PublicKey(key) => {
+            parsed.algorithm.eq_ignore_ascii_case(key.algorithm())
         }
     };
     if !allowed {
@@ -702,20 +708,15 @@ fn verify_http_message_signature(
             mac.update(canonical.as_bytes());
             mac.verify_slice(&signature_bytes).map_err(|_| mismatch())
         }
-        SelectedKeyMaterial::Jwk(jwk) => {
-            let verify = if parsed.algorithm.eq_ignore_ascii_case("ed25519") {
-                qid_crypto::jwk::verify_ed25519_signature
-            } else {
-                qid_crypto::jwk::verify_es256_signature
-            };
-            verify(jwk, canonical.as_bytes(), &signature_bytes).map_err(|_| mismatch())
-        }
+        SelectedKeyMaterial::PublicKey(key) => key
+            .verify(canonical.as_bytes(), &signature_bytes)
+            .map_err(|_| mismatch()),
     }
 }
 
 enum SelectedKeyMaterial<'a> {
     Hmac(&'a [u8]),
-    Jwk(&'a serde_json::Value),
+    PublicKey(&'a ParsedHttpSignaturePublicKey),
 }
 
 fn select_http_message_signature_key<'a>(
@@ -735,9 +736,9 @@ fn select_http_message_signature_key<'a>(
             return Ok(SelectedKeyMaterial::Hmac(&key.shared_secret));
         }
         return key
-            .public_key_jwk
+            .public_key
             .as_ref()
-            .map(SelectedKeyMaterial::Jwk)
+            .map(SelectedKeyMaterial::PublicKey)
             .ok_or_else(|| "HTTP message signature key is not configured".to_string());
     }
     if let Some(expected_key_id) = config.key_id.as_deref()
@@ -2084,6 +2085,31 @@ mod tests {
     }
 
     #[test]
+    fn http_signature_assembly_rejects_unusable_public_keys() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let short = URL_SAFE_NO_PAD.encode([0; 16]);
+        let zero = URL_SAFE_NO_PAD.encode([0; 32]);
+        for json in [
+            serde_json::json!({"kty":"OKP", "crv":"Ed25519", "x":short}).to_string(),
+            serde_json::json!({"kty":"EC", "crv":"P-256", "x":zero, "y":zero}).to_string(),
+            "{invalid".to_string(),
+        ] {
+            let server = serde_json::from_value(serde_json::json!({
+                "listen": "127.0.0.1:8443", "public_base_url": "https://example.com",
+                "http_message_signatures": {"enabled": true, "keys": [
+                    {"key_id": "broken-signer", "public_key_jwk": json}
+                ]}
+            }))
+            .unwrap();
+            let err = HttpMessageSignatureConfig::for_server_config(&server)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("broken-signer"));
+            assert!(!err.contains(&short) && !err.contains(&json));
+        }
+    }
+
+    #[test]
     fn http_signature_verifies_public_keys_and_binds_algorithm_to_keyid() {
         use base64::engine::general_purpose::STANDARD;
         use ed25519_dalek::{Signer as _, pkcs8::DecodePrivateKey as _};
@@ -2113,7 +2139,7 @@ mod tests {
                     {"key_id": "signer", "public_key_jwk": serde_json::to_string(&pair.public_jwk).unwrap()}
                 ]}
             })).unwrap();
-            let config = HttpMessageSignatureConfig::for_server_config(&server);
+            let config = HttpMessageSignatureConfig::for_server_config(&server).unwrap();
             let input = format!(
                 r#"sig1=("@method" "@authority" "@path" "content-digest");keyid="signer";alg="{alg}";created={}"#,
                 qid_core::util::now_seconds()
@@ -2477,7 +2503,7 @@ mod tests {
                 qid_core::config::DEFAULT_DCR_REGISTRATION_ACCESS_TOKEN_TTL_SECONDS,
             trust_chain_max_depth: qid_core::config::DEFAULT_FEDERATION_TRUST_CHAIN_MAX_DEPTH,
         };
-        let assembly = HttpMessageSignatureConfig::for_server_config(&server);
+        let assembly = HttpMessageSignatureConfig::for_server_config(&server).unwrap();
         assert_eq!(assembly.max_body_bytes, CONTENT_DIGEST_MAX_BODY_BYTES);
         assert_eq!(assembly.route_max_body_bytes.len(), 2);
         assert!(

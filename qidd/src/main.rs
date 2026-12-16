@@ -384,7 +384,7 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
     let paths = &config.server.paths;
     let oauth_router = if config.server.http_message_signatures.enabled {
         let sig_config =
-            qid_http::middleware::HttpMessageSignatureConfig::for_server_config(&config.server);
+            qid_http::middleware::HttpMessageSignatureConfig::for_server_config(&config.server)?;
         signed_oauth_routes::<AnyRepository>(paths, config.server.max_dcr_request_bytes)
             .route_layer(axum::middleware::from_fn_with_state(
                 sig_config,

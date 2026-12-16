@@ -252,6 +252,114 @@ fn decode_coordinate(value: Option<&str>) -> QidResult<Vec<u8>> {
         })
 }
 
+/// Public coordinates for an RFC 9421 signature algorithm.
+#[derive(Debug, Clone)]
+pub enum ParsedHttpSignaturePublicKey {
+    Ed25519([u8; 32]),
+    Es256 { x: [u8; 32], y: [u8; 32] },
+}
+
+impl ParsedHttpSignaturePublicKey {
+    pub fn algorithm(&self) -> &'static str {
+        match self {
+            Self::Ed25519(_) => "ed25519",
+            Self::Es256 { .. } => "ecdsa-p256-sha256",
+        }
+    }
+
+    pub fn verify(&self, message: &[u8], signature: &[u8]) -> QidResult<()> {
+        use ed25519_dalek::Verifier as _;
+        match self {
+            Self::Ed25519(x) => {
+                let signature: [u8; 64] = signature.try_into().map_err(|_| QidError::Crypto {
+                    message: "Ed25519 signature has an invalid length".to_string(),
+                })?;
+                ed25519_verifying_key(x)?
+                    .verify(message, &ed25519_dalek::Signature::from_bytes(&signature))
+                    .map_err(|_| QidError::Crypto {
+                        message: "Ed25519 signature verification failed".to_string(),
+                    })
+            }
+            Self::Es256 { x, y } => {
+                let key = es256_verifying_key(x, y)?;
+                let signature = p256::ecdsa::Signature::from_slice(signature).map_err(|_| {
+                    QidError::Crypto {
+                        message: "ES256 signature has an invalid length".to_string(),
+                    }
+                })?;
+                p256::ecdsa::signature::Verifier::verify(&key, message, &signature).map_err(|_| {
+                    QidError::Crypto {
+                        message: "ES256 signature verification failed".to_string(),
+                    }
+                })
+            }
+        }
+    }
+}
+
+fn ed25519_verifying_key(x: &[u8; 32]) -> QidResult<ed25519_dalek::VerifyingKey> {
+    ed25519_dalek::VerifyingKey::from_bytes(x).map_err(|_| QidError::Crypto {
+        message: "Ed25519 public JWK has an invalid key coordinate".to_string(),
+    })
+}
+
+fn es256_verifying_key(x: &[u8; 32], y: &[u8; 32]) -> QidResult<p256::ecdsa::VerifyingKey> {
+    let mut uncompressed = [0u8; 65];
+    uncompressed[0] = 0x04;
+    uncompressed[1..33].copy_from_slice(x);
+    uncompressed[33..].copy_from_slice(y);
+    p256::ecdsa::VerifyingKey::from_sec1_bytes(&uncompressed).map_err(|_| QidError::Crypto {
+        message: "ES256 public JWK has an invalid key coordinate".to_string(),
+    })
+}
+
+fn ed25519_coordinate(jwk: &serde_json::Value) -> QidResult<[u8; 32]> {
+    decode_coordinate(jwk.get("x").and_then(serde_json::Value::as_str))?
+        .try_into()
+        .map_err(|_| QidError::Crypto {
+            message: "Ed25519 public JWK has an invalid key coordinate".to_string(),
+        })
+}
+
+fn es256_coordinates(jwk: &serde_json::Value) -> QidResult<([u8; 32], [u8; 32])> {
+    let x = decode_coordinate(jwk.get("x").and_then(serde_json::Value::as_str))?;
+    let y = decode_coordinate(jwk.get("y").and_then(serde_json::Value::as_str))?;
+    let invalid = |_| QidError::Crypto {
+        message: "ES256 public JWK has an invalid key coordinate".to_string(),
+    };
+    Ok((
+        x.try_into().map_err(invalid)?,
+        y.try_into().map_err(invalid)?,
+    ))
+}
+
+/// Validate ingress key material independently of the JOSE `alg` member.
+pub fn parse_http_message_signature_public_key(
+    jwk: &serde_json::Value,
+) -> QidResult<ParsedHttpSignaturePublicKey> {
+    let invalid = || QidError::Crypto {
+        message: "expected an Ed25519 or P-256 public JWK".to_string(),
+    };
+    let object = jwk
+        .as_object()
+        .filter(|o| !o.contains_key("d"))
+        .ok_or_else(invalid)?;
+    let member = |name: &str| object.get(name).and_then(serde_json::Value::as_str);
+    match (member("kty"), member("crv")) {
+        (Some("OKP"), Some("Ed25519")) => {
+            let x = ed25519_coordinate(jwk)?;
+            ed25519_verifying_key(&x)?;
+            Ok(ParsedHttpSignaturePublicKey::Ed25519(x))
+        }
+        (Some("EC"), Some("P-256")) => {
+            let (x, y) = es256_coordinates(jwk)?;
+            es256_verifying_key(&x, &y)?;
+            Ok(ParsedHttpSignaturePublicKey::Es256 { x, y })
+        }
+        _ => Err(invalid()),
+    }
+}
+
 /// Verify a raw Ed25519 signature over `message` with the `x` coordinate of a
 /// public JWK.
 ///
@@ -263,21 +371,8 @@ pub fn verify_ed25519_signature(
     message: &[u8],
     signature: &[u8],
 ) -> QidResult<()> {
-    use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
-    let x = decode_coordinate(public_jwk.get("x").and_then(serde_json::Value::as_str))?;
-    let x: [u8; 32] = x.as_slice().try_into().map_err(|_| QidError::Crypto {
-        message: "Ed25519 public JWK has an invalid key coordinate".to_string(),
-    })?;
-    let signature: [u8; 64] = signature.try_into().map_err(|_| QidError::Crypto {
-        message: "Ed25519 signature has an invalid length".to_string(),
-    })?;
-    let key = VerifyingKey::from_bytes(&x).map_err(|_| QidError::Crypto {
-        message: "Ed25519 public JWK has an invalid key coordinate".to_string(),
-    })?;
-    key.verify(message, &Signature::from_bytes(&signature))
-        .map_err(|_| QidError::Crypto {
-            message: "Ed25519 signature verification failed".to_string(),
-        })
+    ParsedHttpSignaturePublicKey::Ed25519(ed25519_coordinate(public_jwk)?)
+        .verify(message, signature)
 }
 
 /// Verify a raw ECDSA P-256/SHA-256 signature over `message` with the `x`/`y`
@@ -289,29 +384,8 @@ pub fn verify_es256_signature(
     message: &[u8],
     signature: &[u8],
 ) -> QidResult<()> {
-    use p256::ecdsa::{Signature, VerifyingKey};
-    let x = decode_coordinate(public_jwk.get("x").and_then(serde_json::Value::as_str))?;
-    let y = decode_coordinate(public_jwk.get("y").and_then(serde_json::Value::as_str))?;
-    if x.len() != 32 || y.len() != 32 {
-        return Err(QidError::Crypto {
-            message: "ES256 public JWK has an invalid key coordinate".to_string(),
-        });
-    }
-    let mut uncompressed = [0u8; 65];
-    uncompressed[0] = 0x04;
-    uncompressed[1..33].copy_from_slice(&x);
-    uncompressed[33..65].copy_from_slice(&y);
-    let key = VerifyingKey::from_sec1_bytes(&uncompressed).map_err(|_| QidError::Crypto {
-        message: "ES256 public JWK has an invalid key coordinate".to_string(),
-    })?;
-    let signature = Signature::from_slice(signature).map_err(|_| QidError::Crypto {
-        message: "ES256 signature has an invalid length".to_string(),
-    })?;
-    p256::ecdsa::signature::Verifier::verify(&key, message, &signature).map_err(|_| {
-        QidError::Crypto {
-            message: "ES256 signature verification failed".to_string(),
-        }
-    })
+    let (x, y) = es256_coordinates(public_jwk)?;
+    ParsedHttpSignaturePublicKey::Es256 { x, y }.verify(message, signature)
 }
 
 /// Validate an AAuth agent public JWK with verifier-grade key parsing.
@@ -419,6 +493,18 @@ mod tests {
         generate_eddsa, generate_es256, validate_aauth_agent_public_jwk, verify_ed25519_signature,
         verify_es256_signature,
     };
+
+    #[test]
+    fn http_signature_parser_rejects_private_and_unsupported_keys() {
+        let mut jwk = serde_json::to_value(generate_eddsa("test").unwrap().public_jwk).unwrap();
+        jwk["alg"] = serde_json::json!(false);
+        assert!(super::parse_http_message_signature_public_key(&jwk).is_ok());
+        jwk["d"] = serde_json::Value::Null;
+        assert!(super::parse_http_message_signature_public_key(&jwk).is_err());
+        jwk.as_object_mut().unwrap().remove("d");
+        jwk["kty"] = serde_json::json!("RSA");
+        assert!(super::parse_http_message_signature_public_key(&jwk).is_err());
+    }
 
     #[test]
     fn public_jwk_serialization_omits_unset_optional_members() {

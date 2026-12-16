@@ -585,7 +585,7 @@ fn read_signature_headers(req: &Request) -> Result<(String, String), String> {
 
 /// Verify the `Signature-Input` and `Signature` headers on every
 /// request. The middleware is intentionally conservative: it only
-/// recognises HMAC-SHA256, EdDSA (Ed25519) and ES256 signatures over
+/// recognises `hmac-sha256`, `ed25519` and `ecdsa-p256-sha256` signatures over
 /// a subset of RFC 9421 components.
 pub async fn http_message_signatures_layer(
     config: axum::extract::State<HttpMessageSignatureConfig>,
@@ -661,8 +661,9 @@ fn verify_http_message_signature(
     let allowed = match key {
         SelectedKeyMaterial::Hmac(_) => parsed.algorithm.eq_ignore_ascii_case("hmac-sha256"),
         SelectedKeyMaterial::Jwk(jwk) => {
-            (parsed.algorithm.eq_ignore_ascii_case("eddsa") && jwk["kty"] == "OKP")
-                || (parsed.algorithm.eq_ignore_ascii_case("es256") && jwk["kty"] == "EC")
+            (parsed.algorithm.eq_ignore_ascii_case("ed25519") && jwk["kty"] == "OKP")
+                || (parsed.algorithm.eq_ignore_ascii_case("ecdsa-p256-sha256")
+                    && jwk["kty"] == "EC")
         }
     };
     if !allowed {
@@ -702,7 +703,7 @@ fn verify_http_message_signature(
             mac.verify_slice(&signature_bytes).map_err(|_| mismatch())
         }
         SelectedKeyMaterial::Jwk(jwk) => {
-            let verify = if parsed.algorithm.eq_ignore_ascii_case("eddsa") {
+            let verify = if parsed.algorithm.eq_ignore_ascii_case("ed25519") {
                 qid_crypto::jwk::verify_ed25519_signature
             } else {
                 qid_crypto::jwk::verify_es256_signature
@@ -2096,8 +2097,14 @@ mod tests {
             .body(axum::body::Body::empty())
             .unwrap();
         for (alg, pair) in [
-            ("EdDSA", qid_crypto::jwk::generate_eddsa("signer").unwrap()),
-            ("ES256", qid_crypto::jwk::generate_es256("signer").unwrap()),
+            (
+                "ed25519",
+                qid_crypto::jwk::generate_eddsa("signer").unwrap(),
+            ),
+            (
+                "ecdsa-p256-sha256",
+                qid_crypto::jwk::generate_es256("signer").unwrap(),
+            ),
         ] {
             let server = serde_json::from_value(serde_json::json!({
                 "listen": "127.0.0.1:8443", "public_base_url": "https://example.com",
@@ -2112,7 +2119,7 @@ mod tests {
                 qid_core::util::now_seconds()
             );
             let base = build_signature_base(&req, &parse_signature_input(&input).unwrap()).unwrap();
-            let bytes = if alg == "EdDSA" {
+            let bytes = if alg == "ed25519" {
                 let key = ed25519_dalek::SigningKey::from_pkcs8_pem(&pair.private_pem).unwrap();
                 key.sign(base.as_bytes()).to_bytes().to_vec()
             } else {

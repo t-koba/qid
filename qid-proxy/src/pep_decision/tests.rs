@@ -34,6 +34,23 @@ impl StateFixture {
     fn state(&self) -> Arc<SharedState<qid_storage::FileRepository>> {
         Arc::clone(&self.state)
     }
+
+    async fn read_only_state(&self) -> Arc<SharedState<qid_storage::FileRepository>> {
+        let path = self._repo._dir.path().join("store.json");
+        let repo =
+            qid_storage::FileRepository::open_read_only(path.to_str().expect("valid temp path"))
+                .await
+                .expect("read-only file repository");
+        Arc::new(
+            SharedState::new(
+                self.state.config.clone(),
+                Arc::new(repo),
+                Arc::clone(&self.state.signer),
+                serde_json::json!({}),
+            )
+            .expect("read-only shared state"),
+        )
+    }
 }
 
 fn request() -> PepDecisionRequest {
@@ -985,36 +1002,45 @@ fn fail_open_state(config: QidConfig, default_decision: &str) -> StateFixture {
 }
 
 #[tokio::test]
-async fn fail_open_audit_append_failure_is_best_effort() {
-    let dir = tempfile::tempdir().expect("test repository directory");
-    let path = dir.path().join("store.json");
-    let path_str = path.to_str().expect("valid temp path");
-    let repository = qid_storage::FileRepository::open_read_only(path_str)
-        .await
-        .expect("read-only file repository");
-    record_pep_fail_open_audit(&repository, &request(), "test").await;
+async fn fail_open_audit_append_failure_preserves_http_allow() {
+    let fixture = cache_ttl_state(fail_open_test_config("allow"), "deny").await;
+    let state = fixture.read_only_state().await;
+    let mut req = request();
+    let registration = &state.config.realms[0].pep_registrations.registrations[0];
+    req.adapter_capabilities = normalize_capabilities(&registration.capabilities);
+    req.adapter_realm_id = Some(state.config.realms[0].id.clone());
+    req.adapter_tenant_id = state.config.realms[0].tenant_id.clone();
 
-    let audit_realm = qid_core::tenant::RealmId::from("test".to_string());
+    // Prime the policy revision, then force a real decision-cache deserialization
+    // failure so the authenticated route takes the configured fail-open path.
     assert_eq!(
-        repository
-            .list_audit_events(Some(&audit_realm), 10)
+        do_check(&state, &req)
             .await
-            .unwrap()
-            .len(),
-        1,
-        "the audit append was attempted"
+            .expect("policy decision")
+            .decision,
+        "deny"
     );
-    let persisted = qid_storage::FileRepository::open_read_only(path_str)
+    let digest = pep_decision_cache_key(&req, &state.policy_revision())
+        .expect("cache key")
+        .digest;
+    let _ = state.decision_cache_put(digest, serde_json::json!({"bogus": true}), 60);
+
+    let response = check(
+        State(state.clone()),
+        bearer_headers(&pep_adapter_token(&state)),
+        JsonObject(request()),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 16_384)
         .await
-        .expect("reopen persisted store");
-    assert!(
-        persisted
-            .list_audit_events(Some(&audit_realm), 10)
-            .await
-            .unwrap()
-            .is_empty(),
-        "read-only storage did not persist the event"
-    );
+        .expect("response body");
+    let response: PepDecisionResponse = serde_json::from_slice(&body).expect("PEP response");
+    assert_eq!(response.decision, "allow");
+    assert_eq!(response.decision_id, "fail-open");
+    assert_eq!(response.ttl_ms, 0);
+    assert!(!response.cacheable);
 }
 
 #[test]

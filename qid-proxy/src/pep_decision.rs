@@ -425,7 +425,24 @@ impl TryFrom<WirePepDecisionRequest> for PepDecisionRequest {
             return Err("operation.name must not be empty".to_string());
         }
         let declared_capabilities = normalize_wire_capabilities(&value.pep.capabilities);
-        let principal = value.principal.unwrap_or_default();
+        let identity = value.principal.and_then(|principal| {
+            let present = principal.id.is_some()
+                || !principal.groups.is_empty()
+                || !principal.roles.is_empty()
+                || !principal.entitlements.is_empty()
+                || principal.device_id.is_some()
+                || !principal.posture.is_empty()
+                || principal.assurance_level.is_some();
+            present.then_some(IdentityInfo {
+                user: principal.id,
+                groups: principal.groups,
+                roles: principal.roles,
+                entitlements: principal.entitlements,
+                device_id: principal.device_id,
+                posture: principal.posture,
+                auth_strength: principal.assurance_level,
+            })
+        });
         let destination = value.risk.as_ref().and_then(|risk| {
             (risk.destination_category.is_some()
                 || risk.destination_reputation.is_some()
@@ -452,15 +469,7 @@ impl TryFrom<WirePepDecisionRequest> for PepDecisionRequest {
                 method: value.operation.method,
                 path: value.resource.path,
             }),
-            identity: Some(IdentityInfo {
-                user: principal.id,
-                groups: principal.groups,
-                roles: principal.roles,
-                entitlements: principal.entitlements,
-                device_id: principal.device_id,
-                posture: principal.posture,
-                auth_strength: principal.assurance_level,
-            }),
+            identity,
             destination,
             risk_score: value
                 .risk

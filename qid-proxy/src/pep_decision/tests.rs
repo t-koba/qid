@@ -222,6 +222,43 @@ fn pep_decision_request_accepts_qid_owned_shape() {
 }
 
 #[test]
+fn pep_decision_request_without_principal_stays_anonymous() {
+    let resource = serde_json::json!({
+        "id": "finance.example.com",
+        "host": "finance.example.com"
+    });
+    for principal in [None, Some(serde_json::json!({}))] {
+        let mut json = serde_json::json!({
+            "resource": resource,
+            "operation": { "name": "connect" },
+            "pep": { "registration": "egress-main" }
+        });
+        if let Some(principal) = principal {
+            json["principal"] = principal;
+        }
+        let req: PepDecisionRequest = serde_json::from_value(json).unwrap();
+        assert!(req.identity.is_none());
+
+        let advisory = pep_decision_risk_advisory(&req);
+        assert!(
+            advisory
+                .policy_tags
+                .iter()
+                .any(|tag| tag == "risk:anonymous"),
+            "{:?}",
+            advisory.policy_tags
+        );
+        assert!(
+            !advisory.policy_tags.iter().any(|tag| {
+                tag == "risk:missing-device" || tag == "risk:non-phishing-resistant-auth"
+            }),
+            "{:?}",
+            advisory.policy_tags
+        );
+    }
+}
+
+#[test]
 fn pep_decision_request_rejects_old_qpx_shape() {
     let json = serde_json::json!({
         "request_id": "req-1",

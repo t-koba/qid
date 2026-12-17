@@ -113,7 +113,7 @@ async fn tenant_binding_rejects_mismatch_and_missing_binding_without_writes() {
 
     // Model an existing realm whose persisted binding is missing, without a write API.
     let mut stored: serde_json::Value = serde_json::from_slice(&before).unwrap();
-    stored["realm_tenants"]
+    stored["store"]["realm_tenants"]
         .as_object_mut()
         .unwrap()
         .remove("corp");

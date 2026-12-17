@@ -1032,7 +1032,7 @@ async fn tenant_binding_missing_and_unknown_realms_fail_closed() {
     drop(repo);
     let mut stored: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    stored["realm_tenants"]
+    stored["store"]["realm_tenants"]
         .as_object_mut()
         .unwrap()
         .remove("corp");
@@ -1364,9 +1364,14 @@ async fn admin_grant_file_and_sqlite_contract() {
         } else {
             let stored: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            assert_eq!(stored["admins"].as_object().unwrap().len(), 2);
-            assert!(stored["sessions"].as_object().unwrap().is_empty());
-            assert!(stored["admin_elevations"].as_object().unwrap().is_empty());
+            assert_eq!(stored["store"]["admins"].as_object().unwrap().len(), 2);
+            assert!(stored["store"]["sessions"].as_object().unwrap().is_empty());
+            assert!(
+                stored["store"]["admin_elevations"]
+                    .as_object()
+                    .unwrap()
+                    .is_empty()
+            );
         }
         match repo {
             AnyRepository::Sql(repo) => repo.close().await,
@@ -1400,7 +1405,7 @@ async fn admin_grant_missing_file_binding_and_audit_persistence_failure_do_not_g
     drop(repo);
     let original = std::fs::read(&path).unwrap();
     let mut stored: serde_json::Value = serde_json::from_slice(&original).unwrap();
-    stored["realm_tenants"]
+    stored["store"]["realm_tenants"]
         .as_object_mut()
         .unwrap()
         .remove("corp");

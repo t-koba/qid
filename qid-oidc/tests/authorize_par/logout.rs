@@ -539,12 +539,17 @@ async fn logout_sends_caep_only_to_active_session_revoked_streams() {
 }
 
 #[tokio::test]
-async fn caep_shutdown_cancels_a_stalled_delivery_and_unregisters() {
+async fn caep_bounds_stalled_deliveries_and_releases_slots_on_timeout_and_shutdown() {
     use qid_core::event::{Event, EventBus, EventKind, GLOBAL_EVENT_BUS};
     use std::time::Duration;
 
     const EVENT: &str = "https://schemas.openid.net/secevent/caep/event-type/session-revoked";
     let mut config = test_helpers::test_config();
+    config.server.notification = Some(qid_core::config::ServerNotificationConfig {
+        provider: "https://delivery.example.com".into(),
+        timeout_seconds: 1,
+        max_concurrent_deliveries: 1,
+    });
     config.realms[0].id = "caep-cancel".into();
     config.realms[0].issuer = "https://id.example.com/realms/caep-cancel".into();
     let (app, state) = setup_with_config(config).await;
@@ -565,8 +570,10 @@ async fn caep_shutdown_cancels_a_stalled_delivery_and_unregisters() {
         axum::routing::post(move || {
             let started = started.clone();
             async move {
-                let _ = started.send(());
-                std::future::pending::<StatusCode>().await
+                let (release, wait) = tokio::sync::oneshot::channel();
+                let _ = started.send(release);
+                let _ = wait.await;
+                StatusCode::NO_CONTENT
             }
         }),
     );
@@ -601,18 +608,58 @@ async fn caep_shutdown_cancels_a_stalled_delivery_and_unregisters() {
         payload: serde_json::json!({"user_id":"cancel-user", "session_id":"cancel-session"}),
         timestamp: now,
     };
+    let start = tokio::time::Instant::now();
     GLOBAL_EVENT_BUS.publish(event.clone());
-    tokio::time::timeout(Duration::from_secs(5), requests.recv())
+    let stalled = tokio::time::timeout(Duration::from_secs(5), requests.recv())
         .await
         .expect("CAEP delivery must begin")
         .expect("server request channel must remain open");
 
+    assert_eq!(state.notification_delivery_slots.available_permits(), 0);
+    // Let the worker poll between arrivals: it must not move the backlog
+    // into tasks waiting for the occupied slot.
+    for _ in 0..4 {
+        GLOBAL_EVENT_BUS.publish(event.clone());
+        tokio::task::yield_now().await;
+    }
+    let queued = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .expect("request timeout must free the slot for the queued event")
+        .unwrap();
+    assert!(
+        start.elapsed() >= Duration::from_secs(1),
+        "requests must not overlap"
+    );
+    let _ = stalled.send(());
+    queued.send(()).unwrap();
+    let second_queued = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .expect("the single bounded channel slot may retain one more event")
+        .unwrap();
+    second_queued.send(()).unwrap();
+    publisher
+        .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(2))
+        .await;
+    assert!(
+        requests.try_recv().is_err(),
+        "the pending event and bounded channel admit no further delivery"
+    );
+
+    let publisher = qid_oidc::shared_signals::install_caep_session_revoked_publisher(state.clone());
+    GLOBAL_EVENT_BUS.publish(event.clone());
+    let _unfinished = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    GLOBAL_EVENT_BUS.publish(event.clone());
     tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_millis(500),
         publisher.shutdown_until(tokio::time::Instant::now() + Duration::from_millis(20)),
     )
     .await
     .expect("shutdown must cancel the stalled delivery after its deadline");
+    assert_eq!(state.notification_delivery_slots.available_permits(), 1);
+    let _ = _unfinished.send(());
     GLOBAL_EVENT_BUS.publish(event);
     assert!(
         tokio::time::timeout(Duration::from_millis(20), requests.recv())

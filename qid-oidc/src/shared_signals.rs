@@ -169,10 +169,17 @@ where
     F: Fn(Arc<SharedState<R>>, Event) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let (sender, receiver) = mpsc::unbounded_channel();
+    let (sender, receiver) = mpsc::channel(state.notification_delivery_capacity);
     let subscription_id = GLOBAL_EVENT_BUS.subscribe(move |event| {
-        if accepts(event) && sender.send(event.clone()).is_err() {
-            tracing::warn!("Shared Signals event could not be queued for publication");
+        if !accepts(event) {
+            return;
+        }
+        match sender.try_reserve() {
+            Ok(slot) => slot.send(event.clone()),
+            Err(mpsc::error::TrySendError::Full(())) => {
+                tracing::warn!("Shared Signals queue full; dropping incoming event");
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {}
         }
     });
     let (cancel_sender, cancel_receiver) = oneshot::channel();
@@ -186,7 +193,7 @@ where
 
 async fn run_publisher<R, F, Fut>(
     state: Arc<SharedState<R>>,
-    mut receiver: mpsc::UnboundedReceiver<Event>,
+    mut receiver: mpsc::Receiver<Event>,
     mut cancel: oneshot::Receiver<()>,
     publish: F,
 ) where
@@ -195,8 +202,9 @@ async fn run_publisher<R, F, Fut>(
     Fut: Future<Output = ()> + Send + 'static,
 {
     let mut deliveries = JoinSet::new();
+    let mut pending = None;
     let mut receiving = true;
-    while receiving || !deliveries.is_empty() {
+    while receiving || pending.is_some() || !deliveries.is_empty() {
         tokio::select! {
             biased;
             _ = &mut cancel => {
@@ -209,14 +217,25 @@ async fn run_publisher<R, F, Fut>(
                     tracing::warn!("Shared Signals delivery task failed: {error}");
                 }
             }
-            event = receiver.recv(), if receiving => match event {
-                Some(event) => {
-                    let state = state.clone();
-                    let publish = publish.clone();
-                    deliveries.spawn(async move { publish(state, event).await; });
-                }
+            event = receiver.recv(), if receiving && pending.is_none() => match event {
+                Some(event) => pending = Some(event),
                 None => receiving = false,
             },
+            permit = state.notification_delivery_slots.clone().acquire_owned(), if pending.is_some() => {
+                let Ok(permit) = permit else {
+                    tracing::warn!("Shared Signals delivery slots closed; stopping publisher");
+                    return;
+                };
+                let Some(event) = pending.take() else {
+                    continue;
+                };
+                let state = state.clone();
+                let publish = publish.clone();
+                deliveries.spawn(async move {
+                    let _permit = permit;
+                    publish(state, event).await;
+                });
+            }
         }
     }
 }
@@ -275,7 +294,7 @@ async fn publish_scim_set_event<R: Repository>(
     if subscriptions.is_empty() {
         return Ok(());
     }
-    let client = set_client()?;
+    let client = set_client(state.config.server.notification.as_ref())?;
     for subscription in subscriptions {
         if !subscription.enabled
             || !subscription
@@ -335,7 +354,7 @@ async fn publish_session_revoked<R: Repository>(
     if streams.is_empty() {
         return Ok(());
     }
-    let client = set_client()?;
+    let client = set_client(state.config.server.notification.as_ref())?;
     for stream in streams {
         if !stream.outbound_transmission
             || stream.status != "active"
@@ -391,8 +410,12 @@ async fn publish_session_revoked<R: Repository>(
     Ok(())
 }
 
-fn set_client() -> QidResult<reqwest::Client> {
+fn set_client(
+    notification: Option<&qid_core::config::ServerNotificationConfig>,
+) -> QidResult<reqwest::Client> {
+    let seconds = notification.map_or(10, |config| config.timeout_seconds);
     reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(seconds))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| internal_error("SET client build failed"))

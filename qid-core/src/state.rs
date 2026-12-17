@@ -89,7 +89,9 @@ pub struct SharedState<Repository> {
     aauth_subject_secrets: BTreeMap<String, zeroize::Zeroizing<Vec<u8>>>,
     /// Dedicated workload CAs, keyed by realm; no deployment-wide fallback.
     pub workload_cas: BTreeMap<String, WorkloadCaMaterial>,
-    /// Process-local bound for background reset persistence, delivery and audit.
+    /// Capacity of the shared notification budget, independent of current usage.
+    pub notification_delivery_capacity: usize,
+    /// Process-local slots shared by notification and Shared Signals deliveries.
     pub notification_delivery_slots: Arc<tokio::sync::Semaphore>,
     /// Optional configured notification transport. Absent by default.
     pub notification_transport:
@@ -164,6 +166,7 @@ impl<Repository> SharedState<Repository> {
             aauth_subject_secrets,
             workload_cas: BTreeMap::new(),
             notification_transport: None,
+            notification_delivery_capacity: delivery_limit,
             notification_delivery_slots: Arc::new(tokio::sync::Semaphore::new(delivery_limit)),
             jwks,
             paths,

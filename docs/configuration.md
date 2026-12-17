@@ -496,6 +496,14 @@ The per-account rolling budget is repository-backed; the task bound is per
 process. Traffic/IP controls belong at qpx ingress, not in qid, and forwarded IP
 headers are not trusted for these controls. See [the API contract](http-api.md#password-reset).
 
+Shared Signals publishers share these delivery slots. Each publisher queues up to
+`max_concurrent_deliveries` events and holds at most one additional event while
+waiting for a shared slot; it starts a task only after acquiring one. Each SET
+request uses `server.notification.timeout_seconds`.
+Without `server.notification`, the limits are 16 slots and 10 seconds per request.
+Delivery is best-effort: a full queue drops the newest event without blocking the
+caller, and shutdown can discard unfinished work.
+
 Path values must start with `/`, must not be empty, and must be unique. `paths.capport_details` must additionally contain an Axum `:realm` segment and must not reuse the fixed CAPPORT bind, unbind, or lookup path.
 
 OAuth clients using `tls_client_auth` or `self_signed_tls_client_auth` can authenticate directly to `qidd` when `tls.client_ca` is configured. The TLS layer validates the certificate path before the OAuth layer binds the SHA-256 leaf thumbprint. Authenticated PEP-provided mTLS metadata remains available for deployments that terminate client TLS at a registered enforcement point.

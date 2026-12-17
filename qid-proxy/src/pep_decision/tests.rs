@@ -259,6 +259,24 @@ fn pep_decision_request_without_principal_stays_anonymous() {
 }
 
 #[test]
+fn unrecognized_destination_reputation_is_unknown_risk() {
+    let known_good = pep_decision_risk_advisory(&request());
+    let mut req = request();
+    req.destination.as_mut().expect("destination").reputation = Some("malicous".to_string());
+
+    let advisory = pep_decision_risk_advisory(&req);
+    assert!(advisory.score > known_good.score);
+    assert!(
+        advisory
+            .policy_tags
+            .iter()
+            .any(|tag| tag == "risk:unknown-destination"),
+        "{:?}",
+        advisory.policy_tags
+    );
+}
+
+#[test]
 fn pep_decision_request_rejects_old_qpx_shape() {
     let json = serde_json::json!({
         "request_id": "req-1",

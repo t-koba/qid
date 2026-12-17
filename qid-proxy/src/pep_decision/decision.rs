@@ -16,7 +16,7 @@ pub(crate) fn pep_decision_risk_advisory(req: &PepDecisionRequest) -> PepDecisio
         subject: identity.and_then(|identity| identity.user.clone()),
         destination_reputation: destination
             .and_then(|destination| destination.reputation.as_deref())
-            .and_then(destination_reputation_from_signal)
+            .map(destination_reputation_from_signal)
             .unwrap_or(DestinationReputation::KnownGood),
         phishing_resistant_mfa_satisfied: identity
             .and_then(|identity| identity.auth_strength.as_deref())
@@ -40,7 +40,7 @@ pub(crate) fn pep_decision_risk_advisory(req: &PepDecisionRequest) -> PepDecisio
             destination_category: destination.and_then(|destination| destination.category.clone()),
             destination_reputation: destination
                 .and_then(|destination| destination.reputation.as_deref())
-                .and_then(destination_reputation_from_signal),
+                .map(destination_reputation_from_signal),
             application: destination.and_then(|destination| destination.application.clone()),
             ..PepSignal::default()
         }),
@@ -280,13 +280,12 @@ fn append_destination_risk_tags(
     }
 }
 
-fn destination_reputation_from_signal(value: &str) -> Option<DestinationReputation> {
+fn destination_reputation_from_signal(value: &str) -> DestinationReputation {
     match normalize_signal(value).as_str() {
-        "known-good" => Some(DestinationReputation::KnownGood),
-        "unknown" => Some(DestinationReputation::Unknown),
-        "suspicious" => Some(DestinationReputation::Suspicious),
-        "malicious" => Some(DestinationReputation::Malicious),
-        _ => None,
+        "known-good" => DestinationReputation::KnownGood,
+        "suspicious" => DestinationReputation::Suspicious,
+        "malicious" => DestinationReputation::Malicious,
+        _ => DestinationReputation::Unknown,
     }
 }
 

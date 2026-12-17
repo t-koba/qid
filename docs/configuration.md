@@ -861,11 +861,11 @@ Set positive integers in `realms[].protocols.scim` to override these defaults:
 `realms[].protocols.scim.custom_schemas` is empty by default. Each entry needs a
 unique schema URN, a name, a description, and one or more attributes. Do not reuse
 built-in schema IDs. Attribute names start with a letter and use ASCII letters,
-digits, `_`, or `-`. Schema IDs must be unique under [RFC 2141 lexical
-equivalence](http-api.md#user-extensions-and-write-validation): IDs that differ
-only in scheme, namespace identifier, or percent-escape hex case are duplicates;
-other namespace-specific case differences distinguish IDs. Attribute names
-match case-insensitively. Discovery and responses use the configured spelling.
+digits, `_`, or `-`. Schema IDs must be unique under ASCII case-insensitive
+comparison of the full URN, matching the schema-prefix comparison of qualified
+attribute paths in [RFC 7644 §3.10](https://www.rfc-editor.org/rfc/rfc7644.html#section-3.10):
+IDs that differ only in ASCII case are duplicates. Attribute names match
+case-insensitively. Discovery and responses use the configured spelling.
 
 The optional `storage_key` identifies persisted values and filter data, not the
 schema on the wire. It defaults to the ASCII-lowercased schema URN, so existing
@@ -873,14 +873,12 @@ rows and filters keep working. Effective keys are case-sensitive and must be
 unique within the realm. They must be non-empty and use printable ASCII without
 spaces, double quotes, or backslashes.
 
-When adding an NSS-case variant, keep the old key on the existing schema and
-assign a different key to the new one. For example, keep
-`storage_key: 'urn:example:custom'` on `urn:example:Custom` and set
-`storage_key: 'custom-case-variant'` on the new `urn:example:custom`. Both
-schemas cannot use the default, since it would give them the same key. Adding
-or removing schemas does not change another schema's key. Changing an effective
-key or reassigning it while stored data still uses it requires a reviewed data
-migration; qid does not move the values or filter data automatically.
+Changing a schema's configured ID spelling changes its default key; set the
+existing effective key explicitly with `storage_key` to keep stored values
+visible. Adding or removing schemas does not change another schema's key.
+Changing an effective key or reassigning it while stored data still uses it
+requires a reviewed data migration; qid does not move the values or filter data
+automatically.
 
 ```yaml
 # In a realm's protocols.scim block:

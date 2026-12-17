@@ -411,12 +411,12 @@ impl CustomScimAttributeConfig {
 
 impl ScimProtocolConfig {
     pub(super) fn validate_custom_schemas(&self, realm: &str) -> crate::error::QidResult<()> {
-        use crate::util::urn_lexically_eq;
         let error = |detail: &str| crate::error::QidError::Config {
             message: format!("realm {realm} SCIM custom_schemas: {detail}"),
         };
-        // Group by the case-insensitive path prefix, but check identity within each group.
-        let mut ids: HashMap<_, Vec<&CustomScimSchemaConfig>> = HashMap::new();
+        // RFC 7644 §3.10 compares a qualified path's schema prefix ASCII
+        // case-insensitively, so schema IDs must be unique case-insensitively.
+        let mut ids: HashMap<String, &CustomScimSchemaConfig> = HashMap::new();
         let mut storage_keys = HashSet::new();
         for schema in &self.custom_schemas {
             let id = schema.id.to_ascii_lowercase();
@@ -431,14 +431,9 @@ impl ScimProtocolConfig {
             {
                 return Err(error("expected a unique, non-reserved schema URN"));
             }
-            let variants = ids.entry(id).or_default();
-            if variants
-                .iter()
-                .any(|other| urn_lexically_eq(&schema.id, &other.id))
-            {
+            if ids.insert(id, schema).is_some() {
                 return Err(error("expected a unique, non-reserved schema URN"));
             }
-            variants.push(schema);
             let key = schema.storage_key();
             // SQLite filters address these keys as quoted JSON path labels.
             if key.is_empty()
@@ -512,13 +507,11 @@ impl ScimProtocolConfig {
         }
         if ids.keys().any(|id| {
             id.rsplit_once(':').is_some_and(|(prefix, name)| {
-                ids.get(prefix).is_some_and(|schemas| {
-                    schemas.iter().any(|schema| {
-                        schema
-                            .attributes
-                            .iter()
-                            .any(|attr| attr.name.eq_ignore_ascii_case(name))
-                    })
+                ids.get(prefix).is_some_and(|schema| {
+                    schema
+                        .attributes
+                        .iter()
+                        .any(|attr| attr.name.eq_ignore_ascii_case(name))
                 })
             })
         }) {

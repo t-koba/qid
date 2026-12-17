@@ -10,12 +10,8 @@ fn scim_custom_schema_config_rejects_ambiguous_or_unsupported_definitions() {
     let lower = custom_schema(LOWER_CUSTOM_URN, "Other", "customAttr");
     config.realms[0].protocols.scim.custom_schemas = vec![
         qid_core::config::CustomScimSchemaConfig {
-            storage_key: Some(LOWER_CUSTOM_URN.into()),
+            storage_key: Some("custom-key".into()),
             ..valid.clone()
-        },
-        qid_core::config::CustomScimSchemaConfig {
-            storage_key: Some(LOWER_CUSTOM_STORAGE_KEY.into()),
-            ..lower.clone()
         },
         custom_schema(CUSTOM_DISCOVERY_URN, "Profile", "label"),
     ];
@@ -23,7 +19,12 @@ fn scim_custom_schema_config_rejects_ambiguous_or_unsupported_definitions() {
 
     // Disabled protocol configuration is still validated.
     config.realms[0].protocols.scim.enabled = false;
-    let mut invalid = vec![(vec![valid.clone(), lower], "unique storage key")];
+    let mut lower_with_distinct_key = lower.clone();
+    lower_with_distinct_key.storage_key = Some("custom-case-variant".into());
+    let mut invalid = vec![
+        (vec![valid.clone(), lower], "schema URN"),
+        (vec![valid.clone(), lower_with_distinct_key], "schema URN"),
+    ];
     let mut duplicate_key = custom_schema(CUSTOM_DISCOVERY_URN, "Profile", "label");
     duplicate_key.storage_key = Some(LOWER_CUSTOM_URN.into());
     invalid.push((vec![valid.clone(), duplicate_key], "unique storage key"));
@@ -535,89 +536,99 @@ async fn configured_custom_user_extensions_round_trip_and_obey_metadata() {
 }
 
 #[tokio::test]
-async fn custom_user_schemas_with_distinct_nss_case_keep_separate_values() {
+async fn custom_user_schema_case_variant_paths_resolve_one_schema_with_canonical_output() {
     use serde_json::{Value, json};
     const USERS: &str = "/scim/v2/Users";
-    let mut upper = custom_schema(CUSTOM_URN, "Upper", "label");
-    upper.storage_key = Some(LOWER_CUSTOM_URN.into());
-    upper.attributes[0].returned = "request".into();
-    let mut lower = upper.clone();
-    lower.id = LOWER_CUSTOM_URN.into();
-    lower.storage_key = Some(LOWER_CUSTOM_STORAGE_KEY.into());
-    lower.name = "Lower".into();
-    lower
+    let mut schema = custom_schema(CUSTOM_URN, "Custom", "label");
+    schema
         .attributes
-        .extend(custom_schema(LOWER_CUSTOM_URN, "Lower", "region").attributes);
-    let (initial, repo, dir) = setup_custom_users(upper.clone()).await;
-    drop(initial);
-    let app = custom_user_app(repo.clone(), vec![upper, lower]);
+        .extend(custom_schema(CUSTOM_URN, "Custom", "region").attributes);
+    let (app, repo, dir) = setup_custom_users(schema).await;
+    let variant = CUSTOM_URN.to_ascii_uppercase();
+
     let (_, created) = custom_user_request(
         &app,
         Method::POST,
         USERS,
-        json!({"userName": "distinct", (CUSTOM_ALIAS): {"label": "upper"},
-               (LOWER_CUSTOM_URN): {"label": "lower", "region": "East"}}),
+        json!({"userName": "case-variant", (CUSTOM_URN): {"label": "Ops", "region": "East"}}),
         None,
         StatusCode::CREATED,
     )
     .await;
+    assert_eq!(
+        created[CUSTOM_URN],
+        json!({"label": "Ops", "region": "East"})
+    );
+    assert!(created.get(&variant).is_none(), "{created}");
     let id = created["id"].as_str().unwrap();
     let uri = format!("{USERS}/{id}");
-    let stored = repo.get_scim_user(id).await.unwrap().unwrap();
-    assert_eq!(stored.custom_attributes[LOWER_CUSTOM_URN]["label"], "upper");
-    assert_eq!(
-        stored.custom_attributes[LOWER_CUSTOM_STORAGE_KEY]["label"],
-        "lower"
-    );
-    let (_, replaced) = custom_user_request(
-        &app,
-        Method::PUT,
-        &uri,
-        json!({"userName": "distinct", (CUSTOM_ALIAS): {"label": "new"}}),
-        None,
-        StatusCode::OK,
-    )
-    .await;
-    assert_eq!(replaced[CUSTOM_URN], json!({"label": "new"}));
-    assert_eq!(replaced[LOWER_CUSTOM_URN], json!({"region": "East"}));
 
     let (_, selected) = custom_user_request(
         &app,
         Method::GET,
-        &format!("{uri}?attributes=URN:EXAMPLE:CUSTOM:LABEL"),
+        &format!("{uri}?attributes={variant}:LABEL"),
         Value::Null,
         None,
         StatusCode::OK,
     )
     .await;
+    assert_eq!(selected[CUSTOM_URN], json!({"label": "Ops"}));
+    assert!(selected.get(&variant).is_none(), "{selected}");
+    assert_eq!(selected["schemas"], json!([CORE_USER_SCHEMA, CUSTOM_URN]));
+
+    let (_, whole) = custom_user_request(
+        &app,
+        Method::GET,
+        &format!("{uri}?attributes={variant}"),
+        Value::Null,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(whole[CUSTOM_URN], json!({"label": "Ops", "region": "East"}));
+    assert!(whole.get(&variant).is_none(), "{whole}");
+
+    let (_, patched) = custom_user_request(
+        &app,
+        Method::PATCH,
+        &uri,
+        json!({"Operations": [
+            {"op": "replace", "path": format!("{variant}:LABEL"), "value": "Platform"},
+            {"op": "replace", "path": format!("{variant}:rEgIoN"), "value": "West"}
+        ]}),
+        None,
+        StatusCode::OK,
+    )
+    .await;
     assert_eq!(
-        selected["schemas"],
-        json!([CORE_USER_SCHEMA, CUSTOM_URN, LOWER_CUSTOM_URN])
+        patched[CUSTOM_URN],
+        json!({"label": "Platform", "region": "West"})
     );
-    assert_eq!(selected[CUSTOM_URN], json!({"label": "new"}));
-    assert_eq!(selected[LOWER_CUSTOM_URN], json!({"label": "lower"}));
-    for (attr, status) in [
-        ("rEgIoN", StatusCode::OK),
-        ("LABEL", StatusCode::BAD_REQUEST),
-    ] {
-        custom_user_request(
-            &app, Method::PATCH, &uri,
-            json!({"Operations": [{"op": "replace", "path": format!("URN:EXAMPLE:CUSTOM:{attr}"), "value": "West"}]}),
-            None, status,
-        ).await;
-        let (_, page) = custom_user_request(
-            &app,
-            Method::GET,
-            &format!("{USERS}?filter=URN:EXAMPLE:CUSTOM:{attr}%20eq%20%22West%22"),
-            Value::Null,
-            None,
-            status,
-        )
-        .await;
-        if status == StatusCode::OK {
-            assert_eq!(page["totalResults"], 1);
-        }
-    }
+    assert!(patched.get(&variant).is_none(), "{patched}");
+    assert_eq!(patched["schemas"], json!([CORE_USER_SCHEMA, CUSTOM_URN]));
+
+    let (_, page) = custom_user_request(
+        &app,
+        Method::GET,
+        &format!("{USERS}?filter={variant}:rEgIoN%20eq%20%22West%22"),
+        Value::Null,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(page["totalResults"], 1);
+    let resource = &page["Resources"][0];
+    assert_eq!(
+        resource[CUSTOM_URN],
+        json!({"label": "Platform", "region": "West"})
+    );
+    assert!(resource.get(&variant).is_none(), "{page}");
+
+    let stored = repo.get_scim_user(id).await.unwrap().unwrap();
+    assert_eq!(stored.custom_attributes.len(), 1);
+    let stored_attrs = &stored.custom_attributes[&CUSTOM_URN.to_ascii_lowercase()];
+    assert_eq!(stored_attrs["label"], "Platform");
+    assert_eq!(stored_attrs["region"], "West");
     drop((app, repo));
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -712,7 +723,7 @@ async fn legacy_lowercase_custom_storage_stays_visible_and_filterable() {
 }
 
 #[tokio::test]
-async fn custom_storage_keys_preserve_ownership_when_nss_case_variants_change() {
+async fn custom_storage_keys_preserve_ownership_across_schema_changes() {
     use serde_json::{Value, json};
     const USERS: &str = "/scim/v2/Users";
     let mut upper = custom_schema(CUSTOM_URN, "Upper", "label");
@@ -737,9 +748,10 @@ async fn custom_storage_keys_preserve_ownership_when_nss_case_variants_change() 
     upper.storage_key = Some(LOWER_CUSTOM_URN.into());
     let upper_only = upper.clone();
     // Share the label attribute so reading from the wrong storage key would expose it.
-    let mut lower = custom_schema(LOWER_CUSTOM_URN, "Lower", "label");
-    lower.storage_key = Some(LOWER_CUSTOM_STORAGE_KEY.into());
-    let app = custom_user_app(fixture.repo.clone(), vec![upper, lower.clone()]);
+    const SECOND_CUSTOM_URN: &str = "urn:example:Second";
+    let mut second = custom_schema(SECOND_CUSTOM_URN, "Second", "label");
+    second.storage_key = Some("second-custom-key".into());
+    let app = custom_user_app(fixture.repo.clone(), vec![upper, second.clone()]);
     let (_, got) = custom_user_request(
         &app,
         Method::GET,
@@ -750,8 +762,8 @@ async fn custom_storage_keys_preserve_ownership_when_nss_case_variants_change() 
     )
     .await;
     assert_eq!(got[CUSTOM_URN], legacy[CUSTOM_URN]);
-    assert!(got.get(LOWER_CUSTOM_URN).is_none(), "{got}");
-    // staffCode resolves only to Upper; the shared label path would be ambiguous.
+    assert!(got.get(SECOND_CUSTOM_URN).is_none(), "{got}");
+    // staffCode resolves only to Upper; Second has no stored values for this row.
     let (_, page) = custom_user_request(
         &app,
         Method::GET,
@@ -764,18 +776,18 @@ async fn custom_storage_keys_preserve_ownership_when_nss_case_variants_change() 
     assert_eq!(page["totalResults"], 1);
     assert_eq!(page["Resources"][0]["id"], legacy_id);
     assert_eq!(page["Resources"][0][CUSTOM_URN], legacy[CUSTOM_URN]);
-    assert!(page["Resources"][0].get(LOWER_CUSTOM_URN).is_none());
+    assert!(page["Resources"][0].get(SECOND_CUSTOM_URN).is_none());
 
     let (_, fresh) = custom_user_request(
         &app,
         Method::POST,
         USERS,
-        json!({"userName": "fresh", (LOWER_CUSTOM_URN): {"label": "fresh"}}),
+        json!({"userName": "fresh", (SECOND_CUSTOM_URN): {"label": "fresh"}}),
         None,
         StatusCode::CREATED,
     )
     .await;
-    assert_eq!(fresh[LOWER_CUSTOM_URN]["label"], "fresh");
+    assert_eq!(fresh[SECOND_CUSTOM_URN]["label"], "fresh");
     let (_, upper_fresh) = custom_user_request(
         &app,
         Method::POST,
@@ -787,8 +799,8 @@ async fn custom_storage_keys_preserve_ownership_when_nss_case_variants_change() 
     .await;
     drop(app);
 
-    // Removing Lower does not change Upper's explicit key or hide data written
-    // while both variants were configured.
+    // Removing Second does not change Upper's explicit key or hide data written
+    // while both schemas were configured.
     let app = custom_user_app(fixture.repo.clone(), vec![upper_only]);
     let upper_uri = format!("{USERS}/{}", upper_fresh["id"].as_str().unwrap());
     let (_, got) = custom_user_request(
@@ -801,7 +813,7 @@ async fn custom_storage_keys_preserve_ownership_when_nss_case_variants_change() 
     )
     .await;
     assert_eq!(got[CUSTOM_URN]["label"], "upper");
-    assert!(got.get(LOWER_CUSTOM_URN).is_none(), "{got}");
+    assert!(got.get(SECOND_CUSTOM_URN).is_none(), "{got}");
     let (_, page) = custom_user_request(
         &app,
         Method::GET,
@@ -815,9 +827,9 @@ async fn custom_storage_keys_preserve_ownership_when_nss_case_variants_change() 
     assert_eq!(page["Resources"][0]["id"], upper_fresh["id"]);
     drop(app);
 
-    // Remove Upper without changing Lower's configuration. The old key must not
-    // be inherited, and data written to Lower's explicit key must still match.
-    let app = custom_user_app(fixture.repo.clone(), vec![lower]);
+    // Remove Upper without changing Second's configuration. The old key must
+    // not be inherited, and data written to Second's explicit key must match.
+    let app = custom_user_app(fixture.repo.clone(), vec![second]);
     let (_, got) = custom_user_request(
         &app,
         Method::GET,
@@ -827,12 +839,12 @@ async fn custom_storage_keys_preserve_ownership_when_nss_case_variants_change() 
         StatusCode::OK,
     )
     .await;
-    assert!(got.get(LOWER_CUSTOM_URN).is_none(), "{got}");
+    assert!(got.get(SECOND_CUSTOM_URN).is_none(), "{got}");
     for (label, count) in [("legacy", 0), ("fresh", 1)] {
         let (_, page) = custom_user_request(
             &app,
             Method::GET,
-            &format!("{USERS}?filter={LOWER_CUSTOM_URN}:label%20eq%20%22{label}%22"),
+            &format!("{USERS}?filter={SECOND_CUSTOM_URN}:label%20eq%20%22{label}%22"),
             Value::Null,
             None,
             StatusCode::OK,
@@ -841,7 +853,7 @@ async fn custom_storage_keys_preserve_ownership_when_nss_case_variants_change() 
         assert_eq!(page["totalResults"], count, "{label}: {page}");
         if count == 1 {
             assert_eq!(page["Resources"][0]["id"], fresh["id"]);
-            assert_eq!(page["Resources"][0][LOWER_CUSTOM_URN]["label"], "fresh");
+            assert_eq!(page["Resources"][0][SECOND_CUSTOM_URN]["label"], "fresh");
         }
     }
     drop(app);
@@ -1251,8 +1263,6 @@ fn search_projection_schema() -> qid_core::config::CustomScimSchemaConfig {
 }
 
 const LOWER_CUSTOM_URN: &str = "urn:example:custom";
-
-const LOWER_CUSTOM_STORAGE_KEY: &str = "custom-case-variant";
 
 async fn assert_custom_user_get_selection(app: &Router) {
     use serde_json::{Value, json};

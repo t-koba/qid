@@ -891,12 +891,13 @@ returns each custom schema ID in its configured spelling.
 
 Writes, projection, and filter lookups use the schema's configured
 [`storage_key`](configuration.md#scim-custom-user-schemas), or its
-ASCII-lowercased URN by default. The key is not a wire ID or path alias. When
-adding an NSS-case variant, retain the old key on the existing schema and give
-the new variant a distinct key. Legacy values are returned and matched by
-filters only under the schema configured to use their stored key. Removing a
-variant does not change the other schema's key. Changing an effective key or
-reassigning a key that still holds data requires a reviewed data migration.
+ASCII-lowercased URN by default. The key is not a wire ID or path alias.
+Legacy values are returned and matched by filters only under the schema
+configured to use their stored key. Changing a schema's configured ID spelling
+changes its default key; set the existing effective key explicitly with
+`storage_key` to keep stored values visible. Removing a schema does not change
+another schema's key. Changing an effective key or reassigning a key that still
+holds data requires a reviewed data migration.
 
 A multi-valued attribute takes an array of its configured type; other attributes
 take a single value. POST, PUT, PATCH and their Bulk equivalents reject undeclared schema IDs,
@@ -933,9 +934,9 @@ the same data validation and path comparison.
 Every facet of a fully qualified attribute path, including the schema URN
 prefix, is ASCII case-insensitive in PATCH, filters, and attribute projection
 (RFC 7644 §§3.5.2, 3.10). A bare schema URN used as a PATCH path instead follows
-the standalone ID rule above. If two custom schemas differ only in NSS case and
-define the same attribute, a projection selector can match both, but PATCH
-attribute paths and filters that match both are rejected as ambiguous.
+the standalone ID rule above. Configured custom schema IDs are unique
+case-insensitively, so a qualified attribute path resolves to at most one
+extension.
 
 PATCH supports `add`, `replace`, and `remove` on an extension URN or a qualified
 extension attribute path. Supported User and Group core targets also accept the

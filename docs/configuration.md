@@ -498,13 +498,17 @@ response. The per-account rolling budget is repository-backed; the task bound is
 per process. Traffic/IP controls belong at qpx ingress, not in qid, and forwarded
 IP headers are not trusted for these controls. See [the API contract](http-api.md#password-reset).
 
-Shared Signals publishers use the separate callback pool. Each publisher queues
-up to `max_concurrent_deliveries` events and holds at most one additional event
-while waiting for a callback slot; it starts a task only after acquiring one.
-Each SET request uses `server.notification.timeout_seconds`. Without
-`server.notification`, the limits are 16 slots per pool and 10 seconds per SET
-request. Shared Signals delivery is best-effort: a full queue drops the newest
-event without blocking the caller, and shutdown can discard unfinished work.
+Shared Signals publishers and OIDC back-channel logout use the separate callback
+pool. Each Shared Signals publisher queues up to `max_concurrent_deliveries`
+events and holds at most one additional event while waiting for a callback slot;
+it starts a task only after acquiring one. Each SET request uses
+`server.notification.timeout_seconds`. OIDC logout processes eligible callbacks
+in bounded batches without discarding recipients when the pool is busy, and
+returns its completion page or redirect after the attempts finish. Each logout
+callback request has a five-second timeout. Without `server.notification`, the
+limits are 16 slots per pool and 10 seconds per SET request. Shared Signals
+delivery is best-effort: a full queue drops the newest event without blocking
+the caller, and shutdown can discard unfinished work.
 
 Path values must start with `/`, must not be empty, and must be unique. `paths.capport_details` must additionally contain an Axum `:realm` segment and must not reuse the fixed CAPPORT bind, unbind, or lookup path.
 
@@ -1699,8 +1703,9 @@ stored nonempty, verified email. Every eligible, unknown, disabled, suppressed o
 failed-delivery send returns the same generic `202` body. Rolling issuance is
 atomic per realm/account/purpose, includes failed deliveries and persists across
 restarts; attempts and one-use redemption are atomic too. Interactive notification
-capacity is bounded by `server.notification.max_concurrent_deliveries`; Shared Signals use a separate
-callback pool with the same capacity. No in-process challenge map or additional
+capacity is bounded by `server.notification.max_concurrent_deliveries`. Shared
+Signals use a separate callback pool with the same capacity. No in-process
+challenge map or additional
 rate limiter is used.
 
 Send sets/reuses `__Host-qid_email_magic_binding`, a random 32-byte browser cookie

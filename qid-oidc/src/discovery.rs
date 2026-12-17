@@ -13,7 +13,6 @@ use qid_core::{
     config::{OAuthProtocolConfig, OAuthResourceServerConfig, OidcProtocolConfig, ServerPaths},
     error::QidResult,
     jwt::{Audience, JwtClaims},
-    models::Client,
     state::SharedState,
     tenant::RealmId,
     util,
@@ -25,23 +24,19 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-async fn build_logout_token<R: Repository>(
+fn build_logout_token<R: Repository>(
     state: &SharedState<R>,
     issuer: &str,
-    user_id: &str,
+    subject: Option<&str>,
     sid: Option<&str>,
-    client: &Client,
+    client_id: &str,
 ) -> Option<String> {
     let now = util::now_seconds() as usize;
 
-    // Get the user to include in the logout token
-    let user = state.repo.get_user_by_id(user_id).await.ok().flatten();
-
-    // Build claims for logout token
     let claims = JwtClaims {
         iss: Some(issuer.to_string()),
-        sub: user.as_ref().map(|u| u.id.clone()),
-        aud: Some(Audience::single(client.client_id.clone())),
+        sub: subject.map(str::to_owned),
+        aud: Some(Audience::single(client_id.to_string())),
         exp: Some(now + 300), // 5 minutes
         nbf: Some(now),
         iat: Some(now),
@@ -61,20 +56,22 @@ async fn build_logout_token<R: Repository>(
         },
     };
 
-    // Sign the logout token
     state.signer.sign(&claims).ok()
 }
 
+struct BackchannelLogoutDelivery {
+    client_id: String,
+    uri: String,
+    token: String,
+    policy: qid_core::config::DestinationPolicyConfig,
+}
+
 async fn send_backchannel_logout(
+    client: &reqwest::Client,
     logout_uri: &str,
     logout_token: &str,
     policy: &qid_core::config::DestinationPolicyConfig,
 ) -> Result<(), String> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
-        .map_err(|_| "client_build_failed".to_string())?;
     let destination = policy
         .authorize(logout_uri)
         .map_err(|reason| reason.to_string())?;
@@ -88,6 +85,64 @@ async fn send_backchannel_logout(
         return Err("endpoint_status_failed".to_string());
     }
     Ok(())
+}
+
+async fn send_backchannel_logout_batch(
+    realm_id: &str,
+    client: reqwest::Client,
+    slots: Arc<tokio::sync::Semaphore>,
+    concurrency: usize,
+    deliveries: Vec<BackchannelLogoutDelivery>,
+) {
+    let mut deliveries = deliveries.into_iter();
+    let mut tasks = tokio::task::JoinSet::new();
+
+    loop {
+        while tasks.len() < concurrency {
+            let Some(delivery) = deliveries.next() else {
+                break;
+            };
+            let client = client.clone();
+            let slots = slots.clone();
+            tasks.spawn(async move {
+                let client_id = delivery.client_id;
+                let result = match slots.acquire_owned().await {
+                    Ok(_permit) => {
+                        send_backchannel_logout(
+                            &client,
+                            &delivery.uri,
+                            &delivery.token,
+                            &delivery.policy,
+                        )
+                        .await
+                    }
+                    Err(_) => Err("delivery_budget_closed".to_string()),
+                };
+                (client_id, result)
+            });
+        }
+
+        let Some(result) = tasks.join_next().await else {
+            break;
+        };
+        match result {
+            Ok((client_id, Err(reason))) => tracing::warn!(
+                realm_id = %realm_id,
+                client_id = %client_id,
+                purpose = "backchannel_logout",
+                reason = %reason,
+                "callback delivery failed"
+            ),
+            Ok((_client_id, Ok(()))) => {}
+            Err(error) => tracing::warn!(
+                realm_id = %realm_id,
+                purpose = "backchannel_logout",
+                reason = "callback_task_failed",
+                error = %error,
+                "callback delivery failed"
+            ),
+        }
+    }
 }
 
 /// Build OIDC discovery routes with shared state and configurable paths.
@@ -1533,10 +1588,9 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
         uri.push_str(&urlencoding::encode(value));
     }
 
-    // Shared notification phase for RP-initiated and OP-initiated logout:
-    // server-side backchannel delivery runs before any redirect or page
-    // completes the logout. Delivery is best-effort; failures are logged
-    // and never block session termination or the completion target.
+    // Backchannel requests follow session revocation and finish before a
+    // redirect or page is returned. Delivery is best-effort: failures are
+    // logged and do not change the completion target.
     let sid = session_id.as_deref();
     let mut iframes = String::new();
     if let Some(issuer) = logout_issuer.as_deref() {
@@ -1565,6 +1619,7 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
     if let Some(ref user_id) = user_id
         && let Some(issuer) = logout_issuer.as_deref()
     {
+        let mut eligible = Vec::new();
         for client in &clients_with_logout_uris {
             let Some(uri) = &client.backchannel_logout_uri else {
                 continue;
@@ -1574,19 +1629,66 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
                 .realms
                 .iter()
                 .find(|realm| realm.id == client.realm_id && realm.id == realm_id)
-                .map(|realm| &realm.client_callback_destinations.backchannel_logout);
+                .map(|realm| {
+                    realm
+                        .client_callback_destinations
+                        .backchannel_logout
+                        .clone()
+                });
             let Some(policy) = policy else {
                 tracing::warn!(realm_id = %realm_id, client_id = %client.client_id,
                     purpose = "backchannel_logout", reason = "realm_mismatch",
                     "callback delivery skipped");
                 continue;
             };
-            if let Some(token) = build_logout_token(state, issuer, user_id, sid, client).await
-                && let Err(reason) = send_backchannel_logout(uri, &token, policy).await
-            {
-                tracing::warn!(realm_id = %realm_id, client_id = %client.client_id,
-                    purpose = "backchannel_logout", reason = %reason,
-                    "callback delivery failed");
+            eligible.push((client.client_id.clone(), uri.clone(), policy));
+        }
+
+        if !eligible.is_empty() {
+            let subject = state
+                .repo
+                .get_user_by_id(user_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|user| user.id);
+            let deliveries: Vec<_> = eligible
+                .into_iter()
+                .filter_map(|(client_id, uri, policy)| {
+                    let token =
+                        build_logout_token(state, issuer, subject.as_deref(), sid, &client_id)?;
+                    Some(BackchannelLogoutDelivery {
+                        client_id,
+                        uri,
+                        token,
+                        policy,
+                    })
+                })
+                .collect();
+            if !deliveries.is_empty() {
+                let client = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(std::time::Duration::from_secs(5))
+                    .build();
+                match client {
+                    Ok(client) => {
+                        send_backchannel_logout_batch(
+                            realm_id,
+                            client,
+                            state.callback_delivery_slots.clone(),
+                            state.delivery_capacity_per_pool,
+                            deliveries,
+                        )
+                        .await;
+                    }
+                    Err(_) => {
+                        for delivery in deliveries {
+                            tracing::warn!(realm_id = %realm_id, client_id = %delivery.client_id,
+                                purpose = "backchannel_logout", reason = "client_build_failed",
+                                "callback delivery failed");
+                        }
+                    }
+                }
             }
         }
     }

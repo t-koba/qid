@@ -298,25 +298,58 @@ async fn logout_redirect_requires_registered_client_uri() {
 }
 
 #[tokio::test]
-async fn logout_attempts_backchannel_before_redirect_response() {
-    let captured: Arc<std::sync::Mutex<Vec<(String, String)>>> =
-        Arc::new(std::sync::Mutex::new(Vec::new()));
-    let capture_state = captured.clone();
-    let capture_app = Router::new().route(
+async fn logout_attempts_all_backchannel_clients_with_bounded_concurrency() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::{mpsc, oneshot};
+
+    let (started, mut requests) =
+        mpsc::unbounded_channel::<(String, String, oneshot::Sender<()>)>();
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let receiver = Router::new().route(
         "/bc/:client",
-        axum::routing::post(
-            |axum::extract::Path(client): axum::extract::Path<String>, body: String| async move {
-                capture_state.lock().unwrap().push((client, body));
-            },
-        ),
+        axum::routing::post({
+            let active = active.clone();
+            let max_active = max_active.clone();
+            move |axum::extract::Path(client): axum::extract::Path<String>, body: String| {
+                let active = active.clone();
+                let max_active = max_active.clone();
+                let started = started.clone();
+                async move {
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(current, Ordering::SeqCst);
+                    let (release, wait) = oneshot::channel();
+                    let _ = started.send((client, body, release));
+                    let _ = wait.await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                }
+            }
+        }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (app, state) = setup_with_logout_origins(vec![format!("http://127.0.0.1:{port}")]).await;
-    tokio::spawn(async move {
-        axum::serve(listener, capture_app).await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, receiver).await.unwrap() });
+
+    let mut config = test_helpers::test_config();
+    config.realms[0]
+        .client_callback_destinations
+        .backchannel_logout
+        .allowed_origins = vec![origin.clone()];
+    config.realms[0]
+        .protocols
+        .oidc
+        .authorization_code
+        .request_object_signing_alg_values
+        .push("HS256".to_string());
+    config.server.notification = Some(qid_core::config::ServerNotificationConfig {
+        provider: "https://delivery.example.com".into(),
+        timeout_seconds: 10,
+        max_concurrent_deliveries: 2,
     });
-    for client_id in ["notify-client", "notify-other"] {
+    let (app, state) = setup_with_config(config).await;
+    for client_id in ["notify-client", "notify-other", "notify-third"] {
         let mut client = state
             .repo
             .get_client_by_client_id(&"test".into(), "par-client")
@@ -325,39 +358,89 @@ async fn logout_attempts_backchannel_before_redirect_response() {
             .unwrap();
         client.id = format!("{client_id}-id");
         client.client_id = client_id.to_string();
-        client.backchannel_logout_uri = Some(format!("http://127.0.0.1:{port}/bc/{client_id}"));
+        client.backchannel_logout_uri = Some(format!("{origin}/bc/{client_id}"));
         state.repo.create_client(&client).await.unwrap();
     }
     create_browser_session(&state, "sid-logout-notify").await;
 
-    let response = post_logout(
-        app,
-        state.paths.logout.clone(),
-        "__Host-qid=sid-logout-notify",
-        "client_id=notify-client&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback",
-    )
-    .await;
-    // No frontchannel registrations: immediate redirect, but only after both
-    // backchannel notifications were attempted.
+    let cookie = format!(
+        "{}=sid-logout-notify",
+        state.realm("test").unwrap().browser_session.cookie_name
+    );
+    let logout_path = state.paths.logout.clone();
+    let logout = tokio::spawn(async move {
+        post_logout(
+            app,
+            logout_path,
+            &cookie,
+            "client_id=notify-client&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback",
+        )
+        .await
+    });
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut calls = Vec::new();
+    let mut releases = Vec::new();
+    for _ in 0..2 {
+        let (client_id, body, release) =
+            tokio::time::timeout(Duration::from_secs(2), requests.recv())
+                .await
+                .expect("two callback requests should start")
+                .expect("callback server should remain open");
+        seen.insert(client_id.clone());
+        calls.push((client_id, body));
+        releases.push(release);
+    }
+    assert_eq!(seen.len(), 2, "distinct callbacks should run concurrently");
+    assert_eq!(
+        state.notification_delivery_slots.available_permits(),
+        state.delivery_capacity_per_pool,
+        "OIDC callback fanout must not consume interactive notification slots"
+    );
+    let unexpected = tokio::time::timeout(Duration::from_millis(100), requests.recv()).await;
+    let exceeded_before_release = unexpected.is_ok() || max_active.load(Ordering::SeqCst) > 2;
+    if let Ok(Some((client_id, body, release))) = unexpected {
+        seen.insert(client_id.clone());
+        calls.push((client_id, body));
+        releases.push(release);
+    }
+    for release in releases {
+        let _ = release.send(());
+    }
+
+    while seen.len() < 3 {
+        let (client_id, body, release) =
+            tokio::time::timeout(Duration::from_secs(2), requests.recv())
+                .await
+                .expect("remaining callbacks should start after a slot is released")
+                .expect("callback server should remain open");
+        seen.insert(client_id.clone());
+        calls.push((client_id, body));
+        let _ = release.send(());
+    }
+    let response = tokio::time::timeout(Duration::from_secs(3), logout)
+        .await
+        .expect("logout should complete after bounded callback fanout")
+        .unwrap();
     assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
     assert!(response.headers().contains_key("set-cookie"));
-    let paths: Vec<String> = captured
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(path, _)| path.clone())
-        .collect();
-    assert_eq!(paths.len(), 2);
-    assert!(paths.contains(&"notify-client".to_string()));
-    assert!(paths.contains(&"notify-other".to_string()));
-    assert!(
-        captured
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|(_, body)| body.contains("logout_token=")),
-        "backchannel posts must carry logout tokens"
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        seen,
+        std::collections::BTreeSet::from([
+            "notify-client".to_string(),
+            "notify-other".to_string(),
+            "notify-third".to_string(),
+        ])
     );
+    assert!(calls.iter().all(|(_, body)| body.contains("logout_token=")));
+    assert!(
+        !exceeded_before_release,
+        "fanout exceeded its two-send budget"
+    );
+    assert_eq!(max_active.load(Ordering::SeqCst), 2);
+    server.abort();
+    let _ = server.await;
 }
 
 #[tokio::test]

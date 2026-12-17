@@ -429,8 +429,12 @@ a foreign session supplies neither user identity nor `sid` for notifications,
 is not revoked or evicted, and its shared cookie is preserved. The selected
 realm's sid-less frontchannel notifications can still be rendered; backchannel
 notifications require a same-realm session identity. Same-realm logout still
-revokes, evicts the session cache entry, and clears the cookie. Context-free
-administrative/CLI session operations remain unscoped.
+revokes, evicts the session cache entry, and clears the cookie. Eligible
+backchannel callback attempts finish before the redirect/page is returned, with
+at most `server.notification.max_concurrent_deliveries` requests in flight and a
+five-second timeout per request; the callback pool does not discard recipients
+for lack of a slot. Context-free administrative/CLI session operations remain
+unscoped.
 
 The magic-link send and verify POSTs are not CSRF-exempt. Browser initiation must
 be same-origin with qid so the binding cookie is set; an external application
@@ -1662,15 +1666,16 @@ mail is created. These counters persist with the token records, across restart
 (and across instances using the same SQL repository).
 
 `server.notification.max_concurrent_deliveries` bounds background reset work
-in the interactive notification pool and Shared Signals callback work in a
-separate pool, each across realms in one process (default 16, positive).
-Password-reset slots are acquired without waiting before spawning and held through
-persistence, send and audit. With no slot, the reset request is suppressed
+in the interactive notification pool and Shared Signals/OIDC back-channel
+callback work in a separate pool, each across realms in one process (default 16,
+positive).
+Password-reset slots are acquired without waiting before spawning and held
+through persistence, send and audit. With no slot, the reset request is suppressed
 without a task, token or budget charge; it is not queued for later delivery. The
-callback limit is independent, so stalled event delivery cannot consume
-interactive notification slots. This is a process-local resource bound, not a
-distributed ingress limiter. qpx owns ingress/IP enforcement; qid does not trust
-`X-Forwarded-For` or implement caller-IP throttling here.
+callback limit is independent, so stalled Shared Signals or logout delivery
+cannot consume interactive notification slots. This process-local resource bound
+is not a distributed ingress limiter. qpx owns ingress/IP enforcement; qid does
+not trust `X-Forwarded-For` or implement caller-IP throttling here.
 A stopped process may cancel an in-flight delivery; retrying can create another
 independent token only within the configured budget. Existing tokens retain their
 own expiry and one-use semantics. Adapter errors and message bodies are never

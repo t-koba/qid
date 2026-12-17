@@ -5,7 +5,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use qid_core::{
-    models::{ClientType, Session},
+    models::{Client, ClientType, Session},
     test_helpers::test_config,
 };
 use qid_crypto::LocalSigner;

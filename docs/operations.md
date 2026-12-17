@@ -467,13 +467,24 @@ ops:
 
 ## File store write recovery
 
-Reserve the sibling path formed by appending `.tmp` to the full store name
-(for example, `store.json.tmp`). Each save creates it exclusively, syncs it,
-then renames it over the live file. Failed saves attempt to remove their own
-stage. A pre-existing file or directory blocks saves rather than being overwritten.
-After an interruption, stop all writers, verify the live store and confirm the
-stage belongs to that store before removing it. Treat it as sensitive: it can
-contain uncommitted records. Never promote it as a backup. The `*.stage` namespace is reserved: `<store>.stage/current.tmp` is owned by the file store's writer, so no store file may live inside a `*.stage` directory; such paths are refused on open.
+Reserve `<store>.stage` beside the main store. Store files cannot live inside
+any `*.stage` directory. Under the process lock, the first save creates the
+directory exclusively and writes and syncs `owner` before staging. Its exact
+contents are `qid-file-store-stage-owner:v1\n<basename>\n` (LF separators).
+Each save exclusively creates `current.tmp` there, writes and syncs it, then
+atomically renames it over the main store. Directory syncs are best effort;
+power-loss durability of directory entries is not guaranteed.
+
+On writable open, qid discards a regular `current.tmp` only if the regular
+root `owner` file matches exactly. Otherwise that regular slot blocks open.
+Symlinks and nonregular blockers are left untouched. An existing directory
+without a valid marker blocks saves even if the slot is absent. Old or
+malformed namespaces are never migrated automatically. Stop all writers,
+verify the main store, move the entire ambiguous `<store>.stage` directory
+aside intact, then retry. A sibling `<store>.tmp` from an older version is
+unowned data: qid leaves it untouched and never reads or promotes it; inspect
+it separately during upgrades. Protect staged bytes as sensitive data: they are
+never authoritative and must never be promoted as a backup.
 
 ## Push and Protocol State Cleanup
 

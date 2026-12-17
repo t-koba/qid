@@ -4,55 +4,6 @@ use std::pin::Pin;
 use std::task::Poll;
 use tokio::sync::oneshot;
 
-pub(crate) fn seed_stage_journal_owner_marker(
-    sidecar_path: &std::path::Path,
-    expected_owner: &std::ffi::OsStr,
-    journal_complete: &[u8],
-) {
-    std::fs::write(
-        sidecar_path.join(stage_owner_sidecar_journal_owner_name()),
-        stage_owner_sidecar_journal_owner_content(expected_owner, journal_complete).as_bytes(),
-    )
-    .unwrap();
-}
-
-pub(crate) fn seed_stage_journal_owner_legacy_marker(
-    sidecar_path: &std::path::Path,
-    expected_owner: &std::ffi::OsStr,
-) {
-    std::fs::write(
-        sidecar_path.join(stage_owner_sidecar_journal_owner_name()),
-        stage_owner_sidecar_journal_owner_legacy_content(expected_owner).as_bytes(),
-    )
-    .unwrap();
-}
-
-pub(crate) fn seed_stage_journal_owner_pending_marker(
-    sidecar_path: &std::path::Path,
-    expected_owner: &std::ffi::OsStr,
-    base_complete: &[u8],
-    suffix_hex: &str,
-) {
-    std::fs::write(
-        sidecar_path.join(stage_owner_sidecar_journal_owner_name()),
-        stage_owner_sidecar_journal_owner_pending_content(
-            expected_owner,
-            base_complete,
-            suffix_hex,
-        )
-        .as_bytes(),
-    )
-    .unwrap();
-}
-
-pub(crate) fn stage_paths(file: &std::path::Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
-    let stage_dir = file.with_added_extension("stage");
-    let owner_path = stage_dir.join("owner");
-    let stage_file = stage_dir.join("current.tmp");
-    let sidecar_path = stage_owner_sidecar_path(&stage_dir, file.file_name().unwrap());
-    (stage_dir, owner_path, stage_file, sidecar_path)
-}
-
 // Consumed once at the configured persistence stage. No global failpoint or
 // scheduling sleeps: each test controls exactly one pause and optional failure.
 #[derive(Debug)]
@@ -256,26 +207,4 @@ pub(crate) async fn assert_family(
     let family = repo.get_token_family(id).await.unwrap().unwrap();
     assert_eq!(family.current_refresh_hash, hash);
     assert_eq!(family.refresh_expires_at, deadline);
-}
-
-/// Assert the seq957 journal invariant: exactly one complete valid record
-/// (64 lowercase hex chars plus `'\n'`, 65 bytes total), no torn tail and no
-/// accumulation.
-pub(crate) fn assert_journal_is_single_valid_record(journal: &[u8], context: &str) {
-    assert_eq!(
-        journal.len(),
-        65,
-        "{context}: journal must hold exactly one 65-byte record, got {} bytes: {journal:?}",
-        journal.len()
-    );
-    assert_eq!(
-        journal[64], b'\n',
-        "{context}: journal record must end with a newline, got {journal:?}"
-    );
-    assert!(
-        journal[..64]
-            .iter()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
-        "{context}: journal record must be 64 lowercase hex chars, got {journal:?}"
-    );
 }

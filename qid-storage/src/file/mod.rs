@@ -62,21 +62,6 @@ mod session;
 mod siem;
 mod ssf;
 mod staging;
-#[cfg(all(test, unix))]
-use staging::stage_sync_test_fail_next;
-#[cfg(test)]
-use staging::{
-    StageSidecarJournalMarker, ensure_stage_sidecar_journal_owner_marker,
-    journal_stage_sidecar_attempt, recover_pending_stage_sidecar_journal,
-    stage_owner_marker_content, stage_owner_marker_legacy_content,
-    stage_owner_sidecar_attempt_temp_prefix, stage_owner_sidecar_inner_path,
-    stage_owner_sidecar_journal_name, stage_owner_sidecar_journal_owner_content,
-    stage_owner_sidecar_journal_owner_legacy_content, stage_owner_sidecar_journal_owner_name,
-    stage_owner_sidecar_journal_owner_pending_content,
-    stage_owner_sidecar_journal_owner_pending_magic, stage_owner_sidecar_name,
-    stage_owner_sidecar_path, stage_sidecar_journal_owner_marker_state, stage_sync_test_clear,
-    stage_sync_test_events,
-};
 use staging::{recover_owned_stage, validate_store_path_not_in_stage_namespace};
 mod token;
 mod user;
@@ -666,34 +651,8 @@ impl FileRepository {
                 })?;
         }
         let process_lock = acquire_process_lock(&p)?;
-        // Ownership-backed staging: writers stage at the fixed inner name
-        // `<store>.stage/current.tmp` with owner authorization recorded as
-        // `<store>.stage/owner` (versioned when created, never overwritten)
-        // and/or the inner marker file inside the store-specific reserved
-        // sidecar container `<store>.stage/<digest name>/owner` (container
-        // published once by `mkdir` plus inner file with exact versioned
-        // bytes when migrating an exact legacy bare-basename `owner`; the
-        // digest name encodes `sha256_hex` of the versioned marker content
-        // for this store, which predecessor code never computed).
-        // An exact legacy `owner` alone never attributes, and neither does a
-        // digest directory alone (seq941 exact-name collision). The stage
-        // directory alone does not prove ownership of arbitrary contents — a
-        // peer repository may be configured inside it, and a predecessor
-        // version may have committed at the same slot without a marker — so
-        // recovery removes the exact writer artifact only when it is a regular
-        // file attributed by the versioned `owner` marker or by the valid
-        // inner marker for this store (with no conflicting `owner`);
-        // otherwise it refuses to open, naming the ambiguous stage file so
-        // the operator can move it aside and retry (never a symlink or
-        // directory, never recursively, never other entries). On Unix the
-        // stage directory is pinned with `O_NOFOLLOW | O_DIRECTORY` and the
-        // artifact is removed relative to that handle, so renaming the stage
-        // pathname between the check and the recovery cannot redirect
-        // recovery at a foreign directory. A symlinked or non-directory stage
-        // path (e.g. a peer's main file) is foreign and left completely
-        // untouched without failing open.
-        // Legacy `<store>.tmp` files are unproven and left untouched (bounded
-        // single file; never read or published).
+        // Under the process lock, discard only a regular current.tmp with
+        // the exact versioned root owner marker. Never adopt older stages.
         let stage_dir = p.with_added_extension("stage");
         recover_owned_stage(&stage_dir, p.file_name())?;
         let mut store: Store = match tokio::fs::read_to_string(&p).await {

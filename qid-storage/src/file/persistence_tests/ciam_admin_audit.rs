@@ -2,7 +2,7 @@ use super::super::*;
 use super::support::*;
 
 #[tokio::test]
-async fn file_ciam_progressive_profile_legacy_keys_rekey_on_open() {
+async fn file_ciam_progressive_profile_legacy_keys_migrate_offline() {
     let (file, empty_repo) = TestFile::new().await;
     drop(empty_repo);
     let mut store = Store::default();
@@ -23,9 +23,11 @@ async fn file_ciam_progressive_profile_legacy_keys_rekey_on_open() {
             },
         );
     }
-    tokio::fs::write(&file.0, serde_json::to_vec(&store).unwrap())
+    let legacy = file.0.with_added_extension("legacy.json");
+    tokio::fs::write(&legacy, serde_json::to_vec(&store).unwrap())
         .await
         .unwrap();
+    migrate_legacy_file_store(&legacy, &file.0).unwrap();
 
     let repo = FileRepository::new(file.0.to_str().unwrap()).await.unwrap();
     let mut first = repo
@@ -50,8 +52,7 @@ async fn file_ciam_progressive_profile_legacy_keys_rekey_on_open() {
         Some(second.clone())
     );
 
-    let persisted: Store =
-        serde_json::from_slice(&tokio::fs::read(&file.0).await.unwrap()).unwrap();
+    let persisted = decode_current_store_bytes(&tokio::fs::read(&file.0).await.unwrap());
     assert!(persisted.ciam_profiles.contains_key("9:team_blueperson"));
     assert!(persisted.ciam_profiles.contains_key("4:teamblue_person"));
     repo.delete_ciam_progressive_profile(&"team_blue".into(), "person")
@@ -83,7 +84,7 @@ fn retention_config(realm_id: Option<&str>, days: u64) -> AuditRetentionConfig {
 }
 
 #[tokio::test]
-async fn file_audit_retention_legacy_keys_rekey_on_open() {
+async fn file_audit_retention_legacy_keys_migrate_offline() {
     // Legacy stores can contain either the global or sentinel-named realm row,
     // not both. Its realm_id, rather than its ambiguous key, determines identity.
     for sentinel_realm in [None, Some("__global__")] {
@@ -99,9 +100,11 @@ async fn file_audit_retention_legacy_keys_rekey_on_open() {
             .iter()
             .map(|(key, config)| (key.to_string(), config.clone()))
             .collect();
-        tokio::fs::write(&file.0, serde_json::to_vec(&store).unwrap())
+        let legacy = file.0.with_added_extension("legacy.json");
+        tokio::fs::write(&legacy, serde_json::to_vec(&store).unwrap())
             .await
             .unwrap();
+        migrate_legacy_file_store(&legacy, &file.0).unwrap();
 
         let repo = file.reopen().await;
         for (_, expected) in &configs {
@@ -114,7 +117,7 @@ async fn file_audit_retention_legacy_keys_rekey_on_open() {
             );
         }
         let persisted = tokio::fs::read(&file.0).await.unwrap();
-        let migrated: Store = serde_json::from_slice(&persisted).unwrap();
+        let migrated = decode_current_store_bytes(&persisted);
         assert_eq!(migrated.audit_retention_configs.len(), configs.len());
         for (_, config) in &configs {
             let key = crate::domain::audit_retention_stream_id(config.realm_id.as_deref());
@@ -143,16 +146,16 @@ async fn file_audit_retention_duplicate_streams_fail_without_rewriting() {
         .audit_retention_configs
         .insert("global".into(), retention_config(None, 30));
     let original = serde_json::to_vec(&store).unwrap();
-    tokio::fs::write(&file.0, &original).await.unwrap();
-    let error = FileRepository::new(file.0.to_str().unwrap())
-        .await
-        .unwrap_err();
+    let legacy = file.0.with_added_extension("legacy.json");
+    tokio::fs::write(&legacy, &original).await.unwrap();
+    let error = migrate_legacy_file_store(&legacy, &file.0).unwrap_err();
     assert!(
         error
             .message()
             .contains("duplicate audit retention streams")
     );
-    assert_eq!(tokio::fs::read(&file.0).await.unwrap(), original);
+    assert_eq!(tokio::fs::read(&legacy).await.unwrap(), original);
+    assert!(!file.0.exists());
     assert_eq!(store.audit_retention_configs.len(), 2);
     assert!(
         rekey_records(
@@ -259,8 +262,7 @@ async fn cancelled_immediate_ciam_attempt_finishes_persistence() {
         .unwrap();
     assert_eq!(current.attempt_count, 1);
     assert_eq!(current.consumed_at_epoch_seconds, Some(150));
-    let persisted: Store =
-        serde_json::from_slice(&tokio::fs::read(&file.0).await.unwrap()).unwrap();
+    let persisted = decode_current_store_bytes(&tokio::fs::read(&file.0).await.unwrap());
     let stored = &persisted.ciam_verification_challenges[&challenge.id];
     assert_eq!(stored.attempt_count, 1);
     assert_eq!(stored.consumed_at_epoch_seconds, Some(150));
@@ -378,7 +380,7 @@ async fn admin_elevation_cleanup_visits_only_the_expired_batch() {
         let row = elevation(id.into(), expiry);
         store.admin_elevations.insert(row.id.clone(), row);
     }
-    std::fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
+    std::fs::write(&path, encode_store_document(&store).unwrap()).unwrap();
     let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
     repo.store_admin_elevation(&elevation("m".into(), 10))
         .await
@@ -421,7 +423,7 @@ async fn admin_elevation_cleanup_visits_only_the_expired_batch() {
     }
     let persisted: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert!(persisted.get("admin_elevation_expiries").is_none());
+    assert!(persisted["store"].get("admin_elevation_expiries").is_none());
     drop(repo);
 
     let reopened = FileRepository::new(path.to_str().unwrap()).await.unwrap();

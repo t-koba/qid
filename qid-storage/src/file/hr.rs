@@ -63,9 +63,7 @@ impl FileRepository {
             .entry(batch.realm_id.clone())
             .or_default()
             .insert(batch.provider_id.clone(), batch.receipt.clone());
-        let content = serde_json::to_string(&candidate).map_err(|_| QidError::Internal {
-            message: "HR store serialization failed".into(),
-        })?;
+        let content = encode_store_document(&candidate)?;
         #[cfg(test)]
         self.before_flush().await?;
         self.write_store_content_locked(&save, &content).await?;

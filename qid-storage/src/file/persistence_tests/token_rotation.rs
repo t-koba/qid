@@ -33,8 +33,7 @@ async fn failed_rotation_cannot_leak_into_another_save() {
 
         // Inspect the file, not live state: with mutation before save_lock the
         // unrelated save above would have persisted the tentative refresh fields.
-        let persisted: Store =
-            serde_json::from_slice(&tokio::fs::read(&file.0).await.unwrap()).unwrap();
+        let persisted = decode_current_store_bytes(&tokio::fs::read(&file.0).await.unwrap());
         let saved_family = &persisted.token_families["rotating"];
         assert_eq!(saved_family.current_refresh_hash, "old");
         assert_eq!(saved_family.refresh_expires_at, Some(200));

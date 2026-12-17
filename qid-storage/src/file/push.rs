@@ -134,9 +134,7 @@ impl FileRepository {
                 return Ok(value);
             }
             let result = async {
-                let content = serde_json::to_string(&*store).map_err(|_| QidError::Internal {
-                    message: "push store serialization failed".into(),
-                })?;
+                let content = encode_store_document(&store)?;
                 repo.write_store_content_locked(&save_guard, &content).await
             }
             .await;
@@ -452,9 +450,7 @@ impl PushRepository for FileRepository {
                 removed_logins.push((id, row, issued));
             }
             let result = async {
-                let content = serde_json::to_string(&*store).map_err(|_| QidError::Internal {
-                    message: "push store serialization failed".into(),
-                })?;
+                let content = encode_store_document(&store)?;
                 repo.write_store_content_locked(&save_guard, &content).await
             }
             .await;

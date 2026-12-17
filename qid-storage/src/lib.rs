@@ -27,7 +27,7 @@ mod scim_filter;
 mod sql;
 pub mod traits;
 
-pub use file::{FileFlushMode, FileRepository};
+pub use file::{FileFlushMode, FileRepository, migrate_legacy_file_store};
 pub use scim_filter::{
     ScimCustomFilter, ScimCustomFilterKind, ScimCustomFilterValue, ScimCustomSubstringFilter,
     ScimNumericComparison, ScimNumericFilter, ScimNumericKind,

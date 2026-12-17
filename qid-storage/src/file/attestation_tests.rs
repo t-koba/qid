@@ -184,7 +184,7 @@ async fn failed_attestation_replacement_discards_staged_claim_and_audit() {
     let mut attempt = Box::pin(repo.put_ciam_attestation(&replacement, 11, &put));
     assert_pending(attempt.as_mut()).await;
     complete(reached).await.unwrap();
-    let staged: Store = serde_json::from_slice(&std::fs::read(&tmp).unwrap()).unwrap();
+    let staged = decode_current_store_bytes(&std::fs::read(&tmp).unwrap());
     assert_eq!(staged.ciam_attestations["u"], replacement);
     assert_eq!(staged.audit_events.len(), 2);
     resume.send(()).unwrap();

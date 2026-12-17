@@ -1622,9 +1622,7 @@ impl FileRepository {
         store: &Store,
         cancelled: impl FnOnce() -> bool,
     ) -> QidResult<()> {
-        let content = serde_json::to_string(store).map_err(|_| QidError::Internal {
-            message: "failed to serialize store".into(),
-        })?;
+        let content = encode_store_document(store)?;
         self.write_store_unless_cancelled(save_guard, &content, cancelled)
             .await
     }
@@ -1690,9 +1688,7 @@ impl FileRepository {
         };
         #[cfg(test)]
         self.before_flush().await?;
-        let content = serde_json::to_string(store).map_err(|e| QidError::Internal {
-            message: format!("failed to serialize store: {e}"),
-        })?;
+        let content = encode_store_document(store)?;
         self.write_store_content_locked(save_guard, &content).await
     }
 

@@ -25,9 +25,7 @@ impl FileRepository {
             }
             let mut candidate = store.clone();
             let result = mutate(&mut candidate)?;
-            let content = serde_json::to_string(&candidate).map_err(|_| QidError::Internal {
-                message: "OIDC logout delivery serialization failed".into(),
-            })?;
+            let content = encode_store_document(&candidate)?;
             if let Err(error) = repo.write_store_content_locked(&save, &content).await {
                 // A write failure before rename leaves the old state. If a
                 // failure is reported after rename, keep the live view aligned

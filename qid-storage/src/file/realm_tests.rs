@@ -73,11 +73,12 @@ fn legacy_workload_csr_digest_deserializes_as_public_key_digest() {
 #[tokio::test]
 async fn legacy_workload_digest_survives_file_rewrite_and_reopen() {
     let (file, repo) = TestFile::new().await;
-    repo.migrate().await.unwrap();
     drop(repo);
-    let mut legacy: Value = serde_json::from_slice(&std::fs::read(&file.0).unwrap()).unwrap();
+    let mut legacy = serde_json::to_value(Store::default()).unwrap();
     merge(&mut legacy, fixture("realm"), false);
-    std::fs::write(&file.0, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let legacy_path = file.0.with_added_extension("legacy.json");
+    std::fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    migrate_legacy_file_store(&legacy_path, &file.0).unwrap();
     let repo = file.reopen().await;
     let certificates = repo
         .list_workload_certificates(&RealmId::from("realm"), None)
@@ -86,10 +87,9 @@ async fn legacy_workload_digest_survives_file_rewrite_and_reopen() {
     assert_eq!(certificates.len(), 1);
     assert_eq!(certificates[0].public_key_sha256, "test");
     assert_eq!(certificates[0].csr_sha256, None);
-    repo.flush().await.unwrap();
     drop(repo);
     let persisted: Value = serde_json::from_slice(&std::fs::read(&file.0).unwrap()).unwrap();
-    let record = &persisted["workload_certificates"]["realm-record"];
+    let record = &persisted["store"]["workload_certificates"]["realm-record"];
     assert_eq!(record["public_key_sha256"], "test");
     assert!(record.get("csr_sha256").is_none());
     let reopened = file.reopen().await;
@@ -445,7 +445,7 @@ async fn cancelled_immediate_realm_creation_finishes_persist_and_commit() {
     complete(reached).await.unwrap();
     assert!(repo.store.try_read().is_err());
     assert!(repo.save_lock.try_lock().is_err());
-    let disk: Store = serde_json::from_slice(&tokio::fs::read(&file.0).await.unwrap()).unwrap();
+    let disk = decode_current_store_bytes(&tokio::fs::read(&file.0).await.unwrap());
     let mut expected = serde_json::to_value(seeded_store(true)).unwrap();
     expected["realm_tenants"]["realm"] = "tenant-b".into();
     expected["realm_issuers"]["realm"] = "https://new.example.com".into();
@@ -472,12 +472,11 @@ async fn cancelled_immediate_realm_deletion_finishes_persist_or_rollback() {
         let mut deletion = Box::pin(repo.delete_realm(&realm, &tenant));
         assert_pending(deletion.as_mut()).await;
         complete(reached).await.unwrap();
-        let temp: Store = serde_json::from_slice(
+        let temp = decode_current_store_bytes(
             &tokio::fs::read(file.0.with_added_extension("stage").join("current.tmp"))
                 .await
                 .unwrap(),
-        )
-        .unwrap();
+        );
         assert_eq!(
             serde_json::to_value(temp).unwrap(),
             serde_json::to_value(seeded_store(true)).unwrap()
@@ -590,7 +589,7 @@ async fn workload_lookup_fails_closed_on_legacy_duplicate_spiffe_bindings() {
     drop(repo);
 
     let mut repaired: Value = serde_json::from_slice(&before).unwrap();
-    repaired["workload_identities"]
+    repaired["store"]["workload_identities"]
         .as_object_mut()
         .unwrap()
         .remove("workload-b");
@@ -651,7 +650,7 @@ async fn ciam_external_subject_lookup_rejects_legacy_ambiguity_without_rewriting
     drop(repo);
 
     let mut repaired: Value = serde_json::from_slice(&before).unwrap();
-    repaired["ciam_identity_links"]
+    repaired["store"]["ciam_identity_links"]
         .as_object_mut()
         .unwrap()
         .remove("link-b");

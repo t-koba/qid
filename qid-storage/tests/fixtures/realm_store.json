@@ -8,7 +8,7 @@
   "access_tokens": {"realm-record": {"jti": "realm-record", "realm_id": "realm", "user_id": "realm-user", "client_registration_id": "realm-record", "client_id": "realm-client", "family_id": "realm-record", "scopes": [], "expires_at": 900, "issued_at": 1, "revoked": false}},
   "webauthn_credentials": {"realm-user": [{"id": "realm-record", "user_id": "realm-user", "credential_id": [], "public_key": [], "counter": 0, "aaguid": [], "created_at": 1}]},
   "service_accounts": {"realm-record": {"id": "realm-record", "realm_id": "realm", "client_id": "realm-client", "created_at": 1}},
-  "policy_bundles": {"realm-record": {"id": "realm-record", "realm_id": "realm", "name": "test", "source_hash": "test", "compiled_json": {}, "version": 1, "active": true, "created_at": 1}},
+  "policy_bundles": {"realm-record": {"id": "realm-record", "realm_id": "realm", "name": "test", "source_hash": "test", "compiled_json": {}, "version": 1, "active": true}},
   "totp_credentials": {"realm-record": {"id": "realm-record", "user_id": "realm-user", "secret": "test-placeholder", "algorithm": "SHA1", "digits": 6, "period": 30, "enabled": true, "created_at": 1}},
   "vc_credential_statuses": {"realm-record": {"credential_id": "realm-record", "realm_id": "realm", "subject": "realm-user", "issuer": "https://realm.example.com", "status_list_uri": "https://example.com/status", "issued_at": 1, "expires_at": 900, "revoked": false}},
   "devices": {"realm-record": {"id": "realm-record", "realm_id": "realm", "user_id": "realm-user", "device_type": "test", "posture": [], "registered_at": 1, "last_seen_at": 1}},

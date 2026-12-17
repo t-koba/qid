@@ -11,7 +11,7 @@ async fn federated_provisioning_rolls_back_file_write_then_retries() {
     assert_pending(attempt.as_mut()).await;
     complete(reached).await.unwrap();
     let tmp = file.0.with_added_extension("stage").join("current.tmp");
-    let staged: Store = serde_json::from_slice(&tokio::fs::read(&tmp).await.unwrap()).unwrap();
+    let staged = decode_current_store_bytes(&tokio::fs::read(&tmp).await.unwrap());
     assert!(staged.users.contains_key(&provisioning.user.id));
     assert!(
         staged
@@ -207,17 +207,18 @@ async fn metered_file_registration_reclaims_only_a_bounded_expired_batch() {
 
 #[tokio::test]
 async fn dcr_legacy_buckets_migrate_to_fingerprint_key() {
-    // Old files bucketed counters by expiry; the same fingerprint could appear
-    // in several buckets with split counts. Reopening merges to one fingerprint
-    // row with the max expiry and summed registrations and rebuilds the index.
+    // The offline converter merges old expiry buckets into one fingerprint
+    // row, taking the max expiry and summing successful registrations.
     let (file, empty_repo) = TestFile::new().await;
     drop(empty_repo);
     let mut value = serde_json::to_value(Store::default()).unwrap();
     value["dcr_iat_uses"] =
         serde_json::json!({"1000": {"fp-legacy": 1}, "2000": {"fp-legacy": 2, "fp-other": 1}});
-    tokio::fs::write(&file.0, serde_json::to_vec(&value).unwrap())
+    let legacy = file.0.with_added_extension("legacy.json");
+    tokio::fs::write(&legacy, serde_json::to_vec(&value).unwrap())
         .await
         .unwrap();
+    migrate_legacy_file_store(&legacy, &file.0).unwrap();
     let repo = file.reopen().await;
     {
         let store = repo.store.read().await;

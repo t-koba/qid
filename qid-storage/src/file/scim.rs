@@ -678,12 +678,8 @@ impl ScimRepository for FileRepository {
                 async {
                     #[cfg(test)]
                     repo.before_flush().await?;
-                    match serde_json::to_string(&*store) {
-                        Ok(content) => repo.write_store_content_locked(save, &content).await,
-                        Err(error) => Err(QidError::Internal {
-                            message: format!("failed to serialize store: {error}"),
-                        }),
-                    }
+                    let content = encode_store_document(&store)?;
+                    repo.write_store_content_locked(save, &content).await
                 }
                 .await
             } else {
@@ -694,11 +690,7 @@ impl ScimRepository for FileRepository {
                 rollback_scim_creates(&mut store, &users, &groups);
                 if let Some(save) = save.as_ref() {
                     let restore = async {
-                        let content = serde_json::to_string(&*store).map_err(|e| {
-                            QidError::Internal {
-                                message: format!("failed to serialize store rollback: {e}"),
-                            }
-                        })?;
+                        let content = encode_store_document(&store)?;
                         repo.write_store_content_locked(save, &content).await
                     }
                     .await;
@@ -1903,9 +1895,9 @@ mod aux_page_tests {
 
         let persisted: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&file.0).unwrap()).unwrap();
-        assert!(persisted["scim_devices"]["d1"].is_object());
-        assert!(persisted["scim_devices"]["d2"].is_object());
-        assert!(persisted["scim_event_subscriptions"]["s1"].is_object());
+        assert!(persisted["store"]["scim_devices"]["d1"].is_object());
+        assert!(persisted["store"]["scim_devices"]["d2"].is_object());
+        assert!(persisted["store"]["scim_event_subscriptions"]["s1"].is_object());
 
         drop(repo);
         let repo = file.reopen().await;

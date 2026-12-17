@@ -100,9 +100,7 @@ impl AdminRepository for FileRepository {
                 return Ok(0);
             }
             let written = async {
-                let content = serde_json::to_string(&*store).map_err(|_| QidError::Internal {
-                    message: "admin elevation cleanup serialization failed".into(),
-                })?;
+                let content = encode_store_document(&store)?;
                 repo.write_store_content_locked(&save_guard, &content).await
             }
             .await;

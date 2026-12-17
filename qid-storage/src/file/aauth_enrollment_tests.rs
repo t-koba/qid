@@ -1047,7 +1047,7 @@ async fn file_legacy_invalid_enrollment_preserved_but_not_authenticatable() {
     );
     let raw = std::fs::read_to_string(&path).unwrap();
     let mut stored: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    stored["aauth_agent_enrollments"][&legacy_key] = legacy_value;
+    stored["store"]["aauth_agent_enrollments"][&legacy_key] = legacy_value;
     std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
 
     // Reopen must succeed instead of rejecting the whole store.
@@ -1159,7 +1159,7 @@ async fn file_legacy_invalid_enrollment_preserved_but_not_authenticatable() {
     let raw = std::fs::read_to_string(&path).unwrap();
     let stored: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(
-        stored["aauth_agent_enrollments"][&legacy_key]["revoked_at_epoch_seconds"],
+        stored["store"]["aauth_agent_enrollments"][&legacy_key]["revoked_at_epoch_seconds"],
         serde_json::json!(15)
     );
     drop(repo);

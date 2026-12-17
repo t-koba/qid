@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::ErrorKind;
 use std::ops::{Deref, DerefMut};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -377,6 +377,214 @@ fn rekey_records<T: Clone>(
     Ok(changed)
 }
 
+const STORE_FORMAT_VERSION: u32 = 1;
+
+fn parse_store_json(content: &str) -> QidResult<serde_json::Value> {
+    qid_core::web::parse_strict_json_value(content.as_bytes()).map_err(|e| {
+        let detail = e.to_string();
+        let detail = if detail.starts_with("duplicate JSON member name") {
+            "duplicate object key".to_owned()
+        } else {
+            detail
+        };
+        QidError::Internal {
+            message: format!("failed to parse store file: {detail}"),
+        }
+    })
+}
+
+fn encode_store_document(store: &Store) -> QidResult<String> {
+    #[derive(Serialize)]
+    struct StoreDocument<'a> {
+        format_version: u32,
+        store: &'a Store,
+    }
+    serde_json::to_string(&StoreDocument {
+        format_version: STORE_FORMAT_VERSION,
+        store,
+    })
+    .map_err(|e| QidError::Internal {
+        message: format!("failed to serialize store: {e}"),
+    })
+}
+
+#[cfg(test)]
+fn current_store_document(store: &Store) -> serde_json::Value {
+    serde_json::json!({
+        "format_version": STORE_FORMAT_VERSION,
+        "store": serde_json::to_value(store).unwrap(),
+    })
+}
+
+#[cfg(test)]
+fn decode_current_store_bytes(bytes: &[u8]) -> Store {
+    let document: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(
+        document.get("format_version"),
+        Some(&serde_json::json!(STORE_FORMAT_VERSION))
+    );
+    serde_json::from_value(document["store"].clone()).unwrap()
+}
+
+fn parse_current_store(content: &str) -> QidResult<Store> {
+    let root = parse_store_json(content)?;
+    let serde_json::Value::Object(mut fields) = root else {
+        return Err(QidError::Internal {
+            message: "failed to parse store file: expected a versioned JSON object".into(),
+        });
+    };
+    let Some(version_value) = fields.remove("format_version") else {
+        return Err(QidError::Config {
+            message: "file store is unversioned; convert it offline with qid-file-store-migrate before opening".into(),
+        });
+    };
+    let version = version_value.as_u64().ok_or_else(|| QidError::Config {
+        message: "file store has an invalid format_version".into(),
+    })?;
+    if version != STORE_FORMAT_VERSION as u64 {
+        return Err(QidError::Config {
+            message: format!(
+                "unsupported file store format_version {version}; expected {STORE_FORMAT_VERSION}"
+            ),
+        });
+    }
+    let Some(store_value) = fields.remove("store") else {
+        return Err(QidError::Internal {
+            message: "failed to parse store file: missing store document".into(),
+        });
+    };
+    if !fields.is_empty() {
+        return Err(QidError::Internal {
+            message: "failed to parse store file: unknown top-level field".into(),
+        });
+    }
+    let mut store: Store =
+        serde_json::from_value(store_value.clone()).map_err(|e| QidError::Internal {
+            message: format!("failed to parse store file: {e}"),
+        })?;
+    if index_loaded_store(&mut store)? {
+        return Err(QidError::Config {
+            message: "file store requires key normalization or legacy DCR migration; convert it offline with qid-file-store-migrate before opening".into(),
+        });
+    }
+    let canonical = serde_json::to_value(&store).map_err(|e| QidError::Internal {
+        message: format!("failed to serialize store: {e}"),
+    })?;
+    if canonical != store_value {
+        return Err(QidError::Internal {
+            message: "store file contains unknown fields or is not in canonical current format"
+                .into(),
+        });
+    }
+    Ok(store)
+}
+
+fn deserialize_legacy_store(raw: serde_json::Value) -> QidResult<Store> {
+    let mut ignored = false;
+    let store: Store =
+        serde_ignored::deserialize(raw, |_| ignored = true).map_err(|e| QidError::Internal {
+            message: format!("failed to parse legacy store: {e}"),
+        })?;
+    if ignored {
+        return Err(QidError::Internal {
+            message: "legacy store contains unknown fields".into(),
+        });
+    }
+    Ok(store)
+}
+
+fn write_new_store_file(path: &Path, bytes: &[u8]) -> QidResult<()> {
+    use std::io::Write;
+
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).map_err(|e| QidError::Internal {
+            message: format!("failed to create output directory: {e}"),
+        })?;
+    }
+    let write_result = {
+        let mut file =
+            staging::create_private_store_file(path).map_err(|e| QidError::Internal {
+                message: format!("failed to create output store file: {e}"),
+            })?;
+        file.write_all(bytes).and_then(|()| file.sync_all())
+    };
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(path);
+        return Err(QidError::Internal {
+            message: format!("failed to write output store file: {error}"),
+        });
+    }
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Convert an unversioned legacy file store into the current versioned format.
+///
+/// Reads `input` without modifying it and creates `output`, which must not
+/// already exist. The converted document is validated and normalized with the
+/// same structural rules used when opening a current store.
+pub fn migrate_legacy_file_store(input: &Path, output: &Path) -> QidResult<()> {
+    validate_store_path_not_in_stage_namespace(input)?;
+    validate_store_path_not_in_stage_namespace(output)?;
+    if input == output {
+        return Err(QidError::Config {
+            message: "input and output paths must be distinct".into(),
+        });
+    }
+    match std::fs::symlink_metadata(output) {
+        Ok(_) => {
+            return Err(QidError::Config {
+                message: "output store path already exists".into(),
+            });
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(QidError::Internal {
+                message: format!("failed to inspect output store path: {e}"),
+            });
+        }
+    }
+    let input_metadata = std::fs::metadata(input).map_err(|e| QidError::Internal {
+        message: format!("failed to inspect input store path: {e}"),
+    })?;
+    if !input_metadata.is_file() {
+        return Err(QidError::Config {
+            message: "input store path must be a regular file".into(),
+        });
+    }
+    // Prevent a concurrent qidd writer from changing the source during
+    // conversion; the CLI is an offline operation, not a live-store rewrite.
+    let _source_lock = acquire_process_lock(input)?;
+    let content = std::fs::read_to_string(input).map_err(|e| QidError::Internal {
+        message: format!("failed to read legacy store file: {e}"),
+    })?;
+    let raw = parse_store_json(&content)?;
+    let serde_json::Value::Object(raw_fields) = raw else {
+        return Err(QidError::Config {
+            message: "legacy store must be a JSON object".into(),
+        });
+    };
+    if raw_fields.contains_key("format_version") || raw_fields.contains_key("store") {
+        return Err(QidError::Config {
+            message: "input must be an unversioned legacy store".into(),
+        });
+    }
+    let raw_store = serde_json::Value::Object(raw_fields);
+    let mut store = deserialize_legacy_store(raw_store)?;
+    index_loaded_store(&mut store)?;
+    let output_content = encode_store_document(&store)?;
+    write_new_store_file(output, output_content.as_bytes())
+}
+
 /// File-backed repository implementation.
 ///
 /// Persists all data as a single JSON file. Suitable for development
@@ -416,12 +624,10 @@ pub enum FileFlushMode {
     Interval(Duration),
 }
 
-/// Interpret already-loaded store bytes in memory without persisting.
+/// Validate loaded records and rebuild derived indexes without persisting.
 ///
-/// Shared by the maintaining open (which saves when this reports maintenance)
-/// and the read-only open (which never saves): validation, derived-index
-/// rebuilds and in-memory rekey/DCR-migration interpretation. Returns whether
-/// a maintaining open would persist (rekeyed keys or migrated DCR buckets).
+/// Runtime opens reject stores that require key or DCR normalization; the
+/// offline converter uses the same checks and persists those known migrations.
 fn index_loaded_store(store: &mut Store) -> QidResult<bool> {
     store.dcr_rebuild_index();
     store.index_selectors()?;
@@ -655,10 +861,8 @@ impl FileRepository {
         // the exact versioned root owner marker. Never adopt older stages.
         let stage_dir = p.with_added_extension("stage");
         recover_owned_stage(&stage_dir, p.file_name())?;
-        let mut store: Store = match tokio::fs::read_to_string(&p).await {
-            Ok(content) => serde_json::from_str(&content).map_err(|e| QidError::Internal {
-                message: format!("failed to parse store file: {e}"),
-            })?,
+        let store: Store = match tokio::fs::read_to_string(&p).await {
+            Ok(content) => parse_current_store(&content)?,
             Err(e) if e.kind() == ErrorKind::NotFound => Store::default(),
             Err(e) => {
                 return Err(QidError::Internal {
@@ -666,7 +870,6 @@ impl FileRepository {
                 });
             }
         };
-        let needs_save = index_loaded_store(&mut store)?;
         let mut repo = Self {
             store: Arc::new(tokio::sync::RwLock::new(store)),
             path: p,
@@ -685,9 +888,6 @@ impl FileRepository {
             interval_flush_task: None,
             read_only: false,
         };
-        if needs_save {
-            repo.save().await?;
-        }
         if let FileFlushMode::Interval(interval) = flush_mode {
             let task_repo = repo.clone();
             let (shutdown, mut receiver) = tokio::sync::oneshot::channel();
@@ -714,20 +914,19 @@ impl FileRepository {
     }
 
     /// Open without acquiring the process lock, without stage recovery and
-    /// without persisting rekey/DCR-migration maintenance.
+    /// without writing to storage. Current-format validation and derived-index
+    /// rebuilding are identical to `new`; inputs requiring legacy normalization
+    /// are rejected by both opens.
     ///
-    /// Bytes are interpreted in memory exactly like the maintaining open
-    /// (same validation and derived-index rebuilds), but the stage directory
+    /// The stage directory
     /// is never inspected or reclaimed, no directories or lock files are
     /// created, and a missing store file reads as an empty store without
     /// creating anything on disk. Never spawns the interval flush task.
     pub async fn open_read_only(path: &str) -> QidResult<Self> {
         let p = PathBuf::from(path);
         validate_store_path_not_in_stage_namespace(&p)?;
-        let mut store: Store = match tokio::fs::read_to_string(&p).await {
-            Ok(content) => serde_json::from_str(&content).map_err(|e| QidError::Internal {
-                message: format!("failed to parse store file: {e}"),
-            })?,
+        let store: Store = match tokio::fs::read_to_string(&p).await {
+            Ok(content) => parse_current_store(&content)?,
             Err(e) if e.kind() == ErrorKind::NotFound => Store::default(),
             Err(e) => {
                 return Err(QidError::Internal {
@@ -735,8 +934,6 @@ impl FileRepository {
                 });
             }
         };
-        // In-memory interpretation only: report maintenance but never save.
-        let _ = index_loaded_store(&mut store)?;
         Ok(Self {
             store: Arc::new(tokio::sync::RwLock::new(store)),
             path: p,
@@ -829,9 +1026,7 @@ impl FileRepository {
         self.before_flush().await?;
         let content = {
             let store = self.store.read().await;
-            serde_json::to_string(&*store).map_err(|e| QidError::Internal {
-                message: format!("failed to serialize store: {e}"),
-            })?
+            encode_store_document(&store)?
         };
         self.write_store_content_locked(_save_guard, &content).await
     }

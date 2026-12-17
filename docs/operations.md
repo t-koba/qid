@@ -52,6 +52,35 @@ Backend selection:
 - `sqlite:*` or `postgres:*`: SQL backend.
 - Any other path: file-backed JSON backend.
 
+Current file stores use a versioned JSON document. The daemon refuses unversioned
+or unsupported formats; it does not migrate a store while serving requests. Stop
+all writers and make a consistent backup before conversion. The converter reads
+an unversioned store without changing it, rejects duplicate keys, unknown fields,
+and structurally invalid or ambiguous records, and creates a new output file
+only after validation succeeds. The output path must not already exist. On
+Unix, the converter and daemon request owner-only mode (`0600`) for store and
+replacement files; a restrictive umask may narrow it further. Run conversion
+and qidd as the dedicated service identity that must access the store. Other
+platforms use the filesystem's inherited access controls. Known record-key normalization and
+legacy DCR counter conversion are performed offline. Recognized legacy AAuth
+enrollments are preserved, but remain excluded from authentication and can be
+listed or revoked through existing admin paths.
+
+Convert a stopped, backed-up store, then point `storage.primary.url` at the new
+file before starting the daemon:
+
+```sh
+cargo run --bin qid-file-store-migrate -- --input /path/to/qid.json --output /path/to/qid-current.json
+```
+
+The input is retained as the backup. The converter does not guess missing token
+registration bindings or other ambiguous data; resolve the upgrade prerequisites
+below on a working copy before conversion. The input remains unchanged; validation
+failures do not create output, and write failures remove partial output when
+possible. Check the destination before retrying a failed write. The input must
+be an unversioned legacy store; use the versioned file as the configured store
+only after conversion.
+
 `qidd` runs SQL migrations during repository connect. For explicit migration planning:
 
 ```sh
@@ -69,7 +98,7 @@ Migration source files use LF on every platform to keep new checksums stable. Fo
 
 Stop writers and back up the store before installation. A missing or empty binding cannot establish issuance. Never infer it from a current registration or its absence. Retire ambiguous records before resuming service and issue fresh credentials.
 
-- **File storage:** Before installation, delete every record with a missing or empty `client_registration_id`, or set that field to explicit `null` **and** mark the record terminal: `revoked: true` for access tokens, token families and CIAM consent grants; `used: true` for authorization codes and PAR requests; `consumed: true` for device and backchannel grants. Clear verified-claims selectors on used codes and revoked families. Missing or empty fields prevent loading by design.
+- **File storage:** On a stopped backup or working copy, delete every record with a missing or empty `client_registration_id`, or set that field to explicit `null` **and** mark the record terminal: `revoked: true` for access tokens, token families and CIAM consent grants; `used: true` for authorization codes and PAR requests; `consumed: true` for device and backchannel grants. Clear verified-claims selectors on used codes and revoked families. The offline converter requires an explicit binding and will refuse rows that still omit it; do not infer a missing binding from a current registration.
 - **SQL:** Run migration `20261215000003` offline. It applies these terminal markers to every `''` binding (including pre-fence rows and old CIMD access tokens) and converts it to NULL. NULL on these retired rows does not establish CIMD issuance.
 
 Preserve nonempty values in both stores. Historical CIMD authorization codes bound to document URLs cannot be redeemed as new CIMD codes; restart authorization.
@@ -111,9 +140,9 @@ existing streams. For file storage, stop qid and back up the store before
 upgrading. Old objects in the top-level `ssf_streams` map have no
 `outbound_transmission` member. Add `"outbound_transmission": false` to each
 object alongside `events_requested`, preserving the map keys and other fields.
-The file store requires this boolean and will not load records missing it.
-Use `true` only for reviewed destinations intended to receive outbound SETs.
-For SQL, re-register those streams with the same IDs and the flag set to `true`.
+The file-store converter requires this boolean; add it before conversion, using
+`false` unless the destination was explicitly reviewed for outbound SETs. For
+SQL, re-register those streams with the same IDs and the flag set to `true`.
 
 ## Shared Cache
 

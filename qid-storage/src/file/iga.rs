@@ -531,10 +531,7 @@ impl FileRepository {
             let result = async {
                 #[cfg(test)]
                 self.before_flush().await?;
-                let content =
-                    serde_json::to_string(&*store).map_err(|error| QidError::Internal {
-                        message: format!("failed to serialize store: {error}"),
-                    })?;
+                let content = encode_store_document(&store)?;
                 self.write_store_content_locked(&guard, &content).await
             }
             .await;

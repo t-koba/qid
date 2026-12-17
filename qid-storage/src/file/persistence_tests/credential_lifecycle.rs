@@ -82,7 +82,7 @@ async fn prepare_reset_token_write(repo: &FileRepository, operation: &str) -> Pa
 }
 
 async fn reset_store_snapshot(repo: &FileRepository) -> serde_json::Value {
-    serde_json::to_value(&*repo.store.read().await).unwrap()
+    current_store_document(&*repo.store.read().await)
 }
 
 #[tokio::test]
@@ -167,7 +167,7 @@ async fn cancelled_immediate_password_reset_token_writes_finish_or_roll_back() {
             if operation == "consume" {
                 committed_token.consumed_at_epoch_seconds = Some(150);
             }
-            expected["password_reset_tokens"][&token.id] =
+            expected["store"]["password_reset_tokens"][&token.id] =
                 serde_json::to_value(committed_token).unwrap();
             assert_eq!(tentative, expected);
             drop(write); // Cancel only the caller, not the persistence task.
@@ -381,12 +381,11 @@ async fn cancelled_immediate_password_reset_finishes_persistence_or_rollback() {
         complete(reached).await.unwrap();
         // The temp file has been written, but the live store is still isolated
         // and the atomic rename has not happened. Cancel only the caller.
-        let tentative: Store = serde_json::from_slice(
+        let tentative = decode_current_store_bytes(
             &tokio::fs::read(file.0.with_added_extension("stage").join("current.tmp"))
                 .await
                 .unwrap(),
-        )
-        .unwrap();
+        );
         assert_eq!(tentative.credentials_password["user"].hash, "new");
         assert_eq!(
             tentative.password_reset_tokens["reset"].consumed_at_epoch_seconds,
@@ -531,7 +530,7 @@ async fn cancelled_magic_link_operations_finish_persistence_or_rollback() {
             if fail {
                 assert_eq!(after, before);
             }
-            let disk: Store = serde_json::from_slice(&after).unwrap();
+            let disk = decode_current_store_bytes(&after);
             assert_eq!(
                 disk.ciam_verification_challenges.get("magic"),
                 expected.as_ref()

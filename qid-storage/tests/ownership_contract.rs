@@ -95,7 +95,7 @@ async fn file_client_lookup_rejects_legacy_ambiguous_identity_without_changes() 
     let mut fixture: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).expect("read persisted client fixture"))
             .expect("parse persisted client fixture");
-    fixture["clients"][&duplicate.id] =
+    fixture["store"]["clients"][&duplicate.id] =
         serde_json::to_value(&duplicate).expect("serialize duplicate client");
     let before = serde_json::to_vec(&fixture).expect("serialize ambiguous client fixture");
     std::fs::write(&path, &before).expect("write ambiguous legacy fixture");
@@ -157,7 +157,7 @@ async fn file_totp_lookup_rejects_legacy_ambiguity_without_changes() {
     let mut fixture: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).expect("read persisted TOTP fixture"))
             .expect("parse persisted TOTP fixture");
-    fixture["totp_credentials"][&duplicate.id] =
+    fixture["store"]["totp_credentials"][&duplicate.id] =
         serde_json::to_value(&duplicate).expect("serialize duplicate TOTP credential");
     let before = serde_json::to_vec(&fixture).expect("serialize ambiguous TOTP fixture");
     std::fs::write(&path, &before).expect("write ambiguous legacy fixture");
@@ -290,7 +290,7 @@ async fn admin_legacy_file_ambiguity_fails_closed_without_changes() {
     };
     let mut fixture: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    fixture["admins"][&second.id] = serde_json::to_value(&second).unwrap();
+    fixture["store"]["admins"][&second.id] = serde_json::to_value(&second).unwrap();
     let before = serde_json::to_vec(&fixture).unwrap();
     std::fs::write(&path, &before).unwrap();
     let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
@@ -781,17 +781,22 @@ async fn file_admin_elevation_source_session_survives_reopen_and_legacy_omission
         Some("browser-session-file")
     );
     drop(reopened);
-    let mut state: serde_json::Value =
+    let state: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).expect("read store")).expect("parse store");
-    state["admin_elevations"][&elevation.id]
+    let mut legacy_store = state["store"].clone();
+    legacy_store["admin_elevations"][&elevation.id]
         .as_object_mut()
         .expect("elevation object")
         .remove("source_session_id");
+    let legacy_path = dir.join("legacy.json");
     std::fs::write(
-        &path,
-        serde_json::to_vec(&state).expect("encode legacy state"),
+        &legacy_path,
+        serde_json::to_vec(&legacy_store).expect("encode legacy state"),
     )
     .expect("write legacy state");
+    std::fs::remove_file(&path).expect("remove current store before conversion");
+    qid_storage::migrate_legacy_file_store(&legacy_path, std::path::Path::new(&path))
+        .expect("convert legacy store");
     let legacy = FileRepository::new(&path).await.expect("open legacy repo");
     legacy.migrate().await.expect("migrate legacy repo");
     let stored = legacy
@@ -895,10 +900,10 @@ async fn service_account_legacy_file_ambiguity_fails_closed_without_changes() {
     drop(repo);
     let mut fixture: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let mut second = fixture["service_accounts"]["realm-record"].clone();
+    let mut second = fixture["store"]["service_accounts"]["realm-record"].clone();
     second["id"] = "second-principal".into();
     second["description"] = "preserve this principal too".into();
-    fixture["service_accounts"]["second-principal"] = second;
+    fixture["store"]["service_accounts"]["second-principal"] = second;
     let before = serde_json::to_vec(&fixture).unwrap();
     std::fs::write(&path, &before).unwrap();
     let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
@@ -912,7 +917,7 @@ async fn service_account_legacy_file_ambiguity_fails_closed_without_changes() {
     for account in &accounts {
         assert_eq!(
             serde_json::to_value(account).unwrap(),
-            fixture["service_accounts"][&account.id]
+            fixture["store"]["service_accounts"][&account.id]
         );
     }
     let attempt = ServiceAccount {
@@ -1064,12 +1069,16 @@ async fn custom_domain_legacy_file_uppercase_collision_preserves_incumbent() {
     let empty = FileRepository::new(path.to_str().unwrap()).await.unwrap();
     empty.migrate().await.unwrap();
     drop(empty);
-    let mut store: serde_json::Value =
+    let current: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut store = current["store"].clone();
     store["realm_tenants"] = serde_json::json!({"realm": "tenant", "other-realm": "other-tenant"});
     store["custom_domains"]["realm-record"] = domain;
-    let before = serde_json::to_vec(&store).unwrap();
-    std::fs::write(&path, &before).unwrap();
+    let legacy_path = dir.join("legacy.json");
+    std::fs::write(&legacy_path, serde_json::to_vec(&store).unwrap()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    qid_storage::migrate_legacy_file_store(&legacy_path, &path).unwrap();
+    let before = std::fs::read(&path).unwrap();
     let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
     let incumbent = repo.list_custom_domains("tenant").await.unwrap();
     assert_eq!(incumbent.len(), 1);
@@ -1287,7 +1296,7 @@ async fn webauthn_legacy_file_raw_id_ambiguity_fails_closed_without_changes() {
     // Seed an old file directly: distinct records and users share one raw ID.
     let mut fixture: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    fixture["webauthn_credentials"]["bob"] = serde_json::json!([WebAuthnCredential {
+    fixture["store"]["webauthn_credentials"]["bob"] = serde_json::json!([WebAuthnCredential {
         id: "second".into(),
         user_id: "bob".into(),
         public_key: vec![4],
@@ -1345,7 +1354,7 @@ async fn webauthn_duplicate_record_id_counter_update_fails_without_changes() {
     };
     let mut fixture: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    fixture["webauthn_credentials"]["alice"] = serde_json::json!([first, second]);
+    fixture["store"]["webauthn_credentials"]["alice"] = serde_json::json!([first, second]);
     let before = serde_json::to_vec_pretty(&fixture).unwrap();
     std::fs::write(&path, &before).unwrap();
 
@@ -1480,7 +1489,7 @@ async fn file_legacy_cross_tenant_app_catalog_reference_blocks_connector_delete(
 
     let mut store: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    store["marketplace_connectors"]["connector-a"] = serde_json::json!({
+    store["store"]["marketplace_connectors"]["connector-a"] = serde_json::json!({
         "id": "connector-a",
         "tenant_id": "tenant-a",
         "provider": "example",
@@ -1488,7 +1497,7 @@ async fn file_legacy_cross_tenant_app_catalog_reference_blocks_connector_delete(
         "config_json": {},
         "enabled": true
     });
-    store["app_catalog_entries"]["entry-b"] = serde_json::json!({
+    store["store"]["app_catalog_entries"]["entry-b"] = serde_json::json!({
         "id": "entry-b",
         "tenant_id": "tenant-b",
         "realm_id": "realm-b",

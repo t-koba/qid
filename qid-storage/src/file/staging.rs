@@ -1,5 +1,26 @@
 use super::*;
 
+/// Create a new store or stage file with owner-only access on Unix. File
+/// stores contain credentials and identity data; never let the process umask
+/// accidentally publish them to other local users. Other platforms inherit
+/// their normal filesystem access controls at creation.
+pub(super) fn create_private_store_file(path: &std::path::Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        File::create_new(path)
+    }
+}
+
 /// Refuse store paths inside the reserved staging namespace.
 ///
 /// Every file store owns the sibling `<store>.stage/` directory and its
@@ -339,7 +360,7 @@ impl FileRepository {
             if let Ok(dir) = File::open(&stage_dir) {
                 let _ = dir.sync_all();
             }
-            let mut file = File::create_new(&stage_path)?;
+            let mut file = create_private_store_file(&stage_path)?;
             let stage = Stage {
                 path: stage_path,
                 renamed: false,

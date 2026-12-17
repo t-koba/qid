@@ -31,10 +31,7 @@ impl FileRepository {
             let result = f(&mut store.oidc_continuations)?;
             if result.is_some() {
                 let written = async {
-                    let content =
-                        serde_json::to_string(&*store).map_err(|_| QidError::Internal {
-                            message: "OIDC continuation serialization failed".into(),
-                        })?;
+                    let content = encode_store_document(&store)?;
                     repo.write_store_content_locked(&save_guard, &content).await
                 }
                 .await;
@@ -153,9 +150,7 @@ impl OidcContinuationRepository for FileRepository {
                 return Ok(0);
             }
             let written = async {
-                let content = serde_json::to_string(&*store).map_err(|_| QidError::Internal {
-                    message: "OIDC continuation serialization failed".into(),
-                })?;
+                let content = encode_store_document(&store)?;
                 repo.write_store_content_locked(&save_guard, &content).await
             }
             .await;

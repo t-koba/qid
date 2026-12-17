@@ -101,9 +101,7 @@ impl FileRepository {
     ) -> QidResult<()> {
         #[cfg(test)]
         self.before_flush().await?;
-        let content = serde_json::to_string(&candidate).map_err(|e| QidError::Internal {
-            message: format!("failed to serialize store: {e}"),
-        })?;
+        let content = encode_store_document(&candidate)?;
         self.write_store_content_locked(guard, &content).await?;
         *store = candidate;
         Ok(())

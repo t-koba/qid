@@ -256,7 +256,7 @@ fn file_email_verification_is_durable_even_with_interval_flush_and_rolls_back_fa
         let disk: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(
-            disk["ciam_verification_challenges"]["challenge"]["attempt_count"],
+            disk["store"]["ciam_verification_challenges"]["challenge"]["attempt_count"],
             0
         );
         // Force a bounded persistence failure without platform-specific permissions.
@@ -313,10 +313,10 @@ fn file_email_verification_is_durable_even_with_interval_flush_and_rolls_back_fa
         let disk: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(
-            disk["ciam_verification_challenges"]["challenge"]["consumed_at_epoch_seconds"],
+            disk["store"]["ciam_verification_challenges"]["challenge"]["consumed_at_epoch_seconds"],
             150
         );
-        assert_eq!(disk["users"]["owner"]["email_verified"], true);
+        assert_eq!(disk["store"]["users"]["owner"]["email_verified"], true);
     });
     // Dropping the runtime cancels the interval task and releases its file lock
     // before cleanup, including on Windows.

@@ -180,8 +180,8 @@ async fn stage_cleanup_leaves_live_peer_store_alone() {
     assert!(!b_stage_file.exists());
     let persisted: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path_b).unwrap()).unwrap();
-    assert!(persisted["token_families"]["b-kept"].is_object());
-    assert!(persisted["token_families"]["b-next"].is_object());
+    assert!(persisted["store"]["token_families"]["b-kept"].is_object());
+    assert!(persisted["store"]["token_families"]["b-next"].is_object());
     // Unrelated unlocked file at the legacy path is also preserved: rewrite
     // B's main file tested above; an extra garbage file never touched.
     let unrelated = path_a.with_added_extension("tmp-unrelated");

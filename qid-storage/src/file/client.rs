@@ -12,9 +12,7 @@ impl FileRepository {
         save_guard: &tokio::sync::MutexGuard<'_, ()>,
         store: &Store,
     ) -> QidResult<()> {
-        let content = serde_json::to_string(store).map_err(|e| QidError::Internal {
-            message: format!("failed to serialize store: {e}"),
-        })?;
+        let content = encode_store_document(store)?;
         self.write_store_content_locked(save_guard, &content).await
     }
 }

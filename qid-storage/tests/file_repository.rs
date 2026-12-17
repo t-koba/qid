@@ -100,13 +100,17 @@ async fn file_ciam_verification_attempts_survive_reopen_and_legacy_rows_default_
     assert_eq!(loaded.attempt_count, 1);
     drop(repo);
 
-    let mut stored: serde_json::Value =
+    let stored: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    stored["ciam_verification_challenges"][&challenge.id]
+    let mut legacy = stored["store"].clone();
+    legacy["ciam_verification_challenges"][&challenge.id]
         .as_object_mut()
         .unwrap()
         .remove("attempt_count");
-    std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    let legacy_path = path.with_added_extension("legacy.json");
+    std::fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    qid_storage::migrate_legacy_file_store(&legacy_path, &path).unwrap();
     let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
     let legacy = repo
         .get_ciam_verification_challenge(&RealmId::from("test"), &challenge.id)
@@ -723,17 +727,20 @@ async fn file_polling_grant_targets_survive_reopen_and_legacy_records_default_em
     assert_eq!(loaded.resource, ciba.resource);
     assert_eq!(loaded.audience, ciba.audience);
     drop(repo);
-    let mut stored: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut legacy = stored["store"].clone();
     for (table, key) in [
         ("device_authorization_grants", "device"),
         ("backchannel_authentication_grants", "ciba"),
     ] {
-        let row = stored[table][key].as_object_mut().unwrap();
+        let row = legacy[table][key].as_object_mut().unwrap();
         row.remove("resource");
         row.remove("audience");
     }
-    std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    let legacy_path = path.with_added_extension("legacy.json");
+    std::fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    qid_storage::migrate_legacy_file_store(&legacy_path, &path).unwrap();
     let repo = FileRepository::new(path.to_str().unwrap()).await.unwrap();
     let legacy = repo
         .get_device_authorization_grant("device")
@@ -748,7 +755,9 @@ async fn file_polling_grant_targets_survive_reopen_and_legacy_records_default_em
         .unwrap();
     assert!(legacy.resource.is_empty() && legacy.audience.is_empty());
     drop(repo);
-    stored["device_authorization_grants"]["device"]
+    let mut stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    stored["store"]["device_authorization_grants"]["device"]
         .as_object_mut()
         .unwrap()
         .remove("client_registration_id");
@@ -768,7 +777,7 @@ async fn file_device_user_code_ambiguity_fails_closed_without_changing_legacy_re
 
     let mut stored: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let grants = stored["device_authorization_grants"]
+    let grants = stored["store"]["device_authorization_grants"]
         .as_object_mut()
         .expect("serialized file store has its grant map");
     for device_code_hash in ["device-one", "device-two"] {

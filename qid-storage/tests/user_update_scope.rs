@@ -134,7 +134,7 @@ async fn legacy_file_email_ambiguity_fails_closed_without_changes() {
     let mut fixture: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&seed_path).unwrap()).unwrap();
     let second = user("second", "a");
-    fixture["users"][&second.id] = serde_json::to_value(&second).unwrap();
+    fixture["store"]["users"][&second.id] = serde_json::to_value(&second).unwrap();
     let before = serde_json::to_vec_pretty(&fixture).unwrap();
     let path = dir.join("store.json");
     std::fs::write(&path, &before).unwrap();

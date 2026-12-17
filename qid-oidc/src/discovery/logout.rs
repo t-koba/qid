@@ -485,6 +485,8 @@ pub(super) async fn logout_with_sessions<
         .find(|realm| realm.id == realm_id);
     let backchannel_enabled =
         logout_config.is_some_and(|realm| realm.protocols.oidc.logout.backchannel);
+    let frontchannel_enabled =
+        logout_config.is_some_and(|realm| realm.protocols.oidc.logout.frontchannel);
     let max_pending_deliveries = logout_config
         .map(|realm| realm.protocols.oidc.logout.max_pending_deliveries)
         .unwrap_or_default();
@@ -525,7 +527,7 @@ pub(super) async fn logout_with_sessions<
     if let Some(session) = &session {
         for attempt in 0..MAX_LOGOUT_PARTICIPANT_RETRIES {
             let mut attempt_iframes = String::new();
-            if let Some(issuer) = logout_issuer.as_deref() {
+            if frontchannel_enabled && let Some(issuer) = logout_issuer.as_deref() {
                 for (client, _) in &clients_with_logout_uris {
                     if let Some(uri) = &client.frontchannel_logout_uri {
                         // Never expose the internal browser cookie as an RP sid.

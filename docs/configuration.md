@@ -514,8 +514,11 @@ registered clients that did not participate receive no callback or iframe. A
 back-channel token uses the subject actually issued to that client (including
 its pairwise subject), and contains no internal browser-session identifier. The
 front-channel iframe carries only the issuer because qid does not issue an RP
-session identifier in ID tokens. Before each POST, the worker rechecks current
-realm, registration, callback URI, destination policy and session participation.
+session identifier in ID tokens. The `protocols.oidc.logout.frontchannel` and
+`backchannel` switches independently gate browser iframes and durable callback
+intents; disabling front-channel suppresses its iframes without disabling eligible
+back-channel delivery. Before each POST, the worker rechecks current realm,
+registration, callback URI, destination policy and session participation.
 It reuses the same JTI and expiry for up to five attempts with short backoff, and
 expires five minutes after issuance. Terminal endpoint rejection or retry
 exhaustion is logged and the record is removed. The worker reclaims leases after

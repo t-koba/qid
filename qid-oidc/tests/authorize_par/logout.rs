@@ -1301,6 +1301,62 @@ async fn logout_redirect_with_frontchannel_renders_completion_page() {
 }
 
 #[tokio::test]
+async fn disabled_frontchannel_suppresses_iframes_but_keeps_backchannel_delivery() {
+    let mut config = test_helpers::test_config();
+    config.realms[0].protocols.oidc.logout.frontchannel = false;
+    config.realms[0]
+        .client_callback_destinations
+        .backchannel_logout
+        .allowed_origins = vec!["https://rp.example.com".into()];
+    let (app, state) = setup_with_config(config).await;
+
+    let redirect = "https://app.example.com/callback";
+    let mut client = state
+        .repo
+        .get_client_by_client_id(&"test".into(), "par-client")
+        .await
+        .unwrap()
+        .unwrap();
+    client.id = "notify-channel-policy-id".into();
+    client.client_id = "notify-channel-policy".into();
+    client.post_logout_redirect_uris = vec![redirect.into()];
+    client.backchannel_logout_uri = Some("https://rp.example.com/backchannel".into());
+    client.frontchannel_logout_uri = Some("https://rp.example.com/frontchannel".into());
+    state.repo.create_client(&client).await.unwrap();
+    create_browser_session(&state, "sid-channel-policy").await;
+    create_logout_participation(&state, "sid-channel-policy", "notify-channel-policy", None).await;
+
+    let response = post_logout(
+        app,
+        state.paths.logout.clone(),
+        "__Host-qid=sid-channel-policy",
+        "client_id=notify-channel-policy&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(response.headers()["location"], redirect);
+    assert!(response.headers().contains_key("set-cookie"));
+    assert!(
+        state
+            .repo
+            .get_session("sid-channel-policy")
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+
+    let now = util::now_seconds();
+    let queued = state
+        .repo
+        .claim_oidc_logout_deliveries(now, now + 15, 10)
+        .await
+        .unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].callback_uri, "https://rp.example.com/backchannel");
+}
+
+#[tokio::test]
 async fn logout_does_not_reflect_unvalidated_cookie_in_frontchannel() {
     let (app, state) = setup().await;
     let mut client = state

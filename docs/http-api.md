@@ -426,11 +426,14 @@ and revoke require a session in the path realm: missing or foreign sessions
 return `401`, without clearing the cookie or evicting a foreign cache entry.
 RP logout selects its realm from the validated hint/client, not from the cookie;
 a foreign session supplies neither user identity nor `sid` for notifications,
-is not revoked or evicted, and its shared cookie is preserved. The selected
-realm's sid-less frontchannel notifications can still be rendered; backchannel
-notifications require a same-realm session identity. Same-realm logout revokes,
-evicts the session cache entry, and clears the cookie. If a back-channel callback
-batch would exceed the realm's `protocols.oidc.logout.max_pending_deliveries`
+is not revoked or evicted, is not used as a notification recipient, and its shared
+cookie is preserved. Same-realm logout revokes, evicts the session cache entry,
+and clears the cookie. Front-channel iframe notifications are emitted only when
+the selected realm's `protocols.oidc.logout.frontchannel` switch is enabled;
+back-channel callbacks are independently controlled by
+`protocols.oidc.logout.backchannel` and require a same-realm session identity. If
+adding a callback batch would exceed the realm's
+`protocols.oidc.logout.max_pending_deliveries`
 limit, local revocation still commits but none of that batch is queued: the
 endpoint returns HTTP 503 with a warning HTML response (not a redirect) stating
 that local qid logout completed but the back-channel callback batch was not

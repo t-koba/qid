@@ -169,18 +169,22 @@ fn rule_matches<'a>(
     rebac: Option<&'a dyn RebacEvaluator>,
 ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
     Box::pin(async move {
-        if !action_matches(&rule.action, ctx.resource_action.as_deref().unwrap_or("")) {
-            return false;
-        }
-
-        if let Some(ref host) = rule.resource_host
-            && !host_matches(host, ctx.resource_host.as_deref().unwrap_or(""))
-        {
-            return false;
-        }
-
         // A rule matches only on positively established evidence; absent
-        // inputs (`None`) never satisfy a rule.
+        // inputs (`None`) never satisfy a rule. Wildcards match present values
+        // rather than treating absence as an empty string.
+        if !ctx.action_matches(&rule.action) {
+            return false;
+        }
+
+        if let Some(ref host) = rule.resource_host {
+            let Some(resource_host) = ctx.resource_host.as_deref() else {
+                return false;
+            };
+            if !host_matches(host, resource_host) {
+                return false;
+            }
+        }
+
         for condition in &rule.conditions {
             if condition_matches(condition, ctx) != Some(true) {
                 return false;
@@ -195,10 +199,6 @@ fn rule_matches<'a>(
 
         true
     })
-}
-
-fn action_matches(pattern: &str, action: &str) -> bool {
-    pattern == "*" || pattern == action
 }
 
 fn host_matches(pattern: &str, host: &str) -> bool {
@@ -217,6 +217,13 @@ mod tests {
     use super::*;
     use crate::models::{Condition, Decision, Expression, PolicyBundle, PolicyContext, RuleType};
     use serde_json::Value;
+
+    fn test_context() -> PolicyContext {
+        PolicyContext {
+            resource_action: Some("test.read".to_string()),
+            ..PolicyContext::default()
+        }
+    }
 
     fn make_allow_rule(name: &str) -> Rule {
         Rule {
@@ -262,10 +269,53 @@ mod tests {
             default_decision: Decision::Deny,
         };
         engine.load(bundle, "test".to_string());
-        let ctx = PolicyContext::default();
+        let ctx = PolicyContext {
+            resource_action: Some("test.read".to_string()),
+            ..PolicyContext::default()
+        };
         let result = engine.decide(&ctx).await;
         assert_eq!(result.decision, Decision::Allow);
         assert_eq!(result.policy_id, "test-allow");
+    }
+
+    #[tokio::test]
+    async fn wildcard_rules_require_present_action_and_constrained_host() {
+        let mut rule = make_allow_rule("wildcard-all");
+        rule.resource_host = Some("*".to_string());
+        let mut engine = NativePolicyEngine::new();
+        engine.load(
+            PolicyBundle {
+                version: "1".to_string(),
+                rules: vec![rule],
+                default_decision: Decision::Deny,
+            },
+            "test".to_string(),
+        );
+
+        let missing_action = PolicyContext {
+            resource_host: Some("api.example.com".to_string()),
+            ..PolicyContext::default()
+        };
+        assert_eq!(
+            engine.decide(&missing_action).await.decision,
+            Decision::Deny
+        );
+
+        let missing_host = PolicyContext {
+            resource_action: Some("document.read".to_string()),
+            ..PolicyContext::default()
+        };
+        assert_eq!(engine.decide(&missing_host).await.decision, Decision::Deny);
+
+        let present_inputs = PolicyContext {
+            resource_action: Some("document.read".to_string()),
+            resource_host: Some("api.example.com".to_string()),
+            ..PolicyContext::default()
+        };
+        assert_eq!(
+            engine.decide(&present_inputs).await.decision,
+            Decision::Allow
+        );
     }
 
     #[tokio::test]
@@ -285,7 +335,10 @@ mod tests {
             default_decision: Decision::Deny,
         };
         engine.load(bundle, "test".to_string());
-        let ctx = PolicyContext::default();
+        let ctx = PolicyContext {
+            resource_action: Some("test.read".to_string()),
+            ..PolicyContext::default()
+        };
         let result = engine.decide(&ctx).await;
         assert_eq!(result.decision, Decision::Deny);
         assert_eq!(result.policy_id, "forbid-all");
@@ -316,6 +369,7 @@ mod tests {
         engine.load(bundle, "test".to_string());
         let ctx = PolicyContext {
             groups: vec!["admin".to_string()],
+            resource_action: Some("test.read".to_string()),
             ..PolicyContext::default()
         };
         let result = engine.decide(&ctx).await;
@@ -323,6 +377,7 @@ mod tests {
 
         let ctx_no_admin = PolicyContext {
             groups: vec!["user".to_string()],
+            resource_action: Some("test.read".to_string()),
             ..PolicyContext::default()
         };
         let result_no_admin = engine.decide(&ctx_no_admin).await;
@@ -357,7 +412,7 @@ mod tests {
         let group_only = PolicyContext {
             groups: vec!["admin".to_string()],
             roles: vec![],
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&group_only).await.decision, Decision::Deny);
 
@@ -365,7 +420,7 @@ mod tests {
         let with_role = PolicyContext {
             groups: vec![],
             roles: vec!["admin".to_string()],
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&with_role).await.decision, Decision::Allow);
     }
@@ -493,7 +548,7 @@ mod tests {
         fn ctx_with_score(score: u64) -> PolicyContext {
             PolicyContext {
                 risk_score: Some(score),
-                ..PolicyContext::default()
+                ..test_context()
             }
         }
         let frac = |f: f64| Value::Number(serde_json::Number::from_f64(f).unwrap());
@@ -578,12 +633,12 @@ mod tests {
         engine.load(bundle, "test".to_string());
         let below = PolicyContext {
             risk_score: Some(10),
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&below).await.decision, Decision::Allow);
         let above = PolicyContext {
             risk_score: Some(11),
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&above).await.decision, Decision::Deny);
     }
@@ -616,12 +671,12 @@ mod tests {
         engine.load(bundle, "test".to_string());
         let high_risk = PolicyContext {
             risk_score: Some(90),
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&high_risk).await.decision, Decision::Deny);
         let low_risk = PolicyContext {
             risk_score: Some(10),
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&low_risk).await.decision, Decision::Allow);
     }
@@ -663,14 +718,14 @@ mod tests {
         let matching = PolicyContext {
             groups: vec!["admin".to_string()],
             acr: Some("2".to_string()),
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&matching).await.decision, Decision::Allow);
 
         let not_matching = PolicyContext {
             groups: vec!["admin".to_string()],
             acr: Some("1".to_string()),
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&not_matching).await.decision, Decision::Deny);
     }
@@ -711,13 +766,13 @@ mod tests {
 
         let matching = PolicyContext {
             groups: vec!["superadmin".to_string()],
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&matching).await.decision, Decision::Allow);
 
         let not_matching = PolicyContext {
             groups: vec!["user".to_string()],
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&not_matching).await.decision, Decision::Deny);
     }
@@ -751,13 +806,13 @@ mod tests {
 
         let matching = PolicyContext {
             groups: vec!["admin".to_string()],
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&matching).await.decision, Decision::Allow);
 
         let blocked = PolicyContext {
             groups: vec!["blocked".to_string()],
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&blocked).await.decision, Decision::Deny);
     }
@@ -788,13 +843,13 @@ mod tests {
 
         let matching = PolicyContext {
             groups: vec!["legacy".to_string()],
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&matching).await.decision, Decision::Allow);
 
         let not_matching = PolicyContext {
             groups: vec!["other".to_string()],
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&not_matching).await.decision, Decision::Deny);
     }
@@ -868,11 +923,13 @@ mod tests {
         engine.load(bundle, "test".to_string());
         let ctx = PolicyContext {
             groups: vec!["finance".to_string()],
+            resource_action: Some("document.read".to_string()),
             ..PolicyContext::default()
         };
         assert_eq!(engine.decide(&ctx).await.decision, Decision::Allow);
         let not_member = PolicyContext {
             groups: vec!["engineering".to_string()],
+            resource_action: Some("document.read".to_string()),
             ..PolicyContext::default()
         };
         assert_eq!(engine.decide(&not_member).await.decision, Decision::Deny);
@@ -936,12 +993,12 @@ mod tests {
         engine.load(bundle, "test".to_string());
         let ctx = PolicyContext {
             resource_host: Some("api.finance.example.com".to_string()),
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&ctx).await.decision, Decision::Allow);
         let wrong_host = PolicyContext {
             resource_host: Some("evil.example.com".to_string()),
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&wrong_host).await.decision, Decision::Deny);
     }
@@ -1002,7 +1059,7 @@ mod tests {
 
         let ctx = PolicyContext {
             subject_id: Some("alice".to_string()),
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&ctx).await.decision, Decision::Allow);
     }
@@ -1037,7 +1094,7 @@ mod tests {
 
         let ctx = PolicyContext {
             subject_id: Some("bob".to_string()),
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&ctx).await.decision, Decision::Deny);
     }
@@ -1070,7 +1127,7 @@ mod tests {
         };
         engine.load(bundle, "test".to_string());
 
-        let ctx = PolicyContext::default(); // no subject_id
+        let ctx = test_context(); // no subject_id
         assert_eq!(engine.decide(&ctx).await.decision, Decision::Deny);
     }
 
@@ -1118,7 +1175,7 @@ mod tests {
 
         let ctx = PolicyContext {
             subject_id: Some("mallory".to_string()),
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&ctx).await.decision, Decision::Deny);
         assert_eq!(engine.decide(&ctx).await.policy_id, "block-mallory");
@@ -1178,7 +1235,7 @@ mod tests {
 
         let ctx = PolicyContext {
             subject_id: Some("alice".to_string()),
-            ..PolicyContext::default()
+            ..test_context()
         };
         // Unknown under negation stays unknown: no match, default Deny holds.
         assert_eq!(engine.decide(&ctx).await.decision, Decision::Deny);
@@ -1198,7 +1255,7 @@ mod tests {
 
         let ctx = PolicyContext {
             subject_id: Some("bob".to_string()),
-            ..PolicyContext::default()
+            ..test_context()
         };
         // Genuine Ok(false) is counter-evidence, so the negation satisfies the rule.
         assert_eq!(engine.decide(&ctx).await.decision, Decision::Allow);
@@ -1219,7 +1276,7 @@ mod tests {
         engine.load(bundle, "test".to_string());
         let ctx = PolicyContext {
             subject_id: Some("mallory".to_string()),
-            ..PolicyContext::default()
+            ..test_context()
         };
         let first = engine.decide(&ctx).await;
         let second = engine.decide(&ctx).await;
@@ -1241,11 +1298,11 @@ mod tests {
         // No bundle loaded → engine uses default_decision = Deny.
         let ctx_a = PolicyContext {
             subject_id: Some("user-a".to_string()),
-            ..PolicyContext::default()
+            ..test_context()
         };
         let ctx_b = PolicyContext {
             subject_id: Some("user-b".to_string()),
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(
             engine.decide(&ctx_a).await.decision,
@@ -1301,19 +1358,19 @@ mod tests {
 
         // Missing evidence is not zero risk or fresh authentication.
         assert_eq!(
-            engine.decide(&PolicyContext::default()).await.decision,
+            engine.decide(&test_context()).await.decision,
             Decision::Deny
         );
         let fresh = PolicyContext {
             risk_score: Some(5),
             auth_age_seconds: Some(100),
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&fresh).await.decision, Decision::Allow);
         let stale = PolicyContext {
             risk_score: Some(5),
             auth_age_seconds: Some(1_000),
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&stale).await.decision, Decision::Deny);
     }
@@ -1340,17 +1397,17 @@ mod tests {
 
         // Unknown risk is neither established low nor high: no match.
         assert_eq!(
-            engine.decide(&PolicyContext::default()).await.decision,
+            engine.decide(&test_context()).await.decision,
             Decision::Deny
         );
         let low = PolicyContext {
             risk_score: Some(50),
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&low).await.decision, Decision::Allow);
         let high = PolicyContext {
             risk_score: Some(200),
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&high).await.decision, Decision::Deny);
     }
@@ -1379,7 +1436,7 @@ mod tests {
 
         // Unknown risk cannot trigger the forbid rule; the configured
         // default applies instead.
-        let details = engine.decide(&PolicyContext::default()).await;
+        let details = engine.decide(&test_context()).await;
         assert_eq!(details.decision, Decision::Allow);
         assert!(
             details
@@ -1388,7 +1445,7 @@ mod tests {
         );
         let high = PolicyContext {
             risk_score: Some(200),
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&high).await.decision, Decision::Deny);
     }
@@ -1412,7 +1469,7 @@ mod tests {
             "test".to_string(),
         );
 
-        let details = engine.decide(&PolicyContext::default()).await;
+        let details = engine.decide(&test_context()).await;
         assert_eq!(details.decision, Decision::StepUp);
         assert!(
             details
@@ -1499,17 +1556,17 @@ mod tests {
         // Absent risk with a non-matching group is unknown, not a match:
         // absence must not satisfy a disjunction.
         assert_eq!(
-            engine.decide(&PolicyContext::default()).await.decision,
+            engine.decide(&test_context()).await.decision,
             Decision::Deny
         );
         let finance = PolicyContext {
             groups: vec!["finance".to_string()],
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&finance).await.decision, Decision::Allow);
         let risky = PolicyContext {
             risk_score: Some(200),
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&risky).await.decision, Decision::Allow);
     }
@@ -1532,20 +1589,20 @@ mod tests {
         );
 
         assert_eq!(
-            engine.decide(&PolicyContext::default()).await.decision,
+            engine.decide(&test_context()).await.decision,
             Decision::Deny
         );
         let both = PolicyContext {
             groups: vec!["finance".to_string()],
             risk_score: Some(200),
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&both).await.decision, Decision::Allow);
         // Established counter-evidence still denies the conjunction even
         // when the other input is absent.
         let low_unknown_group = PolicyContext {
             risk_score: Some(10),
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(
             engine.decide(&low_unknown_group).await.decision,
@@ -1576,7 +1633,7 @@ mod tests {
         // absent evidence never satisfies the rule through negation.
         let finance_unknown_risk = PolicyContext {
             groups: vec!["finance".to_string()],
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(
             engine.decide(&finance_unknown_risk).await.decision,
@@ -1585,13 +1642,13 @@ mod tests {
         // Established counter-evidence annihilates the conjunction even
         // with the other input absent, so the negation matches soundly.
         assert_eq!(
-            engine.decide(&PolicyContext::default()).await.decision,
+            engine.decide(&test_context()).await.decision,
             Decision::Allow
         );
         let plain = PolicyContext {
             groups: vec!["engineering".to_string()],
             risk_score: Some(10),
-            ..PolicyContext::default()
+            ..test_context()
         };
         assert_eq!(engine.decide(&plain).await.decision, Decision::Allow);
     }

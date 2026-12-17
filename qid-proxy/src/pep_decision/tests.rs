@@ -616,6 +616,7 @@ async fn rebac_tenant_tuples_drive_pep_decisions_without_cross_tenant_leak() {
 
     let ctx = PolicyContext {
         subject_id: Some("alice".to_string()),
+        resource_action: Some("document.read".to_string()),
         ..PolicyContext::default()
     };
 

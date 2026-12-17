@@ -298,7 +298,7 @@ async fn logout_redirect_requires_registered_client_uri() {
 }
 
 #[tokio::test]
-async fn logout_attempts_all_backchannel_clients_with_bounded_concurrency() {
+async fn logout_bounds_fanout_and_skips_when_saturated() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::{mpsc, oneshot};
@@ -367,6 +367,8 @@ async fn logout_attempts_all_backchannel_clients_with_bounded_concurrency() {
         "{}=sid-logout-notify",
         state.realm("test").unwrap().browser_session.cookie_name
     );
+    let saturated_app = app.clone();
+    let saturated_logout_path = state.paths.logout.clone();
     let logout_path = state.paths.logout.clone();
     let logout = tokio::spawn(async move {
         post_logout(
@@ -439,6 +441,36 @@ async fn logout_attempts_all_backchannel_clients_with_bounded_concurrency() {
         "fanout exceeded its two-send budget"
     );
     assert_eq!(max_active.load(Ordering::SeqCst), 2);
+
+    create_browser_session(&state, "sid-logout-saturated").await;
+    let saturated_cookie = format!(
+        "{}=sid-logout-saturated",
+        state.realm("test").unwrap().browser_session.cookie_name
+    );
+    let held_slots = state
+        .callback_delivery_slots
+        .clone()
+        .acquire_many_owned(state.delivery_capacity_per_pool as u32)
+        .await
+        .unwrap();
+    assert_eq!(state.callback_delivery_slots.available_permits(), 0);
+    let saturated_response = tokio::time::timeout(
+        Duration::from_secs(1),
+        post_logout(
+            saturated_app,
+            saturated_logout_path,
+            &saturated_cookie,
+            "client_id=notify-client&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback",
+        ),
+    )
+    .await
+    .expect("logout must not wait for saturated callback capacity");
+    assert_eq!(saturated_response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert!(matches!(
+        requests.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    drop(held_slots);
     server.abort();
     let _ = server.await;
 }

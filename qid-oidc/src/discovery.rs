@@ -106,7 +106,8 @@ async fn send_backchannel_logout_batch(
             let slots = slots.clone();
             tasks.spawn(async move {
                 let client_id = delivery.client_id;
-                let result = match slots.acquire_owned().await {
+                // Logout is best-effort: never queue its response behind other callbacks.
+                let result = match slots.try_acquire_owned() {
                     Ok(_permit) => {
                         send_backchannel_logout(
                             &client,
@@ -116,7 +117,12 @@ async fn send_backchannel_logout_batch(
                         )
                         .await
                     }
-                    Err(_) => Err("delivery_budget_closed".to_string()),
+                    Err(tokio::sync::TryAcquireError::NoPermits) => {
+                        Err("delivery_budget_saturated".to_string())
+                    }
+                    Err(tokio::sync::TryAcquireError::Closed) => {
+                        Err("delivery_budget_closed".to_string())
+                    }
                 };
                 (client_id, result)
             });

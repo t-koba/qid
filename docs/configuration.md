@@ -503,10 +503,11 @@ pool. Each Shared Signals publisher queues up to `max_concurrent_deliveries`
 events and holds at most one additional event while waiting for a callback slot;
 it starts a task only after acquiring one. Each SET request uses
 `server.notification.timeout_seconds`. OIDC logout processes eligible callbacks
-in bounded batches without discarding recipients when the pool is busy, and
-returns its completion page or redirect after the attempts finish. Each logout
-callback request has a five-second timeout. Without `server.notification`, the
-limits are 16 slots per pool and 10 seconds per SET request. Shared Signals
+in bounded batches without waiting for callback-pool admission; if the pool is
+saturated, that callback is skipped best-effort and a warning is logged. Logout
+returns its completion page or redirect after admitted attempts finish. Each
+logout callback request has a five-second timeout. Without `server.notification`,
+the limits are 16 slots per pool and 10 seconds per SET request. Shared Signals
 delivery is best-effort: a full queue drops the newest event without blocking
 the caller, and shutdown can discard unfinished work.
 

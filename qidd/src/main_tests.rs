@@ -12,6 +12,7 @@ use qid_core::config::{
 };
 use qid_core::jwt::Signer;
 use qid_core::models::{AccessToken, ClientType, TokenFormat, User};
+use qid_core::tenant::{RealmId, TenantId};
 use qid_network::server::RadiusAccessRequestContext;
 use serde_json::json;
 use std::collections::BTreeMap;

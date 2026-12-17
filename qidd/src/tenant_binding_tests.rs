@@ -1,5 +1,7 @@
 use super::*;
+use crate::configured_state::{client_matches_static_config, static_client_to_model};
 use crate::tests::minimal_config;
+use qid_core::tenant::RealmId;
 
 async fn close_repository(repo: AnyRepository) {
     if let AnyRepository::Sql(repo) = repo {

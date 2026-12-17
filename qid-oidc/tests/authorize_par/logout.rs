@@ -58,26 +58,6 @@ async fn create_logout_participation(
 }
 
 #[tokio::test]
-async fn frontchannel_logout_page_escapes_reflected_sid() {
-    let (app, state) = setup().await;
-    let uri = format!(
-        "{}?iss={}&sid={}",
-        state.paths.frontchannel_logout,
-        urlencoding::encode("https://id.example.com"),
-        urlencoding::encode(r#""}></script><script>alert(1)</script>"#),
-    );
-    let response = get_uri(app, uri, None).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    let html = String::from_utf8(body.to_vec()).unwrap();
-    assert!(
-        !html.contains("</script><script>"),
-        "raw sid reflected: {html}"
-    );
-    assert!(html.contains("&quot;"));
-}
-
-#[tokio::test]
 async fn logout_notifies_only_participating_pairwise_client_with_issued_subject() {
     let captured = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
     let capture = captured.clone();

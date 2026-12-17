@@ -479,7 +479,6 @@ async fn browser_logout_with_headers(
     logout_with_sessions(
         state,
         sessions,
-        "/logout".parse().unwrap(),
         headers,
         LogoutRequest {
             id_token_hint: Some(state.signer.sign(&logout_claims(state)).unwrap()),

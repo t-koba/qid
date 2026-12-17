@@ -56,7 +56,6 @@ and client-actionable messages.
 | `GET` | configurable `userinfo`, default `/oidc/userinfo` | UserInfo endpoint. |
 | `POST` | configurable `logout`, default `/oidc/logout` | Logout. |
 | `POST` | configurable `backchannel_logout`, default `/oidc/logout/backchannel` | Back-channel logout. |
-| `GET` | configurable `frontchannel_logout`, default `/oidc/logout/frontchannel` | Front-channel logout. |
 | `GET` | `/session/check` | Session check iframe. |
 | `GET` | `/realms/:realm/session/check` | Realm-scoped session check. |
 | `GET` | `/.well-known/webfinger` | WebFinger discovery. |

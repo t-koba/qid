@@ -915,8 +915,6 @@ pub struct ServerPaths {
     pub logout: String,
     #[serde(default = "default_backchannel_logout_path")]
     pub backchannel_logout: String,
-    #[serde(default = "default_frontchannel_logout_path")]
-    pub frontchannel_logout: String,
     #[serde(default = "default_auth_webauthn_start_path")]
     pub auth_webauthn_start: String,
     #[serde(default = "default_auth_webauthn_finish_path")]
@@ -972,7 +970,6 @@ impl Default for ServerPaths {
             auth_session_revoke: default_auth_session_revoke_path(),
             logout: default_logout_path(),
             backchannel_logout: default_backchannel_logout_path(),
-            frontchannel_logout: default_frontchannel_logout_path(),
             auth_webauthn_start: default_auth_webauthn_start_path(),
             auth_webauthn_finish: default_auth_webauthn_finish_path(),
             auth_webauthn_auth_start: default_auth_webauthn_auth_start_path(),
@@ -1097,7 +1094,6 @@ impl ServerPaths {
             ("auth_session_revoke", self.auth_session_revoke.as_str()),
             ("logout", self.logout.as_str()),
             ("backchannel_logout", self.backchannel_logout.as_str()),
-            ("frontchannel_logout", self.frontchannel_logout.as_str()),
             ("auth_webauthn_start", self.auth_webauthn_start.as_str()),
             ("auth_webauthn_finish", self.auth_webauthn_finish.as_str()),
             (
@@ -1195,7 +1191,6 @@ impl ServerPaths {
             ("authzen_search_action", self.authzen_search_action.as_str()),
             ("logout", self.logout.as_str()),
             ("backchannel_logout", self.backchannel_logout.as_str()),
-            ("frontchannel_logout", self.frontchannel_logout.as_str()),
         ];
         for (name, value) in &literal_paths {
             if contains_router_metacharacters(value) {
@@ -1434,9 +1429,6 @@ fn default_logout_path() -> String {
 }
 fn default_backchannel_logout_path() -> String {
     "/oidc/logout/backchannel".to_string()
-}
-fn default_frontchannel_logout_path() -> String {
-    "/oidc/logout/frontchannel".to_string()
 }
 fn default_auth_password_path() -> String {
     "/api/v1/:realm/auth/password".to_string()

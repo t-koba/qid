@@ -249,14 +249,6 @@ async fn discovery_metadata_reflects_disabled_oidc_logout_channels() {
     .await;
     assert_eq!(metadata["backchannel_logout_supported"], false);
     assert_eq!(metadata["frontchannel_logout_supported"], false);
-
-    let logout_request = Request::builder()
-        .method(Method::GET)
-        .uri(&state.paths.frontchannel_logout)
-        .body(Body::empty())
-        .unwrap();
-    let logout_response = app.oneshot(logout_request).await.unwrap();
-    assert_eq!(logout_response.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

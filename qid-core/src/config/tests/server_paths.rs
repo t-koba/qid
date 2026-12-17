@@ -69,7 +69,6 @@ fn server_paths_default_values() {
     assert_eq!(p.auth_session_revoke, "/api/v1/:realm/auth/session/revoke");
     assert_eq!(p.logout, "/oidc/logout");
     assert_eq!(p.backchannel_logout, "/oidc/logout/backchannel");
-    assert_eq!(p.frontchannel_logout, "/oidc/logout/frontchannel");
     assert_eq!(p.auth_webauthn_start, "/api/v1/:realm/auth/webauthn/start");
     assert_eq!(
         p.auth_webauthn_finish,
@@ -360,7 +359,6 @@ fn server_paths_literal_router_metacharacters_rejected() {
             "authzen_search_action" => paths.authzen_search_action = value,
             "logout" => paths.logout = value,
             "backchannel_logout" => paths.backchannel_logout = value,
-            "frontchannel_logout" => paths.frontchannel_logout = value,
             other => panic!("unknown literal path field: {other}"),
         }
     }
@@ -389,7 +387,6 @@ fn server_paths_literal_router_metacharacters_rejected() {
         "authzen_search_action",
         "logout",
         "backchannel_logout",
-        "frontchannel_logout",
     ];
     for name in names {
         for value in [

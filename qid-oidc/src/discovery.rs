@@ -4,7 +4,7 @@ use crate::provider::{authorize_get, authorize_post};
 use crate::{bad_request, internal_error, not_found, unauthorized};
 use axum::{
     Extension, Form, Json, Router,
-    extract::{OriginalUri, Path, Query, State},
+    extract::{Path, Query, State},
     http::{HeaderValue, Method, header},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -30,7 +30,7 @@ pub(crate) use logout::escape_html_attr;
 use logout::{
     BackchannelLogoutRequest, LogoutRequest, backchannel_logout_with_sessions, logout_with_sessions,
 };
-use logout::{backchannel_logout, frontchannel_logout, logout, logout_get};
+use logout::{backchannel_logout, logout, logout_get};
 
 /// Build OIDC discovery routes with shared state and configurable paths.
 ///
@@ -106,7 +106,6 @@ pub fn routes_with_password_attempt_limiter<R: Repository>(
                 .post(logout),
         )
         .route(&paths.backchannel_logout, post(backchannel_logout))
-        .route(&paths.frontchannel_logout, get(frontchannel_logout))
         .route("/session/check", get(check_session_iframe::<R>))
         .route("/.well-known/webfinger", get(webfinger::<R>))
         .merge(crate::aauth::routes::<R>())

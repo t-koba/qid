@@ -264,27 +264,17 @@ fn confirmed_logout<R: Repository>(
 
 pub(super) async fn logout_get<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
-    OriginalUri(original_uri): OriginalUri,
     headers: axum::http::HeaderMap,
     Query(form): Query<LogoutRequest>,
     Query(round_trip): Query<LogoutState>,
 ) -> Response {
     let mut form = form;
     form.id_token_hint = form.id_token_hint.filter(|hint| !hint.is_empty());
-    logout_with_sessions(
-        &state,
-        state.repo.as_ref(),
-        original_uri,
-        headers,
-        form,
-        Some(round_trip),
-    )
-    .await
+    logout_with_sessions(&state, state.repo.as_ref(), headers, form, Some(round_trip)).await
 }
 
 pub(super) async fn logout<R: Repository>(
     State(state): State<Arc<SharedState<R>>>,
-    OriginalUri(original_uri): OriginalUri,
     headers: axum::http::HeaderMap,
     Form(post): Form<LogoutPost>,
 ) -> Response {
@@ -296,15 +286,7 @@ pub(super) async fn logout<R: Repository>(
     } else {
         (post.request, None)
     };
-    logout_with_sessions(
-        &state,
-        state.repo.as_ref(),
-        original_uri,
-        headers,
-        form,
-        round_trip,
-    )
-    .await
+    logout_with_sessions(&state, state.repo.as_ref(), headers, form, round_trip).await
 }
 
 pub(super) async fn logout_with_sessions<
@@ -313,7 +295,6 @@ pub(super) async fn logout_with_sessions<
 >(
     state: &SharedState<R>,
     sessions: &S,
-    original_uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
     mut form: LogoutRequest,
     round_trip: Option<LogoutState>,
@@ -411,17 +392,9 @@ pub(super) async fn logout_with_sessions<
                 .is_none_or(|realm_id| realm.id == realm_id)
         })
         .any(|realm| {
-            realm.protocols.oidc.enabled && {
-                let path = original_uri.path();
-                if path == state.paths.backchannel_logout {
-                    realm.protocols.oidc.logout.backchannel
-                } else if path == state.paths.frontchannel_logout {
-                    realm.protocols.oidc.logout.frontchannel
-                } else {
-                    realm.protocols.oidc.logout.backchannel
-                        || realm.protocols.oidc.logout.frontchannel
-                }
-            }
+            realm.protocols.oidc.enabled
+                && (realm.protocols.oidc.logout.backchannel
+                    || realm.protocols.oidc.logout.frontchannel)
         });
     if !logout_enabled {
         return qid_http::error_response(bad_request("OIDC logout is disabled"));
@@ -872,57 +845,6 @@ pub(super) async fn backchannel_logout_with_sessions<R: Repository, S: SessionRe
     );
 
     Json(json!({ "result": "acknowledged" })).into_response()
-}
-
-pub(super) async fn frontchannel_logout<R: Repository>(
-    State(state): State<Arc<SharedState<R>>>,
-    OriginalUri(_original_uri): OriginalUri,
-    Query(query): Query<FrontchannelLogoutQuery>,
-) -> Response {
-    let Some(iss) = query.iss.as_deref() else {
-        return qid_http::error_response(bad_request("frontchannel logout requires iss"));
-    };
-    let Some(realm) = realm_by_issuer(&state, iss) else {
-        return qid_http::error_response(bad_request(
-            "frontchannel logout iss does not match any configured realm",
-        ));
-    };
-    if !realm.protocols.oidc.enabled || !realm.protocols.oidc.logout.frontchannel {
-        return qid_http::error_response(bad_request("OIDC frontchannel logout is disabled"));
-    }
-
-    // Frontchannel logout endpoint - renders an iframe for the RP
-    // The OP redirects the user's browser here for frontchannel logout
-    // This is typically called by the OP when user logs out at the OP
-    // `sid` is caller-supplied and reflected into markup: escape it alongside
-    // `iss` so a crafted value cannot break out of the script string.
-    let iss = escape_html_attr(iss);
-    let sid = escape_html_attr(&query.sid.unwrap_or_default());
-
-    let html = format!(
-        r#"<!doctype html>
-<html>
-  <body>
-    <script>
-      // Frontchannel logout - notify parent window
-      window.parent.postMessage({{
-        type: "logout",
-        iss: "{}",
-        sid: "{}"
-      }}, "*");
-    </script>
-  </body>
-</html>"#,
-        iss, sid
-    );
-
-    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct FrontchannelLogoutQuery {
-    iss: Option<String>,
-    sid: Option<String>,
 }
 
 async fn validate_post_logout_redirect_uri<R: Repository>(

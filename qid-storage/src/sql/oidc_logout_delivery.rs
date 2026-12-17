@@ -1,3 +1,4 @@
+use crate::traits::OidcLogoutRevocationResult;
 use async_trait::async_trait;
 use qid_core::{
     error::{QidError, QidResult},
@@ -71,14 +72,58 @@ impl OidcLogoutDeliveryRepository for SqlRepository {
         &self,
         session_id: &str,
         realm_id: &str,
+        expected_family_ids: Option<&[String]>,
         deliveries: &[OidcLogoutDeliveryRecord],
         max_pending_deliveries: usize,
-    ) -> QidResult<Option<Session>> {
+    ) -> QidResult<OidcLogoutRevocationResult> {
         crate::traits::validate_oidc_logout_delivery_batch(session_id, realm_id, deliveries)?;
         let mut transaction = self.pool.begin().await.map_err(storage_to_qid_error)?;
+
+        // Lock the session before inspecting families. Token-family creation
+        // takes this same lock, so the snapshot is stable through commit.
+        let session: Option<SessionRow> = match self.database_kind {
+            SqlDatabaseKind::Postgres => sqlx::query_as(
+                "SELECT id, realm_id, user_id, auth_time, acr, amr, idle_expires_at, absolute_expires_at, revoked, created_at, cnf FROM sessions WHERE id = $1 AND realm_id = $2 AND revoked = 0 FOR UPDATE",
+            )
+            .bind(session_id)
+            .bind(realm_id)
+            .fetch_optional(&mut *transaction)
+            .await,
+            SqlDatabaseKind::Sqlite => sqlx::query_as(
+                "UPDATE sessions SET revoked = revoked WHERE id = $1 AND realm_id = $2 AND revoked = 0 RETURNING id, realm_id, user_id, auth_time, acr, amr, idle_expires_at, absolute_expires_at, revoked, created_at, cnf",
+            )
+            .bind(session_id)
+            .bind(realm_id)
+            .fetch_optional(&mut *transaction)
+            .await,
+        }
+        .map_err(storage_to_qid_error)?;
+        if session.is_none() {
+            transaction.rollback().await.map_err(storage_to_qid_error)?;
+            return Ok(OidcLogoutRevocationResult::SessionUnavailable);
+        }
+
+        if let Some(expected_family_ids) = expected_family_ids {
+            let mut current_family_ids: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM token_families WHERE realm_id = $1 AND session_id = $2",
+            )
+            .bind(realm_id)
+            .bind(session_id)
+            .fetch_all(&mut *transaction)
+            .await
+            .map_err(storage_to_qid_error)?;
+            let mut expected_family_ids = expected_family_ids.to_vec();
+            current_family_ids.sort_unstable();
+            expected_family_ids.sort_unstable();
+            if current_family_ids != expected_family_ids {
+                transaction.rollback().await.map_err(storage_to_qid_error)?;
+                return Ok(OidcLogoutRevocationResult::ParticipantsChanged);
+            }
+        }
+
         if !deliveries.is_empty() {
-            // Serialize per-realm capacity checks across PostgreSQL processes.
-            // SQLite's no-op update acquires its writer lock before the session change.
+            // The session lock above serializes this logout against family
+            // creation; the realm lock serializes capacity across sessions.
             let realm = match self.database_kind {
                 SqlDatabaseKind::Postgres => {
                     sqlx::query_scalar::<_, String>(
@@ -100,9 +145,10 @@ impl OidcLogoutDeliveryRepository for SqlRepository {
             .map_err(storage_to_qid_error)?;
             if realm.is_none() {
                 transaction.rollback().await.map_err(storage_to_qid_error)?;
-                return Ok(None);
+                return Ok(OidcLogoutRevocationResult::SessionUnavailable);
             }
         }
+
         let session: Option<SessionRow> = sqlx::query_as(
             "UPDATE sessions SET revoked = 1 WHERE id = $1 AND realm_id = $2 AND revoked = 0 RETURNING id, realm_id, user_id, auth_time, acr, amr, idle_expires_at, absolute_expires_at, revoked, created_at, cnf",
         )
@@ -113,7 +159,7 @@ impl OidcLogoutDeliveryRepository for SqlRepository {
         .map_err(storage_to_qid_error)?;
         let Some(session) = session else {
             transaction.rollback().await.map_err(storage_to_qid_error)?;
-            return Ok(None);
+            return Ok(OidcLogoutRevocationResult::SessionUnavailable);
         };
         let session: Session = session.into();
         if !deliveries.is_empty() {
@@ -175,7 +221,7 @@ impl OidcLogoutDeliveryRepository for SqlRepository {
             session.user_id.clone(),
             &session.id,
         );
-        Ok(Some(session))
+        Ok(OidcLogoutRevocationResult::Revoked(session))
     }
 
     async fn claim_oidc_logout_deliveries(

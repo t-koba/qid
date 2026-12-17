@@ -102,14 +102,15 @@ async fn realm_deletion_sql_rolls_back_then_removes_all_live_state_without_reviv
 
     // Cross-realm direct bindings still depend on a removed session/family or
     // user. Unlinked non-user subjects, on the other hand, are independent.
-    let mut family = repo
-        .get_token_family("realm-peer-record")
-        .await
-        .unwrap()
-        .unwrap();
-    family.id = "linked-family".into();
-    family.session_id = Some("realm-record".into());
-    repo.create_token_family(&family).await.unwrap();
+    // This deliberately seeds a malformed cross-realm session binding to
+    // exercise realm-deletion cleanup of inconsistent persisted data. The
+    // repository API now rejects creating such a family.
+    sqlx::query(
+        "INSERT INTO token_families (id, user_id, client_id, realm_id, current_refresh_hash, issued_at, revoked, client_registration_id, sender_constraint, audience, resource, authorization_details, scopes, auth_time, acr, amr, refresh_expires_at, session_id, pairwise_subject, userinfo_verified_claims) SELECT 'linked-family', user_id, client_id, realm_id, current_refresh_hash, issued_at, revoked, client_registration_id, sender_constraint, audience, resource, authorization_details, scopes, auth_time, acr, amr, refresh_expires_at, 'realm-record', pairwise_subject, userinfo_verified_claims FROM token_families WHERE id = 'realm-peer-record'",
+    )
+    .execute(&repo.pool)
+    .await
+    .unwrap();
     let mut code = repo
         .get_authorization_code("realm-peer-record")
         .await

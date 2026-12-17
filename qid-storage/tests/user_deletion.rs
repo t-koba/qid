@@ -113,7 +113,7 @@ async fn seed(repo: &impl Repository) {
     // Direct ownership and session ownership are independent cleanup paths.
     for (id, owner, session) in [
         ("direct", "target", None),
-        ("session-linked", "survivor", Some("target")),
+        ("session-linked", "target", Some("target")),
         ("survivor", "survivor", Some("survivor")),
     ] {
         repo.create_authorization_code(&AuthorizationCode {

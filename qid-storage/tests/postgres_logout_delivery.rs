@@ -2,13 +2,13 @@
 
 use qid_core::{
     error::QidError,
-    models::{Session, User},
+    models::{Session, TokenFamily, User},
     tenant::{RealmId, TenantId},
     util::now_seconds,
 };
 use qid_storage::{
-    OidcLogoutDeliveryRecord, OidcLogoutDeliveryRepository, RealmRepository, SessionRepository,
-    SqlRepository, UserRepository,
+    ClientRepository, OidcLogoutDeliveryRecord, OidcLogoutDeliveryRepository, RealmRepository,
+    SessionRepository, SqlRepository, TokenRepository, UserRepository,
 };
 use sqlx::{ConnectOptions, Connection, PgConnection, postgres::PgConnectOptions};
 use std::{future::Future, sync::Arc, time::Duration};
@@ -87,6 +87,146 @@ where
 }
 
 #[tokio::test]
+async fn concurrent_family_admission_and_logout_share_the_session_lock() {
+    with_postgres_schema(|url| async move {
+        let repo = Arc::new(SqlRepository::connect(&url).await.unwrap());
+        repo.create_realm(
+            &TenantId("tenant".into()),
+            &RealmId::from("realm"),
+            "https://issuer.example",
+            None,
+        )
+        .await
+        .unwrap();
+        repo.create_user(&User {
+            id: "user".into(),
+            realm_id: "realm".into(),
+            email: None,
+            email_verified: false,
+            display_name: None,
+            failed_login_attempts: 0,
+            locked_until: None,
+            org: None,
+        })
+        .await
+        .unwrap();
+        let callback = delivery("delivery-race", "session-race");
+        repo.create_client(&qid_core::test_helpers::sample_cross_realm_client(
+            &callback.client_registration_id,
+            "realm",
+            &callback.client_id,
+        ))
+        .await
+        .unwrap();
+        repo.create_session(&session("session-race")).await.unwrap();
+        let now = now_seconds();
+        let family = TokenFamily {
+            id: "family-race".into(),
+            user_id: "user".into(),
+            client_id: callback.client_id.clone(),
+            client_registration_id: Some(callback.client_registration_id.clone()),
+            realm_id: "realm".into(),
+            current_refresh_hash: "refresh-race".into(),
+            scopes: vec!["openid".into()],
+            auth_time: Some(now),
+            acr: None,
+            amr: vec!["pwd".into()],
+            audience: vec![callback.client_id.clone()],
+            resource: Vec::new(),
+            authorization_details: None,
+            sender_constraint: None,
+            issued_at: now,
+            refresh_expires_at: Some(now + 3_600),
+            session_id: Some("session-race".into()),
+            pairwise_subject: Some("pairwise-user".into()),
+            revoked: false,
+            userinfo_verified_claims: None,
+        };
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let issue_repo = repo.clone();
+        let issue_barrier = barrier.clone();
+        let issue = async move {
+            issue_barrier.wait().await;
+            issue_repo.create_token_family(&family).await
+        };
+        let logout_repo = repo.clone();
+        let logout_barrier = barrier.clone();
+        let logout = async move {
+            logout_barrier.wait().await;
+            logout_repo
+                .revoke_session_and_enqueue_oidc_logout_deliveries(
+                    "session-race",
+                    "realm",
+                    Some(&[]),
+                    &[],
+                    10,
+                )
+                .await
+        };
+        let release = async { barrier.wait().await };
+        let (issued, outcome, _) = tokio::join!(issue, logout, release);
+
+        match outcome.unwrap() {
+            qid_storage::OidcLogoutRevocationResult::ParticipantsChanged => {
+                issued.expect("family admission must precede logout's changed-snapshot result");
+                let ids: Vec<_> = repo
+                    .list_token_families_for_session("realm", "session-race")
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|family| family.id)
+                    .collect();
+                assert_eq!(ids, ["family-race"]);
+                assert!(
+                    repo.revoke_session_and_enqueue_oidc_logout_deliveries(
+                        "session-race",
+                        "realm",
+                        Some(&ids),
+                        &[callback],
+                        10,
+                    )
+                    .await
+                    .unwrap()
+                    .is_revoked()
+                );
+                let queued = repo
+                    .claim_oidc_logout_deliveries(now, now + 15, 10)
+                    .await
+                    .unwrap();
+                assert_eq!(queued.len(), 1);
+                assert_eq!(
+                    queued[0].client_registration_id,
+                    "registration-delivery-race"
+                );
+            }
+            qid_storage::OidcLogoutRevocationResult::Revoked(_) => {
+                assert!(
+                    issued.is_err(),
+                    "logout must prevent later family admission"
+                );
+                assert!(
+                    repo.list_token_families_for_session("realm", "session-race")
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                assert!(
+                    repo.claim_oidc_logout_deliveries(now, now + 15, 10)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            qid_storage::OidcLogoutRevocationResult::SessionUnavailable => {
+                panic!("a live session must produce a serialized outcome")
+            }
+        }
+        Arc::try_unwrap(repo).unwrap().close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn concurrent_admission_waits_for_realm_capacity_lock() {
     with_postgres_schema(|url| async move {
         let repo = Arc::new(SqlRepository::connect(&url).await.unwrap());
@@ -156,7 +296,7 @@ async fn concurrent_admission_waits_for_realm_capacity_lock() {
             second_repo
                 .revoke_session_and_enqueue_oidc_logout_deliveries(
                     "session-2",
-                    "realm",
+                    "realm", Some(&[]),
                     &[second],
                     1,
                 )

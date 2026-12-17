@@ -1,3 +1,4 @@
+use crate::traits::OidcLogoutRevocationResult;
 use async_trait::async_trait;
 use rand::RngCore as _;
 
@@ -54,9 +55,10 @@ impl OidcLogoutDeliveryRepository for FileRepository {
         &self,
         session_id: &str,
         realm_id: &str,
+        expected_family_ids: Option<&[String]>,
         deliveries: &[OidcLogoutDeliveryRecord],
         max_pending_deliveries: usize,
-    ) -> QidResult<Option<Session>> {
+    ) -> QidResult<OidcLogoutRevocationResult> {
         crate::traits::validate_oidc_logout_delivery_batch(session_id, realm_id, deliveries)?;
         let (detect_id, detect_realm) = (session_id.to_owned(), realm_id.to_owned());
         let event_session_id = session_id.to_owned();
@@ -68,6 +70,7 @@ impl OidcLogoutDeliveryRepository for FileRepository {
             .map(|delivery| delivery.id.clone())
             .collect();
         let deliveries = deliveries.to_vec();
+        let expected_family_ids = expected_family_ids.map(<[String]>::to_vec);
         let result = self
             .mutate_logout_store(
                 move |store| {
@@ -77,6 +80,22 @@ impl OidcLogoutDeliveryRepository for FileRepository {
                         .is_some_and(|session| session.realm_id == detect_realm && !session.revoked)
                 },
                 move |store| {
+                    if let Some(mut expected_family_ids) = expected_family_ids {
+                        let mut current_family_ids: Vec<_> = store
+                            .token_families
+                            .values()
+                            .filter(|family| {
+                                family.realm_id == realm_id
+                                    && family.session_id.as_deref() == Some(session_id.as_str())
+                            })
+                            .map(|family| family.id.clone())
+                            .collect();
+                        current_family_ids.sort_unstable();
+                        expected_family_ids.sort_unstable();
+                        if current_family_ids != expected_family_ids {
+                            return Ok(OidcLogoutRevocationResult::ParticipantsChanged);
+                        }
+                    }
                     if !deliveries.is_empty()
                         && store
                             .oidc_logout_deliveries
@@ -118,7 +137,7 @@ impl OidcLogoutDeliveryRepository for FileRepository {
                             .oidc_logout_deliveries
                             .insert(delivery.id.clone(), delivery);
                     }
-                    Ok(revoked)
+                    Ok(OidcLogoutRevocationResult::Revoked(revoked))
                 },
             )
             .await;
@@ -142,7 +161,8 @@ impl OidcLogoutDeliveryRepository for FileRepository {
                 return Err(error);
             }
         };
-        if let Some(session) = &result {
+        let result = result.unwrap_or(OidcLogoutRevocationResult::SessionUnavailable);
+        if let OidcLogoutRevocationResult::Revoked(session) = &result {
             crate::traits::publish_session_revoked(
                 session.realm_id.clone(),
                 session.user_id.clone(),

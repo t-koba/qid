@@ -83,6 +83,27 @@ pub struct OidcLogoutDeliveryRecord {
     pub lease_token: Option<String>,
 }
 
+/// Outcome of atomically admitting an OIDC logout for a browser session.
+#[derive(Debug, Clone)]
+pub enum OidcLogoutRevocationResult {
+    /// The live session was revoked and its callback intents were committed.
+    Revoked(Session),
+    /// The session was missing, foreign, or already revoked.
+    SessionUnavailable,
+    /// Token-family membership changed since the caller built the recipients.
+    ParticipantsChanged,
+}
+
+impl OidcLogoutRevocationResult {
+    pub fn is_revoked(&self) -> bool {
+        matches!(self, Self::Revoked(_))
+    }
+
+    pub fn is_session_unavailable(&self) -> bool {
+        matches!(self, Self::SessionUnavailable)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SiemDeliveryStatus {
@@ -2090,16 +2111,19 @@ pub(crate) fn validate_oidc_logout_delivery_batch(
 
 #[async_trait]
 pub trait OidcLogoutDeliveryRepository: Send + Sync + 'static {
-    /// Revoke a live session in `realm_id` and persist all of its callback
-    /// intents in the same commit. `None` means the session was missing,
-    /// foreign, or already revoked; no intents are inserted in that case.
+    /// Serialize against session-bound token-family admission, validate the
+    /// caller's participant snapshot, and atomically revoke a live session and
+    /// persist its callback intents. `None` skips the membership comparison;
+    /// a changed snapshot leaves the session and deliveries unchanged so the
+    /// caller can retry. An unavailable session creates no intents.
     async fn revoke_session_and_enqueue_oidc_logout_deliveries(
         &self,
         session_id: &str,
         realm_id: &str,
+        expected_family_ids: Option<&[String]>,
         deliveries: &[OidcLogoutDeliveryRecord],
         max_pending_deliveries: usize,
-    ) -> QidResult<Option<Session>>;
+    ) -> QidResult<OidcLogoutRevocationResult>;
     /// Atomically lease a bounded set of due, unexpired records.
     async fn claim_oidc_logout_deliveries(
         &self,

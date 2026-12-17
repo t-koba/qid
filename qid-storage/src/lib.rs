@@ -41,10 +41,11 @@ pub mod prelude {
         AdminRepository, AuditRepository, CiamRepository, ClientRepository, CredentialRepository,
         DeviceRepository, FedCmRepository, FileFlushMode, IgaRepository,
         OidcContinuationRepository, OidcLogoutDeliveryRecord, OidcLogoutDeliveryRepository,
-        PolicyRepository, PushRepository, RealmRepository, RebacRepository, Repository,
-        SaasRepository, SamlRepository, ScimRepository, ServiceAccountRepository,
-        SessionRepository, SiemDeliveryRecord, SiemDeliveryRepository, SiemDeliveryStatus,
-        SsfRepository, TokenRepository, UserRepository, VcRepository, WorkloadRepository,
+        OidcLogoutRevocationResult, PolicyRepository, PushRepository, RealmRepository,
+        RebacRepository, Repository, SaasRepository, SamlRepository, ScimRepository,
+        ServiceAccountRepository, SessionRepository, SiemDeliveryRecord, SiemDeliveryRepository,
+        SiemDeliveryStatus, SsfRepository, TokenRepository, UserRepository, VcRepository,
+        WorkloadRepository,
     };
 }
 
@@ -520,7 +521,7 @@ delegate!(SiemDeliveryRepository {
 });
 
 delegate!(OidcLogoutDeliveryRepository {
-    revoke_session_and_enqueue_oidc_logout_deliveries(&self, session_id: &str, realm_id: &str, deliveries: &[crate::traits::OidcLogoutDeliveryRecord], max_pending_deliveries: usize) -> QidResult<Option<qid_core::models::Session>>;
+    revoke_session_and_enqueue_oidc_logout_deliveries(&self, session_id: &str, realm_id: &str, expected_family_ids: Option<&[String]>, deliveries: &[crate::traits::OidcLogoutDeliveryRecord], max_pending_deliveries: usize) -> QidResult<crate::traits::OidcLogoutRevocationResult>;
     claim_oidc_logout_deliveries(&self, now: u64, lease_until: u64, limit: usize) -> QidResult<Vec<crate::traits::OidcLogoutDeliveryRecord>>;
     retry_oidc_logout_delivery(&self, id: &str, lease_token: &str, available_at: u64) -> QidResult<bool>;
     delete_oidc_logout_delivery(&self, id: &str, lease_token: &str) -> QidResult<bool>;

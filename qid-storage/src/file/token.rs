@@ -225,6 +225,17 @@ impl TokenRepository for FileRepository {
             None
         };
         let mut store = self.store.write().await;
+        if let Some(session_id) = family.session_id.as_deref()
+            && !store.sessions.get(session_id).is_some_and(|session| {
+                session.realm_id == family.realm_id
+                    && session.user_id == family.user_id
+                    && !session.revoked
+            })
+        {
+            return Err(QidError::Conflict {
+                message: "token family browser session is not active".into(),
+            });
+        }
         Self::client_registration_live(
             &store.clients,
             family.client_registration_id.as_deref(),

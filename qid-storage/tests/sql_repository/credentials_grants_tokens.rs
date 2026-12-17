@@ -734,6 +734,21 @@ async fn test_token_family_crud() {
     ))
     .await
     .unwrap();
+    repo.create_session(&Session {
+        id: "sess-1".into(),
+        realm_id: "realm-tf".into(),
+        user_id: "user-tf".into(),
+        auth_time: 100,
+        acr: None,
+        amr: vec!["pwd".into()],
+        idle_expires_at: 5_000,
+        absolute_expires_at: 5_000,
+        revoked: false,
+        created_at: 100,
+        cnf: None,
+    })
+    .await
+    .unwrap();
     let mut family = test_family("tf-1", "user-tf", "realm-tf", "hash1", 1000, Some(4600));
     family.session_id = Some("sess-1".to_string());
     family.scopes = vec!["read".to_string(), "write".to_string()];

@@ -139,9 +139,39 @@ impl TokenRepository for SqlRepository {
 
     async fn create_token_family(&self, family: &TokenFamily) -> QidResult<()> {
         crate::domain::validate_family_selector(family)?;
-        // The insert and the registration check form one statement, so a
-        // client deleted between authentication and family creation leaves no
-        // grant behind under a recycled public client id.
+        let mut transaction = self.pool.begin().await.map_err(storage_to_qid_error)?;
+        if let Some(session_id) = family.session_id.as_deref() {
+            // The session lock is shared with RP logout. Admit the family only
+            // while its originating browser session is still live.
+            let session = match self.database_kind {
+                SqlDatabaseKind::Postgres => sqlx::query_scalar::<_, String>(
+                    "SELECT id FROM sessions WHERE id = $1 AND realm_id = $2 AND user_id = $3 AND revoked = 0 FOR UPDATE",
+                )
+                .bind(session_id)
+                .bind(&family.realm_id)
+                .bind(&family.user_id)
+                .fetch_optional(&mut *transaction)
+                .await,
+                SqlDatabaseKind::Sqlite => sqlx::query_scalar::<_, String>(
+                    "UPDATE sessions SET revoked = revoked WHERE id = $1 AND realm_id = $2 AND user_id = $3 AND revoked = 0 RETURNING id",
+                )
+                .bind(session_id)
+                .bind(&family.realm_id)
+                .bind(&family.user_id)
+                .fetch_optional(&mut *transaction)
+                .await,
+            }
+            .map_err(storage_to_qid_error)?;
+            if session.is_none() {
+                transaction.rollback().await.map_err(storage_to_qid_error)?;
+                return Err(QidError::Conflict {
+                    message: "token family browser session is not active".into(),
+                });
+            }
+        }
+        // The insert and registration check form one statement, so a client
+        // deleted between authentication and family creation leaves no grant
+        // under a recycled public client ID.
         let result = sqlx::query(
             fenced_insert!(self, "INSERT INTO token_families (id, user_id, client_id, client_registration_id, realm_id, current_refresh_hash, scopes, auth_time, acr, amr, audience, resource, authorization_details, sender_constraint, issued_at, refresh_expires_at, session_id, pairwise_subject, revoked, userinfo_verified_claims) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20", "$4", "$5", "$3", ")"),
         )
@@ -170,19 +200,20 @@ impl TokenRepository for SqlRepository {
         .bind(&family.pairwise_subject)
         .bind(family.revoked as i64)
         .bind(encode_selector(&family.userinfo_verified_claims)?)
-        .execute(&self.pool)
+        .execute(&mut *transaction)
         .await
         .map_err(storage_to_qid_error)?;
-        // A duplicate key fails in the statement above; zero inserted rows
-        // mean the named registration was already gone.
+        // A duplicate key fails above; zero inserted rows mean the named
+        // registration was already gone.
         if result.rows_affected() == 0 {
+            transaction.rollback().await.map_err(storage_to_qid_error)?;
             return Err(crate::ownership::client_registration_conflict(
                 family.client_registration_id.as_deref(),
                 &family.client_id,
                 &family.realm_id,
             ));
         }
-        Ok(())
+        transaction.commit().await.map_err(storage_to_qid_error)
     }
 
     async fn get_token_family(&self, id: &str) -> QidResult<Option<TokenFamily>> {

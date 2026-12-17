@@ -4,7 +4,7 @@ mod support;
 
 use qid_core::{
     error::QidError,
-    models::{TokenFamily, User},
+    models::{Session, TokenFamily, User},
 };
 use qid_storage::prelude::*;
 
@@ -34,6 +34,21 @@ async fn assert_scope(repo: &impl Repository) {
     repo.create_client(&qid_core::test_helpers::sample_cross_realm_client(
         "client-b", "b", "client-b",
     ))
+    .await
+    .unwrap();
+    repo.create_session(&Session {
+        id: "session-b".into(),
+        realm_id: "b".into(),
+        user_id: "user-b".into(),
+        auth_time: 100,
+        acr: None,
+        amr: vec!["pwd".into()],
+        idle_expires_at: 1_000,
+        absolute_expires_at: 1_000,
+        revoked: false,
+        created_at: 100,
+        cnf: None,
+    })
     .await
     .unwrap();
     let mut expected = TokenFamily {

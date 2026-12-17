@@ -258,6 +258,8 @@ struct FaultySessions {
     sessions: std::sync::Mutex<Vec<Session>>,
     deliveries: std::sync::Mutex<Vec<OidcLogoutDeliveryRecord>>,
     fault: std::sync::Mutex<Option<Fault>>,
+    participants_changed_once: std::sync::atomic::AtomicBool,
+    revocation_attempts: std::sync::atomic::AtomicUsize,
 }
 
 impl FaultySessions {
@@ -349,20 +351,29 @@ impl OidcLogoutDeliveryRepository for FaultySessions {
         &self,
         session_id: &str,
         realm_id: &str,
+        _: Option<&[String]>,
         deliveries: &[OidcLogoutDeliveryRecord],
         _: usize,
-    ) -> QidResult<Option<Session>> {
+    ) -> QidResult<OidcLogoutRevocationResult> {
         let fault = *self.fault.lock().unwrap();
         if let Some(Fault::Revoke(target)) = fault
             && session_id == target
         {
             self.check(Fault::Revoke(target))?;
         }
+        self.revocation_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self
+            .participants_changed_once
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(OidcLogoutRevocationResult::ParticipantsChanged);
+        }
         let mut sessions = self.sessions.lock().unwrap();
         let Some(session) = sessions.iter_mut().find(|session| {
             session.id == session_id && session.realm_id == realm_id && !session.revoked
         }) else {
-            return Ok(None);
+            return Ok(OidcLogoutRevocationResult::SessionUnavailable);
         };
         session.revoked = true;
         let revoked = session.clone();
@@ -371,7 +382,7 @@ impl OidcLogoutDeliveryRepository for FaultySessions {
             .lock()
             .unwrap()
             .extend_from_slice(deliveries);
-        Ok(Some(revoked))
+        Ok(OidcLogoutRevocationResult::Revoked(revoked))
     }
 
     async fn claim_oidc_logout_deliveries(
@@ -545,6 +556,26 @@ async fn browser_session_cookie_split_across_headers_terminates_no_session() {
         assert!(!sessions.revoked(sid));
         assert!(state.session_cache_get(sid).is_some());
     }
+}
+
+#[tokio::test]
+async fn browser_logout_retries_when_token_family_snapshot_changes() {
+    let (_file, state) = logout_state().await;
+    let sessions = faulty_sessions(&state).await;
+    sessions
+        .participants_changed_once
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+
+    let response = browser_logout(&state, &sessions, "local-a").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        sessions
+            .revocation_attempts
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
+    assert!(sessions.revoked("local-a"));
+    assert!(state.session_cache_get("local-a").is_none());
 }
 
 #[tokio::test]

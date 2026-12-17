@@ -1868,6 +1868,23 @@ and operator. Text fields support `equals`/`==`, `contains`/`has`,
 of a multi-valued field. A typo cannot silently drop a rule's conditions or
 disable a forbid rule.
 
+Condition fields (each also accepts an optional `context.` prefix):
+
+| Field | Aliases | Kind |
+| --- | --- | --- |
+| `groups` | `group` | text list |
+| `roles` | `role` | text list |
+| `entitlements` | `entitlement` | text list |
+| `posture` | `device.posture` | text list |
+| `acr` | `auth.acr` | text |
+| `auth_age_seconds` | `auth.age_seconds` | number |
+| `risk_score` | `risk.score` | number |
+| `resource.host` | — | text |
+| `resource.action` | — | text |
+| `subject_id` | `subject`, `principal` | text |
+| `device_id` | `device.id` | text |
+| `pep_registration` | `pep.registration` | text |
+
 ## Observability
 
 `observability.logs.format` selects how the daemon writes its local logs: `json` (the default) or `text`. Any other value is a configuration error naming the key.

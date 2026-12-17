@@ -12,6 +12,7 @@ use qid_core::web::JsonObject;
 use qid_core::{
     config::{PepDecisionCacheConfig, QidConfig, ServerPaths},
     error::{QidError, QidResult},
+    models::AuditEvent as StoredAuditEvent,
     state::SharedState,
 };
 
@@ -562,6 +563,7 @@ async fn check<R: Repository>(
         Err(e) => {
             // Only authenticated, opted-in system failures may fail open.
             if let Some(resp) = pep_decision_fail_open(&state, &req, &auth.realm_id, &e) {
+                record_pep_fail_open_audit(state.repo.as_ref(), &req, &auth.realm_id).await;
                 metrics::counter!("qid_proxy_pep_decision_fail_open_total").increment(1);
                 return Json(resp).into_response();
             }
@@ -624,6 +626,42 @@ fn pep_decision_fail_open<R: Repository>(
         },
         extensions: HashMap::new(),
     })
+}
+
+/// Persist only the rare, security-significant fail-open decision. Normal PEP
+/// decisions remain on the low-latency response/log path rather than serializing
+/// every request through the durable audit chain.
+async fn record_pep_fail_open_audit<R: AuditRepository>(
+    repository: &R,
+    req: &PepDecisionRequest,
+    realm_id: &str,
+) {
+    let event = StoredAuditEvent {
+        id: ulid::Ulid::new().to_string(),
+        realm_id: Some(realm_id.to_string()),
+        actor: format!("pep:{}", req.proxy.proxy_name),
+        action: "pep_decision.fail_open".to_string(),
+        target_type: "pep_registration".to_string(),
+        target_id: req.proxy.proxy_name.clone(),
+        reason: "evaluation system error; configured fail-open policy applied".to_string(),
+        metadata_json: serde_json::json!({
+            "decision": "allow",
+            "decision_id": "fail-open",
+            "policy_id": "fail-open",
+        }),
+        created_at: qid_core::util::now_seconds(),
+        previous_hash: None,
+        event_hash: None,
+    };
+    if repository.append_audit_event(&event).await.is_err() {
+        metrics::counter!("qid_audit_append_failures_total").increment(1);
+        tracing::warn!(
+            target: "audit",
+            action = "pep_decision.fail_open",
+            registration = %req.proxy.proxy_name,
+            "failed to append durable PEP fail-open audit event; preserving configured allow result"
+        );
+    }
 }
 
 #[derive(Debug)]

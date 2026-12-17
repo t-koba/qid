@@ -984,6 +984,39 @@ fn fail_open_state(config: QidConfig, default_decision: &str) -> StateFixture {
     rt.block_on(cache_ttl_state(config, default_decision))
 }
 
+#[tokio::test]
+async fn fail_open_audit_append_failure_is_best_effort() {
+    let dir = tempfile::tempdir().expect("test repository directory");
+    let path = dir.path().join("store.json");
+    let path_str = path.to_str().expect("valid temp path");
+    let repository = qid_storage::FileRepository::open_read_only(path_str)
+        .await
+        .expect("read-only file repository");
+    record_pep_fail_open_audit(&repository, &request(), "test").await;
+
+    let audit_realm = qid_core::tenant::RealmId::from("test".to_string());
+    assert_eq!(
+        repository
+            .list_audit_events(Some(&audit_realm), 10)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the audit append was attempted"
+    );
+    let persisted = qid_storage::FileRepository::open_read_only(path_str)
+        .await
+        .expect("reopen persisted store");
+    assert!(
+        persisted
+            .list_audit_events(Some(&audit_realm), 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "read-only storage did not persist the event"
+    );
+}
+
 #[test]
 fn fail_open_eligible_covers_only_internal_and_storage_errors() {
     let fixture = fail_open_state(fail_open_test_config("allow"), "deny");
@@ -1167,6 +1200,16 @@ async fn check_routes_only_authenticated_opt_in_system_failures_to_fail_open() {
         let first: PepDecisionResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(first.decision, "deny");
         assert_ne!(first.decision_id, "fail-open");
+        let audit_realm = qid_core::tenant::RealmId::from("test".to_string());
+        assert!(
+            state
+                .repo
+                .list_audit_events(Some(&audit_realm), 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "ordinary decisions must not serialize the PEP hot path through durable audit"
+        );
 
         // Match the realm, tenant and capabilities check assigns after auth,
         // including the configured tenant rather than request()'s fixture tenant.
@@ -1246,15 +1289,40 @@ async fn check_routes_only_authenticated_opt_in_system_failures_to_fail_open() {
         assert_eq!(response.schema_id, PEP_DECISION_RESPONSE_SCHEMA_ID);
         assert_eq!(response.ttl_ms, 0);
         assert!(!response.cacheable);
+        let audits = state
+            .repo
+            .list_audit_events(Some(&audit_realm), 10)
+            .await
+            .unwrap();
         if fail_policy == "allow" {
             assert_eq!(response.decision, "allow");
             assert_eq!(response.decision_id, "fail-open");
             assert_eq!(response.policy_id, "fail-open");
             assert_eq!(response.audit.policy_id, "fail-open");
             assert!(response.obligations.is_empty());
+            assert_eq!(audits.len(), 1);
+            let event = &audits[0];
+            assert_eq!(event.action, "pep_decision.fail_open");
+            assert_eq!(event.actor, "pep:egress-main");
+            assert_eq!(event.target_type, "pep_registration");
+            assert_eq!(event.target_id, "egress-main");
+            assert_eq!(event.metadata_json["decision"], "allow");
+            assert_eq!(event.metadata_json["decision_id"], "fail-open");
+            assert!(
+                !event
+                    .metadata_json
+                    .as_object()
+                    .unwrap()
+                    .contains_key("error")
+            );
+            assert!(event.event_hash.is_some(), "audit store chains the record");
         } else {
             assert_eq!(response.decision, "deny");
             assert_eq!(response.decision_id, "fail-closed");
+            assert!(
+                audits.is_empty(),
+                "default fail-closed decisions are not fail-open audit records"
+            );
         }
     }
 }

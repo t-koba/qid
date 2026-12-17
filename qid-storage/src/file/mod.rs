@@ -553,6 +553,25 @@ pub fn migrate_legacy_file_store(input: &Path, output: &Path) -> QidResult<()> {
             });
         }
     }
+    if let Some(parent) = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        match std::fs::metadata(parent) {
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(QidError::Config {
+                    message: "output store path parent is not a directory".into(),
+                });
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(QidError::Internal {
+                    message: format!("failed to inspect output store path: {e}"),
+                });
+            }
+        }
+    }
     let input_metadata = std::fs::metadata(input).map_err(|e| QidError::Internal {
         message: format!("failed to inspect input store path: {e}"),
     })?;

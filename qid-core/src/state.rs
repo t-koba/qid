@@ -89,10 +89,13 @@ pub struct SharedState<Repository> {
     aauth_subject_secrets: BTreeMap<String, zeroize::Zeroizing<Vec<u8>>>,
     /// Dedicated workload CAs, keyed by realm; no deployment-wide fallback.
     pub workload_cas: BTreeMap<String, WorkloadCaMaterial>,
-    /// Capacity of the shared notification budget, independent of current usage.
-    pub notification_delivery_capacity: usize,
-    /// Process-local slots shared by notification and Shared Signals deliveries.
+    /// Per-pool capacity for process-local notification and callback delivery.
+    pub delivery_capacity_per_pool: usize,
+    /// Process-local slots for interactive notification delivery.
     pub notification_delivery_slots: Arc<tokio::sync::Semaphore>,
+    /// Separate process-local slots for outbound callbacks; saturation cannot
+    /// suppress interactive notification delivery.
+    pub callback_delivery_slots: Arc<tokio::sync::Semaphore>,
     /// Optional configured notification transport. Absent by default.
     pub notification_transport:
         Option<std::sync::Arc<dyn crate::notification::NotificationTransport>>,
@@ -166,8 +169,9 @@ impl<Repository> SharedState<Repository> {
             aauth_subject_secrets,
             workload_cas: BTreeMap::new(),
             notification_transport: None,
-            notification_delivery_capacity: delivery_limit,
+            delivery_capacity_per_pool: delivery_limit,
             notification_delivery_slots: Arc::new(tokio::sync::Semaphore::new(delivery_limit)),
+            callback_delivery_slots: Arc::new(tokio::sync::Semaphore::new(delivery_limit)),
             jwks,
             paths,
         })

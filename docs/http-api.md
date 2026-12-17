@@ -1661,13 +1661,16 @@ if delivery fails; retries do not refund it. Over budget, neither a token nor a
 mail is created. These counters persist with the token records, across restart
 (and across instances using the same SQL repository).
 
-`server.notification.max_concurrent_deliveries` bounds background reset tasks
-across realms in one process (default 16, positive). Slots are acquired
-without waiting before spawning and held through persistence, send and audit.
-With no slot, the request is suppressed without a task, token or budget charge;
-it is not queued for later delivery. This is a process-local resource bound,
-not a distributed ingress limiter. qpx owns ingress/IP enforcement; qid does not
-trust `X-Forwarded-For` or implement caller-IP throttling here.
+`server.notification.max_concurrent_deliveries` bounds background reset work
+in the interactive notification pool and Shared Signals callback work in a
+separate pool, each across realms in one process (default 16, positive).
+Password-reset slots are acquired without waiting before spawning and held through
+persistence, send and audit. With no slot, the reset request is suppressed
+without a task, token or budget charge; it is not queued for later delivery. The
+callback limit is independent, so stalled event delivery cannot consume
+interactive notification slots. This is a process-local resource bound, not a
+distributed ingress limiter. qpx owns ingress/IP enforcement; qid does not trust
+`X-Forwarded-For` or implement caller-IP throttling here.
 A stopped process may cancel an in-flight delivery; retrying can create another
 independent token only within the configured budget. Existing tokens retain their
 own expiry and one-use semantics. Adapter errors and message bodies are never

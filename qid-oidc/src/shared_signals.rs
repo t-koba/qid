@@ -169,7 +169,7 @@ where
     F: Fn(Arc<SharedState<R>>, Event) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let (sender, receiver) = mpsc::channel(state.notification_delivery_capacity);
+    let (sender, receiver) = mpsc::channel(state.delivery_capacity_per_pool);
     let subscription_id = GLOBAL_EVENT_BUS.subscribe(move |event| {
         if !accepts(event) {
             return;
@@ -221,7 +221,7 @@ async fn run_publisher<R, F, Fut>(
                 Some(event) => pending = Some(event),
                 None => receiving = false,
             },
-            permit = state.notification_delivery_slots.clone().acquire_owned(), if pending.is_some() => {
+            permit = state.callback_delivery_slots.clone().acquire_owned(), if pending.is_some() => {
                 let Ok(permit) = permit else {
                     tracing::warn!("Shared Signals delivery slots closed; stopping publisher");
                     return;

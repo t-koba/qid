@@ -485,24 +485,26 @@ boundary the old record stops counting. Newer records count conservatively for
 out-of-order tasks or clock rollback. Suppression creates no token or mail.
 
 `server.notification.max_concurrent_deliveries` defaults to 16 and must be
-positive. One shared, process-local semaphore bounds background password-reset
-persistence, delivery and audit across all realms. A request tries to reserve a
-slot before spawning; no slot means suppression, not a queued task or a budget
-charge. Slots are released on every completion/error/cancellation path. This
-setting does not change the synchronous email-verification flow or worker job
-scheduling. Unknown/ineligible/unconfigured, over-budget, capacity-suppressed and
-failed delivery cases all retain the same generic `202` password-reset response.
-The per-account rolling budget is repository-backed; the task bound is per
-process. Traffic/IP controls belong at qpx ingress, not in qid, and forwarded IP
-headers are not trusted for these controls. See [the API contract](http-api.md#password-reset).
+positive. It sets the capacity of two independent, process-local pools across all
+realms: interactive notification work and optional outbound callbacks. This is a
+per-pool limit, not a combined process-wide limit. The interactive pool bounds
+background password-reset persistence, delivery and audit. A request tries to
+reserve a slot before spawning; no slot means suppression, not a queued task or a
+budget charge. Slots are released on every completion/error/cancellation path.
+This setting does not change the synchronous email-verification flow or worker
+job scheduling. Unknown/ineligible/unconfigured, over-budget, capacity-suppressed
+and failed delivery cases all retain the same generic `202` password-reset
+response. The per-account rolling budget is repository-backed; the task bound is
+per process. Traffic/IP controls belong at qpx ingress, not in qid, and forwarded
+IP headers are not trusted for these controls. See [the API contract](http-api.md#password-reset).
 
-Shared Signals publishers share these delivery slots. Each publisher queues up to
-`max_concurrent_deliveries` events and holds at most one additional event while
-waiting for a shared slot; it starts a task only after acquiring one. Each SET
-request uses `server.notification.timeout_seconds`.
-Without `server.notification`, the limits are 16 slots and 10 seconds per request.
-Delivery is best-effort: a full queue drops the newest event without blocking the
-caller, and shutdown can discard unfinished work.
+Shared Signals publishers use the separate callback pool. Each publisher queues
+up to `max_concurrent_deliveries` events and holds at most one additional event
+while waiting for a callback slot; it starts a task only after acquiring one.
+Each SET request uses `server.notification.timeout_seconds`. Without
+`server.notification`, the limits are 16 slots per pool and 10 seconds per SET
+request. Shared Signals delivery is best-effort: a full queue drops the newest
+event without blocking the caller, and shutdown can discard unfinished work.
 
 Path values must start with `/`, must not be empty, and must be unique. `paths.capport_details` must additionally contain an Axum `:realm` segment and must not reuse the fixed CAPPORT bind, unbind, or lookup path.
 
@@ -1696,9 +1698,10 @@ Send accepts only an email selector; delivery uses the resolved account's exact
 stored nonempty, verified email. Every eligible, unknown, disabled, suppressed or
 failed-delivery send returns the same generic `202` body. Rolling issuance is
 atomic per realm/account/purpose, includes failed deliveries and persists across
-restarts; attempts and one-use redemption are atomic too. Notification capacity
-is shared and bounded by `server.notification.max_concurrent_deliveries`. No
-in-process challenge map or additional rate limiter is used.
+restarts; attempts and one-use redemption are atomic too. Interactive notification
+capacity is bounded by `server.notification.max_concurrent_deliveries`; Shared Signals use a separate
+callback pool with the same capacity. No in-process challenge map or additional
+rate limiter is used.
 
 Send sets/reuses `__Host-qid_email_magic_binding`, a random 32-byte browser cookie
 with HttpOnly, Secure, SameSite=Lax, Path=/ and a renewed one-hour Max-Age. That

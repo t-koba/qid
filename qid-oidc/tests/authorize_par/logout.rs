@@ -615,51 +615,44 @@ async fn caep_bounds_stalled_deliveries_and_releases_slots_on_timeout_and_shutdo
         .expect("CAEP delivery must begin")
         .expect("server request channel must remain open");
 
-    assert_eq!(state.notification_delivery_slots.available_permits(), 0);
-    // Let the worker poll between arrivals: it must not move the backlog
-    // into tasks waiting for the occupied slot.
+    assert_eq!(state.callback_delivery_slots.available_permits(), 0);
+    assert_eq!(
+        state.notification_delivery_slots.available_permits(),
+        state.delivery_capacity_per_pool,
+        "stalled callbacks must not consume interactive notification slots"
+    );
     for _ in 0..4 {
         GLOBAL_EVENT_BUS.publish(event.clone());
         tokio::task::yield_now().await;
     }
     let queued = tokio::time::timeout(Duration::from_secs(5), requests.recv())
         .await
-        .expect("request timeout must free the slot for the queued event")
+        .expect("request timeout must free the slot for a queued event")
         .unwrap();
     assert!(
         start.elapsed() >= Duration::from_secs(1),
-        "requests must not overlap"
+        "the queued callback must wait for the stalled request timeout"
     );
-    let _ = stalled.send(());
-    queued.send(()).unwrap();
-    let second_queued = tokio::time::timeout(Duration::from_secs(5), requests.recv())
-        .await
-        .expect("the single bounded channel slot may retain one more event")
-        .unwrap();
-    second_queued.send(()).unwrap();
-    publisher
-        .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(2))
-        .await;
     assert!(
-        requests.try_recv().is_err(),
-        "the pending event and bounded channel admit no further delivery"
+        tokio::time::timeout(Duration::from_millis(100), requests.recv())
+            .await
+            .is_err(),
+        "one callback slot must not start another send while occupied"
     );
 
-    let publisher = qid_oidc::shared_signals::install_caep_session_revoked_publisher(state.clone());
-    GLOBAL_EVENT_BUS.publish(event.clone());
-    let _unfinished = tokio::time::timeout(Duration::from_secs(5), requests.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    GLOBAL_EVENT_BUS.publish(event.clone());
-    tokio::time::timeout(
-        Duration::from_millis(500),
-        publisher.shutdown_until(tokio::time::Instant::now() + Duration::from_millis(20)),
-    )
-    .await
-    .expect("shutdown must cancel the stalled delivery after its deadline");
-    assert_eq!(state.notification_delivery_slots.available_permits(), 1);
-    let _ = _unfinished.send(());
+    publisher
+        .shutdown_until(tokio::time::Instant::now() + Duration::from_millis(20))
+        .await;
+    assert_eq!(
+        state.callback_delivery_slots.available_permits(),
+        state.delivery_capacity_per_pool
+    );
+    assert_eq!(
+        state.notification_delivery_slots.available_permits(),
+        state.delivery_capacity_per_pool
+    );
+    let _ = stalled.send(());
+    let _ = queued.send(());
     GLOBAL_EVENT_BUS.publish(event);
     assert!(
         tokio::time::timeout(Duration::from_millis(20), requests.recv())

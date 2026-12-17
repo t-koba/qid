@@ -37,6 +37,22 @@ fn retention_config(realm_id: Option<&str>) -> AuditRetentionConfig {
 }
 
 #[tokio::test]
+async fn checked_in_local_dev_seed_opens_as_current_format() {
+    let seed = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../config/usecases/data/01-getting-started/local-dev.json");
+    let repo = FileRepository::open_read_only(seed.to_str().unwrap())
+        .await
+        .expect("checked-in local-dev seed must open in the current format");
+    let user = repo
+        .get_user_by_id("01KW748B8S0ZC44ED93N2HTT00")
+        .await
+        .unwrap()
+        .expect("sample user must exist in the local-dev seed");
+    assert_eq!(user.email.as_deref(), Some("alice@example.test"));
+    assert_eq!(user.realm_id, "dev");
+}
+
+#[tokio::test]
 async fn current_store_round_trips_as_versioned_document() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.json");

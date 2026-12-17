@@ -1,5 +1,6 @@
 //! Workload CA custody: use the encrypted local keyring, never a JWT signing key.
 use super::*;
+use std::collections::HashSet;
 
 pub(super) fn initialize(
     config: &QidConfig,

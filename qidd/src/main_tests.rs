@@ -15,7 +15,7 @@ use qid_core::models::{AccessToken, ClientType, TokenFormat, User};
 use qid_core::tenant::{RealmId, TenantId};
 use qid_network::server::RadiusAccessRequestContext;
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use tempfile::TempDir;
 
@@ -116,7 +116,7 @@ fn scim_search_post_uses_read_scope_while_create_post_uses_write_scope() {
 async fn scim_auth_rejections_use_scim_errors_before_accept_or_body_validation() {
     use axum::{
         body::{Body, to_bytes},
-        http::{Request, StatusCode, header},
+        http::{Method, Request, StatusCode, header},
     };
     use qid_oauth::endpoints::encode_opaque_access_token;
     use tower::ServiceExt;

@@ -90,6 +90,7 @@ where
 async fn concurrent_family_admission_and_logout_share_the_session_lock() {
     with_postgres_schema(|url| async move {
         let repo = Arc::new(SqlRepository::connect(&url).await.unwrap());
+        repo.migrate().await.unwrap();
         repo.create_realm(
             &TenantId("tenant".into()),
             &RealmId::from("realm"),
@@ -230,6 +231,7 @@ async fn concurrent_family_admission_and_logout_share_the_session_lock() {
 async fn concurrent_admission_waits_for_realm_capacity_lock() {
     with_postgres_schema(|url| async move {
         let repo = Arc::new(SqlRepository::connect(&url).await.unwrap());
+        repo.migrate().await.unwrap();
         repo.create_realm(
             &TenantId("tenant".into()),
             &RealmId::from("realm"),

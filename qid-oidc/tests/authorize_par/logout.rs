@@ -1694,3 +1694,183 @@ async fn logout_denies_destination_without_breaking_completion() {
     drop(held_callback_slots);
     server.abort();
 }
+
+#[tokio::test]
+async fn logout_capacity_overflow_revokes_locally_and_warns_without_queuing_callbacks() {
+    let mut config = test_helpers::test_config();
+    config.realms[0]
+        .client_callback_destinations
+        .backchannel_logout
+        .allowed_origins = vec!["https://rp.example.com".into()];
+    config.realms[0]
+        .protocols
+        .oidc
+        .logout
+        .max_pending_deliveries = 1;
+    let (app, state) = setup_with_config(config).await;
+
+    let redirect = "https://app.example.com/callback?x=1&y=2";
+    let mut client = state
+        .repo
+        .get_client_by_client_id(&"test".into(), "par-client")
+        .await
+        .unwrap()
+        .unwrap();
+    client.id = "notify-capacity-id".into();
+    client.client_id = "notify-capacity".into();
+    client.post_logout_redirect_uris = vec![redirect.into()];
+    client.backchannel_logout_uri = Some("https://rp.example.com/backchannel".into());
+    client.frontchannel_logout_uri = Some("https://rp.example.com/frontchannel".into());
+    state.repo.create_client(&client).await.unwrap();
+
+    create_browser_session(&state, "sid-logout-capacity").await;
+    create_logout_participation(&state, "sid-logout-capacity", "notify-capacity", None).await;
+    state
+        .session_cache_put("sid-logout-capacity".into(), b"cached-session".to_vec(), 60)
+        .unwrap();
+
+    create_browser_session(&state, "sid-logout-filler").await;
+    let now = util::now_seconds();
+    let filler = OidcLogoutDeliveryRecord {
+        id: "filler-delivery".into(),
+        realm_id: "test".into(),
+        session_id: "sid-logout-filler".into(),
+        client_registration_id: "par-client-id".into(),
+        client_id: "par-client".into(),
+        callback_uri: "https://rp.example.com/backchannel".into(),
+        issuer: state.config.realms[0].issuer.clone(),
+        jti: "filler-jti".into(),
+        issued_at: now,
+        expires_at: now + 300,
+        available_at: now,
+        attempts: 0,
+        lease_until: None,
+        lease_token: None,
+    };
+    assert!(
+        state
+            .repo
+            .revoke_session_and_enqueue_oidc_logout_deliveries(
+                "sid-logout-filler",
+                "test",
+                Some(&[]),
+                &[filler],
+                1,
+            )
+            .await
+            .unwrap()
+            .is_revoked()
+    );
+
+    let response = post_logout(
+        app.clone(),
+        state.paths.logout.clone(),
+        "__Host-qid=sid-logout-capacity",
+        "client_id=notify-capacity&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback%3Fx%3D1%26y%3D2",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!response.headers().contains_key("location"));
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert!(
+        response.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+    let html = String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("local qid logout completed"));
+    assert!(html.contains("back-channel callback batch was not queued"));
+    assert!(html.contains(r#"<iframe src="https://rp.example.com/frontchannel?iss="#));
+    assert!(
+        html.contains(r#"<a href="https://app.example.com/callback?x=1&amp;y=2">Continue</a>"#)
+    );
+    assert!(!html.contains("http-equiv=\"refresh\""));
+
+    assert!(state.session_cache_get("sid-logout-capacity").is_none());
+    assert!(
+        state
+            .repo
+            .get_session("sid-logout-capacity")
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+    let issued_at = util::now_seconds();
+    assert!(
+        state
+            .repo
+            .create_token_family(&TokenFamily {
+                userinfo_verified_claims: None,
+                id: "logout-family-capacity-late".into(),
+                user_id: "par-user".into(),
+                client_id: "notify-capacity".into(),
+                client_registration_id: Some("notify-capacity-id".into()),
+                realm_id: "test".into(),
+                current_refresh_hash: "refresh-capacity-late".into(),
+                scopes: vec!["openid".into()],
+                auth_time: Some(issued_at),
+                acr: None,
+                amr: vec!["pwd".into()],
+                audience: vec!["notify-capacity".into()],
+                resource: Vec::new(),
+                authorization_details: None,
+                sender_constraint: None,
+                issued_at,
+                refresh_expires_at: Some(issued_at + 3_600),
+                session_id: Some("sid-logout-capacity".into()),
+                pairwise_subject: None,
+                revoked: false,
+            })
+            .await
+            .is_err()
+    );
+    let queued = state
+        .repo
+        .claim_oidc_logout_deliveries(now, now + 15, 10)
+        .await
+        .unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].id, "filler-delivery");
+    assert_eq!(queued[0].session_id, "sid-logout-filler");
+
+    create_browser_session(&state, "sid-logout-capacity-noredirect").await;
+    create_logout_participation(
+        &state,
+        "sid-logout-capacity-noredirect",
+        "notify-capacity",
+        None,
+    )
+    .await;
+    let response = post_logout(
+        app,
+        state.paths.logout.clone(),
+        "__Host-qid=sid-logout-capacity-noredirect",
+        "client_id=notify-capacity",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let html = String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("local qid logout completed"));
+    assert!(html.contains(r#"<iframe src="https://rp.example.com/frontchannel?iss="#));
+    assert!(!html.contains("Continue"));
+}

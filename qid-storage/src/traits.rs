@@ -88,6 +88,10 @@ pub struct OidcLogoutDeliveryRecord {
 pub enum OidcLogoutRevocationResult {
     /// The live session was revoked and its callback intents were committed.
     Revoked(Box<Session>),
+    /// The live session was revoked, but the back-channel callback batch was
+    /// not admitted because it would exceed the realm queue limit. None of the
+    /// batch was queued and the existing queue is unchanged.
+    RevokedDeliveriesNotAdmitted(Box<Session>),
     /// The session was missing, foreign, or already revoked.
     SessionUnavailable,
     /// Token-family membership changed since the caller built the recipients.
@@ -96,7 +100,10 @@ pub enum OidcLogoutRevocationResult {
 
 impl OidcLogoutRevocationResult {
     pub fn is_revoked(&self) -> bool {
-        matches!(self, Self::Revoked(_))
+        matches!(
+            self,
+            Self::Revoked(_) | Self::RevokedDeliveriesNotAdmitted(_)
+        )
     }
 
     pub fn is_session_unavailable(&self) -> bool {
@@ -2103,7 +2110,11 @@ pub trait OidcLogoutDeliveryRepository: Send + Sync + 'static {
     /// caller's participant snapshot, and atomically revoke a live session and
     /// persist its callback intents. `None` skips the membership comparison;
     /// a changed snapshot leaves the session and deliveries unchanged so the
-    /// caller can retry. An unavailable session creates no intents.
+    /// caller can retry. An unavailable session creates no intents. When the
+    /// batch would exceed `max_pending_deliveries`, the session is revoked but
+    /// none of the batch is admitted: the existing queue is unchanged and
+    /// [`OidcLogoutRevocationResult::RevokedDeliveriesNotAdmitted`] is
+    /// returned. Storage, serialization and commit failures remain errors.
     async fn revoke_session_and_enqueue_oidc_logout_deliveries(
         &self,
         session_id: &str,

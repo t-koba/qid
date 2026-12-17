@@ -428,10 +428,19 @@ RP logout selects its realm from the validated hint/client, not from the cookie;
 a foreign session supplies neither user identity nor `sid` for notifications,
 is not revoked or evicted, and its shared cookie is preserved. The selected
 realm's sid-less frontchannel notifications can still be rendered; backchannel
-notifications require a same-realm session identity. Same-realm logout still
-revokes, evicts the session cache entry, and clears the cookie. Eligible
-backchannel callback attempts finish before the redirect/page is returned, with
-at most `server.notification.max_concurrent_deliveries` requests in flight and a
+notifications require a same-realm session identity. Same-realm logout revokes,
+evicts the session cache entry, and clears the cookie. If a back-channel callback
+batch would exceed the realm's `protocols.oidc.logout.max_pending_deliveries`
+limit, local revocation still commits but none of that batch is queued: the
+endpoint returns HTTP 503 with a warning HTML response (not a redirect) stating
+that local qid logout completed but the back-channel callback batch was not
+queued, carrying any eligible front-channel iframes and, only when a validated
+`post_logout_redirect_uri` exists, an escaped continue link. Ordinary storage or
+commit errors remain error responses without clearing the cookie or claiming
+success. For admitted batches, callback intents are committed atomically with
+local revocation and dispatched asynchronously; the browser response does not
+wait for endpoint health or an available callback slot. The worker uses at most
+`server.notification.max_concurrent_deliveries` requests in flight and a
 five-second timeout per request; the callback pool does not discard recipients
 for lack of a slot. Context-free administrative/CLI session operations remain
 unscoped.

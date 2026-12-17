@@ -521,6 +521,7 @@ pub(super) async fn logout_with_sessions<
 
     // Local logout and callback-intent admission share one repository commit.
     let mut iframes = String::new();
+    let mut delivery_capacity_exceeded = false;
     if let Some(session) = &session {
         for attempt in 0..MAX_LOGOUT_PARTICIPANT_RETRIES {
             let mut attempt_iframes = String::new();
@@ -601,6 +602,12 @@ pub(super) async fn logout_with_sessions<
                     state.session_cache_delete(&session.id);
                     break;
                 }
+                Ok(OidcLogoutRevocationResult::RevokedDeliveriesNotAdmitted(_)) => {
+                    iframes = attempt_iframes;
+                    state.session_cache_delete(&session.id);
+                    delivery_capacity_exceeded = true;
+                    break;
+                }
                 Ok(OidcLogoutRevocationResult::SessionUnavailable) => {
                     state.session_cache_delete(&session.id);
                     if confirmation.is_some() {
@@ -636,7 +643,9 @@ pub(super) async fn logout_with_sessions<
         }
     }
 
-    if let Some(error) = redirect_error {
+    if let Some(error) = redirect_error
+        && !delivery_capacity_exceeded
+    {
         return qid_http::error_response(error);
     }
 
@@ -655,7 +664,33 @@ pub(super) async fn logout_with_sessions<
     // A validated redirect is the completion target, not a shortcut: without
     // frontchannel work the browser redirects immediately, otherwise it visits
     // the RP logout pages first via a best-effort completion page.
-    let mut resp = if let (Some(_), Some(uri)) = (form.client_id.as_ref(), redirect_uri.as_ref()) {
+    let mut resp = if delivery_capacity_exceeded {
+        let continue_link = redirect_uri
+            .as_deref()
+            .map(|uri| {
+                let target = escape_html_attr(uri);
+                format!(r#"<p><a href="{target}">Continue</a></p>"#)
+            })
+            .unwrap_or_default();
+        let html = format!(
+            r#"<!doctype html>
+<html>
+  <head><title>Logout warning</title></head>
+  <body>
+    <p>Logout warning: local qid logout completed, but the back-channel callback batch was not queued because it would exceed the configured queue capacity. Some relying parties may remain signed in.</p>
+    {iframes}
+    {continue_link}
+  </body>
+</html>"#,
+        );
+        let mut response =
+            ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response();
+        *response.status_mut() = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response
+    } else if let (Some(_), Some(uri)) = (form.client_id.as_ref(), redirect_uri.as_ref()) {
         if iframes.is_empty() {
             let mut response = Redirect::temporary(uri).into_response();
             if round_trip.is_some() {

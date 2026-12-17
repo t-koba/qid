@@ -523,12 +523,16 @@ restart and uses the callback pool, so local logout never waits for remote
 endpoint health or callback capacity.
 
 `protocols.oidc.logout.max_pending_deliveries` is a positive per-realm limit on
-queued callback records. It defaults to 4096. A logout that would exceed this
-limit fails before session revocation, leaving the session live. Persistence
-failures return an error rather than claiming success; if a commit outcome is
-ambiguous, any intents that did commit remain owned by the worker. The queue
-never grows past the configured capacity, and expired records are cleaned in
-bounded batches.
+queued callback records. It defaults to 4096. When a logout's back-channel batch
+would exceed this limit, qid atomically commits local session revocation without
+admitting any record from that batch: the existing queue is unchanged, and the
+browser endpoint returns an HTTP 503 warning instead of redirecting as though all
+RPs were notified (the session cookie and cache entry are still cleared, and
+eligible front-channel iframes are still rendered). Batches that fit are admitted
+atomically with revocation. Persistence failures return an error rather than
+claiming success; if a commit outcome is ambiguous, any intents that did commit
+remain owned by the worker. The queue never grows past the configured capacity,
+and expired records are cleaned in bounded batches.
 
 Path values must start with `/`, must not be empty, and must be unique. `paths.capport_details` must additionally contain an Axum `:realm` segment and must not reuse the fixed CAPPORT bind, unbind, or lookup path.
 

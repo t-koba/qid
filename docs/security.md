@@ -26,10 +26,11 @@ to that client; the browser-session identifier is never exposed as `sid`. Front-
 channel notifications include only the issuer because qid does not issue an RP
 session identifier in ID tokens. OIDC callback intents are persisted atomically
 with session revocation and retried asynchronously within the original five-minute
-token lifetime. A full per-realm queue leaves
-the session live and returns an error. Persistence failures also return an error;
-if the commit outcome is ambiguous, any intents that did commit remain worker-
-owned rather than being reported as successful.
+token lifetime. When adding a callback batch would exceed the per-realm queue
+limit, qid still commits local session revocation but queues none of that batch
+and returns a warning response describing the degraded remote delivery. Persistence
+failures return an error; if the commit outcome is ambiguous, any intents that
+did commit remain worker-owned rather than being reported as successful.
 Remote terminal failures are recorded in warning logs. Redirects are never
 followed, even to allowed origins; logout HTTP requests and CIBA requests retain
 their five- and ten-second timeouts.

@@ -1,7 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
 use qid_core::{
-    error::QidError,
     models::{Session, TokenFamily, User},
     tenant::{RealmId, TenantId},
     util::now_seconds,
@@ -200,6 +199,9 @@ async fn concurrent_family_admission_and_logout_share_the_session_lock() {
                     "registration-delivery-race"
                 );
             }
+            qid_storage::OidcLogoutRevocationResult::RevokedDeliveriesNotAdmitted(_) => {
+                panic!("an empty delivery batch cannot exceed realm capacity")
+            }
             qid_storage::OidcLogoutRevocationResult::Revoked(_) => {
                 assert!(
                     issued.is_err(),
@@ -311,21 +313,24 @@ async fn concurrent_admission_waits_for_realm_capacity_lock() {
             "admission must wait for another transaction holding the realm lock"
         );
         lock.commit().await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), operation)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(5), operation)
-                .await
-                .unwrap()
-                .unwrap(),
-            Err(QidError::PublicStorage { .. })
+            outcome,
+            qid_storage::OidcLogoutRevocationResult::RevokedDeliveriesNotAdmitted(ref session)
+                if session.id == "session-2"
         ));
+        assert!(outcome.is_revoked());
         assert!(
-            !repo
-                .get_session("session-2")
+            repo.get_session("session-2")
                 .await
                 .unwrap()
                 .unwrap()
                 .revoked,
-            "capacity rejection must roll back local revocation"
+            "capacity overflow must still commit local revocation"
         );
         let remaining = repo
             .claim_oidc_logout_deliveries(now_seconds(), now_seconds() + 15, 10)

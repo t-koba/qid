@@ -344,6 +344,9 @@ async fn concurrent_family_admission_and_logout_have_one_serialized_winner() {
             assert_eq!(queued.len(), 1);
             assert_eq!(queued[0].client_registration_id, "registration-1");
         }
+        OidcLogoutRevocationResult::RevokedDeliveriesNotAdmitted(_) => {
+            panic!("an empty delivery batch cannot exceed realm capacity")
+        }
         OidcLogoutRevocationResult::Revoked(_) => {
             assert!(
                 issued.is_err(),
@@ -369,16 +372,15 @@ async fn concurrent_family_admission_and_logout_have_one_serialized_winner() {
 }
 
 #[tokio::test]
-async fn realm_capacity_rejects_without_revoking_and_recovers_after_delivery() {
+async fn realm_capacity_commits_local_revocation_without_admitting_batch_and_recovers_after_delivery()
+ {
     let (_file, repo) = TestFile::new().await;
-    repo.create_session(&session("session-1", "realm-1"))
-        .await
-        .unwrap();
-    repo.create_session(&session("session-2", "realm-1"))
-        .await
-        .unwrap();
+    for id in ["session-1", "session-2", "session-3"] {
+        repo.create_session(&session(id, "realm-1")).await.unwrap();
+    }
     let first = delivery("delivery-1", "session-1", "registration-1", 200);
     let second = delivery("delivery-2", "session-2", "registration-2", 200);
+    let third = delivery("delivery-3", "session-3", "registration-3", 200);
     assert!(
         repo.revoke_session_and_enqueue_oidc_logout_deliveries(
             "session-1",
@@ -391,8 +393,8 @@ async fn realm_capacity_rejects_without_revoking_and_recovers_after_delivery() {
         .unwrap()
         .is_revoked()
     );
-    assert!(
-        repo.revoke_session_and_enqueue_oidc_logout_deliveries(
+    let outcome = repo
+        .revoke_session_and_enqueue_oidc_logout_deliveries(
             "session-2",
             "realm-1",
             Some(&[]),
@@ -400,11 +402,15 @@ async fn realm_capacity_rejects_without_revoking_and_recovers_after_delivery() {
             1,
         )
         .await
-        .is_err()
-    );
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        OidcLogoutRevocationResult::RevokedDeliveriesNotAdmitted(ref session)
+            if session.id == "session-2"
+    ));
+    assert!(outcome.is_revoked());
     assert!(
-        !repo
-            .get_session("session-2")
+        repo.get_session("session-2")
             .await
             .unwrap()
             .unwrap()
@@ -412,27 +418,41 @@ async fn realm_capacity_rejects_without_revoking_and_recovers_after_delivery() {
     );
 
     let claimed = repo
-        .claim_oidc_logout_deliveries(100, 110, 1)
+        .claim_oidc_logout_deliveries(100, 110, 10)
         .await
         .unwrap();
     assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, "delivery-1");
     assert!(
         repo.delete_oidc_logout_delivery("delivery-1", claimed[0].lease_token.as_deref().unwrap())
             .await
             .unwrap()
     );
     assert!(
+        repo.claim_oidc_logout_deliveries(100, 110, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the rejected batch must not remain queued"
+    );
+    assert!(
         repo.revoke_session_and_enqueue_oidc_logout_deliveries(
-            "session-2",
+            "session-3",
             "realm-1",
             Some(&[]),
-            &[second],
+            &[third],
             1,
         )
         .await
         .unwrap()
         .is_revoked()
     );
+    let claimed = repo
+        .claim_oidc_logout_deliveries(100, 110, 10)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, "delivery-3");
 }
 
 #[tokio::test]
@@ -489,11 +509,17 @@ async fn failed_outbox_persistence_does_not_revoke_the_session() {
 
 #[tokio::test]
 async fn a_post_rename_storage_error_keeps_the_live_view_aligned_with_disk() {
+    use qid_core::event::{EventBus, EventKind, GLOBAL_EVENT_BUS};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
     let (_file, repo) = TestFile::new().await;
-    repo.create_session(&session("session-1", "realm-1"))
-        .await
-        .unwrap();
-    let record = delivery("delivery-1", "session-1", "registration-1", 200);
+    for id in ["session-1", "session-overflow-after-rename"] {
+        repo.create_session(&session(id, "realm-1")).await.unwrap();
+    }
+    let first = delivery("delivery-1", "session-1", "registration-1", 200);
     let (entered, resume) = fail_after_rename(&repo);
     let operation = tokio::spawn({
         let repo = repo.clone();
@@ -502,7 +528,7 @@ async fn a_post_rename_storage_error_keeps_the_live_view_aligned_with_disk() {
                 "session-1",
                 "realm-1",
                 Some(&[]),
-                &[record],
+                &[first],
                 4096,
             )
             .await
@@ -518,11 +544,56 @@ async fn a_post_rename_storage_error_keeps_the_live_view_aligned_with_disk() {
             .unwrap()
             .revoked
     );
-    assert_eq!(
-        repo.claim_oidc_logout_deliveries(100, 110, 1)
+
+    // Capacity overflow commits a candidate without outbox rows. A failure
+    // reported after rename remains an error, but peers still need the event
+    // that invalidates cached session state.
+    let revoked_events = Arc::new(AtomicUsize::new(0));
+    let observed = revoked_events.clone();
+    let subscription = GLOBAL_EVENT_BUS.subscribe(move |event| {
+        if event.kind == EventKind::SessionRevoked
+            && event.payload["session_id"] == "session-overflow-after-rename"
+        {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let second = delivery(
+        "delivery-overflow-after-rename",
+        "session-overflow-after-rename",
+        "registration-2",
+        200,
+    );
+    let (entered, resume) = fail_after_rename(&repo);
+    let operation = tokio::spawn({
+        let repo = repo.clone();
+        async move {
+            repo.revoke_session_and_enqueue_oidc_logout_deliveries(
+                "session-overflow-after-rename",
+                "realm-1",
+                Some(&[]),
+                &[second],
+                1,
+            )
+            .await
+        }
+    });
+    entered.await.unwrap();
+    resume.send(()).unwrap();
+    assert!(operation.await.unwrap().is_err());
+    assert!(
+        repo.get_session("session-overflow-after-rename")
             .await
             .unwrap()
-            .len(),
-        1
+            .unwrap()
+            .revoked
     );
+    assert_eq!(revoked_events.load(Ordering::SeqCst), 1);
+    assert!(GLOBAL_EVENT_BUS.unsubscribe(subscription));
+
+    let queued = repo
+        .claim_oidc_logout_deliveries(100, 110, 10)
+        .await
+        .unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].id, "delivery-1");
 }

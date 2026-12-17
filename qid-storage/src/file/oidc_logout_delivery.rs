@@ -65,10 +65,6 @@ impl OidcLogoutDeliveryRepository for FileRepository {
         let event_realm_id = realm_id.to_owned();
         let session_id = session_id.to_owned();
         let realm_id = realm_id.to_owned();
-        let delivery_ids: Vec<_> = deliveries
-            .iter()
-            .map(|delivery| delivery.id.clone())
-            .collect();
         let deliveries = deliveries.to_vec();
         let expected_family_ids = expected_family_ids.map(<[String]>::to_vec);
         let result = self
@@ -96,22 +92,18 @@ impl OidcLogoutDeliveryRepository for FileRepository {
                             return Ok(OidcLogoutRevocationResult::ParticipantsChanged);
                         }
                     }
-                    if !deliveries.is_empty()
+                    let over_capacity = !deliveries.is_empty()
                         && store
                             .oidc_logout_deliveries
                             .values()
                             .filter(|delivery| delivery.realm_id == realm_id)
                             .count()
                             .saturating_add(deliveries.len())
-                            > max_pending_deliveries
-                    {
-                        return Err(QidError::PublicStorage {
-                            message: "OIDC logout delivery capacity reached".into(),
-                        });
-                    }
-                    if deliveries
-                        .iter()
-                        .any(|delivery| store.oidc_logout_deliveries.contains_key(&delivery.id))
+                            > max_pending_deliveries;
+                    if !over_capacity
+                        && deliveries
+                            .iter()
+                            .any(|delivery| store.oidc_logout_deliveries.contains_key(&delivery.id))
                     {
                         return Err(QidError::Conflict {
                             message: "OIDC logout delivery ID already exists".into(),
@@ -126,6 +118,11 @@ impl OidcLogoutDeliveryRepository for FileRepository {
                         })?;
                     session.revoked = true;
                     let revoked = session.clone();
+                    if over_capacity {
+                        return Ok(OidcLogoutRevocationResult::RevokedDeliveriesNotAdmitted(
+                            Box::new(revoked),
+                        ));
+                    }
                     for delivery in deliveries {
                         store
                             .oidc_logout_delivery_due
@@ -148,9 +145,6 @@ impl OidcLogoutDeliveryRepository for FileRepository {
                 if let Some(session) = store.sessions.get(&event_session_id)
                     && session.realm_id == event_realm_id
                     && session.revoked
-                    && delivery_ids
-                        .iter()
-                        .all(|id| store.oidc_logout_deliveries.contains_key(id))
                 {
                     crate::traits::publish_session_revoked(
                         session.realm_id.clone(),
@@ -162,7 +156,9 @@ impl OidcLogoutDeliveryRepository for FileRepository {
             }
         };
         let result = result.unwrap_or(OidcLogoutRevocationResult::SessionUnavailable);
-        if let OidcLogoutRevocationResult::Revoked(session) = &result {
+        if let OidcLogoutRevocationResult::Revoked(session)
+        | OidcLogoutRevocationResult::RevokedDeliveriesNotAdmitted(session) = &result
+        {
             crate::traits::publish_session_revoked(
                 session.realm_id.clone(),
                 session.user_id.clone(),

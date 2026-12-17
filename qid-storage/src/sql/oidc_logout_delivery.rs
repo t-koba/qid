@@ -162,6 +162,7 @@ impl OidcLogoutDeliveryRepository for SqlRepository {
             return Ok(OidcLogoutRevocationResult::SessionUnavailable);
         };
         let session: Session = session.into();
+        let mut admit_deliveries = true;
         if !deliveries.is_empty() {
             let pending: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM oidc_backchannel_logout_deliveries WHERE realm_id = $1",
@@ -170,38 +171,34 @@ impl OidcLogoutDeliveryRepository for SqlRepository {
             .fetch_one(&mut *transaction)
             .await
             .map_err(storage_to_qid_error)?;
-            if usize::try_from(pending)
+            admit_deliveries = usize::try_from(pending)
                 .unwrap_or(usize::MAX)
                 .saturating_add(deliveries.len())
-                > max_pending_deliveries
-            {
-                transaction.rollback().await.map_err(storage_to_qid_error)?;
-                return Err(QidError::PublicStorage {
-                    message: "OIDC logout delivery capacity reached".into(),
-                });
-            }
+                <= max_pending_deliveries;
         }
-        for delivery in deliveries {
-            sqlx::query(
-                "INSERT INTO oidc_backchannel_logout_deliveries (id, realm_id, session_id, client_registration_id, client_id, callback_uri, issuer, jti, issued_at, expires_at, available_at, attempts, lease_until, lease_token) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
-            )
-            .bind(&delivery.id)
-            .bind(&delivery.realm_id)
-            .bind(&delivery.session_id)
-            .bind(&delivery.client_registration_id)
-            .bind(&delivery.client_id)
-            .bind(&delivery.callback_uri)
-            .bind(&delivery.issuer)
-            .bind(&delivery.jti)
-            .bind(sql_time(delivery.issued_at)?)
-            .bind(sql_time(delivery.expires_at)?)
-            .bind(sql_time(delivery.available_at)?)
-            .bind(delivery.attempts as i64)
-            .bind(delivery.lease_until.map(sql_time).transpose()?)
-            .bind(&delivery.lease_token)
-            .execute(&mut *transaction)
-            .await
-            .map_err(storage_to_qid_error)?;
+        if admit_deliveries {
+            for delivery in deliveries {
+                sqlx::query(
+                    "INSERT INTO oidc_backchannel_logout_deliveries (id, realm_id, session_id, client_registration_id, client_id, callback_uri, issuer, jti, issued_at, expires_at, available_at, attempts, lease_until, lease_token) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                )
+                .bind(&delivery.id)
+                .bind(&delivery.realm_id)
+                .bind(&delivery.session_id)
+                .bind(&delivery.client_registration_id)
+                .bind(&delivery.client_id)
+                .bind(&delivery.callback_uri)
+                .bind(&delivery.issuer)
+                .bind(&delivery.jti)
+                .bind(sql_time(delivery.issued_at)?)
+                .bind(sql_time(delivery.expires_at)?)
+                .bind(sql_time(delivery.available_at)?)
+                .bind(delivery.attempts as i64)
+                .bind(delivery.lease_until.map(sql_time).transpose()?)
+                .bind(&delivery.lease_token)
+                .execute(&mut *transaction)
+                .await
+                .map_err(storage_to_qid_error)?;
+            }
         }
         if let Err(error) = transaction.commit().await {
             if let Ok(Some(committed)) = self.get_session(session_id).await
@@ -221,7 +218,13 @@ impl OidcLogoutDeliveryRepository for SqlRepository {
             session.user_id.clone(),
             &session.id,
         );
-        Ok(OidcLogoutRevocationResult::Revoked(Box::new(session)))
+        if admit_deliveries {
+            Ok(OidcLogoutRevocationResult::Revoked(Box::new(session)))
+        } else {
+            Ok(OidcLogoutRevocationResult::RevokedDeliveriesNotAdmitted(
+                Box::new(session),
+            ))
+        }
     }
 
     async fn claim_oidc_logout_deliveries(

@@ -343,6 +343,9 @@ async fn concurrent_family_admission_and_logout_have_one_serialized_winner() {
             assert_eq!(queued.len(), 1);
             assert_eq!(queued[0].client_registration_id, "registration-1");
         }
+        OidcLogoutRevocationResult::RevokedDeliveriesNotAdmitted(_) => {
+            panic!("an empty delivery batch cannot exceed realm capacity")
+        }
         OidcLogoutRevocationResult::Revoked(_) => {
             assert!(
                 issued.is_err(),
@@ -369,18 +372,17 @@ async fn concurrent_family_admission_and_logout_have_one_serialized_winner() {
 }
 
 #[tokio::test]
-async fn realm_capacity_rejects_without_revoking_and_recovers_after_delivery() {
+async fn realm_capacity_commits_local_revocation_without_admitting_batch_and_recovers_after_delivery()
+ {
     let db = IsolatedDb::setup().await;
     let repo = db.repo();
     create_owner(repo).await;
-    repo.create_session(&session("session-1", "realm-1"))
-        .await
-        .unwrap();
-    repo.create_session(&session("session-2", "realm-1"))
-        .await
-        .unwrap();
+    for id in ["session-1", "session-2", "session-3"] {
+        repo.create_session(&session(id, "realm-1")).await.unwrap();
+    }
     let first = delivery("delivery-1", "session-1", "registration-1", 200);
     let second = delivery("delivery-2", "session-2", "registration-2", 200);
+    let third = delivery("delivery-3", "session-3", "registration-3", 200);
     assert!(
         repo.revoke_session_and_enqueue_oidc_logout_deliveries(
             "session-1",
@@ -393,8 +395,8 @@ async fn realm_capacity_rejects_without_revoking_and_recovers_after_delivery() {
         .unwrap()
         .is_revoked()
     );
-    assert!(
-        repo.revoke_session_and_enqueue_oidc_logout_deliveries(
+    let outcome = repo
+        .revoke_session_and_enqueue_oidc_logout_deliveries(
             "session-2",
             "realm-1",
             Some(&[]),
@@ -402,11 +404,15 @@ async fn realm_capacity_rejects_without_revoking_and_recovers_after_delivery() {
             1,
         )
         .await
-        .is_err()
-    );
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        OidcLogoutRevocationResult::RevokedDeliveriesNotAdmitted(ref session)
+            if session.id == "session-2"
+    ));
+    assert!(outcome.is_revoked());
     assert!(
-        !repo
-            .get_session("session-2")
+        repo.get_session("session-2")
             .await
             .unwrap()
             .unwrap()
@@ -414,27 +420,41 @@ async fn realm_capacity_rejects_without_revoking_and_recovers_after_delivery() {
     );
 
     let claimed = repo
-        .claim_oidc_logout_deliveries(100, 110, 1)
+        .claim_oidc_logout_deliveries(100, 110, 10)
         .await
         .unwrap();
     assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, "delivery-1");
     assert!(
         repo.delete_oidc_logout_delivery("delivery-1", claimed[0].lease_token.as_deref().unwrap())
             .await
             .unwrap()
     );
     assert!(
+        repo.claim_oidc_logout_deliveries(100, 110, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the rejected batch must not remain queued"
+    );
+    assert!(
         repo.revoke_session_and_enqueue_oidc_logout_deliveries(
-            "session-2",
+            "session-3",
             "realm-1",
             Some(&[]),
-            &[second],
+            &[third],
             1,
         )
         .await
         .unwrap()
         .is_revoked()
     );
+    let claimed = repo
+        .claim_oidc_logout_deliveries(100, 110, 10)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, "delivery-3");
     db.cleanup().await;
 }
 

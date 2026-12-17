@@ -221,7 +221,7 @@ impl OidcLogoutDeliveryRepository for SqlRepository {
             session.user_id.clone(),
             &session.id,
         );
-        Ok(OidcLogoutRevocationResult::Revoked(session))
+        Ok(OidcLogoutRevocationResult::Revoked(Box::new(session)))
     }
 
     async fn claim_oidc_logout_deliveries(

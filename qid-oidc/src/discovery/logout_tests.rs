@@ -382,7 +382,7 @@ impl OidcLogoutDeliveryRepository for FaultySessions {
             .lock()
             .unwrap()
             .extend_from_slice(deliveries);
-        Ok(OidcLogoutRevocationResult::Revoked(revoked))
+        Ok(OidcLogoutRevocationResult::Revoked(Box::new(revoked)))
     }
 
     async fn claim_oidc_logout_deliveries(

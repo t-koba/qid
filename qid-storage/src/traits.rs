@@ -87,7 +87,7 @@ pub struct OidcLogoutDeliveryRecord {
 #[derive(Debug, Clone)]
 pub enum OidcLogoutRevocationResult {
     /// The live session was revoked and its callback intents were committed.
-    Revoked(Session),
+    Revoked(Box<Session>),
     /// The session was missing, foreign, or already revoked.
     SessionUnavailable,
     /// Token-family membership changed since the caller built the recipients.

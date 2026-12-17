@@ -137,7 +137,7 @@ impl OidcLogoutDeliveryRepository for FileRepository {
                             .oidc_logout_deliveries
                             .insert(delivery.id.clone(), delivery);
                     }
-                    Ok(OidcLogoutRevocationResult::Revoked(revoked))
+                    Ok(OidcLogoutRevocationResult::Revoked(Box::new(revoked)))
                 },
             )
             .await;

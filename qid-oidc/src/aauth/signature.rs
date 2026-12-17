@@ -161,21 +161,23 @@ pub struct AauthSignedRequest {
 }
 
 fn single_header(headers: &HeaderMap, name: &str) -> Result<String, AauthVerifyError> {
-    let mut values = headers
-        .get_all(name)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let Some(first) = values.next() else {
-        return Err(AauthVerifyError::InvalidRequest);
-    };
-    let mut merged = first.to_owned();
-    for rest in values {
-        merged.push_str(", ");
-        merged.push_str(rest);
+    let mut merged: Option<String> = None;
+    for value in headers.get_all(name).iter() {
+        let value = value
+            .to_str()
+            .map_err(|_| AauthVerifyError::InvalidRequest)?
+            .trim();
+        if value.is_empty() {
+            continue;
+        }
+        if let Some(merged) = &mut merged {
+            merged.push_str(", ");
+            merged.push_str(value);
+        } else {
+            merged = Some(value.to_owned());
+        }
     }
-    Ok(merged)
+    merged.ok_or(AauthVerifyError::InvalidRequest)
 }
 
 /// Collect the request parts for verification. Missing or non-ASCII headers
@@ -197,7 +199,10 @@ pub fn extract_signed_request(
         signature_key: single_header(headers, "signature-key")?,
         signature_input: single_header(headers, "signature-input")?,
         signature: single_header(headers, "signature")?,
-        content_digest: single_header(headers, "content-digest").ok(),
+        content_digest: headers
+            .contains_key("content-digest")
+            .then(|| single_header(headers, "content-digest"))
+            .transpose()?,
     })
 }
 

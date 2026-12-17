@@ -1030,6 +1030,40 @@ mod agent_verify_tests {
             Err(AauthVerifyError::InvalidRequest)
         );
         fixture.close().await;
+
+        // Never discard a malformed member while accepting a valid sibling.
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "ps.example.com".parse().unwrap());
+        headers.insert("signature-key", "hwk=abc".parse().unwrap());
+        headers.insert(
+            "signature-input",
+            "sig1=(\"@method\");created=1".parse().unwrap(),
+        );
+        headers.insert("signature", "sig1=:abc:".parse().unwrap());
+        headers.append(
+            "signature-input",
+            HeaderValue::from_bytes(&[0xff]).expect("opaque header value"),
+        );
+        assert_eq!(
+            extract_signed_request("GET", "/resource", &headers),
+            Err(AauthVerifyError::InvalidRequest)
+        );
+
+        // Optional means absent is allowed for GET; a malformed present value
+        // must not be swallowed as if the header were absent.
+        headers.remove("signature-input");
+        headers.insert(
+            "signature-input",
+            "sig1=(\"@method\");created=1".parse().unwrap(),
+        );
+        headers.insert(
+            "content-digest",
+            HeaderValue::from_bytes(&[0xff]).expect("opaque header value"),
+        );
+        assert_eq!(
+            extract_signed_request("GET", "/resource", &headers),
+            Err(AauthVerifyError::InvalidRequest)
+        );
     }
 
     #[tokio::test]

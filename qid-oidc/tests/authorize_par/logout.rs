@@ -1277,7 +1277,8 @@ async fn logout_redirect_with_frontchannel_renders_completion_page() {
         .unwrap();
     client.id = "notify-front-id".to_string();
     client.client_id = "notify-front".to_string();
-    client.frontchannel_logout_uri = Some("https://rp.example.com/frontchannel".to_string());
+    client.frontchannel_logout_uri =
+        Some("https://rp.example.com/frontchannel?tenant=1".to_string());
     state.repo.create_client(&client).await.unwrap();
     create_browser_session(&state, "sid-logout-front").await;
     create_logout_participation(&state, "sid-logout-front", "notify-front", None).await;
@@ -1294,7 +1295,13 @@ async fn logout_redirect_with_frontchannel_renders_completion_page() {
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let html = String::from_utf8(bytes.to_vec()).unwrap();
-    assert!(html.contains("https://rp.example.com/frontchannel"));
+    assert!(
+        html.contains(
+            "https://rp.example.com/frontchannel?tenant=1&amp;iss=https%3A%2F%2Fid.example.com"
+        ),
+        "existing query must be preserved before iss: {html}"
+    );
+    assert!(!html.contains("?tenant=1?iss="));
     assert!(!html.contains("sid-logout-front"));
     assert!(!html.contains("sid="));
     assert!(html.contains("https://app.example.com/callback"));

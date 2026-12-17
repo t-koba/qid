@@ -632,6 +632,9 @@ fn validate_dynamic_client_metadata(
     for redirect_uri in &req.post_logout_redirect_uris {
         validate_registered_redirect_uri(redirect_uri, "post_logout_redirect_uri")?;
     }
+    if let Some(uri) = req.frontchannel_logout_uri.as_deref() {
+        validate_registered_redirect_uri(uri, "frontchannel_logout_uri")?;
+    }
     let auth_method = req
         .token_endpoint_auth_method
         .clone()
@@ -1253,6 +1256,44 @@ mod tests {
     fn dcr_accepts_https_and_localhost_http_post_logout_redirect_uris() {
         for uri in ["https://client.example.com/cb", "http://localhost:3000/cb"] {
             let req = dcr_request_with_post_logout_redirect_uri(uri);
+            validate_dynamic_client_metadata(&req).unwrap();
+        }
+    }
+
+    fn dcr_request_with_frontchannel_logout_uri(uri: &str) -> DynamicClientRegistrationRequest {
+        serde_json::from_value(serde_json::json!({
+            "redirect_uris": ["https://client.example.com/cb"],
+            "frontchannel_logout_uri": uri,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn dcr_validates_frontchannel_logout_uri() {
+        for (uri, reason) in [
+            (
+                "https://client.example.com/logout#frag",
+                "must not contain a fragment",
+            ),
+            ("https://*.example.com/logout", "must not contain wildcards"),
+            ("http://127.evil.example/logout", "must use https"),
+            ("javascript:alert(1)", "must use https"),
+            ("data:text/html,logout", "must use https"),
+            ("not a url", "is not a valid URL"),
+        ] {
+            let req = dcr_request_with_frontchannel_logout_uri(uri);
+            let err = validate_dynamic_client_metadata(&req).unwrap_err();
+            assert!(
+                err.to_string().contains("frontchannel_logout_uri"),
+                "{uri}: {err}"
+            );
+            assert!(err.to_string().contains(reason), "{uri}: {err}");
+        }
+        for uri in [
+            "https://client.example.com/logout?tenant=1",
+            "http://localhost:3000/logout",
+        ] {
+            let req = dcr_request_with_frontchannel_logout_uri(uri);
             validate_dynamic_client_metadata(&req).unwrap();
         }
     }

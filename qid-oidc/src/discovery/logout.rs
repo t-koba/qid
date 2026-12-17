@@ -531,7 +531,14 @@ pub(super) async fn logout_with_sessions<
                 for (client, _) in &clients_with_logout_uris {
                     if let Some(uri) = &client.frontchannel_logout_uri {
                         // Never expose the internal browser cookie as an RP sid.
-                        let iframe_src = format!("{}?iss={}", uri, urlencoding::encode(issuer));
+                        let Some(iframe_src) = frontchannel_iframe_url(uri, issuer) else {
+                            tracing::warn!(
+                                realm_id = %realm_id,
+                                client_id = %client.client_id,
+                                "frontchannel_logout_uri is not a valid browser navigation target; skipping iframe"
+                            );
+                            continue;
+                        };
                         attempt_iframes.push_str(&format!(
                             r#"<iframe src="{}" style="display:none;"></iframe>"#,
                             escape_html_attr(&iframe_src)
@@ -729,6 +736,12 @@ pub(super) async fn logout_with_sessions<
         resp.headers_mut().insert(header::SET_COOKIE, clear_cookie);
     }
     resp
+}
+
+fn frontchannel_iframe_url(uri: &str, issuer: &str) -> Option<String> {
+    let mut url = qid_core::oauth::validate_redirect_uri_url(uri).ok()?;
+    url.query_pairs_mut().append_pair("iss", issuer);
+    Some(url.to_string())
 }
 
 pub(crate) fn escape_html_attr(value: &str) -> String {

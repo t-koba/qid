@@ -738,6 +738,23 @@ mod tests {
             ),
             Some(false)
         );
+        // Scalar numeric membership compares against the resolved number, and
+        // list membership keeps working.
+        assert_eq!(
+            condition_matches(&condition("in", int(80)), &ctx_with_score(80)),
+            Some(true)
+        );
+        assert_eq!(
+            condition_matches(&condition("member_of", int(80)), &ctx_with_score(81)),
+            Some(false)
+        );
+        assert_eq!(
+            condition_matches(
+                &condition("in", Value::Array(vec![int(80), int(81)])),
+                &ctx_with_score(81)
+            ),
+            Some(true)
+        );
     }
 
     #[tokio::test]

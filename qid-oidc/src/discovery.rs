@@ -13,6 +13,7 @@ use qid_core::{
     config::{OAuthProtocolConfig, OAuthResourceServerConfig, OidcProtocolConfig, ServerPaths},
     error::QidResult,
     jwt::{Audience, JwtClaims},
+    models::TokenFamily,
     state::SharedState,
     tenant::RealmId,
     util,
@@ -21,7 +22,7 @@ use qid_session::PasswordAttemptLimiter;
 use qid_storage::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Build OIDC discovery routes with shared state and configurable paths.
@@ -1425,7 +1426,7 @@ async fn logout_with_sessions<
         .map(|realm| realm.protocols.oidc.logout.max_pending_deliveries)
         .unwrap_or_default();
     let needs_durable_recipients = session.is_some() && backchannel_enabled;
-    let clients_with_logout_uris = match state
+    let registered_clients = match state
         .repo
         .list_clients(&RealmId::from(realm_id.to_owned()))
         .await
@@ -1442,6 +1443,86 @@ async fn logout_with_sessions<
             Vec::new()
         }
     };
+    let session_families = if let Some(session) = &session {
+        if registered_clients.is_empty() {
+            Vec::new()
+        } else {
+            match state
+                .repo
+                .list_token_families_for_session(realm_id, &session.id)
+                .await
+            {
+                Ok(families) => families,
+                Err(error) if needs_durable_recipients => {
+                    return qid_http::error_response(error);
+                }
+                Err(error) => {
+                    tracing::warn!(realm_id = %realm_id, error = %error,
+                        "logout participants could not be listed");
+                    Vec::new()
+                }
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let mut families_by_registration: HashMap<String, Vec<&TokenFamily>> = HashMap::new();
+    if let Some(session) = &session {
+        for family in &session_families {
+            if family.realm_id == realm_id
+                && family.user_id == session.user_id
+                && family.session_id.as_deref() == Some(session.id.as_str())
+                && let Some(registration_id) = &family.client_registration_id
+            {
+                families_by_registration
+                    .entry(registration_id.clone())
+                    .or_default()
+                    .push(family);
+            }
+        }
+    }
+    let mut clients_with_logout_uris = Vec::new();
+    if session.is_some() {
+        for client in registered_clients {
+            let families = families_by_registration
+                .get(&client.id)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|family| family.client_id == client.client_id)
+                .collect::<Vec<_>>();
+            if families.is_empty() {
+                continue;
+            }
+            let subject = if client.backchannel_logout_uri.is_some() {
+                let mut subjects = HashSet::new();
+                for family in families {
+                    let subject = match family.pairwise_subject.as_deref() {
+                        Some(subject) => Some(subject),
+                        None if client.subject_type.as_deref() != Some("pairwise") => {
+                            Some(family.user_id.as_str())
+                        }
+                        None => None,
+                    };
+                    let Some(subject) = subject else {
+                        return qid_http::error_response(internal_error(
+                            "pairwise logout subject is missing for a participating RP",
+                        ));
+                    };
+                    subjects.insert(subject.to_owned());
+                }
+                if subjects.len() != 1 {
+                    return qid_http::error_response(internal_error(
+                        "participating RP has ambiguous logout subjects",
+                    ));
+                }
+                subjects.into_iter().next()
+            } else {
+                None
+            };
+            clients_with_logout_uris.push((client, subject));
+        }
+    }
 
     let (mut redirect_uri, redirect_error) = match validate_post_logout_redirect_uri(
         state,
@@ -1465,24 +1546,13 @@ async fn logout_with_sessions<
     }
 
     // Local logout and callback-intent admission share one repository commit.
-    let sid = (!foreign_session)
-        .then_some(session_id.as_deref())
-        .flatten();
     let mut iframes = String::new();
     if let Some(issuer) = logout_issuer.as_deref() {
-        for client in &clients_with_logout_uris {
+        for (client, _) in &clients_with_logout_uris {
             if let Some(uri) = &client.frontchannel_logout_uri {
-                // URL-encode request-derived query components and HTML-escape
-                // the full attribute before returning it to the browser.
-                let iframe_src = match sid {
-                    Some(sid) => format!(
-                        "{}?iss={}&sid={}",
-                        uri,
-                        urlencoding::encode(issuer),
-                        urlencoding::encode(sid)
-                    ),
-                    None => format!("{}?iss={}", uri, urlencoding::encode(issuer)),
-                };
+                // No RP session identifier is available in ID tokens, so only
+                // send the issuer; never expose the internal browser cookie.
+                let iframe_src = format!("{}?iss={}", uri, urlencoding::encode(issuer));
                 iframes.push_str(&format!(
                     r#"<iframe src="{}" style="display:none;"></iframe>"#,
                     escape_html_attr(&iframe_src)
@@ -1494,16 +1564,9 @@ async fn logout_with_sessions<
     if let Some(session) = &session {
         let mut deliveries = Vec::new();
         if backchannel_enabled && let Some(issuer) = logout_issuer.as_deref() {
-            let subject = state
-                .repo
-                .get_user_by_id(&session.user_id)
-                .await
-                .ok()
-                .flatten()
-                .map(|user| user.id);
             let issued_at = util::now_seconds();
             let expires_at = issued_at.saturating_add(300);
-            for client in &clients_with_logout_uris {
+            for (client, _) in &clients_with_logout_uris {
                 let Some(uri) = &client.backchannel_logout_uri else {
                     continue;
                 };
@@ -1535,10 +1598,8 @@ async fn logout_with_sessions<
                     session_id: session.id.clone(),
                     client_registration_id: client.id.clone(),
                     client_id: client.client_id.clone(),
-                    callback_uri: uri.clone(),
+                    callback_uri: uri.to_owned(),
                     issuer: issuer.to_owned(),
-                    subject: subject.clone(),
-                    sid: session.id.clone(),
                     jti: ulid::Ulid::new().to_string(),
                     issued_at,
                     expires_at,

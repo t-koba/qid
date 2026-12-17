@@ -347,6 +347,24 @@ impl TokenRepository for FileRepository {
         Ok(families)
     }
 
+    async fn list_token_families_for_session(
+        &self,
+        realm_id: &str,
+        session_id: &str,
+    ) -> QidResult<Vec<TokenFamily>> {
+        let store = self.store.read().await;
+        let mut families: Vec<TokenFamily> = store
+            .token_families
+            .values()
+            .filter(|family| {
+                family.realm_id == realm_id && family.session_id.as_deref() == Some(session_id)
+            })
+            .cloned()
+            .collect();
+        families.sort_by_key(|family| std::cmp::Reverse(family.issued_at));
+        Ok(families)
+    }
+
     async fn create_access_token(&self, token: &AccessToken) -> QidResult<()> {
         let mut store = self.store.write().await;
         Self::client_registration_live(

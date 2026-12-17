@@ -255,6 +255,7 @@ delegate!(TokenRepository {
     update_token_family_refresh_hash(&self, id: &str, realm_id: &str, expected_refresh_hash: &str, refresh_hash: &str, refresh_expires_at: u64) -> QidResult<()>;
     revoke_token_family(&self, id: &str, realm_id: &str) -> QidResult<()>;
     list_token_families(&self, realm_id: &str, user_id: Option<&str>, client_id: Option<&str>) -> QidResult<Vec<qid_core::models::TokenFamily>>;
+    list_token_families_for_session(&self, realm_id: &str, session_id: &str) -> QidResult<Vec<qid_core::models::TokenFamily>>;
     create_access_token(&self, token: &qid_core::models::AccessToken) -> QidResult<()>;
     get_access_token(&self, jti: &str) -> QidResult<Option<qid_core::models::AccessToken>>;
     revoke_access_token(&self, jti: &str, realm_id: &str) -> QidResult<()>;

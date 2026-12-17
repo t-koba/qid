@@ -8,7 +8,7 @@ use rand::RngCore as _;
 use super::*;
 
 const MAX_LOGOUT_DELIVERY_BATCH: usize = 1_000;
-const COLUMNS: &str = "id, realm_id, session_id, client_registration_id, client_id, callback_uri, issuer, subject, sid, jti, issued_at, expires_at, available_at, attempts, lease_until, lease_token";
+const COLUMNS: &str = "id, realm_id, session_id, client_registration_id, client_id, callback_uri, issuer, jti, issued_at, expires_at, available_at, attempts, lease_until, lease_token";
 
 #[derive(Debug, sqlx::FromRow)]
 struct OidcLogoutDeliveryRow {
@@ -19,8 +19,6 @@ struct OidcLogoutDeliveryRow {
     client_id: String,
     callback_uri: String,
     issuer: String,
-    subject: Option<String>,
-    sid: String,
     jti: String,
     issued_at: i64,
     expires_at: i64,
@@ -50,8 +48,6 @@ impl TryFrom<OidcLogoutDeliveryRow> for OidcLogoutDeliveryRecord {
             client_id: row.client_id,
             callback_uri: row.callback_uri,
             issuer: row.issuer,
-            subject: row.subject,
-            sid: row.sid,
             jti: row.jti,
             issued_at: timestamp(row.issued_at)?,
             expires_at: timestamp(row.expires_at)?,
@@ -141,7 +137,7 @@ impl OidcLogoutDeliveryRepository for SqlRepository {
         }
         for delivery in deliveries {
             sqlx::query(
-                "INSERT INTO oidc_backchannel_logout_deliveries (id, realm_id, session_id, client_registration_id, client_id, callback_uri, issuer, subject, sid, jti, issued_at, expires_at, available_at, attempts, lease_until, lease_token) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+                "INSERT INTO oidc_backchannel_logout_deliveries (id, realm_id, session_id, client_registration_id, client_id, callback_uri, issuer, jti, issued_at, expires_at, available_at, attempts, lease_until, lease_token) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
             )
             .bind(&delivery.id)
             .bind(&delivery.realm_id)
@@ -150,8 +146,6 @@ impl OidcLogoutDeliveryRepository for SqlRepository {
             .bind(&delivery.client_id)
             .bind(&delivery.callback_uri)
             .bind(&delivery.issuer)
-            .bind(&delivery.subject)
-            .bind(&delivery.sid)
             .bind(&delivery.jti)
             .bind(sql_time(delivery.issued_at)?)
             .bind(sql_time(delivery.expires_at)?)

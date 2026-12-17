@@ -508,14 +508,19 @@ shutdown can discard unfinished work.
 
 OIDC logout callback intents are committed atomically with local session
 revocation, then dispatched asynchronously with at most
-`max_concurrent_deliveries` concurrent callback requests per process. A delivery
-is rechecked against the current realm, client registration, callback URI and
-destination policy before each POST. It reuses the same logout-token claims, JTI
-and expiry for up to five attempts with short backoff, and expires five minutes
-after issuance. Terminal endpoint rejection or retry exhaustion is logged and
-the record is removed. The worker reclaims leases after restart and uses the
-callback pool, so local logout never waits for remote endpoint health or
-callback capacity.
+`max_concurrent_deliveries` concurrent callback requests per process. Only a
+client with a token family issued in that browser session is a logout recipient;
+registered clients that did not participate receive no callback or iframe. A
+back-channel token uses the subject actually issued to that client (including
+its pairwise subject), and contains no internal browser-session identifier. The
+front-channel iframe carries only the issuer because qid does not issue an RP
+session identifier in ID tokens. Before each POST, the worker rechecks current
+realm, registration, callback URI, destination policy and session participation.
+It reuses the same JTI and expiry for up to five attempts with short backoff, and
+expires five minutes after issuance. Terminal endpoint rejection or retry
+exhaustion is logged and the record is removed. The worker reclaims leases after
+restart and uses the callback pool, so local logout never waits for remote
+endpoint health or callback capacity.
 
 `protocols.oidc.logout.max_pending_deliveries` is a positive per-realm limit on
 queued callback records. It defaults to 4096. A logout that would exceed this

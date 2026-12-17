@@ -450,7 +450,6 @@ fn index_loaded_store(store: &mut Store) -> QidResult<bool> {
             || delivery.client_id.is_empty()
             || delivery.callback_uri.is_empty()
             || delivery.issuer.is_empty()
-            || delivery.sid != delivery.session_id
             || delivery.jti.is_empty()
             || delivery.issued_at >= delivery.expires_at
             || delivery.available_at > i64::MAX as u64

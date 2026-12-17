@@ -55,8 +55,6 @@ fn delivery(
         client_id: format!("client-{registration_id}"),
         callback_uri: format!("https://{registration_id}.example/logout"),
         issuer: "https://issuer.example".into(),
-        subject: Some("subject-1".into()),
-        sid: session_id.into(),
         jti: format!("jti-{id}"),
         issued_at: 100,
         expires_at,

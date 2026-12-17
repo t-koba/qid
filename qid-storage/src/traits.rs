@@ -73,8 +73,6 @@ pub struct OidcLogoutDeliveryRecord {
     pub client_id: String,
     pub callback_uri: String,
     pub issuer: String,
-    pub subject: Option<String>,
-    pub sid: String,
     pub jti: String,
     pub issued_at: u64,
     pub expires_at: u64,
@@ -389,6 +387,13 @@ pub trait TokenRepository: Send + Sync + 'static {
         let _ = client_id;
         Ok(Vec::new())
     }
+    /// Token families issued in one browser session, used to identify the
+    /// relying parties that actually participated in it.
+    async fn list_token_families_for_session(
+        &self,
+        realm_id: &str,
+        session_id: &str,
+    ) -> QidResult<Vec<TokenFamily>>;
     async fn create_access_token(&self, token: &AccessToken) -> QidResult<()>;
     async fn get_access_token(&self, jti: &str) -> QidResult<Option<AccessToken>>;
     async fn revoke_access_token(&self, jti: &str, realm_id: &str) -> QidResult<()>;
@@ -2057,7 +2062,6 @@ pub(crate) fn validate_oidc_logout_delivery_batch(
         if delivery.id.trim().is_empty()
             || delivery.realm_id != realm_id
             || delivery.session_id != session_id
-            || delivery.sid != session_id
             || delivery.client_registration_id.trim().is_empty()
             || delivery.client_id.trim().is_empty()
             || delivery.callback_uri.trim().is_empty()

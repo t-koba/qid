@@ -18,10 +18,15 @@ Backchannel logout and CIBA ping use independent, per-realm exact-origin allowli
 under `client_callback_destinations` (see [Configuration](configuration.md#client-callback-destinations)).
 Omission or an empty list denies every destination. DCR checks both callback fields
 on create and update, even for disabled features, and dispatch rechecks authorization
-for all clients immediately before POST. Destination denial sends no request, but
-local logout completion and recorded CIBA approval still succeed. OIDC callback
-intents are persisted atomically with session revocation and retried asynchronously
-within the original five-minute token lifetime. A full per-realm queue leaves
+for callback recipients immediately before POST. Destination denial sends no
+request, but local logout completion and recorded CIBA approval still succeed.
+OIDC logout notifies only client registrations with a token family bound to that
+browser session. Back-channel `sub` is the exact public or pairwise subject issued
+to that client; the browser-session identifier is never exposed as `sid`. Front-
+channel notifications include only the issuer because qid does not issue an RP
+session identifier in ID tokens. OIDC callback intents are persisted atomically
+with session revocation and retried asynchronously within the original five-minute
+token lifetime. A full per-realm queue leaves
 the session live and returns an error. Persistence failures also return an error;
 if the commit outcome is ambiguous, any intents that did commit remain worker-
 owned rather than being reported as successful.

@@ -278,6 +278,22 @@ impl TokenRepository for SqlRepository {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
+    async fn list_token_families_for_session(
+        &self,
+        realm_id: &str,
+        session_id: &str,
+    ) -> QidResult<Vec<TokenFamily>> {
+        let rows: Vec<TokenFamilyRow> = sqlx::query_as(
+            "SELECT * FROM token_families WHERE realm_id = $1 AND session_id = $2 ORDER BY issued_at DESC",
+        )
+        .bind(realm_id)
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_to_qid_error)?;
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
     async fn create_access_token(&self, token: &AccessToken) -> QidResult<()> {
         // The insert and the registration check form one statement, so a
         // client deleted between authentication and access-token creation

@@ -19,7 +19,7 @@ use qid_core::{
     jwt::{Audience, JwtClaims},
     models::{
         AccessToken, Admin, AdminElevation, AuthorizationCode, Client, ClientType, ParRequest,
-        PasswordCredential, Session, TokenFormat, User,
+        PasswordCredential, Session, TokenFamily, TokenFormat, User,
     },
     state::SharedState,
     test_helpers, util,

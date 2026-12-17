@@ -172,15 +172,77 @@ async fn process_delivery<R: Repository>(
             return;
         }
     };
-    let client_is_current = current_client.is_some_and(|client| {
+    let Some(current_client) = current_client.filter(|client| {
         client.id == delivery.client_registration_id
             && client.realm_id == delivery.realm_id
             && client.backchannel_logout_uri.as_deref() == Some(delivery.callback_uri.as_str())
-    });
-    if !client_is_current {
+    }) else {
         delete_delivery(state, &delivery, lease_token, "client_registration_changed").await;
         return;
-    }
+    };
+    let browser_session = match state.repo.get_session(&delivery.session_id).await {
+        Ok(Some(session)) if session.realm_id == delivery.realm_id => session,
+        Ok(_) => {
+            delete_delivery(state, &delivery, lease_token, "session_missing_or_foreign").await;
+            return;
+        }
+        Err(_) => {
+            retry_or_delete(state, &delivery, lease_token, "session_lookup_failed").await;
+            return;
+        }
+    };
+    let families = match state
+        .repo
+        .list_token_families_for_session(&delivery.realm_id, &delivery.session_id)
+        .await
+    {
+        Ok(families) => families,
+        Err(_) => {
+            retry_or_delete(state, &delivery, lease_token, "participant_lookup_failed").await;
+            return;
+        }
+    };
+    let family_subjects = families
+        .iter()
+        .filter(|family| {
+            family.realm_id == delivery.realm_id
+                && family.session_id.as_deref() == Some(delivery.session_id.as_str())
+                && family.user_id == browser_session.user_id
+                && family.client_registration_id.as_deref()
+                    == Some(delivery.client_registration_id.as_str())
+                && family.client_id == delivery.client_id
+        })
+        .map(|family| match family.pairwise_subject.as_deref() {
+            Some(subject) => Some(subject.to_owned()),
+            None if current_client.subject_type.as_deref() != Some("pairwise") => {
+                Some(family.user_id.clone())
+            }
+            None => None,
+        })
+        .collect::<Option<Vec<_>>>();
+    let Some(mut family_subjects) = family_subjects else {
+        delete_delivery(
+            state,
+            &delivery,
+            lease_token,
+            "participant_identity_missing",
+        )
+        .await;
+        return;
+    };
+    family_subjects.sort();
+    family_subjects.dedup();
+    let [subject] = family_subjects.as_slice() else {
+        delete_delivery(
+            state,
+            &delivery,
+            lease_token,
+            "participant_identity_ambiguous",
+        )
+        .await;
+        return;
+    };
+    let subject = subject.clone();
 
     let destination = match realm
         .client_callback_destinations
@@ -203,7 +265,7 @@ async fn process_delivery<R: Repository>(
     };
     let claims = JwtClaims {
         iss: Some(delivery.issuer.clone()),
-        sub: delivery.subject.clone(),
+        sub: Some(subject),
         aud: Some(Audience::single(delivery.client_id.clone())),
         exp: Some(exp),
         nbf: Some(iat),
@@ -217,7 +279,6 @@ async fn process_delivery<R: Repository>(
                     "http://schemas.openid.net/event/backchannel-logout": {}
                 }),
             );
-            extra.insert("sid".into(), serde_json::json!(delivery.sid));
             extra
         },
     };

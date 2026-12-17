@@ -39,8 +39,6 @@ fn delivery(id: &str, session_id: &str) -> OidcLogoutDeliveryRecord {
         client_id: format!("client-{id}"),
         callback_uri: format!("https://{id}.example/logout"),
         issuer: "https://issuer.example".into(),
-        subject: Some("user".into()),
-        sid: session_id.into(),
         jti: format!("jti-{id}"),
         issued_at,
         expires_at: issued_at + 300,
@@ -132,7 +130,7 @@ async fn concurrent_admission_waits_for_realm_capacity_lock() {
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO oidc_backchannel_logout_deliveries (id, realm_id, session_id, client_registration_id, client_id, callback_uri, issuer, subject, sid, jti, issued_at, expires_at, available_at, attempts, lease_until, lease_token) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+            "INSERT INTO oidc_backchannel_logout_deliveries (id, realm_id, session_id, client_registration_id, client_id, callback_uri, issuer, jti, issued_at, expires_at, available_at, attempts, lease_until, lease_token) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(&existing.id)
         .bind(&existing.realm_id)
@@ -141,8 +139,6 @@ async fn concurrent_admission_waits_for_realm_capacity_lock() {
         .bind(&existing.client_id)
         .bind(&existing.callback_uri)
         .bind(&existing.issuer)
-        .bind(&existing.subject)
-        .bind(&existing.sid)
         .bind(&existing.jti)
         .bind(existing.issued_at as i64)
         .bind(existing.expires_at as i64)

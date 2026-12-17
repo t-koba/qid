@@ -65,6 +65,21 @@ async fn assert_scope(repo: &impl Repository) {
     unbounded.refresh_expires_at = None;
     assert!(repo.create_token_family(&unbounded).await.is_err());
     repo.create_token_family(&expected).await.unwrap();
+    assert_eq!(
+        repo.list_token_families_for_session("b", "session-b")
+            .await
+            .unwrap()
+            .iter()
+            .map(|family| family.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["family-b"]
+    );
+    assert!(
+        repo.list_token_families_for_session("a", "session-b")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let mut duplicate = expected.clone();
     duplicate.current_refresh_hash = "other".into();
     duplicate.refresh_expires_at = Some(400);

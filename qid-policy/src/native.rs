@@ -61,11 +61,23 @@ impl PolicyEngine for NativePolicyEngine {
 
         if let Some(bundle) = &self.bundle {
             for rule in &bundle.rules {
-                if rule.rule_type == RuleType::Forbid {
-                    trace.push(format!("Evaluating forbid rule: {}", rule.name));
-                    if rule_matches(rule, ctx, self.rebac_evaluator.as_deref()).await {
-                        trace.push(format!("Rule {}: MATCH (forbid)", rule.name));
-                        matched_rules.push(rule.name.clone());
+                if rule.rule_type != RuleType::Forbid {
+                    continue;
+                }
+                trace.push(format!("Evaluating forbid rule: {}", rule.name));
+                let outcome = rule_matches(rule, ctx, self.rebac_evaluator.as_deref()).await;
+                match outcome {
+                    RuleEvaluation::NoMatch => trace.push(format!("Rule {}: no match", rule.name)),
+                    RuleEvaluation::Match | RuleEvaluation::Indeterminate => {
+                        if outcome == RuleEvaluation::Match {
+                            matched_rules.push(rule.name.clone());
+                            trace.push(format!("Rule {}: MATCH (forbid)", rule.name));
+                        } else {
+                            trace.push(format!(
+                                "Rule {}: INDETERMINATE (forbid; failing closed)",
+                                rule.name
+                            ));
+                        }
                         record_metrics(_start);
                         return DecisionDetails {
                             obligations: Vec::new(),
@@ -80,14 +92,18 @@ impl PolicyEngine for NativePolicyEngine {
                             trace,
                         };
                     }
-                    trace.push(format!("Rule {}: no match", rule.name));
                 }
             }
 
             for rule in &bundle.rules {
-                if rule.rule_type == RuleType::StepUp {
-                    trace.push(format!("Evaluating step-up rule: {}", rule.name));
-                    if rule_matches(rule, ctx, self.rebac_evaluator.as_deref()).await {
+                if rule.rule_type != RuleType::StepUp {
+                    continue;
+                }
+                trace.push(format!("Evaluating step-up rule: {}", rule.name));
+                let outcome = rule_matches(rule, ctx, self.rebac_evaluator.as_deref()).await;
+                match outcome {
+                    RuleEvaluation::NoMatch => trace.push(format!("Rule {}: no match", rule.name)),
+                    RuleEvaluation::Match => {
                         trace.push(format!("Rule {}: MATCH (step-up)", rule.name));
                         matched_rules.push(rule.name.clone());
                         record_metrics(_start);
@@ -104,14 +120,35 @@ impl PolicyEngine for NativePolicyEngine {
                             trace,
                         };
                     }
-                    trace.push(format!("Rule {}: no match", rule.name));
+                    RuleEvaluation::Indeterminate => {
+                        trace.push(format!(
+                            "Rule {}: INDETERMINATE (step-up; failing closed)",
+                            rule.name
+                        ));
+                        record_metrics(_start);
+                        return DecisionDetails {
+                            obligations: Vec::new(),
+                            context: None,
+                            decision: Decision::Deny,
+                            policy_id: rule.name.clone(),
+                            rate_limit_profile: None,
+                            policy_tags: vec![format!("qid:indeterminate:{}", rule.name)],
+                            inject_headers: None,
+                            pep: rule.pep.clone(),
+                            matched_rules,
+                            trace,
+                        };
+                    }
                 }
             }
 
             for rule in &bundle.rules {
-                if rule.rule_type == RuleType::Allow {
-                    trace.push(format!("Evaluating allow rule: {}", rule.name));
-                    if rule_matches(rule, ctx, self.rebac_evaluator.as_deref()).await {
+                if rule.rule_type != RuleType::Allow {
+                    continue;
+                }
+                trace.push(format!("Evaluating allow rule: {}", rule.name));
+                match rule_matches(rule, ctx, self.rebac_evaluator.as_deref()).await {
+                    RuleEvaluation::Match => {
                         trace.push(format!("Rule {}: MATCH (allow)", rule.name));
                         matched_rules.push(rule.name.clone());
                         record_metrics(_start);
@@ -128,14 +165,22 @@ impl PolicyEngine for NativePolicyEngine {
                             trace,
                         };
                     }
-                    trace.push(format!("Rule {}: no match", rule.name));
+                    RuleEvaluation::NoMatch => {
+                        trace.push(format!("Rule {}: no match", rule.name));
+                    }
+                    RuleEvaluation::Indeterminate => {
+                        trace.push(format!(
+                            "Rule {}: INDETERMINATE (allow; not granting)",
+                            rule.name
+                        ));
+                    }
                 }
             }
         }
 
         // No rule matched: honor the bundle's configured default instead of
-        // silently denying. Without a bundle there is no configuration to
-        // honor, so fail closed.
+        // silently denying. Indeterminate forbid/step-up rules were denied
+        // above; without a bundle there is no configuration to honor.
         let default = self
             .bundle
             .as_ref()
@@ -163,41 +208,58 @@ fn record_metrics(start: std::time::Instant) {
         .record(start.elapsed().as_secs_f64());
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleEvaluation {
+    Match,
+    NoMatch,
+    Indeterminate,
+}
+
 fn rule_matches<'a>(
     rule: &'a Rule,
     ctx: &'a PolicyContext,
     rebac: Option<&'a dyn RebacEvaluator>,
-) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+) -> Pin<Box<dyn Future<Output = RuleEvaluation> + Send + 'a>> {
     Box::pin(async move {
-        // A rule matches only on positively established evidence; absent
-        // inputs (`None`) never satisfy a rule. Wildcards match present values
-        // rather than treating absence as an empty string.
-        if !ctx.action_matches(&rule.action) {
-            return false;
+        // A known false predicate rules out the whole conjunction. Missing
+        // required evidence stays indeterminate so restrictive rules can fail
+        // closed instead of being bypassed by an allow rule or default.
+        let mut indeterminate = false;
+        if ctx.resource_action.is_none() {
+            indeterminate = true;
+        } else if !ctx.action_matches(&rule.action) {
+            return RuleEvaluation::NoMatch;
         }
 
-        if let Some(ref host) = rule.resource_host {
-            let Some(resource_host) = ctx.resource_host.as_deref() else {
-                return false;
-            };
-            if !host_matches(host, resource_host) {
-                return false;
+        if let Some(ref host_pattern) = rule.resource_host {
+            match ctx.resource_host.as_deref() {
+                Some(resource_host) if host_matches(host_pattern, resource_host) => {}
+                Some(_) => return RuleEvaluation::NoMatch,
+                None => indeterminate = true,
             }
         }
 
         for condition in &rule.conditions {
-            if condition_matches(condition, ctx) != Some(true) {
-                return false;
+            match condition_matches(condition, ctx) {
+                Some(true) => {}
+                Some(false) => return RuleEvaluation::NoMatch,
+                None => indeterminate = true,
             }
         }
 
-        if let Some(ref expr) = rule.expression
-            && evaluate_expression(expr, ctx, rebac).await != Some(true)
-        {
-            return false;
+        if let Some(ref expr) = rule.expression {
+            match evaluate_expression(expr, ctx, rebac).await {
+                Some(true) => {}
+                Some(false) => return RuleEvaluation::NoMatch,
+                None => indeterminate = true,
+            }
         }
 
-        true
+        if indeterminate {
+            RuleEvaluation::Indeterminate
+        } else {
+            RuleEvaluation::Match
+        }
     })
 }
 
@@ -1413,41 +1475,125 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forbid_rule_ignores_absent_evidence() {
+    async fn indeterminate_restrictive_rules_fail_closed_without_overmatching() {
+        let mut unknown_risk = make_forbid_rule("block-high-risk");
+        unknown_risk.conditions = vec![number_condition("risk.score", ">", 100)];
+
+        let mut missing_host = make_forbid_rule("forbid-any-host");
+        missing_host.resource_host = Some("*".to_string());
+
+        let missing_action = make_forbid_rule("forbid-any-action");
+
+        let mut missing_action_expression = make_forbid_rule("forbid-action-expression");
+        missing_action_expression.expression = Some(Expression::MatchAction {
+            action: "test.read".to_string(),
+        });
+
+        let mut unrelated_action = make_forbid_rule("unrelated-action");
+        unrelated_action.action = "write".to_string();
+        unrelated_action.resource_host = Some("*".to_string());
+
+        let mut missing_host_step_up = make_forbid_rule("step-up-any-host");
+        missing_host_step_up.rule_type = RuleType::StepUp;
+        missing_host_step_up.resource_host = Some("*".to_string());
+
+        let cases = vec![
+            (
+                "unknown risk condition",
+                unknown_risk,
+                test_context(),
+                Decision::Deny,
+                "block-high-risk",
+            ),
+            (
+                "missing host",
+                missing_host,
+                PolicyContext {
+                    resource_action: Some("test.read".to_string()),
+                    ..PolicyContext::default()
+                },
+                Decision::Deny,
+                "forbid-any-host",
+            ),
+            (
+                "missing action",
+                missing_action,
+                PolicyContext::default(),
+                Decision::Deny,
+                "forbid-any-action",
+            ),
+            (
+                "missing action expression",
+                missing_action_expression,
+                PolicyContext::default(),
+                Decision::Deny,
+                "forbid-action-expression",
+            ),
+            (
+                "known action mismatch",
+                unrelated_action,
+                PolicyContext {
+                    resource_action: Some("test.read".to_string()),
+                    ..PolicyContext::default()
+                },
+                Decision::Allow,
+                "allow-all",
+            ),
+            (
+                "step-up with missing host",
+                missing_host_step_up,
+                PolicyContext {
+                    resource_action: Some("test.read".to_string()),
+                    ..PolicyContext::default()
+                },
+                Decision::Deny,
+                "step-up-any-host",
+            ),
+        ];
+
+        for (name, restrictive_rule, ctx, expected_decision, expected_policy) in cases {
+            let mut engine = NativePolicyEngine::new();
+            engine.load(
+                PolicyBundle {
+                    version: "1".to_string(),
+                    rules: vec![make_allow_rule("allow-all"), restrictive_rule],
+                    default_decision: Decision::Allow,
+                },
+                "test".to_string(),
+            );
+
+            let details = engine.decide(&ctx).await;
+            assert_eq!(details.decision, expected_decision, "case: {name}");
+            assert_eq!(details.policy_id, expected_policy, "case: {name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn allow_default_applies_after_restrictive_rule_is_proven_not_applicable() {
+        let mut forbid_write = make_forbid_rule("forbid-write");
+        forbid_write.action = "write".to_string();
+        forbid_write.resource_host = Some("*".to_string());
+
         let mut engine = NativePolicyEngine::new();
         engine.load(
             PolicyBundle {
                 version: "1".to_string(),
-                rules: vec![Rule {
-                    name: "block-high-risk".to_string(),
-                    rule_type: RuleType::Forbid,
-                    action: "*".to_string(),
-                    resource_host: None,
-                    conditions: vec![number_condition("risk.score", ">", 100)],
-                    expression: None,
-                    rate_limit_profile: None,
-                    inject_headers: None,
-                    pep: PepPolicyActions::default(),
-                }],
+                rules: vec![forbid_write],
                 default_decision: Decision::Allow,
             },
             "test".to_string(),
         );
 
-        // Unknown risk cannot trigger the forbid rule; the configured
-        // default applies instead.
-        let details = engine.decide(&test_context()).await;
-        assert_eq!(details.decision, Decision::Allow);
-        assert!(
-            details
-                .policy_tags
-                .contains(&"qid:default-allow".to_string())
-        );
-        let high = PolicyContext {
-            risk_score: Some(200),
-            ..test_context()
+        // A known action mismatch proves the forbid does not apply; the
+        // missing host cannot make that unrelated restriction applicable.
+        let ctx = PolicyContext {
+            resource_action: Some("test.read".to_string()),
+            ..PolicyContext::default()
         };
-        assert_eq!(engine.decide(&high).await.decision, Decision::Deny);
+        let details = engine.decide(&ctx).await;
+        assert_eq!(details.decision, Decision::Allow);
+        assert_eq!(details.policy_id, "test");
+        assert!(details.matched_rules.is_empty());
     }
 
     #[tokio::test]

@@ -685,7 +685,10 @@ pub(crate) fn evaluate_expression<'a>(
             }
             Expression::Not { not } => evaluate_expression(not, ctx, rebac).await.map(|v| !v),
             Expression::InGroup { in_group } => Some(ctx.in_group(in_group)),
-            Expression::MatchAction { action } => Some(ctx.action_matches(action)),
+            Expression::MatchAction { action } => ctx
+                .resource_action
+                .as_deref()
+                .map(|_| ctx.action_matches(action)),
             Expression::RebacCheck {
                 namespace,
                 object_id,

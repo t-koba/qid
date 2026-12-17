@@ -60,7 +60,7 @@ and client-actionable messages.
 | `GET` | `/realms/:realm/session/check` | Realm-scoped session check. |
 | `GET` | `/.well-known/webfinger` | WebFinger discovery. |
 
-Registered redirect URIs are validated: no wildcards, fragments or userinfo, HTTPS except true loopback HTTP, and no reserved response parameter name (`code`, `state`, `iss`, `error`, `error_description`, `response`) in the query; registrations carrying such a query are rejected.
+Registered redirect, post-logout redirect, and front-channel logout URIs are validated: no wildcards, fragments or userinfo, HTTPS except true loopback HTTP, and no reserved response parameter name (`code`, `state`, `iss`, `error`, `error_description`, `response`) in the query; registrations carrying such a query are rejected.
 
 ## OAuth
 

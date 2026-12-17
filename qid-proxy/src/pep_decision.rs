@@ -1398,7 +1398,7 @@ async fn do_check<R: Repository>(
         device_id: identity.and_then(|i| i.device_id.clone()),
         posture: identity.map(|i| i.posture.clone()).unwrap_or_default(),
         acr: identity.and_then(|i| i.auth_strength.clone()),
-        auth_age_seconds: None,
+        auth_age_seconds: decision::context_auth_age_seconds(&req.context),
         risk_score: Some(req.risk_score.unwrap_or(risk.score)),
         resource_host: req.request.as_ref().and_then(|r| r.host.clone()),
         resource_action: req.proxy.action.clone(),

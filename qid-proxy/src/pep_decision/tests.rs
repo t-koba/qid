@@ -273,6 +273,40 @@ fn authzen_request_maps_to_policy_context() {
     assert_eq!(ctx.resource_host.as_deref(), Some("finance.example.com"));
     assert_eq!(ctx.risk_score, Some(10));
 
+    let mut nested = authzen_request();
+    nested
+        .subject
+        .as_mut()
+        .expect("subject")
+        .properties
+        .remove("acr");
+    nested.context.remove("risk_score");
+    nested.context.insert(
+        "auth".to_string(),
+        serde_json::json!({"acr": "mfa", "age_seconds": 45}),
+    );
+    nested
+        .context
+        .insert("risk".to_string(), serde_json::json!({"score": 7}));
+    let nested = authzen_policy_context(&nested).unwrap();
+    assert_eq!(nested.acr.as_deref(), Some("mfa"));
+    assert_eq!(nested.auth_age_seconds, Some(45));
+    assert_eq!(nested.risk_score, Some(7));
+
+    let mut flat = authzen_request();
+    flat.subject
+        .as_mut()
+        .expect("subject")
+        .properties
+        .remove("acr");
+    flat.context
+        .insert("acr".to_string(), serde_json::json!("pwd"));
+    flat.context
+        .insert("auth_age_seconds".to_string(), serde_json::json!(12));
+    let flat = authzen_policy_context(&flat).unwrap();
+    assert_eq!(flat.acr.as_deref(), Some("pwd"));
+    assert_eq!(flat.auth_age_seconds, Some(12));
+
     let mut invalid = authzen_request();
     invalid.action.as_mut().expect("action").name = " ".to_string();
     let err = authzen_policy_context(&invalid).unwrap_err();

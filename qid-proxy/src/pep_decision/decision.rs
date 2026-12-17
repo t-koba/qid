@@ -176,17 +176,16 @@ pub(crate) fn authzen_policy_context(req: &AuthZenEvaluationRequest) -> QidResul
             .into_iter()
             .chain(string_array_property(&req.context, "posture"))
             .collect(),
-        acr: string_property(&subject.properties, "acr").or_else(|| {
-            req.context
-                .get("auth")
-                .and_then(|auth| auth.get("acr"))
-                .and_then(serde_json::Value::as_str)
-                .map(ToString::to_string)
-        }),
-        auth_age_seconds: req
-            .context
-            .get("auth_age_seconds")
-            .and_then(serde_json::Value::as_u64),
+        acr: string_property(&subject.properties, "acr")
+            .or_else(|| {
+                req.context
+                    .get("auth")
+                    .and_then(|auth| auth.get("acr"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToString::to_string)
+            })
+            .or_else(|| string_property(&req.context, "acr")),
+        auth_age_seconds: context_auth_age_seconds(&req.context),
         risk_score: req
             .context
             .get("risk_score")
@@ -201,6 +200,20 @@ pub(crate) fn authzen_policy_context(req: &AuthZenEvaluationRequest) -> QidResul
         resource_action: Some(action.name.clone()),
         pep_registration: None,
     })
+}
+
+pub(super) fn context_auth_age_seconds(
+    context: &HashMap<String, serde_json::Value>,
+) -> Option<u64> {
+    context
+        .get("auth_age_seconds")
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| {
+            context
+                .get("auth")
+                .and_then(|auth| auth.get("age_seconds"))
+                .and_then(serde_json::Value::as_u64)
+        })
 }
 
 fn string_property(properties: &HashMap<String, serde_json::Value>, name: &str) -> Option<String> {

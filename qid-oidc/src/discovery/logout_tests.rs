@@ -35,6 +35,30 @@ fn take_revokes() -> Vec<(String, Option<String>)> {
     REVOKES.with(|calls| std::mem::take(&mut *calls.borrow_mut()))
 }
 
+#[tokio::test]
+async fn callback_fanout_admission_timeout_releases_capacity() {
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::Semaphore;
+
+    let slots = Arc::new(Semaphore::new(1));
+    let admissions = Arc::new(Semaphore::new(1));
+    let held = slots.clone().acquire_owned().await.unwrap();
+    let result =
+        admit_callback_fanout(slots.clone(), admissions.clone(), Duration::from_millis(1)).await;
+    assert!(matches!(result, Err(CallbackAdmissionError::WaitExpired)));
+    assert_eq!(admissions.available_permits(), 1);
+    drop(held);
+
+    let (admission, callback) =
+        admit_callback_fanout(slots, admissions.clone(), Duration::from_millis(1))
+            .await
+            .unwrap();
+    assert_eq!(admissions.available_permits(), 0);
+    drop(admission);
+    drop(callback);
+    assert_eq!(admissions.available_permits(), 1);
+}
+
 struct TestFile(std::path::PathBuf);
 impl Drop for TestFile {
     fn drop(&mut self) {

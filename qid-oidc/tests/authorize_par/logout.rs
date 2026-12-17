@@ -298,7 +298,7 @@ async fn logout_redirect_requires_registered_client_uri() {
 }
 
 #[tokio::test]
-async fn logout_bounds_fanout_and_skips_when_saturated() {
+async fn logout_preserves_callbacks_under_bounded_contention() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::{mpsc, oneshot};
@@ -367,9 +367,15 @@ async fn logout_bounds_fanout_and_skips_when_saturated() {
         "{}=sid-logout-notify",
         state.realm("test").unwrap().browser_session.cookie_name
     );
-    let saturated_app = app.clone();
-    let saturated_logout_path = state.paths.logout.clone();
+    let queue_full_app = app.clone();
+    let queue_full_path = state.paths.logout.clone();
     let logout_path = state.paths.logout.clone();
+    let held_slots = state
+        .callback_delivery_slots
+        .clone()
+        .acquire_many_owned(state.delivery_capacity_per_pool as u32)
+        .await
+        .unwrap();
     let logout = tokio::spawn(async move {
         post_logout(
             app,
@@ -379,6 +385,20 @@ async fn logout_bounds_fanout_and_skips_when_saturated() {
         )
         .await
     });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while state.callback_admission_slots.available_permits()
+            != state.delivery_capacity_per_pool - 1
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("logout callbacks should wait within the bounded admission pool");
+    assert!(
+        !logout.is_finished(),
+        "logout must wait for transient contention"
+    );
+    drop(held_slots);
 
     let mut seen = std::collections::BTreeSet::new();
     let mut calls = Vec::new();
@@ -442,35 +462,52 @@ async fn logout_bounds_fanout_and_skips_when_saturated() {
     );
     assert_eq!(max_active.load(Ordering::SeqCst), 2);
 
-    create_browser_session(&state, "sid-logout-saturated").await;
-    let saturated_cookie = format!(
-        "{}=sid-logout-saturated",
+    create_browser_session(&state, "sid-logout-queue-full").await;
+    let queue_full_cookie = format!(
+        "{}=sid-logout-queue-full",
         state.realm("test").unwrap().browser_session.cookie_name
     );
-    let held_slots = state
+    let held_callback_slots = state
         .callback_delivery_slots
         .clone()
         .acquire_many_owned(state.delivery_capacity_per_pool as u32)
         .await
         .unwrap();
-    assert_eq!(state.callback_delivery_slots.available_permits(), 0);
-    let saturated_response = tokio::time::timeout(
+    let held_admission_slots = state
+        .callback_admission_slots
+        .clone()
+        .acquire_many_owned(state.delivery_capacity_per_pool as u32)
+        .await
+        .unwrap();
+    let overloaded = tokio::time::timeout(
         Duration::from_secs(1),
         post_logout(
-            saturated_app,
-            saturated_logout_path,
-            &saturated_cookie,
+            queue_full_app,
+            queue_full_path,
+            &queue_full_cookie,
             "client_id=notify-client&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback",
         ),
     )
     .await
-    .expect("logout must not wait for saturated callback capacity");
-    assert_eq!(saturated_response.status(), StatusCode::TEMPORARY_REDIRECT);
+    .expect("full admission capacity must fail without waiting");
+    assert_eq!(overloaded.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(!overloaded.headers().contains_key("set-cookie"));
+    assert!(
+        !state
+            .repo
+            .get_session("sid-logout-queue-full")
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked,
+        "failed callback admission must leave the browser session retryable"
+    );
     assert!(matches!(
         requests.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
-    drop(held_slots);
+    drop(held_admission_slots);
+    drop(held_callback_slots);
     server.abort();
     let _ = server.await;
 }
@@ -1252,6 +1289,8 @@ async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
 
 #[tokio::test]
 async fn logout_denies_destination_without_breaking_completion() {
+    use std::time::Duration;
+
     let captured = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let hits = captured.clone();
     let capture_app = Router::new().fallback(move || async move {
@@ -1285,13 +1324,29 @@ async fn logout_denies_destination_without_breaking_completion() {
     client.backchannel_logout_uri = Some(format!("{origin}/logout"));
     state.repo.update_client(&client).await.unwrap();
     create_browser_session(&state, "sid-denied-callback").await;
-    let response = post_logout(
-        app,
-        state.paths.logout.clone(),
-        "__Host-qid=sid-denied-callback",
-        "client_id=par-client&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback",
+    let held_callback_slots = state
+        .callback_delivery_slots
+        .clone()
+        .acquire_many_owned(state.delivery_capacity_per_pool as u32)
+        .await
+        .unwrap();
+    let held_admission_slots = state
+        .callback_admission_slots
+        .clone()
+        .acquire_many_owned(state.delivery_capacity_per_pool as u32)
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        post_logout(
+            app,
+            state.paths.logout.clone(),
+            "__Host-qid=sid-denied-callback",
+            "client_id=par-client&post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback",
+        ),
     )
-    .await;
+    .await
+    .expect("denied destinations must not wait for callback admission");
     assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
     assert_eq!(
         response.headers().get("location").unwrap(),
@@ -1309,5 +1364,12 @@ async fn logout_denies_destination_without_breaking_completion() {
     );
     assert_eq!(state.session_cache_get("sid-denied-callback"), None);
     assert_eq!(captured.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(
+        state.callback_admission_slots.available_permits(),
+        0,
+        "denied destinations should not reserve a callback fanout"
+    );
+    drop(held_admission_slots);
+    drop(held_callback_slots);
     server.abort();
 }

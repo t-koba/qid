@@ -106,40 +106,33 @@ impl CallbackAdmissionError {
     }
 }
 
-async fn admit_callback_fanout(
-    slots: Arc<tokio::sync::Semaphore>,
+fn try_admit_callback_fanout(
     admission_slots: Arc<tokio::sync::Semaphore>,
-    timeout: std::time::Duration,
-) -> Result<
-    (
-        tokio::sync::OwnedSemaphorePermit,
-        tokio::sync::OwnedSemaphorePermit,
-    ),
-    CallbackAdmissionError,
-> {
-    let admission = match admission_slots.try_acquire_owned() {
-        Ok(permit) => permit,
+) -> Result<tokio::sync::OwnedSemaphorePermit, CallbackAdmissionError> {
+    match admission_slots.try_acquire_owned() {
+        Ok(permit) => Ok(permit),
         Err(tokio::sync::TryAcquireError::NoPermits) => {
-            return Err(CallbackAdmissionError::AdmissionCapacityFull);
+            Err(CallbackAdmissionError::AdmissionCapacityFull)
         }
-        Err(tokio::sync::TryAcquireError::Closed) => {
-            return Err(CallbackAdmissionError::Closed);
-        }
-    };
-    let callback = match slots.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(tokio::sync::TryAcquireError::Closed) => {
-            return Err(CallbackAdmissionError::Closed);
-        }
+        Err(tokio::sync::TryAcquireError::Closed) => Err(CallbackAdmissionError::Closed),
+    }
+}
+
+async fn acquire_callback_slot(
+    slots: Arc<tokio::sync::Semaphore>,
+    timeout: std::time::Duration,
+) -> Result<tokio::sync::OwnedSemaphorePermit, CallbackAdmissionError> {
+    match slots.clone().try_acquire_owned() {
+        Ok(permit) => Ok(permit),
+        Err(tokio::sync::TryAcquireError::Closed) => Err(CallbackAdmissionError::Closed),
         Err(tokio::sync::TryAcquireError::NoPermits) => {
             match tokio::time::timeout(timeout, slots.acquire_owned()).await {
-                Ok(Ok(permit)) => permit,
-                Ok(Err(_)) => return Err(CallbackAdmissionError::Closed),
-                Err(_) => return Err(CallbackAdmissionError::WaitExpired),
+                Ok(Ok(permit)) => Ok(permit),
+                Ok(Err(_)) => Err(CallbackAdmissionError::Closed),
+                Err(_) => Err(CallbackAdmissionError::WaitExpired),
             }
         }
-    };
-    Ok((admission, callback))
+    }
 }
 
 async fn send_backchannel_logout_batch(
@@ -148,7 +141,6 @@ async fn send_backchannel_logout_batch(
     slots: Arc<tokio::sync::Semaphore>,
     concurrency: usize,
     deliveries: Vec<BackchannelLogoutDelivery>,
-    _admission: tokio::sync::OwnedSemaphorePermit,
     first_slot: tokio::sync::OwnedSemaphorePermit,
 ) {
     let mut deliveries = deliveries.into_iter();
@@ -1651,9 +1643,8 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
         uri.push_str(&urlencoding::encode(value));
     }
 
-    // Reserve a bounded fanout and one callback slot before local revocation,
-    // so overload can return a retryable response without losing notifications.
-    // The bounded attempts run after revocation; remote failures remain best-effort.
+    // Local logout is authoritative; outbound callback saturation may lose a
+    // best-effort notification but must not prevent session revocation.
     let sid = session_id.as_deref();
     let mut iframes = String::new();
     if let Some(issuer) = logout_issuer.as_deref() {
@@ -1745,31 +1736,7 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
                     .timeout(BACKCHANNEL_LOGOUT_TIMEOUT)
                     .build();
                 match client {
-                    Ok(client) => match admit_callback_fanout(
-                        state.callback_delivery_slots.clone(),
-                        state.callback_admission_slots.clone(),
-                        BACKCHANNEL_LOGOUT_TIMEOUT,
-                    )
-                    .await
-                    {
-                        Ok((admission, first_slot)) => {
-                            callback_fanout = Some((client, deliveries, admission, first_slot));
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                realm_id = %realm_id,
-                                purpose = "backchannel_logout",
-                                reason = error.reason(),
-                                "callback fanout admission failed"
-                            );
-                            return qid_http::error_response(
-                                qid_core::error::QidError::TooManyRequests {
-                                    message: "logout callback capacity is busy; retry logout"
-                                        .to_string(),
-                                },
-                            );
-                        }
-                    },
+                    Ok(client) => callback_fanout = Some((client, deliveries)),
                     Err(_) => {
                         for delivery in deliveries {
                             tracing::warn!(realm_id = %realm_id, client_id = %delivery.client_id,
@@ -1793,17 +1760,44 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
         }
     }
 
-    if let Some((client, deliveries, admission, first_slot)) = callback_fanout {
-        send_backchannel_logout_batch(
-            realm_id,
-            client,
-            state.callback_delivery_slots.clone(),
-            state.delivery_capacity_per_pool,
-            deliveries,
-            admission,
-            first_slot,
-        )
-        .await;
+    if let Some((client, deliveries)) = callback_fanout {
+        match try_admit_callback_fanout(state.callback_admission_slots.clone()) {
+            Ok(admission) => {
+                let slots = state.callback_delivery_slots.clone();
+                let concurrency = state.delivery_capacity_per_pool;
+                let realm_id = realm_id.to_owned();
+                tokio::spawn(async move {
+                    let _admission = admission;
+                    match acquire_callback_slot(slots.clone(), BACKCHANNEL_LOGOUT_TIMEOUT).await {
+                        Ok(first_slot) => {
+                            send_backchannel_logout_batch(
+                                &realm_id,
+                                client,
+                                slots,
+                                concurrency,
+                                deliveries,
+                                first_slot,
+                            )
+                            .await;
+                        }
+                        Err(error) => tracing::warn!(
+                            realm_id = %realm_id,
+                            purpose = "backchannel_logout",
+                            reason = error.reason(),
+                            recipients = deliveries.len(),
+                            "callback fanout skipped"
+                        ),
+                    }
+                });
+            }
+            Err(error) => tracing::warn!(
+                realm_id = %realm_id,
+                purpose = "backchannel_logout",
+                reason = error.reason(),
+                recipients = deliveries.len(),
+                "callback fanout skipped"
+            ),
+        }
     }
 
     if let Some(error) = redirect_error {

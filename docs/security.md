@@ -21,9 +21,10 @@ on create and update, even for disabled features, and dispatch rechecks authoriz
 for all clients immediately before POST. Destination denial sends no request, but
 local logout completion and recorded CIBA approval still succeed. If OIDC logout
 cannot obtain fanout admission or a callback slot within its bounded capacity and
-five-second deadline, it returns 429 without revoking the local browser session or
-clearing its cookie, allowing a retry. After admission, local revocation proceeds
-before callbacks are attempted; remote callback failures remain best-effort. Redirects are
+five-second deadline, it logs and skips the best-effort callback fanout; local
+session revocation and logout completion still proceed without waiting on the
+callback pool. Admitted fanouts run asynchronously after revocation, and remote
+callback failures remain best-effort. Redirects are
 never followed, even to allowed origins; logout HTTP requests and CIBA requests
 retain their five- and ten-second timeouts.
 

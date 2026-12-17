@@ -36,27 +36,28 @@ fn take_revokes() -> Vec<(String, Option<String>)> {
 }
 
 #[tokio::test]
-async fn callback_fanout_admission_timeout_releases_capacity() {
+async fn callback_fanout_saturation_is_bounded_and_releases_capacity() {
     use std::{sync::Arc, time::Duration};
     use tokio::sync::Semaphore;
 
     let slots = Arc::new(Semaphore::new(1));
     let admissions = Arc::new(Semaphore::new(1));
+    let admission = try_admit_callback_fanout(admissions.clone()).unwrap();
+    assert!(matches!(
+        try_admit_callback_fanout(admissions.clone()),
+        Err(CallbackAdmissionError::AdmissionCapacityFull)
+    ));
     let held = slots.clone().acquire_owned().await.unwrap();
-    let result =
-        admit_callback_fanout(slots.clone(), admissions.clone(), Duration::from_millis(1)).await;
+    let result = acquire_callback_slot(slots.clone(), Duration::from_millis(1)).await;
     assert!(matches!(result, Err(CallbackAdmissionError::WaitExpired)));
-    assert_eq!(admissions.available_permits(), 1);
     drop(held);
-
-    let (admission, callback) =
-        admit_callback_fanout(slots, admissions.clone(), Duration::from_millis(1))
-            .await
-            .unwrap();
-    assert_eq!(admissions.available_permits(), 0);
     drop(admission);
-    drop(callback);
     assert_eq!(admissions.available_permits(), 1);
+
+    let callback = acquire_callback_slot(slots, Duration::from_millis(1))
+        .await
+        .unwrap();
+    drop(callback);
 }
 
 struct TestFile(std::path::PathBuf);

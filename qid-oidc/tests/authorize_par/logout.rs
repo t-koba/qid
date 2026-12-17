@@ -1,5 +1,15 @@
 use super::*;
 
+async fn wait_for_callback_count(expected: usize, count: impl Fn() -> usize) {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while count() < expected {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("background callback delivery should complete");
+}
+
 #[tokio::test]
 async fn frontchannel_logout_page_escapes_reflected_sid() {
     let (app, state) = setup().await;
@@ -256,6 +266,7 @@ async fn logout_get_without_hint_requires_signed_confirmation() {
         "https://app.example.com/callback?state=a%26b"
     );
     assert!(state.repo.get_session(sid).await.unwrap().unwrap().revoked);
+    wait_for_callback_count(1, || captured.lock().unwrap().len()).await;
     assert_eq!(captured.lock().unwrap().len(), 1);
 
     let replay = post_logout(
@@ -298,7 +309,7 @@ async fn logout_redirect_requires_registered_client_uri() {
 }
 
 #[tokio::test]
-async fn logout_preserves_callbacks_under_bounded_contention() {
+async fn logout_completes_while_callbacks_wait_for_capacity() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::{mpsc, oneshot};
@@ -393,10 +404,22 @@ async fn logout_preserves_callbacks_under_bounded_contention() {
         }
     })
     .await
-    .expect("logout callbacks should wait within the bounded admission pool");
+    .expect("the callback task should acquire bounded fanout admission");
+    let response = tokio::time::timeout(Duration::from_secs(1), logout)
+        .await
+        .expect("local logout must complete while callback slots are saturated")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert!(response.headers().contains_key("set-cookie"));
     assert!(
-        !logout.is_finished(),
-        "logout must wait for transient contention"
+        state
+            .repo
+            .get_session("sid-logout-notify")
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked,
+        "callback contention must not delay local session revocation"
     );
     drop(held_slots);
 
@@ -440,12 +463,6 @@ async fn logout_preserves_callbacks_under_bounded_contention() {
         calls.push((client_id, body));
         let _ = release.send(());
     }
-    let response = tokio::time::timeout(Duration::from_secs(3), logout)
-        .await
-        .expect("logout should complete after bounded callback fanout")
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
-    assert!(response.headers().contains_key("set-cookie"));
     assert_eq!(calls.len(), 3);
     assert_eq!(
         seen,
@@ -479,7 +496,7 @@ async fn logout_preserves_callbacks_under_bounded_contention() {
         .acquire_many_owned(state.delivery_capacity_per_pool as u32)
         .await
         .unwrap();
-    let overloaded = tokio::time::timeout(
+    let completed = tokio::time::timeout(
         Duration::from_secs(1),
         post_logout(
             queue_full_app,
@@ -490,17 +507,17 @@ async fn logout_preserves_callbacks_under_bounded_contention() {
     )
     .await
     .expect("full admission capacity must fail without waiting");
-    assert_eq!(overloaded.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert!(!overloaded.headers().contains_key("set-cookie"));
+    assert_eq!(completed.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert!(completed.headers().contains_key("set-cookie"));
     assert!(
-        !state
+        state
             .repo
             .get_session("sid-logout-queue-full")
             .await
             .unwrap()
             .unwrap()
             .revoked,
-        "failed callback admission must leave the browser session retryable"
+        "full callback admission must not prevent local logout"
     );
     assert!(matches!(
         requests.try_recv(),
@@ -563,6 +580,7 @@ async fn logout_backchannel_does_not_follow_redirect() {
     // Logout still completes when backchannel delivery fails (including 3xx).
     // This is the browser redirect, not a successful backchannel delivery.
     assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    wait_for_callback_count(1, || captured.lock().unwrap().len()).await;
     let bodies = captured.lock().unwrap();
     assert_eq!(bodies.len(), 1);
     assert!(bodies[0].contains("logout_token="));
@@ -1191,6 +1209,7 @@ async fn rp_logout_ignores_foreign_session_identity_sid_and_shared_cookie() {
     .unwrap();
     assert!(html.contains("sid=same-realm-sid"));
     assert!(!html.contains("https://other.example.com/frontchannel"));
+    wait_for_callback_count(1, || captured.lock().unwrap().len()).await;
     assert_eq!(captured.lock().unwrap().len(), 1);
     let notification = captured.lock().unwrap()[0].clone();
     let token = urlencoding::decode(notification.strip_prefix("logout_token=").unwrap()).unwrap();

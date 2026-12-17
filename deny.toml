@@ -13,10 +13,11 @@ ignore = [
     # requires chrono. Reassessed 2026-12-13: krb5 1.0.0 is still the newest
     # release and still requires chrono ^0.4 (non-optional), and the alternatives
     # checked are pre-1.0 or not drop-in for this acceptor/keytab/replay use, so
-    # keep upstream krb5 rather than fork or reimplement Kerberos in qid. Recheck
-    # for a chrono-free upstream release or a maintained compatible alternative
-    # by 2027-02-18. Remove this waiver once no chrono path remains.
-    # No vulnerability advisory is waived here; keep other advisories enforced.
+    # keep upstream krb5 rather than fork or reimplement Kerberos in qid. A tracked
+    # review is due by 2027-02-18; this date does not automatically expire the
+    # ignore. At review, remove it if the chrono path is gone, or renew only with
+    # current evidence and a new owner and review date. This exception covers only
+    # the unmaintained notice; all vulnerability advisories remain enforced.
     "RUSTSEC-2026-0543",
 ]
 

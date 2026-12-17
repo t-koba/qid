@@ -162,6 +162,43 @@ async fn assert_scope(repo: &impl Repository) {
     assert_row(repo, &expected).await;
     repo.revoke_token_family(&expected.id, "a").await.unwrap();
     assert_row(repo, &expected).await;
+    assert_concurrent_rotation(repo, &expected).await;
+}
+
+async fn assert_concurrent_rotation(repo: &impl Repository, template: &TokenFamily) {
+    let mut racing = template.clone();
+    racing.id = "family-race".into();
+    racing.current_refresh_hash = "initial-race-hash".into();
+    racing.refresh_expires_at = Some(300);
+    racing.revoked = false;
+    repo.create_token_family(&racing).await.unwrap();
+
+    let (first, second) = tokio::join!(
+        repo.update_token_family_refresh_hash(
+            &racing.id,
+            &racing.realm_id,
+            &racing.current_refresh_hash,
+            "successor-a",
+            400,
+        ),
+        repo.update_token_family_refresh_hash(
+            &racing.id,
+            &racing.realm_id,
+            &racing.current_refresh_hash,
+            "successor-b",
+            401,
+        )
+    );
+    let (winner, expires_at) = match (first, second) {
+        (Ok(()), Err(QidError::Conflict { .. })) => ("successor-a", 400),
+        (Err(QidError::Conflict { .. }), Ok(())) => ("successor-b", 401),
+        (first, second) => {
+            panic!("expected exactly one refresh rotation to win: {first:?}, {second:?}")
+        }
+    };
+    racing.current_refresh_hash = winner.into();
+    racing.refresh_expires_at = Some(expires_at);
+    assert_row(repo, &racing).await;
 }
 
 async fn assert_row(repo: &impl Repository, expected: &TokenFamily) {

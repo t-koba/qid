@@ -364,6 +364,19 @@ fn pep_decision_cache_key_distinguishes_decision_inputs() {
     req.risk_score = None;
     assert_ne!(explicit_zero, digest(&req), "absent risk score");
 
+    let mut req = request();
+    req.context
+        .insert("auth_age_seconds".to_string(), serde_json::json!(60));
+    let flat_age = digest(&req);
+    assert_ne!(original, flat_age, "auth age");
+    req.context.clear();
+    req.context
+        .insert("auth".to_string(), serde_json::json!({"age_seconds": 60}));
+    assert_eq!(flat_age, digest(&req), "nested auth age alias");
+    req.context
+        .insert("auth".to_string(), serde_json::json!({"age_seconds": 900}));
+    assert_ne!(flat_age, digest(&req), "different auth age");
+
     // Identity presence affects the computed risk even when all fields are empty.
     req.identity = Some(IdentityInfo {
         user: None,
@@ -975,6 +988,70 @@ async fn a_zero_negative_lifetime_keeps_the_negative_decision_out_of_the_cache()
     assert!(
         cached_lifetime(&state, &req).is_none(),
         "a registration that names no negative lifetime keeps negative decisions out of the cache"
+    );
+}
+
+#[tokio::test]
+async fn cached_decisions_are_separated_by_context_auth_age() {
+    let fixture = state_with_bundle(
+        cache_ttl_test_config(Some((5, 5))),
+        serde_json::json!({
+            "version": "1",
+            "default_decision": "deny",
+            "rules": [{
+                "name": "fresh-auth",
+                "type": "allow",
+                "action": "*",
+                "conditions": [{
+                    "field": "auth_age_seconds",
+                    "op": "lt",
+                    "value": 300
+                }]
+            }]
+        }),
+    )
+    .await;
+    let state = fixture.state();
+
+    let mut fresh = request();
+    fresh
+        .context
+        .insert("auth_age_seconds".to_string(), serde_json::json!(60));
+    assert_eq!(
+        do_check(&state, &fresh).await.expect("decision").decision,
+        "allow"
+    );
+    let mut stale = request();
+    stale
+        .context
+        .insert("auth_age_seconds".to_string(), serde_json::json!(900));
+    assert_eq!(
+        do_check(&state, &stale).await.expect("decision").decision,
+        "deny",
+        "a cached allow for fresh auth must not serve stale auth"
+    );
+
+    let mut nested_fresh = request();
+    nested_fresh
+        .context
+        .insert("auth".to_string(), serde_json::json!({"age_seconds": 60}));
+    assert_eq!(
+        do_check(&state, &nested_fresh)
+            .await
+            .expect("decision")
+            .decision,
+        "allow"
+    );
+    let mut nested_stale = request();
+    nested_stale
+        .context
+        .insert("auth".to_string(), serde_json::json!({"age_seconds": 900}));
+    assert_eq!(
+        do_check(&state, &nested_stale)
+            .await
+            .expect("decision")
+            .decision,
+        "deny"
     );
 }
 

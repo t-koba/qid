@@ -377,6 +377,7 @@ pub fn pep_decision_cache_key(
         "adapter_realm_id": req.adapter_realm_id,
         "adapter_capabilities": adapter_capabilities,
         "risk_score": req.risk_score,
+        "auth_age_seconds": context_auth_age_seconds(&req.context),
         "proxy": {
             "proxy_name": req.proxy.proxy_name,
             "action": req.proxy.action,

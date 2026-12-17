@@ -1016,14 +1016,19 @@ async fn group_external_id_survives_create_update_mutate_and_reopen() {
             }
         }
         if !sql {
-            // Actual old File record, not just an in-memory None.
-            let mut data: serde_json::Value =
+            // Recreate an unversioned legacy record and load it only through
+            // the explicit conversion path.
+            let current: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            data["scim_groups"]["legacy"]
+            let mut legacy = current["store"].clone();
+            legacy["scim_groups"]["legacy"]
                 .as_object_mut()
                 .unwrap()
                 .remove("external_id");
-            std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+            let legacy_path = dir.join("legacy.json");
+            std::fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            qid_storage::migrate_legacy_file_store(&legacy_path, &path).unwrap();
         }
         let repo = AnyRepository::connect(&url).await.unwrap();
         assert_eq!(

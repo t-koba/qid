@@ -142,9 +142,9 @@ impl Fixture {
                 let mut data: Value =
                     serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
                 if let Some(tenant) = binding {
-                    data["realm_tenants"]["test"] = json!(tenant);
+                    data["store"]["realm_tenants"]["test"] = json!(tenant);
                 } else {
-                    data["realm_tenants"]
+                    data["store"]["realm_tenants"]
                         .as_object_mut()
                         .unwrap()
                         .remove("test");
@@ -235,7 +235,7 @@ impl Fixture {
                 self.state.repo.flush().await.unwrap();
                 let data: Value =
                     serde_json::from_slice(&std::fs::read(&self.location).unwrap()).unwrap();
-                data["admin_elevations"].as_object().unwrap().len()
+                data["store"]["admin_elevations"].as_object().unwrap().len()
             }
         }
     }

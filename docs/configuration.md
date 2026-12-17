@@ -1856,10 +1856,17 @@ and absent risk or authentication-age evidence never satisfies a rule — not
 even under negation.
 
 A bundle is read strictly: an unknown key in the bundle, in a rule, in a
-condition, or in an expression is an error naming that key, and a malformed
-expression is an error naming the key and its expected shape. A typo cannot
-silently drop a rule's conditions and leave an allow rule matching every
-request.
+condition, or in an expression is an error naming that key, a malformed
+expression is an error naming the key and its expected shape, an unknown
+condition field or operator is an error naming it, and a condition whose
+operator or value does not fit the field's type is rejected naming the field
+and operator. Text fields support `equals`/`==`, `contains`/`has`,
+`in`/`member_of`, `like`/`matches`; numeric fields support `equals`/`==`,
+`in`/`member_of`, `lt`/`<`, `gt`/`>`, `gte`/`>=`, and `lte`/`<=`. The
+`in`/`member_of` value is a scalar or non-empty list of matching scalars, and
+`*` in `like`/`matches` matches any sequence of characters across every value
+of a multi-valued field. A typo cannot silently drop a rule's conditions or
+disable a forbid rule.
 
 ## Observability
 

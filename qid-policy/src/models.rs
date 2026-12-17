@@ -164,6 +164,64 @@ impl PepPolicyActions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldKind {
+    Text,
+    Number,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyField {
+    Groups,
+    Roles,
+    Entitlements,
+    Posture,
+    Acr,
+    AuthAgeSeconds,
+    RiskScore,
+    ResourceHost,
+    ResourceAction,
+    SubjectId,
+    DeviceId,
+    PepRegistration,
+}
+
+impl PolicyField {
+    fn parse(path: &str) -> Option<Self> {
+        match path.strip_prefix("context.").unwrap_or(path) {
+            "group" | "groups" => Some(Self::Groups),
+            "role" | "roles" => Some(Self::Roles),
+            "entitlement" | "entitlements" => Some(Self::Entitlements),
+            "posture" | "device.posture" => Some(Self::Posture),
+            "acr" | "auth.acr" => Some(Self::Acr),
+            "auth_age_seconds" | "auth.age_seconds" => Some(Self::AuthAgeSeconds),
+            "risk_score" | "risk.score" => Some(Self::RiskScore),
+            "resource.host" => Some(Self::ResourceHost),
+            "resource.action" => Some(Self::ResourceAction),
+            "subject_id" | "subject" | "principal" => Some(Self::SubjectId),
+            "device_id" | "device.id" => Some(Self::DeviceId),
+            "pep_registration" | "pep.registration" => Some(Self::PepRegistration),
+            _ => None,
+        }
+    }
+
+    fn kind(self) -> FieldKind {
+        match self {
+            Self::AuthAgeSeconds | Self::RiskScore => FieldKind::Number,
+            Self::Groups
+            | Self::Roles
+            | Self::Entitlements
+            | Self::Posture
+            | Self::Acr
+            | Self::ResourceHost
+            | Self::ResourceAction
+            | Self::SubjectId
+            | Self::DeviceId
+            | Self::PepRegistration => FieldKind::Text,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct PolicyContext {
     pub subject_id: Option<String>,
@@ -190,53 +248,57 @@ impl PolicyContext {
     /// unknown risk score is not zero risk, and a missing authentication age
     /// is not fresh authentication. Present-but-empty lists stay `Some`.
     pub fn resolve_field_path(&self, path: &str) -> Option<Vec<Value>> {
-        let normalized = path.strip_prefix("context.").unwrap_or(path);
-        match normalized {
-            "group" | "groups" => Some(
+        match PolicyField::parse(path)? {
+            PolicyField::Groups => Some(
                 self.groups
                     .iter()
                     .map(|s| Value::String(s.clone()))
                     .collect(),
             ),
-            "role" | "roles" => Some(
+            PolicyField::Roles => Some(
                 self.roles
                     .iter()
                     .map(|s| Value::String(s.clone()))
                     .collect(),
             ),
-            "posture" | "device.posture" => Some(
+            PolicyField::Entitlements => Some(
+                self.entitlements
+                    .iter()
+                    .map(|s| Value::String(s.clone()))
+                    .collect(),
+            ),
+            PolicyField::Posture => Some(
                 self.posture
                     .iter()
                     .map(|s| Value::String(s.clone()))
                     .collect(),
             ),
-            "acr" | "auth.acr" => self.acr.clone().map(|acr| vec![Value::String(acr)]),
-            "auth_age_seconds" | "auth.age_seconds" => self
+            PolicyField::Acr => self.acr.clone().map(|acr| vec![Value::String(acr)]),
+            PolicyField::AuthAgeSeconds => self
                 .auth_age_seconds
                 .map(|age| vec![Value::Number(age.into())]),
-            "risk_score" | "risk.score" => self
+            PolicyField::RiskScore => self
                 .risk_score
                 .map(|score| vec![Value::Number(score.into())]),
-            "resource.host" => self
+            PolicyField::ResourceHost => self
                 .resource_host
                 .clone()
                 .map(|host| vec![Value::String(host)]),
-            "resource.action" => self
+            PolicyField::ResourceAction => self
                 .resource_action
                 .clone()
                 .map(|action| vec![Value::String(action)]),
-            "subject_id" | "subject" | "principal" => self
+            PolicyField::SubjectId => self
                 .subject_id
                 .clone()
                 .map(|subject| vec![Value::String(subject)]),
-            "device_id" | "device.id" => self
+            PolicyField::DeviceId => self
                 .device_id
                 .clone()
                 .map(|device| vec![Value::String(device)]),
-            "pep_registration" | "pep.registration" => self
+            PolicyField::PepRegistration => self
                 .effective_pep_registration()
                 .map(|registration| vec![Value::String(registration.to_string())]),
-            _ => None,
         }
     }
 
@@ -265,16 +327,31 @@ impl PolicyContext {
 }
 
 fn glob_match(pattern: &str, value: &str) -> bool {
-    if pattern == "*" {
-        return true;
+    let mut parts = pattern.split('*');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !value.starts_with(first) {
+        return false;
     }
-    if let Some(suffix) = pattern.strip_prefix("*.") {
-        return value == suffix || value.ends_with(&format!(".{suffix}"));
+    let mut rest = &value[first.len()..];
+    let rest_parts: Vec<&str> = parts.collect();
+    if rest_parts.is_empty() {
+        return rest.is_empty();
     }
-    if let Some(prefix) = pattern.strip_suffix("/*") {
-        return value == prefix || value.starts_with(&format!("{prefix}/"));
+    for (index, part) in rest_parts.iter().enumerate() {
+        if index + 1 == rest_parts.len() {
+            return rest.ends_with(part);
+        }
+        if part.is_empty() {
+            continue;
+        }
+        let Some(position) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[position + part.len()..];
     }
-    pattern == value
+    true
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -393,12 +470,132 @@ pub enum RuleType {
     StepUp,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct Condition {
     pub field: String,
     pub op: String,
     pub value: Value,
+}
+
+/// Operators that `condition_matches` evaluates. Keep the two lists together:
+/// an operator accepted here but unknown to the evaluator would silently make
+/// a rule stop matching, which disables a typo'd forbid rule.
+const CONDITION_OPERATORS: &[&str] = &[
+    "equals",
+    "==",
+    "contains",
+    "has",
+    "in",
+    "member_of",
+    "like",
+    "matches",
+    "lt",
+    "<",
+    "gt",
+    ">",
+    "gte",
+    ">=",
+    "lte",
+    "<=",
+];
+
+fn validate_condition_operator(op: &str) -> Result<(), String> {
+    if CONDITION_OPERATORS.contains(&op) {
+        Ok(())
+    } else {
+        Err(format!("unknown policy condition operator `{op}`"))
+    }
+}
+
+fn operator_supports_kind(op: &str, kind: FieldKind) -> bool {
+    match kind {
+        FieldKind::Text => matches!(
+            op,
+            "equals" | "==" | "contains" | "has" | "in" | "member_of" | "like" | "matches"
+        ),
+        FieldKind::Number => matches!(
+            op,
+            "equals"
+                | "=="
+                | "in"
+                | "member_of"
+                | "lt"
+                | "<"
+                | "gt"
+                | ">"
+                | "gte"
+                | ">="
+                | "lte"
+                | "<="
+        ),
+    }
+}
+
+fn scalar_matches_kind(value: &Value, kind: FieldKind) -> bool {
+    match kind {
+        FieldKind::Text => value.is_string(),
+        FieldKind::Number => value.is_number(),
+    }
+}
+
+fn validate_condition(condition: &Condition) -> Result<(), String> {
+    validate_condition_operator(&condition.op)?;
+    let field = PolicyField::parse(&condition.field)
+        .ok_or_else(|| format!("unknown policy condition field `{}`", condition.field))?;
+    let kind = field.kind();
+    if !operator_supports_kind(&condition.op, kind) {
+        return Err(format!(
+            "policy condition field `{}` does not support operator `{}`",
+            condition.field, condition.op
+        ));
+    }
+    let shape_ok = match condition.op.as_str() {
+        "in" | "member_of" => match &condition.value {
+            Value::Array(items) => {
+                !items.is_empty() && items.iter().all(|item| scalar_matches_kind(item, kind))
+            }
+            value => scalar_matches_kind(value, kind),
+        },
+        _ => scalar_matches_kind(&condition.value, kind),
+    };
+    if shape_ok {
+        Ok(())
+    } else {
+        let expected = match (condition.op.as_str(), kind) {
+            ("in" | "member_of", FieldKind::Text) => "a string or non-empty list of strings",
+            ("in" | "member_of", FieldKind::Number) => "a number or non-empty list of numbers",
+            (_, FieldKind::Text) => "a string value",
+            (_, FieldKind::Number) => "a number value",
+        };
+        Err(format!(
+            "policy condition operator `{}` on field `{}` requires {expected}",
+            condition.op, condition.field
+        ))
+    }
+}
+
+impl<'de> Deserialize<'de> for Condition {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawCondition {
+            field: String,
+            op: String,
+            value: Value,
+        }
+
+        let raw = RawCondition::deserialize(deserializer)?;
+        let condition = Self {
+            field: raw.field,
+            op: raw.op,
+            value: raw.value,
+        };
+        validate_condition(&condition).map_err(serde::de::Error::custom)?;
+        Ok(condition)
+    }
 }
 
 /// A policy expression.
@@ -528,11 +725,15 @@ fn parse_expression(value: &Value) -> Result<Expression, String> {
         "action" => Ok(Expression::MatchAction {
             action: expression_string(object, "action")?,
         }),
-        "condition" => Ok(Expression::Condition(Condition {
-            field: expression_string(object, "field")?,
-            op: expression_string(object, "op")?,
-            value: expression_value(object, "value")?.clone(),
-        })),
+        "condition" => {
+            let condition = Condition {
+                field: expression_string(object, "field")?,
+                op: expression_string(object, "op")?,
+                value: expression_value(object, "value")?.clone(),
+            };
+            validate_condition(&condition)?;
+            Ok(Expression::Condition(condition))
+        }
         "rebac" => Ok(Expression::RebacCheck {
             namespace: expression_string(object, "namespace")?,
             object_id: expression_string(object, "object_id")?,
@@ -612,8 +813,14 @@ pub(crate) fn condition_matches(condition: &Condition, ctx: &PolicyContext) -> O
             Value::String(s) => value.iter().any(|v| v == &Value::String(s.clone())),
             _ => false,
         },
-        "like" | "matches" => match (value.first(), &condition.value) {
-            (Some(Value::String(s)), Value::String(pattern)) => glob_match(pattern, s),
+        // Wildcard operators apply to every value of a multi-valued field;
+        // inspecting only the first entry would let members later in the list
+        // bypass a forbid rule.
+        "like" | "matches" => match &condition.value {
+            Value::String(pattern) => value.iter().any(|v| match v {
+                Value::String(s) => glob_match(pattern, s),
+                _ => false,
+            }),
             _ => false,
         },
         "lt" | "<" => match (value.first(), &condition.value) {
@@ -640,7 +847,7 @@ pub(crate) fn condition_matches(condition: &Condition, ctx: &PolicyContext) -> O
             }
             _ => false,
         },
-        _ => false,
+        _ => return None,
     })
 }
 
@@ -873,7 +1080,7 @@ mod tests {
                     "conditions": [
                         {"field": "subject_id", "op": "equals", "value": "someone"},
                         {"field": "resource.action", "op": "like", "value": "read*"},
-                        {"field": "resource.action", "op": "lt", "value": 3}
+                        {"field": "risk.score", "op": "lt", "value": 3}
                     ]
                 }
             ]

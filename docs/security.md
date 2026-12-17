@@ -275,9 +275,10 @@ For policy bundles:
 - Use local files at daemon startup.
 - Keep bundle paths relative to the config file where possible.
 - Do not rely on remote policy bundle sources at startup; `qidd` rejects them.
-- Write only the documented keys. A bundle with an unknown key is rejected
-  by name, so a misspelled `conditions` key cannot leave an allow rule with
-  no conditions and therefore matching every request.
+- Write only the documented keys and matching field, operator, and value
+  shapes. A bundle with an unknown key, field, or operator, or a condition
+  whose value does not fit its field's type, is rejected by name so a typo
+  cannot leave an allow rule unconditional or silently disable a forbid rule.
 - Keep a synced subtree within the search ceiling, 1,000,000 entries unless
   the provider's `max_entries` says otherwise. A larger subtree fails the sync
   with the bound in the error rather than returning a partial result.

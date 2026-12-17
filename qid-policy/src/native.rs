@@ -233,7 +233,7 @@ fn rule_matches<'a>(
 
         if let Some(ref host_pattern) = rule.resource_host {
             match ctx.resource_host.as_deref() {
-                Some(resource_host) if host_matches(host_pattern, resource_host) => {}
+                Some(_) if ctx.host_matches(host_pattern) => {}
                 Some(_) => return RuleEvaluation::NoMatch,
                 None => indeterminate = true,
             }
@@ -261,17 +261,6 @@ fn rule_matches<'a>(
             RuleEvaluation::Match
         }
     })
-}
-
-fn host_matches(pattern: &str, host: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    if pattern.starts_with("*.") {
-        let suffix = &pattern[1..];
-        return host.ends_with(suffix);
-    }
-    pattern == host
 }
 
 #[cfg(test)]
@@ -485,6 +474,90 @@ mod tests {
             ..test_context()
         };
         assert_eq!(engine.decide(&with_role).await.decision, Decision::Allow);
+    }
+
+    #[tokio::test]
+    async fn entitlement_conditions_resolve_the_context_list() {
+        let mut allow_reader = make_allow_rule("allow-erp-reader");
+        allow_reader.conditions = vec![Condition {
+            field: "entitlements".to_string(),
+            op: "contains".to_string(),
+            value: Value::String("app:erp:read".to_string()),
+        }];
+        let mut forbid_admin = make_forbid_rule("forbid-admin-entitlement");
+        forbid_admin.conditions = vec![Condition {
+            field: "entitlement".to_string(),
+            op: "equals".to_string(),
+            value: Value::String("app:admin".to_string()),
+        }];
+        let mut engine = NativePolicyEngine::new();
+        engine.load(
+            PolicyBundle {
+                version: "1".to_string(),
+                rules: vec![allow_reader, forbid_admin],
+                default_decision: Decision::Deny,
+            },
+            "test".to_string(),
+        );
+
+        let reader = PolicyContext {
+            entitlements: vec!["app:erp:read".to_string()],
+            ..test_context()
+        };
+        let details = engine.decide(&reader).await;
+        assert_eq!(details.decision, Decision::Allow);
+        assert_eq!(details.policy_id, "allow-erp-reader");
+
+        let admin = PolicyContext {
+            entitlements: vec!["app:erp:read".to_string(), "app:admin".to_string()],
+            ..test_context()
+        };
+        let details = engine.decide(&admin).await;
+        assert_eq!(details.decision, Decision::Deny);
+        assert_eq!(details.policy_id, "forbid-admin-entitlement");
+
+        let unentitled = PolicyContext {
+            entitlements: vec!["app:erp:write".to_string()],
+            ..test_context()
+        };
+        let details = engine.decide(&unentitled).await;
+        assert_eq!(details.decision, Decision::Deny);
+        assert_eq!(details.policy_id, "test");
+    }
+
+    #[tokio::test]
+    async fn like_conditions_match_every_resolved_value() {
+        let mut forbid_admin = make_forbid_rule("forbid-admin-group");
+        forbid_admin.conditions = vec![Condition {
+            field: "groups".to_string(),
+            op: "like".to_string(),
+            value: Value::String("admin*".to_string()),
+        }];
+        let mut engine = NativePolicyEngine::new();
+        engine.load(
+            PolicyBundle {
+                version: "1".to_string(),
+                rules: vec![make_allow_rule("allow-all"), forbid_admin],
+                default_decision: Decision::Deny,
+            },
+            "test".to_string(),
+        );
+
+        // The matching group is not first in the list; the forbid rule must
+        // still apply to the whole multi-valued field.
+        let later_admin = PolicyContext {
+            groups: vec!["staff".to_string(), "admin-root".to_string()],
+            ..test_context()
+        };
+        let details = engine.decide(&later_admin).await;
+        assert_eq!(details.decision, Decision::Deny);
+        assert_eq!(details.policy_id, "forbid-admin-group");
+
+        let ordinary = PolicyContext {
+            groups: vec!["staff".to_string(), "viewer".to_string()],
+            ..test_context()
+        };
+        assert_eq!(engine.decide(&ordinary).await.decision, Decision::Allow);
     }
 
     #[tokio::test]
@@ -920,6 +993,7 @@ mod tests {
     async fn test_field_path_resolves_dotted_context_path() {
         let ctx = PolicyContext {
             groups: vec!["finance".to_string()],
+            entitlements: vec!["app:erp:read".to_string()],
             posture: vec!["managed".to_string()],
             acr: Some("phishing-resistant".to_string()),
             risk_score: Some(30),
@@ -934,6 +1008,10 @@ mod tests {
         assert_eq!(
             ctx.resolve_field_path("device.posture"),
             Some(vec![Value::String("managed".to_string())])
+        );
+        assert_eq!(
+            ctx.resolve_field_path("entitlements"),
+            Some(vec![Value::String("app:erp:read".to_string())])
         );
         assert_eq!(
             ctx.resolve_field_path("auth.acr"),
@@ -1497,6 +1575,13 @@ mod tests {
         missing_host_step_up.rule_type = RuleType::StepUp;
         missing_host_step_up.resource_host = Some("*".to_string());
 
+        let mut unknown_operator = make_forbid_rule("forbid-unknown-operator");
+        unknown_operator.conditions = vec![Condition {
+            field: "acr".to_string(),
+            op: "eqauls".to_string(),
+            value: Value::String("high".to_string()),
+        }];
+
         let cases = vec![
             (
                 "unknown risk condition",
@@ -1548,6 +1633,16 @@ mod tests {
                 },
                 Decision::Deny,
                 "step-up-any-host",
+            ),
+            (
+                "unknown condition operator",
+                unknown_operator,
+                PolicyContext {
+                    acr: Some("high".to_string()),
+                    ..test_context()
+                },
+                Decision::Deny,
+                "forbid-unknown-operator",
             ),
         ];
 

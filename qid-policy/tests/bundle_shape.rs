@@ -114,6 +114,86 @@ fn a_rule_with_an_unknown_condition_key_is_rejected() {
 }
 
 #[test]
+fn unknown_condition_operators_are_rejected_by_name() {
+    let top_level = serde_json::json!({
+        "version": "1",
+        "default_decision": "deny",
+        "rules": [{
+            "name": "forbid-high",
+            "type": "forbid",
+            "action": "read",
+            "conditions": [{"field": "acr", "op": "eqauls", "value": "high"}]
+        }]
+    });
+    let expression = bundle_with_expression(serde_json::json!({
+        "and": [{"field": "acr", "op": "eqauls", "value": "high"}]
+    }));
+
+    for bundle in [top_level, expression] {
+        let error = parse(bundle).expect_err("an unknown condition operator is rejected");
+        assert!(
+            error.contains("unknown policy condition operator `eqauls`"),
+            "the error must name the unknown operator: {error}"
+        );
+    }
+}
+
+#[test]
+fn invalid_condition_fields_operators_and_values_are_rejected_by_name() {
+    let cases = [
+        (
+            serde_json::json!({"field": "risk_scor", "op": "gt", "value": 80}),
+            "unknown policy condition field `risk_scor`",
+        ),
+        (
+            serde_json::json!({"field": "risk_score", "op": "like", "value": "8*"}),
+            "field `risk_score` does not support operator `like`",
+        ),
+        (
+            serde_json::json!({"field": "risk_score", "op": "gt", "value": "80"}),
+            "operator `gt` on field `risk_score` requires a number value",
+        ),
+        (
+            serde_json::json!({"field": "groups", "op": "in", "value": []}),
+            "operator `in` on field `groups` requires a string or non-empty list of strings",
+        ),
+        (
+            serde_json::json!({"field": "acr", "op": "equals", "value": 3}),
+            "operator `equals` on field `acr` requires a string value",
+        ),
+    ];
+
+    for (condition, expected) in cases {
+        let bundle = serde_json::json!({
+            "version": "1",
+            "default_decision": "deny",
+            "rules": [{
+                "name": "rule-under-test",
+                "type": "forbid",
+                "action": "read",
+                "conditions": [condition]
+            }]
+        });
+        let error = parse(bundle).expect_err("an invalid condition is rejected");
+        assert!(
+            error.contains(expected),
+            "the error must name the condition problem: {error}"
+        );
+    }
+
+    let expression_error = parse(bundle_with_expression(serde_json::json!({
+        "field": "risk_score",
+        "op": "like",
+        "value": "8*"
+    })))
+    .expect_err("an invalid condition expression is rejected");
+    assert!(
+        expression_error.contains("field `risk_score` does not support operator `like`"),
+        "expression conditions use the same validation: {expression_error}"
+    );
+}
+
+#[test]
 fn the_supported_expression_shapes_still_load() {
     let bundle = parse(bundle_with_expression(serde_json::json!({
         "not": {"field": "acr", "op": "equals", "value": "high"}

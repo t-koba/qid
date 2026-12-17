@@ -610,14 +610,14 @@ fn file_magic_link_interval_mode_persists_and_rolls_back_errors() {
         let disk: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(
-            disk["ciam_verification_challenges"]["challenge"]["attempt_count"],
+            disk["store"]["ciam_verification_challenges"]["challenge"]["attempt_count"],
             1
         );
         assert!(redeem(&repo, &c, &c.code_hash, 150, 3).await.is_some());
         let disk: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(
-            disk["ciam_verification_challenges"]["challenge"]["consumed_at_epoch_seconds"],
+            disk["store"]["ciam_verification_challenges"]["challenge"]["consumed_at_epoch_seconds"],
             150
         );
     });

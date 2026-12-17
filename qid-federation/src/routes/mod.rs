@@ -700,7 +700,9 @@ mod login_tests {
 
         let mut stored: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        let links = stored["ciam_identity_links"].as_object_mut().unwrap();
+        let links = stored["store"]["ciam_identity_links"]
+            .as_object_mut()
+            .unwrap();
         let mut second_link = links.get("link-one").unwrap().clone();
         second_link["id"] = serde_json::Value::String("link-two".to_string());
         second_link["user_id"] = serde_json::Value::String("user-two".to_string());

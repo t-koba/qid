@@ -1192,7 +1192,8 @@ mod tests {
         let raw = std::fs::read_to_string(&path).unwrap();
         let mut store: serde_json::Value = serde_json::from_str(&raw).unwrap();
         let grants = store
-            .get_mut(map)
+            .get_mut("store")
+            .and_then(|document| document.get_mut(map))
             .and_then(|value| value.as_object_mut())
             .unwrap_or_else(|| panic!("file store must persist {map}"));
         let grant = grants

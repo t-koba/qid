@@ -85,6 +85,7 @@ fn pep_capability(effect: &str) -> PepCapabilityConfig {
 async fn storage_saas_audit_reports_broken_oidc_client_reference() {
     let dir = temp_config_dir("storage-saas-broken-oidc");
     std::fs::create_dir_all(&dir).expect("temp dir");
+    let legacy_store_path = dir.join("qid-store-legacy.json");
     let store_path = dir.join("qid-store.json");
     let store = serde_json::json!({
         "realm_issuers": {
@@ -143,7 +144,9 @@ async fn storage_saas_audit_reports_broken_oidc_client_reference() {
         "audit_events": [],
         "audit_retention_configs": {}
     });
-    std::fs::write(&store_path, store.to_string()).expect("store file");
+    std::fs::write(&legacy_store_path, store.to_string()).expect("legacy store file");
+    qid_storage::migrate_legacy_file_store(&legacy_store_path, &store_path)
+        .expect("legacy store migration");
     let repo = qid_storage::FileRepository::new(store_path.to_str().expect("utf-8 store path"))
         .await
         .expect("file repository");

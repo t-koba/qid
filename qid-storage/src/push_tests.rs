@@ -1038,8 +1038,8 @@ fn file_push_immediate_durability_and_failure_rollback_in_interval_mode() {
         std::fs::remove_dir(&tmp).unwrap();
         let disk: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert!(disk["push"].get("registrations").is_none());
-        assert_enrolled_payload(&disk["push"]["authenticators"]["rollback"]);
+        assert!(disk["store"]["push"].get("registrations").is_none());
+        assert_enrolled_payload(&disk["store"]["push"]["authenticators"]["rollback"]);
         prepare_durable(&repo).await;
     });
     drop(runtime); // release the interval worker/file lock, including on Windows
@@ -1154,11 +1154,12 @@ async fn malformed_file_push_records_fail_closed() {
 
     let mut store: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    store["push"]["authenticators"]["device"]["record"]["id"] = serde_json::json!("mismatched-id");
-    store["push"]["logins"]["login"]["decision"] = serde_json::json!("approve");
-    store["push"]["logins"]["login"]["decided_at"] = serde_json::json!(130);
-    store["push"]["logins"]["login"]["attempt_count"] = serde_json::json!(0);
-    store["push"]["authenticators"]["pending-corrupt"]["record"]["attempt_count"] =
+    store["store"]["push"]["authenticators"]["device"]["record"]["id"] =
+        serde_json::json!("mismatched-id");
+    store["store"]["push"]["logins"]["login"]["decision"] = serde_json::json!("approve");
+    store["store"]["push"]["logins"]["login"]["decided_at"] = serde_json::json!(130);
+    store["store"]["push"]["logins"]["login"]["attempt_count"] = serde_json::json!(0);
+    store["store"]["push"]["authenticators"]["pending-corrupt"]["record"]["attempt_count"] =
         serde_json::json!(3);
     std::fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
 

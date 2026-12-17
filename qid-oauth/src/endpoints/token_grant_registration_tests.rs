@@ -162,7 +162,8 @@ async fn document_code_without_registration_is_refused_for_original_client() {
     let raw = std::fs::read_to_string(&path).unwrap();
     let mut store: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let codes = store
-        .get_mut("authorization_codes")
+        .get_mut("store")
+        .and_then(|document| document.get_mut("authorization_codes"))
         .and_then(|value| value.as_object_mut())
         .expect("file store must persist authorization codes");
     let stored = codes

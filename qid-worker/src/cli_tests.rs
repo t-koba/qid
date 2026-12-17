@@ -82,11 +82,21 @@ async fn push_cleanup_command_is_bounded_and_independent_of_audit() {
     // Seed an already expired counter without waiting for a live token to expire.
     let mut stored: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
-    stored["realm_issuers"]["r"] = serde_json::json!("https://r.example.org");
-    stored["users"]["u"] = serde_json::json!({"id":"u", "realm_id":"r", "email_verified":false});
-    stored["ciam_attestations"]["u"] = serde_json::json!({"user_id":"u", "realm_id":"r", "trust_framework":"test", "verified_at_epoch_seconds":1, "expires_at_epoch_seconds":2, "claims":{}});
-    stored["aauth_agent_enrollments"]["1:22:23:rhttps://ps.example.comaauth:alice@example.com"] = serde_json::json!({"realm_id":"r", "person_server_issuer":"https://ps.example.com", "agent_id":"aauth:alice@example.com", "user_id":"u", "public_key_jwk":{"kty":"OKP","crv":"Ed25519","x":"abc"}, "created_at_epoch_seconds":1, "expires_at_epoch_seconds":2, "revoked_at_epoch_seconds":null});
-    stored["dcr_iat_uses"] = serde_json::json!({"1": {"fixture-fingerprint": 1}});
+    stored["store"]["realm_issuers"]["r"] = serde_json::json!("https://r.example.org");
+    stored["store"]["users"]["u"] = serde_json::json!({
+        "id": "u",
+        "realm_id": "r",
+        "email": null,
+        "email_verified": false,
+        "display_name": null,
+        "failed_login_attempts": 0,
+        "locked_until": null,
+        "org": null
+    });
+    stored["store"]["ciam_attestations"]["u"] = serde_json::json!({"user_id":"u", "realm_id":"r", "trust_framework":"test", "verified_at_epoch_seconds":1, "expires_at_epoch_seconds":2, "claims":{}});
+    stored["store"]["aauth_agent_enrollments"]["1:22:23:rhttps://ps.example.comaauth:alice@example.com"] = serde_json::json!({"realm_id":"r", "person_server_issuer":"https://ps.example.com", "agent_id":"aauth:alice@example.com", "user_id":"u", "public_key_jwk":{"kty":"OKP","crv":"Ed25519","x":"abc"}, "created_at_epoch_seconds":1, "expires_at_epoch_seconds":2, "revoked_at_epoch_seconds":null});
+    stored["store"]["dcr_iat_uses"] =
+        serde_json::json!({"fixture-fingerprint": {"expires_at": 1, "registrations": 1}});
     std::fs::write(&store, serde_json::to_vec(&stored).unwrap()).unwrap();
     // Seed AAuth person-token consent state through the repository API so key
     // shapes stay canonical: one expired pending interaction approved into an
@@ -975,9 +985,8 @@ async fn scim_outbound_cli_defaults_to_dry_run_and_keeps_credentials_out_of_repo
 
 #[tokio::test]
 async fn directory_sync_dry_run_open_leaves_store_bytes_untouched() {
-    // Entry-point regression: a normal open would rewrite this fixture
-    // (attributable stage reclaim + persisted DCR migration), but the
-    // dry-run path must never invoke that mutating open.
+    // Entry-point regression: a normal open reclaims the attributable stage
+    // artifact, but the dry-run path must never invoke that mutating open.
     let dir = temp_dir("directory-sync-dry-run-read-only");
     std::fs::create_dir_all(&dir).expect("temp dir");
     let config_path = dir.join("qid.yaml");
@@ -1022,7 +1031,7 @@ realms:
     .expect("config file");
 
     // Materialize an empty store so the writer's owner marker exists, then
-    // pollute it with legacy state a maintaining open would persist.
+    // seed a current DCR usage row before planting an attributable stage artifact.
     {
         let seeded = AnyRepository::connect(store.to_str().expect("store path"))
             .await
@@ -1031,10 +1040,10 @@ realms:
     }
     let mut stored: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&store).expect("store bytes")).expect("store JSON");
-    stored["dcr_iat_uses"] =
-        serde_json::json!({"1000": {"fp-legacy": 1}, "2000": {"fp-legacy": 2, "fp-other": 1}});
+    stored["store"]["dcr_iat_uses"] =
+        serde_json::json!({"fixture-fingerprint": {"expires_at": 1000, "registrations": 1}});
     std::fs::write(&store, serde_json::to_vec(&stored).expect("store JSON"))
-        .expect("pollute store");
+        .expect("write store fixture");
     let stage_dir = PathBuf::from(format!("{}.stage", store.display()));
     std::fs::create_dir_all(&stage_dir).expect("stage dir");
     assert!(
@@ -1112,10 +1121,10 @@ realms:
         !stage_file.exists(),
         "maintaining open must reclaim the attributable stage artifact"
     );
-    assert_ne!(
+    assert_eq!(
         std::fs::read(&store).expect("store bytes after maintaining open"),
         before_store,
-        "maintaining open must persist DCR migration"
+        "maintaining open must not rewrite a current-format store"
     );
     std::fs::remove_dir_all(&dir).ok();
 }

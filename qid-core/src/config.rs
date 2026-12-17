@@ -960,6 +960,14 @@ impl RealmConfig {
     }
 
     fn validate(&self) -> QidResult<()> {
+        if self.protocols.oidc.logout.max_pending_deliveries == 0 {
+            return Err(QidError::Config {
+                message: format!(
+                    "realm {} protocols.oidc.logout.max_pending_deliveries must be positive",
+                    self.id
+                ),
+            });
+        }
         self.client_callback_destinations.validate(&self.id)?;
         self.protocols.workload.validate(&self.id)?;
         self.protocols.aauth.validate(&self.id)?;

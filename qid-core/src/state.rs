@@ -96,8 +96,7 @@ pub struct SharedState<Repository> {
     /// Separate process-local slots for outbound callbacks; saturation cannot
     /// suppress interactive notification delivery.
     pub callback_delivery_slots: Arc<tokio::sync::Semaphore>,
-    /// Bounds admitted OIDC logout fanouts waiting for or sending callbacks.
-    pub callback_admission_slots: Arc<tokio::sync::Semaphore>,
+    /// Bounds concurrent outbound HTTP callbacks across callback publishers.
     /// Optional configured notification transport. Absent by default.
     pub notification_transport:
         Option<std::sync::Arc<dyn crate::notification::NotificationTransport>>,
@@ -174,7 +173,6 @@ impl<Repository> SharedState<Repository> {
             delivery_capacity_per_pool: delivery_limit,
             notification_delivery_slots: Arc::new(tokio::sync::Semaphore::new(delivery_limit)),
             callback_delivery_slots: Arc::new(tokio::sync::Semaphore::new(delivery_limit)),
-            callback_admission_slots: Arc::new(tokio::sync::Semaphore::new(delivery_limit)),
             jwks,
             paths,
         })

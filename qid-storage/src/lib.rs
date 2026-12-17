@@ -40,11 +40,11 @@ pub mod prelude {
     pub use crate::{
         AdminRepository, AuditRepository, CiamRepository, ClientRepository, CredentialRepository,
         DeviceRepository, FedCmRepository, FileFlushMode, IgaRepository,
-        OidcContinuationRepository, PolicyRepository, PushRepository, RealmRepository,
-        RebacRepository, Repository, SaasRepository, SamlRepository, ScimRepository,
-        ServiceAccountRepository, SessionRepository, SiemDeliveryRecord, SiemDeliveryRepository,
-        SiemDeliveryStatus, SsfRepository, TokenRepository, UserRepository, VcRepository,
-        WorkloadRepository,
+        OidcContinuationRepository, OidcLogoutDeliveryRecord, OidcLogoutDeliveryRepository,
+        PolicyRepository, PushRepository, RealmRepository, RebacRepository, Repository,
+        SaasRepository, SamlRepository, ScimRepository, ServiceAccountRepository,
+        SessionRepository, SiemDeliveryRecord, SiemDeliveryRepository, SiemDeliveryStatus,
+        SsfRepository, TokenRepository, UserRepository, VcRepository, WorkloadRepository,
     };
 }
 
@@ -516,6 +516,14 @@ delegate!(SiemDeliveryRepository {
     get_siem_delivery(&self, id: &str) -> QidResult<Option<crate::traits::SiemDeliveryRecord>>;
     list_siem_deliveries(&self, realm_id: Option<&str>, status: Option<crate::traits::SiemDeliveryStatus>, limit: usize) -> QidResult<Vec<crate::traits::SiemDeliveryRecord>>;
     mark_siem_delivery_status(&self, id: &str, status: crate::traits::SiemDeliveryStatus, attempts: u32, next_retry_at: Option<u64>, last_error: Option<&str>, updated_at: u64) -> QidResult<()>;
+});
+
+delegate!(OidcLogoutDeliveryRepository {
+    revoke_session_and_enqueue_oidc_logout_deliveries(&self, session_id: &str, realm_id: &str, deliveries: &[crate::traits::OidcLogoutDeliveryRecord], max_pending_deliveries: usize) -> QidResult<Option<qid_core::models::Session>>;
+    claim_oidc_logout_deliveries(&self, now: u64, lease_until: u64, limit: usize) -> QidResult<Vec<crate::traits::OidcLogoutDeliveryRecord>>;
+    retry_oidc_logout_delivery(&self, id: &str, lease_token: &str, available_at: u64) -> QidResult<bool>;
+    delete_oidc_logout_delivery(&self, id: &str, lease_token: &str) -> QidResult<bool>;
+    cleanup_expired_oidc_logout_deliveries(&self, now: u64, limit: usize) -> QidResult<u64>;
 });
 
 delegate!(RebacRepository {

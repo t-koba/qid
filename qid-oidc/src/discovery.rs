@@ -24,192 +24,6 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-const BACKCHANNEL_LOGOUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-fn build_logout_token<R: Repository>(
-    state: &SharedState<R>,
-    issuer: &str,
-    subject: Option<&str>,
-    sid: Option<&str>,
-    client_id: &str,
-) -> Option<String> {
-    let now = util::now_seconds() as usize;
-
-    let claims = JwtClaims {
-        iss: Some(issuer.to_string()),
-        sub: subject.map(str::to_owned),
-        aud: Some(Audience::single(client_id.to_string())),
-        exp: Some(now + 300), // 5 minutes
-        nbf: Some(now),
-        iat: Some(now),
-        jti: Some(ulid::Ulid::new().to_string()),
-        extra: {
-            let mut extra = HashMap::new();
-            extra.insert(
-                "events".to_string(),
-                json!({
-                    "http://schemas.openid.net/event/backchannel-logout": {}
-                }),
-            );
-            if let Some(sid) = sid {
-                extra.insert("sid".to_string(), json!(sid));
-            }
-            extra
-        },
-    };
-
-    state.signer.sign(&claims).ok()
-}
-
-struct BackchannelLogoutDelivery {
-    client_id: String,
-    uri: String,
-    token: String,
-    policy: qid_core::config::DestinationPolicyConfig,
-}
-
-async fn send_backchannel_logout(
-    client: &reqwest::Client,
-    logout_uri: &str,
-    logout_token: &str,
-    policy: &qid_core::config::DestinationPolicyConfig,
-) -> Result<(), String> {
-    let destination = policy
-        .authorize(logout_uri)
-        .map_err(|reason| reason.to_string())?;
-    let response = client
-        .post(destination)
-        .form(&[("logout_token", logout_token)])
-        .send()
-        .await
-        .map_err(|_| "transport_failed".to_string())?;
-    if !response.status().is_success() {
-        return Err("endpoint_status_failed".to_string());
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CallbackAdmissionError {
-    AdmissionCapacityFull,
-    WaitExpired,
-    Closed,
-}
-
-impl CallbackAdmissionError {
-    fn reason(self) -> &'static str {
-        match self {
-            Self::AdmissionCapacityFull => "delivery_admission_full",
-            Self::WaitExpired => "delivery_admission_timeout",
-            Self::Closed => "delivery_budget_closed",
-        }
-    }
-}
-
-fn try_admit_callback_fanout(
-    admission_slots: Arc<tokio::sync::Semaphore>,
-) -> Result<tokio::sync::OwnedSemaphorePermit, CallbackAdmissionError> {
-    match admission_slots.try_acquire_owned() {
-        Ok(permit) => Ok(permit),
-        Err(tokio::sync::TryAcquireError::NoPermits) => {
-            Err(CallbackAdmissionError::AdmissionCapacityFull)
-        }
-        Err(tokio::sync::TryAcquireError::Closed) => Err(CallbackAdmissionError::Closed),
-    }
-}
-
-async fn acquire_callback_slot(
-    slots: Arc<tokio::sync::Semaphore>,
-    timeout: std::time::Duration,
-) -> Result<tokio::sync::OwnedSemaphorePermit, CallbackAdmissionError> {
-    match slots.clone().try_acquire_owned() {
-        Ok(permit) => Ok(permit),
-        Err(tokio::sync::TryAcquireError::Closed) => Err(CallbackAdmissionError::Closed),
-        Err(tokio::sync::TryAcquireError::NoPermits) => {
-            match tokio::time::timeout(timeout, slots.acquire_owned()).await {
-                Ok(Ok(permit)) => Ok(permit),
-                Ok(Err(_)) => Err(CallbackAdmissionError::Closed),
-                Err(_) => Err(CallbackAdmissionError::WaitExpired),
-            }
-        }
-    }
-}
-
-async fn send_backchannel_logout_batch(
-    realm_id: &str,
-    client: reqwest::Client,
-    slots: Arc<tokio::sync::Semaphore>,
-    concurrency: usize,
-    deliveries: Vec<BackchannelLogoutDelivery>,
-    first_slot: tokio::sync::OwnedSemaphorePermit,
-) {
-    let mut deliveries = deliveries.into_iter();
-    let mut first_slot = Some(first_slot);
-    let mut tasks = tokio::task::JoinSet::new();
-    let mut slots_closed = false;
-
-    loop {
-        while !slots_closed && tasks.len() < concurrency {
-            let Some(delivery) = deliveries.next() else {
-                break;
-            };
-            let slot = match first_slot.take() {
-                Some(slot) => slot,
-                None => match slots.clone().acquire_owned().await {
-                    Ok(slot) => slot,
-                    Err(error) => {
-                        tracing::warn!(
-                            realm_id = %realm_id,
-                            client_id = %delivery.client_id,
-                            purpose = "backchannel_logout",
-                            reason = "delivery_budget_closed",
-                            error = %error,
-                            "callback delivery failed"
-                        );
-                        slots_closed = true;
-                        break;
-                    }
-                },
-            };
-            let client = client.clone();
-            let task_realm_id = realm_id.to_owned();
-            tasks.spawn(async move {
-                let _slot = slot;
-                let client_id = delivery.client_id;
-                let result = send_backchannel_logout(
-                    &client,
-                    &delivery.uri,
-                    &delivery.token,
-                    &delivery.policy,
-                )
-                .await;
-                (task_realm_id, client_id, result)
-            });
-        }
-
-        let Some(result) = tasks.join_next().await else {
-            break;
-        };
-        match result {
-            Ok((task_realm_id, client_id, Err(reason))) => tracing::warn!(
-                realm_id = %task_realm_id,
-                client_id = %client_id,
-                purpose = "backchannel_logout",
-                reason = %reason,
-                "callback delivery failed"
-            ),
-            Ok((_task_realm_id, _client_id, Ok(()))) => {}
-            Err(error) => tracing::warn!(
-                realm_id = %realm_id,
-                purpose = "backchannel_logout",
-                reason = "callback_task_failed",
-                error = %error,
-                "callback delivery failed"
-            ),
-        }
-    }
-}
-
 /// Build OIDC discovery routes with shared state and configurable paths.
 ///
 /// The routes carry a password admission limiter of their own, so a test
@@ -1429,7 +1243,10 @@ async fn logout<R: Repository>(
     .await
 }
 
-async fn logout_with_sessions<R: Repository, S: SessionRepository>(
+async fn logout_with_sessions<
+    R: Repository,
+    S: SessionRepository + OidcLogoutDeliveryRepository,
+>(
     state: &SharedState<R>,
     sessions: &S,
     original_uri: axum::http::Uri,
@@ -1568,9 +1385,6 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
     };
     let foreign_session = session.as_ref().is_some_and(|s| s.realm_id != realm_id);
     let mut session = session.filter(|s| s.realm_id == realm_id);
-    if foreign_session {
-        session_id = None;
-    }
 
     // Bind the prompt and its answer to the same live session, not a stale cookie.
     if form.id_token_hint.is_none()
@@ -1598,29 +1412,36 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
         }
     }
 
-    let user_id = session.as_ref().map(|session| session.user_id.clone());
-
-    // Get all clients with logout URIs for OP-initiated logout
-    let mut clients_with_logout_uris = Vec::new();
-    for realm in &state.config.realms {
-        if logout_realm_id
-            .as_deref()
-            .is_some_and(|realm_id| realm.id != realm_id)
-        {
-            continue;
+    // Discover callback recipients before revocation: if durable callback
+    // intents cannot be determined, leave the session live so logout can be retried.
+    let logout_config = state
+        .config
+        .realms
+        .iter()
+        .find(|realm| realm.id == realm_id);
+    let backchannel_enabled =
+        logout_config.is_some_and(|realm| realm.protocols.oidc.logout.backchannel);
+    let max_pending_deliveries = logout_config
+        .map(|realm| realm.protocols.oidc.logout.max_pending_deliveries)
+        .unwrap_or_default();
+    let needs_durable_recipients = session.is_some() && backchannel_enabled;
+    let clients_with_logout_uris = match state
+        .repo
+        .list_clients(&RealmId::from(realm_id.to_owned()))
+        .await
+    {
+        Ok(clients) => clients
+            .into_iter()
+            .filter(|client| {
+                client.backchannel_logout_uri.is_some() || client.frontchannel_logout_uri.is_some()
+            })
+            .collect::<Vec<_>>(),
+        Err(error) if needs_durable_recipients => return qid_http::error_response(error),
+        Err(error) => {
+            tracing::warn!(realm_id = %realm_id, error = %error, "logout callback registrations could not be listed");
+            Vec::new()
         }
-        clients_with_logout_uris.extend(
-            state
-                .repo
-                .list_clients(&RealmId::from(realm.id.clone()))
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|c| {
-                    c.backchannel_logout_uri.is_some() || c.frontchannel_logout_uri.is_some()
-                }),
-        );
-    }
+    };
 
     let (mut redirect_uri, redirect_error) = match validate_post_logout_redirect_uri(
         state,
@@ -1643,16 +1464,16 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
         uri.push_str(&urlencoding::encode(value));
     }
 
-    // Local logout is authoritative; outbound callback saturation may lose a
-    // best-effort notification but must not prevent session revocation.
-    let sid = session_id.as_deref();
+    // Local logout and callback-intent admission share one repository commit.
+    let sid = (!foreign_session)
+        .then_some(session_id.as_deref())
+        .flatten();
     let mut iframes = String::new();
     if let Some(issuer) = logout_issuer.as_deref() {
         for client in &clients_with_logout_uris {
             if let Some(uri) = &client.frontchannel_logout_uri {
-                // `sid` is an unvalidated request cookie: URL-encode the query
-                // components and HTML-escape the full `src` so a crafted value
-                // cannot break out of the attribute.
+                // URL-encode request-derived query components and HTML-escape
+                // the full attribute before returning it to the browser.
                 let iframe_src = match sid {
                     Some(sid) => format!(
                         "{}?iss={}&sid={}",
@@ -1670,133 +1491,84 @@ async fn logout_with_sessions<R: Repository, S: SessionRepository>(
         }
     }
 
-    let mut callback_fanout = None;
-    if let Some(ref user_id) = user_id
-        && let Some(issuer) = logout_issuer.as_deref()
-    {
-        let mut eligible = Vec::new();
-        for client in &clients_with_logout_uris {
-            let Some(uri) = &client.backchannel_logout_uri else {
-                continue;
-            };
-            let policy = state
-                .config
-                .realms
-                .iter()
-                .find(|realm| realm.id == client.realm_id && realm.id == realm_id)
-                .map(|realm| {
-                    realm
-                        .client_callback_destinations
-                        .backchannel_logout
-                        .clone()
-                });
-            let Some(policy) = policy else {
-                tracing::warn!(realm_id = %realm_id, client_id = %client.client_id,
-                    purpose = "backchannel_logout", reason = "realm_mismatch",
-                    "callback delivery skipped");
-                continue;
-            };
-            if let Err(reason) = policy.authorize(uri) {
-                tracing::warn!(
-                    realm_id = %realm_id,
-                    client_id = %client.client_id,
-                    purpose = "backchannel_logout",
-                    reason = %reason,
-                    "callback delivery skipped"
-                );
-                continue;
-            }
-            eligible.push((client.client_id.clone(), uri.clone(), policy));
-        }
-
-        if !eligible.is_empty() {
+    if let Some(session) = &session {
+        let mut deliveries = Vec::new();
+        if backchannel_enabled && let Some(issuer) = logout_issuer.as_deref() {
             let subject = state
                 .repo
-                .get_user_by_id(user_id)
+                .get_user_by_id(&session.user_id)
                 .await
                 .ok()
                 .flatten()
                 .map(|user| user.id);
-            let deliveries: Vec<_> = eligible
-                .into_iter()
-                .filter_map(|(client_id, uri, policy)| {
-                    let token =
-                        build_logout_token(state, issuer, subject.as_deref(), sid, &client_id)?;
-                    Some(BackchannelLogoutDelivery {
-                        client_id,
-                        uri,
-                        token,
-                        policy,
-                    })
-                })
-                .collect();
-            if !deliveries.is_empty() {
-                let client = reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(BACKCHANNEL_LOGOUT_TIMEOUT)
-                    .build();
-                match client {
-                    Ok(client) => callback_fanout = Some((client, deliveries)),
-                    Err(_) => {
-                        for delivery in deliveries {
-                            tracing::warn!(realm_id = %realm_id, client_id = %delivery.client_id,
-                                purpose = "backchannel_logout", reason = "client_build_failed",
-                                "callback delivery failed");
-                        }
-                    }
+            let issued_at = util::now_seconds();
+            let expires_at = issued_at.saturating_add(300);
+            for client in &clients_with_logout_uris {
+                let Some(uri) = &client.backchannel_logout_uri else {
+                    continue;
+                };
+                let policy = state
+                    .config
+                    .realms
+                    .iter()
+                    .find(|realm| realm.id == client.realm_id && realm.id == realm_id)
+                    .map(|realm| &realm.client_callback_destinations.backchannel_logout);
+                let Some(policy) = policy else {
+                    tracing::warn!(realm_id = %realm_id, client_id = %client.client_id,
+                        purpose = "backchannel_logout", reason = "realm_mismatch",
+                        "callback delivery skipped");
+                    continue;
+                };
+                if let Err(reason) = policy.authorize(uri) {
+                    tracing::warn!(
+                        realm_id = %realm_id,
+                        client_id = %client.client_id,
+                        purpose = "backchannel_logout",
+                        reason = %reason,
+                        "callback delivery skipped"
+                    );
+                    continue;
                 }
-            }
-        }
-    }
-
-    if let Some(session) = &session {
-        match sessions.revoke_session(&session.id, Some(realm_id)).await {
-            Ok(true) => state.session_cache_delete(&session.id),
-            Ok(false) if confirmation.is_some() => {
-                return qid_http::error_response(bad_request("invalid logout confirmation"));
-            }
-            Ok(false) => {}
-            Err(error) => return qid_http::error_response(error),
-        }
-    }
-
-    if let Some((client, deliveries)) = callback_fanout {
-        match try_admit_callback_fanout(state.callback_admission_slots.clone()) {
-            Ok(admission) => {
-                let slots = state.callback_delivery_slots.clone();
-                let concurrency = state.delivery_capacity_per_pool;
-                let realm_id = realm_id.to_owned();
-                tokio::spawn(async move {
-                    let _admission = admission;
-                    match acquire_callback_slot(slots.clone(), BACKCHANNEL_LOGOUT_TIMEOUT).await {
-                        Ok(first_slot) => {
-                            send_backchannel_logout_batch(
-                                &realm_id,
-                                client,
-                                slots,
-                                concurrency,
-                                deliveries,
-                                first_slot,
-                            )
-                            .await;
-                        }
-                        Err(error) => tracing::warn!(
-                            realm_id = %realm_id,
-                            purpose = "backchannel_logout",
-                            reason = error.reason(),
-                            recipients = deliveries.len(),
-                            "callback fanout skipped"
-                        ),
-                    }
+                deliveries.push(OidcLogoutDeliveryRecord {
+                    id: ulid::Ulid::new().to_string(),
+                    realm_id: realm_id.to_owned(),
+                    session_id: session.id.clone(),
+                    client_registration_id: client.id.clone(),
+                    client_id: client.client_id.clone(),
+                    callback_uri: uri.clone(),
+                    issuer: issuer.to_owned(),
+                    subject: subject.clone(),
+                    sid: session.id.clone(),
+                    jti: ulid::Ulid::new().to_string(),
+                    issued_at,
+                    expires_at,
+                    available_at: issued_at,
+                    attempts: 0,
+                    lease_until: None,
+                    lease_token: None,
                 });
             }
-            Err(error) => tracing::warn!(
-                realm_id = %realm_id,
-                purpose = "backchannel_logout",
-                reason = error.reason(),
-                recipients = deliveries.len(),
-                "callback fanout skipped"
-            ),
+        }
+        let revoked = match sessions
+            .revoke_session_and_enqueue_oidc_logout_deliveries(
+                &session.id,
+                realm_id,
+                &deliveries,
+                max_pending_deliveries,
+            )
+            .await
+        {
+            Ok(revoked) => revoked,
+            Err(error) => {
+                // A commit error may have an uncertain outcome. Evict the local
+                // cache so the next request reloads the authoritative row.
+                state.session_cache_delete(&session.id);
+                return qid_http::error_response(error);
+            }
+        };
+        state.session_cache_delete(&session.id);
+        if revoked.is_none() && confirmation.is_some() {
+            return qid_http::error_response(bad_request("invalid logout confirmation"));
         }
     }
 

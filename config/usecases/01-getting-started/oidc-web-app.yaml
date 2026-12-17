@@ -52,6 +52,7 @@ realms:
         logout:
           backchannel: true
           frontchannel: true
+          max_pending_deliveries: 4096
         default_scope: "openid profile email"
       oauth:
         tokens:

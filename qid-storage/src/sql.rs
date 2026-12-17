@@ -12,8 +12,9 @@ use std::collections::BTreeMap;
 
 use crate::{
     AdminRepository, AuditRepository, CiamRepository, ClientRepository, CredentialRepository,
-    DeviceRepository, FedCmRepository, IgaRepository, PolicyRepository, RealmRepository,
-    RebacRepository, SaasRepository, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimRepository,
+    DeviceRepository, FedCmRepository, IgaRepository, OidcLogoutDeliveryRecord,
+    OidcLogoutDeliveryRepository, PolicyRepository, RealmRepository, RebacRepository,
+    SaasRepository, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimRepository,
     ServiceAccountRepository, SessionRepository, SiemDeliveryRecord, SiemDeliveryRepository,
     SiemDeliveryStatus, SsfRepository, SsfStreamRecord, TokenRepository, UserRepository,
     VcRepository, WorkloadRepository,
@@ -62,6 +63,7 @@ mod iga;
 #[cfg(test)]
 pub(crate) mod iga_tests;
 mod oidc_continuation;
+mod oidc_logout_delivery;
 mod policy;
 mod push;
 mod realm;

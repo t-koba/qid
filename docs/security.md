@@ -19,14 +19,15 @@ under `client_callback_destinations` (see [Configuration](configuration.md#clien
 Omission or an empty list denies every destination. DCR checks both callback fields
 on create and update, even for disabled features, and dispatch rechecks authorization
 for all clients immediately before POST. Destination denial sends no request, but
-local logout completion and recorded CIBA approval still succeed. If OIDC logout
-cannot obtain fanout admission or a callback slot within its bounded capacity and
-five-second deadline, it logs and skips the best-effort callback fanout; local
-session revocation and logout completion still proceed without waiting on the
-callback pool. Admitted fanouts run asynchronously after revocation, and remote
-callback failures remain best-effort. Redirects are
-never followed, even to allowed origins; logout HTTP requests and CIBA requests
-retain their five- and ten-second timeouts.
+local logout completion and recorded CIBA approval still succeed. OIDC callback
+intents are persisted atomically with session revocation and retried asynchronously
+within the original five-minute token lifetime. A full per-realm queue leaves
+the session live and returns an error. Persistence failures also return an error;
+if the commit outcome is ambiguous, any intents that did commit remain worker-
+owned rather than being reported as successful.
+Remote terminal failures are recorded in warning logs. Redirects are never
+followed, even to allowed origins; logout HTTP requests and CIBA requests retain
+their five- and ten-second timeouts.
 
 Use trusted HTTPS origins in normal deployments. Nothing infers trust from the
 issuer, redirect URIs, tokens, client authentication, localhost, another realm or

@@ -61,6 +61,30 @@ pub struct ScimEventSubscriptionRecord {
     pub created_at: u64,
 }
 
+/// One realm-scoped OIDC back-channel logout notification awaiting delivery.
+/// The signed JWT is deliberately not stored; the dispatcher signs these fixed
+/// claims on each attempt and never extends the original expiration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OidcLogoutDeliveryRecord {
+    pub id: String,
+    pub realm_id: String,
+    pub session_id: String,
+    pub client_registration_id: String,
+    pub client_id: String,
+    pub callback_uri: String,
+    pub issuer: String,
+    pub subject: Option<String>,
+    pub sid: String,
+    pub jti: String,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    /// Next retry time, or the lease expiry while claimed.
+    pub available_at: u64,
+    pub attempts: u32,
+    pub lease_until: Option<u64>,
+    pub lease_token: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SiemDeliveryStatus {
@@ -2015,6 +2039,88 @@ pub trait SsfRepository: Send + Sync + 'static {
     ) -> QidResult<bool>;
 }
 
+pub(crate) fn validate_oidc_logout_delivery_batch(
+    session_id: &str,
+    realm_id: &str,
+    deliveries: &[OidcLogoutDeliveryRecord],
+) -> QidResult<()> {
+    use std::collections::HashSet;
+
+    if session_id.is_empty() || realm_id.is_empty() {
+        return Err(QidError::BadRequest {
+            message: "invalid OIDC logout delivery owner".into(),
+        });
+    }
+    let mut ids = HashSet::with_capacity(deliveries.len());
+    let mut registrations = HashSet::with_capacity(deliveries.len());
+    for delivery in deliveries {
+        if delivery.id.trim().is_empty()
+            || delivery.realm_id != realm_id
+            || delivery.session_id != session_id
+            || delivery.sid != session_id
+            || delivery.client_registration_id.trim().is_empty()
+            || delivery.client_id.trim().is_empty()
+            || delivery.callback_uri.trim().is_empty()
+            || delivery.issuer.trim().is_empty()
+            || delivery.jti.trim().is_empty()
+            || delivery.issued_at >= delivery.expires_at
+            || delivery.available_at < delivery.issued_at
+            || delivery.available_at >= delivery.expires_at
+            || delivery.attempts != 0
+            || delivery.lease_until.is_some()
+            || delivery.lease_token.is_some()
+            || delivery.expires_at > i64::MAX as u64
+        {
+            return Err(QidError::BadRequest {
+                message: "invalid OIDC logout delivery record".into(),
+            });
+        }
+        if !ids.insert(&delivery.id) || !registrations.insert(&delivery.client_registration_id) {
+            return Err(QidError::Conflict {
+                message: "duplicate OIDC logout delivery in batch".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[async_trait]
+pub trait OidcLogoutDeliveryRepository: Send + Sync + 'static {
+    /// Revoke a live session in `realm_id` and persist all of its callback
+    /// intents in the same commit. `None` means the session was missing,
+    /// foreign, or already revoked; no intents are inserted in that case.
+    async fn revoke_session_and_enqueue_oidc_logout_deliveries(
+        &self,
+        session_id: &str,
+        realm_id: &str,
+        deliveries: &[OidcLogoutDeliveryRecord],
+        max_pending_deliveries: usize,
+    ) -> QidResult<Option<Session>>;
+    /// Atomically lease a bounded set of due, unexpired records.
+    async fn claim_oidc_logout_deliveries(
+        &self,
+        now: u64,
+        lease_until: u64,
+        limit: usize,
+    ) -> QidResult<Vec<OidcLogoutDeliveryRecord>>;
+    /// Schedule another attempt only if `lease_token` still owns the row.
+    async fn retry_oidc_logout_delivery(
+        &self,
+        id: &str,
+        lease_token: &str,
+        available_at: u64,
+    ) -> QidResult<bool>;
+    /// Delete a completed/permanently rejected row only if `lease_token`
+    /// still owns it.
+    async fn delete_oidc_logout_delivery(&self, id: &str, lease_token: &str) -> QidResult<bool>;
+    /// Delete a bounded number of records at the end of their original token lifetime.
+    async fn cleanup_expired_oidc_logout_deliveries(
+        &self,
+        now: u64,
+        limit: usize,
+    ) -> QidResult<u64>;
+}
+
 #[async_trait]
 pub trait SiemDeliveryRepository: Send + Sync + 'static {
     /// Insert or update a queued delivery within its incumbent realm scope.
@@ -2070,6 +2176,7 @@ pub trait Repository:
     + AdminRepository
     + SsfRepository
     + SiemDeliveryRepository
+    + OidcLogoutDeliveryRepository
     + Send
     + Sync
     + 'static
@@ -2101,6 +2208,7 @@ impl<T> Repository for T where
         + AdminRepository
         + SsfRepository
         + SiemDeliveryRepository
+        + OidcLogoutDeliveryRepository
         + Send
         + Sync
         + 'static

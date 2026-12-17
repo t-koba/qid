@@ -502,17 +502,28 @@ Shared Signals publishers and OIDC back-channel logout use the separate callback
 pool. Each Shared Signals publisher queues up to `max_concurrent_deliveries`
 events and holds at most one additional event while waiting for a callback slot;
 it starts a task only after acquiring one. Each SET request uses
-`server.notification.timeout_seconds`. OIDC logout processes eligible callbacks
-in bounded batches as background best-effort work, with at most
-`max_concurrent_deliveries` fanouts admitted per process. Local session revocation
-and logout completion never wait on callback capacity or endpoint health. A full
-fanout queue or a five-second wait for the first callback slot skips that fanout
-with a warning; admitted fanouts attempt all eligible callbacks with a five-second
-HTTP timeout per request. Remote endpoint failures remain best-effort. Without
-`server.notification`,
-the limits are 16 slots per pool and 10 seconds per SET request. Shared Signals
-delivery is best-effort: a full queue drops the newest event without blocking
-the caller, and shutdown can discard unfinished work.
+`server.notification.timeout_seconds`. Shared Signals delivery remains
+best-effort: a full queue drops the newest event without blocking the caller, and
+shutdown can discard unfinished work.
+
+OIDC logout callback intents are committed atomically with local session
+revocation, then dispatched asynchronously with at most
+`max_concurrent_deliveries` concurrent callback requests per process. A delivery
+is rechecked against the current realm, client registration, callback URI and
+destination policy before each POST. It reuses the same logout-token claims, JTI
+and expiry for up to five attempts with short backoff, and expires five minutes
+after issuance. Terminal endpoint rejection or retry exhaustion is logged and
+the record is removed. The worker reclaims leases after restart and uses the
+callback pool, so local logout never waits for remote endpoint health or
+callback capacity.
+
+`protocols.oidc.logout.max_pending_deliveries` is a positive per-realm limit on
+queued callback records. It defaults to 4096. A logout that would exceed this
+limit fails before session revocation, leaving the session live. Persistence
+failures return an error rather than claiming success; if a commit outcome is
+ambiguous, any intents that did commit remain owned by the worker. The queue
+never grows past the configured capacity, and expired records are cleaned in
+bounded batches.
 
 Path values must start with `/`, must not be empty, and must be unique. `paths.capport_details` must additionally contain an Axum `:realm` segment and must not reuse the fixed CAPPORT bind, unbind, or lookup path.
 

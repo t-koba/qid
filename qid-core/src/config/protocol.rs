@@ -194,6 +194,13 @@ pub struct OidcLogoutConfig {
     pub backchannel: bool,
     #[serde(default = "default_true")]
     pub frontchannel: bool,
+    /// Maximum queued callback records stored per realm.
+    #[serde(default = "default_logout_queue_capacity")]
+    pub max_pending_deliveries: usize,
+}
+
+fn default_logout_queue_capacity() -> usize {
+    4096
 }
 
 impl Default for OidcLogoutConfig {
@@ -201,6 +208,7 @@ impl Default for OidcLogoutConfig {
         Self {
             backchannel: default_true(),
             frontchannel: default_true(),
+            max_pending_deliveries: default_logout_queue_capacity(),
         }
     }
 }

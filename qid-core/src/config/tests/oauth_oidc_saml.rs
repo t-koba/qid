@@ -228,6 +228,7 @@ realms:
     assert!(!oidc.ropc.enabled);
     assert!(oidc.logout.backchannel);
     assert!(oidc.logout.frontchannel);
+    assert_eq!(oidc.logout.max_pending_deliveries, 4096);
 }
 
 #[test]
@@ -932,5 +933,21 @@ fn vc_max_credential_lifetime_must_be_positive() {
         err.message().contains("max_credential_lifetime_seconds"),
         "{}",
         err.message()
+    );
+}
+
+#[test]
+fn oidc_logout_queue_limit_must_be_positive() {
+    let mut config = minimal_config();
+    config.realms[0]
+        .protocols
+        .oidc
+        .logout
+        .max_pending_deliveries = 0;
+    let error = config.validate().unwrap_err();
+    assert!(
+        error
+            .message()
+            .contains("protocols.oidc.logout.max_pending_deliveries must be positive")
     );
 }

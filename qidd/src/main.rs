@@ -490,6 +490,8 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
     // Route construction must be side-effect free: retain publisher owners
     // only after every listener started successfully.
     let shared_signal_publishers = install_shared_signal_publishers(&config, &state);
+    let logout_delivery_worker = qid_oidc::start_logout_delivery_worker(state.clone())
+        .context("failed to initialize OIDC logout delivery worker")?;
     let shutdown = async move {
         signal.await;
         for sender in network_aaa_shutdown_senders {
@@ -517,12 +519,15 @@ async fn run(args: &Args, config: QidConfig) -> anyhow::Result<()> {
     // Stop network listeners and publishers even if serving returned with an
     // error. Their tasks can retain repository state, so join them before
     // dropping AppState and closing storage.
-    join_network_aaa_listener_tasks(network_aaa_listener_tasks).await;
     let publisher_deadline =
         TokioInstant::now() + Duration::from_secs(RUNTIME_SHUTDOWN_TIMEOUT_SECS);
+    logout_delivery_worker
+        .shutdown_until(publisher_deadline)
+        .await;
     for publisher in shared_signal_publishers {
         publisher.shutdown_until(publisher_deadline).await;
     }
+    join_network_aaa_listener_tasks(network_aaa_listener_tasks).await;
     drop(state);
     let repo = Arc::try_unwrap(repo)
         .map_err(|_| anyhow::anyhow!("repository references still held during shutdown"))?;

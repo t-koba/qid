@@ -16,8 +16,9 @@ use std::time::Duration;
 
 use crate::{
     AdminRepository, AuditRepository, CiamRepository, ClientRepository, CredentialRepository,
-    DeviceRepository, FedCmRepository, IgaRepository, PolicyRepository, RealmRepository,
-    RebacRepository, SaasRepository, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimRepository,
+    DeviceRepository, FedCmRepository, IgaRepository, OidcLogoutDeliveryRecord,
+    OidcLogoutDeliveryRepository, PolicyRepository, RealmRepository, RebacRepository,
+    SaasRepository, ScimDeviceRecord, ScimEventSubscriptionRecord, ScimRepository,
     ServiceAccountRepository, SessionRepository, SiemDeliveryRecord, SiemDeliveryRepository,
     SiemDeliveryStatus, SsfRepository, SsfStreamRecord, TokenRepository, UserRepository,
     VcRepository, WorkloadRepository,
@@ -44,6 +45,7 @@ mod iga;
 mod iga_tests;
 mod insert;
 mod oidc_continuation;
+mod oidc_logout_delivery;
 #[cfg(test)]
 mod persistence_tests;
 mod policy;
@@ -358,6 +360,12 @@ struct Store {
     #[serde(default)]
     siem_deliveries: HashMap<String, SiemDeliveryRecord>,
     #[serde(default)]
+    oidc_logout_deliveries: HashMap<String, OidcLogoutDeliveryRecord>,
+    #[serde(skip)]
+    oidc_logout_delivery_due: BTreeSet<(u64, String)>,
+    #[serde(skip)]
+    oidc_logout_delivery_expiries: BTreeSet<(u64, String)>,
+    #[serde(default)]
     relationship_tuples: Vec<RelationshipTuple>,
     audit_events: Vec<AuditEvent>,
     audit_retention_configs: HashMap<String, AuditRetentionConfig>,
@@ -432,6 +440,40 @@ pub enum FileFlushMode {
 fn index_loaded_store(store: &mut Store) -> QidResult<bool> {
     store.dcr_rebuild_index();
     store.index_selectors()?;
+    store.oidc_logout_delivery_due.clear();
+    store.oidc_logout_delivery_expiries.clear();
+    for (id, delivery) in &store.oidc_logout_deliveries {
+        if id != &delivery.id
+            || delivery.realm_id.is_empty()
+            || delivery.session_id.is_empty()
+            || delivery.client_registration_id.is_empty()
+            || delivery.client_id.is_empty()
+            || delivery.callback_uri.is_empty()
+            || delivery.issuer.is_empty()
+            || delivery.sid != delivery.session_id
+            || delivery.jti.is_empty()
+            || delivery.issued_at >= delivery.expires_at
+            || delivery.available_at > i64::MAX as u64
+            || delivery.expires_at > i64::MAX as u64
+            || delivery
+                .lease_until
+                .is_some_and(|until| until > i64::MAX as u64)
+            || delivery.lease_until.is_some() != delivery.lease_token.is_some()
+            || delivery
+                .lease_until
+                .is_some_and(|until| delivery.available_at != until)
+        {
+            return Err(QidError::Internal {
+                message: "invalid stored OIDC logout delivery".into(),
+            });
+        }
+        store
+            .oidc_logout_delivery_due
+            .insert((delivery.available_at, id.clone()));
+        store
+            .oidc_logout_delivery_expiries
+            .insert((delivery.expires_at, id.clone()));
+    }
     // A missing realm remains inaccessible until create_realm purges its
     // orphaned users. Missing users, in contrast, could allow ID reuse.
     for (user, a) in &store.ciam_attestations {

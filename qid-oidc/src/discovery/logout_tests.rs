@@ -35,31 +35,6 @@ fn take_revokes() -> Vec<(String, Option<String>)> {
     REVOKES.with(|calls| std::mem::take(&mut *calls.borrow_mut()))
 }
 
-#[tokio::test]
-async fn callback_fanout_saturation_is_bounded_and_releases_capacity() {
-    use std::{sync::Arc, time::Duration};
-    use tokio::sync::Semaphore;
-
-    let slots = Arc::new(Semaphore::new(1));
-    let admissions = Arc::new(Semaphore::new(1));
-    let admission = try_admit_callback_fanout(admissions.clone()).unwrap();
-    assert!(matches!(
-        try_admit_callback_fanout(admissions.clone()),
-        Err(CallbackAdmissionError::AdmissionCapacityFull)
-    ));
-    let held = slots.clone().acquire_owned().await.unwrap();
-    let result = acquire_callback_slot(slots.clone(), Duration::from_millis(1)).await;
-    assert!(matches!(result, Err(CallbackAdmissionError::WaitExpired)));
-    drop(held);
-    drop(admission);
-    assert_eq!(admissions.available_permits(), 1);
-
-    let callback = acquire_callback_slot(slots, Duration::from_millis(1))
-        .await
-        .unwrap();
-    drop(callback);
-}
-
 struct TestFile(std::path::PathBuf);
 impl Drop for TestFile {
     fn drop(&mut self) {
@@ -281,6 +256,7 @@ enum Fault {
 #[derive(Default)]
 struct FaultySessions {
     sessions: std::sync::Mutex<Vec<Session>>,
+    deliveries: std::sync::Mutex<Vec<OidcLogoutDeliveryRecord>>,
     fault: std::sync::Mutex<Option<Fault>>,
 }
 
@@ -364,6 +340,59 @@ impl SessionRepository for FaultySessions {
             .filter(|s| s.realm_id == realm_id && user_id.is_none_or(|user| s.user_id == user))
             .cloned()
             .collect())
+    }
+}
+
+#[async_trait::async_trait]
+impl OidcLogoutDeliveryRepository for FaultySessions {
+    async fn revoke_session_and_enqueue_oidc_logout_deliveries(
+        &self,
+        session_id: &str,
+        realm_id: &str,
+        deliveries: &[OidcLogoutDeliveryRecord],
+        _: usize,
+    ) -> QidResult<Option<Session>> {
+        let fault = *self.fault.lock().unwrap();
+        if let Some(Fault::Revoke(target)) = fault
+            && session_id == target
+        {
+            self.check(Fault::Revoke(target))?;
+        }
+        let mut sessions = self.sessions.lock().unwrap();
+        let Some(session) = sessions.iter_mut().find(|session| {
+            session.id == session_id && session.realm_id == realm_id && !session.revoked
+        }) else {
+            return Ok(None);
+        };
+        session.revoked = true;
+        let revoked = session.clone();
+        drop(sessions);
+        self.deliveries
+            .lock()
+            .unwrap()
+            .extend_from_slice(deliveries);
+        Ok(Some(revoked))
+    }
+
+    async fn claim_oidc_logout_deliveries(
+        &self,
+        _: u64,
+        _: u64,
+        _: usize,
+    ) -> QidResult<Vec<OidcLogoutDeliveryRecord>> {
+        Ok(Vec::new())
+    }
+
+    async fn retry_oidc_logout_delivery(&self, _: &str, _: &str, _: u64) -> QidResult<bool> {
+        Ok(false)
+    }
+
+    async fn delete_oidc_logout_delivery(&self, _: &str, _: &str) -> QidResult<bool> {
+        Ok(false)
+    }
+
+    async fn cleanup_expired_oidc_logout_deliveries(&self, _: u64, _: usize) -> QidResult<u64> {
+        Ok(0)
     }
 }
 
@@ -548,7 +577,11 @@ async fn browser_session_failures_preserve_cookie_until_successful_retry() {
         *sessions.fault.lock().unwrap() = Some(fault);
         assert_session_failure(browser_logout(&state, &sessions, "local-a").await).await;
         assert!(!sessions.revoked("local-a"));
-        assert!(state.session_cache_get("local-a").is_some());
+        if fault == Fault::Get {
+            assert!(state.session_cache_get("local-a").is_some());
+        } else {
+            assert!(state.session_cache_get("local-a").is_none());
+        }
 
         *sessions.fault.lock().unwrap() = None;
         for _ in 0..2 {

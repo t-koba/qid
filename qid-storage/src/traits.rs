@@ -360,15 +360,8 @@ pub trait SessionRepository: Send + Sync + 'static {
         realm_scope: Option<&str>,
     ) -> QidResult<bool>;
     async fn revoke_session(&self, id: &str, realm_scope: Option<&str>) -> QidResult<bool>;
-    async fn list_sessions(
-        &self,
-        realm_id: &str,
-        user_id: Option<&str>,
-    ) -> QidResult<Vec<Session>> {
-        let _ = realm_id;
-        let _ = user_id;
-        Ok(Vec::new())
-    }
+    async fn list_sessions(&self, realm_id: &str, user_id: Option<&str>)
+    -> QidResult<Vec<Session>>;
 }
 
 #[async_trait]
@@ -402,12 +395,7 @@ pub trait TokenRepository: Send + Sync + 'static {
         realm_id: &str,
         user_id: Option<&str>,
         client_id: Option<&str>,
-    ) -> QidResult<Vec<TokenFamily>> {
-        let _ = realm_id;
-        let _ = user_id;
-        let _ = client_id;
-        Ok(Vec::new())
-    }
+    ) -> QidResult<Vec<TokenFamily>>;
     /// Token families issued in one browser session, used to identify the
     /// relying parties that actually participated in it.
     async fn list_token_families_for_session(

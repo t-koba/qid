@@ -325,6 +325,24 @@ mod tests {
             session.revoked = true;
             Ok(true)
         }
+
+        async fn list_sessions(
+            &self,
+            realm_id: &str,
+            user_id: Option<&str>,
+        ) -> QidResult<Vec<Session>> {
+            Ok(self
+                .sessions
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|session| {
+                    session.realm_id == realm_id
+                        && user_id.is_none_or(|user| session.user_id == user)
+                })
+                .cloned()
+                .collect())
+        }
     }
 
     #[tokio::test]

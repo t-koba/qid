@@ -312,6 +312,22 @@ mod read_and_check_tests {
         async fn revoke_session(&self, _: &str, _: Option<&str>) -> QidResult<bool> {
             unreachable!()
         }
+
+        async fn list_sessions(
+            &self,
+            realm_id: &str,
+            user_id: Option<&str>,
+        ) -> QidResult<Vec<Session>> {
+            Ok(
+                if self.source.realm_id == realm_id
+                    && user_id.is_none_or(|user| self.source.user_id == user)
+                {
+                    vec![self.source.clone()]
+                } else {
+                    Vec::new()
+                },
+            )
+        }
     }
 
     #[async_trait]
